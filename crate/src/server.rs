@@ -90,7 +90,7 @@ pub fn spawn_krp_host_server(
         .set_nonblocking(true)
         .map_err(|err| format!("set_nonblocking error: {err}"))?;
 
-    tokio::spawn(async move {
+    crate::spawn_detached("kuku-krp-server", async move {
         let Ok(listener) = TcpListener::from_std(std_listener) else {
             return;
         };
