@@ -85,6 +85,7 @@ enum OutboundItem {
 /// Connected session to a single `KuKuVM` host or `kuku-remote` Android phone agent.
 pub struct KrpRemoteClient {
     pub addr: String,
+    pub via_relay: bool,
     pub host_id: String,
     pub host_name: String,
     pub host_platform: String,
@@ -104,9 +105,40 @@ impl KrpRemoteClient {
         security_pin: Option<String>,
         account_token: Option<String>,
     ) -> Result<Arc<Self>, String> {
-        let (stream, leftover) = client_ws_connect(addr, "/krp")
+        Self::connect_internal(addr, false, client_name, client_platform, security_pin, account_token)
             .await
-            .map_err(|err| format!("failed to connect to {addr}: {err}"))?;
+    }
+
+    /// Connects through a `KuKu Cloud` relay ticket WebSocket URL (`ws://host:port/v1/relay/{id}?role=controller&token=...`).
+    pub async fn connect_via_relay(
+        relay_ws_url: &str,
+        client_name: &str,
+        client_platform: &str,
+        security_pin: Option<String>,
+        account_token: Option<String>,
+    ) -> Result<Arc<Self>, String> {
+        Self::connect_internal(
+            relay_ws_url,
+            true,
+            client_name,
+            client_platform,
+            security_pin,
+            account_token,
+        )
+        .await
+    }
+
+    async fn connect_internal(
+        endpoint: &str,
+        via_relay: bool,
+        client_name: &str,
+        client_platform: &str,
+        security_pin: Option<String>,
+        account_token: Option<String>,
+    ) -> Result<Arc<Self>, String> {
+        let (stream, leftover) = client_ws_connect(endpoint, "/krp")
+            .await
+            .map_err(|err| format!("failed to connect to {endpoint}: {err}"))?;
         let (mut reader, mut writer) = stream.into_split();
 
         let hello = KrpRpcRequest::Hello {
@@ -180,7 +212,8 @@ impl KrpRemoteClient {
         });
 
         let client = Arc::new(Self {
-            addr: addr.to_owned(),
+            addr: endpoint.to_owned(),
+            via_relay,
             host_id,
             host_name,
             host_platform,
@@ -316,11 +349,12 @@ impl KrpRemoteClient {
     }
 
     pub async fn subscribe_stream(&self, target_id: &str, max_fps: u32) -> Result<(), String> {
+        let clamped_fps = self.cached_policy().effective_fps(max_fps, !self.via_relay);
         let _ = self
             .call_rpc(
                 KrpRpcRequest::SubscribeStream {
                     target_id: target_id.to_owned(),
-                    max_fps,
+                    max_fps: clamped_fps,
                 },
                 10,
             )

@@ -68,9 +68,42 @@ pub async fn accept_ws_upgrade(stream: TcpStream) -> io::Result<(String, TcpStre
     Ok((path, raw))
 }
 
-/// Performs an HTTP/1.1 WebSocket client upgrade handshake against `addr` and `path`.
-pub async fn client_ws_connect(addr: &str, path: &str) -> io::Result<(TcpStream, Vec<u8>)> {
-    let stream = TcpStream::connect(addr).await?;
+/// Parses either `host:port` or `ws://host:port/path?query` into `(tcp_addr, http_host, ws_path)`.
+pub fn parse_ws_endpoint(target: &str, default_path: &str) -> io::Result<(String, String, String)> {
+    let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix("ws://") {
+        let (authority, path_and_query) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, default_path),
+        };
+        let tcp_addr = if authority.contains(':') {
+            authority.to_owned()
+        } else {
+            format!("{authority}:80")
+        };
+        return Ok((tcp_addr, authority.to_owned(), path_and_query.to_owned()));
+    }
+    if trimmed.starts_with("wss://") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "wss:// requires external TLS terminator or https reverse proxy; use ws:// or LAN address in local mesh",
+        ));
+    }
+    Ok((trimmed.to_owned(), trimmed.to_owned(), default_path.to_owned()))
+}
+
+/// Returns true when the IP belongs to a private/loopback LAN network (eligible for LAN FPS tiers).
+pub fn is_private_lan_ip(ip: &std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    }
+}
+
+/// Performs an HTTP/1.1 WebSocket client upgrade handshake against `addr_or_ws_url` and `default_path`.
+pub async fn client_ws_connect(addr_or_ws_url: &str, default_path: &str) -> io::Result<(TcpStream, Vec<u8>)> {
+    let (tcp_addr, host_hdr, path) = parse_ws_endpoint(addr_or_ws_url, default_path)?;
+    let stream = TcpStream::connect(&tcp_addr).await?;
     let _ = stream.set_nodelay(true);
     let nonce_bytes = uuid::Uuid::new_v4().into_bytes();
     let key = base64_encode(&nonce_bytes);
@@ -78,7 +111,7 @@ pub async fn client_ws_connect(addr: &str, path: &str) -> io::Result<(TcpStream,
 
     let req = format!(
         "GET {path} HTTP/1.1\r\n\
-         Host: {addr}\r\n\
+         Host: {host_hdr}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Version: 13\r\n\

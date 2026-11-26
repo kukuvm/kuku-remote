@@ -22,7 +22,10 @@ use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
-use crate::ws::{WsFrame, accept_ws_upgrade, base64_decode, try_pop_ws_frame, write_ws_frame};
+use crate::ws::{
+    WsFrame, accept_ws_upgrade, base64_decode, client_ws_connect, is_private_lan_ip,
+    try_pop_ws_frame, write_ws_frame,
+};
 
 /// Pluggable backend implemented by `KuKuVM` (wrapping `VmManager` + `AdbClient`) or by an
 /// Android/Desktop Agent without introducing platform-specific dependencies into `kuku-remote`.
@@ -117,22 +120,39 @@ pub fn spawn_krp_host_server(
     Ok(port)
 }
 
-fn is_private_lan_ip(ip: &std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
-    }
-}
-
 async fn handle_krp_connection(
     stream: TcpStream,
     backend: Arc<dyn RemoteHostBackend>,
     is_lan: bool,
 ) -> std::io::Result<()> {
     let (_path, raw_stream) = accept_ws_upgrade(stream).await?;
-    let (mut reader, mut writer) = raw_stream.into_split();
+    serve_krp_ws_stream(raw_stream, Vec::with_capacity(16 * 1024), false, backend, is_lan, None).await
+}
 
-    let mut rx_buf = Vec::with_capacity(16 * 1024);
+/// Dials an outbound KRP host session over a `KuKu Cloud` relay tunnel (`docs/08` §5.1 Tier 2).
+/// Runs the exact same `RemoteHostBackend` loop without opening any router ports on the host.
+pub async fn connect_host_to_relay_ws(
+    relay_ws_url: &str,
+    backend: Arc<dyn RemoteHostBackend>,
+    policy_override: Option<EntitlementPolicy>,
+) -> Result<(), String> {
+    let (stream, leftover) = client_ws_connect(relay_ws_url, "/")
+        .await
+        .map_err(|e| format!("failed to dial relay tunnel: {e}"))?;
+    serve_krp_ws_stream(stream, leftover, true, backend, false, policy_override)
+        .await
+        .map_err(|e| format!("relay KRP session ended: {e}"))
+}
+
+async fn serve_krp_ws_stream(
+    raw_stream: TcpStream,
+    mut rx_buf: Vec<u8>,
+    mask_outbound: bool,
+    backend: Arc<dyn RemoteHostBackend>,
+    is_lan: bool,
+    policy_override: Option<EntitlementPolicy>,
+) -> std::io::Result<()> {
+    let (mut reader, mut writer) = raw_stream.into_split();
     let mut chunk = [0u8; 8192];
 
     let mut authenticated = !backend.requires_pin();
@@ -160,7 +180,7 @@ async fn handle_krp_connection(
                                 payload_len: compressed.len() as u32,
                             };
                             let pkt = hdr.encode_with_payload(&compressed);
-                            write_ws_frame(&mut writer, 0x2, &pkt, false).await?;
+                            write_ws_frame(&mut writer, 0x2, &pkt, mask_outbound).await?;
                             last_sent_seq = s;
                         }
                     }
@@ -184,11 +204,11 @@ async fn handle_krp_connection(
                         while let Some(frame) = try_pop_ws_frame(&mut rx_buf)? {
                             match frame {
                                 WsFrame::Close => {
-                                    let _ = write_ws_frame(&mut writer, 0x8, &[], false).await;
+                                    let _ = write_ws_frame(&mut writer, 0x8, &[], mask_outbound).await;
                                     return Ok(());
                                 }
                                 WsFrame::Ping(p) => {
-                                    write_ws_frame(&mut writer, 0xA, &p, false).await?;
+                                    write_ws_frame(&mut writer, 0xA, &p, mask_outbound).await?;
                                 }
                                 WsFrame::Pong(_) => {}
                                 WsFrame::Binary(bin) => {
@@ -205,6 +225,7 @@ async fn handle_krp_connection(
                                         &txt,
                                         &backend,
                                         is_lan,
+                                        policy_override.as_ref(),
                                         &mut authenticated,
                                         &mut subscribed_target,
                                         &mut frame_interval,
@@ -213,7 +234,7 @@ async fn handle_krp_connection(
                                     ).await;
                                     for msg in resp_list {
                                         if let Ok(json) = serde_json::to_string(&msg) {
-                                            write_ws_frame(&mut writer, 0x1, json.as_bytes(), false).await?;
+                                            write_ws_frame(&mut writer, 0x1, json.as_bytes(), mask_outbound).await?;
                                         }
                                     }
                                 }
@@ -234,6 +255,7 @@ async fn handle_rpc_text(
     txt: &str,
     backend: &Arc<dyn RemoteHostBackend>,
     is_lan: bool,
+    policy_override: Option<&EntitlementPolicy>,
     authenticated: &mut bool,
     subscribed_target: &mut Option<String>,
     frame_interval: &mut Duration,
@@ -250,6 +272,10 @@ async fn handle_rpc_text(
         }
     };
 
+    let effective_policy = policy_override
+        .cloned()
+        .unwrap_or_else(|| backend.entitlement_policy());
+
     if let KrpRpcRequest::Hello { security_pin, .. } = &req {
         if !backend.verify_pin(security_pin.as_deref()) {
             *authenticated = false;
@@ -265,7 +291,7 @@ async fn handle_rpc_text(
             host_name,
             host_platform,
             protocol_version: KRP_PROTOCOL_VERSION,
-            policy: backend.entitlement_policy(),
+            policy: effective_policy,
             targets: backend.list_targets(),
         }];
     }
@@ -334,8 +360,7 @@ async fn handle_rpc_text(
             }
         }
         KrpRpcRequest::SubscribeStream { target_id, max_fps } => {
-            let policy = backend.entitlement_policy();
-            let eff_fps = policy.effective_fps(max_fps, is_lan);
+            let eff_fps = effective_policy.effective_fps(max_fps, is_lan);
             *frame_interval = Duration::from_millis((1000 / eff_fps.max(1)).max(6) as u64);
             *subscribed_target = Some(target_id.clone());
             *last_sent_seq = 0;
