@@ -162,6 +162,47 @@ async fn serve_krp_ws_stream(
     let mut uploads: HashMap<String, InFlightUpload> = HashMap::new();
 
     loop {
+        while let Some(frame) = try_pop_ws_frame(&mut rx_buf)? {
+            match frame {
+                WsFrame::Close => {
+                    let _ = write_ws_frame(&mut writer, 0x8, &[], mask_outbound).await;
+                    return Ok(());
+                }
+                WsFrame::Ping(p) => {
+                    write_ws_frame(&mut writer, 0xA, &p, mask_outbound).await?;
+                }
+                WsFrame::Pong(_) => {}
+                WsFrame::Binary(bin) => {
+                    if authenticated {
+                        if let Some(ref tid) = subscribed_target {
+                            if let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                                let _ = backend.dispatch_input(tid, pkt);
+                            }
+                        }
+                    }
+                }
+                WsFrame::Text(txt) => {
+                    let resp_list = handle_rpc_text(
+                        &txt,
+                        &backend,
+                        is_lan,
+                        policy_override.as_ref(),
+                        &mut authenticated,
+                        &mut subscribed_target,
+                        &mut frame_interval,
+                        &mut last_sent_seq,
+                        &mut uploads,
+                    )
+                    .await;
+                    for msg in resp_list {
+                        if let Ok(json) = serde_json::to_string(&msg) {
+                            write_ws_frame(&mut writer, 0x1, json.as_bytes(), mask_outbound).await?;
+                        }
+                    }
+                }
+            }
+        }
+
         if authenticated {
             if let Some(ref tid) = subscribed_target {
                 if let Some(seq) = backend.latest_frame_seq(tid) {
@@ -199,48 +240,7 @@ async fn serve_krp_ws_stream(
             read_res = reader.read(&mut chunk) => {
                 match read_res {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        rx_buf.extend_from_slice(&chunk[..n]);
-                        while let Some(frame) = try_pop_ws_frame(&mut rx_buf)? {
-                            match frame {
-                                WsFrame::Close => {
-                                    let _ = write_ws_frame(&mut writer, 0x8, &[], mask_outbound).await;
-                                    return Ok(());
-                                }
-                                WsFrame::Ping(p) => {
-                                    write_ws_frame(&mut writer, 0xA, &p, mask_outbound).await?;
-                                }
-                                WsFrame::Pong(_) => {}
-                                WsFrame::Binary(bin) => {
-                                    if authenticated {
-                                        if let Some(ref tid) = subscribed_target {
-                                            if let Ok(pkt) = KrpInputPacket::decode(&bin) {
-                                                let _ = backend.dispatch_input(tid, pkt);
-                                            }
-                                        }
-                                    }
-                                }
-                                WsFrame::Text(txt) => {
-                                    let resp_list = handle_rpc_text(
-                                        &txt,
-                                        &backend,
-                                        is_lan,
-                                        policy_override.as_ref(),
-                                        &mut authenticated,
-                                        &mut subscribed_target,
-                                        &mut frame_interval,
-                                        &mut last_sent_seq,
-                                        &mut uploads,
-                                    ).await;
-                                    for msg in resp_list {
-                                        if let Ok(json) = serde_json::to_string(&msg) {
-                                            write_ws_frame(&mut writer, 0x1, json.as_bytes(), mask_outbound).await?;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    Ok(n) => rx_buf.extend_from_slice(&chunk[..n]),
                 }
             }
             _ = tokio::time::sleep(tick_sleep) => {}
