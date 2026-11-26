@@ -1,0 +1,39 @@
+# Target & build artifacts
+/target
+**/target/
+/dist
+**/dist/
+/dist-web
+**/dist-web/
+.tmp_build/
+/node_modules
+**/node_modules/
+**/build/
+**/.gradle/
+**/local.properties
+src-tauri/gen/android/
+src-tauri/gen/apple/assets/
+ohos/entry/build/
+ohos/entry/src/main/resources/rawfile/
+ohos/entry/libs/
+out/
+release-files/
+artifacts/
+
+# OS & editor junk
+.DS_Store
+._*
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# Never commit signing keys or environment secrets
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.keychain-db
+.env
+.env.*

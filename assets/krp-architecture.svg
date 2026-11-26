@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 320" width="920" height="320">
+  <rect width="920" height="320" rx="16" fill="#0b1220"/>
+  <text x="32" y="40" fill="#f8fafc" font-family="Inter, -apple-system, sans-serif" font-size="18" font-weight="700">KuKu Remote — Smart 3-Tier Transport &amp; E2EE Pipeline</text>
+  <text x="32" y="62" fill="#94a3b8" font-family="Inter, -apple-system, sans-serif" font-size="12.5">Mandatory X25519 + ChaCha20-Poly1305 End-to-End Encryption Across Every Route</text>
+
+  <rect x="32" y="90" width="272" height="132" rx="12" fill="#132238" stroke="#10b981" stroke-width="1.5"/>
+  <text x="50" y="118" fill="#34d399" font-family="Inter, sans-serif" font-size="13" font-weight="700">TIER 0 · DIRECT P2P (KRP-UDP)</text>
+  <text x="50" y="142" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="12">Happy-Eyeballs + UPnP/NAT-PMP</text>
+  <text x="50" y="162" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="12">Fake-IP TUN (198.18.0.0/15) Bypass</text>
+  <text x="50" y="198" fill="#34d399" font-family="SF Mono, monospace" font-size="12">XOR FEC + NACK · 3–15 ms LAN</text>
+
+  <rect x="324" y="90" width="272" height="132" rx="12" fill="#15203b" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="342" y="118" fill="#38bdf8" font-family="Inter, sans-serif" font-size="13" font-weight="700">TIER 1 · SELF-HOSTED RELAY</text>
+  <text x="342" y="142" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="12">Deploy kukuvm/kuku-relay in 1 cmd</text>
+  <text x="342" y="162" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="12">1..=16 Parallel Striped WS + UDP</text>
+  <text x="342" y="198" fill="#38bdf8" font-family="SF Mono, monospace" font-size="12">Zero Official Account Needed</text>
+
+  <rect x="616" y="90" width="272" height="132" rx="12" fill="#1b1c3a" stroke="#a78bfa" stroke-width="1.5"/>
+  <text x="634" y="118" fill="#a78bfa" font-family="Inter, sans-serif" font-size="13" font-weight="700">TIER 2 · ZERO-CONFIG MESH</text>
+  <text x="634" y="142" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="12">Automatic NAT Traversal + Discovery</text>
+  <text x="634" y="162" fill="#e2e8f0" font-family="Inter, sans-serif" font-size="12">BLAKE3 Multi-Lane Striped Relays</text>
+  <text x="634" y="198" fill="#a78bfa" font-family="SF Mono, monospace" font-size="12">Automatic P2P Silent Upgrade</text>
+
+  <rect x="32" y="242" width="856" height="52" rx="10" fill="#0f172a" stroke="#334155"/>
+  <text x="52" y="264" fill="#f8fafc" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">Encrypted Application Channels:</text>
+  <text x="52" y="283" fill="#94a3b8" font-family="SF Mono, monospace" font-size="11.5">ch-video (H.264/HEVC)  |  ch-input (16B Touch / HID)  |  ch-pty (256KiB Zero-SSH)  |  ch-files (SHA-256)  |  ch-mcp</text>
+</svg>
