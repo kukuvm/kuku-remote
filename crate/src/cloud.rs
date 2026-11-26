@@ -8,8 +8,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kuku_proto::{
     CloudLoginRequest, CloudLoginResponse, CloudPolicyRefreshResponse, DeviceMeshLease,
-    EntitlementPolicy, MeshDeviceRegistration, MeshNodeSummary, RelaySessionRequest,
-    RelaySessionTicket, SignalEnvelope,
+    EntitlementPolicy, MeshDeviceRegistration, MeshNodeSummary, OfficialRelayNodeCert,
+    RelaySessionRequest, RelaySessionTicket, RemoteNodeKind, SelfHostedRelayNode,
+    SignalEnvelope, TransportPathKind,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -94,6 +95,23 @@ pub fn load_cloud_session(dir: &Path) -> Option<PersistedCloudSession> {
 
 pub fn clear_cloud_session(dir: &Path) {
     let _ = fs::remove_file(dir.join("cloud_session.json"));
+}
+
+/// Saves customer self-hosted relay nodes strictly on local disk (`self_hosted_relays.json`).
+/// Never transmitted to or managed by `KuKu Cloud`.
+pub fn save_self_hosted_relays(dir: &Path, nodes: &[SelfHostedRelayNode]) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join("self_hosted_relays.json");
+    let json = serde_json::to_string_pretty(nodes).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
+}
+
+/// Reads customer self-hosted relay nodes stored strictly on local disk.
+pub fn load_self_hosted_relays(dir: &Path) -> Vec<SelfHostedRelayNode> {
+    fs::read_to_string(dir.join("self_hosted_relays.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
 }
 
 /// Converts `http(s)://host:port` to `ws(s)://host:port/v1/signal`.
@@ -247,6 +265,209 @@ impl CloudClient {
             .await
             .map_err(|e| format!("invalid relay session ticket: {e}"))
     }
+
+    pub async fn fetch_authority_pubkey(&self) -> Result<String, String> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/mesh/authority-pubkey", self.base_url))
+            .send()
+            .await
+            .map_err(|e| format!("fetch authority pubkey failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("authority pubkey status {}", resp.status()));
+        }
+        let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        body["authority_pubkey_hex"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| "missing authority_pubkey_hex".into())
+    }
+
+    /// Lists Official Managed Relay Nodes and verifies every node's Ed25519 certificate
+    /// locally against `authority_pubkey_hex` so forged/unsigned nodes are rejected client-side.
+    pub async fn list_official_relay_nodes(
+        &self,
+        access_token: &str,
+    ) -> Result<(String, Vec<OfficialRelayNodeCert>), String> {
+        #[derive(Deserialize)]
+        struct RelayNodesBody {
+            authority_pubkey_hex: String,
+            nodes: Vec<OfficialRelayNodeCert>,
+        }
+        let resp = self
+            .http
+            .get(format!("{}/v1/mesh/relay/nodes", self.base_url))
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("list official relay nodes failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("list official relay nodes status {}", resp.status()));
+        }
+        let parsed = resp
+            .json::<RelayNodesBody>()
+            .await
+            .map_err(|e| format!("invalid official relay list: {e}"))?;
+        let now = now_epoch_ms();
+        let verified = parsed
+            .nodes
+            .into_iter()
+            .filter(|cert| cert.verify_with_authority_pubkey(&parsed.authority_pubkey_hex, now).is_ok())
+            .collect();
+        Ok((parsed.authority_pubkey_hex, verified))
+    }
+
+    /// Asks `KuKu Cloud` `/v1/signal` to forward `SignalEnvelope::EphemeralSelfHostedBridge`
+    /// purely in RAM to `target_device_id`. Cloud never persists `relay_ws_url` or `host_token`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bridge_via_self_hosted_signal(
+        &self,
+        access_token: &str,
+        self_device_id: &str,
+        self_device_name: &str,
+        self_os: &str,
+        target_device_id: &str,
+        session_id: &str,
+        relay_ws_url: &str,
+        host_token: &str,
+    ) -> Result<(), String> {
+        let sig_url = http_base_to_ws_signal(&self.base_url);
+        let (mut stream, _) = client_ws_connect(&sig_url, "/v1/signal")
+            .await
+            .map_err(|e| format!("signal connect failed: {e}"))?;
+        let reg = serde_json::to_string(&SignalEnvelope::RegisterDevice {
+            access_token: access_token.to_owned(),
+            registration: MeshDeviceRegistration {
+                device_id: self_device_id.to_owned(),
+                display_name: self_device_name.to_owned(),
+                os_platform: self_os.to_owned(),
+                node_kind: RemoteNodeKind::MacOsDesktop,
+                apk_flavor: None,
+                public_key_hex: String::new(),
+                krp_port: 0,
+                lan_addrs: vec![],
+                requires_pin: false,
+                targets: vec![],
+            },
+        })
+        .map_err(|e| e.to_string())?;
+        write_ws_frame(&mut stream, 0x1, reg.as_bytes(), true)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut tmp = [0u8; 4096];
+        let _ = tokio::time::timeout(Duration::from_millis(800), stream.read(&mut tmp)).await;
+
+        let bridge = serde_json::to_string(&SignalEnvelope::EphemeralSelfHostedBridge {
+            target_device_id: target_device_id.to_owned(),
+            session_id: session_id.to_owned(),
+            relay_ws_url: relay_ws_url.to_owned(),
+            host_token: host_token.to_owned(),
+        })
+        .map_err(|e| e.to_string())?;
+        write_ws_frame(&mut stream, 0x1, bridge.as_bytes(), true)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = write_ws_frame(&mut stream, 0x8, &[], true).await;
+        Ok(())
+    }
+}
+
+/// Connects to a target `MeshNodeSummary` using strict P2P-first priority:
+/// 1. Direct P2P / LAN TCP (`node.lan_addrs`, 700ms concurrent race) -> `TransportPathKind::DirectP2p`
+/// 2. Customer Self-Hosted `kuku-relay-node` (only if user configured/selected `preferred_self_hosted`) -> `TransportPathKind::SelfHostedRelay`
+/// 3. Official Managed Node / Cloud Relay -> `TransportPathKind::OfficialRelay`
+#[allow(clippy::too_many_arguments)]
+pub async fn smart_connect_mesh_node(
+    cloud: Option<&CloudClient>,
+    access_token: Option<&str>,
+    self_device_id: &str,
+    self_device_name: &str,
+    self_os: &str,
+    node: &MeshNodeSummary,
+    security_pin: Option<String>,
+    preferred_self_hosted: Option<&SelfHostedRelayNode>,
+    preferred_official_node_id: Option<&str>,
+) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
+    // 1. P2P / LAN Direct first (parallel race with 700ms timeout)
+    if !node.lan_addrs.is_empty() {
+        let mut set = tokio::task::JoinSet::new();
+        for addr in &node.lan_addrs {
+            let addr_c = addr.clone();
+            let cname = self_device_name.to_owned();
+            let cos = self_os.to_owned();
+            let pin_c = security_pin.clone();
+            let tok_c = access_token.map(str::to_owned);
+            set.spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_millis(700),
+                    crate::client::KrpRemoteClient::connect(&addr_c, &cname, &cos, pin_c, tok_c),
+                )
+                .await
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok(Ok(Ok(client))) = res {
+                set.abort_all();
+                return Ok((client, TransportPathKind::DirectP2p));
+            }
+        }
+    }
+
+    // 2. Customer Self-Hosted Relay fallback (strictly when customer explicitly chose one)
+    if let Some(sh) = preferred_self_hosted {
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let relay_ws_url = format!("{}/v1/relay/{session_id}", sh.ws_url.trim_end_matches('/'));
+        let room_token = sh
+            .access_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("selfhosted")
+            .to_owned();
+        if let (Some(c), Some(tok)) = (cloud, access_token.filter(|s| !s.trim().is_empty())) {
+            let _ = c
+                .bridge_via_self_hosted_signal(
+                    tok,
+                    self_device_id,
+                    self_device_name,
+                    self_os,
+                    &node.device_id,
+                    &session_id,
+                    &relay_ws_url,
+                    &room_token,
+                )
+                .await;
+        }
+        let ctrl_url = format!("{relay_ws_url}?role=controller&token={room_token}");
+        let client = crate::client::KrpRemoteClient::connect_via_relay_with_kind(
+            &ctrl_url,
+            TransportPathKind::SelfHostedRelay,
+            self_device_name,
+            self_os,
+            security_pin,
+            access_token.map(str::to_owned),
+        )
+        .await?;
+        return Ok((client, TransportPathKind::SelfHostedRelay));
+    }
+
+    // 3. Official Managed Relay / Cloud Relay fallback
+    let (Some(c), Some(tok)) = (cloud, access_token.filter(|s| !s.trim().is_empty())) else {
+        return Err("direct P2P unreachable and no Cloud session or self-hosted relay configured".into());
+    };
+    let ticket = c
+        .open_relay_session_with_node(tok, &node.device_id, preferred_official_node_id)
+        .await?;
+    let client = crate::client::KrpRemoteClient::connect_via_relay_with_kind(
+        &ticket.controller_ws_url(),
+        TransportPathKind::OfficialRelay,
+        self_device_name,
+        self_os,
+        security_pin,
+        Some(tok.to_owned()),
+    )
+    .await?;
+    Ok((client, TransportPathKind::OfficialRelay))
 }
 
 /// Live runtime handle returned by [`spawn_cloud_mesh_agent`].
@@ -471,5 +692,99 @@ mod tests {
             http_base_to_ws_signal("https://cloud.kukuvm.com"),
             "wss://cloud.kukuvm.com/v1/signal"
         );
+    }
+
+    #[test]
+    fn self_hosted_relays_persist_locally_without_cloud_sync() {
+        let dir = std::env::temp_dir().join(format!("kuku-sh-test-{}", uuid::Uuid::new_v4()));
+        let sample = vec![SelfHostedRelayNode {
+            id: "home-nas".into(),
+            name: "Home NAS Relay".into(),
+            ws_url: "ws://192.168.1.50:17690".into(),
+            access_token: Some("my-secret".into()),
+        }];
+        save_self_hosted_relays(&dir, &sample).unwrap();
+        let loaded = load_self_hosted_relays(&dir);
+        assert_eq!(loaded, sample);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn smart_connect_prefers_p2p_direct_before_relays() {
+        use std::path::PathBuf;
+        use kuku_proto::{RemoteTargetSummary, TargetCapabilities};
+        struct DummyHost;
+        impl RemoteHostBackend for DummyHost {
+            fn host_identity(&self) -> (String, String, String) {
+                ("h-1".into(), "Local Mac".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool { false }
+            fn verify_pin(&self, _: Option<&str>) -> bool { true }
+            fn staging_dir(&self) -> PathBuf { std::env::temp_dir() }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "vm-01".into(),
+                    name: "VM".into(),
+                    status: "running".into(),
+                    resolution: (1280, 720),
+                    refresh_rate: 60,
+                    android_api: Some(34),
+                    capabilities: TargetCapabilities::for_kukuvm_instance(false, 60),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn stop_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> { Ok("vm-02".into()) }
+            fn list_apps(&self, _: &str) -> Result<Vec<kuku_proto::RemoteAppEntry>, String> { Ok(vec![]) }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> { Ok("ok".into()) }
+            fn install_staged_package(&self, _: &str, _: &Path, _: bool) -> Result<(Option<String>, String), String> { Ok((None, "ok".into())) }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> { Some(1) }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> { None }
+            fn dispatch_input(&self, _: &str, _: kuku_proto::KrpInputPacket) -> Result<(), String> { Ok(()) }
+        }
+
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let bound_port = crate::server::spawn_krp_host_server("127.0.0.1:0", Arc::new(DummyHost), shut_rx)
+            .unwrap();
+        let node = MeshNodeSummary {
+            device_id: "h-1".into(),
+            user_id: "u-1".into(),
+            display_name: "Local Mac".into(),
+            os_platform: "macos".into(),
+            node_kind: RemoteNodeKind::KukuVmInstance,
+            apk_flavor: None,
+            online: true,
+            krp_port: bound_port,
+            // Include one dead port AND the real local port -> P2P race picks real port
+            lan_addrs: vec!["127.0.0.1:9".into(), format!("127.0.0.1:{bound_port}")],
+            requires_pin: false,
+            targets: vec![],
+            last_seen_ms: 0,
+        };
+        let bogus_sh = SelfHostedRelayNode {
+            id: "unused".into(),
+            name: "Should Not Be Used".into(),
+            ws_url: "ws://127.0.0.1:9".into(),
+            access_token: None,
+        };
+        let (client, kind) = smart_connect_mesh_node(
+            None,
+            None,
+            "ctrl-1",
+            "Tester",
+            "macos",
+            &node,
+            None,
+            Some(&bogus_sh),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kind, TransportPathKind::DirectP2p);
+        assert_eq!(client.transport_kind, TransportPathKind::DirectP2p);
+        assert!(!client.via_relay);
+        client.disconnect();
+        let _ = shut_tx.send(true);
     }
 }

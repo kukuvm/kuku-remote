@@ -123,3 +123,20 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
     out.sort_by(|a, b| a.beacon.host_name.cmp(&b.beacon.host_name));
     out
 }
+
+/// Detects the machine's primary non-loopback LAN IPv4 address formatted as `"{ip}:{krp_port}"`
+/// without transmitting any packet (`std::net::UdpSocket::connect` only selects route).
+pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
+    let mut addrs = Vec::new();
+    if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+        if sock.connect("8.8.8.8:80").is_ok() {
+            if let Ok(local) = sock.local_addr() {
+                let ip = local.ip();
+                if !ip.is_unspecified() && !ip.is_loopback() {
+                    addrs.push(format!("{ip}:{krp_port}"));
+                }
+            }
+        }
+    }
+    addrs
+}

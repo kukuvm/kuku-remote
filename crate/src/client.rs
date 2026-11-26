@@ -18,8 +18,8 @@ use kuku_apk::sha256_hex;
 use kuku_core::TouchSlotCommand;
 use kuku_proto::{
     APK_UPLOAD_CHUNK_BYTES, EntitlementPolicy, KrpInputPacket, KrpRpcMessage, KrpRpcRequest,
-    NavActionCode, OP_VIDEO_FRAME, RemoteAppEntry, RemoteTargetSummary, VideoFrameCodec,
-    VideoFrameHeader,
+    NavActionCode, OP_VIDEO_FRAME, RemoteAppEntry, RemoteTargetSummary, TransportPathKind,
+    VideoFrameCodec, VideoFrameHeader,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot};
@@ -86,6 +86,7 @@ enum OutboundItem {
 pub struct KrpRemoteClient {
     pub addr: String,
     pub via_relay: bool,
+    pub transport_kind: TransportPathKind,
     pub host_id: String,
     pub host_name: String,
     pub host_platform: String,
@@ -105,13 +106,40 @@ impl KrpRemoteClient {
         security_pin: Option<String>,
         account_token: Option<String>,
     ) -> Result<Arc<Self>, String> {
-        Self::connect_internal(addr, false, client_name, client_platform, security_pin, account_token)
-            .await
+        Self::connect_internal(
+            addr,
+            false,
+            TransportPathKind::DirectP2p,
+            client_name,
+            client_platform,
+            security_pin,
+            account_token,
+        )
+        .await
     }
 
-    /// Connects through a `KuKu Cloud` relay ticket WebSocket URL (`ws://host:port/v1/relay/{id}?role=controller&token=...`).
+    /// Connects through a `KuKu Cloud` or self-hosted relay WebSocket URL (`ws://host:port/v1/relay/{id}?role=controller&token=...`).
     pub async fn connect_via_relay(
         relay_ws_url: &str,
+        client_name: &str,
+        client_platform: &str,
+        security_pin: Option<String>,
+        account_token: Option<String>,
+    ) -> Result<Arc<Self>, String> {
+        Self::connect_via_relay_with_kind(
+            relay_ws_url,
+            TransportPathKind::OfficialRelay,
+            client_name,
+            client_platform,
+            security_pin,
+            account_token,
+        )
+        .await
+    }
+
+    pub async fn connect_via_relay_with_kind(
+        relay_ws_url: &str,
+        transport_kind: TransportPathKind,
         client_name: &str,
         client_platform: &str,
         security_pin: Option<String>,
@@ -120,6 +148,7 @@ impl KrpRemoteClient {
         Self::connect_internal(
             relay_ws_url,
             true,
+            transport_kind,
             client_name,
             client_platform,
             security_pin,
@@ -131,6 +160,7 @@ impl KrpRemoteClient {
     async fn connect_internal(
         endpoint: &str,
         via_relay: bool,
+        transport_kind: TransportPathKind,
         client_name: &str,
         client_platform: &str,
         security_pin: Option<String>,
@@ -214,6 +244,7 @@ impl KrpRemoteClient {
         let client = Arc::new(Self {
             addr: endpoint.to_owned(),
             via_relay,
+            transport_kind,
             host_id,
             host_name,
             host_platform,

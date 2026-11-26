@@ -17,10 +17,12 @@ pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_sh
 pub use client::{DecodedRemoteFrame, KrpRemoteClient, LatestRemoteFrameStore};
 pub use cloud::{
     CloudClient, CloudMeshHandle, PersistedCloudSession, RelayRateLimiter, clear_cloud_session,
-    http_base_to_ws_signal, load_cloud_session, now_epoch_ms, save_cloud_session,
-    spawn_cloud_mesh_agent,
+    http_base_to_ws_signal, load_cloud_session, load_self_hosted_relays, now_epoch_ms,
+    save_cloud_session, save_self_hosted_relays, smart_connect_mesh_node, spawn_cloud_mesh_agent,
 };
-pub use discovery::{DiscoveredPeer, scan_lan_peers, spawn_lan_discovery_responder};
+pub use discovery::{
+    DiscoveredPeer, detect_local_lan_ips, scan_lan_peers, spawn_lan_discovery_responder,
+};
 pub use server::{
     RemoteHostBackend, compress_rgba_fast, connect_host_to_relay_ws, spawn_krp_host_server,
 };
