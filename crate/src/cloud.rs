@@ -446,6 +446,7 @@ impl CloudClient {
                 public_key_hex: String::new(),
                 krp_port: 0,
                 lan_addrs: vec![],
+                wan_addrs: vec![],
                 requires_pin: false,
                 targets: vec![],
             },
@@ -470,16 +471,131 @@ impl CloudClient {
         let _ = write_ws_frame(&mut stream, 0x8, &[], true).await;
         Ok(())
     }
+
+    /// Sends a RustDesk `hbbs`-inspired `PunchHoleRequest` to retrieve host LAN + WAN addresses
+    /// for same-account direct P2P traversal before falling back to Relay.
+    pub async fn request_punch_hole_addrs(
+        &self,
+        access_token: &str,
+        self_device_id: &str,
+        self_device_name: &str,
+        self_os: &str,
+        target_device_id: &str,
+        controller_addrs: Vec<String>,
+    ) -> Result<Vec<String>, String> {
+        let sig_url = http_base_to_ws_signal(&self.base_url);
+        let (mut stream, mut rx_buf) = client_ws_connect(&sig_url, "/v1/signal")
+            .await
+            .map_err(|e| format!("signal connect failed: {e}"))?;
+        let reg = serde_json::to_string(&SignalEnvelope::RegisterDevice {
+            access_token: access_token.to_owned(),
+            registration: MeshDeviceRegistration {
+                device_id: self_device_id.to_owned(),
+                display_name: self_device_name.to_owned(),
+                os_platform: self_os.to_owned(),
+                node_kind: RemoteNodeKind::MacOsDesktop,
+                apk_flavor: None,
+                public_key_hex: String::new(),
+                krp_port: 0,
+                lan_addrs: vec![],
+                wan_addrs: vec![],
+                requires_pin: false,
+                targets: vec![],
+            },
+        })
+        .map_err(|e| e.to_string())?;
+        write_ws_frame(&mut stream, 0x1, reg.as_bytes(), true)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let punch = serde_json::to_string(&SignalEnvelope::PunchHoleRequest {
+            target_device_id: target_device_id.to_owned(),
+            session_id: uuid::Uuid::new_v4().to_string(),
+            controller_addrs,
+        })
+        .map_err(|e| e.to_string())?;
+        write_ws_frame(&mut stream, 0x1, punch.as_bytes(), true)
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let mut chunk = [0u8; 4096];
+        let res = tokio::time::timeout(Duration::from_millis(600), async {
+            loop {
+                while let Some(frame) = try_pop_ws_frame(&mut rx_buf).map_err(|e| e.to_string())? {
+                    if let WsFrame::Text(t) = frame {
+                        if let Ok(env) = serde_json::from_str::<SignalEnvelope>(&t) {
+                            match env {
+                                SignalEnvelope::PunchHoleReady { host_addrs, .. } => {
+                                    return Ok::<Vec<String>, String>(host_addrs);
+                                }
+                                SignalEnvelope::Error { message, .. } => {
+                                    return Err(message);
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Ok(Vec::new());
+                }
+                rx_buf.extend_from_slice(&chunk[..n]);
+            }
+        })
+        .await
+        .unwrap_or_else(|_| Ok(Vec::new()));
+        let _ = write_ws_frame(&mut stream, 0x8, &[], true).await;
+        res
+    }
 }
 
-/// Connects to a target `MeshNodeSummary` using strict P2P-first priority:
-/// 1. Direct P2P / LAN TCP (`node.lan_addrs`, 700ms concurrent race) -> `TransportPathKind::DirectP2p`
-/// 2. Customer Self-Hosted `kuku-relay-node` (only if user configured/selected `preferred_self_hosted`) -> `TransportPathKind::SelfHostedRelay`
-/// 3. Official Managed Node / Cloud Relay -> `TransportPathKind::OfficialRelay`
+async fn verify_self_hosted_pubkey_if_pinned(sh: &SelfHostedRelayNode) -> Result<(), String> {
+    let Some(ref expected) = sh.server_pubkey_hex else {
+        return Ok(());
+    };
+    let clean_expected = expected.trim().to_ascii_lowercase();
+    if clean_expected.is_empty() {
+        return Ok(());
+    }
+    let http_base = sh
+        .ws_url
+        .trim()
+        .trim_end_matches('/')
+        .replacen("wss://", "https://", 1)
+        .replacen("ws://", "http://", 1);
+    let resp = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(|e| e.to_string())?
+        .get(format!("{http_base}/v1/rendezvous/whoami"))
+        .send()
+        .await
+        .map_err(|e| format!("self-hosted relay pubkey check failed: {e}"))?;
+    let body: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let got = body["node_pubkey_hex"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if got != clean_expected {
+        return Err(format!(
+            "self-hosted relay public key mismatch (expected {clean_expected}, got {got})"
+        ));
+    }
+    Ok(())
+}
+
+/// Connects to a target `MeshNodeSummary` using strict same-account isolation & RustDesk-style P2P priority:
+/// 0. Rejects cross-account targets (`self_user_id != Some(node.user_id)`).
+/// 1. Concurrent P2P / LAN + WAN Hole-Punch direct TCP race (750ms) -> `TransportPathKind::DirectP2p` (`0 B` relay).
+/// 2. Customer Self-Hosted `kuku-relay-node` (optional Ed25519 keypin verified) -> `TransportPathKind::SelfHostedRelay`.
+/// 3. Official Managed Node / Cloud Relay -> `TransportPathKind::OfficialRelay`.
 #[allow(clippy::too_many_arguments)]
 pub async fn smart_connect_mesh_node(
     cloud: Option<&CloudClient>,
     access_token: Option<&str>,
+    self_user_id: Option<&str>,
     self_device_id: &str,
     self_device_name: &str,
     self_os: &str,
@@ -488,19 +604,58 @@ pub async fn smart_connect_mesh_node(
     preferred_self_hosted: Option<&SelfHostedRelayNode>,
     preferred_official_node_id: Option<&str>,
 ) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
-    // 1. P2P / LAN Direct first (parallel race with 700ms timeout)
-    if !node.lan_addrs.is_empty() {
+    if let Some(caller_uid) = self_user_id {
+        if !node.user_id.is_empty() && caller_uid != node.user_id {
+            return Err(
+                "cross-account control is disabled: target device belongs to another KuKu account"
+                    .into(),
+            );
+        }
+    }
+
+    // 1. Collect all LAN + WAN + PunchHole direct candidates cleanly
+    let mut direct_addrs: Vec<String> = Vec::new();
+    for a in node.lan_addrs.iter().chain(node.wan_addrs.iter()) {
+        if !a.is_empty() && !a.ends_with(":0") && !direct_addrs.contains(a) {
+            direct_addrs.push(a.clone());
+        }
+    }
+    if direct_addrs.is_empty() || !node.wan_addrs.is_empty() {
+        if let (Some(c), Some(tok)) = (cloud, access_token.filter(|s| !s.trim().is_empty())) {
+            if let Ok(extra) = c
+                .request_punch_hole_addrs(
+                    tok,
+                    self_device_id,
+                    self_device_name,
+                    self_os,
+                    &node.device_id,
+                    Vec::new(),
+                )
+                .await
+            {
+                for a in extra {
+                    if !a.is_empty() && !a.ends_with(":0") && !direct_addrs.contains(&a) {
+                        direct_addrs.push(a);
+                    }
+                }
+            }
+        }
+    }
+
+    if !direct_addrs.is_empty() {
         let mut set = tokio::task::JoinSet::new();
-        for addr in &node.lan_addrs {
-            let addr_c = addr.clone();
+        for addr in direct_addrs {
             let cname = self_device_name.to_owned();
             let cos = self_os.to_owned();
             let pin_c = security_pin.clone();
             let tok_c = access_token.map(str::to_owned);
+            let uid_c = self_user_id.map(str::to_owned);
             set.spawn(async move {
                 tokio::time::timeout(
-                    Duration::from_millis(700),
-                    crate::client::KrpRemoteClient::connect(&addr_c, &cname, &cos, pin_c, tok_c),
+                    Duration::from_millis(750),
+                    crate::client::KrpRemoteClient::connect_with_account(
+                        &addr, &cname, &cos, pin_c, tok_c, uid_c,
+                    ),
                 )
                 .await
             });
@@ -513,8 +668,9 @@ pub async fn smart_connect_mesh_node(
         }
     }
 
-    // 2. Customer Self-Hosted Relay fallback (strictly when customer explicitly chose one)
+    // 2. Customer Self-Hosted Relay fallback (optional RustDesk pubkey pinning)
     if let Some(sh) = preferred_self_hosted {
+        verify_self_hosted_pubkey_if_pinned(sh).await?;
         let session_id = uuid::Uuid::new_v4().to_string();
         let relay_ws_url = format!("{}/v1/relay/{session_id}", sh.ws_url.trim_end_matches('/'));
         let room_token = sh
@@ -539,13 +695,14 @@ pub async fn smart_connect_mesh_node(
                 .await;
         }
         let ctrl_url = format!("{relay_ws_url}?role=controller&token={room_token}");
-        let client = crate::client::KrpRemoteClient::connect_via_relay_with_kind(
+        let client = crate::client::KrpRemoteClient::connect_via_relay_with_account(
             &ctrl_url,
             TransportPathKind::SelfHostedRelay,
             self_device_name,
             self_os,
             security_pin,
             access_token.map(str::to_owned),
+            self_user_id.map(str::to_owned),
         )
         .await?;
         return Ok((client, TransportPathKind::SelfHostedRelay));
@@ -558,13 +715,14 @@ pub async fn smart_connect_mesh_node(
     let ticket = c
         .open_relay_session_with_node(tok, &node.device_id, preferred_official_node_id)
         .await?;
-    let client = crate::client::KrpRemoteClient::connect_via_relay_with_kind(
+    let client = crate::client::KrpRemoteClient::connect_via_relay_with_account(
         &ticket.controller_ws_url(),
         TransportPathKind::OfficialRelay,
         self_device_name,
         self_os,
         security_pin,
         Some(tok.to_owned()),
+        self_user_id.map(str::to_owned),
     )
     .await?;
     Ok((client, TransportPathKind::OfficialRelay))
@@ -802,6 +960,7 @@ mod tests {
             name: "Home NAS Relay".into(),
             ws_url: "ws://192.168.1.50:17690".into(),
             access_token: Some("my-secret".into()),
+            server_pubkey_hex: None,
         }];
         save_self_hosted_relays(&dir, &sample).unwrap();
         let loaded = load_self_hosted_relays(&dir);
@@ -831,6 +990,7 @@ mod tests {
         use kuku_proto::{RemoteTargetSummary, TargetCapabilities};
         struct DummyHost {
             packets: Arc<Mutex<Vec<kuku_proto::KrpInputPacket>>>,
+            owner_uid: Option<String>,
         }
         impl RemoteHostBackend for DummyHost {
             fn host_identity(&self) -> (String, String, String) {
@@ -838,6 +998,7 @@ mod tests {
             }
             fn requires_pin(&self) -> bool { false }
             fn verify_pin(&self, _: Option<&str>) -> bool { true }
+            fn bound_account_user_id(&self) -> Option<String> { self.owner_uid.clone() }
             fn staging_dir(&self) -> PathBuf { std::env::temp_dir() }
             fn list_targets(&self) -> Vec<RemoteTargetSummary> {
                 vec![RemoteTargetSummary {
@@ -869,7 +1030,10 @@ mod tests {
         let (shut_tx, shut_rx) = watch::channel(false);
         let bound_port = crate::server::spawn_krp_host_server(
             "127.0.0.1:0",
-            Arc::new(DummyHost { packets: Arc::clone(&pkts) }),
+            Arc::new(DummyHost {
+                packets: Arc::clone(&pkts),
+                owner_uid: Some("u-1".into()),
+            }),
             shut_rx,
         )
         .unwrap();
@@ -884,6 +1048,7 @@ mod tests {
             krp_port: bound_port,
             // Include one dead port AND the real local port -> P2P race picks real port
             lan_addrs: vec!["127.0.0.1:9".into(), format!("127.0.0.1:{bound_port}")],
+            wan_addrs: vec![],
             requires_pin: false,
             targets: vec![],
             last_seen_ms: 0,
@@ -893,10 +1058,45 @@ mod tests {
             name: "Should Not Be Used".into(),
             ws_url: "ws://127.0.0.1:9".into(),
             access_token: None,
+            server_pubkey_hex: None,
         };
+        // Cross-account caller u-attacker MUST be rejected!
+        let cross_err = smart_connect_mesh_node(
+            None,
+            None,
+            Some("u-attacker"),
+            "ctrl-bad",
+            "Tester",
+            "macos",
+            &node,
+            None,
+            Some(&bogus_sh),
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(cross_err.contains("cross-account"));
+
+        // Direct TCP handshake from mismatched account MUST also be rejected on host!
+        let direct_cross_err = crate::client::KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{bound_port}"),
+            "Attacker",
+            "macos",
+            None,
+            None,
+            Some("u-attacker".into()),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(direct_cross_err.contains("cross-account"));
+
+        // Matching owner u-1 succeeds via Direct P2P!
         let (client, kind) = smart_connect_mesh_node(
             None,
             None,
+            Some("u-1"),
             "ctrl-1",
             "Tester",
             "macos",
