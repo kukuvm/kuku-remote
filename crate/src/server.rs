@@ -63,6 +63,12 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn set_blackout_keepawake(&self, _target_id: &str, _enabled: bool) -> Result<(), String> {
         Ok(())
     }
+    fn get_clipboard(&self, _target_id: &str) -> Result<String, String> {
+        Ok(String::new())
+    }
+    fn set_clipboard(&self, _target_id: &str, _text: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn latest_frame_seq(&self, target_id: &str) -> Option<u32>;
     /// Returns `(width, height, seq, rotation_deg, shared_rgba)` only when a new frame is due.
     fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)>;
@@ -685,6 +691,25 @@ async fn handle_rpc_text(
                 }],
                 Err(e) => vec![KrpRpcMessage::Error {
                     code: "blackout_failed".into(),
+                    message: e,
+                }],
+            }
+        }
+        KrpRpcRequest::GetClipboard { target_id } => match backend.get_clipboard(&target_id) {
+            Ok(text) => vec![KrpRpcMessage::ClipboardData { target_id, text }],
+            Err(e) => vec![KrpRpcMessage::Error {
+                code: "clipboard_get_failed".into(),
+                message: e,
+            }],
+        },
+        KrpRpcRequest::SetClipboard { target_id, text } => {
+            match backend.set_clipboard(&target_id, &text) {
+                Ok(()) => vec![KrpRpcMessage::ActionOk {
+                    action: "set_clipboard".into(),
+                    detail: format!("len={}", text.len()),
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "clipboard_set_failed".into(),
                     message: e,
                 }],
             }

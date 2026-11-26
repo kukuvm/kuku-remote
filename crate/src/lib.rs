@@ -78,6 +78,7 @@ mod tests {
         received_touches: Arc<Mutex<Vec<TouchSlotCommand>>>,
         received_navs: Arc<Mutex<Vec<NavActionCode>>>,
         installed_packages: Arc<Mutex<Vec<String>>>,
+        clipboard: Arc<Mutex<String>>,
         frame_rgba: Arc<Vec<u8>>,
     }
 
@@ -171,6 +172,15 @@ mod tests {
             Some((4, 2, 7, 0, Arc::clone(&self.frame_rgba)))
         }
 
+        fn set_clipboard(&self, _target_id: &str, text: &str) -> Result<(), String> {
+            *self.clipboard.lock().unwrap() = text.to_owned();
+            Ok(())
+        }
+
+        fn get_clipboard(&self, _target_id: &str) -> Result<String, String> {
+            Ok(self.clipboard.lock().unwrap().clone())
+        }
+
         fn dispatch_input(&self, _target_id: &str, packet: KrpInputPacket) -> Result<(), String> {
             match packet {
                 KrpInputPacket::Multitouch { slots, .. } => {
@@ -201,6 +211,7 @@ mod tests {
             received_touches: Arc::clone(&touches),
             received_navs: Arc::clone(&navs),
             installed_packages: Arc::clone(&installed),
+            clipboard: Arc::new(Mutex::new(String::new())),
             frame_rgba: Arc::new(sample_rgba.clone()),
         });
 
@@ -267,6 +278,14 @@ mod tests {
         )
         .unwrap();
         client.send_nav_action(NavActionCode::Home).unwrap();
+        client
+            .set_clipboard("primary", "KuKuSyncClip-2026")
+            .await
+            .unwrap();
+        assert_eq!(
+            client.get_clipboard("primary").await.unwrap(),
+            "KuKuSyncClip-2026"
+        );
 
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert_eq!(touches.lock().unwrap().len(), 2);
@@ -342,6 +361,7 @@ mod tests {
             received_touches: Arc::new(Mutex::new(Vec::new())),
             received_navs: Arc::new(Mutex::new(Vec::new())),
             installed_packages: Arc::new(Mutex::new(Vec::new())),
+            clipboard: Arc::new(Mutex::new(String::new())),
             frame_rgba: Arc::new(vec![0u8; 32]),
         });
         let (shutdown_tx, shutdown_rx) = watch::channel(false);

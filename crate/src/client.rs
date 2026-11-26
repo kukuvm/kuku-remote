@@ -581,6 +581,53 @@ impl KrpRemoteClient {
             .send(OutboundItem::Binary(encoded))
             .map_err(|_| "remote connection closed".to_owned())
     }
+
+    pub async fn get_clipboard(&self, target_id: &str) -> Result<String, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::GetClipboard {
+                    target_id: target_id.to_owned(),
+                },
+                5,
+            )
+            .await?
+        {
+            KrpRpcMessage::ClipboardData { text, .. } => Ok(text),
+            other => Err(format!("unexpected GetClipboard reply: {other:?}")),
+        }
+    }
+
+    pub async fn set_clipboard(&self, target_id: &str, text: &str) -> Result<(), String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::SetClipboard {
+                    target_id: target_id.to_owned(),
+                    text: text.to_owned(),
+                },
+                5,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { .. } => Ok(()),
+            other => Err(format!("unexpected SetClipboard reply: {other:?}")),
+        }
+    }
+
+    pub async fn set_blackout_keepawake(&self, target_id: &str, enabled: bool) -> Result<(), String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::SetBlackoutKeepAwake {
+                    target_id: target_id.to_owned(),
+                    enabled,
+                },
+                5,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { .. } => Ok(()),
+            other => Err(format!("unexpected SetBlackoutKeepAwake reply: {other:?}")),
+        }
+    }
 }
 
 fn decode_video_packet(packet: &[u8]) -> Option<DecodedRemoteFrame> {
