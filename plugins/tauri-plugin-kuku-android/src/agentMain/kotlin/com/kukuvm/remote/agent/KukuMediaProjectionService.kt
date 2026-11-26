@@ -84,7 +84,7 @@ class KukuMediaProjectionService : Service() {
     ) {
         stopCaptureInternal()
         val manager = getSystemService(MediaProjectionManager::class.java) ?: return
-        val mediaProjection = manager.getMediaProjection(resultCode, dataIntent)
+        val mediaProjection = manager.getMediaProjection(resultCode, dataIntent) ?: return
         val thread = HandlerThread("kuku-media-projection").apply { start() }
         val handler = Handler(thread.looper)
 
