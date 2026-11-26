@@ -310,7 +310,6 @@ pub fn spawn_cloud_mesh_agent(
                         continue;
                     }
                 }
-                connected_task.store(true, std::sync::atomic::Ordering::SeqCst);
 
                 let mut chunk = [0u8; 8192];
                 let mut hb_interval = tokio::time::interval(Duration::from_secs(10));
@@ -330,6 +329,7 @@ pub fn spawn_cloud_mesh_agent(
                                 if let Ok(env) = serde_json::from_str::<SignalEnvelope>(&txt) {
                                     match env {
                                         SignalEnvelope::Registered { policy: p, nodes: n, .. } => {
+                                            connected_task.store(true, std::sync::atomic::Ordering::SeqCst);
                                             if let Ok(mut pg) = policy_task.write() {
                                                 *pg = p;
                                             }
