@@ -88,6 +88,7 @@ pub struct KrpRemoteClient {
     pub addr: String,
     pub via_relay: bool,
     pub transport_kind: TransportPathKind,
+    pub handshake_rtt_ms: u32,
     pub host_id: String,
     pub host_name: String,
     pub host_platform: String,
@@ -224,6 +225,7 @@ impl KrpRemoteClient {
             account_token,
             account_user_id,
         };
+        let t_hello = std::time::Instant::now();
         let hello_json = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
         write_ws_frame(&mut writer, 0x1, hello_json.as_bytes(), true)
             .await
@@ -249,6 +251,7 @@ impl KrpRemoteClient {
         })
         .await
         .map_err(|_| "KRP handshake timed out".to_owned())??;
+        let handshake_rtt_ms = t_hello.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
         let (host_id, host_name, host_platform, policy, targets) = match welcome_msg {
             KrpRpcMessage::Welcome {
@@ -292,6 +295,7 @@ impl KrpRemoteClient {
             addr: endpoint.to_owned(),
             via_relay,
             transport_kind,
+            handshake_rtt_ms,
             host_id,
             host_name,
             host_platform,

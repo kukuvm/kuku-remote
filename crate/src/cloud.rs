@@ -863,6 +863,26 @@ pub fn spawn_cloud_mesh_agent(
                                                 });
                                             }
                                         }
+                                        SignalEnvelope::PunchHoleOffer { peer_addrs, .. } => {
+                                            // RustDesk `hbbs`-style host NAT pinhole opening probe
+                                            for addr_str in peer_addrs {
+                                                if let Ok(sock_addr) = addr_str.parse::<std::net::SocketAddr>() {
+                                                    if sock_addr.port() == 0 {
+                                                        continue;
+                                                    }
+                                                    tokio::spawn(async move {
+                                                        if let Ok(udp) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                                                            let _ = udp.send_to(b"KUKU_PUNCH_V1", sock_addr).await;
+                                                        }
+                                                        let _ = tokio::time::timeout(
+                                                            Duration::from_millis(450),
+                                                            tokio::net::TcpStream::connect(sock_addr),
+                                                        )
+                                                        .await;
+                                                    });
+                                                }
+                                            }
+                                        }
                                         _ => {}
                                     }
                                 }
