@@ -4,6 +4,8 @@
 //   2. `agent`      -> `com.kukuvm.remote.agent` (Lightweight Accessibility + MediaProjection daemon)
 //   3. `full`       -> `com.kukuvm.remote.full`  (Website flagship all-in-one, immune to OEM store hijack)
 
+import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+
 plugins {
     id("com.android.library")
     id("org.jetbrains.kotlin.android")
@@ -11,11 +13,10 @@ plugins {
 
 android {
     namespace = "com.kukuvm.remote.plugin"
-    compileSdk = 35
+    compileSdk = 36
 
     defaultConfig {
         minSdk = 29
-        targetSdk = 35
     }
 
     flavorDimensions += "edition"
@@ -57,12 +58,14 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
+        sourceCompatibility = JavaVersion.VERSION_1_8
+        targetCompatibility = JavaVersion.VERSION_1_8
     }
+}
 
-    kotlinOptions {
-        jvmTarget = "17"
+kotlin {
+    compilerOptions {
+        jvmTarget = JvmTarget.JVM_1_8
     }
 }
 

@@ -30,11 +30,15 @@ use kuku_remote::{
     CloudMeshHandle, KrpRemoteClient, load_cloud_session, now_epoch_ms, spawn_cloud_mesh_agent,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+#[cfg(mobile)]
+use tauri::Emitter;
+use tauri::{AppHandle, Manager};
+#[cfg(not(mobile))]
+use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(not(mobile), any(target_os = "macos", target_os = "ios")))]
 use kuku_proto::percent_decode;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(all(not(mobile), any(target_os = "macos", target_os = "ios")))]
 use tauri::Emitter;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,42 +357,50 @@ pub(crate) fn spawn_standalone_remote_window(
     app: &AppHandle,
     launch: &RemoteAppLaunchUri,
 ) -> Result<(), String> {
-    let clean_pkg: String = launch
-        .package_name
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect();
-    let label = format!("remote-standalone-{}-{}", launch.target, clean_pkg);
-    if let Some(win) = app.get_webview_window(&label) {
-        let _ = win.show();
-        let _ = win.unminimize();
-        let _ = win.set_focus();
+    #[cfg(mobile)]
+    {
+        let _ = app.emit("remote-launch-uri", launch);
         return Ok(());
     }
+    #[cfg(not(mobile))]
+    {
+        let clean_pkg: String = launch
+            .package_name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let label = format!("remote-standalone-{}-{}", launch.target, clean_pkg);
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            return Ok(());
+        }
 
-    let ori = launch.orientation.as_deref().unwrap_or("portrait");
-    let (w, h) = if ori == "landscape" {
-        (1060.0, 630.0)
-    } else {
-        (430.0, 810.0)
-    };
-    let title = launch
-        .title
-        .clone()
-        .unwrap_or_else(|| launch.package_name.clone());
-    let query = format!(
-        "index.html?view=standalone&uri={}",
-        percent_encode(&launch.to_scheme_url())
-    );
+        let ori = launch.orientation.as_deref().unwrap_or("portrait");
+        let (w, h) = if ori == "landscape" {
+            (1060.0, 630.0)
+        } else {
+            (430.0, 810.0)
+        };
+        let title = launch
+            .title
+            .clone()
+            .unwrap_or_else(|| launch.package_name.clone());
+        let query = format!(
+            "index.html?view=standalone&uri={}",
+            percent_encode(&launch.to_scheme_url())
+        );
 
-    WebviewWindowBuilder::new(app, label, WebviewUrl::App(query.into()))
-        .title(title)
-        .inner_size(w, h)
-        .min_inner_size(320.0, 480.0)
-        .resizable(true)
-        .build()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+        WebviewWindowBuilder::new(app, label, WebviewUrl::App(query.into()))
+            .title(title)
+            .inner_size(w, h)
+            .min_inner_size(320.0, 480.0)
+            .resizable(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 
 fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>) {
@@ -431,6 +443,7 @@ pub fn run() {
             }
             if let Some(req) = cli_launch {
                 if req.standalone {
+                    #[cfg(not(mobile))]
                     if let Some(main_win) = app.get_webview_window("main") {
                         let _ = main_win.hide();
                     }
