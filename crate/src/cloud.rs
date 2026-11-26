@@ -217,12 +217,23 @@ impl CloudClient {
         access_token: &str,
         target_device_id: &str,
     ) -> Result<RelaySessionTicket, String> {
+        self.open_relay_session_with_node(access_token, target_device_id, None)
+            .await
+    }
+
+    pub async fn open_relay_session_with_node(
+        &self,
+        access_token: &str,
+        target_device_id: &str,
+        preferred_relay_node_id: Option<&str>,
+    ) -> Result<RelaySessionTicket, String> {
         let resp = self
             .http
             .post(format!("{}/v1/mesh/relay/session", self.base_url))
             .bearer_auth(access_token)
             .json(&RelaySessionRequest {
                 target_device_id: target_device_id.to_owned(),
+                preferred_relay_node_id: preferred_relay_node_id.map(str::to_owned),
             })
             .send()
             .await
@@ -351,17 +362,23 @@ pub fn spawn_cloud_mesh_agent(
                                             relay_ws_url,
                                             host_token,
                                             policy: session_policy,
+                                            is_self_hosted,
                                             ..
                                         } => {
                                             if let Some(ref b) = host_backend {
                                                 let sep = if relay_ws_url.contains('?') { '&' } else { '?' };
                                                 let host_url = format!("{relay_ws_url}{sep}role=host&token={host_token}");
                                                 let backend_clone = Arc::clone(b);
+                                                let effective_policy = if is_self_hosted {
+                                                    None
+                                                } else {
+                                                    Some(session_policy)
+                                                };
                                                 tokio::spawn(async move {
                                                     let _ = connect_host_to_relay_ws(
                                                         &host_url,
                                                         backend_clone,
-                                                        Some(session_policy),
+                                                        effective_policy,
                                                     )
                                                     .await;
                                                 });
