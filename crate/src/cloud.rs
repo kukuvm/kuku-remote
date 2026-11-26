@@ -114,6 +114,106 @@ pub fn load_self_hosted_relays(dir: &Path) -> Vec<SelfHostedRelayNode> {
         .unwrap_or_default()
 }
 
+/// Optional zero-Cloud standby self-hosted relay configuration saved locally on a Host
+/// (`standby_self_hosted.json`). Never transmitted to or managed by `KuKu Cloud`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandbySelfHostedConfig {
+    pub ws_url: String,
+    pub room_id: String,
+    #[serde(default)]
+    pub access_token: Option<String>,
+}
+
+pub fn save_standby_self_hosted(dir: &Path, cfg: &StandbySelfHostedConfig) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let path = dir.join("standby_self_hosted.json");
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| e.to_string())?;
+    fs::write(path, json).map_err(|e| e.to_string())
+}
+
+pub fn load_standby_self_hosted(dir: &Path) -> Option<StandbySelfHostedConfig> {
+    let raw = fs::read_to_string(dir.join("standby_self_hosted.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn clear_standby_self_hosted(dir: &Path) {
+    let _ = fs::remove_file(dir.join("standby_self_hosted.json"));
+}
+
+/// Keeps a host persistently standby on a customer self-hosted `kuku-relay-node` room
+/// without requiring any `KuKu Cloud` account, signaling, or telemetry.
+pub fn spawn_standby_self_hosted_relay(
+    cfg: StandbySelfHostedConfig,
+    backend: Arc<dyn RemoteHostBackend>,
+) -> watch::Sender<bool> {
+    let (shut_tx, mut shut_rx) = watch::channel(false);
+    let clean_ws = cfg.ws_url.trim().trim_end_matches('/').to_owned();
+    let clean_room = cfg.room_id.trim().to_owned();
+    let token = cfg
+        .access_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("selfhosted")
+        .to_owned();
+
+    crate::spawn_detached("kuku-self-hosted-standby", async move {
+        let host_url = format!("{clean_ws}/v1/relay/{clean_room}?role=host&token={token}");
+        loop {
+            if *shut_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                _ = shut_rx.changed() => {
+                    if *shut_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = connect_host_to_relay_ws(&host_url, Arc::clone(&backend), None) => {}
+            }
+            if *shut_rx.borrow() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+        }
+    });
+    shut_tx
+}
+
+/// Directly pairs a controller with a host waiting on a customer's self-hosted relay room
+/// (zero `KuKu Cloud` account required; unlimited bandwidth).
+pub async fn connect_self_hosted_room(
+    ws_url: &str,
+    room_id: &str,
+    access_token: Option<&str>,
+    client_name: &str,
+    client_platform: &str,
+    security_pin: Option<String>,
+) -> Result<Arc<crate::client::KrpRemoteClient>, String> {
+    let clean_ws = ws_url.trim().trim_end_matches('/');
+    let clean_room = room_id.trim();
+    if !(clean_ws.starts_with("ws://") || clean_ws.starts_with("wss://")) {
+        return Err("self-hosted relay URL must start with ws:// or wss://".into());
+    }
+    if clean_room.is_empty() {
+        return Err("self-hosted room_id cannot be empty".into());
+    }
+    let token = access_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("selfhosted");
+    let ctrl_url = format!("{clean_ws}/v1/relay/{clean_room}?role=controller&token={token}");
+    crate::client::KrpRemoteClient::connect_via_relay_with_kind(
+        &ctrl_url,
+        TransportPathKind::SelfHostedRelay,
+        client_name,
+        client_platform,
+        security_pin,
+        None,
+    )
+    .await
+}
+
 /// Converts `http(s)://host:port` to `ws(s)://host:port/v1/signal`.
 pub fn http_base_to_ws_signal(base_url: &str) -> String {
     let trimmed = base_url.trim().trim_end_matches('/');
@@ -709,11 +809,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn standby_self_hosted_persists_locally_and_clears() {
+        let dir = std::env::temp_dir().join(format!("kuku-standby-sh-{}", uuid::Uuid::new_v4()));
+        let cfg = StandbySelfHostedConfig {
+            ws_url: "ws://192.168.1.99:17690".into(),
+            room_id: "mac-home-room".into(),
+            access_token: Some("room-secret".into()),
+        };
+        save_standby_self_hosted(&dir, &cfg).unwrap();
+        assert_eq!(load_standby_self_hosted(&dir), Some(cfg));
+        clear_standby_self_hosted(&dir);
+        assert_eq!(load_standby_self_hosted(&dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn smart_connect_prefers_p2p_direct_before_relays() {
         use std::path::PathBuf;
+        use std::sync::Mutex;
         use kuku_proto::{RemoteTargetSummary, TargetCapabilities};
-        struct DummyHost;
+        struct DummyHost {
+            packets: Arc<Mutex<Vec<kuku_proto::KrpInputPacket>>>,
+        }
         impl RemoteHostBackend for DummyHost {
             fn host_identity(&self) -> (String, String, String) {
                 ("h-1".into(), "Local Mac".into(), "macos".into())
@@ -741,12 +859,20 @@ mod tests {
             fn install_staged_package(&self, _: &str, _: &Path, _: bool) -> Result<(Option<String>, String), String> { Ok((None, "ok".into())) }
             fn latest_frame_seq(&self, _: &str) -> Option<u32> { Some(1) }
             fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> { None }
-            fn dispatch_input(&self, _: &str, _: kuku_proto::KrpInputPacket) -> Result<(), String> { Ok(()) }
+            fn dispatch_input(&self, _: &str, pkt: kuku_proto::KrpInputPacket) -> Result<(), String> {
+                self.packets.lock().unwrap().push(pkt);
+                Ok(())
+            }
         }
 
+        let pkts = Arc::new(Mutex::new(Vec::new()));
         let (shut_tx, shut_rx) = watch::channel(false);
-        let bound_port = crate::server::spawn_krp_host_server("127.0.0.1:0", Arc::new(DummyHost), shut_rx)
-            .unwrap();
+        let bound_port = crate::server::spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::new(DummyHost { packets: Arc::clone(&pkts) }),
+            shut_rx,
+        )
+        .unwrap();
         let node = MeshNodeSummary {
             device_id: "h-1".into(),
             user_id: "u-1".into(),
@@ -784,6 +910,11 @@ mod tests {
         assert_eq!(kind, TransportPathKind::DirectP2p);
         assert_eq!(client.transport_kind, TransportPathKind::DirectP2p);
         assert!(!client.via_relay);
+        client.subscribe_stream("vm-01", 60).await.unwrap();
+        client.send_hid_key(0x28, true).unwrap();
+        client.send_text_commit("Hello KuKu").unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(pkts.lock().unwrap().len(), 2);
         client.disconnect();
         let _ = shut_tx.send(true);
     }

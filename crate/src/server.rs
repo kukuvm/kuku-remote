@@ -160,6 +160,14 @@ async fn serve_krp_ws_stream(
     let mut frame_interval = Duration::from_millis(16);
     let mut last_sent_seq: u32 = 0;
     let mut uploads: HashMap<String, InFlightUpload> = HashMap::new();
+    let mut relay_limiter = if mask_outbound && !is_lan {
+        policy_override
+            .as_ref()
+            .filter(|p| p.relay_rate_limit_kbps > 0)
+            .map(|p| crate::cloud::RelayRateLimiter::from_kbps(p.relay_rate_limit_kbps))
+    } else {
+        None
+    };
 
     loop {
         while let Some(frame) = try_pop_ws_frame(&mut rx_buf)? {
@@ -208,21 +216,29 @@ async fn serve_krp_ws_stream(
                 if let Some(seq) = backend.latest_frame_seq(tid) {
                     if seq != last_sent_seq {
                         if let Some((w, h, s, rot, rgba)) = backend.latest_rgba_frame(tid) {
-                            let compressed = compress_rgba_fast(&rgba);
-                            let hdr = VideoFrameHeader {
-                                codec: VideoFrameCodec::ZlibRgba,
-                                keyframe: true,
-                                yuv444: false,
-                                source_id: 0,
-                                rotation_deg: rot,
-                                width: w,
-                                height: h,
-                                seq: s,
-                                payload_len: compressed.len() as u32,
+                            let max_h = if !is_lan {
+                                policy_override
+                                    .as_ref()
+                                    .map(|p| p.max_wan_height_px)
+                                    .unwrap_or(0)
+                            } else {
+                                0
                             };
-                            let pkt = hdr.encode_with_payload(&compressed);
-                            write_ws_frame(&mut writer, 0x2, &pkt, mask_outbound).await?;
-                            last_sent_seq = s;
+                            let encoded = tokio::task::spawn_blocking(move || {
+                                encode_video_frame_packet(&rgba, w, h, s, rot, max_h)
+                            })
+                            .await
+                            .unwrap_or_default();
+                            if !encoded.is_empty() {
+                                if let Some(ref mut lim) = relay_limiter {
+                                    let delay = lim.consume(encoded.len());
+                                    if !delay.is_zero() {
+                                        tokio::time::sleep(delay).await;
+                                    }
+                                }
+                                write_ws_frame(&mut writer, 0x2, &encoded, mask_outbound).await?;
+                                last_sent_seq = s;
+                            }
                         }
                     }
                 }
@@ -439,8 +455,7 @@ async fn handle_rpc_text(
             .await
             {
                 Ok(Ok(_)) => {
-                    let policy = backend.entitlement_policy();
-                    let eff_fps = policy.effective_fps(120, is_lan);
+                    let eff_fps = effective_policy.effective_fps(120, is_lan);
                     *frame_interval = Duration::from_millis((1000 / eff_fps.max(1)).max(6) as u64);
                     *subscribed_target = Some(target_id.clone());
                     *last_sent_seq = 0;
@@ -470,13 +485,12 @@ async fn handle_rpc_text(
             sha256,
             auto_launch,
         } => {
-            let policy = backend.entitlement_policy();
-            if !policy.allows_package_upload(total_bytes) {
+            if !effective_policy.allows_package_upload(total_bytes) {
                 return vec![KrpRpcMessage::Error {
                     code: "quota_exceeded".into(),
                     message: format!(
                         "package size exceeds current plan ceiling ({} MB)",
-                        policy.max_apk_upload_mb
+                        effective_policy.max_apk_upload_mb
                     ),
                 }];
             }
@@ -662,4 +676,82 @@ pub fn compress_rgba_fast(rgba: &[u8]) -> Vec<u8> {
     let mut enc = ZlibEncoder::new(Vec::with_capacity(rgba.len() / 4), Compression::fast());
     let _ = enc.write_all(rgba);
     enc.finish().unwrap_or_default()
+}
+
+/// Downscales an RGBA buffer proportionally when `height > max_height_px` (`max_height_px > 0`).
+pub fn downscale_rgba_if_needed(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    max_height_px: u32,
+) -> (u32, u32, Option<Vec<u8>>) {
+    if max_height_px == 0 || height <= max_height_px || width == 0 || height == 0 {
+        return (width, height, None);
+    }
+    let dst_h = max_height_px.max(2);
+    let dst_w = (((width as u64) * (dst_h as u64)) / (height as u64)).max(2) as u32;
+    let expected_src = (width as usize) * (height as usize) * 4;
+    if rgba.len() < expected_src {
+        return (width, height, None);
+    }
+    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for dy in 0..dst_h {
+        let sy = ((dy as u64 * height as u64) / dst_h as u64).min((height - 1) as u64) as usize;
+        let src_row = sy * (width as usize) * 4;
+        let dst_row = (dy as usize) * (dst_w as usize) * 4;
+        for dx in 0..dst_w {
+            let sx = ((dx as u64 * width as u64) / dst_w as u64).min((width - 1) as u64) as usize;
+            let sp = src_row + sx * 4;
+            let dp = dst_row + (dx as usize) * 4;
+            out[dp..dp + 4].copy_from_slice(&rgba[sp..sp + 4]);
+        }
+    }
+    (dst_w, dst_h, Some(out))
+}
+
+fn encode_video_frame_packet(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    seq: u32,
+    rotation_deg: u16,
+    max_wan_height_px: u32,
+) -> Vec<u8> {
+    let (ew, eh, scaled) = downscale_rgba_if_needed(rgba, width, height, max_wan_height_px);
+    let src = scaled.as_deref().unwrap_or(rgba);
+    let compressed = compress_rgba_fast(src);
+    let (codec, payload): (VideoFrameCodec, &[u8]) = if !compressed.is_empty() && compressed.len() < src.len() {
+        (VideoFrameCodec::ZlibRgba, &compressed)
+    } else {
+        (VideoFrameCodec::RawRgba, src)
+    };
+    let hdr = VideoFrameHeader {
+        codec,
+        keyframe: true,
+        yuv444: false,
+        source_id: 0,
+        rotation_deg,
+        width: ew,
+        height: eh,
+        seq,
+        payload_len: payload.len() as u32,
+    };
+    hdr.encode_with_payload(payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downscales_wan_rgba_proportionally_and_skips_when_within_cap() {
+        let buf = vec![0x7au8; 16 * 8 * 4];
+        let (w0, h0, scaled0) = downscale_rgba_if_needed(&buf, 16, 8, 8);
+        assert_eq!((w0, h0), (16, 8));
+        assert!(scaled0.is_none());
+
+        let (w1, h1, scaled1) = downscale_rgba_if_needed(&buf, 16, 8, 4);
+        assert_eq!((w1, h1), (8, 4));
+        assert_eq!(scaled1.unwrap().len(), 8 * 4 * 4);
+    }
 }

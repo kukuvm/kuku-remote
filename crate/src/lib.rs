@@ -16,9 +16,12 @@ pub mod ws;
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};
 pub use client::{DecodedRemoteFrame, KrpRemoteClient, LatestRemoteFrameStore};
 pub use cloud::{
-    CloudClient, CloudMeshHandle, PersistedCloudSession, RelayRateLimiter, clear_cloud_session,
-    http_base_to_ws_signal, load_cloud_session, load_self_hosted_relays, now_epoch_ms,
-    save_cloud_session, save_self_hosted_relays, smart_connect_mesh_node, spawn_cloud_mesh_agent,
+    CloudClient, CloudMeshHandle, PersistedCloudSession, RelayRateLimiter, StandbySelfHostedConfig,
+    clear_cloud_session, clear_standby_self_hosted, connect_self_hosted_room,
+    http_base_to_ws_signal, load_cloud_session, load_self_hosted_relays,
+    load_standby_self_hosted, now_epoch_ms, save_cloud_session, save_self_hosted_relays,
+    save_standby_self_hosted, smart_connect_mesh_node, spawn_cloud_mesh_agent,
+    spawn_standby_self_hosted_relay,
 };
 pub use discovery::{
     DiscoveredPeer, detect_local_lan_ips, scan_lan_peers, spawn_lan_discovery_responder,

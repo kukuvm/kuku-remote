@@ -79,6 +79,7 @@ impl LatestRemoteFrameStore {
 enum OutboundItem {
     Text(String),
     Binary(Vec<u8>),
+    Pong(Vec<u8>),
     Close,
 }
 
@@ -229,6 +230,7 @@ impl KrpRemoteClient {
                 let res = match item {
                     OutboundItem::Text(s) => write_ws_frame(&mut writer, 0x1, s.as_bytes(), true).await,
                     OutboundItem::Binary(b) => write_ws_frame(&mut writer, 0x2, &b, true).await,
+                    OutboundItem::Pong(p) => write_ws_frame(&mut writer, 0xA, &p, true).await,
                     OutboundItem::Close => {
                         let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
                         break;
@@ -266,7 +268,7 @@ impl KrpRemoteClient {
                             return;
                         }
                         WsFrame::Ping(p) => {
-                            let _ = tx.send(OutboundItem::Binary(p));
+                            let _ = tx.send(OutboundItem::Pong(p));
                         }
                         WsFrame::Binary(bin) => {
                             if bin.first() == Some(&OP_VIDEO_FRAME) {
@@ -507,6 +509,28 @@ impl KrpRemoteClient {
     pub fn disconnect(&self) {
         self.connected.store(false, Ordering::SeqCst);
         let _ = self.tx.send(OutboundItem::Close);
+    }
+
+    pub fn send_hid_key(&self, usb_hid_usage: u16, pressed: bool) -> Result<(), String> {
+        let encoded = KrpInputPacket::HidKey {
+            usb_hid_usage,
+            pressed,
+            modifiers: 0,
+        }
+        .encode();
+        self.tx
+            .send(OutboundItem::Binary(encoded))
+            .map_err(|_| "remote connection closed".to_owned())
+    }
+
+    pub fn send_text_commit(&self, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        let encoded = KrpInputPacket::TextCommit(text.to_owned()).encode();
+        self.tx
+            .send(OutboundItem::Binary(encoded))
+            .map_err(|_| "remote connection closed".to_owned())
     }
 }
 
