@@ -7,6 +7,7 @@
 
 pub mod bridge;
 pub mod client;
+pub mod cloud;
 pub mod discovery;
 pub mod server;
 pub mod shortcut;
@@ -14,8 +15,15 @@ pub mod ws;
 
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};
 pub use client::{DecodedRemoteFrame, KrpRemoteClient, LatestRemoteFrameStore};
+pub use cloud::{
+    CloudClient, CloudMeshHandle, PersistedCloudSession, RelayRateLimiter, clear_cloud_session,
+    http_base_to_ws_signal, load_cloud_session, now_epoch_ms, save_cloud_session,
+    spawn_cloud_mesh_agent,
+};
 pub use discovery::{DiscoveredPeer, scan_lan_peers, spawn_lan_discovery_responder};
-pub use server::{RemoteHostBackend, compress_rgba_fast, spawn_krp_host_server};
+pub use server::{
+    RemoteHostBackend, compress_rgba_fast, connect_host_to_relay_ws, spawn_krp_host_server,
+};
 pub use shortcut::{
     CreatedShortcutArtifact, RemoteShortcutRequest, build_ios_webclip_html,
     create_linux_xdg_shortcut, create_macos_remote_wrapper, create_native_remote_shortcut,

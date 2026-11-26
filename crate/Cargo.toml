@@ -11,6 +11,7 @@ kuku-core.workspace = true
 kuku-apk.workspace = true
 kuku-proto.workspace = true
 flate2.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
