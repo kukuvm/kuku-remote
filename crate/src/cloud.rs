@@ -366,6 +366,33 @@ impl CloudClient {
             .map_err(|e| format!("invalid relay session ticket: {e}"))
     }
 
+    /// Queries `KuKu Cloud` `/v1/rendezvous/whoami` to discover this host/controller's observed public WAN IP.
+    pub async fn whoami(&self) -> Result<String, String> {
+        #[derive(Deserialize)]
+        struct WhoAmIBody {
+            #[serde(default)]
+            observed_ip: String,
+        }
+        let resp = self
+            .http
+            .get(format!("{}/v1/rendezvous/whoami", self.base_url))
+            .send()
+            .await
+            .map_err(|e| format!("whoami request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("whoami status {}", resp.status()));
+        }
+        let body = resp
+            .json::<WhoAmIBody>()
+            .await
+            .map_err(|e| format!("invalid whoami JSON: {e}"))?;
+        let clean = body.observed_ip.trim().to_owned();
+        if clean.is_empty() {
+            return Err("empty observed_ip".into());
+        }
+        Ok(clean)
+    }
+
     pub async fn fetch_authority_pubkey(&self) -> Result<String, String> {
         let resp = self
             .http
@@ -586,11 +613,61 @@ async fn verify_self_hosted_pubkey_if_pinned(sh: &SelfHostedRelayNode) -> Result
     Ok(())
 }
 
+/// Measures HTTP/HTTPS `/healthz` round-trip latency (ms) to a `kuku-relay` node (`ws://` or `wss://`).
+pub async fn measure_relay_rtt_ms(ws_url: &str) -> Option<u32> {
+    let trimmed = ws_url.trim().trim_end_matches('/');
+    let http_base = if let Some(rest) = trimmed.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        format!("http://{trimmed}")
+    };
+    let cli = reqwest::Client::builder()
+        .timeout(Duration::from_millis(900))
+        .build()
+        .ok()?;
+    let t0 = std::time::Instant::now();
+    let resp = cli.get(format!("{http_base}/healthz")).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    Some(t0.elapsed().as_millis().min(u32::MAX as u128) as u32)
+}
+
+/// Fetches all verified official relay nodes from `KuKu Cloud`, probes them concurrently, and
+/// returns the lowest-latency (nearest) reachable node alongside its measured RTT in milliseconds.
+pub async fn select_nearest_official_relay_node(
+    cloud: &CloudClient,
+    access_token: &str,
+) -> Option<(OfficialRelayNodeCert, u32)> {
+    let (_auth, certs) = cloud.list_official_relay_nodes(access_token).await.ok()?;
+    if certs.is_empty() {
+        return None;
+    }
+    let mut probes = tokio::task::JoinSet::new();
+    for cert in certs {
+        probes.spawn(async move {
+            let rtt = measure_relay_rtt_ms(&cert.ws_url).await?;
+            Some((cert, rtt))
+        });
+    }
+    let mut best: Option<(OfficialRelayNodeCert, u32)> = None;
+    while let Some(res) = probes.join_next().await {
+        if let Ok(Some((cert, rtt))) = res {
+            if best.as_ref().is_none_or(|(_, b_rtt)| rtt < *b_rtt) {
+                best = Some((cert, rtt));
+            }
+        }
+    }
+    best
+}
+
 /// Connects to a target `MeshNodeSummary` using strict same-account isolation & RustDesk-style P2P priority:
 /// 0. Rejects cross-account targets (`self_user_id != Some(node.user_id)`).
-/// 1. Concurrent P2P / LAN + WAN Hole-Punch direct TCP race (750ms) -> `TransportPathKind::DirectP2p` (`0 B` relay).
-/// 2. Customer Self-Hosted `kuku-relay-node` (optional Ed25519 keypin verified) -> `TransportPathKind::SelfHostedRelay`.
-/// 3. Official Managed Node / Cloud Relay -> `TransportPathKind::OfficialRelay`.
+/// 1. Concurrent P2P / LAN + WAN Hole-Punch direct TCP race -> `TransportPathKind::DirectP2p` (`0 B` relay).
+/// 2. Customer Self-Hosted `kuku-relay` (optional Ed25519 keypin verified) -> `TransportPathKind::SelfHostedRelay`.
+/// 3. Nearest (lowest-RTT) Official Managed Rust `kuku-relay` / Cloud Relay -> `TransportPathKind::OfficialRelay`.
 #[allow(clippy::too_many_arguments)]
 pub async fn smart_connect_mesh_node(
     cloud: Option<&CloudClient>,
@@ -613,30 +690,32 @@ pub async fn smart_connect_mesh_node(
         }
     }
 
-    // 1. Collect all LAN + WAN + PunchHole direct candidates cleanly
+    // 1. Collect all LAN + WAN + PunchHole direct candidates concurrently (fastest path without relay!)
     let mut direct_addrs: Vec<String> = Vec::new();
     for a in node.lan_addrs.iter().chain(node.wan_addrs.iter()) {
         if !a.is_empty() && !a.ends_with(":0") && !direct_addrs.contains(a) {
             direct_addrs.push(a.clone());
         }
     }
-    if direct_addrs.is_empty() || !node.wan_addrs.is_empty() {
-        if let (Some(c), Some(tok)) = (cloud, access_token.filter(|s| !s.trim().is_empty())) {
-            if let Ok(extra) = c
-                .request_punch_hole_addrs(
-                    tok,
-                    self_device_id,
-                    self_device_name,
-                    self_os,
-                    &node.device_id,
-                    Vec::new(),
-                )
-                .await
-            {
-                for a in extra {
-                    if !a.is_empty() && !a.ends_with(":0") && !direct_addrs.contains(&a) {
-                        direct_addrs.push(a);
-                    }
+    if let (Some(c), Some(tok)) = (cloud, access_token.filter(|s| !s.trim().is_empty())) {
+        let controller_addrs = match tokio::time::timeout(Duration::from_millis(450), c.whoami()).await {
+            Ok(Ok(ip)) => vec![format!("{ip}:0")],
+            _ => Vec::new(),
+        };
+        if let Ok(extra) = c
+            .request_punch_hole_addrs(
+                tok,
+                self_device_id,
+                self_device_name,
+                self_os,
+                &node.device_id,
+                controller_addrs,
+            )
+            .await
+        {
+            for a in extra {
+                if !a.is_empty() && !a.ends_with(":0") && !direct_addrs.contains(&a) {
+                    direct_addrs.push(a);
                 }
             }
         }
@@ -652,7 +731,7 @@ pub async fn smart_connect_mesh_node(
             let uid_c = self_user_id.map(str::to_owned);
             set.spawn(async move {
                 tokio::time::timeout(
-                    Duration::from_millis(750),
+                    Duration::from_millis(900),
                     crate::client::KrpRemoteClient::connect_with_account(
                         &addr, &cname, &cos, pin_c, tok_c, uid_c,
                     ),
@@ -668,7 +747,7 @@ pub async fn smart_connect_mesh_node(
         }
     }
 
-    // 2. Customer Self-Hosted Relay fallback (optional RustDesk pubkey pinning)
+    // 2. Customer Self-Hosted Relay fallback (optional Ed25519 pubkey pinning)
     if let Some(sh) = preferred_self_hosted {
         verify_self_hosted_pubkey_if_pinned(sh).await?;
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -708,12 +787,21 @@ pub async fn smart_connect_mesh_node(
         return Ok((client, TransportPathKind::SelfHostedRelay));
     }
 
-    // 3. Official Managed Relay / Cloud Relay fallback
+    // 3. Nearest Official Managed Rust Relay / Cloud Relay fallback (auto latency-probed)
     let (Some(c), Some(tok)) = (cloud, access_token.filter(|s| !s.trim().is_empty())) else {
         return Err("direct P2P unreachable and no Cloud session or self-hosted relay configured".into());
     };
+    let auto_nearest_id: Option<String> = match preferred_official_node_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(explicit) => Some(explicit.to_owned()),
+        None => select_nearest_official_relay_node(c, tok)
+            .await
+            .map(|(cert, _rtt)| cert.node_id),
+    };
     let ticket = c
-        .open_relay_session_with_node(tok, &node.device_id, preferred_official_node_id)
+        .open_relay_session_with_node(tok, &node.device_id, auto_nearest_id.as_deref())
         .await?;
     let client = crate::client::KrpRemoteClient::connect_via_relay_with_account(
         &ticket.controller_ws_url(),
@@ -786,6 +874,19 @@ pub fn spawn_cloud_mesh_agent(
                 if let Some(ref b) = host_backend {
                     reg_now.targets = b.list_targets();
                     reg_now.requires_pin = b.requires_pin();
+                }
+                if reg_now.krp_port > 0 {
+                    if let Ok(Ok(pub_ip)) = tokio::time::timeout(
+                        Duration::from_millis(800),
+                        CloudClient::new(&cloud_base_url).whoami(),
+                    )
+                    .await
+                    {
+                        let cand = format!("{pub_ip}:{}", reg_now.krp_port);
+                        if !reg_now.wan_addrs.contains(&cand) {
+                            reg_now.wan_addrs.push(cand);
+                        }
+                    }
                 }
                 let reg_msg = SignalEnvelope::RegisterDevice {
                     access_token: access_token.clone(),
@@ -1137,5 +1238,29 @@ mod tests {
         assert_eq!(pkts.lock().unwrap().len(), 2);
         client.disconnect();
         let _ = shut_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn measure_relay_rtt_probes_live_healthz_and_rejects_unreachable() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await;
+                    let _ = tokio::io::AsyncWriteExt::write_all(
+                        &mut s,
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+                    )
+                    .await;
+                });
+            }
+        });
+        let rtt = measure_relay_rtt_ms(&format!("ws://127.0.0.1:{port}")).await;
+        assert!(rtt.is_some(), "live relay /healthz probe should succeed");
+        let dead = measure_relay_rtt_ms("ws://127.0.0.1:9").await;
+        assert!(dead.is_none(), "unreachable relay port must return None");
+        srv.abort();
     }
 }
