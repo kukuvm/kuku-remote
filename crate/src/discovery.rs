@@ -28,7 +28,7 @@ pub fn spawn_lan_discovery_responder(
     beacon_provider: Arc<dyn Fn() -> LanDiscoveryBeacon + Send + Sync>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    tokio::spawn(async move {
+    crate::spawn_detached("kuku-krp-discovery", async move {
         let bind_addr = format!("0.0.0.0:{discovery_port}");
         let Ok(sock) = UdpSocket::bind(&bind_addr).await else {
             tracing::debug!("LAN discovery responder could not bind {bind_addr}");

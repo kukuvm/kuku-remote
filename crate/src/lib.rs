@@ -23,6 +23,29 @@ pub use shortcut::{
 };
 pub use ws::{base64_decode, base64_encode};
 
+/// Spawns `fut` onto the active Tokio runtime when present, or onto a dedicated background runtime
+/// thread so callers outside a Tokio context (e.g. AppKit main thread in Tauri `setup`) never panic.
+pub(crate) fn spawn_detached<F>(thread_name: &'static str, fut: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn(fut);
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name(thread_name.to_owned())
+        .spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                rt.block_on(fut);
+            }
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +316,45 @@ mod tests {
         .unwrap();
         assert!(linux_desktop.is_file());
 
+        let _ = shutdown_tx.send(true);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn spawns_server_and_discovery_outside_tokio_runtime() {
+        let scratch = std::env::temp_dir().join(format!("kuku-remote-sync-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let backend = Arc::new(FakePhoneAgentBackend {
+            staging: scratch.clone(),
+            received_touches: Arc::new(Mutex::new(Vec::new())),
+            received_navs: Arc::new(Mutex::new(Vec::new())),
+            installed_packages: Arc::new(Mutex::new(Vec::new())),
+            frame_rgba: Arc::new(vec![0u8; 32]),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            shutdown_rx.clone(),
+        )
+        .expect("spawn_krp_host_server must succeed outside tokio runtime");
+        assert!(port > 0);
+        spawn_lan_discovery_responder(
+            0,
+            Arc::new(move || kuku_proto::LanDiscoveryBeacon {
+                protocol_version: kuku_proto::KRP_PROTOCOL_VERSION,
+                host_id: "sync-test".into(),
+                host_name: "Sync Test".into(),
+                platform: "macos".into(),
+                krp_port: port,
+                requires_pin: false,
+                target_count: 0,
+                running_count: 0,
+                account_id_hint: None,
+            }),
+            shutdown_rx,
+        );
+        std::thread::sleep(Duration::from_millis(40));
         let _ = shutdown_tx.send(true);
         let _ = std::fs::remove_dir_all(&scratch);
     }
