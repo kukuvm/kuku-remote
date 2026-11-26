@@ -1,0 +1,258 @@
+export type AndroidApkFlavor = "controller" | "agent" | "full";
+export type RemoteNodeKind =
+  | "kuku_vm_instance"
+  | "android_device"
+  | "windows_desktop"
+  | "mac_os_desktop"
+  | "linux_desktop";
+
+export interface EntitlementPolicy {
+  plan_id: string;
+  badge_label: string;
+  max_bound_nodes: number;
+  max_concurrent_streams: number;
+  max_lan_fps: number;
+  max_wan_height_px: number;
+  max_wan_fps: number;
+  max_stream_bitrate_kbps: number;
+  relay_rate_limit_kbps: number;
+  max_desktop_shortcuts: number | null;
+  max_apk_upload_mb: number;
+  allow_cross_device_sync: boolean;
+  allow_self_hosted_relay?: boolean;
+}
+
+export type TransportPathKind = "direct_p2p" | "official_relay" | "self_hosted_relay";
+
+export interface OfficialRelayNodeCert {
+  node_id: string;
+  display_name: string;
+  region: string;
+  ws_url: string;
+  node_pubkey_hex: string;
+  issued_at_ms: number;
+  expires_at_ms: number;
+  signature_hex: string;
+}
+
+export interface SelfHostedRelayNode {
+  id: string;
+  name: string;
+  ws_url: string;
+  access_token?: string | null;
+  server_pubkey_hex?: string | null;
+}
+
+export interface BuildFlavorInfo {
+  flavor: AndroidApkFlavor;
+  application_id: string;
+  supports_controller_ui: boolean;
+  supports_agent_target: boolean;
+  os_platform: string;
+  policy: EntitlementPolicy;
+}
+
+export interface AccountSessionView {
+  signed_in: boolean;
+  email: string | null;
+  display_name: string | null;
+  cloud_url?: string | null;
+  device_id?: string;
+  policy: EntitlementPolicy;
+}
+
+export interface MeshNodeSummary {
+  device_id: string;
+  user_id: string;
+  display_name: string;
+  os_platform: string;
+  node_kind: RemoteNodeKind;
+  apk_flavor?: AndroidApkFlavor | null;
+  online: boolean;
+  krp_port: number;
+  lan_addrs: string[];
+  requires_pin: boolean;
+  targets: RemoteTargetSummary[];
+  last_seen_ms: number;
+}
+
+export interface AndroidTargetCapabilities {
+  silent_apk_install: boolean;
+  split_apks_install: boolean;
+  launch_package: boolean;
+  supports_root_su: boolean;
+  supports_vm_lifecycle: boolean;
+  supports_vm_hardware_ctl: boolean;
+  supports_amoled_blackout_keepawake: boolean;
+}
+
+export interface TargetCapabilities {
+  node_kind: RemoteNodeKind;
+  media: {
+    codecs: string[];
+    supports_yuv444: boolean;
+    supports_audio_capture: boolean;
+    max_refresh_rate: number;
+  };
+  input: {
+    multitouch_slots: number;
+    hid_keyboard: boolean;
+    gamepad: boolean;
+    relative_mouse: boolean;
+    cursor_shape_sync: boolean;
+  };
+  transfer: {
+    clipboard_sync: boolean;
+    chunked_file_transfer: boolean;
+  };
+  android: AndroidTargetCapabilities | null;
+}
+
+export interface RemoteTargetSummary {
+  id: string;
+  name: string;
+  status: string;
+  resolution: [number, number];
+  refresh_rate: number;
+  android_api: number | null;
+  capabilities: TargetCapabilities;
+  battery_percent?: number | null;
+}
+
+export interface ConnectedHostView {
+  host_id: string;
+  host_name: string;
+  host_platform: string;
+  addr: string;
+  connected: boolean;
+  transport_kind: TransportPathKind;
+  rtt_ms: number;
+  policy: EntitlementPolicy;
+  targets: RemoteTargetSummary[];
+}
+
+export interface DiscoveredPeer {
+  addr: string;
+  beacon: {
+    protocol_version: number;
+    host_id: string;
+    host_name: string;
+    platform: string;
+    krp_port: number;
+    requires_pin: boolean;
+    target_count: number;
+    running_count: number;
+  };
+}
+
+export interface SavedHostBookmark {
+  host_id: string;
+  host_name: string;
+  addr: string;
+  security_pin?: string | null;
+}
+
+export interface TouchSlotCommand {
+  slot: number;
+  tracking_id: number;
+  x: number;
+  y: number;
+  pressure: number;
+}
+
+export interface RemoteAppEntry {
+  package_name: string;
+  label: string;
+  version_name: string;
+  is_game: boolean;
+  recommended_orientation: string;
+  icon_data_url?: string | null;
+}
+
+export interface RemoteAppLaunchUri {
+  host: string;
+  target: string;
+  package_name: string;
+  orientation: string | null;
+  standalone: boolean;
+  title: string | null;
+  addr?: string | null;
+}
+
+export interface RemoteShortcutRequest {
+  app_name: string;
+  host_label: string | null;
+  launch_uri: RemoteAppLaunchUri;
+  icon_data_url: string | null;
+  destination: "desktop" | "applications" | string;
+}
+
+export interface CreatedShortcutArtifact {
+  platform: string;
+  path: string;
+  launch_url: string;
+  app_user_model_id: string;
+}
+
+export interface LocalPackagePreview {
+  path: string;
+  file_name: string;
+  size_bytes: number;
+  sha256: string;
+  is_split_bundle: boolean;
+  split_count: number;
+  package_name: string;
+  app_label: string;
+  version_name: string;
+  native_abis: string[];
+  arm64_compatible: boolean;
+  is_game: boolean;
+  recommended_orientation: string;
+  icon_data_url: string | null;
+}
+
+export interface RemoteInstallOutcome {
+  package_name: string | null;
+  detail: string;
+  instant_dedup_hit: boolean;
+}
+
+export interface BuiltinKeymapSummary {
+  id: string;
+  name: string;
+  binding_count: number;
+}
+
+export type InputDomainEvent =
+  | { kind: "tap"; slot: number; x_norm: number; y_norm: number; pressed: boolean }
+  | { kind: "rapid_tap"; slot: number; x_norm: number; y_norm: number; rate_hz: number }
+  | { kind: "auto_click"; slot: number; x_norm: number; y_norm: number; interval_ms: number }
+  | { kind: "joystick"; slot: number; center_x_norm: number; center_y_norm: number; radius_norm: number; dx: number; dy: number }
+  | { kind: "swipe"; slot: number; start_x_norm: number; start_y_norm: number; end_x_norm: number; end_y_norm: number; duration_ms: number }
+  | { kind: "camera_look"; slot: number; anchor_x_norm: number; anchor_y_norm: number; sensitivity: number; delta_x_norm: number; delta_y_norm: number }
+  | { kind: "aimed_skill"; slot: number; origin_x_norm: number; origin_y_norm: number; range_norm: number; aim_dx: number; aim_dy: number; active: boolean };
+
+export interface KeyBindingEntry {
+  trigger: string;
+  action: InputDomainEvent;
+}
+
+export interface KeymapProfile {
+  schema_version: number;
+  package_name: string;
+  display_name: string;
+  bindings: KeyBindingEntry[];
+}
+
+export interface AgentHostStatusView {
+  supported: boolean;
+  listening: boolean;
+  shield_paused: boolean;
+  krp_port: number;
+  bound_account_user_id: string | null;
+  blackout_enabled: boolean;
+  emergency_revoked_count: number;
+  last_disconnect_reason: string | null;
+  input_events_received: number;
+  launched_packages: string[];
+}
