@@ -1,0 +1,37 @@
+[package]
+name = "kuku-remote-app"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+description = "KuKu Remote (KuKu远程) 5-platform Tauri 2 client & Android 3-flavor agent/controller"
+
+[lib]
+name = "kuku_remote_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = ["flavor-full"]
+role-controller = []
+role-agent = []
+# 1. App-Store Controller flavor (`com.kukuvm.remote`, 0 sensitive permissions)
+flavor-controller = ["role-controller"]
+# 2. Website Lightweight Agent flavor (`com.kukuvm.remote.agent`)
+flavor-agent = ["role-agent"]
+# 3. Website Flagship All-in-One flavor (`com.kukuvm.remote.full`)
+flavor-full = ["role-controller", "role-agent"]
+
+[build-dependencies]
+tauri-build.workspace = true
+
+[dependencies]
+kuku-core.workspace = true
+kuku-apk.workspace = true
+kuku-proto.workspace = true
+kuku-remote.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
