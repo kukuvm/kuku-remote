@@ -1,0 +1,22 @@
+KuKu Remote (`kuku-remote`)
+Copyright 2025-2026 KuKuVM Contributors
+
+Open-Source Licensing Notice
+============================
+
+This repository (`github.com/kukuvm/kuku-remote`) — encompassing all client
+applications, host remote-control engines, web controller runtime, CLI tools,
+and headless daemons — is licensed exclusively under the GNU Affero General
+Public License v3.0 only (`SPDX-License-Identifier: AGPL-3.0-only`, see
+`./LICENSE`).
+
+- Personal, academic, and internal organizational usage (including pairing
+  with self-hosted `kukuvm/kuku-relay` nodes) is 100% free of charge.
+- Any modified, rebranded, or redistributed client binary or networked web
+  controller deployment MUST publish its complete corresponding source code
+  under `AGPL-3.0-only` and comply with `./TRADEMARKS.md`.
+- Official App Store / Google Play / Huawei AppGallery / Microsoft Store
+  distributions published by the copyright holder (with contributor grants
+  per `./CLA.md`) are distributed under their respective store terms.
+- For closed-source OEM / white-label commercial licensing inquiries,
+  contact the maintainers via https://remote.kukuvm.com.
