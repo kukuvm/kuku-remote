@@ -107,6 +107,25 @@ impl KrpRemoteClient {
         security_pin: Option<String>,
         account_token: Option<String>,
     ) -> Result<Arc<Self>, String> {
+        Self::connect_with_account(
+            addr,
+            client_name,
+            client_platform,
+            security_pin,
+            account_token,
+            None,
+        )
+        .await
+    }
+
+    pub async fn connect_with_account(
+        addr: &str,
+        client_name: &str,
+        client_platform: &str,
+        security_pin: Option<String>,
+        account_token: Option<String>,
+        account_user_id: Option<String>,
+    ) -> Result<Arc<Self>, String> {
         Self::connect_internal(
             addr,
             false,
@@ -115,6 +134,7 @@ impl KrpRemoteClient {
             client_platform,
             security_pin,
             account_token,
+            account_user_id,
         )
         .await
     }
@@ -146,6 +166,27 @@ impl KrpRemoteClient {
         security_pin: Option<String>,
         account_token: Option<String>,
     ) -> Result<Arc<Self>, String> {
+        Self::connect_via_relay_with_account(
+            relay_ws_url,
+            transport_kind,
+            client_name,
+            client_platform,
+            security_pin,
+            account_token,
+            None,
+        )
+        .await
+    }
+
+    pub async fn connect_via_relay_with_account(
+        relay_ws_url: &str,
+        transport_kind: TransportPathKind,
+        client_name: &str,
+        client_platform: &str,
+        security_pin: Option<String>,
+        account_token: Option<String>,
+        account_user_id: Option<String>,
+    ) -> Result<Arc<Self>, String> {
         Self::connect_internal(
             relay_ws_url,
             true,
@@ -154,10 +195,12 @@ impl KrpRemoteClient {
             client_platform,
             security_pin,
             account_token,
+            account_user_id,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn connect_internal(
         endpoint: &str,
         via_relay: bool,
@@ -166,6 +209,7 @@ impl KrpRemoteClient {
         client_platform: &str,
         security_pin: Option<String>,
         account_token: Option<String>,
+        account_user_id: Option<String>,
     ) -> Result<Arc<Self>, String> {
         let (stream, leftover) = client_ws_connect(endpoint, "/krp")
             .await
@@ -178,6 +222,7 @@ impl KrpRemoteClient {
             client_platform: client_platform.to_owned(),
             security_pin,
             account_token,
+            account_user_id,
         };
         let hello_json = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
         write_ws_frame(&mut writer, 0x1, hello_json.as_bytes(), true)

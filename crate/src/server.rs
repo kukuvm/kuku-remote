@@ -33,6 +33,11 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn host_identity(&self) -> (String, String, String);
     fn requires_pin(&self) -> bool;
     fn verify_pin(&self, pin: Option<&str>) -> bool;
+    /// Signed-in owner KuKu `user_id`. When `Some`, strict same-account isolation rejects any
+    /// controller not signed into the exact same `user_id` (`"cross_account_forbidden"`).
+    fn bound_account_user_id(&self) -> Option<String> {
+        None
+    }
     fn entitlement_policy(&self) -> EntitlementPolicy {
         EntitlementPolicy::pioneer_free()
     }
@@ -155,7 +160,8 @@ async fn serve_krp_ws_stream(
     let (mut reader, mut writer) = raw_stream.into_split();
     let mut chunk = [0u8; 8192];
 
-    let mut authenticated = !backend.requires_pin();
+    let host_bound_uid = backend.bound_account_user_id();
+    let mut authenticated = host_bound_uid.is_none() && !backend.requires_pin();
     let mut subscribed_target: Option<String> = None;
     let mut frame_interval = Duration::from_millis(16);
     let mut last_sent_seq: u32 = 0;
@@ -292,7 +298,21 @@ async fn handle_rpc_text(
         .cloned()
         .unwrap_or_else(|| backend.entitlement_policy());
 
-    if let KrpRpcRequest::Hello { security_pin, .. } = &req {
+    if let KrpRpcRequest::Hello {
+        security_pin,
+        account_user_id,
+        ..
+    } = &req
+    {
+        if let Some(host_uid) = backend.bound_account_user_id() {
+            if account_user_id.as_deref() != Some(host_uid.as_str()) {
+                *authenticated = false;
+                return vec![KrpRpcMessage::Error {
+                    code: "cross_account_forbidden".into(),
+                    message: "cross-account control is disabled: only devices signed into the same KuKu account may connect".into(),
+                }];
+            }
+        }
         if !backend.verify_pin(security_pin.as_deref()) {
             *authenticated = false;
             return vec![KrpRpcMessage::Error {
