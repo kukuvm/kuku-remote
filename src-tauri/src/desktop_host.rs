@@ -1209,6 +1209,240 @@ mod platform {
     static WIN_GDI_CACHE: std::sync::OnceLock<std::sync::Mutex<WinGdiCaptureCache>> =
         std::sync::OnceLock::new();
 
+    // ========================================================================
+    // Windows DXGI Desktop Duplication (60-120fps GPU capture, <1ms, zero-CPU
+    // on static desktop via DXGI_ERROR_WAIT_TIMEOUT) with automatic GDI fallback
+    // ========================================================================
+    enum DxgiCaptureOutcome {
+        Frame(u32, u32, Vec<u8>),
+        Unchanged,
+        FallbackGdi,
+    }
+
+    struct WinDxgiDuplicator {
+        monitor_id: String,
+        native_id: u64,
+        origin_x: i32,
+        origin_y: i32,
+        device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        context: windows::Win32::Graphics::Direct3D11::ID3D11DeviceContext,
+        duplication: windows::Win32::Graphics::Dxgi::IDXGIOutputDuplication,
+        staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
+        staging_w: u32,
+        staging_h: u32,
+    }
+
+    // SAFETY: Accessed exclusively behind `WIN_DXGI_CACHE` global mutex.
+    unsafe impl Send for WinDxgiDuplicator {}
+
+    impl WinDxgiDuplicator {
+        fn try_create(monitor: &DesktopMonitorInfo) -> Option<Self> {
+            use windows::core::Interface;
+            use windows::Win32::Foundation::HMODULE;
+            use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+            use windows::Win32::Graphics::Direct3D11::{
+                D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
+                ID3D11Device, ID3D11DeviceContext,
+            };
+            use windows::Win32::Graphics::Dxgi::{
+                CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1,
+            };
+
+            unsafe {
+                let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+                let mut fallback_match: Option<(
+                    windows::Win32::Graphics::Dxgi::IDXGIAdapter1,
+                    windows::Win32::Graphics::Dxgi::IDXGIOutput,
+                )> = None;
+                let mut adapter_idx = 0u32;
+                while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+                    adapter_idx += 1;
+                    let mut out_idx = 0u32;
+                    while let Ok(output) = adapter.EnumOutputs(out_idx) {
+                        out_idx += 1;
+                        let Ok(desc) = output.GetDesc() else {
+                            continue;
+                        };
+                        if !desc.AttachedToDesktop.as_bool() {
+                            continue;
+                        }
+                        let mon_handle = desc.Monitor.0 as usize as u64;
+                        let exact_match = (monitor.native_id != 0 && mon_handle == monitor.native_id)
+                            || (desc.DesktopCoordinates.left == monitor.origin_x
+                                && desc.DesktopCoordinates.top == monitor.origin_y);
+                        if exact_match {
+                            fallback_match = Some((adapter.clone(), output));
+                            break;
+                        }
+                        if fallback_match.is_none() {
+                            fallback_match = Some((adapter.clone(), output));
+                        }
+                    }
+                    if fallback_match.is_some()
+                        && monitor.native_id != 0
+                        && fallback_match
+                            .as_ref()
+                            .and_then(|(_, o)| o.GetDesc().ok())
+                            .is_some_and(|d| {
+                                (d.Monitor.0 as usize as u64) == monitor.native_id
+                                    || (d.DesktopCoordinates.left == monitor.origin_x
+                                        && d.DesktopCoordinates.top == monitor.origin_y)
+                            })
+                    {
+                        break;
+                    }
+                }
+                let (adapter, output) = fallback_match?;
+                let adapter_base: IDXGIAdapter = adapter.cast().ok()?;
+                let mut device_opt: Option<ID3D11Device> = None;
+                let mut context_opt: Option<ID3D11DeviceContext> = None;
+                D3D11CreateDevice(
+                    &adapter_base,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device_opt),
+                    None,
+                    Some(&mut context_opt),
+                )
+                .ok()?;
+                let device = device_opt?;
+                let context = context_opt?;
+                let output1: IDXGIOutput1 = output.cast().ok()?;
+                let duplication = output1.DuplicateOutput(&device).ok()?;
+                Some(Self {
+                    monitor_id: monitor.id.clone(),
+                    native_id: monitor.native_id,
+                    origin_x: monitor.origin_x,
+                    origin_y: monitor.origin_y,
+                    device,
+                    context,
+                    duplication,
+                    staging: None,
+                    staging_w: 0,
+                    staging_h: 0,
+                })
+            }
+        }
+
+        fn matches_monitor(&self, monitor: &DesktopMonitorInfo) -> bool {
+            self.monitor_id == monitor.id
+                && self.native_id == monitor.native_id
+                && self.origin_x == monitor.origin_x
+                && self.origin_y == monitor.origin_y
+        }
+
+        fn capture_rgba(&mut self) -> (DxgiCaptureOutcome, bool) {
+            use windows::core::Interface;
+            use windows::Win32::Graphics::Direct3D11::{
+                D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
+                D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Texture2D,
+            };
+            use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+            use windows::Win32::Graphics::Dxgi::{
+                DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+                IDXGIResource,
+            };
+
+            unsafe {
+                let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut res_opt: Option<IDXGIResource> = None;
+                match self
+                    .duplication
+                    .AcquireNextFrame(0, &mut frame_info, &mut res_opt)
+                {
+                    Ok(()) => {}
+                    Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        return (DxgiCaptureOutcome::Unchanged, false);
+                    }
+                    Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
+                        return (DxgiCaptureOutcome::FallbackGdi, true);
+                    }
+                    Err(_) => {
+                        return (DxgiCaptureOutcome::FallbackGdi, true);
+                    }
+                }
+
+                let outcome = (|| -> Option<(u32, u32, Vec<u8>)> {
+                    let res = res_opt?;
+                    let src_tex: ID3D11Texture2D = res.cast().ok()?;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    src_tex.GetDesc(&mut desc);
+                    let w = desc.Width;
+                    let h = desc.Height;
+                    if w == 0 || h == 0 {
+                        return None;
+                    }
+                    if self.staging.is_none() || self.staging_w != w || self.staging_h != h {
+                        let staging_desc = D3D11_TEXTURE2D_DESC {
+                            Width: w,
+                            Height: h,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: desc.Format,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_STAGING,
+                            BindFlags: 0,
+                            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                            MiscFlags: 0,
+                        };
+                        let mut st_opt: Option<ID3D11Texture2D> = None;
+                        self.device
+                            .CreateTexture2D(&staging_desc, None, Some(&mut st_opt))
+                            .ok()?;
+                        self.staging = st_opt;
+                        self.staging_w = w;
+                        self.staging_h = h;
+                    }
+                    let staging = self.staging.as_ref()?;
+                    self.context.CopyResource(staging, &src_tex);
+
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    self.context
+                        .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .ok()?;
+                    let row_bytes = (w as usize) * 4;
+                    let pitch = mapped.RowPitch as usize;
+                    let mut rgba = Vec::new();
+                    if !mapped.pData.is_null() && pitch >= row_bytes {
+                        rgba.resize(row_bytes * (h as usize), 255);
+                        let base = mapped.pData as *const u8;
+                        for y in 0..(h as usize) {
+                            let src_row = std::slice::from_raw_parts(base.add(y * pitch), row_bytes);
+                            let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
+                            super::bgra_to_rgba_u32(src_row, dst_row);
+                        }
+                    }
+                    self.context.Unmap(staging, 0);
+                    if rgba.is_empty() {
+                        None
+                    } else {
+                        Some((w, h, rgba))
+                    }
+                })();
+
+                let _ = self.duplication.ReleaseFrame();
+                match outcome {
+                    Some((w, h, rgba)) => (DxgiCaptureOutcome::Frame(w, h, rgba), false),
+                    None => (DxgiCaptureOutcome::FallbackGdi, false),
+                }
+            }
+        }
+    }
+
+    struct WinDxgiState {
+        duplicator: Option<WinDxgiDuplicator>,
+        last_init_fail: Option<std::time::Instant>,
+    }
+
+    static WIN_DXGI_CACHE: std::sync::OnceLock<std::sync::Mutex<WinDxgiState>> =
+        std::sync::OnceLock::new();
+
     extern "system" fn monitor_enum_cb(
         hmonitor: *mut c_void,
         _hdc: *mut c_void,
@@ -1286,6 +1520,12 @@ mod platform {
     }
 
     pub fn stop_capture() {
+        if let Some(lock) = WIN_DXGI_CACHE.get() {
+            if let Ok(mut dxgi) = lock.lock() {
+                dxgi.duplicator = None;
+                dxgi.last_init_fail = None;
+            }
+        }
         if let Some(lock) = WIN_GDI_CACHE.get() {
             if let Ok(mut cache) = lock.lock() {
                 cache.release_resources();
@@ -1308,9 +1548,67 @@ mod platform {
         0
     }
 
-    /// Captures a monitor via a persistent cached GDI DIB section and skips allocation/swizzle/seq bump
-    /// whenever the raw BGRA pixels are unchanged since the previous frame (0 B/s on static desktops).
+    fn try_capture_monitor_dxgi(monitor: &DesktopMonitorInfo) -> DxgiCaptureOutcome {
+        let lock = WIN_DXGI_CACHE.get_or_init(|| {
+            std::sync::Mutex::new(WinDxgiState {
+                duplicator: None,
+                last_init_fail: None,
+            })
+        });
+        let Ok(mut state) = lock.lock() else {
+            return DxgiCaptureOutcome::FallbackGdi;
+        };
+        let needs_init = match state.duplicator.as_ref() {
+            Some(d) => !d.matches_monitor(monitor),
+            None => true,
+        };
+        if needs_init {
+            if state
+                .last_init_fail
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+            {
+                return DxgiCaptureOutcome::FallbackGdi;
+            }
+            state.duplicator = WinDxgiDuplicator::try_create(monitor);
+            if state.duplicator.is_none() {
+                state.last_init_fail = Some(std::time::Instant::now());
+                return DxgiCaptureOutcome::FallbackGdi;
+            }
+            state.last_init_fail = None;
+        }
+        let Some(ref mut dup) = state.duplicator else {
+            return DxgiCaptureOutcome::FallbackGdi;
+        };
+        let (outcome, lost) = dup.capture_rgba();
+        if lost {
+            state.duplicator = None;
+            state.last_init_fail = Some(std::time::Instant::now());
+        }
+        outcome
+    }
+
+    /// Captures a monitor using **DXGI Desktop Duplication** (`<1ms` GPU capture, up to 120fps,
+    /// zero CPU/bandwidth on static screens via `DXGI_ERROR_WAIT_TIMEOUT`), automatically falling
+    /// back to a persistent cached GDI DIB section with 64-bit dirty-frame hashing (e.g. UAC/RDP/
+    /// Session 0 or initial frame before first DWM present).
     pub fn capture_monitor_rgba_now(monitor: &DesktopMonitorInfo) -> Option<(u32, u32, u32, Vec<u8>)> {
+        match try_capture_monitor_dxgi(monitor) {
+            DxgiCaptureOutcome::Frame(w, h, rgba) => {
+                let seq = WIN_CAPTURE_SEQ
+                    .fetch_add(1, Ordering::Relaxed)
+                    .wrapping_add(1)
+                    .max(1);
+                return Some((w, h, seq, rgba));
+            }
+            DxgiCaptureOutcome::Unchanged => {
+                if WIN_CAPTURE_SEQ.load(Ordering::Relaxed) > 0 {
+                    return None;
+                }
+                // First frame right after connect before DWM repaints: grab 1 initial snapshot via GDI.
+            }
+            DxgiCaptureOutcome::FallbackGdi => {}
+        }
+
         let w = monitor.width.clamp(320, 3840) as i32;
         let h = monitor.height.clamp(240, 2160) as i32;
         let cache_lock = WIN_GDI_CACHE.get_or_init(|| std::sync::Mutex::new(WinGdiCaptureCache::empty()));
