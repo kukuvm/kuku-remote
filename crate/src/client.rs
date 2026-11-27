@@ -23,7 +23,7 @@ use kuku_proto::{
     VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
 };
 use tokio::io::AsyncReadExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::ws::{
     WsFrame, base64_decode, base64_encode, client_ws_connect, try_pop_ws_frame_stateful,
@@ -389,14 +389,29 @@ impl KrpRemoteClient {
         let connected = Arc::new(AtomicBool::new(true));
         let rpc_waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<KrpRpcMessage>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let (dead_tx, mut dead_rx_w) = watch::channel(false);
+        let dead_rx_r = dead_tx.subscribe();
+        let session_started_at = Instant::now();
+        let last_rx_ms = Arc::new(AtomicU64::new(0));
 
         let connected_w = Arc::clone(&connected);
+        let waiters_w = Arc::clone(&rpc_waiters);
+        let dead_tx_w = dead_tx.clone();
+        let last_rx_w = Arc::clone(&last_rx_ms);
         tokio::spawn(async move {
-            let mut ping_interval = tokio::time::interval(Duration::from_secs(12));
+            const PING_INTERVAL: Duration = Duration::from_secs(3);
+            const HEARTBEAT_TIMEOUT_MS: u64 = 10_000;
+            let mut ping_interval = tokio::time::interval(PING_INTERVAL);
             ping_interval.tick().await;
             loop {
                 let next_item = tokio::select! {
                     biased;
+                    _ = dead_rx_w.changed() => {
+                        if *dead_rx_w.borrow() {
+                            break;
+                        }
+                        None
+                    }
                     hi = high_rx.recv() => match hi {
                         Some(item) => Some(item),
                         None => break,
@@ -406,6 +421,11 @@ impl KrpRemoteClient {
                         None => break,
                     },
                     _ = ping_interval.tick() => {
+                        let elapsed_ms = session_started_at.elapsed().as_millis() as u64;
+                        let seen_ms = last_rx_w.load(Ordering::Relaxed);
+                        if elapsed_ms.saturating_sub(seen_ms) >= HEARTBEAT_TIMEOUT_MS {
+                            break;
+                        }
                         if write_ws_frame(&mut writer, 0x9, b"kp", true).await.is_err() {
                             break;
                         }
@@ -430,6 +450,10 @@ impl KrpRemoteClient {
                 }
             }
             connected_w.store(false, Ordering::SeqCst);
+            if let Ok(mut q) = waiters_w.lock() {
+                q.clear();
+            }
+            let _ = dead_tx_w.send(true);
         });
 
         let client = Arc::new(Self {
@@ -455,12 +479,20 @@ impl KrpRemoteClient {
 
         let client_reader = Arc::clone(&client);
         let high_tx_reader = high_tx.clone();
+        let dead_tx_r = dead_tx;
+        let mut dead_rx_r = dead_rx_r;
+        let last_rx_r = Arc::clone(&last_rx_ms);
         tokio::spawn(async move {
             loop {
                 while let Ok(Some(ws_frame)) = try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag) {
+                    last_rx_r.store(session_started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
                     match ws_frame {
                         WsFrame::Close => {
                             client_reader.connected.store(false, Ordering::SeqCst);
+                            if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                q.clear();
+                            }
+                            let _ = dead_tx_r.send(true);
                             return;
                         }
                         WsFrame::Ping(p) => {
@@ -565,13 +597,38 @@ impl KrpRemoteClient {
                     }
                 }
 
-                match tokio::time::timeout(Duration::from_secs(36), reader.read(&mut chunk)).await {
-                    Ok(Ok(n)) if n > 0 => rx_buf.extend_from_slice(&chunk[..n]),
-                    _ => {
+                let read_step = tokio::select! {
+                    biased;
+                    _ = dead_rx_r.changed() => {
+                        if *dead_rx_r.borrow() {
+                            Err(())
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    r = tokio::time::timeout(Duration::from_secs(12), reader.read(&mut chunk)) => {
+                        match r {
+                            Ok(Ok(n)) if n > 0 => Ok(Some(n)),
+                            _ => Err(()),
+                        }
+                    }
+                };
+                match read_step {
+                    Ok(Some(n)) => {
+                        last_rx_r.store(
+                            session_started_at.elapsed().as_millis() as u64,
+                            Ordering::Relaxed,
+                        );
+                        rx_buf.extend_from_slice(&chunk[..n]);
+                    }
+                    Ok(None) => {}
+                    Err(()) => {
                         client_reader.connected.store(false, Ordering::SeqCst);
                         if let Ok(mut q) = client_reader.rpc_waiters.lock() {
                             q.clear();
                         }
+                        let _ = dead_tx_r.send(true);
+                        let _ = high_tx_reader.send(OutboundItem::Close);
                         break;
                     }
                 }
@@ -615,6 +672,9 @@ impl KrpRemoteClient {
     }
 
     pub async fn call_rpc(&self, req: KrpRpcRequest, timeout_secs: u64) -> Result<KrpRpcMessage, String> {
+        if !self.is_connected() {
+            return Err("remote peer disconnected".to_owned());
+        }
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let mut val = serde_json::to_value(&req).map_err(|e| e.to_string())?;
         if let Some(obj) = val.as_object_mut() {
@@ -867,6 +927,9 @@ impl KrpRemoteClient {
 
     pub fn disconnect(&self) {
         self.connected.store(false, Ordering::SeqCst);
+        if let Ok(mut q) = self.rpc_waiters.lock() {
+            q.clear();
+        }
         let _ = self.high_tx.send(OutboundItem::Close);
     }
 

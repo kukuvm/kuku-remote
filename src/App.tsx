@@ -232,6 +232,14 @@ export default function App() {
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
   const manualDisconnectIdsRef = useRef<Set<string>>(new Set());
   const autoConnectingIdsRef = useRef<Set<string>>(new Set());
+  const knownConnectedRef = useRef<
+    Map<string, { addr: string; pin?: string | null; isDirect: boolean }>
+  >(new Map());
+  const savedAddrPinsRef = useRef<Map<string, string>>(new Map());
+  const pendingReconnectRef = useRef<
+    Map<string, { hostId: string; addr: string; pin?: string | null; attempts: number; lastTryAt: number }>
+  >(new Map());
+  const [hasPendingReconnect, setHasPendingReconnect] = useState(false);
   const [scanning, setScanning] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [manualAddr, setManualAddr] = useState("");
@@ -421,8 +429,40 @@ export default function App() {
 
   const refreshHosts = useCallback(async () => {
     try {
-      const list = await remoteApi.listConnectedHosts();
+      const list = (await remoteApi.listConnectedHosts()).filter((h) => h.connected);
       setHosts(list);
+
+      const liveIds = new Set(list.map((h) => h.host_id));
+      let queuedAny = false;
+      for (const h of list) {
+        pendingReconnectRef.current.delete(h.host_id);
+        knownConnectedRef.current.set(h.host_id, {
+          addr: h.addr,
+          pin: savedAddrPinsRef.current.get(h.addr) ?? null,
+          isDirect: h.transport_kind === "direct_p2p",
+        });
+      }
+      for (const [hostId, meta] of knownConnectedRef.current.entries()) {
+        if (liveIds.has(hostId) || manualDisconnectIdsRef.current.has(hostId)) {
+          continue;
+        }
+        knownConnectedRef.current.delete(hostId);
+        if (meta.isDirect && meta.addr && !meta.addr.startsWith("ws://") && !meta.addr.startsWith("wss://")) {
+          pendingReconnectRef.current.set(hostId, {
+            hostId,
+            addr: meta.addr,
+            pin: meta.pin,
+            attempts: 0,
+            lastTryAt: 0,
+          });
+          queuedAny = true;
+        }
+      }
+      setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+      if (queuedAny) {
+        void remoteApi.scanLanHosts(450).then(setDiscovered).catch(() => {});
+      }
+
       if (windowView.kind !== "vm" && list.length > 0 && !selectedHostId) {
         setSelectedHostId(list[0].host_id);
         if (list[0].targets.length > 0) {
@@ -559,9 +599,16 @@ export default function App() {
   const handleConnect = useCallback(
     async (addr: string, pin?: string | null) => {
       if (!addr.trim()) return;
+      const cleanAddr = addr.trim();
+      if (pin && pin.trim()) {
+        savedAddrPinsRef.current.set(cleanAddr, pin.trim());
+      }
       setConnecting(true);
       try {
-        const view = await remoteApi.connectRemoteHost(addr.trim(), pin ?? null, true);
+        const view = await remoteApi.connectRemoteHost(cleanAddr, pin ?? null, true);
+        manualDisconnectIdsRef.current.delete(view.host_id);
+        pendingReconnectRef.current.delete(view.host_id);
+        setHasPendingReconnect(pendingReconnectRef.current.size > 0);
         await activateConnectedHost(view);
         const bms = await remoteApi.listSavedBookmarks();
         setBookmarks(bms);
@@ -582,15 +629,60 @@ export default function App() {
     [hosts]
   );
 
-  // Periodic health poll while connected (1.2s fast poll while a VM is booting so video starts ASAP).
+  // Periodic health poll while connected or reconnecting (1.2s while booting/reconnecting, 2.5s active)
+  // so unexpected VM host shutdowns clear immediately without requiring manual "Disconnect".
   useEffect(() => {
-    if (hosts.length === 0) return;
-    const intervalMs = hasTransitioningTarget ? 1200 : 5000;
+    if (hosts.length === 0 && !hasPendingReconnect) return;
+    const intervalMs = hasTransitioningTarget || hasPendingReconnect ? 1200 : 2500;
     const timer = window.setInterval(() => {
       void refreshHosts();
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [hosts.length, hasTransitioningTarget, refreshHosts]);
+  }, [hosts.length, hasTransitioningTarget, hasPendingReconnect, refreshHosts]);
+
+  // Silently auto-reconnect dropped direct/LAN peers once the VM host comes back online (up to ~2 min).
+  useEffect(() => {
+    if (!hasPendingReconnect) return;
+    const tryReconnectPending = () => {
+      const now = Date.now();
+      for (const [hostId, entry] of pendingReconnectRef.current.entries()) {
+        if (manualDisconnectIdsRef.current.has(hostId) || autoConnectingIdsRef.current.has(hostId)) {
+          continue;
+        }
+        if (entry.attempts >= 24) {
+          pendingReconnectRef.current.delete(hostId);
+          setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+          continue;
+        }
+        if (entry.lastTryAt > 0 && now - entry.lastTryAt < 4500) {
+          continue;
+        }
+        const discoveredMatch = discovered.find((d) => d.beacon.host_id === hostId);
+        const targetAddr = discoveredMatch?.addr ?? entry.addr;
+        entry.attempts += 1;
+        entry.lastTryAt = now;
+        autoConnectingIdsRef.current.add(hostId);
+        void remoteApi
+          .connectRemoteHost(targetAddr, entry.pin ?? null, false)
+          .then(() => {
+            pendingReconnectRef.current.delete(hostId);
+            setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+            return refreshHosts();
+          })
+          .catch(() => {
+            if (entry.attempts % 2 === 0) {
+              void remoteApi.scanLanHosts(450).then(setDiscovered).catch(() => {});
+            }
+          })
+          .finally(() => {
+            autoConnectingIdsRef.current.delete(hostId);
+          });
+      }
+    };
+    tryReconnectPending();
+    const timer = window.setInterval(tryReconnectPending, 2000);
+    return () => window.clearInterval(timer);
+  }, [hasPendingReconnect, discovered, refreshHosts]);
 
   // Initial bootstrap: lean path for `?view=vm` & `?view=settings`, full sync for main window.
   useEffect(() => {
@@ -3318,13 +3410,25 @@ export default function App() {
               void remoteApi
                 .controlRemoteTarget(hostId, targetId, action)
                 .then(refreshHosts)
-                .catch((e) => showToast(String(e)));
+                .catch((e) => {
+                  showToast(String(e));
+                  void refreshHosts();
+                });
             }}
             onRefreshHostTargets={(hostId) => {
-              void remoteApi.refreshHostTargets(hostId).then(refreshHosts).catch((e) => showToast(String(e)));
+              void remoteApi
+                .refreshHostTargets(hostId)
+                .then(refreshHosts)
+                .catch((e) => {
+                  showToast(String(e));
+                  void refreshHosts();
+                });
             }}
             onDisconnectHost={(hostId) => {
               manualDisconnectIdsRef.current.add(hostId);
+              knownConnectedRef.current.delete(hostId);
+              pendingReconnectRef.current.delete(hostId);
+              setHasPendingReconnect(pendingReconnectRef.current.size > 0);
               void remoteApi.disconnectRemoteHost(hostId).then(refreshHosts);
             }}
           />

@@ -503,13 +503,18 @@ pub(crate) fn get_client(
     state: &RemoteAppState,
     host_id: &str,
 ) -> Result<Arc<KrpRemoteClient>, String> {
-    state
+    let mut map = state
         .clients
         .lock()
-        .map_err(|_| "clients lock poisoned".to_owned())?
-        .get(host_id)
-        .cloned()
-        .ok_or_else(|| format!("host '{host_id}' is not connected"))
+        .map_err(|_| "clients lock poisoned".to_owned())?;
+    let Some(client) = map.get(host_id).cloned() else {
+        return Err(format!("host '{host_id}' is not connected"));
+    };
+    if !client.is_connected() {
+        map.remove(host_id);
+        return Err(format!("host '{host_id}' disconnected"));
+    }
+    Ok(client)
 }
 
 pub(crate) fn spawn_standalone_remote_window(
