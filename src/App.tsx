@@ -74,6 +74,27 @@ type QueryWindowView =
 
 const WALL_TARGETS_STORAGE_KEY = "kuku-remote-wall-targets";
 
+const CURSOR_KIND_CSS_MAP: readonly string[] = [
+  "default",
+  "pointer",
+  "text",
+  "crosshair",
+  "grab",
+  "grabbing",
+  "ew-resize",
+  "ns-resize",
+  "nwse-resize",
+  "nesw-resize",
+  "not-allowed",
+  "wait",
+  "none",
+];
+
+function cursorShapeByteToCss(shape: number, visible: boolean): string {
+  if (!visible) return "none";
+  return CURSOR_KIND_CSS_MAP[shape] ?? "default";
+}
+
 function parseQueryWindowView(): QueryWindowView {
   if (typeof window === "undefined") return { kind: "main" };
   const params = new URLSearchParams(window.location.search);
@@ -171,6 +192,8 @@ export default function App() {
   const [agentHostStatus, setAgentHostStatus] = useState<AgentHostStatusView | null>(null);
   const [desktopPermissions, setDesktopPermissions] = useState<DesktopPermissionStatus | null>(null);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
+  const cachedCanvasRectRef = useRef<DOMRect | null>(null);
+  const cachedStageRectRef = useRef<DOMRect | null>(null);
   const lastDesktopPosRef = useRef<{ x: number; y: number }>({ x: 32768, y: 32768 });
   const pendingMouseHoverRef = useRef<{ hostId: string; px: number; py: number } | null>(null);
   const mouseHoverRafRef = useRef<number>(0);
@@ -1323,7 +1346,17 @@ export default function App() {
     });
 
     const enqueueBuffer = (buf: ArrayBuffer) => {
-      if (cancelled || buf.byteLength < 12) return;
+      if (cancelled) return;
+      // 7-byte OP_CURSOR_SHAPE_SYNC (0x08) pushed directly over frame_ws (< 1ms latency)
+      if (buf.byteLength === 7) {
+        const u8 = new Uint8Array(buf);
+        if (u8[0] === 0x08) {
+          const nextCss = cursorShapeByteToCss(u8[1], u8[2] !== 0);
+          setRemoteCursorCss((prev) => (prev === nextCss ? prev : nextCss));
+          return;
+        }
+      }
+      if (buf.byteLength < 12) return;
       const dv = new DataView(buf);
       if (buf.byteLength > 20 && dv.getUint32(0, true) === LIVE_H264_PACKET_MAGIC) {
         const h264Seq = dv.getUint32(12, true);
@@ -1405,6 +1438,7 @@ export default function App() {
             return;
           }
           wsConnected = true;
+          remoteApi.registerLiveFrameSocket(activeHostId, socket);
           if (pollTimer) {
             window.clearTimeout(pollTimer);
             pollTimer = 0;
@@ -1419,10 +1453,12 @@ export default function App() {
 
         socket.onerror = () => {
           wsConnected = false;
+          remoteApi.unregisterLiveFrameSocket(activeHostId, socket);
           scheduleFallbackPoll(8);
         };
 
         socket.onclose = () => {
+          remoteApi.unregisterLiveFrameSocket(activeHostId, socket);
           if (ws === socket) {
             wsConnected = false;
             ws = null;
@@ -1465,6 +1501,7 @@ export default function App() {
       if (pollTimer) window.clearTimeout(pollTimer);
       if (rafId) cancelAnimationFrame(rafId);
       if (ws) {
+        remoteApi.unregisterLiveFrameSocket(activeHostId, ws);
         ws.onclose = null;
         ws.onerror = null;
         ws.onmessage = null;
@@ -1492,6 +1529,29 @@ export default function App() {
     streamReconnectNonce,
   ]);
 
+  // Cache stage & canvas DOMRects via ResizeObserver + scroll/resize invalidation so 250-1000Hz
+  // pointermove events never trigger synchronous DOM layout reflows.
+  useEffect(() => {
+    const invalidate = () => {
+      cachedCanvasRectRef.current = null;
+      cachedStageRectRef.current = null;
+    };
+    invalidate();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(invalidate);
+      if (canvasRef.current) ro.observe(canvasRef.current);
+      if (stageBoxRef.current) ro.observe(stageBoxRef.current);
+    }
+    window.addEventListener("resize", invalidate, { passive: true });
+    window.addEventListener("scroll", invalidate, { passive: true, capture: true });
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", invalidate);
+      window.removeEventListener("scroll", invalidate, true);
+    };
+  }, [activeSection, activeHostId, activeTargetId]);
+
   const handleCanvasPointer = useCallback(
     (
       phase: "down" | "move" | "up",
@@ -1499,7 +1559,10 @@ export default function App() {
     ) => {
       const canvas = canvasRef.current;
       if (!canvas || !activeHost || !activeTarget) return;
-      const rect = canvas.getBoundingClientRect();
+      if (phase === "down" || !cachedCanvasRectRef.current) {
+        cachedCanvasRectRef.current = canvas.getBoundingClientRect();
+      }
+      const rect = cachedCanvasRectRef.current;
       if (rect.width <= 0 || rect.height <= 0) return;
 
       const nx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
@@ -1507,7 +1570,10 @@ export default function App() {
 
       if (activeIsDesktop) {
         const stageEl = stageBoxRef.current ?? canvas;
-        const stageRect = stageEl.getBoundingClientRect();
+        if (phase === "down" || !cachedStageRectRef.current) {
+          cachedStageRectRef.current = stageEl.getBoundingClientRect();
+        }
+        const stageRect = cachedStageRectRef.current;
         const setVp = (next: ViewportTransform) => {
           const clamped = clampViewport(next);
           viewportRef.current = clamped;
@@ -1909,9 +1975,9 @@ export default function App() {
     return () => document.removeEventListener("pointerlockchange", onLockChange);
   }, []);
 
-  // Poll synced remote cursor shape (`OP_CURSOR_SHAPE_SYNC`) and pushed auto-clipboard updates.
+  // Poll pushed auto-clipboard updates when enabled (cursor shape now arrives in <1ms over `frame_ws`!).
   useEffect(() => {
-    if (!streamShouldRun || !activeHostId || !activeHostConnected) return;
+    if (!streamShouldRun || !activeHostId || !activeHostConnected || !autoClipboard) return;
     let cancelled = false;
     const timer = window.setInterval(() => {
       if (cancelled) return;
@@ -1919,12 +1985,7 @@ export default function App() {
         .pollRemoteLiveMeta(activeHostId, lastPushedClipSeqRef.current)
         .then((meta) => {
           if (cancelled) return;
-          if (activeIsDesktop) {
-            const nextCss = meta.cursor_visible ? meta.cursor_css : "none";
-            setRemoteCursorCss((prev) => (prev === nextCss ? prev : nextCss));
-          }
           if (
-            autoClipboard &&
             meta.clipboard_text &&
             meta.clipboard_seq > lastPushedClipSeqRef.current
           ) {
@@ -1935,12 +1996,12 @@ export default function App() {
           }
         })
         .catch(() => {});
-    }, 220);
+    }, 650);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [streamShouldRun, activeHostId, activeHostConnected, activeIsDesktop, autoClipboard, showToast, t]);
+  }, [streamShouldRun, activeHostId, activeHostConnected, autoClipboard, showToast, t]);
 
   // Native HTML5 Gamepad -> KRP `OP_INPUT_GAMEPAD` (0% CPU when no physical controller is attached).
   useEffect(() => {

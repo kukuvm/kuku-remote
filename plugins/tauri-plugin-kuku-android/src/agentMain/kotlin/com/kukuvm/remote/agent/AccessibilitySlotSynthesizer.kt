@@ -162,14 +162,18 @@ class AccessibilitySlotSynthesizer(
                     val existing = activeSlots.get(pointerId) ?: return false
                     activeSlots.remove(pointerId)
                     stopKeepAliveLocked()
+                    val isStationaryTap = kotlin.math.abs(existing.lastX - clampedX) < 1f &&
+                        kotlin.math.abs(existing.lastY - clampedY) < 1f
                     val path = Path().apply {
                         moveTo(existing.lastX, existing.lastY)
-                        lineTo(clampedX, clampedY)
+                        if (!isStationaryTap) {
+                            lineTo(clampedX, clampedY)
+                        }
                     }
                     existing.activeStroke.continueStroke(
                         path,
                         0L,
-                        STEP_DURATION_MS,
+                        if (isStationaryTap) 1L else STEP_DURATION_MS,
                         false,
                     )
                 }

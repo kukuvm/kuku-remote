@@ -258,7 +258,12 @@ class KukuMediaProjectionService : Service() {
                 setInteger(MediaFormat.KEY_FRAME_RATE, 60)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
                 setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
+                setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                     setInteger(MediaFormat.KEY_LATENCY, 1)
                 }
                 setInteger(
@@ -581,7 +586,9 @@ class KukuMediaProjectionService : Service() {
             if (sinceSeq <= 0L) {
                 return h264Queue.lastOrNull { it.keyframe }
             }
-            h264Queue.firstOrNull { it.seq > sinceSeq }
+            // Instant catch-up: jump directly to newest IDR keyframe if a newer GOP arrived while congested
+            h264Queue.lastOrNull { it.seq > sinceSeq && it.keyframe }
+                ?: h264Queue.firstOrNull { it.seq > sinceSeq }
         }
 
         fun requestSyncFrame() {

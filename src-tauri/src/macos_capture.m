@@ -868,35 +868,81 @@ void kuku_macos_free_buffer(uint8_t *ptr) {
 }
 
 /// Returns compact `CursorShapeKind` (`0..=12`) for the current system cursor on macOS.
+/// Cached & throttled to 25Hz (40ms) with precomputed reference TIFFs so cursor sync costs ~0% CPU
+/// instead of re-encoding 9 NSImage TIFF streams on every server loop tick.
 uint8_t kuku_macos_current_cursor_shape(void) {
+    static os_unfair_lock sCursorLock = OS_UNFAIR_LOCK_INIT;
+    static uint64_t sLastCheckNs = 0;
+    static uint8_t sLastKind = 0;
+    static uintptr_t sLastCursorPtr = 0;
+    static mach_timebase_info_data_t sTimebase = { 0, 0 };
+    static NSData *sRefTiffs[8] = { nil };
+    static const uint8_t sRefKinds[8] = { 1, 2, 3, 4, 5, 6, 7, 10 };
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        mach_timebase_info(&sTimebase);
+        @autoreleasepool {
+            NSCursor *refs[8] = {
+                [NSCursor pointingHandCursor],
+                [NSCursor IBeamCursor],
+                [NSCursor crosshairCursor],
+                [NSCursor openHandCursor],
+                [NSCursor closedHandCursor],
+                [NSCursor resizeLeftRightCursor],
+                [NSCursor resizeUpDownCursor],
+                [NSCursor operationNotAllowedCursor],
+            };
+            for (size_t i = 0; i < 8; i++) {
+                NSImage *img = refs[i] ? refs[i].image : nil;
+                sRefTiffs[i] = img ? [img TIFFRepresentation] : nil;
+            }
+        }
+    });
+
+    uint64_t nowTicks = mach_continuous_time();
+    uint64_t nowNs = (sTimebase.denom > 0)
+        ? ((nowTicks * (uint64_t)sTimebase.numer) / (uint64_t)sTimebase.denom)
+        : (nowTicks * 41ULL);
+
+    os_unfair_lock_lock(&sCursorLock);
+    if (sLastCheckNs != 0 && (nowNs - sLastCheckNs) < 40000000ULL) {
+        uint8_t cached = sLastKind;
+        os_unfair_lock_unlock(&sCursorLock);
+        return cached;
+    }
+    sLastCheckNs = nowNs;
+    uintptr_t prevPtr = sLastCursorPtr;
+    uint8_t prevKind = sLastKind;
+    os_unfair_lock_unlock(&sCursorLock);
+
     @autoreleasepool {
         NSCursor *cur = [NSCursor currentSystemCursor];
         if (!cur) {
-            return 0; // Default
-        }
-        NSImage *img = cur.image;
-        NSData *curTiff = img ? [img TIFFRepresentation] : nil;
-        if (!curTiff) {
+            os_unfair_lock_lock(&sCursorLock);
+            sLastCursorPtr = 0;
+            sLastKind = 0;
+            os_unfair_lock_unlock(&sCursorLock);
             return 0;
         }
-        struct { NSCursor *ref; uint8_t kind; } table[] = {
-            { [NSCursor pointingHandCursor], 1 },
-            { [NSCursor IBeamCursor], 2 },
-            { [NSCursor crosshairCursor], 3 },
-            { [NSCursor openHandCursor], 4 },
-            { [NSCursor closedHandCursor], 5 },
-            { [NSCursor resizeLeftRightCursor], 6 },
-            { [NSCursor resizeUpDownCursor], 7 },
-            { [NSCursor operationNotAllowedCursor], 10 },
-        };
-        for (size_t i = 0; i < sizeof(table) / sizeof(table[0]); i++) {
-            NSImage *refImg = table[i].ref.image;
-            if (!refImg) continue;
-            NSData *refTiff = [refImg TIFFRepresentation];
-            if (refTiff && [curTiff isEqualToData:refTiff]) {
-                return table[i].kind;
+        uintptr_t curPtr = (uintptr_t)(__bridge void *)cur;
+        if (curPtr != 0 && curPtr == prevPtr) {
+            return prevKind;
+        }
+        uint8_t detected = 0;
+        NSImage *img = cur.image;
+        NSData *curTiff = img ? [img TIFFRepresentation] : nil;
+        if (curTiff) {
+            for (size_t i = 0; i < 8; i++) {
+                if (sRefTiffs[i] && [curTiff isEqualToData:sRefTiffs[i]]) {
+                    detected = sRefKinds[i];
+                    break;
+                }
             }
         }
-        return 0;
+        os_unfair_lock_lock(&sCursorLock);
+        sLastCursorPtr = curPtr;
+        sLastKind = detected;
+        os_unfair_lock_unlock(&sCursorLock);
+        return detected;
     }
 }
