@@ -858,7 +858,7 @@ async fn serve_krp_ws_stream(
                                         0
                                     };
                                     let is_first = last_sent_seq == 0;
-                                    let want_h264 = cfg!(target_os = "macos")
+                                    let want_h264 = cfg!(any(target_os = "macos", target_os = "windows"))
                                         && client_accepts_h264
                                         && !h264_failed
                                         && (mask_outbound || !is_loopback);
