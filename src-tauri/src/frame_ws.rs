@@ -228,7 +228,14 @@ async fn send_binary_ws_frame<W: AsyncWriteExt + Unpin>(
         hdr[2..10].copy_from_slice(&(len as u64).to_be_bytes());
         10
     };
-    writer.write_all(&hdr[..hdr_len]).await?;
-    writer.write_all(payload).await?;
+    if len <= 256 * 1024 {
+        let mut combined = Vec::with_capacity(hdr_len + len);
+        combined.extend_from_slice(&hdr[..hdr_len]);
+        combined.extend_from_slice(payload);
+        writer.write_all(&combined).await?;
+    } else {
+        writer.write_all(&hdr[..hdr_len]).await?;
+        writer.write_all(payload).await?;
+    }
     Ok(())
 }

@@ -51,6 +51,35 @@ pub struct DesktopPermissionStatus {
     pub input_control_granted: bool,
 }
 
+/// Fast 64-bit word hash over a raw BGRA/RGBA frame buffer for zero-waste static-screen detection.
+pub fn fast_hash_frame_u64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        h ^= w;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for &b in rem {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^ (bytes.len() as u64)
+}
+
+/// Fast 32-bit word BGRA -> RGBA swizzle (sets alpha = 255) for desktop framebuffer capture.
+pub fn bgra_to_rgba_u32(src: &[u8], dst: &mut [u8]) {
+    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        let px = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+        let rgba = ((px & 0x0000_00FF) << 16)
+            | (px & 0x0000_FF00)
+            | ((px >> 16) & 0x0000_00FF)
+            | 0xFF00_0000;
+        d.copy_from_slice(&rgba.to_le_bytes());
+    }
+}
+
 /// Maps normalized `0..=65535` (or raw pixel) desktop pointer coords onto a monitor's global bounds.
 pub fn map_pointer_to_monitor(
     monitor: &DesktopMonitorInfo,
@@ -271,7 +300,20 @@ mod platform {
         fn kuku_macos_prompt_accessibility() -> i32;
         fn kuku_macos_capture_start(display_id: u32, max_w: u32, max_h: u32, fps: u32) -> i32;
         fn kuku_macos_capture_stop();
+        fn kuku_macos_capture_set_h264_mode(enabled: i32);
+        fn kuku_macos_capture_set_h264_bitrate(bitrate_bps: u32);
+        fn kuku_macos_capture_request_h264_keyframe();
+        fn kuku_macos_capture_take_h264(
+            after_seq: u32,
+            out_w: *mut u32,
+            out_h: *mut u32,
+            out_seq: *mut u32,
+            out_is_key: *mut u8,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> i32;
         fn kuku_macos_capture_latest_seq() -> u32;
+        fn kuku_macos_capture_latest_h264_seq() -> u32;
         fn kuku_macos_capture_take_rgba(
             since_seq: u32,
             out_w: *mut u32,
@@ -413,7 +455,8 @@ mod platform {
     }
 
     pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
-        let rc = unsafe { kuku_macos_capture_start(monitor.native_id as u32, 1920, 1200, fps) };
+        let desired_fps = fps.max(monitor.refresh_rate.clamp(30, 120)).clamp(30, 120);
+        let rc = unsafe { kuku_macos_capture_start(monitor.native_id as u32, 1920, 1200, desired_fps) };
         rc == 0
     }
 
@@ -421,8 +464,50 @@ mod platform {
         unsafe { kuku_macos_capture_stop() };
     }
 
+    pub fn set_h264_mode(enabled: bool) {
+        unsafe { kuku_macos_capture_set_h264_mode(i32::from(enabled)) };
+    }
+
+    pub fn set_h264_bitrate(bitrate_bps: u32) {
+        unsafe { kuku_macos_capture_set_h264_bitrate(bitrate_bps) };
+    }
+
+    pub fn request_h264_keyframe() {
+        unsafe { kuku_macos_capture_request_h264_keyframe() };
+    }
+
+    pub fn take_captured_h264(after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut seq = 0u32;
+        let mut is_key = 0u8;
+        let mut ptr_out: *mut u8 = ptr::null_mut();
+        let mut len_out: usize = 0;
+        let ok = unsafe {
+            kuku_macos_capture_take_h264(
+                after_seq,
+                &mut w,
+                &mut h,
+                &mut seq,
+                &mut is_key,
+                &mut ptr_out,
+                &mut len_out,
+            )
+        };
+        if ok != 1 || ptr_out.is_null() || len_out == 0 {
+            return None;
+        }
+        let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
+        unsafe { kuku_macos_free_buffer(ptr_out) };
+        Some((w, h, seq, is_key != 0, data))
+    }
+
     pub fn latest_capture_seq() -> u32 {
         unsafe { kuku_macos_capture_latest_seq() }
+    }
+
+    pub fn latest_h264_seq() -> u32 {
+        unsafe { kuku_macos_capture_latest_h264_seq() }
     }
 
     pub fn take_captured_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
@@ -1016,6 +1101,114 @@ mod platform {
 
     static WIN_CAPTURE_SEQ: AtomicU32 = AtomicU32::new(0);
 
+    struct WinGdiCaptureCache {
+        mem_dc: *mut c_void,
+        dib: *mut c_void,
+        old_obj: *mut c_void,
+        bits: *mut c_void,
+        width: i32,
+        height: i32,
+        last_hash: u64,
+        has_hash: bool,
+    }
+
+    // SAFETY: GDI capture cache is exclusively accessed behind a global `Mutex`.
+    unsafe impl Send for WinGdiCaptureCache {}
+
+    impl WinGdiCaptureCache {
+        fn empty() -> Self {
+            Self {
+                mem_dc: ptr::null_mut(),
+                dib: ptr::null_mut(),
+                old_obj: ptr::null_mut(),
+                bits: ptr::null_mut(),
+                width: 0,
+                height: 0,
+                last_hash: 0,
+                has_hash: false,
+            }
+        }
+
+        fn release_resources(&mut self) {
+            unsafe {
+                if !self.mem_dc.is_null() && !self.old_obj.is_null() {
+                    SelectObject(self.mem_dc, self.old_obj);
+                    self.old_obj = ptr::null_mut();
+                }
+                if !self.dib.is_null() {
+                    DeleteObject(self.dib);
+                    self.dib = ptr::null_mut();
+                }
+                if !self.mem_dc.is_null() {
+                    DeleteDC(self.mem_dc);
+                    self.mem_dc = ptr::null_mut();
+                }
+            }
+            self.bits = ptr::null_mut();
+            self.width = 0;
+            self.height = 0;
+            self.has_hash = false;
+        }
+
+        fn ensure_surface(&mut self, screen_dc: *mut c_void, w: i32, h: i32) -> bool {
+            if !self.mem_dc.is_null()
+                && !self.dib.is_null()
+                && !self.bits.is_null()
+                && self.width == w
+                && self.height == h
+            {
+                return true;
+            }
+            self.release_resources();
+            unsafe {
+                let mem_dc = CreateCompatibleDC(screen_dc);
+                if mem_dc.is_null() {
+                    return false;
+                }
+                let bmi = BITMAPINFO {
+                    bmi_header: BITMAPINFOHEADER {
+                        bi_size: size_of::<BITMAPINFOHEADER>() as u32,
+                        bi_width: w,
+                        bi_height: -h, // top-down DIB
+                        bi_planes: 1,
+                        bi_bit_count: 32,
+                        bi_compression: 0,
+                        bi_size_image: 0,
+                        bi_x_pels_per_meter: 0,
+                        bi_y_pels_per_meter: 0,
+                        bi_clr_used: 0,
+                        bi_clr_important: 0,
+                    },
+                    bmi_colors: [0],
+                };
+                let mut bits: *mut c_void = ptr::null_mut();
+                let dib = CreateDIBSection(mem_dc, &bmi, 0, &mut bits, ptr::null_mut(), 0);
+                if dib.is_null() || bits.is_null() {
+                    DeleteDC(mem_dc);
+                    return false;
+                }
+                let old_obj = SelectObject(mem_dc, dib);
+                self.mem_dc = mem_dc;
+                self.dib = dib;
+                self.old_obj = old_obj;
+                self.bits = bits;
+                self.width = w;
+                self.height = h;
+                self.has_hash = false;
+                true
+            }
+        }
+    }
+
+    impl Drop for WinGdiCaptureCache {
+        fn drop(&mut self) {
+            self.release_resources();
+        }
+    }
+
+    static WIN_GDI_CACHE: std::sync::OnceLock<std::sync::Mutex<WinGdiCaptureCache>> =
+        std::sync::OnceLock::new();
+
     extern "system" fn monitor_enum_cb(
         hmonitor: *mut c_void,
         _hdc: *mut c_void,
@@ -1092,51 +1285,47 @@ mod platform {
         true
     }
 
-    pub fn stop_capture() {}
+    pub fn stop_capture() {
+        if let Some(lock) = WIN_GDI_CACHE.get() {
+            if let Ok(mut cache) = lock.lock() {
+                cache.release_resources();
+            }
+        }
+    }
+
+    pub fn set_h264_mode(_enabled: bool) {}
+    pub fn set_h264_bitrate(_bitrate_bps: u32) {}
+    pub fn request_h264_keyframe() {}
+    pub fn take_captured_h264(_after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
+        None
+    }
 
     pub fn latest_capture_seq() -> u32 {
         WIN_CAPTURE_SEQ.load(Ordering::Relaxed)
     }
 
+    pub fn latest_h264_seq() -> u32 {
+        0
+    }
+
+    /// Captures a monitor via a persistent cached GDI DIB section and skips allocation/swizzle/seq bump
+    /// whenever the raw BGRA pixels are unchanged since the previous frame (0 B/s on static desktops).
     pub fn capture_monitor_rgba_now(monitor: &DesktopMonitorInfo) -> Option<(u32, u32, u32, Vec<u8>)> {
         let w = monitor.width.clamp(320, 3840) as i32;
         let h = monitor.height.clamp(240, 2160) as i32;
+        let cache_lock = WIN_GDI_CACHE.get_or_init(|| std::sync::Mutex::new(WinGdiCaptureCache::empty()));
+        let mut cache = cache_lock.lock().ok()?;
         unsafe {
             let screen_dc = GetDC(ptr::null_mut());
             if screen_dc.is_null() {
                 return None;
             }
-            let mem_dc = CreateCompatibleDC(screen_dc);
-            if mem_dc.is_null() {
+            if !cache.ensure_surface(screen_dc, w, h) {
                 ReleaseDC(ptr::null_mut(), screen_dc);
                 return None;
             }
-            let bmi = BITMAPINFO {
-                bmi_header: BITMAPINFOHEADER {
-                    bi_size: size_of::<BITMAPINFOHEADER>() as u32,
-                    bi_width: w,
-                    bi_height: -h, // top-down DIB
-                    bi_planes: 1,
-                    bi_bit_count: 32,
-                    bi_compression: 0,
-                    bi_size_image: 0,
-                    bi_x_pels_per_meter: 0,
-                    bi_y_pels_per_meter: 0,
-                    bi_clr_used: 0,
-                    bi_clr_important: 0,
-                },
-                bmi_colors: [0],
-            };
-            let mut bits: *mut c_void = ptr::null_mut();
-            let dib = CreateDIBSection(mem_dc, &bmi, 0, &mut bits, ptr::null_mut(), 0);
-            if dib.is_null() || bits.is_null() {
-                DeleteDC(mem_dc);
-                ReleaseDC(ptr::null_mut(), screen_dc);
-                return None;
-            }
-            let old = SelectObject(mem_dc, dib);
             let blt_ok = BitBlt(
-                mem_dc,
+                cache.mem_dc,
                 0,
                 0,
                 w,
@@ -1146,26 +1335,24 @@ mod platform {
                 monitor.origin_y,
                 SRCCOPY | CAPTUREBLT,
             );
-            let mut rgba = Vec::new();
-            if blt_ok != 0 {
-                let total = (w as usize) * (h as usize) * 4;
-                let src = std::slice::from_raw_parts(bits as *const u8, total);
-                rgba.resize(total, 255);
-                for (s, d) in src.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
-                    d[0] = s[2]; // R
-                    d[1] = s[1]; // G
-                    d[2] = s[0]; // B
-                    d[3] = 255;
-                }
-            }
-            SelectObject(mem_dc, old);
-            DeleteObject(dib);
-            DeleteDC(mem_dc);
             ReleaseDC(ptr::null_mut(), screen_dc);
-            if rgba.is_empty() {
+            if blt_ok == 0 {
                 return None;
             }
-            let seq = WIN_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
+            let total = (w as usize) * (h as usize) * 4;
+            let src = std::slice::from_raw_parts(cache.bits as *const u8, total);
+            let hash = super::fast_hash_frame_u64(src);
+            if cache.has_hash && cache.last_hash == hash && WIN_CAPTURE_SEQ.load(Ordering::Relaxed) > 0 {
+                return None;
+            }
+            cache.last_hash = hash;
+            cache.has_hash = true;
+            let mut rgba = vec![255u8; total];
+            super::bgra_to_rgba_u32(src, &mut rgba);
+            let seq = WIN_CAPTURE_SEQ
+                .fetch_add(1, Ordering::Relaxed)
+                .wrapping_add(1)
+                .max(1);
             Some((w as u32, h as u32, seq, rgba))
         }
     }
@@ -1661,7 +1848,18 @@ mod platform {
 
     pub fn stop_capture() {}
 
+    pub fn set_h264_mode(_enabled: bool) {}
+    pub fn set_h264_bitrate(_bitrate_bps: u32) {}
+    pub fn request_h264_keyframe() {}
+    pub fn take_captured_h264(_after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
+        None
+    }
+
     pub fn latest_capture_seq() -> u32 {
+        0
+    }
+
+    pub fn latest_h264_seq() -> u32 {
         0
     }
 
@@ -1696,8 +1894,9 @@ mod platform {
 
 pub use platform::{
     current_cursor_shape, dispatch_input, ensure_capture_started, get_clipboard,
-    latest_capture_seq, list_monitors, permission_status, request_permission, send_key_combo,
-    set_clipboard, stop_capture, take_captured_rgba,
+    latest_capture_seq, latest_h264_seq, list_monitors, permission_status, request_h264_keyframe,
+    request_permission, send_key_combo, set_clipboard, set_h264_bitrate, set_h264_mode,
+    stop_capture, take_captured_h264, take_captured_rgba,
 };
 
 #[cfg(target_os = "windows")]
@@ -1735,6 +1934,21 @@ mod tests {
         assert_eq!(hid_usage_to_windows_vk(0x04), Some(0x41)); // VK_A
         assert_eq!(hid_usage_to_windows_vk(0x28), Some(0x0D)); // VK_RETURN
         assert_eq!(hid_usage_to_windows_vk(0xE3), Some(0x5B)); // VK_LWIN
+    }
+
+    #[test]
+    fn bgra_u32_swizzle_and_dirty_frame_hash_are_exact() {
+        let mut bgra = vec![10u8, 20, 30, 0, 200, 150, 100, 128];
+        let mut rgba = vec![0u8; bgra.len()];
+        bgra_to_rgba_u32(&bgra, &mut rgba);
+        assert_eq!(rgba, vec![30, 20, 10, 255, 100, 150, 200, 255]);
+
+        let h1 = fast_hash_frame_u64(&bgra);
+        let h2 = fast_hash_frame_u64(&bgra);
+        assert_eq!(h1, h2);
+        bgra[5] ^= 1;
+        let h3 = fast_hash_frame_u64(&bgra);
+        assert_ne!(h1, h3);
     }
 
     #[cfg(target_os = "macos")]
