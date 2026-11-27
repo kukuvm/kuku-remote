@@ -154,7 +154,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   } = props;
 
   const q = searchQuery.trim().toLowerCase();
-  const connectedIds = new Set(hosts.map((h) => h.host_id));
+  const liveHosts = hosts.filter((h) => h.connected);
+  const connectedIds = new Set(liveHosts.map((h) => h.host_id));
   const cloudNodeIds = new Set(
     cloudNodes.filter((n) => n.krp_port > 0).map((n) => n.device_id)
   );
@@ -177,7 +178,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   };
 
   const allHostEntries: UnifiedHostGroup[] = [
-    ...hosts.map((host) => ({
+    ...liveHosts.map((host) => ({
       kind: "connected" as const,
       host,
       bucket: classifyBucket(host.targets, host.host_platform),

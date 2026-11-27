@@ -428,4 +428,48 @@ mod tests {
         let _ = shutdown_tx.send(true);
         let _ = std::fs::remove_dir_all(&scratch);
     }
+
+    #[tokio::test]
+    async fn client_detects_server_shutdown_and_fails_fast_on_rpc() {
+        let scratch = std::env::temp_dir().join(format!("kuku-remote-drop-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let backend = Arc::new(FakePhoneAgentBackend {
+            staging: scratch.clone(),
+            received_touches: Arc::new(Mutex::new(Vec::new())),
+            received_navs: Arc::new(Mutex::new(Vec::new())),
+            installed_packages: Arc::new(Mutex::new(Vec::new())),
+            clipboard: Arc::new(Mutex::new(String::new())),
+            frame_rgba: Arc::new(vec![0u8; 32]),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            shutdown_rx,
+        )
+        .unwrap();
+
+        let client = KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Test Client",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(client.is_connected());
+
+        // Host terminates -> client must mark disconnected rapidly and fail RPCs immediately.
+        let _ = shutdown_tx.send(true);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while client.is_connected() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!client.is_connected());
+        let err = client.refresh_targets().await.unwrap_err();
+        assert!(err.contains("disconnected"), "unexpected err: {err}");
+
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
 }

@@ -11,9 +11,10 @@ use kuku_proto::{
     AndroidApkFlavor, CloudChangePasswordRequest, CloudDeleteAccountRequest, CloudLoginRequest,
     CloudLoginResponse, CloudPolicyRefreshResponse, CloudRefreshRequest, CloudRegisterRequest,
     DeviceMeshLease, EntitlementPolicy, MeshDeviceRegistration, MeshNodeSummary,
-    OfficialRelayNodeCert, RelaySessionRequest, RelaySessionTicket, RemoteNodeKind,
-    SelfHostedPeerAnnounce, SelfHostedPeersResponse, SelfHostedRelayNode, SignalEnvelope,
-    TransportPathKind, derive_peer_code, percent_encode, private_node_scope_id, ws_to_http_base,
+    OfficialRelayNodeCert, RelayNodeRttProbe, RelaySessionRequest, RelaySessionTicket,
+    RemoteNodeKind, SelfHostedPeerAnnounce, SelfHostedPeersResponse, SelfHostedRelayNode,
+    SignalEnvelope, TransportPathKind, derive_peer_code, percent_encode, private_node_scope_id,
+    ws_to_http_base,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -757,6 +758,18 @@ impl CloudClient {
         target_device_id: &str,
         preferred_relay_node_id: Option<&str>,
     ) -> Result<RelaySessionTicket, String> {
+        self.open_relay_session_smart(access_token, target_device_id, preferred_relay_node_id, &[], &[])
+            .await
+    }
+
+    pub async fn open_relay_session_smart(
+        &self,
+        access_token: &str,
+        target_device_id: &str,
+        preferred_relay_node_id: Option<&str>,
+        node_rtts: &[RelayNodeRttProbe],
+        exclude_node_ids: &[String],
+    ) -> Result<RelaySessionTicket, String> {
         let resp = self
             .http
             .post(format!("{}/v1/mesh/relay/session", self.base_url))
@@ -764,6 +777,8 @@ impl CloudClient {
             .json(&RelaySessionRequest {
                 target_device_id: target_device_id.to_owned(),
                 preferred_relay_node_id: preferred_relay_node_id.map(str::to_owned),
+                node_rtts: node_rtts.to_vec(),
+                exclude_node_ids: exclude_node_ids.to_vec(),
             })
             .send()
             .await
@@ -1368,33 +1383,108 @@ async fn connect_via_relay_paths(
         }
     }
 
-    // Nearest Official Managed Rust Relay / Cloud Relay fallback (auto latency-probed + 120s cached)
+    // Load-balanced + RTT-aware Official Managed Rust Relay with automatic 1-shot failover
     let (Some(c), Some(tok)) = (cloud, access_token.filter(|s| !s.trim().is_empty())) else {
         return Err("direct P2P unreachable and no Cloud session or self-hosted relay configured".into());
     };
-    let auto_nearest_id: Option<String> = match preferred_official_node_id
+    let explicit_node = preferred_official_node_id
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(explicit) => Some(explicit.to_owned()),
-        None => select_nearest_official_relay_node(c, tok)
-            .await
-            .map(|(cert, _rtt)| cert.node_id),
+        .filter(|s| !s.is_empty());
+    let rtts: Vec<RelayNodeRttProbe> = if explicit_node.is_none() {
+        probe_official_relay_rtts(c, tok).await
+    } else {
+        Vec::new()
     };
-    let ticket = c
-        .open_relay_session_with_node(tok, target_device_id, auto_nearest_id.as_deref())
-        .await?;
-    let client = crate::client::KrpRemoteClient::connect_via_relay_with_account(
-        &ticket.controller_ws_url(),
-        TransportPathKind::OfficialRelay,
-        self_device_name,
-        self_os,
-        security_pin,
-        Some(tok.to_owned()),
-        self_user_id.map(str::to_owned),
-    )
-    .await?;
-    Ok((client, TransportPathKind::OfficialRelay))
+
+    let mut exclude_ids: Vec<String> = Vec::new();
+    let mut last_err = String::new();
+    let max_attempts = if explicit_node.is_some() { 1 } else { 2 };
+    for _attempt in 0..max_attempts {
+        let ticket = c
+            .open_relay_session_smart(tok, target_device_id, explicit_node, &rtts, &exclude_ids)
+            .await?;
+        match crate::client::KrpRemoteClient::connect_via_relay_with_account(
+            &ticket.controller_ws_url(),
+            TransportPathKind::OfficialRelay,
+            self_device_name,
+            self_os,
+            security_pin.clone(),
+            Some(tok.to_owned()),
+            self_user_id.map(str::to_owned),
+        )
+        .await
+        {
+            Ok(client) => return Ok((client, TransportPathKind::OfficialRelay)),
+            Err(err) => {
+                last_err = err;
+                if let Some(failed_id) = ticket.relay_node_id {
+                    tracing::warn!(node_id = %failed_id, error = %last_err, "official relay node connect failed; failing over to next node");
+                    exclude_ids.push(failed_id);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+static RELAY_RTT_TABLE_CACHE: OnceLock<
+    RwLock<Option<(String, Vec<RelayNodeRttProbe>, Instant)>>,
+> = OnceLock::new();
+
+/// Probes all verified Official Relay nodes in parallel (450ms budget, 120s cache) so `KuKu Cloud`
+/// can combine client-observed RTT with real-time server load (sessions / bandwidth / CPU) when
+/// assigning the optimal relay server.
+pub async fn probe_official_relay_rtts(
+    cloud: &CloudClient,
+    access_token: &str,
+) -> Vec<RelayNodeRttProbe> {
+    let cache = RELAY_RTT_TABLE_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = cache.read() {
+        if let Some((ref base, ref list, ts)) = *guard {
+            if base == &cloud.base_url && ts.elapsed() < Duration::from_secs(120) {
+                return list.clone();
+            }
+        }
+    }
+    let Ok((_auth, certs)) = cloud.list_official_relay_nodes(access_token).await else {
+        return Vec::new();
+    };
+    if certs.is_empty() {
+        if let Ok(mut guard) = cache.write() {
+            *guard = Some((cloud.base_url.clone(), Vec::new(), Instant::now()));
+        }
+        return Vec::new();
+    }
+    let mut probes = tokio::task::JoinSet::new();
+    for cert in certs {
+        probes.spawn(async move {
+            let rtt = measure_relay_rtt_ms(&cert.ws_url).await?;
+            Some(RelayNodeRttProbe {
+                node_id: cert.node_id,
+                rtt_ms: rtt,
+            })
+        });
+    }
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(450);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => break,
+            res = probes.join_next() => {
+                let Some(res) = res else { break; };
+                if let Ok(Some(probe)) = res {
+                    out.push(probe);
+                }
+            }
+        }
+    }
+    out.sort_by_key(|p| p.rtt_ms);
+    if let Ok(mut guard) = cache.write() {
+        *guard = Some((cloud.base_url.clone(), out.clone(), Instant::now()));
+    }
+    out
 }
 
 /// Connects to a target `MeshNodeSummary` using strict same-account isolation & RustDesk-style P2P priority:

@@ -1203,9 +1203,12 @@ pub fn disconnect_remote_host(host_id: String, state: State<'_, RemoteAppState>)
 
 #[tauri::command]
 pub fn list_connected_hosts(state: State<'_, RemoteAppState>) -> Vec<ConnectedHostView> {
-    let Ok(map) = state.clients.lock() else {
+    let Ok(mut map) = state.clients.lock() else {
         return Vec::new();
     };
+    // Evict dropped/crashed peers automatically so all clients clear stale cards and can auto-reconnect
+    // without requiring a manual "Disconnect" click.
+    map.retain(|_, c| c.is_connected());
     let mut views: Vec<ConnectedHostView> = map
         .values()
         .map(|c| ConnectedHostView {
@@ -1213,7 +1216,7 @@ pub fn list_connected_hosts(state: State<'_, RemoteAppState>) -> Vec<ConnectedHo
             host_name: c.host_name.clone(),
             host_platform: c.host_platform.clone(),
             addr: c.addr.clone(),
-            connected: c.is_connected(),
+            connected: true,
             transport_kind: c.transport_kind,
             rtt_ms: c.handshake_rtt_ms,
             policy: c.cached_policy(),
