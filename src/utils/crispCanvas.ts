@@ -1,0 +1,347 @@
+/**
+ * HiDPI Retina + WebGL Contrast-Adaptive Sharpening framebuffer presenter for KuKu Remote.
+ *
+ * Uploads incoming RGBA8888 guest frames directly to a GPU texture (`texSubImage2D`) and draws
+ * with hardware linear sampling + subtle CAS sharpening instead of CPU 2D `putImageData`,
+ * with automatic 2D Canvas fallback when WebGL is unavailable.
+ */
+export class CrispFrameRenderer {
+  private canvas: HTMLCanvasElement;
+  private gl: WebGLRenderingContext | null = null;
+  private program: WebGLProgram | null = null;
+  private texture: WebGLTexture | null = null;
+  private vbo: WebGLBuffer | null = null;
+  private uTexelSizeLoc: WebGLUniformLocation | null = null;
+  private uSharpenLoc: WebGLUniformLocation | null = null;
+  private texW = 0;
+  private texH = 0;
+  private glFailed = false;
+  private onContextLostBound: ((e: Event) => void) | null = null;
+  private onContextRestoredBound: (() => void) | null = null;
+
+  constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+    this.onContextLostBound = (e: Event) => {
+      e.preventDefault();
+      this.program = null;
+      this.texture = null;
+      this.vbo = null;
+      this.uTexelSizeLoc = null;
+      this.uSharpenLoc = null;
+      this.texW = 0;
+      this.texH = 0;
+    };
+    this.onContextRestoredBound = () => {
+      this.gl = null;
+      this.glFailed = false;
+      this.initWebGL();
+    };
+    this.canvas.addEventListener("webglcontextlost", this.onContextLostBound, false);
+    this.canvas.addEventListener("webglcontextrestored", this.onContextRestoredBound, false);
+    this.initWebGL();
+  }
+
+  private initWebGL() {
+    if (this.gl || this.glFailed) return;
+    const gl = this.canvas.getContext("webgl", {
+      alpha: false,
+      antialias: false,
+      depth: false,
+      stencil: false,
+      preserveDrawingBuffer: false,
+      powerPreference: "high-performance",
+    });
+    if (!gl) {
+      this.glFailed = true;
+      return;
+    }
+
+    const vsSrc = `
+      attribute vec2 aPos;
+      varying vec2 vUv;
+      void main() {
+        vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+        gl_Position = vec4(aPos, 0.0, 1.0);
+      }
+    `;
+    const fsSrc = `
+      precision mediump float;
+      uniform sampler2D uTex;
+      uniform vec2 uTexelSize;
+      uniform float uSharpen;
+      varying vec2 vUv;
+      void main() {
+        vec3 c = texture2D(uTex, vUv).rgb;
+        if (uSharpen <= 0.001) {
+          gl_FragColor = vec4(c, 1.0);
+          return;
+        }
+        vec3 n = texture2D(uTex, vUv + vec2(0.0, -uTexelSize.y)).rgb;
+        vec3 s = texture2D(uTex, vUv + vec2(0.0,  uTexelSize.y)).rgb;
+        vec3 w = texture2D(uTex, vUv + vec2(-uTexelSize.x, 0.0)).rgb;
+        vec3 e = texture2D(uTex, vUv + vec2( uTexelSize.x, 0.0)).rgb;
+
+        vec3 blur = (n + s + w + e) * 0.25;
+        vec3 high = c - blur;
+        vec3 minN = min(c, min(min(n, s), min(w, e)));
+        vec3 maxN = max(c, max(max(n, s), max(w, e)));
+        vec3 sharpened = clamp(c + high * uSharpen, minN * 0.96, maxN * 1.04);
+        gl_FragColor = vec4(clamp(sharpened, 0.0, 1.0), 1.0);
+      }
+    `;
+
+    const compile = (type: number, src: string): WebGLShader | null => {
+      const sh = gl.createShader(type);
+      if (!sh) return null;
+      gl.shaderSource(sh, src);
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+        gl.deleteShader(sh);
+        return null;
+      }
+      return sh;
+    };
+
+    const vs = compile(gl.VERTEX_SHADER, vsSrc);
+    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+    if (!vs || !fs) {
+      this.glFailed = true;
+      return;
+    }
+
+    const prog = gl.createProgram();
+    if (!prog) {
+      this.glFailed = true;
+      return;
+    }
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      gl.deleteProgram(prog);
+      this.glFailed = true;
+      return;
+    }
+
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(
+      gl.ARRAY_BUFFER,
+      new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]),
+      gl.STATIC_DRAW
+    );
+    const aPos = gl.getAttribLocation(prog, "aPos");
+    gl.enableVertexAttribArray(aPos);
+    gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+
+    this.gl = gl;
+    this.program = prog;
+    this.texture = tex;
+    this.vbo = vbo;
+    this.uTexelSizeLoc = gl.getUniformLocation(prog, "uTexelSize");
+    this.uSharpenLoc = gl.getUniformLocation(prog, "uSharpen");
+  }
+
+  public render(
+    buf: ArrayBuffer,
+    byteOffset: number,
+    w: number,
+    h: number,
+    sharpen = true
+  ) {
+    if (this.gl && !this.gl.isContextLost() && this.program && this.texture) {
+      const gl = this.gl;
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const rect = this.canvas.getBoundingClientRect();
+      const maxBackingW = Math.min(2880, Math.round(w * 1.5));
+      const maxBackingH = Math.min(2880, Math.round(h * 1.5));
+      const targetW =
+        rect.width > 0
+          ? Math.max(w, Math.min(maxBackingW, Math.round(rect.width * dpr)))
+          : w;
+      const targetH =
+        rect.height > 0
+          ? Math.max(h, Math.min(maxBackingH, Math.round(rect.height * dpr)))
+          : h;
+
+      if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+        this.canvas.width = targetW;
+        this.canvas.height = targetH;
+      }
+
+      const canvasAspect = targetW / Math.max(1, targetH);
+      const guestAspect = w / Math.max(1, h);
+      let vw = targetW;
+      let vh = targetH;
+      let vx = 0;
+      let vy = 0;
+      if (canvasAspect > guestAspect) {
+        vw = Math.round(targetH * guestAspect);
+        vx = Math.round((targetW - vw) / 2);
+      } else {
+        vh = Math.round(targetW / guestAspect);
+        vy = Math.round((targetH - vh) / 2);
+      }
+
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      const pixels = new Uint8Array(buf, byteOffset, w * h * 4);
+      if (this.texW !== w || this.texH !== h) {
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA,
+          w,
+          h,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          pixels
+        );
+        this.texW = w;
+        this.texH = h;
+      } else {
+        gl.texSubImage2D(
+          gl.TEXTURE_2D,
+          0,
+          0,
+          0,
+          w,
+          h,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          pixels
+        );
+      }
+
+      gl.viewport(0, 0, targetW, targetH);
+      gl.clearColor(0.02, 0.02, 0.025, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      gl.viewport(vx, vy, Math.max(1, vw), Math.max(1, vh));
+      gl.useProgram(this.program);
+      gl.uniform2f(this.uTexelSizeLoc, 1 / w, 1 / h);
+      gl.uniform1f(this.uSharpenLoc, sharpen ? 0.55 : 0.0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return;
+    }
+
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+    const ctx = this.canvas.getContext("2d");
+    if (ctx) {
+      const rgba = new Uint8ClampedArray(buf, byteOffset, w * h * 4);
+      ctx.putImageData(new ImageData(rgba, w, h), 0, 0);
+    }
+  }
+
+  /**
+   * Zero-copy GPU texture upload for a hardware-decoded WebCodecs `VideoFrame`.
+   * Caller retains ownership and must call `frame.close()` after this returns.
+   */
+  public renderVideoFrame(frame: VideoFrame, sharpen = true) {
+    const w = frame.displayWidth || frame.codedWidth;
+    const h = frame.displayHeight || frame.codedHeight;
+    if (w <= 0 || h <= 0) return;
+
+    if (this.gl && !this.gl.isContextLost() && this.program && this.texture) {
+      const gl = this.gl;
+      const dpr = Math.max(1, window.devicePixelRatio || 1);
+      const rect = this.canvas.getBoundingClientRect();
+      const maxBackingW = Math.min(2880, Math.round(w * 1.5));
+      const maxBackingH = Math.min(2880, Math.round(h * 1.5));
+      const targetW =
+        rect.width > 0
+          ? Math.max(w, Math.min(maxBackingW, Math.round(rect.width * dpr)))
+          : w;
+      const targetH =
+        rect.height > 0
+          ? Math.max(h, Math.min(maxBackingH, Math.round(rect.height * dpr)))
+          : h;
+
+      if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+        this.canvas.width = targetW;
+        this.canvas.height = targetH;
+      }
+
+      const canvasAspect = targetW / Math.max(1, targetH);
+      const guestAspect = w / Math.max(1, h);
+      let vw = targetW;
+      let vh = targetH;
+      let vx = 0;
+      let vy = 0;
+      if (canvasAspect > guestAspect) {
+        vw = Math.round(targetH * guestAspect);
+        vx = Math.round((targetW - vw) / 2);
+      } else {
+        vh = Math.round(targetW / guestAspect);
+        vy = Math.round((targetH - vh) / 2);
+      }
+
+      gl.bindTexture(gl.TEXTURE_2D, this.texture);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        frame as unknown as TexImageSource
+      );
+      this.texW = w;
+      this.texH = h;
+
+      gl.viewport(0, 0, targetW, targetH);
+      gl.clearColor(0.02, 0.02, 0.025, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+
+      gl.viewport(vx, vy, Math.max(1, vw), Math.max(1, vh));
+      gl.useProgram(this.program);
+      gl.uniform2f(this.uTexelSizeLoc, 1 / w, 1 / h);
+      gl.uniform1f(this.uSharpenLoc, sharpen ? 0.45 : 0.0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      return;
+    }
+
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+    }
+    const ctx = this.canvas.getContext("2d");
+    if (ctx) {
+      ctx.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h);
+    }
+  }
+
+  public dispose() {
+    if (this.onContextLostBound) {
+      this.canvas.removeEventListener("webglcontextlost", this.onContextLostBound, false);
+      this.onContextLostBound = null;
+    }
+    if (this.onContextRestoredBound) {
+      this.canvas.removeEventListener("webglcontextrestored", this.onContextRestoredBound, false);
+      this.onContextRestoredBound = null;
+    }
+    if (this.gl) {
+      if (this.texture) this.gl.deleteTexture(this.texture);
+      if (this.vbo) this.gl.deleteBuffer(this.vbo);
+      if (this.program) this.gl.deleteProgram(this.program);
+    }
+    this.gl = null;
+    this.program = null;
+    this.texture = null;
+    this.vbo = null;
+    this.canvas.width = 0;
+    this.canvas.height = 0;
+  }
+}

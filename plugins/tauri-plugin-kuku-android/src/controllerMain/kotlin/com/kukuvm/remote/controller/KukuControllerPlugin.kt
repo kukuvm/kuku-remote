@@ -3,12 +3,19 @@ package com.kukuvm.remote.controller
 import android.app.Activity
 import android.content.pm.ShortcutManager
 import android.util.Base64
+import android.webkit.WebView
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.kukuvm.remote.KukuWindowInsetsBridge
+
+@InvokeArg
+class SystemBarThemeArgs {
+    var light: Boolean = false
+}
 
 @InvokeArg
 class PinShortcutArgs {
@@ -26,6 +33,18 @@ class PinShortcutArgs {
  */
 @TauriPlugin
 class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
+
+    override fun load(webView: WebView) {
+        super.load(webView)
+        KukuWindowInsetsBridge.attach(activity, webView)
+    }
+
+    @Command
+    fun setSystemBarTheme(invoke: Invoke) {
+        val args = invoke.parseArgs(SystemBarThemeArgs::class.java)
+        KukuWindowInsetsBridge.setSystemBarTheme(activity, args.light)
+        invoke.resolve()
+    }
 
     @Command
     fun isShortcutSupported(invoke: Invoke) {

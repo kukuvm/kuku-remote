@@ -1,72 +1,193 @@
 #!/usr/bin/env python3
-"""Configure generated Tauri Android Gradle project with KuKu Remote's 3 productFlavors."""
+"""Wire generated Tauri Android project for a KuKu Remote edition (`controller`, `agent`, `full`)."""
 
 import os
 import pathlib
 import re
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-ANDROID_GEN = ROOT / "apps" / "kuku-remote" / "src-tauri" / "gen" / "android"
-SETTINGS_GRADLE = ANDROID_GEN / "settings.gradle.kts"
+def resolve_remote_root() -> pathlib.Path:
+    here = pathlib.Path(__file__).resolve().parent
+    candidate = here.parent
+    if (candidate / "src-tauri" / "Cargo.toml").exists():
+        return candidate
+    alt = candidate / "kuku-remote"
+    if (alt / "src-tauri" / "Cargo.toml").exists():
+        return alt
+    raise SystemExit(f"Could not locate kuku-remote root from {__file__}")
+
+
+REMOTE_ROOT = resolve_remote_root()
+ANDROID_GEN = REMOTE_ROOT / "src-tauri" / "gen" / "android"
 APP_BUILD_GRADLE = ANDROID_GEN / "app" / "build.gradle.kts"
+PLUGIN_GRADLE = REMOTE_ROOT / "plugins" / "tauri-plugin-kuku-android" / "build.gradle.kts"
+
+FLAVOR_META = {
+    "controller": ("com.kukuvm.remote", "KuKu Remote"),
+    "agent": ("com.kukuvm.remote.agent", "KuKu Agent"),
+    "full": ("com.kukuvm.remote.full", "KuKu Remote Pro"),
+}
 
 
 def patch_settings():
-    text = SETTINGS_GRADLE.read_text(encoding="utf-8")
-    snippet = (
-        '\ninclude(":tauri-plugin-kuku-android")\n'
-        'project(":tauri-plugin-kuku-android").projectDir = file("../../plugins/tauri-plugin-kuku-android")\n'
-    )
-    if ":tauri-plugin-kuku-android" not in text:
-        SETTINGS_GRADLE.write_text(text + snippet, encoding="utf-8")
+    settings_kts = ANDROID_GEN / "settings.gradle.kts"
+    settings_groovy = ANDROID_GEN / "settings.gradle"
 
+    tauri_settings = ANDROID_GEN / "tauri.settings.gradle"
+    if not tauri_settings.exists():
+        tauri_settings.write_text("// Tauri plugin projects placeholder\n", encoding="utf-8")
 
-def patch_app_gradle():
-    text = APP_BUILD_GRADLE.read_text(encoding="utf-8")
-    flavor_block = '''
-    flavorDimensions += "edition"
-    productFlavors {
-        create("controller") {
-            dimension = "edition"
-            applicationId = "com.kukuvm.remote"
-            resValue("string", "app_name", "KuKu Remote")
-        }
-        create("agent") {
-            dimension = "edition"
-            applicationId = "com.kukuvm.remote.agent"
-            resValue("string", "app_name", "KuKu Agent")
-        }
-        create("full") {
-            dimension = "edition"
-            applicationId = "com.kukuvm.remote.full"
-            resValue("string", "app_name", "KuKu Remote Pro")
-        }
-    }
-'''
-    if 'flavorDimensions += "edition"' not in text:
-        # Insert inside android { ... } block
-        m = re.search(r"android\s*\{", text)
-        if not m:
-            raise RuntimeError("Could not find android { block in app/build.gradle.kts")
-        idx = m.end()
-        text = text[:idx] + "\n" + flavor_block + text[idx:]
-
-    if ':tauri-plugin-kuku-android' not in text:
-        if "dependencies {" in text:
-            text = text.replace(
-                "dependencies {",
-                'dependencies {\n    implementation(project(":tauri-plugin-kuku-android"))',
-                1,
+    if settings_kts.exists():
+        text = settings_kts.read_text(encoding="utf-8")
+        if ":tauri-plugin-kuku-android" not in text:
+            snippet = (
+                '\ninclude(":tauri-plugin-kuku-android")\n'
+                'project(":tauri-plugin-kuku-android").projectDir = file("../../../plugins/tauri-plugin-kuku-android")\n'
             )
-        else:
-            text += '\ndependencies {\n    implementation(project(":tauri-plugin-kuku-android"))\n}\n'
+            settings_kts.write_text(text + snippet, encoding="utf-8")
+    elif settings_groovy.exists():
+        text = settings_groovy.read_text(encoding="utf-8")
+        if ":tauri-plugin-kuku-android" not in text:
+            snippet = (
+                "\ninclude ':tauri-plugin-kuku-android'\n"
+                "project(':tauri-plugin-kuku-android').projectDir = file('../../../plugins/tauri-plugin-kuku-android')\n"
+            )
+            settings_groovy.write_text(text + snippet, encoding="utf-8")
+    else:
+        raise SystemExit(f"No settings.gradle(.kts) found under {ANDROID_GEN}")
 
+
+def patch_app_gradle(flavor: str):
+    app_id, app_label = FLAVOR_META[flavor]
+    tauri_build = ANDROID_GEN / "app" / "tauri.build.gradle.kts"
+    if not tauri_build.exists():
+        tauri_build.write_text("// Tauri build hook placeholder\n", encoding="utf-8")
+
+    text = APP_BUILD_GRADLE.read_text(encoding="utf-8")
+    text = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 36", text)
+    text = re.sub(r"targetSdk\s*=\s*\d+", "targetSdk = 35", text)
+    text = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 29", text)
+    text = re.sub(r'applicationId\s*=\s*"[^"]+"', f'applicationId = "{app_id}"', text)
+
+    version_file = REMOTE_ROOT.parent / "VERSION"
+    app_ver = (
+        version_file.read_text(encoding="utf-8").strip()
+        if version_file.exists()
+        else "0.1.0.0000"
+    )
+    ver_parts = app_ver.split(".")
+    build_seq = (1000 + int(ver_parts[3])) if len(ver_parts) == 4 and ver_parts[3].isdigit() else 1000
+    text = re.sub(r'versionName\s*=\s*[^\n]+', f'versionName = "{app_ver}"', text)
+    text = re.sub(r'versionCode\s*=\s*[^\n]+', f'versionCode = {build_seq}', text)
+
+    if "abiFilters" not in text:
+        text = text.replace(
+            "defaultConfig {",
+            'defaultConfig {\n        ndk {\n            abiFilters += "arm64-v8a"\n        }',
+            1,
+        )
+
+    if "missingDimensionStrategy" in text:
+        text = re.sub(
+            r'missingDimensionStrategy\("edition",\s*"[^"]+"\)',
+            f'missingDimensionStrategy("edition", "{flavor}")',
+            text,
+        )
+    else:
+        text = text.replace(
+            "defaultConfig {",
+            f'defaultConfig {{\n        missingDimensionStrategy("edition", "{flavor}")',
+            1,
+        )
+
+    if ":tauri-plugin-kuku-android" not in text:
+        text = text.replace(
+            "dependencies {",
+            'dependencies {\n    implementation(project(":tauri-plugin-kuku-android"))',
+            1,
+        )
     APP_BUILD_GRADLE.write_text(text, encoding="utf-8")
+
+    strings_xml = ANDROID_GEN / "app" / "src" / "main" / "res" / "values" / "strings.xml"
+    if strings_xml.exists():
+        strings_xml.write_text(
+            f'<resources>\n'
+            f'    <string name="app_name">{app_label}</string>\n'
+            f'    <string name="main_activity_title">{app_label}</string>\n'
+            f'</resources>\n',
+            encoding="utf-8",
+        )
+
+
+def patch_manifest_deeplink():
+    xml_dir = ANDROID_GEN / "app" / "src" / "main" / "res" / "xml"
+    xml_dir.mkdir(parents=True, exist_ok=True)
+    net_cfg = xml_dir / "network_security_config.xml"
+    net_cfg.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<network-security-config>\n'
+        '    <base-config cleartextTrafficPermitted="false" />\n'
+        '    <domain-config cleartextTrafficPermitted="true">\n'
+        '        <domain includeSubdomains="true">127.0.0.1</domain>\n'
+        '        <domain includeSubdomains="true">localhost</domain>\n'
+        '        <domain includeSubdomains="true">tauri.localhost</domain>\n'
+        '        <domain includeSubdomains="true">ipc.localhost</domain>\n'
+        '    </domain-config>\n'
+        '</network-security-config>\n',
+        encoding="utf-8",
+    )
+
+    manifest = ANDROID_GEN / "app" / "src" / "main" / "AndroidManifest.xml"
+    if not manifest.exists():
+        return
+    text = manifest.read_text(encoding="utf-8")
+    if "android:networkSecurityConfig" not in text:
+        text = text.replace(
+            "<application\n",
+            '<application\n        android:networkSecurityConfig="@xml/network_security_config"\n',
+            1,
+        )
+    if 'android:scheme="kukuremote"' not in text:
+        intent = (
+            '\n            <intent-filter>\n'
+            '                <action android:name="android.intent.action.VIEW" />\n'
+            '                <category android:name="android.intent.category.DEFAULT" />\n'
+            '                <category android:name="android.intent.category.BROWSABLE" />\n'
+            '                <data android:scheme="kukuremote" />\n'
+            '            </intent-filter>\n'
+        )
+        if "</activity>" in text:
+            text = text.replace("</activity>", intent + "        </activity>", 1)
+    manifest.write_text(text, encoding="utf-8")
+
+
+def patch_plugin_gradle():
+    if not PLUGIN_GRADLE.exists():
+        return
+    text = PLUGIN_GRADLE.read_text(encoding="utf-8")
+    if "JvmTarget" not in text and "kotlinOptions" in text:
+        text = text.replace(
+            '    kotlinOptions {\n        jvmTarget = "17"\n    }',
+            "",
+        )
+        PLUGIN_GRADLE.write_text(text, encoding="utf-8")
+
+
+def patch_build_task():
+    build_src = ANDROID_GEN / "buildSrc"
+    if not build_src.exists():
+        return
+    for bt in build_src.rglob("BuildTask.kt"):
+        text = bt.read_text(encoding="utf-8")
+        if 'val executable = """node"""' in text:
+            bt.write_text(
+                text.replace('val executable = """node"""', 'val executable = """pnpm"""'),
+                encoding="utf-8",
+            )
 
 
 def patch_cargo_feature(flavor: str):
-    cargo_toml = ROOT / "apps" / "kuku-remote" / "src-tauri" / "Cargo.toml"
+    cargo_toml = REMOTE_ROOT / "src-tauri" / "Cargo.toml"
     text = cargo_toml.read_text(encoding="utf-8")
     updated = re.sub(
         r'default\s*=\s*\["flavor-[a-z]+"\]',
@@ -77,15 +198,18 @@ def patch_cargo_feature(flavor: str):
 
 
 def main():
-    flavor = os.environ.get("KUKU_ANDROID_FLAVOR", "full").strip()
-    if flavor not in ("controller", "agent", "full"):
-        raise SystemExit(f"Unsupported flavor: {flavor}")
+    flavor = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("KUKU_ANDROID_FLAVOR", "full")).strip()
+    if flavor not in FLAVOR_META:
+        raise SystemExit(f"Unsupported KUKU_ANDROID_FLAVOR: {flavor}")
     if not ANDROID_GEN.exists():
         raise SystemExit(f"Generated Android project missing at {ANDROID_GEN}")
     patch_settings()
-    patch_app_gradle()
+    patch_app_gradle(flavor)
+    patch_manifest_deeplink()
+    patch_plugin_gradle()
+    patch_build_task()
     patch_cargo_feature(flavor)
-    print(f"Configured Android 3-flavor Gradle + Rust feature flavor-{flavor}")
+    print(f"Configured Android flavor={flavor} ({FLAVOR_META[flavor][0]}) at {ANDROID_GEN}")
 
 
 if __name__ == "__main__":

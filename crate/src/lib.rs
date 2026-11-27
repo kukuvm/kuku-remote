@@ -9,25 +9,32 @@ pub mod bridge;
 pub mod client;
 pub mod cloud;
 pub mod discovery;
+pub mod h264_vt;
 pub mod server;
 pub mod shortcut;
 pub mod ws;
 
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};
-pub use client::{DecodedRemoteFrame, KrpRemoteClient, LatestRemoteFrameStore};
+pub use client::{
+    DecodedRemoteFrame, EncodedH264Frame, KrpRemoteClient, LIVE_H264_PACKET_MAGIC,
+    LatestRemoteFrameStore,
+};
 pub use cloud::{
-    CloudClient, CloudMeshHandle, PersistedCloudSession, RelayRateLimiter, StandbySelfHostedConfig,
-    clear_cloud_session, clear_standby_self_hosted, connect_self_hosted_room,
-    http_base_to_ws_signal, load_cloud_session, load_self_hosted_relays,
-    load_standby_self_hosted, measure_relay_rtt_ms, now_epoch_ms, save_cloud_session,
+    CloudClient, CloudMeshHandle, PersistedCloudSession, PrivateNodeAnnounceMeta,
+    RelayRateLimiter, StandbySelfHostedConfig, cached_private_node_peers, clear_cloud_session,
+    clear_standby_self_hosted, connect_self_hosted_room, http_base_to_ws_signal,
+    list_private_node_peers, load_cloud_session, load_self_hosted_relays, load_standby_self_hosted,
+    measure_relay_rtt_ms, now_epoch_ms, probe_private_node_connection, save_cloud_session,
     save_self_hosted_relays, save_standby_self_hosted, select_nearest_official_relay_node,
-    smart_connect_mesh_node, spawn_cloud_mesh_agent, spawn_standby_self_hosted_relay,
+    smart_connect_mesh_node, spawn_cloud_mesh_agent, spawn_private_node_standby_worker,
+    spawn_standby_self_hosted_relay, warmup_nearest_official_relay_nodes,
 };
 pub use discovery::{
     DiscoveredPeer, detect_local_lan_ips, scan_lan_peers, spawn_lan_discovery_responder,
 };
 pub use server::{
-    RemoteHostBackend, compress_rgba_fast, connect_host_to_relay_ws, spawn_krp_host_server,
+    RemoteHostBackend, compress_rgba_fast, connect_host_to_relay_ws,
+    connect_host_to_relay_ws_with_paired_notify, spawn_krp_host_server,
 };
 pub use shortcut::{
     CreatedShortcutArtifact, RemoteShortcutRequest, build_ios_webclip_html,
@@ -293,7 +300,7 @@ mod tests {
 
         // 4. Upload real `kuku-launcher.apk` twice: 1st upload streams chunks, 2nd hits instant SHA-256 dedup!
         let apk_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../resources/bin/kuku-launcher.apk");
+            .join("./fixtures/kuku-launcher.apk");
         let (pkg1, _, dedup1) = client
             .upload_and_install_package(&apk_path, "primary", true)
             .await
@@ -307,6 +314,36 @@ mod tests {
             .unwrap();
         assert_eq!(pkg2.as_deref(), Some("com.kukuvm.launcher"));
         assert!(dedup2, "second upload of identical SHA-256 must hit instant deduplication");
+
+        // 4b. Bidirectional file manager roundtrip: mkdir -> upload -> list -> download -> delete.
+        client.create_dir("primary", "/docs").await.unwrap();
+        let src_file = scratch.join("hello.txt");
+        std::fs::write(&src_file, b"kuku-bidirectional-transfer-2026").unwrap();
+        let (pushed_dest, _) = client
+            .upload_and_push_file_to(&src_file, "primary", Some("/docs"))
+            .await
+            .unwrap();
+        assert_eq!(pushed_dest, "/docs/hello.txt");
+
+        let listing = client.list_files("primary", Some("/docs")).await.unwrap();
+        assert_eq!(listing.current_path, "/docs");
+        assert_eq!(listing.parent_path.as_deref(), Some("/"));
+        assert!(listing.entries.iter().any(|e| e.name == "hello.txt" && !e.is_dir));
+
+        let dl_dir = scratch.join("downloaded");
+        let (saved_path, dl_bytes) = client
+            .download_remote_file_to_dir("primary", "/docs/hello.txt", &dl_dir)
+            .await
+            .unwrap();
+        assert_eq!(dl_bytes, b"kuku-bidirectional-transfer-2026".len() as u64);
+        assert_eq!(
+            std::fs::read(&saved_path).unwrap(),
+            b"kuku-bidirectional-transfer-2026"
+        );
+
+        client.delete_file("primary", "/docs/hello.txt").await.unwrap();
+        let after_del = client.list_files("primary", Some("/docs")).await.unwrap();
+        assert!(after_del.entries.is_empty());
 
         // 5. Verify cross-platform desktop shortcut wrappers (macOS `.app`, Windows `.url`+`.ico`, Linux `.desktop`, iOS WebClip).
         let uri = RemoteAppLaunchUri {

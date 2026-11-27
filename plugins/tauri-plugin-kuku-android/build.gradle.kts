@@ -17,6 +17,7 @@ android {
 
     defaultConfig {
         minSdk = 29
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     flavorDimensions += "edition"
@@ -71,5 +72,6 @@ kotlin {
 
 dependencies {
     implementation(project(":tauri-android"))
+    implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-ktx:1.9.3")
 }

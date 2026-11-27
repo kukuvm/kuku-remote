@@ -1,11 +1,16 @@
 package com.kukuvm.remote.agent
 
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.zip.ZipInputStream
@@ -37,8 +42,12 @@ class PackageInstallStatusReceiver : BroadcastReceiver() {
             }
             confirmIntent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (confirmIntent != null) {
-                context.startActivity(confirmIntent)
+                // Attempt foreground launch when allowed, and also post a notification so Android 10+
+                // background activity launch (BAL) restrictions never block user confirmation.
+                runCatching { context.startActivity(confirmIntent) }
+                postInstallConfirmationNotification(context, sessionId, confirmIntent)
             }
+            return
         }
 
         KukuPackageInstallerBridge.recordStatus(
@@ -49,6 +58,39 @@ class PackageInstallStatusReceiver : BroadcastReceiver() {
             ),
         )
     }
+
+    private fun postInstallConfirmationNotification(
+        context: Context,
+        sessionId: Int,
+        confirmIntent: Intent,
+    ) {
+        val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channelId = "kuku_remote_pkg_install"
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val ch = NotificationChannel(
+                channelId,
+                "App Install Confirmations",
+                NotificationManager.IMPORTANCE_HIGH,
+            )
+            nm.createNotificationChannel(ch)
+        }
+        val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        val pendingConfirm = PendingIntent.getActivity(context, 4800 + sessionId, confirmIntent, piFlags)
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(context, channelId)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(context)
+        }
+        val notice = builder
+            .setContentTitle("Confirm Package Install")
+            .setContentText("Tap to approve installing the streamed APK/APKS package.")
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setAutoCancel(true)
+            .setContentIntent(pendingConfirm)
+            .build()
+        nm.notify(4800 + sessionId, notice)
+    }
 }
 
 /**
@@ -57,9 +99,22 @@ class PackageInstallStatusReceiver : BroadcastReceiver() {
 object KukuPackageInstallerBridge {
 
     private val statuses = ConcurrentHashMap<Int, InstallSessionStatus>()
+    private val pendingCallbacks = ConcurrentHashMap<Int, (Boolean, String) -> Unit>()
+    private val timeoutHandler = Handler(Looper.getMainLooper())
 
     fun recordStatus(status: InstallSessionStatus) {
         statuses[status.sessionId] = status
+        if (status.statusCode != PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            val cb = pendingCallbacks.remove(status.sessionId)
+            if (cb != null) {
+                if (status.statusCode == PackageInstaller.STATUS_SUCCESS) {
+                    cb(true, status.message?.ifBlank { null } ?: "PackageInstaller session ${status.sessionId} succeeded")
+                } else {
+                    val reason = status.message?.ifBlank { null } ?: "PackageInstaller failed (status=${status.statusCode})"
+                    cb(false, reason)
+                }
+            }
+        }
     }
 
     fun getStatus(sessionId: Int): InstallSessionStatus? = statuses[sessionId]
@@ -71,47 +126,56 @@ object KukuPackageInstallerBridge {
     ) {
         runCatching {
             require(files.isNotEmpty()) { "no APK files provided" }
-            if (files.size == 1) {
-                val sid = installStagedPackage(context, files.first())
-                callback(true, "PackageInstaller session $sid committed")
-                return
+            val sessionId = if (files.size == 1) {
+                installStagedPackage(context, files.first())
+            } else {
+                val installer = context.packageManager.packageInstaller
+                val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
+                }
+                val sid = installer.createSession(params)
+                val session = installer.openSession(sid)
+                try {
+                    files.forEachIndexed { idx, apkFile ->
+                        require(apkFile.exists()) { "Missing APK part: ${apkFile.absolutePath}" }
+                        val splitName = apkFile.name.ifBlank { "split_$idx.apk" }
+                        session.openWrite(splitName, 0L, apkFile.length()).use { out ->
+                            apkFile.inputStream().use { input ->
+                                input.copyTo(out, bufferSize = 64 * 1024)
+                            }
+                            session.fsync(out)
+                        }
+                    }
+                    val statusIntent = Intent(context, PackageInstallStatusReceiver::class.java).apply {
+                        putExtra(PackageInstaller.EXTRA_SESSION_ID, sid)
+                    }
+                    val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                    } else {
+                        PendingIntent.FLAG_UPDATE_CURRENT
+                    }
+                    val pending = PendingIntent.getBroadcast(context, sid, statusIntent, flags)
+                    session.commit(pending.intentSender)
+                    sid
+                } catch (t: Throwable) {
+                    session.abandon()
+                    throw t
+                } finally {
+                    session.close()
+                }
             }
 
-            val installer = context.packageManager.packageInstaller
-            val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                params.setRequireUserAction(PackageInstaller.SessionParams.USER_ACTION_NOT_REQUIRED)
-            }
-            val sessionId = installer.createSession(params)
-            val session = installer.openSession(sessionId)
-            try {
-                files.forEachIndexed { idx, apkFile ->
-                    require(apkFile.exists()) { "Missing APK part: ${apkFile.absolutePath}" }
-                    val splitName = apkFile.name.ifBlank { "split_$idx.apk" }
-                    session.openWrite(splitName, 0L, apkFile.length()).use { out ->
-                        apkFile.inputStream().use { input ->
-                            input.copyTo(out, bufferSize = 64 * 1024)
-                        }
-                        session.fsync(out)
-                    }
-                }
-                val statusIntent = Intent(context, PackageInstallStatusReceiver::class.java).apply {
-                    putExtra(PackageInstaller.EXTRA_SESSION_ID, sessionId)
-                }
-                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            pendingCallbacks[sessionId] = callback
+            timeoutHandler.postDelayed({
+                val timedOutCb = pendingCallbacks.remove(sessionId) ?: return@postDelayed
+                val latest = statuses[sessionId]
+                if (latest?.statusCode == PackageInstaller.STATUS_SUCCESS) {
+                    timedOutCb(true, latest.message ?: "PackageInstaller session $sessionId succeeded")
                 } else {
-                    PendingIntent.FLAG_UPDATE_CURRENT
+                    timedOutCb(false, latest?.message ?: "Timed out waiting for PackageInstaller confirmation (session $sessionId)")
                 }
-                val pending = PendingIntent.getBroadcast(context, sessionId, statusIntent, flags)
-                session.commit(pending.intentSender)
-                callback(true, "Split PackageInstaller session $sessionId committed (${files.size} files)")
-            } catch (t: Throwable) {
-                session.abandon()
-                throw t
-            } finally {
-                session.close()
-            }
+            }, 90_000L)
         }.onFailure { err ->
             callback(false, err.message ?: err.toString())
         }

@@ -14,6 +14,8 @@
 #[cfg(feature = "role-agent")]
 pub mod agent_host;
 pub mod commands;
+pub mod desktop_host;
+pub mod frame_ws;
 
 use std::collections::HashMap;
 use std::fs;
@@ -21,25 +23,52 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use kuku_proto::{
-    AndroidApkFlavor, DeviceMeshLease, EntitlementPolicy, RemoteAppLaunchUri, RemoteNodeKind,
-    RemoteTargetSummary, TransportPathKind, percent_encode,
+    AndroidApkFlavor, DeviceMeshLease, EntitlementPolicy, RemoteAppLaunchUri,
+    RemoteTargetSummary, TransportPathKind,
 };
-#[cfg(feature = "role-agent")]
-use kuku_remote::RemoteHostBackend;
+#[cfg(not(mobile))]
+use kuku_proto::percent_encode;
 use kuku_remote::{
     CloudMeshHandle, KrpRemoteClient, load_cloud_session, now_epoch_ms, spawn_cloud_mesh_agent,
 };
 use serde::{Deserialize, Serialize};
-#[cfg(mobile)]
+#[cfg(any(mobile, target_os = "macos", target_os = "ios"))]
 use tauri::Emitter;
 use tauri::{AppHandle, Manager};
 #[cfg(not(mobile))]
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
-#[cfg(all(not(mobile), any(target_os = "macos", target_os = "ios")))]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 use kuku_proto::percent_decode;
-#[cfg(all(not(mobile), any(target_os = "macos", target_os = "ios")))]
-use tauri::Emitter;
+
+#[cfg(all(target_os = "android", feature = "role-agent"))]
+pub struct KukuAndroidAgentHandle(pub tauri::plugin::PluginHandle<tauri::Wry>);
+
+#[cfg(all(target_os = "android", feature = "role-agent"))]
+fn init_android_agent_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::<tauri::Wry, ()>::new("kuku-android")
+        .setup(|app, api| {
+            let handle =
+                api.register_android_plugin("com.kukuvm.remote.agent", "KukuAgentPlugin")?;
+            app.manage(KukuAndroidAgentHandle(handle));
+            Ok(())
+        })
+        .build()
+}
+
+#[cfg(all(target_os = "android", feature = "role-controller"))]
+fn init_android_controller_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    tauri::plugin::Builder::<tauri::Wry, ()>::new("kuku-controller")
+        .setup(|app, api| {
+            let _handle = api.register_android_plugin(
+                "com.kukuvm.remote.controller",
+                "KukuControllerPlugin",
+            )?;
+            let _ = app;
+            Ok(())
+        })
+        .build()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedHostBookmark {
@@ -59,11 +88,17 @@ pub struct AccountSessionView {
     pub cloud_url: Option<String>,
     #[serde(default)]
     pub device_id: String,
-    #[serde(default)]
+    #[serde(skip_serializing, default)]
     pub access_token: Option<String>,
+    #[serde(skip_serializing, default)]
+    pub refresh_token: Option<String>,
     #[serde(default)]
     pub lease: Option<DeviceMeshLease>,
     pub policy: EntitlementPolicy,
+    #[serde(default)]
+    pub cloud_online: bool,
+    #[serde(default)]
+    pub cloud_error: Option<String>,
 }
 
 impl Default for AccountSessionView {
@@ -75,14 +110,18 @@ impl Default for AccountSessionView {
             cloud_url: None,
             device_id: String::new(),
             access_token: None,
+            refresh_token: None,
             lease: None,
             policy: EntitlementPolicy::pioneer_free(),
+            cloud_online: false,
+            cloud_error: None,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BuildFlavorInfo {
+    pub app_version: String,
     pub flavor: AndroidApkFlavor,
     pub application_id: String,
     pub supports_controller_ui: bool,
@@ -142,6 +181,12 @@ pub struct AgentHostStatusView {
     pub listening: bool,
     pub shield_paused: bool,
     pub krp_port: u16,
+    #[serde(default)]
+    pub requires_pin: bool,
+    #[serde(default)]
+    pub screen_capture_granted: bool,
+    #[serde(default)]
+    pub input_control_granted: bool,
     pub bound_account_user_id: Option<String>,
     pub blackout_enabled: bool,
     pub emergency_revoked_count: u64,
@@ -153,14 +198,31 @@ pub struct AgentHostStatusView {
 pub struct RemoteAppState {
     pub data_dir: PathBuf,
     pub device_id: String,
-    pub clients: Mutex<HashMap<String, Arc<KrpRemoteClient>>>,
+    pub device_pubkey_hex: String,
+    pub clients: Arc<Mutex<HashMap<String, Arc<KrpRemoteClient>>>>,
+    pub connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub frame_ws_port: std::sync::atomic::AtomicU16,
     pub bookmarks: RwLock<Vec<SavedHostBookmark>>,
     pub account: RwLock<AccountSessionView>,
     pub cloud_handle: Mutex<Option<CloudMeshHandle>>,
+    pub standby_sh_config: RwLock<Option<kuku_remote::StandbySelfHostedConfig>>,
+    pub standby_sh_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     pub pending_launch: Mutex<Option<RemoteAppLaunchUri>>,
     pub pending_packages: Mutex<Vec<String>>,
     #[cfg(feature = "role-agent")]
     pub agent_backend: Arc<agent_host::LocalAgentHostBackend>,
+}
+
+impl RemoteAppState {
+    pub fn connect_lock_for(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        if let Ok(mut g) = self.connect_locks.lock() {
+            return Arc::clone(
+                g.entry(key.to_owned())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            );
+        }
+        Arc::new(tokio::sync::Mutex::new(()))
+    }
 }
 
 fn load_or_init_device_id(data_dir: &Path) -> String {
@@ -176,10 +238,56 @@ fn load_or_init_device_id(data_dir: &Path) -> String {
     fresh
 }
 
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut s, "{b:02x}");
+    }
+    s
+}
+
+fn load_or_init_device_pubkey_hex(data_dir: &Path) -> String {
+    use ed25519_dalek::SigningKey;
+    use rand::RngCore;
+    let key_file = data_dir.join("device-ed25519.key");
+    let seed: [u8; 32] = if let Ok(bytes) = fs::read(&key_file) {
+        if bytes.len() == 32 {
+            let mut arr = [0u8; 32];
+            arr.copy_from_slice(&bytes);
+            arr
+        } else {
+            let mut arr = [0u8; 32];
+            rand::rng().fill_bytes(&mut arr);
+            let _ = fs::write(&key_file, &arr);
+            arr
+        }
+    } else {
+        let mut arr = [0u8; 32];
+        rand::rng().fill_bytes(&mut arr);
+        let _ = fs::write(&key_file, &arr);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600));
+        }
+        arr
+    };
+    let signing = SigningKey::from_bytes(&seed);
+    hex_lower(signing.verifying_key().as_bytes())
+}
+
 impl Default for RemoteAppState {
     fn default() -> Self {
-        let data_dir = resolve_remote_data_dir();
+        Self::with_data_dir(resolve_remote_data_dir())
+    }
+}
+
+impl RemoteAppState {
+    pub fn with_data_dir(data_dir: PathBuf) -> Self {
+        let _ = fs::create_dir_all(&data_dir);
         let device_id = load_or_init_device_id(&data_dir);
+        let device_pubkey_hex = load_or_init_device_pubkey_hex(&data_dir);
         let bookmarks = load_bookmarks(&data_dir);
         let mut account = load_account(&data_dir);
         let mut cloud_handle = None;
@@ -187,83 +295,94 @@ impl Default for RemoteAppState {
         #[cfg(feature = "role-agent")]
         let agent_backend = Arc::new(agent_host::LocalAgentHostBackend::new(
             device_id.clone(),
-            format!("KuKu Remote ({})", current_os_label()),
+            detect_local_device_name(),
             current_os_label().to_owned(),
             data_dir.join("staging"),
             account.lease.as_ref().map(|l| l.user_id.clone()),
         ));
-        #[cfg(feature = "role-agent")]
-        {
-            agent_backend.start_lan_listener(kuku_proto::DEFAULT_KRP_PORT);
-        }
+
+        let standby_sh_config = kuku_remote::load_standby_self_hosted(&data_dir);
+        let standby_sh_shutdown = None;
 
         if let Some(persisted) = load_cloud_session(&data_dir) {
+            let refresh_opt = Some(persisted.refresh_token.clone()).filter(|s| !s.is_empty());
             if persisted.lease.is_valid_at(now_epoch_ms()) {
                 account.signed_in = true;
                 account.email = Some(persisted.lease.email.clone());
                 account.cloud_url = Some(persisted.cloud_base_url.clone());
                 account.device_id = device_id.clone();
                 account.access_token = Some(persisted.access_token.clone());
+                account.refresh_token = refresh_opt;
                 account.policy = persisted.lease.policy.clone();
                 account.lease = Some(persisted.lease.clone());
 
                 #[cfg(feature = "role-agent")]
                 agent_backend.set_bound_user_id(Some(persisted.lease.user_id.clone()));
 
-                #[cfg(feature = "role-agent")]
-                let (krp_port, lan_addrs, targets, host_backend): (
-                    u16,
-                    Vec<String>,
-                    Vec<RemoteTargetSummary>,
-                    Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
-                ) = (
-                    agent_backend.krp_port(),
-                    agent_backend.lan_addrs_if_listening(),
-                    agent_backend.list_targets(),
-                    Some(Arc::clone(&agent_backend) as Arc<dyn kuku_remote::RemoteHostBackend>),
-                );
-                #[cfg(not(feature = "role-agent"))]
-                let (krp_port, lan_addrs, targets, host_backend): (
-                    u16,
-                    Vec<String>,
-                    Vec<RemoteTargetSummary>,
-                    Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
-                ) = (0, Vec::new(), Vec::new(), None);
-
+                // Local host mode is OFF by default on startup (anti-spy safety): register in
+                // controller-only mode until the user completes required OS permissions and
+                // explicitly enables local host mode in Security Center.
                 let reg = kuku_proto::MeshDeviceRegistration {
                     device_id: device_id.clone(),
-                    display_name: format!("KuKu Remote ({})", current_os_label()),
+                    display_name: detect_local_device_name(),
                     os_platform: current_os_label().to_owned(),
-                    node_kind: if cfg!(target_os = "android") {
-                        RemoteNodeKind::AndroidDevice
-                    } else {
-                        RemoteNodeKind::WindowsDesktop
-                    },
+                    node_kind: crate::commands::current_node_kind(),
                     apk_flavor: Some(active_apk_flavor()),
                     public_key_hex: persisted.lease.public_key_hex.clone(),
-                    krp_port,
-                    lan_addrs,
+                    krp_port: 0,
+                    lan_addrs: Vec::new(),
                     wan_addrs: Vec::new(),
-                    requires_pin: false,
-                    targets,
+                    requires_pin: {
+                        #[cfg(feature = "role-agent")]
+                        {
+                            agent_backend.requires_pin()
+                        }
+                        #[cfg(not(feature = "role-agent"))]
+                        {
+                            false
+                        }
+                    },
+                    targets: Vec::new(),
                 };
                 cloud_handle = Some(spawn_cloud_mesh_agent(
                     persisted.cloud_base_url,
                     persisted.access_token,
                     reg,
                     persisted.lease.policy,
-                    host_backend,
+                    None,
                 ));
+            } else if refresh_opt.is_some() {
+                // Keep URL + refresh_token so client can refresh expired lease automatically.
+                account.signed_in = false;
+                account.email = Some(persisted.lease.email.clone());
+                account.cloud_url = Some(persisted.cloud_base_url.clone());
+                account.device_id = device_id.clone();
+                account.refresh_token = refresh_opt;
+            }
+        }
+
+        #[cfg(feature = "role-agent")]
+        if account.lease.is_none() {
+            if let Some(ref sh_cfg) = standby_sh_config {
+                let key = sh_cfg.access_token.as_deref().map(str::trim).unwrap_or("");
+                if !key.is_empty() {
+                    agent_backend.set_bound_user_id(Some(kuku_proto::private_node_scope_id(Some(key))));
+                }
             }
         }
 
         Self {
             data_dir,
             device_id,
-            clients: Mutex::new(HashMap::new()),
+            device_pubkey_hex,
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            connect_locks: Mutex::new(HashMap::new()),
+            frame_ws_port: std::sync::atomic::AtomicU16::new(0),
             bookmarks: RwLock::new(bookmarks),
             account: RwLock::new(account),
             cloud_handle: Mutex::new(cloud_handle),
+            standby_sh_config: RwLock::new(standby_sh_config),
+            standby_sh_shutdown: Mutex::new(standby_sh_shutdown),
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
             #[cfg(feature = "role-agent")]
@@ -298,11 +417,51 @@ pub(crate) fn current_os_label() -> &'static str {
     }
 }
 
+pub(crate) fn detect_local_device_name() -> String {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+        {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !name.is_empty() {
+                return format!("{name} (macOS)");
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(name) = std::env::var("COMPUTERNAME") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return format!("{trimmed} (Windows)");
+            }
+        }
+    }
+    if let Ok(name) = std::env::var("HOSTNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    format!("KuKu Remote ({})", current_os_label())
+}
+
 fn resolve_remote_data_dir() -> PathBuf {
-    let base = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+    let base = if cfg!(target_os = "windows") {
+        std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("LOCALAPPDATA"))
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    } else {
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("APPDATA"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+    };
     let dir = if cfg!(target_os = "macos") {
         base.join("Library/Application Support/com.kukuvm.remote")
     } else if cfg!(target_os = "windows") {
@@ -403,6 +562,85 @@ pub(crate) fn spawn_standalone_remote_window(
     }
 }
 
+pub(crate) fn spawn_settings_window(app: &AppHandle, title: &str) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, title);
+        return Ok(());
+    }
+    #[cfg(not(mobile))]
+    {
+        if let Some(win) = app.get_webview_window("settings") {
+            let _ = win.set_title(title);
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            return Ok(());
+        }
+        WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html?view=settings".into()))
+            .title(title)
+            .inner_size(760.0, 600.0)
+            .min_inner_size(460.0, 460.0)
+            .resizable(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+pub(crate) fn spawn_vm_remote_window(
+    app: &AppHandle,
+    host_id: &str,
+    target_id: &str,
+    title: &str,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, host_id, target_id, title, width, height);
+        return Ok(());
+    }
+    #[cfg(not(mobile))]
+    {
+        let clean_host: String = host_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let clean_target: String = target_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let label = format!("remote-vm-{clean_host}-{clean_target}");
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.set_title(title);
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            return Ok(());
+        }
+        let is_landscape = width >= height;
+        let (w, h) = if is_landscape {
+            (1040.0, 660.0)
+        } else {
+            (460.0, 840.0)
+        };
+        let query = format!(
+            "index.html?view=vm&hostId={}&targetId={}",
+            percent_encode(host_id),
+            percent_encode(target_id),
+        );
+        WebviewWindowBuilder::new(app, label, WebviewUrl::App(query.into()))
+            .title(title)
+            .inner_size(w, h)
+            .min_inner_size(360.0, 440.0)
+            .resizable(true)
+            .build()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
 fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pkgs = Vec::new();
@@ -432,12 +670,32 @@ fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let (cli_pkgs, cli_launch) = parse_startup_cli();
-    let app = tauri::Builder::default()
-        .manage(RemoteAppState::default())
+    let builder = tauri::Builder::default();
+    #[cfg(all(target_os = "android", feature = "role-agent"))]
+    let builder = builder.plugin(init_android_agent_plugin());
+    #[cfg(all(target_os = "android", feature = "role-controller"))]
+    let builder = builder.plugin(init_android_controller_plugin());
+
+    let app = builder
         .setup(move |app| {
-            let st = app.state::<RemoteAppState>();
+            #[cfg(mobile)]
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| resolve_remote_data_dir());
+            #[cfg(not(mobile))]
+            let data_dir = resolve_remote_data_dir();
+
+            let state = RemoteAppState::with_data_dir(data_dir);
+            let ws_port = frame_ws::spawn_frame_ws_server(Arc::clone(&state.clients));
+            state
+                .frame_ws_port
+                .store(ws_port, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(feature = "role-agent")]
+            state.agent_backend.attach_app_handle(app.handle().clone());
+
             if !cli_pkgs.is_empty() {
-                if let Ok(mut q) = st.pending_packages.lock() {
+                if let Ok(mut q) = state.pending_packages.lock() {
                     q.extend(cli_pkgs);
                 }
             }
@@ -448,16 +706,20 @@ pub fn run() {
                         let _ = main_win.hide();
                     }
                     let _ = spawn_standalone_remote_window(app.handle(), &req);
-                } else if let Ok(mut slot) = st.pending_launch.lock() {
+                } else if let Ok(mut slot) = state.pending_launch.lock() {
                     *slot = Some(req);
                 }
             }
+            app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_build_flavor_info,
             commands::get_account_session,
             commands::sign_in_pioneer_account,
+            commands::refresh_cloud_session,
+            commands::change_cloud_password,
+            commands::delete_cloud_account,
             commands::sign_out_account,
             commands::list_cloud_mesh_nodes,
             commands::refresh_cloud_policy,
@@ -467,6 +729,11 @@ pub fn run() {
             commands::add_self_hosted_relay,
             commands::remove_self_hosted_relay,
             commands::connect_self_hosted_room_node,
+            commands::get_private_cloud_config,
+            commands::set_private_cloud_config,
+            commands::clear_private_cloud_config,
+            commands::list_private_cloud_peers,
+            commands::connect_private_cloud_peer_id,
             commands::smart_connect_mesh_node,
             commands::list_saved_bookmarks,
             commands::scan_lan_hosts,
@@ -476,21 +743,42 @@ pub fn run() {
             commands::refresh_host_targets,
             commands::control_remote_target,
             commands::subscribe_remote_stream,
+            commands::request_remote_keyframe,
+            commands::get_remote_frame_ws_port,
             commands::poll_remote_frame,
             commands::send_remote_multitouch,
+            commands::send_remote_pointer,
+            commands::send_remote_wheel,
+            commands::send_remote_gamepad,
+            commands::set_remote_stream_quality,
+            commands::send_remote_key_combo,
+            commands::set_remote_auto_clipboard,
+            commands::poll_remote_live_meta,
             commands::send_remote_domain_event,
             commands::send_remote_nav,
             commands::send_remote_hid_key,
             commands::send_remote_text,
             commands::get_remote_clipboard,
             commands::set_remote_clipboard,
+            commands::capture_target_thumbnail,
             commands::list_remote_apps,
             commands::launch_remote_app,
             commands::ensure_remote_app_ready,
+            commands::stage_local_package_chunk,
             commands::inspect_local_package,
             commands::install_local_package_to_remote,
+            commands::push_local_file_to_remote,
+            commands::list_local_files,
+            commands::create_local_dir,
+            commands::delete_local_file,
+            commands::list_remote_files,
+            commands::create_remote_dir,
+            commands::delete_remote_file,
+            commands::pull_remote_file_to_local,
             commands::register_desktop_app_shortcut,
             commands::open_standalone_remote_window,
+            commands::open_settings_window,
+            commands::open_vm_remote_window,
             commands::list_builtin_keymap_presets,
             commands::get_builtin_keymap_profile,
             commands::take_pending_launch_uri,
@@ -498,6 +786,9 @@ pub fn run() {
             commands::get_agent_host_status,
             commands::stop_all_agent_sessions,
             commands::resume_agent_hosting,
+            commands::set_agent_security_pin,
+            commands::get_desktop_permissions,
+            commands::request_desktop_permission,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");
@@ -542,10 +833,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_build_flavor_exposes_full_capabilities_and_pioneer_free_policy() {
+    fn default_build_flavor_exposes_expected_capabilities_and_pioneer_free_policy() {
         let flavor = active_apk_flavor();
-        assert_eq!(flavor, AndroidApkFlavor::Full);
-        assert_eq!(flavor.application_id(), "com.kukuvm.remote.full");
+        if cfg!(all(feature = "role-controller", feature = "role-agent")) {
+            assert_eq!(flavor, AndroidApkFlavor::Full);
+            assert_eq!(flavor.application_id(), "com.kukuvm.remote.full");
+        } else if cfg!(feature = "role-agent") {
+            assert_eq!(flavor, AndroidApkFlavor::Agent);
+            assert_eq!(flavor.application_id(), "com.kukuvm.remote.agent");
+        } else {
+            assert_eq!(flavor, AndroidApkFlavor::Controller);
+            assert_eq!(flavor.application_id(), "com.kukuvm.remote");
+        }
         let presets = commands::list_builtin_keymap_presets();
         assert_eq!(presets.len(), 5);
         assert!(presets.iter().all(|p| p.binding_count > 0));
