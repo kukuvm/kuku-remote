@@ -32,6 +32,7 @@ mod macos_vt {
     const K_CM_VIDEO_CODEC_TYPE_H264: u32 = 0x6176_6331; // 'avc1'
     const K_CV_PIXEL_FORMAT_TYPE_32BGRA: u32 = 0x4247_5241; // 'BGRA'
     const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -56,8 +57,15 @@ mod macos_vt {
         static kCFBooleanFalse: CFBooleanRef;
         static kCFTypeDictionaryKeyCallBacks: c_void;
         static kCFTypeDictionaryValueCallBacks: c_void;
+        static kCFTypeArrayCallBacks: c_void;
 
         fn CFRelease(cf: CFTypeRef);
+        fn CFArrayCreate(
+            allocator: CFAllocatorRef,
+            values: *const *const c_void,
+            num_values: isize,
+            callbacks: *const c_void,
+        ) -> CFArrayRef;
         fn CFNumberCreate(
             allocator: CFAllocatorRef,
             the_type: isize,
@@ -139,6 +147,7 @@ mod macos_vt {
         static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
         static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
         static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
+        static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
         static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
         static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
         static kVTProfileLevel_H264_Baseline_AutoLevel: CFStringRef;
@@ -445,12 +454,53 @@ mod macos_vt {
                     kVTCompressionPropertyKey_AverageBitRate,
                     self.bitrate_bps as i32,
                 );
+                self.set_data_rate_limits(self.bitrate_bps);
                 let prep = VTCompressionSessionPrepareToEncodeFrames(self.session);
                 if prep != 0 {
                     return Err(format!("VTCompressionSessionPrepareToEncodeFrames failed: {prep}"));
                 }
             }
             Ok(())
+        }
+
+        unsafe fn set_data_rate_limits(&self, bitrate_bps: u32) {
+            // Cap 1-second burst to 1.5x average bitrate so IDR keyframes never bloat WAN TCP buffers.
+            let bytes_per_sec = ((u64::from(bitrate_bps) * 3) / 16).max(64 * 1024) as i32;
+            let period_secs: f64 = 1.0;
+            let n_bytes = unsafe {
+                CFNumberCreate(
+                    ptr::null(),
+                    K_CF_NUMBER_SINT32_TYPE,
+                    (&bytes_per_sec as *const i32).cast(),
+                )
+            };
+            let n_secs = unsafe {
+                CFNumberCreate(
+                    ptr::null(),
+                    K_CF_NUMBER_FLOAT64_TYPE,
+                    (&period_secs as *const f64).cast(),
+                )
+            };
+            if !n_bytes.is_null() && !n_secs.is_null() {
+                let vals = [n_bytes as *const c_void, n_secs as *const c_void];
+                let arr = unsafe { CFArrayCreate(ptr::null(), vals.as_ptr(), 2, &kCFTypeArrayCallBacks) };
+                if !arr.is_null() {
+                    let _ = unsafe {
+                        VTSessionSetProperty(
+                            self.session as VTSessionRef,
+                            kVTCompressionPropertyKey_DataRateLimits,
+                            arr,
+                        )
+                    };
+                    unsafe { CFRelease(arr) };
+                }
+            }
+            if !n_bytes.is_null() {
+                unsafe { CFRelease(n_bytes) };
+            }
+            if !n_secs.is_null() {
+                unsafe { CFRelease(n_secs) };
+            }
         }
 
         unsafe fn set_cf_int32(&self, key: CFStringRef, value: i32) {
@@ -483,6 +533,7 @@ mod macos_vt {
             self.bitrate_bps = clamped;
             unsafe {
                 self.set_cf_int32(kVTCompressionPropertyKey_AverageBitRate, clamped as i32);
+                self.set_data_rate_limits(clamped);
             }
         }
 
@@ -523,10 +574,12 @@ mod macos_vt {
                             copy_cols * 4,
                         );
                         for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                            d[0] = s[2]; // B
-                            d[1] = s[1]; // G
-                            d[2] = s[0]; // R
-                            d[3] = 255; // A
+                            let px = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                            let bgra = ((px & 0x0000_00FF) << 16)
+                                | (px & 0x0000_FF00)
+                                | ((px >> 16) & 0x0000_00FF)
+                                | 0xFF00_0000;
+                            d.copy_from_slice(&bgra.to_le_bytes());
                         }
                     }
                 }

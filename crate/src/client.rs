@@ -18,9 +18,10 @@ use kuku_apk::sha256_file_hex;
 use kuku_core::TouchSlotCommand;
 use kuku_proto::{
     APK_UPLOAD_CHUNK_BYTES, CursorShapeSync, EntitlementPolicy, KrpInputPacket, KrpRpcMessage,
-    KrpRpcRequest, NavActionCode, OP_CURSOR_SHAPE_SYNC, OP_VIDEO_FRAME, RemoteAppEntry,
-    RemoteFilesListing, RemoteTargetSummary, StreamQualityPreset, TransportPathKind,
-    VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
+    KrpRpcRequest, NavActionCode, OP_CURSOR_SHAPE_SYNC, OP_INPUT_POINTER_MOUSE, OP_VIDEO_FRAME,
+    RemoteAppEntry, RemoteFilesListing, RemoteTargetSummary, StreamQualityPreset,
+    TransportPathKind, VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VideoFrameAck, VideoFrameCodec,
+    VideoFrameHeader,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -122,7 +123,11 @@ impl LatestRemoteFrameStore {
         let chosen = if last_seq == 0 {
             hq.iter().rev().find(|f| f.keyframe)
         } else {
-            hq.iter().find(|f| f.seq > last_seq)
+            // Instant catch-up: if a newer IDR keyframe exists after `last_seq`, skip stale GOP frames!
+            hq.iter()
+                .rev()
+                .find(|f| f.seq > last_seq && f.keyframe)
+                .or_else(|| hq.iter().find(|f| f.seq > last_seq))
         };
         let Some(f) = chosen else {
             if last_seq == 0 {
@@ -184,6 +189,36 @@ enum OutboundItem {
     Binary(Vec<u8>),
     Pong(Vec<u8>),
     Close,
+}
+
+/// Coalesces back-to-back queued `OP_INPUT_POINTER_MOUSE` move packets with identical mode (`relative`)
+/// and button mask so 250–1000Hz mouse sweeps never build cursor lag under WAN congestion, while
+/// strictly preserving every click, release, drag start/end, and FPS relative delta sum.
+pub(crate) fn try_coalesce_pointer_mouse(base: &mut Vec<u8>, next: &[u8]) -> bool {
+    if base.len() != 11
+        || next.len() != 11
+        || base[0] != OP_INPUT_POINTER_MOUSE
+        || next[0] != OP_INPUT_POINTER_MOUSE
+    {
+        return false;
+    }
+    // Never merge across relative/absolute mode switches or button press/release transitions!
+    if base[1] != next[1] || base[2] != next[2] {
+        return false;
+    }
+    if base[1] == 0 {
+        // Absolute pointer: keep newest (x, y)
+        base[3..11].copy_from_slice(&next[3..11]);
+    } else {
+        // Relative FPS mouse: accumulate (dx, dy) without losing motion
+        let bx = i32::from_le_bytes([base[3], base[4], base[5], base[6]]);
+        let by = i32::from_le_bytes([base[7], base[8], base[9], base[10]]);
+        let nx = i32::from_le_bytes([next[3], next[4], next[5], next[6]]);
+        let ny = i32::from_le_bytes([next[7], next[8], next[9], next[10]]);
+        base[3..7].copy_from_slice(&bx.saturating_add(nx).to_le_bytes());
+        base[7..11].copy_from_slice(&by.saturating_add(ny).to_le_bytes());
+    }
+    true
 }
 
 /// Connected session to a single `KuKuVM` host or `kuku-remote` Android phone agent.
@@ -403,36 +438,59 @@ impl KrpRemoteClient {
             const HEARTBEAT_TIMEOUT_MS: u64 = 10_000;
             let mut ping_interval = tokio::time::interval(PING_INTERVAL);
             ping_interval.tick().await;
+            let mut stashed_high: Option<OutboundItem> = None;
             loop {
-                let next_item = tokio::select! {
-                    biased;
-                    _ = dead_rx_w.changed() => {
-                        if *dead_rx_w.borrow() {
-                            break;
+                let next_item = if let Some(item) = stashed_high.take() {
+                    Some(item)
+                } else {
+                    tokio::select! {
+                        biased;
+                        _ = dead_rx_w.changed() => {
+                            if *dead_rx_w.borrow() {
+                                break;
+                            }
+                            None
                         }
-                        None
-                    }
-                    hi = high_rx.recv() => match hi {
-                        Some(item) => Some(item),
-                        None => break,
-                    },
-                    lo = rx.recv() => match lo {
-                        Some(item) => Some(item),
-                        None => break,
-                    },
-                    _ = ping_interval.tick() => {
-                        let elapsed_ms = session_started_at.elapsed().as_millis() as u64;
-                        let seen_ms = last_rx_w.load(Ordering::Relaxed);
-                        if elapsed_ms.saturating_sub(seen_ms) >= HEARTBEAT_TIMEOUT_MS {
-                            break;
+                        hi = high_rx.recv() => match hi {
+                            Some(item) => Some(item),
+                            None => break,
+                        },
+                        lo = rx.recv() => match lo {
+                            Some(item) => Some(item),
+                            None => break,
+                        },
+                        _ = ping_interval.tick() => {
+                            let elapsed_ms = session_started_at.elapsed().as_millis() as u64;
+                            let seen_ms = last_rx_w.load(Ordering::Relaxed);
+                            if elapsed_ms.saturating_sub(seen_ms) >= HEARTBEAT_TIMEOUT_MS {
+                                break;
+                            }
+                            if write_ws_frame(&mut writer, 0x9, b"kp", true).await.is_err() {
+                                break;
+                            }
+                            None
                         }
-                        if write_ws_frame(&mut writer, 0x9, b"kp", true).await.is_err() {
-                            break;
-                        }
-                        None
                     }
                 };
                 if let Some(item) = next_item {
+                    let item = match item {
+                        OutboundItem::Binary(mut b)
+                            if b.len() == 11 && b[0] == OP_INPUT_POINTER_MOUSE =>
+                        {
+                            while let Ok(more) = high_rx.try_recv() {
+                                match more {
+                                    OutboundItem::Binary(ref next_b)
+                                        if try_coalesce_pointer_mouse(&mut b, next_b) => {}
+                                    other => {
+                                        stashed_high = Some(other);
+                                        break;
+                                    }
+                                }
+                            }
+                            OutboundItem::Binary(b)
+                        }
+                        other => other,
+                    };
                     let res = match item {
                         OutboundItem::Text(s) => {
                             write_ws_frame(&mut writer, 0x1, s.as_bytes(), true).await
@@ -1405,4 +1463,122 @@ pub(crate) fn decode_video_packet_with_state(
         rotation_deg: hdr.rotation_deg,
         rgba: Arc::new(rgba),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_same_mode_same_button_mouse_moves_without_dropping_clicks() {
+        // Absolute moves with same button mask -> keep latest (x, y)
+        let mut abs_a = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 0x00,
+            x_or_dx: 1000,
+            y_or_dy: 2000,
+        }
+        .encode();
+        let abs_b = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 0x00,
+            x_or_dx: 3456,
+            y_or_dy: 7890,
+        }
+        .encode();
+        assert!(try_coalesce_pointer_mouse(&mut abs_a, &abs_b));
+        assert_eq!(
+            KrpInputPacket::decode(&abs_a).unwrap(),
+            KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0x00,
+                x_or_dx: 3456,
+                y_or_dy: 7890,
+            }
+        );
+
+        // Button press change MUST NOT coalesce
+        let abs_click = KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: 0x01,
+            x_or_dx: 3456,
+            y_or_dy: 7890,
+        }
+        .encode();
+        assert!(!try_coalesce_pointer_mouse(&mut abs_a, &abs_click));
+
+        // Relative FPS moves with same button mask -> accumulate (dx, dy)
+        let mut rel_a = KrpInputPacket::PointerMouse {
+            relative: true,
+            buttons: 0x01,
+            x_or_dx: 12,
+            y_or_dy: -5,
+        }
+        .encode();
+        let rel_b = KrpInputPacket::PointerMouse {
+            relative: true,
+            buttons: 0x01,
+            x_or_dx: -4,
+            y_or_dy: 19,
+        }
+        .encode();
+        assert!(try_coalesce_pointer_mouse(&mut rel_a, &rel_b));
+        assert_eq!(
+            KrpInputPacket::decode(&rel_a).unwrap(),
+            KrpInputPacket::PointerMouse {
+                relative: true,
+                buttons: 0x01,
+                x_or_dx: 8,
+                y_or_dy: 14,
+            }
+        );
+
+        // Mode switch (relative vs absolute) MUST NOT coalesce
+        assert!(!try_coalesce_pointer_mouse(&mut rel_a, &abs_click));
+    }
+
+    #[test]
+    fn h264_store_jumps_to_newest_idr_when_consumer_falls_behind() {
+        let store = LatestRemoteFrameStore::default();
+        store.store_h264(EncodedH264Frame {
+            width: 1280,
+            height: 720,
+            seq: 1,
+            rotation_deg: 0,
+            keyframe: true,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
+        });
+        store.store_h264(EncodedH264Frame {
+            width: 1280,
+            height: 720,
+            seq: 2,
+            rotation_deg: 0,
+            keyframe: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x41]),
+        });
+        store.store_h264(EncodedH264Frame {
+            width: 1280,
+            height: 720,
+            seq: 3,
+            rotation_deg: 0,
+            keyframe: true,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0xaa]),
+        });
+        store.store_h264(EncodedH264Frame {
+            width: 1280,
+            height: 720,
+            seq: 4,
+            rotation_deg: 0,
+            keyframe: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 0xbb]),
+        });
+
+        let (pkt, seq, needs_kf) = store.encode_next_h264_packet(1);
+        assert!(!needs_kf);
+        assert_eq!(seq, 3, "must jump directly to newer IDR seq=3 instead of stale seq=2");
+        assert!(!pkt.is_empty());
+
+        let (_, next_seq, _) = store.encode_next_h264_packet(3);
+        assert_eq!(next_seq, 4);
+    }
 }
