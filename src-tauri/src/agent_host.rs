@@ -1117,7 +1117,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     .map(|g| g.as_deref() != Some(mon.id.as_str()))
                     .unwrap_or(true)
                     || desktop_host::latest_capture_seq() == 0;
-                if need_start && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 120)) {
+                if need_start && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 60)) {
                     if let Ok(mut g) = self.desktop_active_display.write() {
                         *g = Some(mon.id.clone());
                     }
@@ -1238,7 +1238,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 .ok()
                 .map(|g| g.as_deref() != Some(mon.id.as_str()))
                 .unwrap_or(true);
-            if need_start && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 120)) {
+            if need_start && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 60)) {
                 if let Ok(mut g) = self.desktop_active_display.write() {
                     *g = Some(mon.id.clone());
                 }

@@ -20,9 +20,13 @@ import {
   computeTrackpadDelta,
   DEFAULT_VIEWPORT,
   normalizeDesktopWheel,
+  pinchZoomAround,
   type DesktopTouchMode,
   type ViewportTransform,
 } from "./utils/uuDesktopInput";
+
+// Pre-warm WebCodecs H.264 hardware capability check at module boot so entering a session subscribes in 0ms.
+void probeWebCodecsH264();
 import {
   FolderTransferIcon,
   KuKuBotLogo,
@@ -192,8 +196,11 @@ export default function App() {
   const [agentHostStatus, setAgentHostStatus] = useState<AgentHostStatusView | null>(null);
   const [desktopPermissions, setDesktopPermissions] = useState<DesktopPermissionStatus | null>(null);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
+  const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const cachedCanvasRectRef = useRef<DOMRect | null>(null);
   const cachedStageRectRef = useRef<DOMRect | null>(null);
+  const cachedWrapRectRef = useRef<DOMRect | null>(null);
+  const heldFloatingButtonsRef = useRef<number>(0);
   const lastDesktopPosRef = useRef<{ x: number; y: number }>({ x: 32768, y: 32768 });
   const pendingMouseHoverRef = useRef<{ hostId: string; px: number; py: number } | null>(null);
   const mouseHoverRafRef = useRef<number>(0);
@@ -725,6 +732,7 @@ export default function App() {
   useEffect(() => {
     void refreshHosts();
     void remoteApi.getBuildFlavorInfo().then(setFlavorInfo).catch(() => {});
+    void remoteApi.getRemoteFrameWsPort().catch(() => {});
     if (windowView.kind === "vm") {
       void remoteApi
         .getAccountSession()
@@ -1549,6 +1557,7 @@ export default function App() {
     const invalidate = () => {
       cachedCanvasRectRef.current = null;
       cachedStageRectRef.current = null;
+      cachedWrapRectRef.current = null;
     };
     invalidate();
     let ro: ResizeObserver | null = null;
@@ -1556,6 +1565,7 @@ export default function App() {
       ro = new ResizeObserver(invalidate);
       if (canvasRef.current) ro.observe(canvasRef.current);
       if (stageBoxRef.current) ro.observe(stageBoxRef.current);
+      if (stageWrapRef.current) ro.observe(stageWrapRef.current);
     }
     window.addEventListener("resize", invalidate, { passive: true });
     window.addEventListener("scroll", invalidate, { passive: true, capture: true });
@@ -1569,7 +1579,7 @@ export default function App() {
   const handleCanvasPointer = useCallback(
     (
       phase: "down" | "move" | "up",
-      e: React.PointerEvent<HTMLCanvasElement>
+      e: React.PointerEvent<HTMLElement>
     ) => {
       const canvas = canvasRef.current;
       if (!canvas || !activeHost || !activeTarget) return;
@@ -1584,10 +1594,15 @@ export default function App() {
 
       if (activeIsDesktop) {
         const stageEl = stageBoxRef.current ?? canvas;
+        const wrapEl = stageWrapRef.current ?? stageEl;
         if (phase === "down" || !cachedStageRectRef.current) {
           cachedStageRectRef.current = stageEl.getBoundingClientRect();
         }
+        if (phase === "down" || !cachedWrapRectRef.current) {
+          cachedWrapRectRef.current = wrapEl.getBoundingClientRect();
+        }
         const stageRect = cachedStageRectRef.current;
+        const wrapRect = cachedWrapRectRef.current;
         const setVp = (next: ViewportTransform) => {
           const clamped = clampViewport(next);
           viewportRef.current = clamped;
@@ -1751,13 +1766,26 @@ export default function App() {
               g.twoFingerMoved += Math.hypot(midDx, midDy);
 
               const distDelta = Math.abs(curDist - g.pinchStartDist);
-              if (g.pinchStartDist > 24 && distDelta > 14) {
-                const nextZoom = g.pinchStartZoom * (curDist / g.pinchStartDist);
-                setVp({
-                  zoom: nextZoom,
-                  panX: viewportRef.current.panX,
-                  panY: viewportRef.current.panY,
-                });
+              if (g.pinchStartDist > 24 && distDelta > 10) {
+                const nextRawZoom = g.pinchStartZoom * (curDist / g.pinchStartDist);
+                const anchor =
+                  desktopTouchMode === "trackpad" && virtualCursorRef.current.visible
+                    ? { nx: virtualCursorRef.current.x, ny: virtualCursorRef.current.y }
+                    : clientToRemoteNorm(midX, midY, stageRect, viewportRef.current);
+                setVp(
+                  pinchZoomAround(
+                    viewportRef.current,
+                    nextRawZoom,
+                    anchor.nx,
+                    anchor.ny,
+                    midDx,
+                    midDy,
+                    stageRect.width,
+                    stageRect.height
+                  )
+                );
+                g.pinchStartDist = curDist;
+                g.pinchStartZoom = viewportRef.current.zoom;
               } else if (desktopTouchMode === "trackpad") {
                 if (Math.abs(midDx) > 0.4 || Math.abs(midDy) > 0.4) {
                   void remoteApi.sendRemoteWheel(activeHost.host_id, false, midDx * 1.45, midDy * 1.45);
@@ -1782,19 +1810,28 @@ export default function App() {
               const { dnx, dny } = computeTrackpadDelta(
                 dxPx,
                 dyPx,
-                stageRect.width,
-                stageRect.height,
+                wrapRect.width || stageRect.width,
+                wrapRect.height || stageRect.height,
                 viewportRef.current.zoom
               );
               const nextX = Math.min(1, Math.max(0, virtualCursorRef.current.x + dnx));
               const nextY = Math.min(1, Math.max(0, virtualCursorRef.current.y + dny));
-              updateVirtualCursor(nextX, nextY, true, g.doubleTapDragging);
-              const panned = autoPanForCursor(nextX, nextY, viewportRef.current);
+              const heldBtns = (g.doubleTapDragging ? 1 : 0) | heldFloatingButtonsRef.current;
+              updateVirtualCursor(nextX, nextY, true, heldBtns !== 0);
+              const panned = autoPanForCursor(
+                nextX,
+                nextY,
+                viewportRef.current,
+                stageRect.width,
+                stageRect.height,
+                wrapRect.width,
+                wrapRect.height
+              );
               if (panned !== viewportRef.current) setVp(panned);
               void remoteApi.sendRemotePointer(
                 activeHost.host_id,
                 false,
-                g.doubleTapDragging ? 1 : 0,
+                heldBtns,
                 Math.round(nextX * 65535),
                 Math.round(nextY * 65535)
               );
@@ -1877,7 +1914,7 @@ export default function App() {
         if (virtualCursorRef.current.visible) {
           updateVirtualCursor(virtualCursorRef.current.x, virtualCursorRef.current.y, false, false);
         }
-        const mouseButtonMask = (ev: React.PointerEvent<HTMLCanvasElement>, isDown: boolean) => {
+        const mouseButtonMask = (ev: React.PointerEvent<HTMLElement>, isDown: boolean) => {
           const live = ev.buttons & 0x1f;
           if (live !== 0 || !isDown) return live;
           if (ev.button === 2) return 0x02;
@@ -2071,7 +2108,7 @@ export default function App() {
   }, [gamepadConnected, streamShouldRun, activeHostId, activeHostConnected]);
 
   const handleCanvasWheel = useCallback(
-    (e: React.WheelEvent<HTMLCanvasElement>) => {
+    (e: React.WheelEvent<HTMLElement>) => {
       if (!activeHost) return;
       e.preventDefault();
       const { lineUnits, dx, dy } = normalizeDesktopWheel(e);
@@ -2458,9 +2495,37 @@ export default function App() {
       setQuickTextInput={setQuickTextInput}
       canvasRef={canvasRef}
       stageBoxRef={stageBoxRef}
+      stageWrapRef={stageWrapRef}
       onCanvasPointer={handleCanvasPointer}
       onCanvasWheel={handleCanvasWheel}
       onDesktopRightClick={handleDesktopRightClick}
+      onFloatingMouseButton={(buttonMask, pressed) => {
+        if (!activeHost) return;
+        if (pressed) {
+          heldFloatingButtonsRef.current |= buttonMask;
+        } else {
+          heldFloatingButtonsRef.current &= ~buttonMask;
+        }
+        const cur = virtualCursorRef.current;
+        const px = cur.visible ? Math.round(cur.x * 65535) : lastDesktopPosRef.current.x;
+        const py = cur.visible ? Math.round(cur.y * 65535) : lastDesktopPosRef.current.y;
+        const nextDragging = heldFloatingButtonsRef.current !== 0;
+        if (desktopTouchMode === "trackpad") {
+          virtualCursorRef.current = { ...cur, visible: true, dragging: nextDragging };
+          setVirtualCursor(virtualCursorRef.current);
+        }
+        void remoteApi.sendRemotePointer(
+          activeHost.host_id,
+          false,
+          heldFloatingButtonsRef.current,
+          px,
+          py
+        );
+      }}
+      onFloatingWheelDelta={(dy) => {
+        if (!activeHost) return;
+        void remoteApi.sendRemoteWheel(activeHost.host_id, false, 0, dy);
+      }}
       qualityPreset={qualityPreset}
       onChangeQualityPreset={handleChangeQualityPreset}
       relativeMouseLocked={relativeMouseLocked}
@@ -3234,15 +3299,22 @@ export default function App() {
 
   if (windowView.kind === "vm") {
     return (
-      <div className="kr-shell" style={{ display: "flex", flexDirection: "column" }}>
+      <div
+        className="kr-shell kr-mobile-immersive-stage"
+        style={{ display: "flex", flexDirection: "column" }}
+      >
         {renderStageView(true)}
         {sharedModals}
       </div>
     );
   }
 
+  const isImmersiveMobileStage = Boolean(
+    activeSection === "stage" && activeHost != null && activeTarget != null
+  );
+
   return (
-    <div className="kr-shell">
+    <div className={`kr-shell${isImmersiveMobileStage ? " kr-mobile-immersive-stage" : ""}`}>
       {/* Desktop Left Primary Navigation Rail (matches Desktop prototype) */}
       <aside className="kr-nav-rail">
         <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>

@@ -67,9 +67,9 @@ static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps)
         VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, avgNum);
         CFRelease(avgNum);
     }
-    // Cap 1-second burst to 1.5x average bitrate so IDR frames never bloat WAN queues
-    int32_t burstBytes = (int32_t)(((uint64_t)bps * 3ULL) / 16ULL);
-    if (burstBytes < 65536) burstBytes = 65536;
+    // Allow up to 2.8x burst so window drags / scrolling stay razor-sharp without QP=51 mosaic
+    int32_t burstBytes = (int32_t)(((uint64_t)bps * 7ULL) / 20ULL);
+    if (burstBytes < 131072) burstBytes = 131072;
     double periodSecs = 1.0;
     CFNumberRef bytesNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &burstBytes);
     CFNumberRef secsNum = CFNumberCreate(NULL, kCFNumberFloat64Type, &periodSecs);
@@ -261,8 +261,8 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         _vtWidth = 0;
         _vtHeight = 0;
         _vtFps = 60;
-        _vtBitrateBps = 2400000;
-        _desiredBitrateBps = 2400000;
+        _vtBitrateBps = 5000000;
+        _desiredBitrateBps = 5000000;
         _vtFrameIndex = 0;
         _preferH264 = YES;
         _forceKeyframe = YES;
@@ -740,7 +740,9 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
         cfg.width = outW;
         cfg.height = outH;
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
-        cfg.showsCursor = YES;
+        // Never bake the host OS cursor into the video stream: clients render their own 0ms local
+        // cursor (native CSS cursor on desktop, single virtual cursor on mobile) via OP_CURSOR_SHAPE_SYNC.
+        cfg.showsCursor = NO;
         cfg.capturesAudio = NO;
         cfg.queueDepth = 2;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);

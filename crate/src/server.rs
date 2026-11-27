@@ -649,12 +649,8 @@ async fn serve_krp_ws_stream(
                 break;
             }
         }
-        while let Ok((sent_seq, send_dur)) = video_sent_rx.try_recv() {
+        while let Ok((sent_seq, _send_dur)) = video_sent_rx.try_recv() {
             qos.record_sent(sent_seq, Instant::now());
-            if send_dur > frame_interval {
-                next_frame_at =
-                    tokio::time::Instant::now() + send_dur.min(Duration::from_millis(160));
-            }
         }
         while let Ok((req_id, replies)) = async_rpc_rx.try_recv() {
             for msg in replies {
@@ -989,12 +985,8 @@ async fn serve_krp_ws_stream(
             }
             sent_ev = video_sent_rx.recv() => {
                 match sent_ev {
-                    Some((sent_seq, send_dur)) => {
+                    Some((sent_seq, _send_dur)) => {
                         qos.record_sent(sent_seq, Instant::now());
-                        if send_dur > frame_interval {
-                            next_frame_at = tokio::time::Instant::now()
-                                + send_dur.min(Duration::from_millis(160));
-                        }
                     }
                     None => break,
                 }
@@ -2310,9 +2302,9 @@ impl VideoQosController {
     fn max_in_flight_wan(&self) -> usize {
         if self.h264_active {
             match self.quality_tier {
-                0 | 1 => 10,
-                2 => 6,
-                _ => 4,
+                0 | 1 => 16,
+                2 => 10,
+                _ => 6,
             }
         } else {
             match self.quality_tier {
@@ -2389,8 +2381,8 @@ impl VideoQosController {
         let queue_delay_ms = (rtt_ms - baseline).max(0.0);
         // Judge congestion primarily by queueing delay above baseline RTT (not raw 4G cellular RTT)
         // so normal 150-350ms LTE + relay links don't get stuck in 360p survival tier.
-        let congested = queue_delay_ms > 140.0 || rtt_ms > 850.0 || ack.render_delay_ms > 120;
-        let healthy = queue_delay_ms < 60.0 && rtt_ms < 550.0 && ack.render_delay_ms <= 45;
+        let congested = queue_delay_ms > 190.0 || rtt_ms > 850.0 || ack.render_delay_ms > 125;
+        let healthy = queue_delay_ms < 75.0 && rtt_ms < 550.0 && ack.render_delay_ms <= 55;
 
         if congested {
             self.consecutive_good = 0;
@@ -2519,38 +2511,38 @@ impl VideoQosController {
                 return if is_lan && !is_relay {
                     10_000_000
                 } else {
-                    4_500_000
+                    8_000_000
                 };
             }
             StreamQualityPreset::Balanced => {
                 return if is_lan && !is_relay {
-                    4_500_000
+                    5_500_000
                 } else {
-                    2_200_000
+                    4_500_000
                 };
             }
             StreamQualityPreset::Smooth => {
                 return if is_lan && !is_relay {
-                    1_800_000
+                    2_500_000
                 } else {
-                    900_000
+                    1_800_000
                 };
             }
             StreamQualityPreset::Auto => {}
         }
         if is_lan && !is_relay {
             match self.quality_tier {
-                0 => 6_000_000,
-                1 => 3_500_000,
-                2 => 2_000_000,
-                _ => 1_000_000,
+                0 => 8_000_000,
+                1 => 5_000_000,
+                2 => 3_000_000,
+                _ => 1_800_000,
             }
         } else {
             match self.quality_tier {
-                0 => 2_400_000,
-                1 => 1_300_000,
-                2 => 750_000,
-                _ => 420_000,
+                0 => 5_000_000,
+                1 => 3_400_000,
+                2 => 2_200_000,
+                _ => 1_400_000,
             }
         }
     }
@@ -2713,7 +2705,7 @@ mod tests {
         }
         assert_eq!(qos.quality_tier(), 1);
         assert!(qos.take_force_keyframe());
-        assert!(qos.target_h264_bitrate_bps(true, false) < 2_400_000);
+        assert!(qos.target_h264_bitrate_bps(true, false) < 5_000_000);
 
         // Steady 4G cellular RTT (~220ms baseline, <30ms jitter) recovers tier cleanly instead of locking at 360p
         let mut recovery_qos = VideoQosController::new();
