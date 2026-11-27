@@ -182,6 +182,12 @@ export class HardwareH264StreamDecoder {
 
     if (!this.ensureDecoder(w, h) || !this.decoder) return true;
 
+    // If WebView stalled behind an old GOP and a fresh IDR arrives, flush queued stale frames immediately.
+    if (isKey && this.decoder.decodeQueueSize > 6) {
+      this.closeDecoder();
+      if (!this.ensureDecoder(w, h) || !this.decoder) return true;
+    }
+
     // Allow bursty 4G TCP delivery without panicking; only reset on sustained deep decoder stall.
     if (this.decoder.decodeQueueSize > 16 && !isKey) {
       this.waitingForKey = true;

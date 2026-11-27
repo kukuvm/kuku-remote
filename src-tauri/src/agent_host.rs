@@ -1093,6 +1093,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let mon = self.resolve_desktop_monitor(target_id)?;
             #[cfg(target_os = "macos")]
             {
+                if self.prefer_h264.load(Ordering::Relaxed) && desktop_host::latest_h264_seq() > 0 {
+                    // Zero-copy SCStream -> VideoToolbox H.264 is active; avoid falling back to RGBA path.
+                    return None;
+                }
                 let need_start = self
                     .desktop_active_display
                     .read()
@@ -1100,7 +1104,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     .map(|g| g.as_deref() != Some(mon.id.as_str()))
                     .unwrap_or(true)
                     || desktop_host::latest_capture_seq() == 0;
-                if need_start && desktop_host::ensure_capture_started(&mon, 60) {
+                if need_start && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 120)) {
                     if let Ok(mut g) = self.desktop_active_display.write() {
                         *g = Some(mon.id.clone());
                     }
@@ -1203,12 +1207,34 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn latest_h264_frame(
         &self,
-        _target_id: &str,
+        target_id: &str,
         after_seq: u32,
     ) -> Option<(u32, u32, u32, u16, bool, Arc<Vec<u8>>)> {
         if self.is_shield_paused() {
             return None;
         }
+        #[cfg(target_os = "macos")]
+        if self.is_desktop_host() {
+            let now = now_epoch_ms();
+            self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
+            let mon = self.resolve_desktop_monitor(target_id)?;
+            let need_start = self
+                .desktop_active_display
+                .read()
+                .ok()
+                .map(|g| g.as_deref() != Some(mon.id.as_str()))
+                .unwrap_or(true);
+            if need_start && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 120)) {
+                if let Ok(mut g) = self.desktop_active_display.write() {
+                    *g = Some(mon.id.clone());
+                }
+            }
+            if let Some((w, h, seq, is_key, annex_b)) = desktop_host::take_captured_h264(after_seq) {
+                return Some((w, h, seq, 0, is_key, Arc::new(annex_b)));
+            }
+            return None;
+        }
+        let _ = target_id;
         let hq = self.h264_queue.lock().ok()?;
         let chosen = if after_seq == 0 {
             hq.iter().rev().find(|f| f.keyframe)
@@ -1227,6 +1253,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn request_h264_keyframe(&self, _target_id: &str) {
         self.h264_keyframe_requests.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        if self.is_desktop_host() {
+            desktop_host::request_h264_keyframe();
+        }
         #[cfg(target_os = "android")]
         {
             use tauri::Manager;
@@ -1242,6 +1272,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn set_h264_bitrate(&self, _target_id: &str, bitrate_bps: u32) {
+        #[cfg(target_os = "macos")]
+        if self.is_desktop_host() {
+            desktop_host::set_h264_bitrate(bitrate_bps);
+        }
         #[cfg(target_os = "android")]
         {
             use tauri::Manager;
@@ -1254,12 +1288,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 }
             }
         }
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(any(target_os = "android", target_os = "macos")))]
         let _ = bitrate_bps;
     }
 
     fn set_preferred_stream_h264(&self, _target_id: &str, prefer_h264: bool) {
         self.prefer_h264.store(prefer_h264, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        if self.is_desktop_host() {
+            desktop_host::set_h264_mode(prefer_h264);
+        }
         #[cfg(target_os = "android")]
         {
             use tauri::Manager;
