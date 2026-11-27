@@ -212,40 +212,53 @@ impl LocalAgentHostBackend {
                     }
 
                     if want_h264 {
-                        if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
-                            "getLatestH264Frame",
-                            serde_json::json!({ "sinceSeq": last_h264_seq }),
-                        ) {
+                        let mut h264_handled = false;
+                        for _ in 0..4 {
+                            let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+                                "getLatestH264Frame",
+                                serde_json::json!({ "sinceSeq": last_h264_seq }),
+                            ) else {
+                                break;
+                            };
                             let h264_on = res
                                 .get("h264Active")
                                 .and_then(|v| v.as_bool())
                                 .unwrap_or(false);
-                            if h264_on {
-                                let seq = res.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
-                                if seq > last_h264_seq {
-                                    if let (Some(w), Some(h), Some(b64)) = (
-                                        res.get("width").and_then(|v| v.as_u64()),
-                                        res.get("height").and_then(|v| v.as_u64()),
-                                        res.get("annexBBase64").and_then(|v| v.as_str()),
-                                    ) {
-                                        let is_key = res
-                                            .get("keyframe")
-                                            .and_then(|v| v.as_bool())
-                                            .unwrap_or(false);
-                                        if let Some(annex_b) = decode_base64_bytes(b64) {
-                                            last_h264_seq = seq;
-                                            backend.push_frame_h264(
-                                                w as u32,
-                                                h as u32,
-                                                0,
-                                                is_key,
-                                                Arc::new(annex_b),
-                                            );
-                                        }
-                                    }
-                                }
-                                continue;
+                            if !h264_on {
+                                break;
                             }
+                            h264_handled = true;
+                            let seq = res.get("seq").and_then(|v| v.as_i64()).unwrap_or(0);
+                            if seq <= last_h264_seq {
+                                break;
+                            }
+                            if let (Some(w), Some(h), Some(b64)) = (
+                                res.get("width").and_then(|v| v.as_u64()),
+                                res.get("height").and_then(|v| v.as_u64()),
+                                res.get("annexBBase64").and_then(|v| v.as_str()),
+                            ) {
+                                let is_key = res
+                                    .get("keyframe")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
+                                if let Some(annex_b) = decode_base64_bytes(b64) {
+                                    last_h264_seq = seq;
+                                    backend.push_frame_h264(
+                                        w as u32,
+                                        h as u32,
+                                        0,
+                                        is_key,
+                                        Arc::new(annex_b),
+                                    );
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        if h264_handled {
+                            continue;
                         }
                     }
 

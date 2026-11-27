@@ -28,9 +28,30 @@ import type {
 } from "../types/remote";
 
 /**
+ * Active localhost `frame_ws` sockets keyed by `hostId` for zero-JSON / zero-IPC binary input dispatch.
+ * Automatically falls back to `invoke(...)` whenever the WebSocket is not currently open.
+ */
+const liveFrameSockets = new Map<string, WebSocket>();
+
+function getOpenFrameSocket(hostId: string): WebSocket | null {
+  const ws = liveFrameSockets.get(hostId);
+  return ws && ws.readyState === WebSocket.OPEN ? ws : null;
+}
+
+/**
  * Sole IPC boundary for `apps/kuku-remote` (`docs/04-AI-VIBE-CODING-RULES.md` §2.2).
  */
 export const remoteApi = {
+  registerLiveFrameSocket(hostId: string, ws: WebSocket): void {
+    liveFrameSockets.set(hostId, ws);
+  },
+
+  unregisterLiveFrameSocket(hostId: string, ws: WebSocket): void {
+    if (liveFrameSockets.get(hostId) === ws) {
+      liveFrameSockets.delete(hostId);
+    }
+  },
+
   getBuildFlavorInfo(): Promise<BuildFlavorInfo> {
     return invoke<BuildFlavorInfo>("get_build_flavor_info");
   },
@@ -235,6 +256,15 @@ export const remoteApi = {
   },
 
   requestRemoteKeyframe(hostId: string): Promise<void> {
+    const ws = getOpenFrameSocket(hostId);
+    if (ws) {
+      // Compact 8-byte OP_VIDEO_ACK (0x11) with VIDEO_ACK_FLAG_REQUEST_KEYFRAME (0x01)
+      const pkt = new Uint8Array(8);
+      pkt[0] = 0x11;
+      pkt[1] = 0x01;
+      ws.send(pkt);
+      return Promise.resolve();
+    }
     return invoke<void>("request_remote_keyframe", { hostId });
   },
 
@@ -251,6 +281,26 @@ export const remoteApi = {
     slots: TouchSlotCommand[],
     normalized = false
   ): Promise<void> {
+    const ws = getOpenFrameSocket(hostId);
+    if (ws && slots.length > 0 && slots.length <= 16) {
+      const buf = new ArrayBuffer(1 + slots.length * 16);
+      const u8 = new Uint8Array(buf);
+      const dv = new DataView(buf);
+      u8[0] = 0x01; // OP_INPUT_MULTITOUCH
+      const flags = normalized ? 0x01 : 0x00;
+      for (let i = 0; i < slots.length; i++) {
+        const s = slots[i];
+        const off = 1 + i * 16;
+        u8[off] = s.slot & 0xff;
+        u8[off + 1] = flags;
+        dv.setUint16(off + 2, s.pressure & 0xffff, true);
+        dv.setInt32(off + 4, s.tracking_id | 0, true);
+        dv.setUint32(off + 8, s.x >>> 0, true);
+        dv.setUint32(off + 12, s.y >>> 0, true);
+      }
+      ws.send(u8);
+      return Promise.resolve();
+    }
     return invoke<void>("send_remote_multitouch", { hostId, slots, normalized });
   },
 
@@ -258,6 +308,24 @@ export const remoteApi = {
     hostId: string,
     nav: "back" | "home" | "recents" | "vol_up" | "vol_down" | "rotate" | "wake" | "lock"
   ): Promise<void> {
+    const ws = getOpenFrameSocket(hostId);
+    if (ws) {
+      const codeMap: Record<string, number> = {
+        back: 1,
+        home: 2,
+        recents: 3,
+        vol_up: 4,
+        vol_down: 5,
+        rotate: 6,
+        wake: 7,
+        lock: 8,
+      };
+      const code = codeMap[nav];
+      if (code) {
+        ws.send(new Uint8Array([0x03, code]));
+        return Promise.resolve();
+      }
+    }
     return invoke<void>("send_remote_nav", { hostId, nav });
   },
 
@@ -267,6 +335,17 @@ export const remoteApi = {
     pressed: boolean,
     modifiers = 0
   ): Promise<void> {
+    const ws = getOpenFrameSocket(hostId);
+    if (ws) {
+      const buf = new ArrayBuffer(5);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x02); // OP_INPUT_HID_KEY
+      dv.setUint16(1, usbHidUsage & 0xffff, true);
+      dv.setUint8(3, pressed ? 1 : 0);
+      dv.setUint8(4, modifiers & 0xff);
+      ws.send(new Uint8Array(buf));
+      return Promise.resolve();
+    }
     return invoke<void>("send_remote_hid_key", {
       hostId,
       usbHidUsage,
@@ -282,6 +361,18 @@ export const remoteApi = {
     xOrDx: number,
     yOrDy: number
   ): Promise<void> {
+    const ws = getOpenFrameSocket(hostId);
+    if (ws) {
+      const buf = new ArrayBuffer(11);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x06); // OP_INPUT_POINTER_MOUSE
+      dv.setUint8(1, relative ? 1 : 0);
+      dv.setUint8(2, buttons & 0xff);
+      dv.setInt32(3, xOrDx | 0, true);
+      dv.setInt32(7, yOrDy | 0, true);
+      ws.send(new Uint8Array(buf));
+      return Promise.resolve();
+    }
     return invoke<void>("send_remote_pointer", {
       hostId,
       relative,
@@ -297,6 +388,17 @@ export const remoteApi = {
     dx: number,
     dy: number
   ): Promise<void> {
+    const ws = getOpenFrameSocket(hostId);
+    if (ws) {
+      const buf = new ArrayBuffer(10);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x07); // OP_INPUT_WHEEL_SCROLL
+      dv.setUint8(1, lineUnits ? 1 : 0);
+      dv.setFloat32(2, dx, true);
+      dv.setFloat32(6, dy, true);
+      ws.send(new Uint8Array(buf));
+      return Promise.resolve();
+    }
     return invoke<void>("send_remote_wheel", {
       hostId,
       lineUnits,
@@ -315,6 +417,21 @@ export const remoteApi = {
     lt: number,
     rt: number
   ): Promise<void> {
+    const ws = getOpenFrameSocket(hostId);
+    if (ws) {
+      const buf = new ArrayBuffer(17);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x05); // OP_INPUT_GAMEPAD
+      dv.setUint32(1, buttons >>> 0, true);
+      dv.setInt16(5, lx | 0, true);
+      dv.setInt16(7, ly | 0, true);
+      dv.setInt16(9, rx | 0, true);
+      dv.setInt16(11, ry | 0, true);
+      dv.setUint16(13, lt & 0xffff, true);
+      dv.setUint16(15, rt & 0xffff, true);
+      ws.send(new Uint8Array(buf));
+      return Promise.resolve();
+    }
     return invoke<void>("send_remote_gamepad", {
       hostId,
       buttons,
