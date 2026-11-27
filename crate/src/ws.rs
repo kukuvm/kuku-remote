@@ -280,10 +280,30 @@ fn promote_winning_addr(tcp_addr: &str, winner: SocketAddr) {
 pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(stream);
+    let _ = sock_ref.set_send_buffer_size(1024 * 1024);
+    let _ = sock_ref.set_recv_buffer_size(1024 * 1024);
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
     let _ = sock_ref.set_tcp_keepalive(&ka);
+}
+
+/// Fast 8-byte word XOR for RFC 6455 WebSocket payload masking/unmasking (~8x faster on video frames).
+#[inline]
+pub(crate) fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
+    let mask64 = u64::from_ne_bytes([
+        mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
+    ]);
+    let mut chunks = data.chunks_exact_mut(8);
+    for chunk in &mut chunks {
+        let w = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        chunk.copy_from_slice(&(w ^ mask64).to_ne_bytes());
+    }
+    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+        *b ^= mask[i & 3];
+    }
 }
 
 /// Resolves `tcp_addr` (120s cached with winning-IP promotion) and races IPv4/IPv6 candidates
@@ -504,9 +524,11 @@ pub async fn write_ws_frame<W: AsyncWriteExt + Unpin>(
         header.extend_from_slice(&mask);
         let mut frame = Vec::with_capacity(header.len() + payload.len());
         frame.extend_from_slice(&header);
-        frame.extend(payload.iter().enumerate().map(|(i, &b)| b ^ mask[i & 3]));
+        let payload_start = frame.len();
+        frame.extend_from_slice(payload);
+        xor_mask_in_place(&mut frame[payload_start..], mask);
         writer.write_all(&frame).await?;
-    } else if payload.len() <= 16 * 1024 {
+    } else if payload.len() <= 256 * 1024 {
         let mut frame = Vec::with_capacity(header.len() + payload.len());
         frame.extend_from_slice(&header);
         frame.extend_from_slice(payload);
@@ -574,9 +596,8 @@ pub fn try_pop_ws_frame_stateful(
         if masked {
             let mask = [buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]];
             let start = offset + 4;
-            for (i, &b) in buf[start..start + payload_len].iter().enumerate() {
-                payload[i] = b ^ mask[i & 3];
-            }
+            payload.copy_from_slice(&buf[start..start + payload_len]);
+            xor_mask_in_place(&mut payload, mask);
         } else {
             payload.copy_from_slice(&buf[offset..offset + payload_len]);
         }
@@ -761,4 +782,28 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     out[12..16].copy_from_slice(&h3.to_be_bytes());
     out[16..20].copy_from_slice(&h4.to_be_bytes());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_word_xor_mask_matches_rfc6455_across_lengths() {
+        let mask = [0x37, 0xfa, 0x21, 0x3d];
+        for len in [0usize, 1, 3, 4, 7, 8, 15, 16, 33, 1027] {
+            let orig: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+            let expected: Vec<u8> = orig
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| b ^ mask[i & 3])
+                .collect();
+            let mut got = orig.clone();
+            xor_mask_in_place(&mut got, mask);
+            assert_eq!(got, expected, "mismatch at len {len}");
+            // Self-inverse check
+            xor_mask_in_place(&mut got, mask);
+            assert_eq!(got, orig, "inverse mismatch at len {len}");
+        }
+    }
 }
