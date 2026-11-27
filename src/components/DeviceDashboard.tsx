@@ -1,0 +1,923 @@
+import type {
+  AccountSessionView,
+  AgentHostStatusView,
+  ConnectedHostView,
+  DiscoveredPeer,
+  MeshNodeSummary,
+  PrivateCloudStatusView,
+  RemoteTargetSummary,
+  SavedHostBookmark,
+  TransportPathKind,
+} from "../types/remote";
+import {
+  KukuLogo,
+  MacHostIcon,
+  OfflineScreenArt,
+  PhoneDeviceIcon,
+  SearchIcon,
+} from "./Icons";
+
+export type DeviceFilterKind = "all" | "vm" | "desktop" | "phone" | "history";
+
+interface DeviceDashboardProps {
+  t: (key: string, params?: Record<string, string | number>) => string;
+  account: AccountSessionView | null;
+  privateCloud: PrivateCloudStatusView | null;
+  hosts: ConnectedHostView[];
+  cloudNodes: MeshNodeSummary[];
+  discovered: DiscoveredPeer[];
+  bookmarks: SavedHostBookmark[];
+  thumbnails: Record<string, string>;
+  agentHostStatus: AgentHostStatusView | null;
+  deviceFilter: DeviceFilterKind;
+  setDeviceFilter: (f: DeviceFilterKind) => void;
+  searchQuery: string;
+  setSearchQuery: (q: string) => void;
+  collapsedGroups: Record<string, boolean>;
+  toggleGroupCollapse: (groupId: string, defaultCollapsed?: boolean) => void;
+  scanning: boolean;
+  connecting: boolean;
+  activeHostId: string | null;
+  activeTargetId: string | null;
+  wallTargetKeys: Set<string>;
+  onScanLan: () => void;
+  onRefreshSync: () => void;
+  onOpenAddModal: () => void;
+  onOpenAuthModal: (mode: "login" | "register" | "private") => void;
+  onOpenAgentSettings: () => void;
+  onEnterVmControl: (hostId: string, target: RemoteTargetSummary) => void;
+  onEnterCloudTarget: (node: MeshNodeSummary, targetId: string, dest: "window" | "wall") => void;
+  onToggleWallTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onSelectConnectedTarget: (
+    host: ConnectedHostView,
+    target: RemoteTargetSummary,
+    dest: "stage" | "transfer"
+  ) => void;
+  onConnectCloudNode: (node: MeshNodeSummary, targetId?: string) => void;
+  onConnectAddr: (label: string, addr: string, requiresPin: boolean, savedPin?: string | null) => void;
+  onControlTarget: (
+    hostId: string,
+    targetId: string,
+    action: "start" | "stop" | "clone" | "blackout_on" | "blackout_off"
+  ) => void;
+  onRefreshHostTargets: (hostId: string) => void;
+  onDisconnectHost: (hostId: string) => void;
+}
+
+function isDesktopHostNode(
+  targets: RemoteTargetSummary[],
+  nodeKind?: string | null
+): boolean {
+  if (
+    nodeKind === "windows_desktop" ||
+    nodeKind === "mac_os_desktop" ||
+    nodeKind === "linux_desktop"
+  ) {
+    return true;
+  }
+  return targets.some(
+    (tg) =>
+      Boolean(tg.capabilities.desktop) ||
+      tg.capabilities.node_kind === "windows_desktop" ||
+      tg.capabilities.node_kind === "mac_os_desktop" ||
+      tg.capabilities.node_kind === "linux_desktop"
+  );
+}
+
+function isVmHostNode(
+  targets: RemoteTargetSummary[],
+  osPlatform: string,
+  nodeKind?: string | null
+): boolean {
+  if (isDesktopHostNode(targets, nodeKind)) return false;
+  if (nodeKind === "kuku_vm_instance") return true;
+  if (targets.some((tg) => tg.capabilities.node_kind === "kuku_vm_instance")) return true;
+  if (targets.some((tg) => tg.capabilities.android?.supports_vm_lifecycle)) return true;
+  return targets.length === 0 && osPlatform.toLowerCase().includes("mac");
+}
+
+function isDesktopPeerPlatform(osPlatform: string): boolean {
+  const p = osPlatform.toLowerCase();
+  return p.includes("mac") || p.includes("darwin") || p.includes("windows") || p.includes("linux");
+}
+
+function transportBadgeText(
+  t: (k: string) => string,
+  kind: TransportPathKind,
+  rttMs: number
+): string {
+  const lbl =
+    kind === "self_hosted_relay"
+      ? t("hosts.pathSelfHosted")
+      : kind === "official_relay"
+      ? t("hosts.pathOfficialRelay")
+      : t("hosts.pathDirectP2p");
+  return `${lbl} · ${rttMs}ms`;
+}
+
+export function DeviceDashboard(props: DeviceDashboardProps) {
+  const {
+    t,
+    account,
+    privateCloud,
+    hosts,
+    cloudNodes,
+    discovered,
+    bookmarks,
+    thumbnails,
+    agentHostStatus,
+    deviceFilter,
+    setDeviceFilter,
+    searchQuery,
+    setSearchQuery,
+    collapsedGroups,
+    toggleGroupCollapse,
+    scanning,
+    connecting,
+    activeHostId,
+    activeTargetId,
+    wallTargetKeys,
+    onScanLan,
+    onRefreshSync,
+    onOpenAddModal,
+    onOpenAuthModal,
+    onOpenAgentSettings,
+    onEnterVmControl,
+    onEnterCloudTarget,
+    onToggleWallTarget,
+    onSelectConnectedTarget,
+    onConnectCloudNode,
+    onConnectAddr,
+    onControlTarget,
+    onRefreshHostTargets,
+    onDisconnectHost,
+  } = props;
+
+  const q = searchQuery.trim().toLowerCase();
+  const connectedIds = new Set(hosts.map((h) => h.host_id));
+  const cloudNodeIds = new Set(
+    cloudNodes.filter((n) => n.krp_port > 0).map((n) => n.device_id)
+  );
+  const discoveredById = new Map(discovered.map((p) => [p.beacon.host_id, p]));
+
+  // Merge connected hosts + unconnected Cloud Mesh nodes cleanly without duplicates
+  type HostBucket = "vm" | "desktop" | "phone";
+  type UnifiedHostGroup =
+    | { kind: "connected"; host: ConnectedHostView; bucket: HostBucket }
+    | { kind: "cloud"; node: MeshNodeSummary; bucket: HostBucket };
+
+  const classifyBucket = (
+    targets: RemoteTargetSummary[],
+    osPlatform: string,
+    nodeKind?: string | null
+  ): HostBucket => {
+    if (isDesktopHostNode(targets, nodeKind)) return "desktop";
+    if (isVmHostNode(targets, osPlatform, nodeKind)) return "vm";
+    return "phone";
+  };
+
+  const allHostEntries: UnifiedHostGroup[] = [
+    ...hosts.map((host) => ({
+      kind: "connected" as const,
+      host,
+      bucket: classifyBucket(host.targets, host.host_platform),
+    })),
+    ...cloudNodes
+      .filter((n) => n.krp_port > 0 && !connectedIds.has(n.device_id))
+      .map((node) => ({
+        kind: "cloud" as const,
+        node,
+        bucket: classifyBucket(node.targets, node.os_platform, node.node_kind),
+      })),
+  ];
+
+  const vmHostEntries = allHostEntries.filter((e) => e.bucket === "vm");
+  const desktopHostEntries = allHostEntries.filter((e) => e.bucket === "desktop");
+  const phoneHostEntries = allHostEntries.filter((e) => e.bucket === "phone");
+
+  const unconnectedDiscovered = discovered.filter(
+    (p) => !connectedIds.has(p.beacon.host_id) && !cloudNodeIds.has(p.beacon.host_id)
+  );
+  const unconnectedBookmarks = bookmarks.filter((bm) => !connectedIds.has(bm.host_id));
+
+  const totalVms = vmHostEntries.reduce(
+    (acc, e) => acc + (e.kind === "connected" ? e.host.targets.length : e.node.targets.length),
+    0
+  );
+  const totalDesktops = desktopHostEntries.length;
+  const totalPhones =
+    phoneHostEntries.length +
+    unconnectedDiscovered.filter((d) => !isDesktopPeerPlatform(d.beacon.platform)).length;
+  const totalDevices =
+    totalVms +
+    totalDesktops +
+    phoneHostEntries.length +
+    unconnectedDiscovered.length +
+    unconnectedBookmarks.length;
+  const onlineDevices =
+    vmHostEntries.reduce((acc, e) => {
+      if (e.kind === "connected") {
+        return acc + e.host.targets.filter((tg) => tg.status === "running" || tg.status === "online").length;
+      }
+      return acc + (e.node.online ? Math.max(e.node.targets.length, 1) : 0);
+    }, 0) +
+    desktopHostEntries.filter((e) => e.kind === "connected" || e.node.online).length +
+    phoneHostEntries.filter((e) => e.kind === "connected" || e.node.online).length +
+    unconnectedDiscovered.length;
+
+  const matchesQuery = (text: string) => !q || text.toLowerCase().includes(q);
+
+  const showVmSection = deviceFilter === "all" || deviceFilter === "vm";
+  const showDesktopSection = deviceFilter === "all" || deviceFilter === "desktop";
+  const showPhoneSection = deviceFilter === "all" || deviceFilter === "phone";
+  const showHistorySection = deviceFilter === "all" || deviceFilter === "history";
+
+  return (
+    <div className="kr-devices-layout">
+      {/* Desktop Middle Filter Column (matches Desktop prototype) */}
+      <aside className="kr-filter-col">
+        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+          <div style={{ fontSize: 16, fontWeight: 700, padding: "0 6px 8px", color: "var(--text-strong)" }}>
+            {t("mobile.filterTitle")}
+          </div>
+
+          <button
+            className={`kr-filter-btn ${deviceFilter === "all" ? "active" : ""}`}
+            onClick={() => setDeviceFilter("all")}
+          >
+            <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t("mobile.filterAll")}</span>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {t("mobile.filterAllSub", { total: totalDevices, online: onlineDevices })}
+            </span>
+          </button>
+
+          <button
+            className={`kr-filter-btn ${deviceFilter === "vm" ? "active" : ""}`}
+            onClick={() => setDeviceFilter("vm")}
+          >
+            <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t("mobile.filterVm")}</span>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {t("mobile.filterVmSub", { hosts: vmHostEntries.length, vms: totalVms })}
+            </span>
+          </button>
+
+          <button
+            className={`kr-filter-btn ${deviceFilter === "desktop" ? "active" : ""}`}
+            onClick={() => setDeviceFilter("desktop")}
+          >
+            <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t("mobile.filterDesktop")}</span>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {t("mobile.filterDesktopSub", { pcs: totalDesktops })}
+            </span>
+          </button>
+
+          <button
+            className={`kr-filter-btn ${deviceFilter === "phone" ? "active" : ""}`}
+            onClick={() => setDeviceFilter("phone")}
+          >
+            <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t("mobile.filterPhone")}</span>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {t("mobile.filterPhoneSub", { phones: totalPhones })}
+            </span>
+          </button>
+
+          <button
+            className={`kr-filter-btn ${deviceFilter === "history" ? "active" : ""}`}
+            onClick={() => setDeviceFilter("history")}
+          >
+            <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t("mobile.filterHistory")}</span>
+            <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+              {t("mobile.filterHistorySub", {
+                nodes: unconnectedDiscovered.length + unconnectedBookmarks.length,
+              })}
+            </span>
+          </button>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <button className="kr-btn primary" style={{ width: "100%", height: 38 }} onClick={onOpenAddModal}>
+            + {t("mobile.addDeviceBtn")}
+          </button>
+          <button
+            className="kr-btn"
+            style={{ width: "100%", height: 36 }}
+            disabled={scanning}
+            onClick={onScanLan}
+          >
+            {scanning ? t("hosts.scanningBtn") : t("hosts.scanBtn")}
+          </button>
+        </div>
+      </aside>
+
+      {/* Main Content Area (Desktop & Mobile unified cards) */}
+      <section className="kr-dashboard kr-scroll">
+        {/* Mobile Horizontal Filter Chips (matches Mobile prototype top pill strip) */}
+        <div className="kr-mobile-chips">
+          <button
+            className={`kr-chip-pill ${deviceFilter === "all" ? "active" : ""}`}
+            onClick={() => setDeviceFilter("all")}
+          >
+            {t("mobile.filterAll")} ({totalDevices})
+          </button>
+          <button
+            className={`kr-chip-pill ${deviceFilter === "vm" ? "active" : ""}`}
+            onClick={() => setDeviceFilter("vm")}
+          >
+            {t("mobile.filterVm")} ({vmHostEntries.length})
+          </button>
+          <button
+            className={`kr-chip-pill ${deviceFilter === "desktop" ? "active" : ""}`}
+            onClick={() => setDeviceFilter("desktop")}
+          >
+            {t("mobile.filterDesktop")} ({totalDesktops})
+          </button>
+          <button
+            className={`kr-chip-pill ${deviceFilter === "phone" ? "active" : ""}`}
+            onClick={() => setDeviceFilter("phone")}
+          >
+            {t("mobile.filterPhone")} ({totalPhones})
+          </button>
+          <button
+            className={`kr-chip-pill ${deviceFilter === "history" ? "active" : ""}`}
+            onClick={() => setDeviceFilter("history")}
+          >
+            {t("mobile.filterHistory")} ({unconnectedDiscovered.length + unconnectedBookmarks.length})
+          </button>
+        </div>
+
+        {/* Search & Refresh Toolbar */}
+        <div className="kr-toolbar">
+          <div style={{ flex: 1, minWidth: 0, position: "relative", display: "flex", alignItems: "center" }}>
+            <span style={{ position: "absolute", left: 11, color: "var(--text-muted)", pointerEvents: "none", display: "flex" }}>
+              <SearchIcon size={15} />
+            </span>
+            <input
+              className="kr-input"
+              style={{ paddingLeft: 34 }}
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder={t("mobile.searchPlaceholder")}
+            />
+          </div>
+          <button className="kr-btn" onClick={onRefreshSync} style={{ height: 36, flexShrink: 0 }}>
+            {t("mobile.batchControlsBtn")}
+          </button>
+          <button
+            className="kr-btn kr-hide-mobile"
+            disabled={scanning}
+            onClick={onScanLan}
+            style={{ height: 36, flexShrink: 0 }}
+          >
+            {scanning ? t("hosts.scanningBtn") : t("hosts.scanBtn")}
+          </button>
+        </div>
+
+        {/* Compact Phone Agent Quick Strip on Mobile only when agentHostStatus is active */}
+        {agentHostStatus?.supported && (
+          <div
+            className="kr-card kr-show-mobile"
+            style={{
+              width: "100%",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              padding: "9px 12px",
+              borderColor: agentHostStatus.listening ? "rgba(34, 197, 94, 0.35)" : "var(--border-subtle)",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+              <span
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: 999,
+                  flexShrink: 0,
+                  background: agentHostStatus.listening ? "var(--online)" : "var(--text-muted)",
+                }}
+              />
+              <span style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {agentHostStatus.listening
+                  ? t("mobile.agentQuickReady", { port: agentHostStatus.krp_port })
+                  : t("mobile.agentQuickPaused")}
+              </span>
+            </div>
+            <button
+              className="kr-btn"
+              style={{ height: 30, minHeight: 30, fontSize: 11.5, flexShrink: 0 }}
+              onClick={onOpenAgentSettings}
+            >
+              {t("mobile.agentQuickManage")}
+            </button>
+          </div>
+        )}
+
+        {/* Cloud Auto-Discovery Hero Banner if neither signed in nor Private Cloud configured */}
+        {!account?.signed_in && !privateCloud?.enabled && (
+          <div
+            className="kr-card"
+            style={{
+              display: "flex",
+              flexWrap: "wrap",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 12,
+              borderColor: "var(--accent-border)",
+              background: "var(--accent-soft)",
+            }}
+          >
+            <div style={{ minWidth: 200, flex: 1 }}>
+              <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                {t("hosts.signInPromptTitle")}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3, lineHeight: 1.45 }}>
+                {t("hosts.signInPromptDesc")}
+              </div>
+            </div>
+            <div style={{ display: "flex", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
+              <button className="kr-btn primary" onClick={() => onOpenAuthModal("login")}>
+                {t("app.modeLogin")}
+              </button>
+              <button className="kr-btn" onClick={() => onOpenAuthModal("register")}>
+                {t("app.modeRegister")}
+              </button>
+              <button className="kr-btn" onClick={() => onOpenAuthModal("private")}>
+                {t("app.modePrivate")}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Section 1: Grouped KuKuVM Emulator Hosts */}
+        {showVmSection &&
+          vmHostEntries
+            .filter((entry) => {
+              const name = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
+              const targets = entry.kind === "connected" ? entry.host.targets : entry.node.targets;
+              return matchesQuery(name) || targets.some((tg) => matchesQuery(tg.name));
+            })
+            .map((entry) => {
+              const groupId = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
+              const hostName = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
+              const subLine =
+                entry.kind === "connected"
+                  ? transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms)
+                  : entry.node.online
+                  ? t("hosts.targetsCount", { count: entry.node.targets.length })
+                  : t("hosts.nodeOffline");
+              const targets = entry.kind === "connected" ? entry.host.targets : entry.node.targets;
+              const onlineCount = targets.filter((tg) => tg.status === "running" || tg.status === "online").length;
+              const isHostOffline = entry.kind === "cloud" && !entry.node.online;
+              const isCollapsed = collapsedGroups[groupId] ?? isHostOffline;
+
+              return (
+                <div key={groupId} className="kr-host-group">
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      cursor: "pointer",
+                    }}
+                    onClick={() => toggleGroupCollapse(groupId, isHostOffline)}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                      <KukuLogo size={32} />
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 14, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {hostName}
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>{subLine}</div>
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                      {discoveredById.has(groupId) && (
+                        <span className="kr-status-pill online">{t("hosts.lanReadyBadge")}</span>
+                      )}
+                      <span className={`kr-status-pill ${onlineCount > 0 ? "online" : "offline"}`}>
+                        {t("mobile.hostGroupOnline", { online: onlineCount, total: targets.length })}
+                      </span>
+                      <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>{isCollapsed ? "▸" : "▾"}</span>
+                    </div>
+                  </div>
+
+                  {!isCollapsed && (
+                    <>
+                      <div className="kr-vm-grid">
+                        {targets
+                          .filter((tg) => matchesQuery(hostName) || matchesQuery(tg.name))
+                          .map((tg) => {
+                            const isLive = tg.status === "running" || tg.status === "online";
+                            const thumb =
+                              entry.kind === "connected"
+                                ? thumbnails[`${entry.host.host_id}:${tg.id}`]
+                                : undefined;
+                            const isOnWall =
+                              entry.kind === "connected" &&
+                              wallTargetKeys.has(`${entry.host.host_id}::${tg.id}`);
+                            const openTargetFromCard = () => {
+                              if (entry.kind === "connected") {
+                                onEnterVmControl(entry.host.host_id, tg);
+                              } else if (entry.node.online && !connecting) {
+                                onEnterCloudTarget(entry.node, tg.id, "window");
+                              }
+                            };
+
+                            return (
+                              <div key={tg.id} className="kr-vm-card">
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                                  <span style={{ fontSize: 13.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                    {tg.name}
+                                  </span>
+                                  <span className={`kr-status-pill ${isLive ? "online" : "offline"}`}>
+                                    {isLive ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                                  </span>
+                                </div>
+
+                                <div
+                                  role="button"
+                                  tabIndex={0}
+                                  onClick={openTargetFromCard}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Enter" || e.key === " ") {
+                                      e.preventDefault();
+                                      openTargetFromCard();
+                                    }
+                                  }}
+                                  className={`kr-vm-preview ${isLive && thumb ? "has-thumb" : isLive ? "" : "offline"}`}
+                                  style={{ cursor: "pointer" }}
+                                >
+                                  {isLive && thumb ? (
+                                    <img src={thumb} alt={tg.name} className="kr-vm-thumb-img" />
+                                  ) : isLive ? (
+                                    <div
+                                      style={{
+                                        width: "100%",
+                                        height: "100%",
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                      }}
+                                    >
+                                      <KukuLogo size={38} />
+                                    </div>
+                                  ) : (
+                                    <div
+                                      style={{
+                                        width: "100%",
+                                        height: "100%",
+                                        display: "flex",
+                                        alignItems: "center",
+                                        justifyContent: "center",
+                                      }}
+                                    >
+                                      <OfflineScreenArt size={42} />
+                                    </div>
+                                  )}
+                                </div>
+
+                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                  {entry.kind === "connected" ? (
+                                    <>
+                                      <button
+                                        className={`kr-btn ${isOnWall ? "active" : "primary"}`}
+                                        style={{ flex: 1 }}
+                                        onClick={() => onToggleWallTarget(entry.host, tg)}
+                                      >
+                                        {isOnWall ? t("hosts.onWallBtn") : t("hosts.addToWallBtn")}
+                                      </button>
+                                      {tg.capabilities.android?.supports_vm_lifecycle && (
+                                        <button
+                                          className="kr-btn"
+                                          onClick={() =>
+                                            onControlTarget(entry.host.host_id, tg.id, isLive ? "stop" : "start")
+                                          }
+                                        >
+                                          {isLive ? t("hosts.stopTarget") : t("hosts.startTarget")}
+                                        </button>
+                                      )}
+                                    </>
+                                  ) : (
+                                    <button
+                                      className="kr-btn primary"
+                                      style={{ width: "100%" }}
+                                      disabled={!entry.node.online || connecting}
+                                      onClick={() => onEnterCloudTarget(entry.node, tg.id, "wall")}
+                                    >
+                                      {t("hosts.addToWallBtn")}
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            );
+                          })}
+                      </div>
+
+                      {entry.kind === "connected" && (
+                        <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, fontSize: 11.5 }}>
+                          <button className="kr-btn" onClick={() => onRefreshHostTargets(entry.host.host_id)}>
+                            {t("hosts.refreshBtn")}
+                          </button>
+                          <button className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
+                            {t("hosts.disconnectBtn")}
+                          </button>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              );
+            })}
+
+        {/* Section 1.5: Windows & macOS Controlled Desktop PCs */}
+        {showDesktopSection && desktopHostEntries.length > 0 && (
+          <div className="kr-phone-grid">
+            {desktopHostEntries
+              .filter((entry) => {
+                const lbl = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
+                return matchesQuery(lbl);
+              })
+              .map((entry) => {
+                if (entry.kind === "connected") {
+                  const targets = entry.host.targets;
+                  const primaryTarget = targets[0];
+                  const thumb = primaryTarget
+                    ? thumbnails[`${entry.host.host_id}:${primaryTarget.id}`]
+                    : undefined;
+                  return (
+                    <div key={entry.host.host_id} className="kr-phone-card">
+                      <div
+                        className="kr-phone-thumb"
+                        style={{ overflow: "hidden", cursor: primaryTarget ? "pointer" : "default" }}
+                        onClick={() => {
+                          if (primaryTarget) onEnterVmControl(entry.host.host_id, primaryTarget);
+                        }}
+                      >
+                        {thumb ? (
+                          <img
+                            src={thumb}
+                            alt={entry.host.host_name}
+                            style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                          />
+                        ) : (
+                          <MacHostIcon size={26} />
+                        )}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {entry.host.host_name}
+                          </span>
+                          <span className="kr-status-pill online">
+                            {transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms)}
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          {targets.map((tg) => (
+                            <button
+                              key={tg.id}
+                              className="kr-btn primary"
+                              onClick={() => onEnterVmControl(entry.host.host_id, tg)}
+                            >
+                              {targets.length > 1 ? tg.name : t("hosts.watchStream")}
+                            </button>
+                          ))}
+                          {primaryTarget && (
+                            <>
+                              <button
+                                className={`kr-btn ${
+                                  wallTargetKeys.has(`${entry.host.host_id}::${primaryTarget.id}`)
+                                    ? "active"
+                                    : ""
+                                }`}
+                                onClick={() => onToggleWallTarget(entry.host, primaryTarget)}
+                              >
+                                {wallTargetKeys.has(`${entry.host.host_id}::${primaryTarget.id}`)
+                                  ? t("hosts.onWallBtn")
+                                  : t("hosts.addToWallBtn")}
+                              </button>
+                              <button
+                                className="kr-btn"
+                                onClick={() => onSelectConnectedTarget(entry.host, primaryTarget, "transfer")}
+                              >
+                                {t("mobile.tabTools")}
+                              </button>
+                            </>
+                          )}
+                          <button className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
+                            {t("hosts.disconnectBtn")}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }
+
+                const n = entry.node;
+                return (
+                  <div key={n.device_id} className="kr-phone-card">
+                    <div className="kr-phone-thumb">
+                      {n.online ? <MacHostIcon size={26} /> : <OfflineScreenArt size={26} />}
+                    </div>
+                    <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {n.display_name}
+                        </span>
+                        <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
+                          {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                        </span>
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          className="kr-btn primary"
+                          disabled={!n.online || connecting}
+                          onClick={() => onConnectCloudNode(n, n.targets[0]?.id)}
+                        >
+                          {t("hosts.watchStream")}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+          </div>
+        )}
+
+        {/* Section 2: Physical Android Phones & Tablets + LAN / Saved Peers */}
+        {(showPhoneSection || showHistorySection) && (
+          <div className="kr-phone-grid">
+            {showPhoneSection &&
+              phoneHostEntries
+                .filter((entry) => {
+                  const lbl = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
+                  return matchesQuery(lbl);
+                })
+                .map((entry) => {
+                  if (entry.kind === "connected") {
+                    const tg = entry.host.targets[0];
+                    const isActive = activeHostId === entry.host.host_id && activeTargetId === tg?.id;
+                    const canBlackout = tg?.capabilities.android?.supports_amoled_blackout_keepawake ?? false;
+                    const phoneThumb = tg ? thumbnails[`${entry.host.host_id}:${tg.id}`] : undefined;
+
+                    return (
+                      <div key={entry.host.host_id} className="kr-phone-card">
+                        <div className="kr-phone-thumb" style={{ overflow: "hidden" }}>
+                          {phoneThumb ? (
+                            <img
+                              src={phoneThumb}
+                              alt={entry.host.host_name}
+                              style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
+                            />
+                          ) : (
+                            <PhoneDeviceIcon size={24} />
+                          )}
+                        </div>
+                        <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+                          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                            <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {entry.host.host_name}
+                            </span>
+                            <span className="kr-status-pill online">
+                              {transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms)}
+                            </span>
+                          </div>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            {tg && (
+                              <>
+                                <button
+                                  className={`kr-btn ${isActive ? "active" : "primary"}`}
+                                  onClick={() => onSelectConnectedTarget(entry.host, tg, "stage")}
+                                >
+                                  {isActive ? t("hosts.watching") : t("hosts.watchStream")}
+                                </button>
+                                <button
+                                  className="kr-btn"
+                                  onClick={() => onSelectConnectedTarget(entry.host, tg, "transfer")}
+                                >
+                                  {t("mobile.tabTools")}
+                                </button>
+                              </>
+                            )}
+                            {canBlackout && tg && (
+                              <button
+                                className="kr-btn"
+                                onClick={() => onControlTarget(entry.host.host_id, tg.id, "blackout_on")}
+                              >
+                                {t("hosts.blackoutOn")}
+                              </button>
+                            )}
+                            <button className="kr-btn danger" onClick={() => onDisconnectHost(entry.host.host_id)}>
+                              {t("hosts.disconnectBtn")}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
+
+                  const n = entry.node;
+                  return (
+                    <div key={n.device_id} className="kr-phone-card">
+                      <div className="kr-phone-thumb">
+                        {n.online ? <PhoneDeviceIcon size={24} /> : <OfflineScreenArt size={26} />}
+                      </div>
+                      <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {n.display_name}
+                          </span>
+                          <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
+                            {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                          </span>
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <button
+                            className="kr-btn primary"
+                            disabled={!n.online || connecting}
+                            onClick={() => onConnectCloudNode(n)}
+                          >
+                            {t("hosts.watchStream")}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+
+            {showHistorySection &&
+              unconnectedDiscovered
+                .filter((p) => matchesQuery(p.beacon.host_name) || matchesQuery(p.addr))
+                .map((p) => (
+                  <div key={p.beacon.host_id} className="kr-phone-card">
+                    <div className="kr-phone-thumb">
+                      {isDesktopPeerPlatform(p.beacon.platform) ? (
+                        <MacHostIcon size={26} />
+                      ) : (
+                        <PhoneDeviceIcon size={24} />
+                      )}
+                    </div>
+                    <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {p.beacon.host_name}
+                        </span>
+                        <span className="kr-status-pill online">{t("hosts.discoveredLabel")}</span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                        {p.addr} · {p.beacon.running_count}/{p.beacon.target_count}
+                        {p.beacon.requires_pin ? ` · ${t("hosts.pinNeededBadge")}` : ""}
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          className="kr-btn primary"
+                          disabled={connecting}
+                          onClick={() => onConnectAddr(p.beacon.host_name, p.addr, p.beacon.requires_pin)}
+                        >
+                          {t("hosts.connectBtn")}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+
+            {showHistorySection &&
+              unconnectedBookmarks
+                .filter((bm) => matchesQuery(bm.host_name) || matchesQuery(bm.addr))
+                .map((bm) => (
+                  <div key={bm.host_id} className="kr-phone-card">
+                    <div className="kr-phone-thumb">
+                      <MacHostIcon size={26} />
+                    </div>
+                    <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                        <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {bm.host_name}
+                        </span>
+                        <span className="kr-status-pill offline">{t("hosts.bookmarksLabel")}</span>
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>{bm.addr}</div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          className="kr-btn"
+                          disabled={connecting}
+                          onClick={() => onConnectAddr(bm.host_name, bm.addr, false, bm.security_pin)}
+                        >
+                          {t("hosts.connectBtn")}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                ))}
+          </div>
+        )}
+
+        {totalDevices === 0 && account?.signed_in && (
+          <div className="kr-card" style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>
+            {t("hosts.cloudEmptyOnline")}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}

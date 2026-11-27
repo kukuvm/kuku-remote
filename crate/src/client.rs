@@ -5,26 +5,34 @@
 //! binary multitouch frames, and streams `.apk`/`.apks` packages with 256 KiB chunking + SHA-256
 //! instant deduplication.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use flate2::read::ZlibDecoder;
-use kuku_apk::sha256_hex;
+use kuku_apk::sha256_file_hex;
 use kuku_core::TouchSlotCommand;
 use kuku_proto::{
-    APK_UPLOAD_CHUNK_BYTES, EntitlementPolicy, KrpInputPacket, KrpRpcMessage, KrpRpcRequest,
-    NavActionCode, OP_VIDEO_FRAME, RemoteAppEntry, RemoteTargetSummary, TransportPathKind,
-    VideoFrameCodec, VideoFrameHeader,
+    APK_UPLOAD_CHUNK_BYTES, CursorShapeSync, EntitlementPolicy, KrpInputPacket, KrpRpcMessage,
+    KrpRpcRequest, NavActionCode, OP_CURSOR_SHAPE_SYNC, OP_VIDEO_FRAME, RemoteAppEntry,
+    RemoteFilesListing, RemoteTargetSummary, StreamQualityPreset, TransportPathKind,
+    VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::ws::{WsFrame, base64_encode, client_ws_connect, try_pop_ws_frame, write_ws_frame};
+use crate::ws::{
+    WsFrame, base64_decode, base64_encode, client_ws_connect, try_pop_ws_frame_stateful,
+    write_ws_frame,
+};
+
+/// Little-Endian magic `"H264"` (`0x34363248`) prefixed to localhost `frame_ws` hardware-decoded
+/// H.264 Annex-B packets: `[magic(4B), width(4B), height(4B), seq(4B), flags(4B), annex_b...]`.
+pub const LIVE_H264_PACKET_MAGIC: u32 = 0x3436_3248;
 
 #[derive(Debug, Clone)]
 pub struct DecodedRemoteFrame {
@@ -35,20 +43,110 @@ pub struct DecodedRemoteFrame {
     pub rgba: Arc<Vec<u8>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct EncodedH264Frame {
+    pub width: u32,
+    pub height: u32,
+    pub seq: u32,
+    pub rotation_deg: u16,
+    pub keyframe: bool,
+    pub annex_b: Arc<Vec<u8>>,
+}
+
 /// Shared lock-free-seq latest frame buffer consumed by UI canvas or `RemotePhoneVmControl`.
-#[derive(Default)]
+///
+/// Supports both decoded RGBA frames (single latest slot) and ordered H.264 Annex-B access units
+/// (bounded ring queue preserving P-frame dependencies for WebCodecs hardware decoding).
 pub struct LatestRemoteFrameStore {
     inner: RwLock<Option<DecodedRemoteFrame>>,
+    h264_queue: Mutex<VecDeque<EncodedH264Frame>>,
+    seq_tx: tokio::sync::watch::Sender<u32>,
+}
+
+impl Default for LatestRemoteFrameStore {
+    fn default() -> Self {
+        let (seq_tx, _) = tokio::sync::watch::channel(0u32);
+        Self {
+            inner: RwLock::new(None),
+            h264_queue: Mutex::new(VecDeque::with_capacity(32)),
+            seq_tx,
+        }
+    }
 }
 
 impl LatestRemoteFrameStore {
+    pub fn subscribe_seq(&self) -> tokio::sync::watch::Receiver<u32> {
+        self.seq_tx.subscribe()
+    }
+
     pub fn store(&self, frame: DecodedRemoteFrame) {
+        let seq = frame.seq;
+        if let Ok(mut hq) = self.h264_queue.lock() {
+            hq.clear();
+        }
         if let Ok(mut g) = self.inner.write() {
             *g = Some(frame);
         }
+        let _ = self.seq_tx.send(seq);
+    }
+
+    pub fn store_h264(&self, frame: EncodedH264Frame) {
+        let seq = frame.seq;
+        if let Ok(mut hq) = self.h264_queue.lock() {
+            if frame.keyframe {
+                // Keep only from the newest IDR keyframe onward so consumers never decode stale GOPs.
+                hq.clear();
+            } else if hq.len() >= 90 {
+                // Bounded safety cap: drop oldest frames if no viewer is draining.
+                hq.pop_front();
+            }
+            hq.push_back(frame);
+        }
+        let _ = self.seq_tx.send(seq);
+    }
+
+    pub fn has_h264_frames(&self) -> bool {
+        self.h264_queue.lock().map(|g| !g.is_empty()).unwrap_or(false)
+    }
+
+    /// Returns the next queued H.264 Annex-B packet strictly after `last_seq` (or starting at the
+    /// latest IDR keyframe when `last_seq == 0`), encoded with [`LIVE_H264_PACKET_MAGIC`].
+    /// Returns `(packet, seq, needs_keyframe)`.
+    pub fn encode_next_h264_packet(&self, last_seq: u32) -> (Vec<u8>, u32, bool) {
+        let Ok(hq) = self.h264_queue.lock() else {
+            return (Vec::new(), last_seq, false);
+        };
+        if hq.is_empty() {
+            return (Vec::new(), last_seq, false);
+        }
+        let chosen = if last_seq == 0 {
+            hq.iter().rev().find(|f| f.keyframe)
+        } else {
+            hq.iter().find(|f| f.seq > last_seq)
+        };
+        let Some(f) = chosen else {
+            if last_seq == 0 {
+                // Queue has only P-frames so far; tell caller to request an immediate IDR!
+                return (Vec::new(), 0, true);
+            }
+            return (Vec::new(), last_seq, false);
+        };
+        let mut out = Vec::with_capacity(20 + f.annex_b.len());
+        out.extend_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
+        out.extend_from_slice(&f.width.to_le_bytes());
+        out.extend_from_slice(&f.height.to_le_bytes());
+        out.extend_from_slice(&f.seq.to_le_bytes());
+        out.extend_from_slice(&u32::from(f.keyframe).to_le_bytes());
+        out.extend_from_slice(&f.annex_b);
+        (out, f.seq, false)
     }
 
     pub fn latest_seq(&self) -> Option<u32> {
+        if let Ok(hq) = self.h264_queue.lock() {
+            if let Some(last) = hq.back() {
+                return Some(last.seq);
+            }
+        }
         self.inner.read().ok()?.as_ref().map(|f| f.seq)
     }
 
@@ -56,8 +154,13 @@ impl LatestRemoteFrameStore {
         self.inner.read().ok()?.clone()
     }
 
-    /// Encodes `[width_le(4B), height_le(4B), seq_le(4B), rgba...]` matching `poll_live_frame`.
+    /// Encodes `[width_le(4B), height_le(4B), seq_le(4B), rgba...]` matching `poll_live_frame`,
+    /// or a [`LIVE_H264_PACKET_MAGIC`] H.264 Annex-B packet when hardware H.264 streaming is active.
     pub fn encode_live_packet(&self, last_seq: u32) -> Vec<u8> {
+        if self.has_h264_frames() {
+            let (pkt, _, _) = self.encode_next_h264_packet(last_seq);
+            return pkt;
+        }
         let Ok(guard) = self.inner.read() else {
             return Vec::new();
         };
@@ -95,9 +198,14 @@ pub struct KrpRemoteClient {
     pub policy: RwLock<EntitlementPolicy>,
     pub targets: RwLock<Vec<RemoteTargetSummary>>,
     pub frames: Arc<LatestRemoteFrameStore>,
+    latest_cursor: RwLock<CursorShapeSync>,
+    pushed_clipboard: RwLock<(u64, String)>,
     connected: Arc<AtomicBool>,
+    high_tx: mpsc::UnboundedSender<OutboundItem>,
     tx: mpsc::UnboundedSender<OutboundItem>,
-    rpc_waiters: Arc<Mutex<VecDeque<oneshot::Sender<KrpRpcMessage>>>>,
+    rpc_waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<KrpRpcMessage>>>>,
+    next_req_id: AtomicU64,
+    prev_rgb565: Mutex<Option<(u32, u32, Vec<u8>)>>,
 }
 
 impl KrpRemoteClient {
@@ -215,14 +323,20 @@ impl KrpRemoteClient {
         let (stream, leftover) = client_ws_connect(endpoint, "/krp")
             .await
             .map_err(|err| format!("failed to connect to {endpoint}: {err}"))?;
-        let (mut reader, mut writer) = stream.into_split();
+        let (mut reader, mut writer) = tokio::io::split(stream);
 
+        let wire_account_token = if endpoint.trim().starts_with("wss://") {
+            account_token
+        } else {
+            // Never transmit long-lived Cloud bearer tokens over plaintext LAN ws://.
+            None
+        };
         let hello = KrpRpcRequest::Hello {
             client_id: uuid::Uuid::new_v4().to_string(),
             client_name: client_name.to_owned(),
             client_platform: client_platform.to_owned(),
             security_pin,
-            account_token,
+            account_token: wire_account_token,
             account_user_id,
         };
         let t_hello = std::time::Instant::now();
@@ -232,10 +346,13 @@ impl KrpRemoteClient {
             .map_err(|e| format!("handshake send error: {e}"))?;
 
         let mut rx_buf = leftover;
-        let mut chunk = [0u8; 8192];
+        let mut rx_frag: Option<(u8, Vec<u8>)> = None;
+        let mut chunk = vec![0u8; 65_536];
         let welcome_msg = tokio::time::timeout(Duration::from_secs(8), async {
             loop {
-                if let Some(frame) = try_pop_ws_frame(&mut rx_buf).map_err(|e| e.to_string())? {
+                if let Some(frame) =
+                    try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag).map_err(|e| e.to_string())?
+                {
                     if let WsFrame::Text(t) = frame {
                         let parsed: KrpRpcMessage =
                             serde_json::from_str(&t).map_err(|e| e.to_string())?;
@@ -266,26 +383,50 @@ impl KrpRemoteClient {
             other => return Err(format!("unexpected handshake message: {other:?}")),
         };
 
+        let (high_tx, mut high_rx) = mpsc::unbounded_channel::<OutboundItem>();
         let (tx, mut rx) = mpsc::unbounded_channel::<OutboundItem>();
         let frames = Arc::new(LatestRemoteFrameStore::default());
         let connected = Arc::new(AtomicBool::new(true));
-        let rpc_waiters: Arc<Mutex<VecDeque<oneshot::Sender<KrpRpcMessage>>>> =
-            Arc::new(Mutex::new(VecDeque::new()));
+        let rpc_waiters: Arc<Mutex<HashMap<u64, oneshot::Sender<KrpRpcMessage>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
 
         let connected_w = Arc::clone(&connected);
         tokio::spawn(async move {
-            while let Some(item) = rx.recv().await {
-                let res = match item {
-                    OutboundItem::Text(s) => write_ws_frame(&mut writer, 0x1, s.as_bytes(), true).await,
-                    OutboundItem::Binary(b) => write_ws_frame(&mut writer, 0x2, &b, true).await,
-                    OutboundItem::Pong(p) => write_ws_frame(&mut writer, 0xA, &p, true).await,
-                    OutboundItem::Close => {
-                        let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
-                        break;
+            let mut ping_interval = tokio::time::interval(Duration::from_secs(12));
+            ping_interval.tick().await;
+            loop {
+                let next_item = tokio::select! {
+                    biased;
+                    hi = high_rx.recv() => match hi {
+                        Some(item) => Some(item),
+                        None => break,
+                    },
+                    lo = rx.recv() => match lo {
+                        Some(item) => Some(item),
+                        None => break,
+                    },
+                    _ = ping_interval.tick() => {
+                        if write_ws_frame(&mut writer, 0x9, b"kp", true).await.is_err() {
+                            break;
+                        }
+                        None
                     }
                 };
-                if res.is_err() {
-                    break;
+                if let Some(item) = next_item {
+                    let res = match item {
+                        OutboundItem::Text(s) => {
+                            write_ws_frame(&mut writer, 0x1, s.as_bytes(), true).await
+                        }
+                        OutboundItem::Binary(b) => write_ws_frame(&mut writer, 0x2, &b, true).await,
+                        OutboundItem::Pong(p) => write_ws_frame(&mut writer, 0xA, &p, true).await,
+                        OutboundItem::Close => {
+                            let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
+                            break;
+                        }
+                    };
+                    if res.is_err() {
+                        break;
+                    }
                 }
             }
             connected_w.store(false, Ordering::SeqCst);
@@ -302,35 +443,98 @@ impl KrpRemoteClient {
             policy: RwLock::new(policy),
             targets: RwLock::new(targets),
             frames: Arc::clone(&frames),
+            latest_cursor: RwLock::new(CursorShapeSync::default()),
+            pushed_clipboard: RwLock::new((0, String::new())),
             connected: Arc::clone(&connected),
+            high_tx: high_tx.clone(),
             tx: tx.clone(),
             rpc_waiters: Arc::clone(&rpc_waiters),
+            next_req_id: AtomicU64::new(1),
+            prev_rgb565: Mutex::new(None),
         });
 
         let client_reader = Arc::clone(&client);
+        let high_tx_reader = high_tx.clone();
         tokio::spawn(async move {
             loop {
-                while let Ok(Some(ws_frame)) = try_pop_ws_frame(&mut rx_buf) {
+                while let Ok(Some(ws_frame)) = try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag) {
                     match ws_frame {
                         WsFrame::Close => {
                             client_reader.connected.store(false, Ordering::SeqCst);
                             return;
                         }
                         WsFrame::Ping(p) => {
-                            let _ = tx.send(OutboundItem::Pong(p));
+                            let _ = high_tx_reader.send(OutboundItem::Pong(p));
                         }
                         WsFrame::Binary(bin) => {
-                            if bin.first() == Some(&OP_VIDEO_FRAME) {
-                                if let Some(decoded) = decode_video_packet(&bin) {
-                                    client_reader.frames.store(decoded);
+                            if bin.first() == Some(&OP_CURSOR_SHAPE_SYNC) {
+                                if let Ok(cur) = CursorShapeSync::decode(&bin) {
+                                    if let Ok(mut g) = client_reader.latest_cursor.write() {
+                                        *g = cur;
+                                    }
+                                }
+                            } else if bin.first() == Some(&OP_VIDEO_FRAME) {
+                                let t_dec = Instant::now();
+                                if let Ok((hdr, body)) = VideoFrameHeader::decode_packet(&bin) {
+                                    if hdr.codec == VideoFrameCodec::H264AnnexB {
+                                        client_reader.frames.store_h264(EncodedH264Frame {
+                                            width: hdr.width,
+                                            height: hdr.height,
+                                            seq: hdr.seq,
+                                            rotation_deg: hdr.rotation_deg,
+                                            keyframe: hdr.keyframe,
+                                            annex_b: Arc::new(body.to_vec()),
+                                        });
+                                        let ack = VideoFrameAck {
+                                            acked_seq: hdr.seq,
+                                            flags: 0,
+                                            render_delay_ms: t_dec.elapsed().as_millis().min(u16::MAX as u128) as u16,
+                                        };
+                                        let _ = high_tx_reader.send(OutboundItem::Binary(ack.encode().to_vec()));
+                                    } else if let Some(decoded) =
+                                        decode_video_packet_with_state(&bin, Some(&client_reader.prev_rgb565))
+                                    {
+                                        client_reader.frames.store(decoded);
+                                        let ack = VideoFrameAck {
+                                            acked_seq: hdr.seq,
+                                            flags: 0,
+                                            render_delay_ms: t_dec.elapsed().as_millis().min(u16::MAX as u128) as u16,
+                                        };
+                                        let _ = high_tx_reader.send(OutboundItem::Binary(ack.encode().to_vec()));
+                                    } else if matches!(
+                                        hdr.codec,
+                                        VideoFrameCodec::ZlibRgb565Delta | VideoFrameCodec::ZlibRgb565 | VideoFrameCodec::ZlibRgba
+                                    ) {
+                                        // Recover immediately from delta base mismatch or corrupt frame instead of stalling.
+                                        let ack = VideoFrameAck {
+                                            acked_seq: hdr.seq,
+                                            flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+                                            render_delay_ms: 0,
+                                        };
+                                        let _ = high_tx_reader.send(OutboundItem::Binary(ack.encode().to_vec()));
+                                    }
                                 }
                             }
                         }
                         WsFrame::Text(txt) => {
+                            let resp_id = serde_json::from_str::<serde_json::Value>(&txt)
+                                .ok()
+                                .and_then(|v| v.get("req_id").and_then(|n| n.as_u64()));
                             if let Ok(msg) = serde_json::from_str::<KrpRpcMessage>(&txt) {
                                 if let KrpRpcMessage::TargetsSnapshot { ref targets } = msg {
                                     if let Ok(mut g) = client_reader.targets.write() {
                                         *g = targets.clone();
+                                    }
+                                }
+                                if resp_id.is_none() {
+                                    if let KrpRpcMessage::ClipboardData { ref text, .. } = msg {
+                                        if let Ok(mut g) = client_reader.pushed_clipboard.write() {
+                                            if g.1 != *text {
+                                                g.0 = g.0.saturating_add(1);
+                                                g.1 = text.clone();
+                                            }
+                                        }
+                                        continue;
                                     }
                                 }
                                 // Intermediate `AppLaunchProgress` stages (< 100%) are informational;
@@ -341,7 +545,16 @@ impl KrpRemoteClient {
                                 );
                                 if !is_intermediate {
                                     if let Ok(mut q) = client_reader.rpc_waiters.lock() {
-                                        if let Some(waiter) = q.pop_front() {
+                                        let matched = if let Some(id) = resp_id {
+                                            q.remove(&id)
+                                        } else if !matches!(msg, KrpRpcMessage::TargetsSnapshot { .. })
+                                            && q.len() == 1
+                                        {
+                                            q.keys().next().copied().and_then(|k| q.remove(&k))
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(waiter) = matched {
                                             let _ = waiter.send(msg);
                                         }
                                     }
@@ -352,12 +565,15 @@ impl KrpRemoteClient {
                     }
                 }
 
-                match reader.read(&mut chunk).await {
-                    Ok(0) | Err(_) => {
+                match tokio::time::timeout(Duration::from_secs(36), reader.read(&mut chunk)).await {
+                    Ok(Ok(n)) if n > 0 => rx_buf.extend_from_slice(&chunk[..n]),
+                    _ => {
                         client_reader.connected.store(false, Ordering::SeqCst);
+                        if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                            q.clear();
+                        }
                         break;
                     }
-                    Ok(n) => rx_buf.extend_from_slice(&chunk[..n]),
                 }
             }
         });
@@ -377,12 +593,12 @@ impl KrpRemoteClient {
         self.policy.read().map(|g| g.clone()).unwrap_or_default()
     }
 
-    /// Non-blocking binary input dispatch (`< 0.05ms` hot path, usable from sync `VmInstanceControl`).
+    /// Non-blocking binary input dispatch (`< 0.05ms` hot path, priority lane ahead of file chunks).
     pub fn send_input_now(&self, packet: &KrpInputPacket) -> Result<(), String> {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
         }
-        self.tx
+        self.high_tx
             .send(OutboundItem::Binary(packet.encode()))
             .map_err(|_| "remote send channel closed".to_owned())
     }
@@ -399,23 +615,38 @@ impl KrpRemoteClient {
     }
 
     pub async fn call_rpc(&self, req: KrpRpcRequest, timeout_secs: u64) -> Result<KrpRpcMessage, String> {
-        let json = serde_json::to_string(&req).map_err(|e| e.to_string())?;
+        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let mut val = serde_json::to_value(&req).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("req_id".to_owned(), serde_json::json!(req_id));
+        }
+        let json = serde_json::to_string(&val).map_err(|e| e.to_string())?;
         let (wait_tx, wait_rx) = oneshot::channel();
         {
             let mut q = self
                 .rpc_waiters
                 .lock()
                 .map_err(|_| "rpc_waiters poisoned".to_owned())?;
-            q.push_back(wait_tx);
+            q.insert(req_id, wait_tx);
         }
-        self.tx
-            .send(OutboundItem::Text(json))
-            .map_err(|_| "remote connection closed".to_owned())?;
+        if self.tx.send(OutboundItem::Text(json)).is_err() {
+            if let Ok(mut q) = self.rpc_waiters.lock() {
+                q.remove(&req_id);
+            }
+            return Err("remote connection closed".to_owned());
+        }
 
-        let msg = tokio::time::timeout(Duration::from_secs(timeout_secs.max(3)), wait_rx)
-            .await
-            .map_err(|_| "remote RPC timed out".to_owned())?
-            .map_err(|_| "remote connection closed while awaiting RPC".to_owned())?;
+        let wait_result = tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), wait_rx).await;
+        let msg = match wait_result {
+            Ok(Ok(m)) => m,
+            Ok(Err(_)) => return Err("remote connection closed while awaiting RPC".to_owned()),
+            Err(_) => {
+                if let Ok(mut q) = self.rpc_waiters.lock() {
+                    q.remove(&req_id);
+                }
+                return Err("remote RPC timed out".to_owned());
+            }
+        };
 
         if let KrpRpcMessage::Error { message, .. } = msg {
             return Err(message);
@@ -431,17 +662,44 @@ impl KrpRemoteClient {
     }
 
     pub async fn subscribe_stream(&self, target_id: &str, max_fps: u32) -> Result<(), String> {
+        self.subscribe_stream_with_codecs(target_id, max_fps, Vec::new())
+            .await
+    }
+
+    pub async fn subscribe_stream_with_codecs(
+        &self,
+        target_id: &str,
+        max_fps: u32,
+        accepted_codecs: Vec<VideoFrameCodec>,
+    ) -> Result<(), String> {
         let clamped_fps = self.cached_policy().effective_fps(max_fps, !self.via_relay);
         let _ = self
             .call_rpc(
                 KrpRpcRequest::SubscribeStream {
                     target_id: target_id.to_owned(),
                     max_fps: clamped_fps,
+                    accepted_codecs,
                 },
                 10,
             )
             .await?;
         Ok(())
+    }
+
+    /// Sends a compact 8-byte `OP_VIDEO_ACK` with `VIDEO_ACK_FLAG_REQUEST_KEYFRAME` so the host
+    /// emits a fresh IDR/keyframe immediately (zero RPC latency).
+    pub fn request_keyframe(&self) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("remote peer disconnected".into());
+        }
+        let ack = VideoFrameAck {
+            acked_seq: 0,
+            flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+            render_delay_ms: 0,
+        };
+        self.high_tx
+            .send(OutboundItem::Binary(ack.encode().to_vec()))
+            .map_err(|_| "remote send channel closed".to_owned())
     }
 
     pub async fn list_apps(&self, target_id: &str) -> Result<Vec<RemoteAppEntry>, String> {
@@ -486,13 +744,55 @@ impl KrpRemoteClient {
         target_id: &str,
         auto_launch: bool,
     ) -> Result<(Option<String>, String, bool), String> {
-        let bytes = fs::read(package_path)
-            .map_err(|e| format!("unable to read {}: {e}", package_path.display()))?;
+        self.upload_chunked_internal(package_path, target_id, auto_launch, None, None)
+            .await
+    }
+
+    /// Streams any local file in 256 KiB chunks with SHA-256 deduplication to `target_id`'s
+    /// shared directory (`/sdcard/Download/KukuShare/` on VMs, `Download/KuKuShare` on Android).
+    pub async fn upload_and_push_file(
+        &self,
+        file_path: &Path,
+        target_id: &str,
+    ) -> Result<(String, bool), String> {
+        self.upload_and_push_file_to(file_path, target_id, None)
+            .await
+    }
+
+    /// Streams any local file in 256 KiB chunks with SHA-256 deduplication into a specific
+    /// `dest_dir` on `target_id` (falling back to the default shared directory when `None`).
+    pub async fn upload_and_push_file_to(
+        &self,
+        file_path: &Path,
+        target_id: &str,
+        dest_dir: Option<&str>,
+    ) -> Result<(String, bool), String> {
+        let (_pkg, detail, dedup) = self
+            .upload_chunked_internal(file_path, target_id, false, Some("file"), dest_dir)
+            .await?;
+        Ok((detail, dedup))
+    }
+
+    async fn upload_chunked_internal(
+        &self,
+        package_path: &Path,
+        target_id: &str,
+        auto_launch: bool,
+        transfer_kind: Option<&str>,
+        dest_dir: Option<&str>,
+    ) -> Result<(Option<String>, String, bool), String> {
+        let meta = fs::metadata(package_path)
+            .map_err(|e| format!("unable to stat {}: {e}", package_path.display()))?;
+        let total_bytes = meta.len();
         let file_name = package_path
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "app.apk".to_owned());
-        let sha256 = sha256_hex(&bytes);
+            .unwrap_or_else(|| "upload.bin".to_owned());
+        let path_owned = package_path.to_path_buf();
+        let sha256 = tokio::task::spawn_blocking(move || sha256_file_hex(&path_owned))
+            .await
+            .map_err(|e| format!("hashing task failed: {e}"))?
+            .map_err(|e| format!("unable to read {}: {e}", package_path.display()))?;
         let upload_id = uuid::Uuid::new_v4().to_string();
 
         let init_resp = self
@@ -501,9 +801,11 @@ impl KrpRemoteClient {
                     upload_id: upload_id.clone(),
                     target_id: target_id.to_owned(),
                     file_name,
-                    total_bytes: bytes.len() as u64,
+                    total_bytes,
                     sha256,
                     auto_launch,
+                    transfer_kind: transfer_kind.map(str::to_owned),
+                    dest_dir: dest_dir.map(str::to_owned),
                 },
                 15,
             )
@@ -517,21 +819,29 @@ impl KrpRemoteClient {
         };
 
         if !dedup_hit {
-            let mut offset = 0usize;
-            while offset < bytes.len() {
-                let end = (offset + APK_UPLOAD_CHUNK_BYTES).min(bytes.len());
-                let b64 = base64_encode(&bytes[offset..end]);
+            let mut file = fs::File::open(package_path)
+                .map_err(|e| format!("unable to open {}: {e}", package_path.display()))?;
+            let mut buf = vec![0u8; APK_UPLOAD_CHUNK_BYTES];
+            let mut offset = 0u64;
+            loop {
+                let n = file
+                    .read(&mut buf)
+                    .map_err(|e| format!("chunk read failed: {e}"))?;
+                if n == 0 {
+                    break;
+                }
+                let b64 = base64_encode(&buf[..n]);
                 let _ = self
                     .call_rpc(
                         KrpRpcRequest::UploadPackageChunk {
                             upload_id: upload_id.clone(),
-                            offset: offset as u64,
+                            offset,
                             data_base64: b64,
                         },
                         30,
                     )
                     .await?;
-                offset = end;
+                offset = offset.saturating_add(n as u64);
             }
         }
 
@@ -557,19 +867,142 @@ impl KrpRemoteClient {
 
     pub fn disconnect(&self) {
         self.connected.store(false, Ordering::SeqCst);
-        let _ = self.tx.send(OutboundItem::Close);
+        let _ = self.high_tx.send(OutboundItem::Close);
     }
 
-    pub fn send_hid_key(&self, usb_hid_usage: u16, pressed: bool) -> Result<(), String> {
+    pub fn send_hid_key_with_modifiers(
+        &self,
+        usb_hid_usage: u16,
+        pressed: bool,
+        modifiers: u8,
+    ) -> Result<(), String> {
         let encoded = KrpInputPacket::HidKey {
             usb_hid_usage,
             pressed,
-            modifiers: 0,
+            modifiers,
         }
         .encode();
-        self.tx
+        self.high_tx
             .send(OutboundItem::Binary(encoded))
             .map_err(|_| "remote connection closed".to_owned())
+    }
+
+    pub fn send_hid_key(&self, usb_hid_usage: u16, pressed: bool) -> Result<(), String> {
+        self.send_hid_key_with_modifiers(usb_hid_usage, pressed, 0)
+    }
+
+    pub fn send_pointer_mouse(
+        &self,
+        relative: bool,
+        buttons: u8,
+        x_or_dx: i32,
+        y_or_dy: i32,
+    ) -> Result<(), String> {
+        self.send_input_now(&KrpInputPacket::PointerMouse {
+            relative,
+            buttons,
+            x_or_dx,
+            y_or_dy,
+        })
+    }
+
+    pub fn send_wheel_scroll(&self, line_units: bool, dx: f32, dy: f32) -> Result<(), String> {
+        self.send_input_now(&KrpInputPacket::WheelScroll {
+            line_units,
+            dx,
+            dy,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_gamepad(
+        &self,
+        buttons: u32,
+        lx: i16,
+        ly: i16,
+        rx: i16,
+        ry: i16,
+        lt: u16,
+        rt: u16,
+    ) -> Result<(), String> {
+        self.send_input_now(&KrpInputPacket::Gamepad {
+            buttons,
+            lx,
+            ly,
+            rx,
+            ry,
+            lt,
+            rt,
+        })
+    }
+
+    pub fn latest_cursor_shape(&self) -> CursorShapeSync {
+        self.latest_cursor
+            .read()
+            .map(|g| *g)
+            .unwrap_or_default()
+    }
+
+    pub fn pushed_clipboard_since(&self, since_seq: u64) -> Option<(u64, String)> {
+        let guard = self.pushed_clipboard.read().ok()?;
+        if guard.0 > since_seq && !guard.1.is_empty() {
+            Some((guard.0, guard.1.clone()))
+        } else {
+            None
+        }
+    }
+
+    pub async fn set_stream_quality(
+        &self,
+        target_id: &str,
+        preset: StreamQualityPreset,
+        max_fps: Option<u32>,
+        max_height_px: Option<u32>,
+        bitrate_kbps: Option<u32>,
+    ) -> Result<(), String> {
+        let clamped_fps = max_fps.map(|f| self.cached_policy().effective_fps(f, !self.via_relay));
+        match self
+            .call_rpc(
+                KrpRpcRequest::SetStreamQuality {
+                    target_id: target_id.to_owned(),
+                    preset,
+                    max_fps: clamped_fps,
+                    max_height_px,
+                    bitrate_kbps,
+                },
+                5,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { .. } => Ok(()),
+            other => Err(format!("unexpected SetStreamQuality reply: {other:?}")),
+        }
+    }
+
+    pub async fn send_key_combo(&self, target_id: &str, combo: &str) -> Result<String, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::SendKeyCombo {
+                    target_id: target_id.to_owned(),
+                    combo: combo.to_owned(),
+                },
+                5,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { detail, .. } => Ok(detail),
+            other => Err(format!("unexpected SendKeyCombo reply: {other:?}")),
+        }
+    }
+
+    pub async fn set_auto_clipboard(&self, enabled: bool) -> Result<(), String> {
+        match self
+            .call_rpc(KrpRpcRequest::SetAutoClipboard { enabled }, 5)
+            .await?
+        {
+            KrpRpcMessage::ActionOk { .. } => Ok(()),
+            other => Err(format!("unexpected SetAutoClipboard reply: {other:?}")),
+        }
     }
 
     pub fn send_text_commit(&self, text: &str) -> Result<(), String> {
@@ -577,7 +1010,7 @@ impl KrpRemoteClient {
             return Ok(());
         }
         let encoded = KrpInputPacket::TextCommit(text.to_owned()).encode();
-        self.tx
+        self.high_tx
             .send(OutboundItem::Binary(encoded))
             .map_err(|_| "remote connection closed".to_owned())
     }
@@ -628,9 +1061,216 @@ impl KrpRemoteClient {
             other => Err(format!("unexpected SetBlackoutKeepAwake reply: {other:?}")),
         }
     }
+
+    pub async fn capture_thumbnail(&self, target_id: &str, max_width: u32) -> Result<String, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::CaptureThumbnail {
+                    target_id: target_id.to_owned(),
+                    max_width,
+                },
+                5,
+            )
+            .await?
+        {
+            KrpRpcMessage::ThumbnailFrame { png_base64, .. } => {
+                Ok(format!("data:image/png;base64,{png_base64}"))
+            }
+            other => Err(format!("unexpected CaptureThumbnail reply: {other:?}")),
+        }
+    }
+
+    pub async fn list_files(
+        &self,
+        target_id: &str,
+        path: Option<&str>,
+    ) -> Result<RemoteFilesListing, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::ListFiles {
+                    target_id: target_id.to_owned(),
+                    path: path.map(str::to_owned),
+                },
+                15,
+            )
+            .await?
+        {
+            KrpRpcMessage::FilesList {
+                target_id,
+                current_path,
+                parent_path,
+                entries,
+            } => Ok(RemoteFilesListing {
+                target_id,
+                current_path,
+                parent_path,
+                entries,
+            }),
+            other => Err(format!("unexpected ListFiles reply: {other:?}")),
+        }
+    }
+
+    pub async fn create_dir(&self, target_id: &str, path: &str) -> Result<(), String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::CreateDir {
+                    target_id: target_id.to_owned(),
+                    path: path.to_owned(),
+                },
+                15,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { .. } => Ok(()),
+            other => Err(format!("unexpected CreateDir reply: {other:?}")),
+        }
+    }
+
+    pub async fn delete_file(&self, target_id: &str, path: &str) -> Result<(), String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::DeleteFile {
+                    target_id: target_id.to_owned(),
+                    path: path.to_owned(),
+                },
+                15,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { .. } => Ok(()),
+            other => Err(format!("unexpected DeleteFile reply: {other:?}")),
+        }
+    }
+
+    /// Downloads a remote file in 256 KiB chunks to `local_dir/<remote_file_name>` and verifies SHA-256.
+    pub async fn download_remote_file_to_dir(
+        &self,
+        target_id: &str,
+        remote_path: &str,
+        local_dir: &Path,
+    ) -> Result<(String, u64), String> {
+        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let init_resp = self
+            .call_rpc(
+                KrpRpcRequest::DownloadFileInit {
+                    transfer_id: transfer_id.clone(),
+                    target_id: target_id.to_owned(),
+                    remote_path: remote_path.to_owned(),
+                },
+                60,
+            )
+            .await?;
+
+        let (file_name, total_bytes, expected_sha) = match init_resp {
+            KrpRpcMessage::DownloadReady {
+                file_name,
+                total_bytes,
+                sha256,
+                ..
+            } => (file_name, total_bytes, sha256),
+            other => return Err(format!("unexpected DownloadFileInit reply: {other:?}")),
+        };
+
+        let safe_name = Path::new(&file_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+            .unwrap_or("download.bin")
+            .to_owned();
+        if let Err(e) = fs::create_dir_all(local_dir) {
+            let _ = self
+                .call_rpc(KrpRpcRequest::DownloadFileClose { transfer_id }, 5)
+                .await;
+            return Err(format!("cannot create local directory: {e}"));
+        }
+        let final_dest = local_dir.join(&safe_name);
+        let temp_dest = local_dir.join(format!(".{safe_name}.{transfer_id}.part"));
+
+        let res = async {
+            let mut out = fs::File::create(&temp_dest)
+                .map_err(|e| format!("unable to create local file {}: {e}", temp_dest.display()))?;
+            let mut offset = 0u64;
+            while offset < total_bytes {
+                let len = ((total_bytes - offset).min(APK_UPLOAD_CHUNK_BYTES as u64)) as u32;
+                let msg = self
+                    .call_rpc(
+                        KrpRpcRequest::DownloadFileChunk {
+                            transfer_id: transfer_id.clone(),
+                            offset,
+                            length: len,
+                        },
+                        30,
+                    )
+                    .await?;
+                match msg {
+                    KrpRpcMessage::DownloadChunk {
+                        eof,
+                        data_base64,
+                        ..
+                    } => {
+                        let bytes = base64_decode(&data_base64)
+                            .ok_or_else(|| "invalid base64 in download chunk".to_owned())?;
+                        if !bytes.is_empty() {
+                            out.write_all(&bytes)
+                                .map_err(|e| format!("local write failed: {e}"))?;
+                            offset = offset.saturating_add(bytes.len() as u64);
+                        }
+                        if eof || bytes.is_empty() {
+                            break;
+                        }
+                    }
+                    other => return Err(format!("unexpected DownloadFileChunk reply: {other:?}")),
+                }
+            }
+            drop(out);
+            let temp_check = temp_dest.clone();
+            let actual_sha = tokio::task::spawn_blocking(move || sha256_file_hex(&temp_check))
+                .await
+                .map_err(|e| format!("hashing failed: {e}"))?
+                .map_err(|e| format!("unable to read downloaded file: {e}"))?;
+            if actual_sha != expected_sha {
+                return Err(format!(
+                    "SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"
+                ));
+            }
+            fs::rename(&temp_dest, &final_dest)
+                .map_err(|e| format!("unable to save {}: {e}", final_dest.display()))?;
+            Ok((final_dest.to_string_lossy().into_owned(), total_bytes))
+        }
+        .await;
+
+        if res.is_err() {
+            let _ = fs::remove_file(&temp_dest);
+        }
+        let _ = self
+            .call_rpc(KrpRpcRequest::DownloadFileClose { transfer_id }, 5)
+            .await;
+        res
+    }
 }
 
-fn decode_video_packet(packet: &[u8]) -> Option<DecodedRemoteFrame> {
+fn rgb565_to_rgba(rgb565: &[u8], expected_rgba_len: usize) -> Option<Vec<u8>> {
+    if rgb565.len() * 2 != expected_rgba_len {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected_rgba_len);
+    for pair in rgb565.chunks_exact(2) {
+        let px = u16::from_le_bytes([pair[0], pair[1]]);
+        let r5 = ((px >> 11) & 0x1f) as u8;
+        let g6 = ((px >> 5) & 0x3f) as u8;
+        let b5 = (px & 0x1f) as u8;
+        out.push((r5 << 3) | (r5 >> 2));
+        out.push((g6 << 2) | (g6 >> 4));
+        out.push((b5 << 3) | (b5 >> 2));
+        out.push(255);
+    }
+    Some(out)
+}
+
+pub(crate) fn decode_video_packet_with_state(
+    packet: &[u8],
+    prev_rgb565_state: Option<&Mutex<Option<(u32, u32, Vec<u8>)>>>,
+) -> Option<DecodedRemoteFrame> {
     let (hdr, body) = VideoFrameHeader::decode_packet(packet).ok()?;
     let expected_len = (hdr.width as usize)
         .checked_mul(hdr.height as usize)?
@@ -652,6 +1292,45 @@ fn decode_video_packet(packet: &[u8]) -> Option<DecodedRemoteFrame> {
                 return None;
             }
             out
+        }
+        VideoFrameCodec::ZlibRgb565 => {
+            let expected_565 = expected_len / 2;
+            let mut buf565 = Vec::with_capacity(expected_565);
+            ZlibDecoder::new(body)
+                .take((expected_565 as u64) + 1)
+                .read_to_end(&mut buf565)
+                .ok()?;
+            if buf565.len() != expected_565 {
+                return None;
+            }
+            let rgba = rgb565_to_rgba(&buf565, expected_len)?;
+            if let Some(mtx) = prev_rgb565_state {
+                if let Ok(mut g) = mtx.lock() {
+                    *g = Some((hdr.width, hdr.height, buf565));
+                }
+            }
+            rgba
+        }
+        VideoFrameCodec::ZlibRgb565Delta => {
+            let expected_565 = expected_len / 2;
+            let mut delta = Vec::with_capacity(expected_565);
+            ZlibDecoder::new(body)
+                .take((expected_565 as u64) + 1)
+                .read_to_end(&mut delta)
+                .ok()?;
+            if delta.len() != expected_565 {
+                return None;
+            }
+            let mtx = prev_rgb565_state?;
+            let mut g = mtx.lock().ok()?;
+            let (pw, ph, prev) = g.as_mut()?;
+            if *pw != hdr.width || *ph != hdr.height || prev.len() != delta.len() {
+                return None;
+            }
+            for (dst, d) in prev.iter_mut().zip(delta.iter()) {
+                *dst ^= *d;
+            }
+            rgb565_to_rgba(prev, expected_len)?
         }
         _ => return None,
     };

@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "windows": ["main", "remote-standalone-*"],
+  "windows": ["main", "settings", "remote-vm-*", "remote-standalone-*"],
   "permissions": [
     "core:default",
     "core:window:allow-set-fullscreen",

@@ -24,7 +24,7 @@ public struct WidgetPinnedRemoteApp: Codable, Identifiable {
 
 public enum KukuWidgetStore {
     public static let appGroupId = "group.com.kukuvm.remote"
-    public static let key = "kuku.remote.pinned.apps"
+    public static let key = "kuku.remote.pinned_apps_json"
 
     public static func loadPinnedApps() -> [WidgetPinnedRemoteApp] {
         guard let defaults = UserDefaults(suiteName: appGroupId),
@@ -64,11 +64,9 @@ public struct LaunchRemoteAndroidAppIntent: AppIntent {
         self.launchUri = launchUri
     }
 
-    public func perform() async throws -> some IntentResult {
-        if let url = URL(string: launchUri) {
-            await UIApplication.shared.open(url)
-        }
-        return .result()
+    public func perform() async throws -> some IntentResult & OpensIntent {
+        let targetUrl = URL(string: launchUri) ?? URL(string: "kukuremote://launch")!
+        return .result(opensIntent: OpenURLIntent(targetUrl))
     }
 }
 

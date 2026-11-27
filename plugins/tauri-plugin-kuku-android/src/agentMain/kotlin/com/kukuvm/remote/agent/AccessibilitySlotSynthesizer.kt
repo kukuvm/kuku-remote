@@ -3,6 +3,8 @@ package com.kukuvm.remote.agent
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
+import android.os.Handler
+import android.os.Looper
 import android.util.SparseArray
 
 /**
@@ -22,6 +24,7 @@ enum class GlobalNavAction(val serviceAction: Int) {
     BACK(AccessibilityService.GLOBAL_ACTION_BACK),
     HOME(AccessibilityService.GLOBAL_ACTION_HOME),
     RECENTS(AccessibilityService.GLOBAL_ACTION_RECENTS),
+    LOCK_SCREEN(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN),
 }
 
 /**
@@ -43,6 +46,51 @@ class AccessibilitySlotSynthesizer(
 
     private val activeSlots = SparseArray<SlotState>(maxSlots)
     private val lock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var keepAliveScheduled = false
+
+    private val keepAliveRunnable = object : Runnable {
+        override fun run() {
+            val builder: GestureDescription? = synchronized(lock) {
+                if (activeSlots.size() == 0) {
+                    keepAliveScheduled = false
+                    return@synchronized null
+                }
+                val gesture = GestureDescription.Builder()
+                for (i in 0 until activeSlots.size()) {
+                    val state = activeSlots.valueAt(i)
+                    val holdPath = Path().apply { moveTo(state.lastX, state.lastY) }
+                    val continued = state.activeStroke.continueStroke(
+                        holdPath,
+                        0L,
+                        STEP_DURATION_MS,
+                        true,
+                    )
+                    state.activeStroke = continued
+                    gesture.addStroke(continued)
+                }
+                gesture.build()
+            }
+            if (builder != null) {
+                service.dispatchGesture(builder, null, null)
+                mainHandler.postDelayed(this, STEP_DURATION_MS)
+            }
+        }
+    }
+
+    private fun scheduleKeepAliveLocked() {
+        if (!keepAliveScheduled && activeSlots.size() > 0) {
+            keepAliveScheduled = true
+            mainHandler.postDelayed(keepAliveRunnable, STEP_DURATION_MS)
+        }
+    }
+
+    private fun stopKeepAliveLocked() {
+        if (keepAliveScheduled && activeSlots.size() == 0) {
+            keepAliveScheduled = false
+            mainHandler.removeCallbacks(keepAliveRunnable)
+        }
+    }
 
     fun activeSlotCount(): Int = synchronized(lock) { activeSlots.size() }
 
@@ -57,23 +105,24 @@ class AccessibilitySlotSynthesizer(
         val clampedX = xPx.coerceIn(0f, (displayWidthPx - 1).coerceAtLeast(1).toFloat())
         val clampedY = yPx.coerceIn(0f, (displayHeightPx - 1).coerceAtLeast(1).toFloat())
 
-        val strokeToDispatch: GestureDescription.StrokeDescription = synchronized(lock) {
-            when (phase) {
+        val description: GestureDescription = synchronized(lock) {
+            val gesture = GestureDescription.Builder()
+            val primaryStroke: GestureDescription.StrokeDescription = when (phase) {
                 PointerPhase.DOWN -> {
                     if (activeSlots.indexOfKey(pointerId) >= 0) {
-                        // Close stale stroke for same slot before starting fresh.
                         val existing = activeSlots.get(pointerId)
                         val finishPath = Path().apply {
                             moveTo(existing.lastX, existing.lastY)
                             lineTo(clampedX, clampedY)
                         }
-                        val closeStroke = existing.activeStroke.continueStroke(
-                            finishPath,
-                            0L,
-                            STEP_DURATION_MS,
-                            false,
+                        gesture.addStroke(
+                            existing.activeStroke.continueStroke(
+                                finishPath,
+                                0L,
+                                STEP_DURATION_MS,
+                                false,
+                            ),
                         )
-                        dispatchSingleStroke(closeStroke)
                         activeSlots.remove(pointerId)
                     } else if (activeSlots.size() >= maxSlots) {
                         return false
@@ -87,6 +136,7 @@ class AccessibilitySlotSynthesizer(
                         true,
                     )
                     activeSlots.put(pointerId, SlotState(clampedX, clampedY, stroke))
+                    scheduleKeepAliveLocked()
                     stroke
                 }
 
@@ -111,6 +161,7 @@ class AccessibilitySlotSynthesizer(
                 PointerPhase.UP, PointerPhase.CANCEL -> {
                     val existing = activeSlots.get(pointerId) ?: return false
                     activeSlots.remove(pointerId)
+                    stopKeepAliveLocked()
                     val path = Path().apply {
                         moveTo(existing.lastX, existing.lastY)
                         lineTo(clampedX, clampedY)
@@ -123,37 +174,58 @@ class AccessibilitySlotSynthesizer(
                     )
                 }
             }
+
+            gesture.addStroke(primaryStroke)
+            // Advance all other held slots in the same atomic GestureDescription so they never cancel.
+            for (i in 0 until activeSlots.size()) {
+                val otherId = activeSlots.keyAt(i)
+                if (otherId == pointerId && (phase == PointerPhase.DOWN || phase == PointerPhase.MOVE)) {
+                    continue
+                }
+                val other = activeSlots.valueAt(i)
+                val holdPath = Path().apply { moveTo(other.lastX, other.lastY) }
+                val continuedOther = other.activeStroke.continueStroke(
+                    holdPath,
+                    0L,
+                    STEP_DURATION_MS,
+                    true,
+                )
+                other.activeStroke = continuedOther
+                gesture.addStroke(continuedOther)
+            }
+            gesture.build()
         }
 
-        return dispatchSingleStroke(strokeToDispatch)
+        return service.dispatchGesture(description, null, null)
     }
 
     fun releaseAllPointers() {
-        val closingStrokes = mutableListOf<GestureDescription.StrokeDescription>()
-        synchronized(lock) {
+        val description: GestureDescription? = synchronized(lock) {
+            if (activeSlots.size() == 0) {
+                stopKeepAliveLocked()
+                return@synchronized null
+            }
+            val gesture = GestureDescription.Builder()
             for (i in 0 until activeSlots.size()) {
                 val state = activeSlots.valueAt(i)
                 val path = Path().apply { moveTo(state.lastX, state.lastY) }
-                closingStrokes.add(
+                gesture.addStroke(
                     state.activeStroke.continueStroke(path, 0L, STEP_DURATION_MS, false),
                 )
             }
             activeSlots.clear()
+            stopKeepAliveLocked()
+            gesture.build()
         }
-        closingStrokes.forEach { dispatchSingleStroke(it) }
+        if (description != null) {
+            service.dispatchGesture(description, null, null)
+        }
     }
 
     fun performGlobalNav(action: GlobalNavAction): Boolean =
         service.performGlobalAction(action.serviceAction)
 
-    private fun dispatchSingleStroke(stroke: GestureDescription.StrokeDescription): Boolean {
-        val description = GestureDescription.Builder()
-            .addStroke(stroke)
-            .build()
-        return service.dispatchGesture(description, null, null)
-    }
-
     private companion object {
-        const val STEP_DURATION_MS = 12L
+        const val STEP_DURATION_MS = 16L
     }
 }

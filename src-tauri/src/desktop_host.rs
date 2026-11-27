@@ -1,0 +1,1747 @@
+//! Native Desktop Host backend for **macOS** (`RemoteNodeKind::MacOsDesktop`) and **Windows**
+//! (`RemoteNodeKind::WindowsDesktop`) inside `KuKu Remote` (`kuku-remote` ONLY — `KuKuVM` never
+//! acts as a macOS desktop controlled host).
+//!
+//! Architecture inspired by RustDesk:
+//! - **macOS**:
+//!   - Multi-monitor enumeration via `CoreGraphics` (`CGGetActiveDisplayList` + `CGDisplayBounds`).
+//!   - Demand-driven 60 FPS GPU capture via Apple `ScreenCaptureKit` (`macos_capture.m` `SCStream`,
+//!     including live cursor; 0% CPU when no remote viewer is subscribed).
+//!   - Mouse / Scroll / HID Keyboard / Unicode Text injection via `CoreGraphics` `CGEventPost`.
+//!   - System clipboard (`pbpaste`/`pbcopy`) + Lock Screen + TCC permission helpers.
+//! - **Windows**:
+//!   - Multi-monitor enumeration via Win32 `EnumDisplayMonitors` + `GetMonitorInfoW`.
+//!   - Per-monitor screen capture via Win32 `BitBlt(SRCCOPY | CAPTUREBLT)` + top-down 32-bit DIB.
+//!   - Mouse / Wheel / HID Keyboard / Unicode UTF-16 Text injection via Win32 `SendInput`.
+//!   - Native Win32 Clipboard (`CF_UNICODETEXT`) + `LockWorkStation()`.
+
+use kuku_proto::{CursorShapeSync, KrpInputPacket};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use kuku_proto::{CursorShapeKind, NavActionCode};
+
+#[derive(Debug, Clone)]
+pub struct DesktopMonitorInfo {
+    pub id: String,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub refresh_rate: u32,
+    pub is_primary: bool,
+    pub native_id: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct DesktopInputState {
+    pub last_buttons: u8,
+    pub last_abs_x: f64,
+    pub last_abs_y: f64,
+    pub last_left_down_ms: u64,
+    pub last_left_down_x: f64,
+    pub last_left_down_y: f64,
+    pub left_click_count: i64,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DesktopPermissionStatus {
+    pub supported: bool,
+    pub platform: String,
+    pub screen_capture_granted: bool,
+    pub input_control_granted: bool,
+}
+
+/// Maps normalized `0..=65535` (or raw pixel) desktop pointer coords onto a monitor's global bounds.
+pub fn map_pointer_to_monitor(
+    monitor: &DesktopMonitorInfo,
+    x_or_dx: i32,
+    y_or_dy: i32,
+) -> (f64, f64) {
+    let nx = (x_or_dx.clamp(0, 65_535) as f64) / 65_535.0;
+    let ny = (y_or_dy.clamp(0, 65_535) as f64) / 65_535.0;
+    let gx = (monitor.origin_x as f64) + nx * (monitor.width.saturating_sub(1).max(1) as f64);
+    let gy = (monitor.origin_y as f64) + ny * (monitor.height.saturating_sub(1).max(1) as f64);
+    (gx, gy)
+}
+
+/// Maps USB HID Usage Page `0x07` key codes to macOS virtual `CGKeyCode`s.
+pub fn hid_usage_to_macos_keycode(usage: u16) -> Option<u16> {
+    let code = match usage {
+        0x04 => 0x00, // A
+        0x05 => 0x0B, // B
+        0x06 => 0x08, // C
+        0x07 => 0x02, // D
+        0x08 => 0x0E, // E
+        0x09 => 0x03, // F
+        0x0A => 0x05, // G
+        0x0B => 0x04, // H
+        0x0C => 0x22, // I
+        0x0D => 0x26, // J
+        0x0E => 0x28, // K
+        0x0F => 0x25, // L
+        0x10 => 0x2E, // M
+        0x11 => 0x2D, // N
+        0x12 => 0x1F, // O
+        0x13 => 0x23, // P
+        0x14 => 0x0C, // Q
+        0x15 => 0x0F, // R
+        0x16 => 0x01, // S
+        0x17 => 0x11, // T
+        0x18 => 0x20, // U
+        0x19 => 0x09, // V
+        0x1A => 0x0D, // W
+        0x1B => 0x07, // X
+        0x1C => 0x10, // Y
+        0x1D => 0x06, // Z
+        0x1E => 0x12, // 1
+        0x1F => 0x13, // 2
+        0x20 => 0x14, // 3
+        0x21 => 0x15, // 4
+        0x22 => 0x17, // 5
+        0x23 => 0x16, // 6
+        0x24 => 0x1A, // 7
+        0x25 => 0x1C, // 8
+        0x26 => 0x19, // 9
+        0x27 => 0x1D, // 0
+        0x28 => 0x24, // Return
+        0x29 => 0x35, // Escape
+        0x2A => 0x33, // Backspace
+        0x2B => 0x30, // Tab
+        0x2C => 0x31, // Space
+        0x2D => 0x1B, // -
+        0x2E => 0x18, // =
+        0x2F => 0x21, // [
+        0x30 => 0x1E, // ]
+        0x31 => 0x2A, // \
+        0x33 => 0x29, // ;
+        0x34 => 0x27, // '
+        0x35 => 0x32, // `
+        0x36 => 0x2B, // ,
+        0x37 => 0x2F, // .
+        0x38 => 0x2C, // /
+        0x39 => 0x39, // CapsLock
+        0x3A => 0x7A, // F1
+        0x3B => 0x78, // F2
+        0x3C => 0x63, // F3
+        0x3D => 0x76, // F4
+        0x3E => 0x60, // F5
+        0x3F => 0x61, // F6
+        0x40 => 0x62, // F7
+        0x41 => 0x64, // F8
+        0x42 => 0x65, // F9
+        0x43 => 0x6D, // F10
+        0x44 => 0x67, // F11
+        0x45 => 0x6F, // F12
+        0x4A => 0x73, // Home
+        0x4B => 0x74, // PageUp
+        0x4C => 0x75, // ForwardDelete
+        0x4D => 0x77, // End
+        0x4E => 0x79, // PageDown
+        0x4F => 0x7C, // RightArrow
+        0x50 => 0x7B, // LeftArrow
+        0x51 => 0x7D, // DownArrow
+        0x52 => 0x7E, // UpArrow
+        0xE0 => 0x3B, // LeftControl
+        0xE1 => 0x38, // LeftShift
+        0xE2 => 0x3A, // LeftAlt/Option
+        0xE3 => 0x37, // LeftGUI/Command
+        0xE4 => 0x3E, // RightControl
+        0xE5 => 0x3C, // RightShift
+        0xE6 => 0x3D, // RightAlt/Option
+        0xE7 => 0x36, // RightGUI/Command
+        _ => return None,
+    };
+    Some(code)
+}
+
+/// Maps USB HID Usage Page `0x07` key codes to Win32 Virtual-Key (`VK_*`) codes.
+pub fn hid_usage_to_windows_vk(usage: u16) -> Option<u16> {
+    let vk = match usage {
+        0x04..=0x1D => 0x41 + (usage - 0x04), // A-Z
+        0x1E..=0x26 => 0x31 + (usage - 0x1E), // 1-9
+        0x27 => 0x30,                         // 0
+        0x28 => 0x0D,                         // VK_RETURN
+        0x29 => 0x1B,                         // VK_ESCAPE
+        0x2A => 0x08,                         // VK_BACK
+        0x2B => 0x09,                         // VK_TAB
+        0x2C => 0x20,                         // VK_SPACE
+        0x2D => 0xBD,                         // VK_OEM_MINUS
+        0x2E => 0xBB,                         // VK_OEM_PLUS
+        0x2F => 0xDB,                         // VK_OEM_4 '['
+        0x30 => 0xDD,                         // VK_OEM_6 ']'
+        0x31 => 0xDC,                         // VK_OEM_5 '\'
+        0x33 => 0xBA,                         // VK_OEM_1 ';'
+        0x34 => 0xDE,                         // VK_OEM_7 '\''
+        0x35 => 0xC0,                         // VK_OEM_3 '`'
+        0x36 => 0xBC,                         // VK_OEM_COMMA
+        0x37 => 0xBE,                         // VK_OEM_PERIOD
+        0x38 => 0xBF,                         // VK_OEM_2 '/'
+        0x39 => 0x14,                         // VK_CAPITAL
+        0x3A..=0x45 => 0x70 + (usage - 0x3A), // F1-F12
+        0x49 => 0x2D,                         // VK_INSERT
+        0x4A => 0x24,                         // VK_HOME
+        0x4B => 0x21,                         // VK_PRIOR (PageUp)
+        0x4C => 0x2E,                         // VK_DELETE
+        0x4D => 0x23,                         // VK_END
+        0x4E => 0x22,                         // VK_NEXT (PageDown)
+        0x4F => 0x27,                         // VK_RIGHT
+        0x50 => 0x25,                         // VK_LEFT
+        0x51 => 0x28,                         // VK_DOWN
+        0x52 => 0x26,                         // VK_UP
+        0xE0 => 0xA2,                         // VK_LCONTROL
+        0xE1 => 0xA0,                         // VK_LSHIFT
+        0xE2 => 0xA4,                         // VK_LMENU
+        0xE3 => 0x5B,                         // VK_LWIN
+        0xE4 => 0xA3,                         // VK_RCONTROL
+        0xE5 => 0xA1,                         // VK_RSHIFT
+        0xE6 => 0xA5,                         // VK_RMENU
+        0xE7 => 0x5C,                         // VK_RWIN
+        _ => return None,
+    };
+    Some(vk)
+}
+
+// ============================================================================
+// macOS Desktop Host Implementation (`ScreenCaptureKit` + `CoreGraphics`)
+// ============================================================================
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use std::ffi::c_void;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    use std::ptr;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+
+    const K_CG_HID_EVENT_TAP: u32 = 0;
+    const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+    const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+    const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+    const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+    const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+    const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+    const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+    const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+    const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+    const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+
+    const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+    const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+    const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+    const K_CG_MOUSE_BUTTON_X1: u32 = 3;
+    const K_CG_MOUSE_BUTTON_X2: u32 = 4;
+
+    const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+    const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+    const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+
+    const K_CG_SCROLL_UNIT_PIXEL: u32 = 0;
+    const K_CG_SCROLL_UNIT_LINE: u32 = 1;
+
+    const K_CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
+    const K_CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
+    const K_CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
+    const K_CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
+
+    unsafe extern "C" {
+        // From `src/macos_capture.m` (`ScreenCaptureKit` + TCC helpers)
+        fn kuku_macos_preflight_screen_capture() -> i32;
+        fn kuku_macos_request_screen_capture() -> i32;
+        fn kuku_macos_is_accessibility_trusted() -> i32;
+        fn kuku_macos_prompt_accessibility() -> i32;
+        fn kuku_macos_capture_start(display_id: u32, max_w: u32, max_h: u32, fps: u32) -> i32;
+        fn kuku_macos_capture_stop();
+        fn kuku_macos_capture_latest_seq() -> u32;
+        fn kuku_macos_capture_take_rgba(
+            since_seq: u32,
+            out_w: *mut u32,
+            out_h: *mut u32,
+            out_seq: *mut u32,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> i32;
+        fn kuku_macos_free_buffer(ptr: *mut u8);
+        fn kuku_macos_current_cursor_shape() -> u8;
+
+        // From CoreGraphics & CoreFoundation
+        fn CGGetActiveDisplayList(
+            max_displays: u32,
+            active_displays: *mut u32,
+            display_count: *mut u32,
+        ) -> i32;
+        fn CGMainDisplayID() -> u32;
+        fn CGDisplayBounds(display: u32) -> CGRect;
+        fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+        fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
+        fn CGDisplayModeRelease(mode: *const c_void);
+        fn CGEventCreateMouseEvent(
+            source: *const c_void,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> *mut c_void;
+        fn CGEventCreateScrollWheelEvent2(
+            source: *const c_void,
+            units: u32,
+            wheel_count: u32,
+            wheel1: i32,
+            wheel2: i32,
+            wheel3: i32,
+        ) -> *mut c_void;
+        fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+        fn CGEventKeyboardSetUnicodeString(
+            event: *mut c_void,
+            string_length: usize,
+            unicode_string: *const u16,
+        );
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+        fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+        fn CGEventPost(tap: u32, event: *mut c_void);
+        fn CFRelease(cf: *const c_void);
+    }
+
+    pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
+        let mut ids = [0u32; 16];
+        let mut count = 0u32;
+        let st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+        if st != 0 || count == 0 {
+            return vec![DesktopMonitorInfo {
+                id: "display-0".into(),
+                name: "macOS Display 1".into(),
+                width: 1440,
+                height: 900,
+                origin_x: 0,
+                origin_y: 0,
+                refresh_rate: 60,
+                is_primary: true,
+                native_id: unsafe { CGMainDisplayID() } as u64,
+            }];
+        }
+        let main_id = unsafe { CGMainDisplayID() };
+        let mut out = Vec::with_capacity(count as usize);
+        for (idx, &did) in ids.iter().take(count as usize).enumerate() {
+            let bounds = unsafe { CGDisplayBounds(did) };
+            let hz = unsafe {
+                let mode = CGDisplayCopyDisplayMode(did);
+                if !mode.is_null() {
+                    let rate = CGDisplayModeGetRefreshRate(mode);
+                    CGDisplayModeRelease(mode);
+                    if rate >= 30.0 {
+                        (rate.round() as u32).clamp(30, 144)
+                    } else {
+                        60
+                    }
+                } else {
+                    60
+                }
+            };
+            let is_primary = did == main_id;
+            out.push(DesktopMonitorInfo {
+                id: format!("display-{idx}"),
+                name: if is_primary {
+                    format!("Display {} (主屏)", idx + 1)
+                } else {
+                    format!("Display {}", idx + 1)
+                },
+                width: (bounds.size.width.round().max(320.0)) as u32,
+                height: (bounds.size.height.round().max(240.0)) as u32,
+                origin_x: bounds.origin.x.round() as i32,
+                origin_y: bounds.origin.y.round() as i32,
+                refresh_rate: hz,
+                is_primary,
+                native_id: did as u64,
+            });
+        }
+        out
+    }
+
+    pub fn permission_status() -> DesktopPermissionStatus {
+        DesktopPermissionStatus {
+            supported: true,
+            platform: "macos".into(),
+            screen_capture_granted: unsafe { kuku_macos_preflight_screen_capture() != 0 },
+            input_control_granted: unsafe { kuku_macos_is_accessibility_trusted() != 0 },
+        }
+    }
+
+    pub fn request_permission(kind: &str) -> bool {
+        match kind {
+            "screen" | "capture" => {
+                let ok = unsafe { kuku_macos_request_screen_capture() != 0 };
+                if !ok {
+                    let _ = Command::new("open")
+                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                        .spawn();
+                }
+                ok
+            }
+            "accessibility" | "input" => {
+                let ok = unsafe { kuku_macos_prompt_accessibility() != 0 };
+                if !ok {
+                    let _ = Command::new("open")
+                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                        .spawn();
+                }
+                ok
+            }
+            _ => false,
+        }
+    }
+
+    pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
+        let rc = unsafe { kuku_macos_capture_start(monitor.native_id as u32, 1920, 1200, fps) };
+        rc == 0
+    }
+
+    pub fn stop_capture() {
+        unsafe { kuku_macos_capture_stop() };
+    }
+
+    pub fn latest_capture_seq() -> u32 {
+        unsafe { kuku_macos_capture_latest_seq() }
+    }
+
+    pub fn take_captured_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut seq = 0u32;
+        let mut ptr_out: *mut u8 = ptr::null_mut();
+        let mut len_out: usize = 0;
+        let ok = unsafe {
+            kuku_macos_capture_take_rgba(
+                since_seq,
+                &mut w,
+                &mut h,
+                &mut seq,
+                &mut ptr_out,
+                &mut len_out,
+            )
+        };
+        if ok != 1 || ptr_out.is_null() || len_out == 0 {
+            return None;
+        }
+        let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
+        unsafe { kuku_macos_free_buffer(ptr_out) };
+        Some((w, h, seq, data))
+    }
+
+    fn now_monotonic_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    fn post_mouse_event_ex(
+        ev_type: u32,
+        pt: CGPoint,
+        button: u32,
+        click_state: Option<i64>,
+        rel_delta: Option<(i64, i64)>,
+    ) {
+        unsafe {
+            let ev = CGEventCreateMouseEvent(ptr::null(), ev_type, pt, button);
+            if !ev.is_null() {
+                if let Some(cs) = click_state {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, cs);
+                }
+                if let Some((dx, dy)) = rel_delta {
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
+                    CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev.cast());
+            }
+        }
+    }
+
+    fn modifiers_to_cg_flags(modifiers: u8) -> u64 {
+        let mut f = 0u64;
+        if (modifiers & 0x01) != 0 {
+            f |= K_CG_EVENT_FLAG_CONTROL;
+        }
+        if (modifiers & 0x02) != 0 {
+            f |= K_CG_EVENT_FLAG_SHIFT;
+        }
+        if (modifiers & 0x04) != 0 {
+            f |= K_CG_EVENT_FLAG_ALTERNATE;
+        }
+        if (modifiers & 0x08) != 0 {
+            f |= K_CG_EVENT_FLAG_COMMAND;
+        }
+        f
+    }
+
+    pub fn dispatch_input(
+        monitor: &DesktopMonitorInfo,
+        state: &mut DesktopInputState,
+        packet: &KrpInputPacket,
+    ) -> Result<(), String> {
+        match packet {
+            KrpInputPacket::PointerMouse {
+                relative,
+                buttons,
+                x_or_dx,
+                y_or_dy,
+            } => {
+                let (gx, gy) = if *relative {
+                    (
+                        (state.last_abs_x + f64::from(*x_or_dx)).clamp(
+                            monitor.origin_x as f64,
+                            (monitor.origin_x as f64) + (monitor.width as f64),
+                        ),
+                        (state.last_abs_y + f64::from(*y_or_dy)).clamp(
+                            monitor.origin_y as f64,
+                            (monitor.origin_y as f64) + (monitor.height as f64),
+                        ),
+                    )
+                } else {
+                    map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy)
+                };
+                state.last_abs_x = gx;
+                state.last_abs_y = gy;
+                let pt = CGPoint { x: gx, y: gy };
+                let prev = state.last_buttons;
+                let cur = *buttons;
+                let changed = prev ^ cur;
+
+                let rel_delta = if *relative {
+                    Some((i64::from(*x_or_dx), i64::from(*y_or_dy)))
+                } else {
+                    None
+                };
+
+                if (changed & 0x01) != 0 {
+                    if (cur & 0x01) != 0 {
+                        let now_ms = now_monotonic_ms();
+                        let dist = (gx - state.last_left_down_x).hypot(gy - state.last_left_down_y);
+                        if now_ms.saturating_sub(state.last_left_down_ms) <= 460 && dist <= 8.0 {
+                            state.left_click_count = (state.left_click_count + 1).min(3);
+                        } else {
+                            state.left_click_count = 1;
+                        }
+                        state.last_left_down_ms = now_ms;
+                        state.last_left_down_x = gx;
+                        state.last_left_down_y = gy;
+                        post_mouse_event_ex(
+                            K_CG_EVENT_LEFT_MOUSE_DOWN,
+                            pt,
+                            K_CG_MOUSE_BUTTON_LEFT,
+                            Some(state.left_click_count),
+                            rel_delta,
+                        );
+                    } else {
+                        let cs = state.left_click_count.max(1);
+                        post_mouse_event_ex(
+                            K_CG_EVENT_LEFT_MOUSE_UP,
+                            pt,
+                            K_CG_MOUSE_BUTTON_LEFT,
+                            Some(cs),
+                            rel_delta,
+                        );
+                    }
+                }
+                if (changed & 0x02) != 0 {
+                    let ev = if (cur & 0x02) != 0 {
+                        K_CG_EVENT_RIGHT_MOUSE_DOWN
+                    } else {
+                        K_CG_EVENT_RIGHT_MOUSE_UP
+                    };
+                    post_mouse_event_ex(ev, pt, K_CG_MOUSE_BUTTON_RIGHT, Some(1), rel_delta);
+                }
+                if (changed & 0x04) != 0 {
+                    let ev = if (cur & 0x04) != 0 {
+                        K_CG_EVENT_OTHER_MOUSE_DOWN
+                    } else {
+                        K_CG_EVENT_OTHER_MOUSE_UP
+                    };
+                    post_mouse_event_ex(ev, pt, K_CG_MOUSE_BUTTON_CENTER, Some(1), rel_delta);
+                }
+                if (changed & 0x08) != 0 {
+                    let ev = if (cur & 0x08) != 0 {
+                        K_CG_EVENT_OTHER_MOUSE_DOWN
+                    } else {
+                        K_CG_EVENT_OTHER_MOUSE_UP
+                    };
+                    post_mouse_event_ex(ev, pt, K_CG_MOUSE_BUTTON_X1, Some(1), rel_delta);
+                }
+                if (changed & 0x10) != 0 {
+                    let ev = if (cur & 0x10) != 0 {
+                        K_CG_EVENT_OTHER_MOUSE_DOWN
+                    } else {
+                        K_CG_EVENT_OTHER_MOUSE_UP
+                    };
+                    post_mouse_event_ex(ev, pt, K_CG_MOUSE_BUTTON_X2, Some(1), rel_delta);
+                }
+                if changed == 0 {
+                    if (cur & 0x01) != 0 {
+                        post_mouse_event_ex(
+                            K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                            pt,
+                            K_CG_MOUSE_BUTTON_LEFT,
+                            Some(state.left_click_count.max(1)),
+                            rel_delta,
+                        );
+                    } else if (cur & 0x02) != 0 {
+                        post_mouse_event_ex(
+                            K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+                            pt,
+                            K_CG_MOUSE_BUTTON_RIGHT,
+                            None,
+                            rel_delta,
+                        );
+                    } else if (cur & 0x04) != 0 {
+                        post_mouse_event_ex(
+                            K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                            pt,
+                            K_CG_MOUSE_BUTTON_CENTER,
+                            None,
+                            rel_delta,
+                        );
+                    } else {
+                        post_mouse_event_ex(
+                            K_CG_EVENT_MOUSE_MOVED,
+                            pt,
+                            K_CG_MOUSE_BUTTON_LEFT,
+                            None,
+                            rel_delta,
+                        );
+                    }
+                }
+                state.last_buttons = cur;
+            }
+            KrpInputPacket::Multitouch { normalized, slots } => {
+                // Mobile phone controlling a macOS desktop: map primary finger to Left Mouse.
+                if let Some(slot) = slots.first() {
+                    let (nx, ny) = if *normalized {
+                        (slot.x as i32, slot.y as i32)
+                    } else {
+                        (
+                            ((slot.x as u64 * 65_535) / u64::from(monitor.width.max(1))) as i32,
+                            ((slot.y as u64 * 65_535) / u64::from(monitor.height.max(1))) as i32,
+                        )
+                    };
+                    let buttons = if slot.tracking_id < 0 || slot.pressure == 0 {
+                        0u8
+                    } else {
+                        0x01u8
+                    };
+                    let synthetic = KrpInputPacket::PointerMouse {
+                        relative: false,
+                        buttons,
+                        x_or_dx: nx,
+                        y_or_dy: ny,
+                    };
+                    return dispatch_input(monitor, state, &synthetic);
+                }
+            }
+            KrpInputPacket::WheelScroll { line_units, dx, dy } => {
+                let unit = if *line_units {
+                    K_CG_SCROLL_UNIT_LINE
+                } else {
+                    K_CG_SCROLL_UNIT_PIXEL
+                };
+                let wy = dy.round().clamp(-1000.0, 1000.0) as i32;
+                let wx = dx.round().clamp(-1000.0, 1000.0) as i32;
+                unsafe {
+                    let ev = CGEventCreateScrollWheelEvent2(ptr::null(), unit, 2, wy, wx, 0);
+                    if !ev.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CFRelease(ev.cast());
+                    }
+                }
+            }
+            KrpInputPacket::HidKey {
+                usb_hid_usage,
+                pressed,
+                modifiers,
+            } => {
+                if let Some(kc) = hid_usage_to_macos_keycode(*usb_hid_usage) {
+                    let flags = modifiers_to_cg_flags(*modifiers);
+                    unsafe {
+                        let ev = CGEventCreateKeyboardEvent(ptr::null(), kc, *pressed);
+                        if !ev.is_null() {
+                            if flags != 0 {
+                                CGEventSetFlags(ev, flags);
+                            }
+                            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                            CFRelease(ev.cast());
+                        }
+                    }
+                }
+            }
+            KrpInputPacket::TextCommit(text) => {
+                let utf16: Vec<u16> = text.encode_utf16().collect();
+                for chunk in utf16.chunks(16) {
+                    unsafe {
+                        let down = CGEventCreateKeyboardEvent(ptr::null(), 0, true);
+                        if !down.is_null() {
+                            CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                            CGEventPost(K_CG_HID_EVENT_TAP, down);
+                            CFRelease(down.cast());
+                        }
+                        let up = CGEventCreateKeyboardEvent(ptr::null(), 0, false);
+                        if !up.is_null() {
+                            CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                            CGEventPost(K_CG_HID_EVENT_TAP, up);
+                            CFRelease(up.cast());
+                        }
+                    }
+                }
+            }
+            KrpInputPacket::NavAction(code) => match code {
+                NavActionCode::LockScreen => {
+                    let _ = Command::new("pmset").arg("displaysleepnow").spawn();
+                }
+                NavActionCode::WakeScreen => {
+                    let _ = Command::new("caffeinate").args(["-u", "-t", "2"]).spawn();
+                }
+                NavActionCode::Back => {
+                    // Escape key
+                    let _ = dispatch_input(
+                        monitor,
+                        state,
+                        &KrpInputPacket::HidKey {
+                            usb_hid_usage: 0x29,
+                            pressed: true,
+                            modifiers: 0,
+                        },
+                    );
+                    let _ = dispatch_input(
+                        monitor,
+                        state,
+                        &KrpInputPacket::HidKey {
+                            usb_hid_usage: 0x29,
+                            pressed: false,
+                            modifiers: 0,
+                        },
+                    );
+                }
+                _ => {}
+            },
+            KrpInputPacket::Gamepad { .. } => {}
+        }
+        Ok(())
+    }
+
+    pub fn get_clipboard() -> Result<String, String> {
+        let out = Command::new("pbpaste")
+            .output()
+            .map_err(|e| format!("pbpaste failed: {e}"))?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    pub fn set_clipboard(text: &str) -> Result<(), String> {
+        let mut child = Command::new("pbcopy")
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("pbcopy failed: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        let _ = child.wait();
+        Ok(())
+    }
+
+    pub fn current_cursor_shape() -> CursorShapeSync {
+        let raw = unsafe { kuku_macos_current_cursor_shape() };
+        CursorShapeSync {
+            shape: CursorShapeKind::from_u8(raw).unwrap_or(CursorShapeKind::Default),
+            visible: raw != 12,
+            hot_x: 0,
+            hot_y: 0,
+        }
+    }
+
+    fn tap_macos_combo(keycode: u16, flags: u64) {
+        unsafe {
+            let down = CGEventCreateKeyboardEvent(ptr::null(), keycode, true);
+            if !down.is_null() {
+                if flags != 0 {
+                    CGEventSetFlags(down, flags);
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CFRelease(down.cast());
+            }
+            let up = CGEventCreateKeyboardEvent(ptr::null(), keycode, false);
+            if !up.is_null() {
+                if flags != 0 {
+                    CGEventSetFlags(up, flags);
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CFRelease(up.cast());
+            }
+        }
+    }
+
+    pub fn send_key_combo(combo: &str) -> Result<String, String> {
+        match combo.trim().to_ascii_lowercase().as_str() {
+            "lock_screen" | "win_l" => {
+                let _ = Command::new("pmset").arg("displaysleepnow").spawn();
+                Ok("locked macOS display".into())
+            }
+            "alt_tab" | "cmd_tab" => {
+                tap_macos_combo(0x30, K_CG_EVENT_FLAG_COMMAND); // Cmd+Tab
+                Ok("sent Cmd+Tab".into())
+            }
+            "cmd_space" | "spotlight" => {
+                tap_macos_combo(0x31, K_CG_EVENT_FLAG_COMMAND); // Cmd+Space
+                Ok("sent Cmd+Space".into())
+            }
+            "mission_control" => {
+                tap_macos_combo(0x7E, K_CG_EVENT_FLAG_CONTROL); // Ctrl+Up
+                Ok("sent Mission Control".into())
+            }
+            "win_d" | "show_desktop" => {
+                tap_macos_combo(0x67, 0); // F11 Show Desktop
+                Ok("sent Show Desktop".into())
+            }
+            "task_manager" | "ctrl_alt_del" | "force_quit" => {
+                // Cmd+Option+Esc opens macOS Force Quit Applications window
+                tap_macos_combo(0x35, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_ALTERNATE);
+                Ok("sent Force Quit (Cmd+Option+Esc)".into())
+            }
+            "ctrl_c" | "cmd_c" => {
+                tap_macos_combo(0x08, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+C".into())
+            }
+            "ctrl_v" | "cmd_v" => {
+                tap_macos_combo(0x09, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+V".into())
+            }
+            "ctrl_a" | "cmd_a" => {
+                tap_macos_combo(0x00, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+A".into())
+            }
+            "ctrl_z" | "cmd_z" => {
+                tap_macos_combo(0x06, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+Z".into())
+            }
+            other => Err(format!("unsupported macOS key combo '{other}'")),
+        }
+    }
+}
+
+// ============================================================================
+// Windows Desktop Host Implementation (Native Win32 GDI + SendInput)
+// ============================================================================
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::*;
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct RECT {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MONITORINFOEXW {
+        cb_size: u32,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: u32,
+        sz_device: [u16; 32],
+    }
+
+    #[repr(C)]
+    struct BITMAPINFOHEADER {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    struct BITMAPINFO {
+        bmi_header: BITMAPINFOHEADER,
+        bmi_colors: [u32; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MOUSEINPUT {
+        dx: i32,
+        dy: i32,
+        mouse_data: u32,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KEYBDINPUT {
+        w_vk: u16,
+        w_scan: u16,
+        dw_flags: u32,
+        time: u32,
+        dw_extra_info: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    union INPUT_UNION {
+        mi: MOUSEINPUT,
+        ki: KEYBDINPUT,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct INPUT {
+        r#type: u32,
+        u: INPUT_UNION,
+    }
+
+    const INPUT_MOUSE: u32 = 0;
+    const INPUT_KEYBOARD: u32 = 1;
+    const MOUSEEVENTF_MOVE: u32 = 0x0001;
+    const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
+    const MOUSEEVENTF_LEFTUP: u32 = 0x0004;
+    const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
+    const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
+    const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
+    const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+    const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+    const MOUSEEVENTF_HWHEEL: u32 = 0x01000;
+    const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
+    const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    const KEYEVENTF_UNICODE: u32 = 0x0004;
+
+    const SM_XVIRTUALSCREEN: i32 = 76;
+    const SM_YVIRTUALSCREEN: i32 = 77;
+    const SM_CXVIRTUALSCREEN: i32 = 78;
+    const SM_CYVIRTUALSCREEN: i32 = 79;
+    const SRCCOPY: u32 = 0x00CC_0020;
+    const CAPTUREBLT: u32 = 0x4000_0000;
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    type MonitorEnumProc =
+        extern "system" fn(hmonitor: *mut c_void, hdc: *mut c_void, lprect: *mut RECT, lparam: isize) -> i32;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumDisplayMonitors(
+            hdc: *mut c_void,
+            lprc_clip: *const RECT,
+            lpfn_enum: MonitorEnumProc,
+            dw_data: isize,
+        ) -> i32;
+        fn GetMonitorInfoW(hmonitor: *mut c_void, lpmi: *mut MONITORINFOEXW) -> i32;
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SendInput(c_inputs: u32, p_inputs: *const INPUT, cb_size: i32) -> u32;
+        fn LockWorkStation() -> i32;
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn EmptyClipboard() -> i32;
+        fn GetClipboardData(u_format: u32) -> *mut c_void;
+        fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "gdi32")]
+    unsafe extern "system" {
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn DeleteDC(hdc: *mut c_void) -> i32;
+        fn CreateDIBSection(
+            hdc: *mut c_void,
+            pbmi: *const BITMAPINFO,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+        fn BitBlt(
+            hdc: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            hdc_src: *mut c_void,
+            x1: i32,
+            y1: i32,
+            rop: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+        fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+    }
+
+    static WIN_CAPTURE_SEQ: AtomicU32 = AtomicU32::new(0);
+
+    extern "system" fn monitor_enum_cb(
+        hmonitor: *mut c_void,
+        _hdc: *mut c_void,
+        _lprect: *mut RECT,
+        lparam: isize,
+    ) -> i32 {
+        let list = unsafe { &mut *(lparam as *mut Vec<DesktopMonitorInfo>) };
+        let mut info: MONITORINFOEXW = unsafe { zeroed() };
+        info.cb_size = size_of::<MONITORINFOEXW>() as u32;
+        if unsafe { GetMonitorInfoW(hmonitor, &mut info) } != 0 {
+            let w = (info.rc_monitor.right - info.rc_monitor.left).max(320) as u32;
+            let h = (info.rc_monitor.bottom - info.rc_monitor.top).max(240) as u32;
+            let idx = list.len();
+            let is_primary = (info.dw_flags & 1) != 0;
+            list.push(DesktopMonitorInfo {
+                id: format!("display-{idx}"),
+                name: if is_primary {
+                    format!("Display {} (主屏)", idx + 1)
+                } else {
+                    format!("Display {}", idx + 1)
+                },
+                width: w,
+                height: h,
+                origin_x: info.rc_monitor.left,
+                origin_y: info.rc_monitor.top,
+                refresh_rate: 60,
+                is_primary,
+                native_id: hmonitor as usize as u64,
+            });
+        }
+        1
+    }
+
+    pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
+        let mut list: Vec<DesktopMonitorInfo> = Vec::new();
+        unsafe {
+            EnumDisplayMonitors(
+                ptr::null_mut(),
+                ptr::null(),
+                monitor_enum_cb,
+                (&mut list as *mut Vec<DesktopMonitorInfo>) as isize,
+            );
+        }
+        if list.is_empty() {
+            list.push(DesktopMonitorInfo {
+                id: "display-0".into(),
+                name: "Display 1 (主屏)".into(),
+                width: 1920,
+                height: 1080,
+                origin_x: 0,
+                origin_y: 0,
+                refresh_rate: 60,
+                is_primary: true,
+                native_id: 0,
+            });
+        }
+        list
+    }
+
+    pub fn permission_status() -> DesktopPermissionStatus {
+        DesktopPermissionStatus {
+            supported: true,
+            platform: "windows".into(),
+            screen_capture_granted: true,
+            input_control_granted: true,
+        }
+    }
+
+    pub fn request_permission(_kind: &str) -> bool {
+        true
+    }
+
+    pub fn ensure_capture_started(_monitor: &DesktopMonitorInfo, _fps: u32) -> bool {
+        true
+    }
+
+    pub fn stop_capture() {}
+
+    pub fn latest_capture_seq() -> u32 {
+        WIN_CAPTURE_SEQ.load(Ordering::Relaxed)
+    }
+
+    pub fn capture_monitor_rgba_now(monitor: &DesktopMonitorInfo) -> Option<(u32, u32, u32, Vec<u8>)> {
+        let w = monitor.width.clamp(320, 3840) as i32;
+        let h = monitor.height.clamp(240, 2160) as i32;
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            if screen_dc.is_null() {
+                return None;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmi_header: BITMAPINFOHEADER {
+                    bi_size: size_of::<BITMAPINFOHEADER>() as u32,
+                    bi_width: w,
+                    bi_height: -h, // top-down DIB
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            let mut bits: *mut c_void = ptr::null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, 0, &mut bits, ptr::null_mut(), 0);
+            if dib.is_null() || bits.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                return None;
+            }
+            let old = SelectObject(mem_dc, dib);
+            let blt_ok = BitBlt(
+                mem_dc,
+                0,
+                0,
+                w,
+                h,
+                screen_dc,
+                monitor.origin_x,
+                monitor.origin_y,
+                SRCCOPY | CAPTUREBLT,
+            );
+            let mut rgba = Vec::new();
+            if blt_ok != 0 {
+                let total = (w as usize) * (h as usize) * 4;
+                let src = std::slice::from_raw_parts(bits as *const u8, total);
+                rgba.resize(total, 255);
+                for (s, d) in src.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+                    d[0] = s[2]; // R
+                    d[1] = s[1]; // G
+                    d[2] = s[0]; // B
+                    d[3] = 255;
+                }
+            }
+            SelectObject(mem_dc, old);
+            DeleteObject(dib);
+            DeleteDC(mem_dc);
+            ReleaseDC(ptr::null_mut(), screen_dc);
+            if rgba.is_empty() {
+                return None;
+            }
+            let seq = WIN_CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
+            Some((w as u32, h as u32, seq, rgba))
+        }
+    }
+
+    pub fn take_captured_rgba(_since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
+        let mon = list_monitors().into_iter().next()?;
+        capture_monitor_rgba_now(&mon)
+    }
+
+    fn send_inputs(inputs: &[INPUT]) {
+        if inputs.is_empty() {
+            return;
+        }
+        unsafe {
+            SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            );
+        }
+    }
+
+    pub fn dispatch_input(
+        monitor: &DesktopMonitorInfo,
+        state: &mut DesktopInputState,
+        packet: &KrpInputPacket,
+    ) -> Result<(), String> {
+        match packet {
+            KrpInputPacket::PointerMouse {
+                relative,
+                buttons,
+                x_or_dx,
+                y_or_dy,
+            } => {
+                let mut flags = 0u32;
+                let (dx, dy) = if *relative {
+                    flags |= MOUSEEVENTF_MOVE;
+                    (*x_or_dx, *y_or_dy)
+                } else {
+                    let (gx, gy) = map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
+                    let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f64;
+                    let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f64;
+                    let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }).max(1) as f64;
+                    let vh = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }).max(1) as f64;
+                    let ax = (((gx - vx) * 65_535.0) / vw).round().clamp(0.0, 65_535.0) as i32;
+                    let ay = (((gy - vy) * 65_535.0) / vh).round().clamp(0.0, 65_535.0) as i32;
+                    flags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+                    (ax, ay)
+                };
+                let prev = state.last_buttons;
+                let cur = *buttons;
+                let changed = prev ^ cur;
+                if (changed & 0x01) != 0 {
+                    flags |= if (cur & 0x01) != 0 {
+                        MOUSEEVENTF_LEFTDOWN
+                    } else {
+                        MOUSEEVENTF_LEFTUP
+                    };
+                }
+                if (changed & 0x02) != 0 {
+                    flags |= if (cur & 0x02) != 0 {
+                        MOUSEEVENTF_RIGHTDOWN
+                    } else {
+                        MOUSEEVENTF_RIGHTUP
+                    };
+                }
+                if (changed & 0x04) != 0 {
+                    flags |= if (cur & 0x04) != 0 {
+                        MOUSEEVENTF_MIDDLEDOWN
+                    } else {
+                        MOUSEEVENTF_MIDDLEUP
+                    };
+                }
+                state.last_buttons = cur;
+                let mut batch = vec![INPUT {
+                    r#type: INPUT_MOUSE,
+                    u: INPUT_UNION {
+                        mi: MOUSEINPUT {
+                            dx,
+                            dy,
+                            mouse_data: 0,
+                            dw_flags: flags,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                }];
+                const MOUSEEVENTF_XDOWN: u32 = 0x0080;
+                const MOUSEEVENTF_XUP: u32 = 0x0100;
+                if (changed & 0x08) != 0 {
+                    batch.push(INPUT {
+                        r#type: INPUT_MOUSE,
+                        u: INPUT_UNION {
+                            mi: MOUSEINPUT {
+                                dx: 0,
+                                dy: 0,
+                                mouse_data: 1, // XBUTTON1 (Back)
+                                dw_flags: if (cur & 0x08) != 0 { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP },
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    });
+                }
+                if (changed & 0x10) != 0 {
+                    batch.push(INPUT {
+                        r#type: INPUT_MOUSE,
+                        u: INPUT_UNION {
+                            mi: MOUSEINPUT {
+                                dx: 0,
+                                dy: 0,
+                                mouse_data: 2, // XBUTTON2 (Forward)
+                                dw_flags: if (cur & 0x10) != 0 { MOUSEEVENTF_XDOWN } else { MOUSEEVENTF_XUP },
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    });
+                }
+                send_inputs(&batch);
+            }
+            KrpInputPacket::Multitouch { normalized, slots } => {
+                if let Some(slot) = slots.first() {
+                    let (nx, ny) = if *normalized {
+                        (slot.x as i32, slot.y as i32)
+                    } else {
+                        (
+                            ((slot.x as u64 * 65_535) / u64::from(monitor.width.max(1))) as i32,
+                            ((slot.y as u64 * 65_535) / u64::from(monitor.height.max(1))) as i32,
+                        )
+                    };
+                    let buttons = if slot.tracking_id < 0 || slot.pressure == 0 {
+                        0u8
+                    } else {
+                        0x01u8
+                    };
+                    let synthetic = KrpInputPacket::PointerMouse {
+                        relative: false,
+                        buttons,
+                        x_or_dx: nx,
+                        y_or_dy: ny,
+                    };
+                    return dispatch_input(monitor, state, &synthetic);
+                }
+            }
+            KrpInputPacket::WheelScroll { line_units, dx, dy } => {
+                let scale = if *line_units { 120.0 } else { 3.0 };
+                let mut batch = Vec::new();
+                if dy.abs() > 0.01 {
+                    batch.push(INPUT {
+                        r#type: INPUT_MOUSE,
+                        u: INPUT_UNION {
+                            mi: MOUSEINPUT {
+                                dx: 0,
+                                dy: 0,
+                                mouse_data: (dy * scale).round() as i32 as u32,
+                                dw_flags: MOUSEEVENTF_WHEEL,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    });
+                }
+                if dx.abs() > 0.01 {
+                    batch.push(INPUT {
+                        r#type: INPUT_MOUSE,
+                        u: INPUT_UNION {
+                            mi: MOUSEINPUT {
+                                dx: 0,
+                                dy: 0,
+                                mouse_data: (dx * scale).round() as i32 as u32,
+                                dw_flags: MOUSEEVENTF_HWHEEL,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    });
+                }
+                send_inputs(&batch);
+            }
+            KrpInputPacket::HidKey {
+                usb_hid_usage,
+                pressed,
+                ..
+            } => {
+                if let Some(vk) = hid_usage_to_windows_vk(*usb_hid_usage) {
+                    send_inputs(&[INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        u: INPUT_UNION {
+                            ki: KEYBDINPUT {
+                                w_vk: vk,
+                                w_scan: 0,
+                                dw_flags: if *pressed { 0 } else { KEYEVENTF_KEYUP },
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    }]);
+                }
+            }
+            KrpInputPacket::TextCommit(text) => {
+                let mut batch = Vec::new();
+                for u in text.encode_utf16() {
+                    batch.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        u: INPUT_UNION {
+                            ki: KEYBDINPUT {
+                                w_vk: 0,
+                                w_scan: u,
+                                dw_flags: KEYEVENTF_UNICODE,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    });
+                    batch.push(INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        u: INPUT_UNION {
+                            ki: KEYBDINPUT {
+                                w_vk: 0,
+                                w_scan: u,
+                                dw_flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                time: 0,
+                                dw_extra_info: 0,
+                            },
+                        },
+                    });
+                }
+                send_inputs(&batch);
+            }
+            KrpInputPacket::NavAction(NavActionCode::LockScreen) => {
+                unsafe {
+                    LockWorkStation();
+                }
+            }
+            KrpInputPacket::NavAction(NavActionCode::Back) => {
+                send_vk_tap(0x1B); // VK_ESCAPE
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn send_vk_tap(vk: u16) {
+        send_inputs(&[
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                u: INPUT_UNION {
+                    ki: KEYBDINPUT {
+                        w_vk: vk,
+                        w_scan: 0,
+                        dw_flags: 0,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                u: INPUT_UNION {
+                    ki: KEYBDINPUT {
+                        w_vk: vk,
+                        w_scan: 0,
+                        dw_flags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            },
+        ]);
+    }
+
+    fn send_vk_chord(vks: &[u16]) {
+        let mut batch = Vec::with_capacity(vks.len() * 2);
+        for &vk in vks {
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                u: INPUT_UNION {
+                    ki: KEYBDINPUT {
+                        w_vk: vk,
+                        w_scan: 0,
+                        dw_flags: 0,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            });
+        }
+        for &vk in vks.iter().rev() {
+            batch.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                u: INPUT_UNION {
+                    ki: KEYBDINPUT {
+                        w_vk: vk,
+                        w_scan: 0,
+                        dw_flags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            });
+        }
+        send_inputs(&batch);
+    }
+
+    pub fn current_cursor_shape() -> CursorShapeSync {
+        #[repr(C)]
+        struct POINT {
+            x: i32,
+            y: i32,
+        }
+        #[repr(C)]
+        struct CURSORINFO {
+            cb_size: u32,
+            flags: u32,
+            h_cursor: *mut c_void,
+            pt_screen_pos: POINT,
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetCursorInfo(pci: *mut CURSORINFO) -> i32;
+            fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: usize) -> *mut c_void;
+        }
+        unsafe {
+            let mut ci = CURSORINFO {
+                cb_size: size_of::<CURSORINFO>() as u32,
+                flags: 0,
+                h_cursor: ptr::null_mut(),
+                pt_screen_pos: POINT { x: 0, y: 0 },
+            };
+            if GetCursorInfo(&mut ci) == 0 {
+                return CursorShapeSync::default();
+            }
+            if (ci.flags & 0x0000_0001) == 0 {
+                return CursorShapeSync {
+                    shape: CursorShapeKind::Hidden,
+                    visible: false,
+                    hot_x: 0,
+                    hot_y: 0,
+                };
+            }
+            let hc = ci.h_cursor;
+            let shape = if hc == LoadCursorW(ptr::null_mut(), 32649) {
+                CursorShapeKind::Pointer // IDC_HAND
+            } else if hc == LoadCursorW(ptr::null_mut(), 32513) {
+                CursorShapeKind::Text // IDC_IBEAM
+            } else if hc == LoadCursorW(ptr::null_mut(), 32515) {
+                CursorShapeKind::Crosshair // IDC_CROSS
+            } else if hc == LoadCursorW(ptr::null_mut(), 32644) {
+                CursorShapeKind::EwResize // IDC_SIZEWE
+            } else if hc == LoadCursorW(ptr::null_mut(), 32645) {
+                CursorShapeKind::NsResize // IDC_SIZENS
+            } else if hc == LoadCursorW(ptr::null_mut(), 32642) {
+                CursorShapeKind::NwseResize // IDC_SIZENWSE
+            } else if hc == LoadCursorW(ptr::null_mut(), 32643) {
+                CursorShapeKind::NeswResize // IDC_SIZENESW
+            } else if hc == LoadCursorW(ptr::null_mut(), 32648) {
+                CursorShapeKind::NotAllowed // IDC_NO
+            } else if hc == LoadCursorW(ptr::null_mut(), 32514) || hc == LoadCursorW(ptr::null_mut(), 32650) {
+                CursorShapeKind::Wait // IDC_WAIT / IDC_APPSTARTING
+            } else {
+                CursorShapeKind::Default
+            };
+            CursorShapeSync {
+                shape,
+                visible: true,
+                hot_x: 0,
+                hot_y: 0,
+            }
+        }
+    }
+
+    pub fn send_key_combo(combo: &str) -> Result<String, String> {
+        match combo.trim().to_ascii_lowercase().as_str() {
+            "lock_screen" | "win_l" => {
+                unsafe {
+                    LockWorkStation();
+                }
+                Ok("locked Windows workstation".into())
+            }
+            "alt_tab" | "cmd_tab" => {
+                send_vk_chord(&[0x12, 0x09]); // Alt+Tab
+                Ok("sent Alt+Tab".into())
+            }
+            "win_d" | "show_desktop" => {
+                send_vk_chord(&[0x5B, 0x44]); // Win+D
+                Ok("sent Win+D".into())
+            }
+            "task_manager" | "ctrl_alt_del" | "force_quit" => {
+                send_vk_chord(&[0x11, 0x10, 0x1B]); // Ctrl+Shift+Esc
+                Ok("sent Ctrl+Shift+Esc (Task Manager)".into())
+            }
+            "cmd_space" | "spotlight" | "start_menu" => {
+                send_vk_tap(0x5B); // LWIN
+                Ok("sent Windows Start".into())
+            }
+            "mission_control" => {
+                send_vk_chord(&[0x5B, 0x09]); // Win+Tab Task View
+                Ok("sent Win+Tab".into())
+            }
+            "ctrl_c" | "cmd_c" => {
+                send_vk_chord(&[0x11, 0x43]);
+                Ok("sent Ctrl+C".into())
+            }
+            "ctrl_v" | "cmd_v" => {
+                send_vk_chord(&[0x11, 0x56]);
+                Ok("sent Ctrl+V".into())
+            }
+            "ctrl_a" | "cmd_a" => {
+                send_vk_chord(&[0x11, 0x41]);
+                Ok("sent Ctrl+A".into())
+            }
+            "ctrl_z" | "cmd_z" => {
+                send_vk_chord(&[0x11, 0x5A]);
+                Ok("sent Ctrl+Z".into())
+            }
+            other => Err(format!("unsupported Windows key combo '{other}'")),
+        }
+    }
+
+    pub fn get_clipboard() -> Result<String, String> {
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return Ok(String::new());
+            }
+            let h = GetClipboardData(CF_UNICODETEXT);
+            let mut out = String::new();
+            if !h.is_null() {
+                let ptr_u16 = GlobalLock(h) as *const u16;
+                if !ptr_u16.is_null() {
+                    let mut len = 0usize;
+                    while *ptr_u16.add(len) != 0 && len < 1_048_576 {
+                        len += 1;
+                    }
+                    let slice = std::slice::from_raw_parts(ptr_u16, len);
+                    out = String::from_utf16_lossy(slice);
+                    GlobalUnlock(h);
+                }
+            }
+            CloseClipboard();
+            Ok(out)
+        }
+    }
+
+    pub fn set_clipboard(text: &str) -> Result<(), String> {
+        let mut utf16: Vec<u16> = text.encode_utf16().collect();
+        utf16.push(0);
+        let bytes = utf16.len() * 2;
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return Err("OpenClipboard failed".into());
+            }
+            EmptyClipboard();
+            let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if !h.is_null() {
+                let dst = GlobalLock(h) as *mut u16;
+                if !dst.is_null() {
+                    ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+                    GlobalUnlock(h);
+                    SetClipboardData(CF_UNICODETEXT, h);
+                }
+            }
+            CloseClipboard();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+mod platform {
+    use super::*;
+
+    pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
+        Vec::new()
+    }
+
+    pub fn permission_status() -> DesktopPermissionStatus {
+        DesktopPermissionStatus {
+            supported: false,
+            platform: std::env::consts::OS.to_owned(),
+            screen_capture_granted: false,
+            input_control_granted: false,
+        }
+    }
+
+    pub fn request_permission(_kind: &str) -> bool {
+        false
+    }
+
+    pub fn ensure_capture_started(_monitor: &DesktopMonitorInfo, _fps: u32) -> bool {
+        false
+    }
+
+    pub fn stop_capture() {}
+
+    pub fn latest_capture_seq() -> u32 {
+        0
+    }
+
+    pub fn take_captured_rgba(_since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
+        None
+    }
+
+    pub fn dispatch_input(
+        _monitor: &DesktopMonitorInfo,
+        _state: &mut DesktopInputState,
+        _packet: &KrpInputPacket,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn get_clipboard() -> Result<String, String> {
+        Ok(String::new())
+    }
+
+    pub fn set_clipboard(_text: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn current_cursor_shape() -> CursorShapeSync {
+        CursorShapeSync::default()
+    }
+
+    pub fn send_key_combo(_combo: &str) -> Result<String, String> {
+        Err("desktop_key_combo_unsupported".into())
+    }
+}
+
+pub use platform::{
+    current_cursor_shape, dispatch_input, ensure_capture_started, get_clipboard,
+    latest_capture_seq, list_monitors, permission_status, request_permission, send_key_combo,
+    set_clipboard, stop_capture, take_captured_rgba,
+};
+
+#[cfg(target_os = "windows")]
+pub use platform::capture_monitor_rgba_now;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_normalized_desktop_pointer_to_secondary_monitor_bounds() {
+        let mon = DesktopMonitorInfo {
+            id: "display-1".into(),
+            name: "Display 2".into(),
+            width: 2560,
+            height: 1440,
+            origin_x: 1920,
+            origin_y: -200,
+            refresh_rate: 120,
+            is_primary: false,
+            native_id: 2,
+        };
+        let (x0, y0) = map_pointer_to_monitor(&mon, 0, 0);
+        assert_eq!((x0.round() as i32, y0.round() as i32), (1920, -200));
+
+        let (x1, y1) = map_pointer_to_monitor(&mon, 65_535, 65_535);
+        assert_eq!((x1.round() as i32, y1.round() as i32), (1920 + 2559, -200 + 1439));
+    }
+
+    #[test]
+    fn hid_usage_tables_map_letters_arrows_and_modifiers_on_macos_and_windows() {
+        assert_eq!(hid_usage_to_macos_keycode(0x04), Some(0x00)); // A
+        assert_eq!(hid_usage_to_macos_keycode(0x28), Some(0x24)); // Enter
+        assert_eq!(hid_usage_to_macos_keycode(0xE3), Some(0x37)); // Left Command
+        assert_eq!(hid_usage_to_windows_vk(0x04), Some(0x41)); // VK_A
+        assert_eq!(hid_usage_to_windows_vk(0x28), Some(0x0D)); // VK_RETURN
+        assert_eq!(hid_usage_to_windows_vk(0xE3), Some(0x5B)); // VK_LWIN
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn enumerates_live_macos_displays_without_panicking() {
+        let mons = list_monitors();
+        assert!(!mons.is_empty(), "macOS host must report at least one display");
+        assert!(mons[0].width >= 320 && mons[0].height >= 240);
+    }
+}

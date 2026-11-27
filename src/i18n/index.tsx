@@ -153,6 +153,17 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     }
   }, [language]);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === STORAGE_LANG_KEY && ev.newValue) {
+        setLanguageState(normalizeLocaleCode(ev.newValue));
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
   const setLanguage = useCallback((nextLang: string) => {
     const code = normalizeLocaleCode(nextLang);
     setLanguageState(code);

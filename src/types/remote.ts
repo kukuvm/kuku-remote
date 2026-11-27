@@ -1,4 +1,11 @@
 export type AndroidApkFlavor = "controller" | "agent" | "full";
+export type StreamQualityPreset = "auto" | "ultra" | "balanced" | "smooth";
+export interface RemoteSessionLiveMeta {
+  cursor_css: string;
+  cursor_visible: boolean;
+  clipboard_seq: number;
+  clipboard_text: string | null;
+}
 export type RemoteNodeKind =
   | "kuku_vm_instance"
   | "android_device"
@@ -43,7 +50,16 @@ export interface SelfHostedRelayNode {
   server_pubkey_hex?: string | null;
 }
 
+export interface PrivateCloudStatusView {
+  enabled: boolean;
+  ws_url: string;
+  has_key: boolean;
+  peer_code: string;
+  device_id: string;
+}
+
 export interface BuildFlavorInfo {
+  app_version?: string;
   flavor: AndroidApkFlavor;
   application_id: string;
   supports_controller_ui: boolean;
@@ -59,6 +75,8 @@ export interface AccountSessionView {
   cloud_url?: string | null;
   device_id?: string;
   policy: EntitlementPolicy;
+  cloud_online?: boolean;
+  cloud_error?: string | null;
 }
 
 export interface MeshNodeSummary {
@@ -86,6 +104,19 @@ export interface AndroidTargetCapabilities {
   supports_amoled_blackout_keepawake: boolean;
 }
 
+export interface DesktopTargetCapabilities {
+  monitor_count: number;
+  supports_session_lock: boolean;
+  supports_uac_elevation: boolean;
+}
+
+export interface DesktopPermissionStatus {
+  supported: boolean;
+  platform: string;
+  screen_capture_granted: boolean;
+  input_control_granted: boolean;
+}
+
 export interface TargetCapabilities {
   node_kind: RemoteNodeKind;
   media: {
@@ -106,6 +137,7 @@ export interface TargetCapabilities {
     chunked_file_transfer: boolean;
   };
   android: AndroidTargetCapabilities | null;
+  desktop?: DesktopTargetCapabilities | null;
 }
 
 export interface RemoteTargetSummary {
@@ -217,6 +249,33 @@ export interface RemoteInstallOutcome {
   instant_dedup_hit: boolean;
 }
 
+export interface RemoteFileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size_bytes: number;
+  modified_ms: number;
+}
+
+export interface RemoteFilesListing {
+  target_id: string;
+  current_path: string;
+  parent_path?: string | null;
+  entries: RemoteFileEntry[];
+}
+
+export interface FileTransferJob {
+  id: string;
+  direction: "upload" | "download";
+  fileName: string;
+  sizeBytes: number;
+  fromPath: string;
+  toPath: string;
+  status: "running" | "done" | "error";
+  detail?: string;
+  dedupHit?: boolean;
+}
+
 export interface BuiltinKeymapSummary {
   id: string;
   name: string;
@@ -249,6 +308,9 @@ export interface AgentHostStatusView {
   listening: boolean;
   shield_paused: boolean;
   krp_port: number;
+  requires_pin?: boolean;
+  screen_capture_granted?: boolean;
+  input_control_granted?: boolean;
   bound_account_user_id: string | null;
   blackout_enabled: boolean;
   emergency_revoked_count: number;

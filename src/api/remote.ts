@@ -6,19 +6,24 @@ import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
   CreatedShortcutArtifact,
+  DesktopPermissionStatus,
   DiscoveredPeer,
   InputDomainEvent,
   KeymapProfile,
   LocalPackagePreview,
   MeshNodeSummary,
   OfficialRelayNodeCert,
+  PrivateCloudStatusView,
   RemoteAppEntry,
   RemoteAppLaunchUri,
+  RemoteFilesListing,
   RemoteInstallOutcome,
+  RemoteSessionLiveMeta,
   RemoteShortcutRequest,
   RemoteTargetSummary,
   SavedHostBookmark,
   SelfHostedRelayNode,
+  StreamQualityPreset,
   TouchSlotCommand,
 } from "../types/remote";
 
@@ -34,15 +39,36 @@ export const remoteApi = {
     return invoke<AccountSessionView>("get_account_session");
   },
 
-  signInPioneerAccount(email: string, cloudUrl?: string | null): Promise<AccountSessionView> {
+  signInPioneerAccount(
+    email: string,
+    password?: string | null,
+    displayName?: string | null,
+    mode?: "login" | "register" | "lan",
+    cloudUrl?: string | null
+  ): Promise<AccountSessionView> {
     return invoke<AccountSessionView>("sign_in_pioneer_account", {
       email,
+      password: password ?? null,
+      displayName: displayName ?? null,
+      mode: mode ?? "login",
       cloudUrl: cloudUrl && cloudUrl.trim() ? cloudUrl.trim() : null,
     });
   },
 
   signOutAccount(): Promise<AccountSessionView> {
     return invoke<AccountSessionView>("sign_out_account");
+  },
+
+  refreshCloudSession(): Promise<AccountSessionView> {
+    return invoke<AccountSessionView>("refresh_cloud_session");
+  },
+
+  changeCloudPassword(currentPassword: string, newPassword: string): Promise<void> {
+    return invoke<void>("change_cloud_password", { currentPassword, newPassword });
+  },
+
+  deleteCloudAccount(password: string): Promise<AccountSessionView> {
+    return invoke<AccountSessionView>("delete_cloud_account", { password });
   },
 
   listCloudMeshNodes(): Promise<MeshNodeSummary[]> {
@@ -105,6 +131,32 @@ export const remoteApi = {
       wsUrl,
       roomId,
       accessToken: accessToken && accessToken.trim() ? accessToken.trim() : null,
+      securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
+    });
+  },
+
+  getPrivateCloudConfig(): Promise<PrivateCloudStatusView> {
+    return invoke<PrivateCloudStatusView>("get_private_cloud_config");
+  },
+
+  setPrivateCloudConfig(nodeAddr: string, accessKey?: string | null): Promise<PrivateCloudStatusView> {
+    return invoke<PrivateCloudStatusView>("set_private_cloud_config", {
+      nodeAddr,
+      accessKey: accessKey && accessKey.trim() ? accessKey.trim() : null,
+    });
+  },
+
+  clearPrivateCloudConfig(): Promise<PrivateCloudStatusView> {
+    return invoke<PrivateCloudStatusView>("clear_private_cloud_config");
+  },
+
+  listPrivateCloudPeers(): Promise<MeshNodeSummary[]> {
+    return invoke<MeshNodeSummary[]>("list_private_cloud_peers");
+  },
+
+  connectPrivateCloudPeerId(peerId: string, securityPin?: string | null): Promise<ConnectedHostView> {
+    return invoke<ConnectedHostView>("connect_private_cloud_peer_id", {
+      peerId,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
     });
   },
@@ -173,8 +225,21 @@ export const remoteApi = {
     });
   },
 
-  subscribeRemoteStream(hostId: string, targetId: string, maxFps = 90): Promise<void> {
-    return invoke<void>("subscribe_remote_stream", { hostId, targetId, maxFps });
+  subscribeRemoteStream(
+    hostId: string,
+    targetId: string,
+    maxFps = 144,
+    preferH264 = false
+  ): Promise<void> {
+    return invoke<void>("subscribe_remote_stream", { hostId, targetId, maxFps, preferH264 });
+  },
+
+  requestRemoteKeyframe(hostId: string): Promise<void> {
+    return invoke<void>("request_remote_keyframe", { hostId });
+  },
+
+  getRemoteFrameWsPort(): Promise<number> {
+    return invoke<number>("get_remote_frame_ws_port");
   },
 
   pollRemoteFrame(hostId: string, lastSeq: number): Promise<ArrayBuffer> {
@@ -196,8 +261,123 @@ export const remoteApi = {
     return invoke<void>("send_remote_nav", { hostId, nav });
   },
 
-  sendRemoteHidKey(hostId: string, usbHidUsage: number, pressed: boolean): Promise<void> {
-    return invoke<void>("send_remote_hid_key", { hostId, usbHidUsage, pressed });
+  sendRemoteHidKey(
+    hostId: string,
+    usbHidUsage: number,
+    pressed: boolean,
+    modifiers = 0
+  ): Promise<void> {
+    return invoke<void>("send_remote_hid_key", {
+      hostId,
+      usbHidUsage,
+      pressed,
+      modifiers,
+    });
+  },
+
+  sendRemotePointer(
+    hostId: string,
+    relative: boolean,
+    buttons: number,
+    xOrDx: number,
+    yOrDy: number
+  ): Promise<void> {
+    return invoke<void>("send_remote_pointer", {
+      hostId,
+      relative,
+      buttons,
+      xOrDx,
+      yOrDy,
+    });
+  },
+
+  sendRemoteWheel(
+    hostId: string,
+    lineUnits: boolean,
+    dx: number,
+    dy: number
+  ): Promise<void> {
+    return invoke<void>("send_remote_wheel", {
+      hostId,
+      lineUnits,
+      dx,
+      dy,
+    });
+  },
+
+  sendRemoteGamepad(
+    hostId: string,
+    buttons: number,
+    lx: number,
+    ly: number,
+    rx: number,
+    ry: number,
+    lt: number,
+    rt: number
+  ): Promise<void> {
+    return invoke<void>("send_remote_gamepad", {
+      hostId,
+      buttons,
+      lx,
+      ly,
+      rx,
+      ry,
+      lt,
+      rt,
+    });
+  },
+
+  setRemoteStreamQuality(
+    hostId: string,
+    targetId: string,
+    preset: StreamQualityPreset,
+    maxFps?: number | null,
+    maxHeightPx?: number | null,
+    bitrateKbps?: number | null
+  ): Promise<void> {
+    return invoke<void>("set_remote_stream_quality", {
+      hostId,
+      targetId,
+      preset,
+      maxFps: maxFps ?? null,
+      maxHeightPx: maxHeightPx ?? null,
+      bitrateKbps: bitrateKbps ?? null,
+    });
+  },
+
+  sendRemoteKeyCombo(hostId: string, targetId: string, combo: string): Promise<string> {
+    return invoke<string>("send_remote_key_combo", {
+      hostId,
+      targetId,
+      combo,
+    });
+  },
+
+  setRemoteAutoClipboard(hostId: string, enabled: boolean): Promise<void> {
+    return invoke<void>("set_remote_auto_clipboard", {
+      hostId,
+      enabled,
+    });
+  },
+
+  pollRemoteLiveMeta(
+    hostId: string,
+    sinceClipboardSeq: number
+  ): Promise<RemoteSessionLiveMeta> {
+    return invoke<RemoteSessionLiveMeta>("poll_remote_live_meta", {
+      hostId,
+      sinceClipboardSeq,
+    });
+  },
+
+  getDesktopPermissions(): Promise<DesktopPermissionStatus> {
+    return invoke<DesktopPermissionStatus>("get_desktop_permissions");
+  },
+
+  requestDesktopPermission(
+    kind: "screen" | "accessibility"
+  ): Promise<DesktopPermissionStatus> {
+    return invoke<DesktopPermissionStatus>("request_desktop_permission", { kind });
   },
 
   sendRemoteText(hostId: string, text: string): Promise<void> {
@@ -210,6 +390,10 @@ export const remoteApi = {
 
   setRemoteClipboard(hostId: string, targetId: string, text: string): Promise<void> {
     return invoke<void>("set_remote_clipboard", { hostId, targetId, text });
+  },
+
+  captureTargetThumbnail(hostId: string, targetId: string, maxWidth = 384): Promise<string> {
+    return invoke<string>("capture_target_thumbnail", { hostId, targetId, maxWidth });
   },
 
   listRemoteApps(hostId: string, targetId: string): Promise<RemoteAppEntry[]> {
@@ -254,6 +438,66 @@ export const remoteApi = {
     });
   },
 
+  pushLocalFileToRemote(
+    hostId: string,
+    targetId: string,
+    filePath: string,
+    destDir?: string | null
+  ): Promise<RemoteInstallOutcome> {
+    return invoke<RemoteInstallOutcome>("push_local_file_to_remote", {
+      hostId,
+      targetId,
+      filePath,
+      destDir: destDir ?? null,
+    });
+  },
+
+  listLocalFiles(path?: string | null): Promise<RemoteFilesListing> {
+    return invoke<RemoteFilesListing>("list_local_files", { path: path ?? null });
+  },
+
+  createLocalDir(path: string): Promise<void> {
+    return invoke<void>("create_local_dir", { path });
+  },
+
+  deleteLocalFile(path: string): Promise<void> {
+    return invoke<void>("delete_local_file", { path });
+  },
+
+  listRemoteFiles(
+    hostId: string,
+    targetId: string,
+    path?: string | null
+  ): Promise<RemoteFilesListing> {
+    return invoke<RemoteFilesListing>("list_remote_files", {
+      hostId,
+      targetId,
+      path: path ?? null,
+    });
+  },
+
+  createRemoteDir(hostId: string, targetId: string, path: string): Promise<void> {
+    return invoke<void>("create_remote_dir", { hostId, targetId, path });
+  },
+
+  deleteRemoteFile(hostId: string, targetId: string, path: string): Promise<void> {
+    return invoke<void>("delete_remote_file", { hostId, targetId, path });
+  },
+
+  pullRemoteFileToLocal(
+    hostId: string,
+    targetId: string,
+    remotePath: string,
+    localDir?: string | null
+  ): Promise<RemoteInstallOutcome> {
+    return invoke<RemoteInstallOutcome>("pull_remote_file_to_local", {
+      hostId,
+      targetId,
+      remotePath,
+      localDir: localDir ?? null,
+    });
+  },
+
   registerDesktopAppShortcut(
     req: RemoteShortcutRequest
   ): Promise<[CreatedShortcutArtifact, string]> {
@@ -262,6 +506,26 @@ export const remoteApi = {
 
   openStandaloneRemoteWindow(launch: RemoteAppLaunchUri): Promise<void> {
     return invoke<void>("open_standalone_remote_window", { launch });
+  },
+
+  openSettingsWindow(title?: string): Promise<void> {
+    return invoke<void>("open_settings_window", { title: title ?? null });
+  },
+
+  openVmRemoteWindow(
+    hostId: string,
+    targetId: string,
+    title?: string,
+    width?: number,
+    height?: number
+  ): Promise<void> {
+    return invoke<void>("open_vm_remote_window", {
+      hostId,
+      targetId,
+      title: title ?? null,
+      width: width ?? null,
+      height: height ?? null,
+    });
   },
 
   listBuiltinKeymapPresets(): Promise<BuiltinKeymapSummary[]> {
@@ -300,5 +564,43 @@ export const remoteApi = {
 
   resumeAgentHosting(): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("resume_agent_hosting");
+  },
+
+  setAgentSecurityPin(pin: string | null): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("set_agent_security_pin", {
+      pin: pin && pin.trim() ? pin.trim() : null,
+    });
+  },
+
+  requestAndroidCapturePermission(): Promise<{ capturing?: boolean }> {
+    return invoke<{ capturing?: boolean }>("plugin:kuku-android|requestScreenCapture");
+  },
+
+  openAndroidPermissionWizard(
+    step: "restricted_settings" | "accessibility" | "battery" | "autostart"
+  ): Promise<{ opened?: boolean }> {
+    return invoke<{ opened?: boolean }>("plugin:kuku-android|openPermissionWizard", { step });
+  },
+
+  setAndroidSystemBarTheme(light: boolean): Promise<void> {
+    return invoke<void>("plugin:kuku-android|setSystemBarTheme", { light });
+  },
+
+  async stageLocalPackageFile(file: File): Promise<string> {
+    const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const chunkSize = 1024 * 1024;
+    let stagedPath = "";
+    for (let offset = 0; offset < buf.length || offset === 0; offset += chunkSize) {
+      const slice = Array.from(buf.subarray(offset, Math.min(buf.length, offset + chunkSize)));
+      stagedPath = await invoke<string>("stage_local_package_chunk", {
+        uploadId,
+        fileName: file.name,
+        chunk: slice,
+        reset: offset === 0,
+      });
+      if (buf.length === 0) break;
+    }
+    return stagedPath;
   },
 };

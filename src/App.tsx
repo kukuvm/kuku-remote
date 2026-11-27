@@ -1,6 +1,49 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { remoteApi } from "./api/remote";
+import { CrispFrameRenderer } from "./utils/crispCanvas";
+import {
+  HardwareH264StreamDecoder,
+  type H264CodecSupport,
+  LIVE_H264_PACKET_MAGIC,
+  probeWebCodecsH264,
+} from "./utils/h264Decoder";
+import {
+  adaptHidForTargetDesktop,
+  codeToHidUsage,
+  keyboardEventModifiersMask,
+} from "./utils/hidKeyMap";
+import {
+  autoPanForCursor,
+  clampViewport,
+  clientToRemoteNorm,
+  computeTrackpadDelta,
+  DEFAULT_VIEWPORT,
+  normalizeDesktopWheel,
+  type DesktopTouchMode,
+  type ViewportTransform,
+} from "./utils/uuDesktopInput";
+import {
+  FolderTransferIcon,
+  KuKuBotLogo,
+  MonitorIcon,
+  MoonIcon,
+  ScanConnectIcon,
+  ScreenWallIcon,
+  SettingsGearIcon,
+  SunIcon,
+  UserAvatarIcon,
+} from "./components/Icons";
+import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
+import { RemoteStageView } from "./components/RemoteStageView";
+import { TransferToolsView } from "./components/TransferToolsView";
+import { SettingsCenterView } from "./components/SettingsCenterView";
+import {
+  AddDeviceModal,
+  PinPromptModal,
+  VmSwitchGuardModal,
+  type VmSwitchGuardState,
+} from "./components/RemoteModals";
 import { useI18n } from "./i18n";
 import type {
   AccountSessionView,
@@ -8,19 +51,49 @@ import type {
   BuildFlavorInfo,
   BuiltinKeymapSummary,
   ConnectedHostView,
+  DesktopPermissionStatus,
   DiscoveredPeer,
   InputDomainEvent,
   KeymapProfile,
   LocalPackagePreview,
   MeshNodeSummary,
   OfficialRelayNodeCert,
+  PrivateCloudStatusView,
   RemoteAppEntry,
   RemoteAppLaunchUri,
   RemoteTargetSummary,
   SavedHostBookmark,
   SelfHostedRelayNode,
-  TransportPathKind,
+  StreamQualityPreset,
 } from "./types/remote";
+
+type QueryWindowView =
+  | { kind: "main" }
+  | { kind: "settings" }
+  | { kind: "vm"; hostId: string; targetId: string };
+
+const WALL_TARGETS_STORAGE_KEY = "kuku-remote-wall-targets";
+
+function parseQueryWindowView(): QueryWindowView {
+  if (typeof window === "undefined") return { kind: "main" };
+  const params = new URLSearchParams(window.location.search);
+  const view = params.get("view");
+  if (view === "settings") return { kind: "settings" };
+  if (view === "vm") {
+    const hostId = params.get("hostId") ?? "";
+    const targetId = params.get("targetId") ?? "";
+    if (hostId && targetId) return { kind: "vm", hostId, targetId };
+  }
+  return { kind: "main" };
+}
+
+function isMobileClient(): boolean {
+  if (typeof window === "undefined") return false;
+  return (
+    window.matchMedia("(max-width: 760px)").matches ||
+    /android|iphone|ipad/i.test(navigator.userAgent)
+  );
+}
 
 function parseQueryLaunchUri(): RemoteAppLaunchUri | null {
   if (typeof window === "undefined") return null;
@@ -50,12 +123,39 @@ function parseQueryLaunchUri(): RemoteAppLaunchUri | null {
 
 export default function App() {
   const { t, language, setLanguage, locales } = useI18n();
-  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [windowView] = useState<QueryWindowView>(() => parseQueryWindowView());
+  const [theme, setTheme] = useState<"dark" | "light">(() => {
+    if (typeof window !== "undefined") {
+      const saved = window.localStorage.getItem("kuku-remote-theme");
+      if (saved === "light" || saved === "dark") return saved;
+    }
+    return "dark";
+  });
   const [flavorInfo, setFlavorInfo] = useState<BuildFlavorInfo | null>(null);
   const [account, setAccount] = useState<AccountSessionView | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [accountManageOpen, setAccountManageOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<"login" | "register" | "private">("login");
   const [emailInput, setEmailInput] = useState("");
-  const [cloudUrlInput, setCloudUrlInput] = useState("https://cloud.kukuvm.com");
+  const [passwordInput, setPasswordInput] = useState("");
+  const [displayNameInput, setDisplayNameInput] = useState("");
+  const [privateCloud, setPrivateCloud] = useState<PrivateCloudStatusView | null>(null);
+  const [privateNodeInput, setPrivateNodeInput] = useState("");
+  const [privateKeyInput, setPrivateKeyInput] = useState("");
+  const [privateBusy, setPrivateBusy] = useState(false);
+  const [peerIdInput, setPeerIdInput] = useState("");
+  const [currentPwdInput, setCurrentPwdInput] = useState("");
+  const [newPwdInput, setNewPwdInput] = useState("");
+  const [deletePwdInput, setDeletePwdInput] = useState("");
+  const [agentPinDraft, setAgentPinDraft] = useState("");
+  const apkFileInputRef = useRef<HTMLInputElement | null>(null);
+  const genericFileInputRef = useRef<HTMLInputElement | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+  const [activeSection, setActiveSection] = useState<"devices" | "stage" | "transfer" | "settings">("devices");
+  const [deviceFilter, setDeviceFilter] = useState<DeviceFilterKind>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [addDeviceModalOpen, setAddDeviceModalOpen] = useState(false);
   const [cloudNodes, setCloudNodes] = useState<MeshNodeSummary[]>([]);
   const [officialNodes, setOfficialNodes] = useState<OfficialRelayNodeCert[]>([]);
   const [selectedOfficialNodeId, setSelectedOfficialNodeId] = useState<string>("");
@@ -69,24 +169,99 @@ export default function App() {
   const [selfAccountAck, setSelfAccountAck] = useState(false);
   const [quickTextInput, setQuickTextInput] = useState("");
   const [agentHostStatus, setAgentHostStatus] = useState<AgentHostStatusView | null>(null);
+  const [desktopPermissions, setDesktopPermissions] = useState<DesktopPermissionStatus | null>(null);
+  const stageBoxRef = useRef<HTMLDivElement | null>(null);
+  const lastDesktopPosRef = useRef<{ x: number; y: number }>({ x: 32768, y: 32768 });
+  const pendingMouseHoverRef = useRef<{ hostId: string; px: number; py: number } | null>(null);
+  const mouseHoverRafRef = useRef<number>(0);
+  const [desktopTouchMode, setDesktopTouchMode] = useState<DesktopTouchMode>("trackpad");
+  const [viewport, setViewport] = useState<ViewportTransform>(DEFAULT_VIEWPORT);
+  const viewportRef = useRef<ViewportTransform>(DEFAULT_VIEWPORT);
+  const [virtualCursor, setVirtualCursor] = useState<{
+    x: number;
+    y: number;
+    visible: boolean;
+    dragging: boolean;
+  }>({ x: 0.5, y: 0.5, visible: false, dragging: false });
+  const virtualCursorRef = useRef({ x: 0.5, y: 0.5, visible: false, dragging: false });
+  const [smartMacWinMap, setSmartMacWinMap] = useState<boolean>(true);
+  const [stickyModifiers, setStickyModifiers] = useState<number>(0);
+  const stickyModifiersRef = useRef<number>(0);
+  const heldHidUsagesRef = useRef<Set<number>>(new Set());
+  const touchGestureRef = useRef<{
+    pointers: Map<number, { x: number; y: number; startX: number; startY: number; downAt: number }>;
+    moved: boolean;
+    longPressTimer: number;
+    longPressed: boolean;
+    lastTapAt: number;
+    doubleTapDragging: boolean;
+    twoFingerActive: boolean;
+    twoFingerDownAt: number;
+    twoFingerMoved: number;
+    pinchStartDist: number;
+    pinchStartZoom: number;
+    prevMidX: number;
+    prevMidY: number;
+    directDownActive: boolean;
+  }>({
+    pointers: new Map(),
+    moved: false,
+    longPressTimer: 0,
+    longPressed: false,
+    lastTapAt: 0,
+    doubleTapDragging: false,
+    twoFingerActive: false,
+    twoFingerDownAt: 0,
+    twoFingerMoved: 0,
+    pinchStartDist: 0,
+    pinchStartZoom: 1,
+    prevMidX: 0,
+    prevMidY: 0,
+    directDownActive: false,
+  });
+  const [qualityPreset, setQualityPreset] = useState<StreamQualityPreset>("auto");
+  const [relativeMouseLocked, setRelativeMouseLocked] = useState(false);
+  const [remoteCursorCss, setRemoteCursorCss] = useState("default");
+  const [autoClipboard, setAutoClipboard] = useState(false);
+  const lastPushedClipSeqRef = useRef<number>(0);
+  const [gamepadConnected, setGamepadConnected] = useState(false);
 
   const [discovered, setDiscovered] = useState<DiscoveredPeer[]>([]);
   const [bookmarks, setBookmarks] = useState<SavedHostBookmark[]>([]);
   const [hosts, setHosts] = useState<ConnectedHostView[]>([]);
+  const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
+  const manualDisconnectIdsRef = useRef<Set<string>>(new Set());
+  const autoConnectingIdsRef = useRef<Set<string>>(new Set());
   const [scanning, setScanning] = useState(false);
   const [connecting, setConnecting] = useState(false);
-  const [manualAddr, setManualAddr] = useState("127.0.0.1:17582");
+  const [manualAddr, setManualAddr] = useState("");
   const [pinInput, setPinInput] = useState("");
 
-  const [selectedHostId, setSelectedHostId] = useState<string | null>(null);
-  const [selectedTargetId, setSelectedTargetId] = useState<string | null>(null);
-  const [drawerTab, setDrawerTab] = useState<"apps" | "apk" | "presets">("apps");
+  const [selectedHostId, setSelectedHostId] = useState<string | null>(() =>
+    windowView.kind === "vm" ? windowView.hostId : null
+  );
+  const [selectedTargetId, setSelectedTargetId] = useState<string | null>(() =>
+    windowView.kind === "vm" ? windowView.targetId : null
+  );
+  const [wallTargetKeys, setWallTargetKeys] = useState<string[]>(() => {
+    if (typeof window === "undefined") return [];
+    try {
+      const raw = window.localStorage.getItem(WALL_TARGETS_STORAGE_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  });
+  const [vmSwitchPrompt, setVmSwitchPrompt] = useState<VmSwitchGuardState | null>(null);
 
   const [apps, setApps] = useState<RemoteAppEntry[]>([]);
   const [loadingApps, setLoadingApps] = useState(false);
   const [apkPathInput, setApkPathInput] = useState("");
   const [apkPreview, setApkPreview] = useState<LocalPackagePreview | null>(null);
   const [installingApk, setInstallingApk] = useState(false);
+  const [genericFilePath, setGenericFilePath] = useState("");
+  const [sendingFile, setSendingFile] = useState(false);
   const [presets, setPresets] = useState<BuiltinKeymapSummary[]>([]);
   const [activeKeymap, setActiveKeymap] = useState<KeymapProfile | null>(null);
   const heldKeysRef = useRef<Set<string>>(new Set());
@@ -99,7 +274,24 @@ export default function App() {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastSeqRef = useRef<number>(0);
-  const pointerDownRef = useRef<boolean>(false);
+  const h264CodecRef = useRef<H264CodecSupport | null>(null);
+  const h264RuntimeFailedRef = useRef<boolean>(false);
+  const activePointersRef = useRef<
+    Map<number, { slot: number; trackingId: number; x: number; y: number }>
+  >(new Map());
+  const nextTrackingIdRef = useRef<number>(1);
+  const [streamStale, setStreamStale] = useState(false);
+  const [hasFirstFrame, setHasFirstFrame] = useState(false);
+  const [streamReconnectNonce, setStreamReconnectNonce] = useState(0);
+  const [pinPrompt, setPinPrompt] = useState<{
+    label: string;
+    addr?: string;
+    meshNode?: MeshNodeSummary;
+    meshTargetId?: string;
+    meshDest?: "window" | "wall" | "transfer" | "none";
+  } | null>(null);
+  const [pinPromptInput, setPinPromptInput] = useState("");
+  const [keyboardInsetPx, setKeyboardInsetPx] = useState(0);
   const [streamStats, setStreamStats] = useState<{ fps: number; w: number; h: number }>({
     fps: 0,
     w: 0,
@@ -107,8 +299,118 @@ export default function App() {
   });
 
   useEffect(() => {
+    const refreshPermissionsAndAgent = () => {
+      void remoteApi
+        .getDesktopPermissions()
+        .then(setDesktopPermissions)
+        .catch(() => {});
+      void remoteApi
+        .getAgentHostStatus()
+        .then(setAgentHostStatus)
+        .catch(() => {});
+    };
+    refreshPermissionsAndAgent();
+    window.addEventListener("focus", refreshPermissionsAndAgent);
+    const shouldPoll = windowView.kind === "settings" || activeSection === "settings";
+    const timer = shouldPoll ? window.setInterval(refreshPermissionsAndAgent, 2500) : null;
+    return () => {
+      window.removeEventListener("focus", refreshPermissionsAndAgent);
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [activeSection, windowView.kind]);
+
+  useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    if (typeof window !== "undefined") {
+      window.localStorage.setItem("kuku-remote-theme", theme);
+    }
+    void remoteApi.setAndroidSystemBarTheme(theme === "light").catch(() => {});
   }, [theme]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      window.localStorage.setItem(WALL_TARGETS_STORAGE_KEY, JSON.stringify(wallTargetKeys));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [wallTargetKeys]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onStorage = (ev: StorageEvent) => {
+      if (ev.key === "kuku-remote-theme" && (ev.newValue === "light" || ev.newValue === "dark")) {
+        setTheme(ev.newValue);
+      } else if (ev.key === WALL_TARGETS_STORAGE_KEY && ev.newValue) {
+        try {
+          const parsed = JSON.parse(ev.newValue);
+          if (Array.isArray(parsed)) {
+            setWallTargetKeys(parsed.filter((x): x is string => typeof x === "string"));
+          }
+        } catch {
+          // ignore invalid storage payload
+        }
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, []);
+
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !/Android/i.test(navigator.userAgent)) return;
+    const winInsets = (
+      window as Window & {
+        __KUKU_SAFE_INSETS__?: { top?: number; bottom?: number; left?: number; right?: number };
+      }
+    ).__KUKU_SAFE_INSETS__;
+    if (winInsets && typeof winInsets.top === "number") {
+      const rootStyle = document.documentElement.style;
+      rootStyle.setProperty("--kuku-safe-top", `${winInsets.top}px`);
+      if (typeof winInsets.bottom === "number") {
+        rootStyle.setProperty("--kuku-safe-bottom", `${winInsets.bottom}px`);
+      }
+      return;
+    }
+    if (document.documentElement.style.getPropertyValue("--kuku-safe-top")) return;
+    const probe = document.createElement("div");
+    probe.style.cssText = "position:fixed;top:0;padding-top:env(safe-area-inset-top,0px);visibility:hidden;";
+    document.body.appendChild(probe);
+    const computedTop = parseFloat(getComputedStyle(probe).paddingTop || "0");
+    document.body.removeChild(probe);
+    if (!Number.isFinite(computedTop) || computedTop < 8) {
+      document.documentElement.style.setProperty("--kuku-safe-top", "40px");
+    }
+  }, []);
+
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const onViewportChange = () => {
+      const inset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+      setKeyboardInsetPx(inset > 80 ? inset : 0);
+    };
+    vv.addEventListener("resize", onViewportChange);
+    vv.addEventListener("scroll", onViewportChange);
+    return () => {
+      vv.removeEventListener("resize", onViewportChange);
+      vv.removeEventListener("scroll", onViewportChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!accountModalOpen && !pinPrompt && !addDeviceModalOpen && !accountManageOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAccountModalOpen(false);
+        setAccountManageOpen(false);
+        setAddDeviceModalOpen(false);
+        setSelfAccountAck(false);
+        setPinPrompt(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [accountModalOpen, accountManageOpen, addDeviceModalOpen, pinPrompt]);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -121,7 +423,7 @@ export default function App() {
     try {
       const list = await remoteApi.listConnectedHosts();
       setHosts(list);
-      if (list.length > 0 && !selectedHostId) {
+      if (windowView.kind !== "vm" && list.length > 0 && !selectedHostId) {
         setSelectedHostId(list[0].host_id);
         if (list[0].targets.length > 0) {
           setSelectedTargetId(list[0].targets[0].id);
@@ -130,7 +432,34 @@ export default function App() {
     } catch {
       // ignore in pure web preview
     }
-  }, [selectedHostId]);
+  }, [selectedHostId, windowView.kind]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || windowView.kind !== "main") return;
+    const onFocus = () => {
+      void refreshHosts();
+      void remoteApi
+        .getPrivateCloudConfig()
+        .then((pc) => {
+          setPrivateCloud(pc);
+          if (pc.enabled) {
+            void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+          }
+        })
+        .catch(() => {});
+      void remoteApi
+        .getAccountSession()
+        .then((sess) => {
+          setAccount(sess);
+          if (sess.signed_in && sess.cloud_url) {
+            void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [refreshHosts]);
 
   const handleScanLan = useCallback(async () => {
     setScanning(true);
@@ -144,24 +473,96 @@ export default function App() {
     }
   }, [showToast]);
 
+  const startTargetDirect = useCallback(
+    (hostId: string, target: RemoteTargetSummary) => {
+      showToast(t("hosts.autoStartingToast", { name: target.name }));
+      void remoteApi
+        .controlRemoteTarget(hostId, target.id, "start")
+        .then(refreshHosts)
+        .catch((e) => showToast(String(e)));
+    },
+    [refreshHosts, showToast, t]
+  );
+
+  const startTargetIfNeeded = useCallback(
+    (host: ConnectedHostView, target: RemoteTargetSummary) => {
+      if (
+        (target.status !== "stopped" && target.status !== "failed") ||
+        !target.capabilities.android?.supports_vm_lifecycle
+      ) {
+        return;
+      }
+      const runningOthers = host.targets.filter(
+        (tg) =>
+          tg.id !== target.id &&
+          tg.capabilities.android?.supports_vm_lifecycle &&
+          (tg.status === "running" || tg.status === "starting" || tg.status === "online")
+      );
+      if (runningOthers.length > 0) {
+        setVmSwitchPrompt({ host, target, runningOthers });
+        return;
+      }
+      startTargetDirect(host.host_id, target);
+    },
+    [startTargetDirect]
+  );
+
+  const addWallTarget = useCallback((hostId: string, targetId: string) => {
+    const key = `${hostId}::${targetId}`;
+    setWallTargetKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
+  }, []);
+
+  const removeWallTarget = useCallback((hostId: string, targetId: string) => {
+    const key = `${hostId}::${targetId}`;
+    setWallTargetKeys((prev) => prev.filter((k) => k !== key));
+  }, []);
+
+  const activateConnectedHost = useCallback(
+    async (
+      view: ConnectedHostView,
+      preferredTargetId?: string,
+      dest: "window" | "wall" | "transfer" | "none" = "none"
+    ) => {
+      await refreshHosts();
+      setSelectedHostId(view.host_id);
+      if (view.targets.length > 0) {
+        const chosen =
+          (preferredTargetId
+            ? view.targets.find((tg) => tg.id === preferredTargetId)
+            : undefined) ??
+          view.targets.find((tg) => tg.status === "running" || tg.status === "online") ??
+          view.targets[0];
+        setSelectedTargetId(chosen.id);
+        if (dest === "window") {
+          if (isMobileClient()) {
+            addWallTarget(view.host_id, chosen.id);
+            setActiveSection("stage");
+          } else {
+            await remoteApi
+              .openVmRemoteWindow(view.host_id, chosen.id, chosen.name)
+              .catch(() => {
+                addWallTarget(view.host_id, chosen.id);
+                setActiveSection("stage");
+              });
+          }
+        } else if (dest === "wall") {
+          addWallTarget(view.host_id, chosen.id);
+          setActiveSection("stage");
+        } else if (dest === "transfer") {
+          setActiveSection("transfer");
+        }
+      }
+    },
+    [addWallTarget, refreshHosts]
+  );
+
   const handleConnect = useCallback(
     async (addr: string, pin?: string | null) => {
       if (!addr.trim()) return;
       setConnecting(true);
       try {
         const view = await remoteApi.connectRemoteHost(addr.trim(), pin ?? null, true);
-        await refreshHosts();
-        setSelectedHostId(view.host_id);
-        if (view.targets.length > 0) {
-          setSelectedTargetId(view.targets[0].id);
-          const firstRunning = view.targets.find(
-            (tg) => tg.status === "running" || tg.status === "online"
-          );
-          if (firstRunning) {
-            setSelectedTargetId(firstRunning.id);
-            await remoteApi.subscribeRemoteStream(view.host_id, firstRunning.id, 90);
-          }
-        }
+        await activateConnectedHost(view);
         const bms = await remoteApi.listSavedBookmarks();
         setBookmarks(bms);
       } catch (err) {
@@ -170,23 +571,74 @@ export default function App() {
         setConnecting(false);
       }
     },
-    [refreshHosts, showToast]
+    [activateConnectedHost, showToast]
   );
 
-  // Initial bootstrap: flavor info, account session, agent shield status, bookmarks, presets, LAN scan, pending deep links.
+  const hasTransitioningTarget = useMemo(
+    () =>
+      hosts.some((h) =>
+        h.targets.some((tg) => tg.status === "starting" || tg.status === "stopping")
+      ),
+    [hosts]
+  );
+
+  // Periodic health poll while connected (1.2s fast poll while a VM is booting so video starts ASAP).
   useEffect(() => {
+    if (hosts.length === 0) return;
+    const intervalMs = hasTransitioningTarget ? 1200 : 5000;
+    const timer = window.setInterval(() => {
+      void refreshHosts();
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [hosts.length, hasTransitioningTarget, refreshHosts]);
+
+  // Initial bootstrap: lean path for `?view=vm` & `?view=settings`, full sync for main window.
+  useEffect(() => {
+    void refreshHosts();
     void remoteApi.getBuildFlavorInfo().then(setFlavorInfo).catch(() => {});
+    if (windowView.kind === "vm") {
+      void remoteApi
+        .getAccountSession()
+        .then(setAccount)
+        .catch(() => {});
+      void remoteApi.listBuiltinKeymapPresets().then(setPresets).catch(() => {});
+      return;
+    }
+    if (windowView.kind === "settings") {
+      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+      void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
+      void remoteApi.getAccountSession().then(setAccount).catch(() => {});
+      void remoteApi.listSelfHostedRelays().then(setSelfHostedNodes).catch(() => {});
+      void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+      return;
+    }
+
     void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
     const agentPoll = window.setInterval(() => {
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
     }, 3000);
     void remoteApi
+      .getPrivateCloudConfig()
+      .then((pc) => {
+        setPrivateCloud(pc);
+        if (pc.enabled) {
+          void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+        }
+      })
+      .catch(() => {});
+    void remoteApi
       .getAccountSession()
-      .then((acc) => {
+      .then(async (acc) => {
+        if (!acc.signed_in && acc.cloud_url) {
+          try {
+            acc = await remoteApi.refreshCloudSession();
+          } catch {
+            // refresh token expired; keep signed-out prompt
+          }
+        }
         setAccount(acc);
         if (acc.signed_in && acc.cloud_url) {
-          setCloudUrlInput(acc.cloud_url);
-          void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+          void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch((e) => showToast(String(e)));
           void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
         }
       })
@@ -201,7 +653,7 @@ export default function App() {
       .then((paths) => {
         if (paths.length > 0) {
           setApkPathInput(paths[0]);
-          setDrawerTab("apk");
+          setActiveSection("transfer");
           void remoteApi.inspectLocalPackage(paths[0]).then(setApkPreview).catch(() => {});
         }
       })
@@ -224,7 +676,7 @@ export default function App() {
     void listen<string>("remote-package-opened", (ev) => {
       if (ev.payload) {
         setApkPathInput(ev.payload);
-        setDrawerTab("apk");
+        setActiveSection("transfer");
         void remoteApi.inspectLocalPackage(ev.payload).then(setApkPreview).catch(() => {});
       }
     }).then((fn) => {
@@ -236,7 +688,118 @@ export default function App() {
       unlistenUri?.();
       unlistenPkg?.();
     };
-  }, [handleScanLan]);
+  }, [handleScanLan, refreshHosts, windowView.kind]);
+
+  // Periodically sync Cloud Device Mesh OR zero-login Private Cloud peers so newly online Macs & phones appear automatically.
+  useEffect(() => {
+    if (windowView.kind !== "main") return;
+    const useOfficialCloud = Boolean(account?.signed_in && account?.cloud_url);
+    const usePrivateCloud = !useOfficialCloud && Boolean(privateCloud?.enabled);
+    if (!useOfficialCloud && !usePrivateCloud) return;
+    const syncCloud = () => {
+      if (useOfficialCloud) {
+        void remoteApi.getAccountSession().then(setAccount).catch(() => {});
+        void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+      } else {
+        void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
+        void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+      }
+    };
+    const warmup = window.setTimeout(syncCloud, 120);
+    const timer = window.setInterval(syncCloud, 5000);
+    return () => {
+      window.clearTimeout(warmup);
+      window.clearInterval(timer);
+    };
+  }, [account?.signed_in, account?.cloud_url, privateCloud?.enabled]);
+
+  // Silently auto-connect online PIN-free Cloud or Private Cloud nodes so dashboard cards can display live 5s screen previews.
+  useEffect(() => {
+    if (!account?.signed_in && !privateCloud?.enabled) return;
+    const connectedIds = new Set(hosts.map((h) => h.host_id));
+    for (const node of cloudNodes) {
+      if (
+        !node.online ||
+        node.krp_port <= 0 ||
+        node.requires_pin ||
+        connectedIds.has(node.device_id) ||
+        manualDisconnectIdsRef.current.has(node.device_id) ||
+        autoConnectingIdsRef.current.has(node.device_id)
+      ) {
+        continue;
+      }
+      autoConnectingIdsRef.current.add(node.device_id);
+      void remoteApi
+        .smartConnectMeshNode(
+          node,
+          "",
+          selectedSelfHostedId || null,
+          selectedOfficialNodeId || null
+        )
+        .then(() => refreshHosts())
+        .catch(() => {
+          // keep cloud node connectable manually if relay/direct attempt transiently fails
+        })
+        .finally(() => {
+          autoConnectingIdsRef.current.delete(node.device_id);
+        });
+    }
+  }, [
+    account?.signed_in,
+    privateCloud?.enabled,
+    cloudNodes,
+    hosts,
+    selectedSelfHostedId,
+    selectedOfficialNodeId,
+    refreshHosts,
+  ]);
+
+  const liveTargetSignature = useMemo(
+    () =>
+      hosts
+        .flatMap((h) =>
+          h.targets
+            .filter((tg) => tg.status === "running" || tg.status === "online")
+            .map((tg) => `${h.host_id}::${tg.id}`)
+        )
+        .join("|"),
+    [hosts]
+  );
+
+  // Refresh live screen thumbnails on Device Dashboard cards at least every 5 seconds.
+  useEffect(() => {
+    if (activeSection !== "devices" || !liveTargetSignature) return;
+    let cancelled = false;
+    const pairs = liveTargetSignature.split("|").map((pair) => {
+      const idx = pair.indexOf("::");
+      return [pair.slice(0, idx), pair.slice(idx + 2)] as const;
+    });
+
+    const captureAll = async () => {
+      await Promise.allSettled(
+        pairs.map(async ([hostId, targetId]) => {
+          if (cancelled) return;
+          try {
+            const dataUrl = await remoteApi.captureTargetThumbnail(hostId, targetId, 384);
+            if (!cancelled && dataUrl) {
+              setThumbnails((prev) => ({ ...prev, [`${hostId}:${targetId}`]: dataUrl }));
+            }
+          } catch {
+            // keep last good thumbnail or fallback state
+          }
+        })
+      );
+    };
+
+    void captureAll();
+    const timer = window.setInterval(() => {
+      void captureAll();
+    }, 5000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeSection, liveTargetSignature]);
 
   // Execute standalone cold-boot pipeline when launched from a desktop shortcut icon.
   useEffect(() => {
@@ -263,15 +826,51 @@ export default function App() {
     };
   }, [standaloneReq, refreshHosts, showToast]);
 
-  const activeHost = useMemo(
+  const selectedHostObj = useMemo(
     () => hosts.find((h) => h.host_id === selectedHostId) ?? null,
     [hosts, selectedHostId]
   );
 
-  const activeTarget: RemoteTargetSummary | null = useMemo(
-    () => activeHost?.targets.find((tg) => tg.id === selectedTargetId) ?? null,
-    [activeHost, selectedTargetId]
+  const selectedTargetObj: RemoteTargetSummary | null = useMemo(
+    () => selectedHostObj?.targets.find((tg) => tg.id === selectedTargetId) ?? null,
+    [selectedHostObj, selectedTargetId]
   );
+
+  const wallTargetKeySet = useMemo(() => new Set(wallTargetKeys), [wallTargetKeys]);
+
+  const wallEntries = useMemo(() => {
+    const out: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }> = [];
+    for (const rawKey of wallTargetKeys) {
+      const idx = rawKey.indexOf("::");
+      if (idx <= 0) continue;
+      const hostId = rawKey.slice(0, idx);
+      const targetId = rawKey.slice(idx + 2);
+      const host = hosts.find((h) => h.host_id === hostId);
+      const target = host?.targets.find((tg) => tg.id === targetId);
+      if (host && target) out.push({ host, target });
+    }
+    return out;
+  }, [hosts, wallTargetKeys]);
+
+  const stageEntry = useMemo(
+    () =>
+      wallEntries.find(
+        (e) => e.host.host_id === selectedHostId && e.target.id === selectedTargetId
+      ) ??
+      wallEntries[0] ??
+      null,
+    [wallEntries, selectedHostId, selectedTargetId]
+  );
+
+  const activeHost =
+    windowView.kind === "main" && !standaloneReq && activeSection === "stage"
+      ? stageEntry?.host ?? null
+      : selectedHostObj;
+
+  const activeTarget: RemoteTargetSummary | null =
+    windowView.kind === "main" && !standaloneReq && activeSection === "stage"
+      ? stageEntry?.target ?? null
+      : selectedTargetObj;
 
   // L3 keyboard-to-multitouch real-time dispatcher when a KeymapProfile HUD is activated.
   useEffect(() => {
@@ -295,7 +894,8 @@ export default function App() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-      if (tag === "input" || tag === "textarea" || e.repeat) return;
+      if (tag === "input" || tag === "textarea" || tag === "select" || e.repeat) return;
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
       held.add(e.code);
       if (isWasd(e.code)) {
         e.preventDefault();
@@ -330,6 +930,22 @@ export default function App() {
               ...b.action,
               pressed: false,
             });
+          } else if (b.action.kind === "rapid_tap") {
+            void remoteApi.sendRemoteDomainEvent(activeHost.host_id, activeTarget.id, {
+              kind: "tap",
+              slot: b.action.slot,
+              x_norm: b.action.x_norm,
+              y_norm: b.action.y_norm,
+              pressed: false,
+            });
+          } else if (b.action.kind === "auto_click") {
+            void remoteApi.sendRemoteDomainEvent(activeHost.host_id, activeTarget.id, {
+              kind: "tap",
+              slot: b.action.slot,
+              x_norm: b.action.x_norm,
+              y_norm: b.action.y_norm,
+              pressed: false,
+            });
           } else if (b.action.kind === "aimed_skill") {
             void remoteApi.sendRemoteDomainEvent(activeHost.host_id, activeTarget.id, {
               ...b.action,
@@ -349,10 +965,25 @@ export default function App() {
     };
   }, [activeKeymap, activeHost, activeTarget]);
 
+  const activeIsDesktop = Boolean(
+    activeTarget &&
+      (activeTarget.capabilities.desktop ||
+        activeTarget.capabilities.node_kind === "windows_desktop" ||
+        activeTarget.capabilities.node_kind === "mac_os_desktop" ||
+        activeTarget.capabilities.node_kind === "linux_desktop")
+  );
+
   // General HID keyboard dispatch when viewing a remote screen without an active game keymap HUD.
+  // For Windows/macOS desktop targets, forward full USB HID Page 0x07 keyboard + modifier state.
   useEffect(() => {
     if (activeKeymap || !activeHost || !activeTarget) return;
-    const HID_MAP: Record<string, number> = {
+    const stageVisible =
+      windowView.kind === "vm" ||
+      Boolean(standaloneReq) ||
+      (windowView.kind === "main" && activeSection === "stage");
+    if (!stageVisible) return;
+
+    const ANDROID_HID_MAP: Record<string, number> = {
       Enter: 0x28,
       Escape: 0x29,
       Backspace: 0x2a,
@@ -363,120 +994,996 @@ export default function App() {
       ArrowDown: 0x51,
       ArrowUp: 0x52,
     };
+    const fullHidKeyboard =
+      activeIsDesktop || activeTarget.capabilities.node_kind === "kuku_vm_instance";
+    const releaseAllHeldKeys = () => {
+      if (heldHidUsagesRef.current.size === 0) return;
+      for (const u of heldHidUsagesRef.current) {
+        void remoteApi.sendRemoteHidKey(activeHost.host_id, u, false, 0);
+      }
+      heldHidUsagesRef.current.clear();
+      if (stickyModifiersRef.current !== 0) {
+        stickyModifiersRef.current = 0;
+        setStickyModifiers(0);
+      }
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") return;
-      const usage = HID_MAP[e.code];
-      if (usage !== undefined) {
+      const rawUsage = fullHidKeyboard ? codeToHidUsage(e.code) : ANDROID_HID_MAP[e.code];
+      if (rawUsage !== undefined) {
         e.preventDefault();
-        void remoteApi.sendRemoteHidKey(activeHost.host_id, usage, true);
+        const rawMods = activeIsDesktop
+          ? keyboardEventModifiersMask(e) | stickyModifiersRef.current
+          : 0;
+        const adapted = activeIsDesktop
+          ? adaptHidForTargetDesktop(
+              rawUsage,
+              rawMods,
+              activeTarget.capabilities.node_kind,
+              smartMacWinMap
+            )
+          : { usage: rawUsage, modifiers: rawMods };
+        heldHidUsagesRef.current.add(adapted.usage);
+        void remoteApi.sendRemoteHidKey(activeHost.host_id, adapted.usage, true, adapted.modifiers);
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
       if (tag === "input" || tag === "textarea" || tag === "select") return;
-      const usage = HID_MAP[e.code];
-      if (usage !== undefined) {
-        void remoteApi.sendRemoteHidKey(activeHost.host_id, usage, false);
+      const rawUsage = fullHidKeyboard ? codeToHidUsage(e.code) : ANDROID_HID_MAP[e.code];
+      if (rawUsage !== undefined) {
+        const rawMods = activeIsDesktop
+          ? keyboardEventModifiersMask(e) | stickyModifiersRef.current
+          : 0;
+        const adapted = activeIsDesktop
+          ? adaptHidForTargetDesktop(
+              rawUsage,
+              rawMods,
+              activeTarget.capabilities.node_kind,
+              smartMacWinMap
+            )
+          : { usage: rawUsage, modifiers: rawMods };
+        heldHidUsagesRef.current.delete(adapted.usage);
+        void remoteApi.sendRemoteHidKey(activeHost.host_id, adapted.usage, false, adapted.modifiers);
+        if (stickyModifiersRef.current !== 0 && adapted.usage < 0xe0) {
+          stickyModifiersRef.current = 0;
+          setStickyModifiers(0);
+        }
       }
+    };
+    const onVisibility = () => {
+      if (document.hidden) releaseAllHeldKeys();
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", releaseAllHeldKeys);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      releaseAllHeldKeys();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", releaseAllHeldKeys);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [activeKeymap, activeHost, activeTarget]);
+  }, [activeKeymap, activeHost, activeTarget, activeIsDesktop, smartMacWinMap, windowView.kind, standaloneReq, activeSection]);
 
-  // Live RGBA frame pump driving `<canvas>`.
+  const activeHostId = activeHost?.host_id ?? null;
+  const activeHostConnected = activeHost?.connected ?? false;
+  const activeTargetId = activeTarget?.id ?? null;
+  const activeTargetStatus = activeTarget?.status ?? null;
+  const activeTargetRefresh = activeTarget?.refresh_rate ?? 144;
+  const streamShouldRun =
+    windowView.kind === "vm" || Boolean(standaloneReq) || (windowView.kind === "main" && activeSection === "stage");
+
+  // High-FPS WebGL GPU stream loop via localhost binary WebSocket push (with zero-stutter IPC fallback).
   useEffect(() => {
-    if (!activeHost || !activeTarget) return;
-    const activeState = activeTarget.status === "running" || activeTarget.status === "online";
+    lastSeqRef.current = 0;
+    activePointersRef.current.clear();
+    viewportRef.current = DEFAULT_VIEWPORT;
+    setViewport(DEFAULT_VIEWPORT);
+    setStreamStale(false);
+    setHasFirstFrame(false);
+    setStreamStats({ fps: 0, w: 0, h: 0 });
+    if (!streamShouldRun || !activeHostId || !activeTargetId) return;
+    const activeState = activeTargetStatus === "running" || activeTargetStatus === "online";
     if (!activeState) return;
 
     let cancelled = false;
     let rafId = 0;
+    let pollTimer = 0;
+    let ws: WebSocket | null = null;
+    let wsConnected = false;
+    let pendingBuf: ArrayBuffer | null = null;
+    let pendingVideoFrame: { frame: VideoFrame; w: number; h: number; seq: number } | null = null;
+    let drawScheduled = false;
+    let pollingBusy = false;
     let delivered = 0;
     let windowStart = performance.now();
+    let lastFrameAt = performance.now();
+    const startedAt = performance.now();
+    let renderer: CrispFrameRenderer | null = null;
+    let h264Decoder: HardwareH264StreamDecoder | null = null;
 
-    const pump = async () => {
+    const getRenderer = (): CrispFrameRenderer | null => {
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      if (!renderer) {
+        renderer = new CrispFrameRenderer(canvas);
+      }
+      return renderer;
+    };
+
+    const recordFrameDelivered = (w: number, h: number) => {
+      delivered++;
+      const now = performance.now();
+      const elapsed = now - windowStart;
+      if (elapsed >= 1000) {
+        setStreamStats({
+          fps: Math.round((delivered * 1000) / elapsed),
+          w,
+          h,
+        });
+        delivered = 0;
+        windowStart = now;
+      } else if (delivered === 1 && w > 0) {
+        setStreamStats((prev) => (prev.w === w && prev.h === h ? prev : { ...prev, w, h }));
+      }
+    };
+
+    const drawLatest = () => {
+      drawScheduled = false;
       if (cancelled) return;
-      try {
-        const buf = await remoteApi.pollRemoteFrame(activeHost.host_id, lastSeqRef.current);
-        if (!cancelled && buf && buf.byteLength >= 12) {
-          const dv = new DataView(buf);
-          const w = dv.getUint32(0, true);
-          const h = dv.getUint32(4, true);
-          const seq = dv.getUint32(8, true);
-          if (w > 0 && h > 0 && buf.byteLength >= 12 + w * h * 4) {
-            lastSeqRef.current = seq;
-            const canvas = canvasRef.current;
-            if (canvas) {
-              if (canvas.width !== w || canvas.height !== h) {
-                canvas.width = w;
-                canvas.height = h;
-              }
-              const ctx = canvas.getContext("2d");
-              if (ctx) {
-                const pixels = new Uint8ClampedArray(buf, 12, w * h * 4);
-                ctx.putImageData(new ImageData(pixels, w, h), 0, 0);
-              }
+
+      if (pendingVideoFrame) {
+        const nextVf = pendingVideoFrame;
+        pendingVideoFrame = null;
+        try {
+          lastSeqRef.current = nextVf.seq;
+          lastFrameAt = performance.now();
+          setHasFirstFrame(true);
+          setStreamStale(false);
+          const glRenderer = getRenderer();
+          if (glRenderer) {
+            glRenderer.renderVideoFrame(nextVf.frame, true);
+          }
+          recordFrameDelivered(nextVf.w, nextVf.h);
+        } finally {
+          nextVf.frame.close();
+        }
+        return;
+      }
+
+      if (!pendingBuf) return;
+      const buf = pendingBuf;
+      pendingBuf = null;
+      if (buf.byteLength < 12) return;
+      const dv = new DataView(buf);
+      const w = dv.getUint32(0, true);
+      const h = dv.getUint32(4, true);
+      const seq = dv.getUint32(8, true);
+      if (w <= 0 || h <= 0 || buf.byteLength < 12 + w * h * 4) return;
+      if (seq === lastSeqRef.current) return;
+
+      lastSeqRef.current = seq;
+      lastFrameAt = performance.now();
+      setHasFirstFrame(true);
+      setStreamStale(false);
+
+      const glRenderer = getRenderer();
+      if (glRenderer) {
+        glRenderer.render(buf, 12, w, h, true);
+      }
+      recordFrameDelivered(w, h);
+    };
+
+    const ensureH264Decoder = (support: H264CodecSupport): HardwareH264StreamDecoder => {
+      if (!h264Decoder) {
+        h264Decoder = new HardwareH264StreamDecoder(
+          support.codec,
+          (frame, w, h, seq) => {
+            if (cancelled) {
+              frame.close();
+              return;
             }
-            delivered++;
-            const now = performance.now();
-            if (now - windowStart >= 1000) {
-              setStreamStats({
-                fps: Math.round((delivered * 1000) / (now - windowStart)),
-                w,
-                h,
-              });
-              delivered = 0;
-              windowStart = now;
+            if (pendingVideoFrame) {
+              pendingVideoFrame.frame.close();
+            }
+            pendingVideoFrame = { frame, w, h, seq };
+            if (!drawScheduled) {
+              drawScheduled = true;
+              rafId = requestAnimationFrame(drawLatest);
+            }
+          },
+          () => {
+            if (!cancelled) {
+              void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
+            }
+          },
+          () => {
+            if (cancelled || h264RuntimeFailedRef.current) return;
+            h264RuntimeFailedRef.current = true;
+            void remoteApi
+              .subscribeRemoteStream(activeHostId, activeTargetId, activeTargetRefresh || 144, false)
+              .catch(() => {});
+          },
+          support.hardwareAcceleration
+        );
+      }
+      return h264Decoder;
+    };
+
+    void probeWebCodecsH264().then((support) => {
+      if (cancelled) return;
+      h264CodecRef.current = support;
+      const preferH264 = Boolean(support && !h264RuntimeFailedRef.current);
+      if (preferH264 && support) {
+        ensureH264Decoder(support);
+      }
+      void remoteApi
+        .subscribeRemoteStream(
+          activeHostId,
+          activeTargetId,
+          activeTargetRefresh || 144,
+          preferH264
+        )
+        .catch(() => {});
+    });
+
+    const enqueueBuffer = (buf: ArrayBuffer) => {
+      if (cancelled || buf.byteLength < 12) return;
+      const dv = new DataView(buf);
+      if (buf.byteLength > 20 && dv.getUint32(0, true) === LIVE_H264_PACKET_MAGIC) {
+        const h264Seq = dv.getUint32(12, true);
+        if (h264Seq > lastSeqRef.current) {
+          lastSeqRef.current = h264Seq;
+        }
+        const support = h264CodecRef.current;
+        if (support && !h264RuntimeFailedRef.current) {
+          ensureH264Decoder(support).decodePacket(buf);
+        } else {
+          h264RuntimeFailedRef.current = true;
+          void remoteApi
+            .subscribeRemoteStream(activeHostId, activeTargetId, activeTargetRefresh || 144, false)
+            .catch(() => {});
+        }
+        return;
+      }
+      pendingBuf = buf;
+      if (!drawScheduled) {
+        drawScheduled = true;
+        rafId = requestAnimationFrame(drawLatest);
+      }
+    };
+
+    const scheduleFallbackPoll = (delayMs = 8) => {
+      if (cancelled || wsConnected) return;
+      if (pollTimer) window.clearTimeout(pollTimer);
+      pollTimer = window.setTimeout(() => {
+        pollTimer = 0;
+        if (cancelled || wsConnected || pollingBusy) return;
+        pollingBusy = true;
+        remoteApi
+          .pollRemoteFrame(activeHostId, lastSeqRef.current)
+          .then((raw: unknown) => {
+            if (cancelled) return;
+            let buf: ArrayBuffer | null = null;
+            if (raw instanceof ArrayBuffer) {
+              buf = raw;
+            } else if (ArrayBuffer.isView(raw)) {
+              const view = raw as ArrayBufferView;
+              const copy = new Uint8Array(view.byteLength);
+              copy.set(new Uint8Array(view.buffer, view.byteOffset, view.byteLength));
+              buf = copy.buffer;
+            } else if (Array.isArray(raw)) {
+              buf = new Uint8Array(raw).buffer;
+            }
+            if (buf && buf.byteLength >= 12) {
+              enqueueBuffer(buf);
+              scheduleFallbackPoll(1);
+            } else {
+              scheduleFallbackPoll(8);
+            }
+          })
+          .catch(() => {
+            scheduleFallbackPoll(40);
+          })
+          .finally(() => {
+            pollingBusy = false;
+          });
+      }, delayMs);
+    };
+
+    const connectWs = async () => {
+      try {
+        const port = await remoteApi.getRemoteFrameWsPort();
+        if (cancelled || !port) {
+          scheduleFallbackPoll(0);
+          return;
+        }
+        const socket = new WebSocket(
+          `ws://127.0.0.1:${port}/?host=${encodeURIComponent(activeHostId)}`
+        );
+        socket.binaryType = "arraybuffer";
+        ws = socket;
+
+        socket.onopen = () => {
+          if (cancelled || ws !== socket) {
+            socket.close();
+            return;
+          }
+          wsConnected = true;
+          if (pollTimer) {
+            window.clearTimeout(pollTimer);
+            pollTimer = 0;
+          }
+        };
+
+        socket.onmessage = (ev) => {
+          if (ev.data instanceof ArrayBuffer) {
+            enqueueBuffer(ev.data);
+          }
+        };
+
+        socket.onerror = () => {
+          wsConnected = false;
+          scheduleFallbackPoll(8);
+        };
+
+        socket.onclose = () => {
+          if (ws === socket) {
+            wsConnected = false;
+            ws = null;
+            if (!cancelled) {
+              scheduleFallbackPoll(16);
             }
           }
-        }
+        };
       } catch {
-        // ignore transient poll errors
-      }
-      if (!cancelled) {
-        rafId = requestAnimationFrame(() => void pump());
+        scheduleFallbackPoll(0);
       }
     };
 
-    rafId = requestAnimationFrame(() => void pump());
+    void connectWs();
+    scheduleFallbackPoll(0);
+
+    const watchdog = window.setInterval(() => {
+      if (cancelled) return;
+      const now = performance.now();
+      if (!activeHostConnected) {
+        setStreamStale(true);
+        setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
+        return;
+      }
+      // Static screen that already rendered frame 1 stays sharp & ready; clear stale FPS counter quietly.
+      if (lastSeqRef.current > 0) {
+        if (now - lastFrameAt > 1500) {
+          setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
+        }
+      } else if (now - startedAt > 4500) {
+        setStreamStale(true);
+      }
+    }, 1000);
+
     return () => {
       cancelled = true;
-      cancelAnimationFrame(rafId);
+      window.clearInterval(watchdog);
+      if (pollTimer) window.clearTimeout(pollTimer);
+      if (rafId) cancelAnimationFrame(rafId);
+      if (ws) {
+        ws.onclose = null;
+        ws.onerror = null;
+        ws.onmessage = null;
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (pendingVideoFrame) {
+        pendingVideoFrame.frame.close();
+        pendingVideoFrame = null;
+      }
+      h264Decoder?.dispose();
+      h264Decoder = null;
+      renderer?.dispose();
     };
-  }, [activeHost, activeTarget]);
+  }, [
+    streamShouldRun,
+    activeHostId,
+    activeHostConnected,
+    activeTargetId,
+    activeTargetStatus,
+    activeTargetRefresh,
+    streamReconnectNonce,
+  ]);
 
-  const dispatchCanvasPointer = useCallback(
-    (clientX: number, clientY: number, pressed: boolean, trackingId: number) => {
+  const handleCanvasPointer = useCallback(
+    (
+      phase: "down" | "move" | "up",
+      e: React.PointerEvent<HTMLCanvasElement>
+    ) => {
       const canvas = canvasRef.current;
       if (!canvas || !activeHost || !activeTarget) return;
       const rect = canvas.getBoundingClientRect();
       if (rect.width <= 0 || rect.height <= 0) return;
-      const nx = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-      const ny = Math.min(1, Math.max(0, (clientY - rect.top) / rect.height));
+
+      const nx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+      const ny = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+
+      if (activeIsDesktop) {
+        const stageEl = stageBoxRef.current ?? canvas;
+        const stageRect = stageEl.getBoundingClientRect();
+        const setVp = (next: ViewportTransform) => {
+          const clamped = clampViewport(next);
+          viewportRef.current = clamped;
+          setViewport(clamped);
+        };
+        const updateVirtualCursor = (x: number, y: number, visible: boolean, dragging: boolean) => {
+          const clampedX = Math.min(1, Math.max(0, x));
+          const clampedY = Math.min(1, Math.max(0, y));
+          virtualCursorRef.current = { x: clampedX, y: clampedY, visible, dragging };
+          lastDesktopPosRef.current = {
+            x: Math.round(clampedX * 65535),
+            y: Math.round(clampedY * 65535),
+          };
+          setVirtualCursor({ x: clampedX, y: clampedY, visible, dragging });
+        };
+
+        // ---- UU-Remote Mobile/Tablet Touch Control (Trackpad + Direct Touch + Pinch Zoom) ----
+        if (e.pointerType === "touch") {
+          const g = touchGestureRef.current;
+          const clearLongPress = () => {
+            if (g.longPressTimer) {
+              window.clearTimeout(g.longPressTimer);
+              g.longPressTimer = 0;
+            }
+          };
+
+          if (phase === "down") {
+            e.currentTarget.setPointerCapture?.(e.pointerId);
+            g.pointers.set(e.pointerId, {
+              x: e.clientX,
+              y: e.clientY,
+              startX: e.clientX,
+              startY: e.clientY,
+              downAt: performance.now(),
+            });
+
+            if (g.pointers.size === 2) {
+              clearLongPress();
+              if (g.doubleTapDragging) {
+                g.doubleTapDragging = false;
+                const vc = virtualCursorRef.current;
+                updateVirtualCursor(vc.x, vc.y, desktopTouchMode === "trackpad", false);
+                void remoteApi.sendRemotePointer(
+                  activeHost.host_id,
+                  false,
+                  0,
+                  Math.round(vc.x * 65535),
+                  Math.round(vc.y * 65535)
+                );
+              }
+              if (g.directDownActive) {
+                g.directDownActive = false;
+                void remoteApi.sendRemotePointer(
+                  activeHost.host_id,
+                  false,
+                  0,
+                  lastDesktopPosRef.current.x,
+                  lastDesktopPosRef.current.y
+                );
+              }
+              const pts = Array.from(g.pointers.values());
+              g.twoFingerActive = true;
+              g.twoFingerDownAt = performance.now();
+              g.twoFingerMoved = 0;
+              g.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+              g.pinchStartZoom = viewportRef.current.zoom;
+              g.prevMidX = (pts[0].x + pts[1].x) / 2;
+              g.prevMidY = (pts[0].y + pts[1].y) / 2;
+              return;
+            }
+
+            if (g.pointers.size === 1) {
+              g.moved = false;
+              g.longPressed = false;
+              g.twoFingerActive = false;
+
+              if (desktopTouchMode === "trackpad") {
+                const vc = virtualCursorRef.current;
+                const now = performance.now();
+                if (now - g.lastTapAt < 300) {
+                  // UU-Remote double-tap-and-drag: immediately press Left Mouse for smooth window drag/text selection!
+                  g.doubleTapDragging = true;
+                  g.lastTapAt = 0;
+                  updateVirtualCursor(vc.x, vc.y, true, true);
+                  void remoteApi.sendRemotePointer(
+                    activeHost.host_id,
+                    false,
+                    1,
+                    Math.round(vc.x * 65535),
+                    Math.round(vc.y * 65535)
+                  );
+                } else {
+                  updateVirtualCursor(vc.x, vc.y, true, false);
+                  clearLongPress();
+                  g.longPressTimer = window.setTimeout(() => {
+                    g.longPressTimer = 0;
+                    if (!g.moved && g.pointers.size === 1 && !g.twoFingerActive) {
+                      g.longPressed = true;
+                      navigator.vibrate?.(18);
+                      const cur = virtualCursorRef.current;
+                      const px = Math.round(cur.x * 65535);
+                      const py = Math.round(cur.y * 65535);
+                      void remoteApi.sendRemotePointer(activeHost.host_id, false, 2, px, py).then(() => {
+                        void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
+                      });
+                    }
+                  }, 420);
+                }
+              } else {
+                // Direct Touch mode: exact zoom-inverted touch position
+                const { nx: rx, ny: ry } = clientToRemoteNorm(
+                  e.clientX,
+                  e.clientY,
+                  stageRect,
+                  viewportRef.current
+                );
+                const px = Math.round(rx * 65535);
+                const py = Math.round(ry * 65535);
+                lastDesktopPosRef.current = { x: px, y: py };
+                if (virtualCursorRef.current.visible) {
+                  updateVirtualCursor(rx, ry, false, false);
+                }
+                g.directDownActive = true;
+                void remoteApi.sendRemotePointer(activeHost.host_id, false, 1, px, py);
+                clearLongPress();
+                g.longPressTimer = window.setTimeout(() => {
+                  g.longPressTimer = 0;
+                  if (!g.moved && g.pointers.size === 1 && !g.twoFingerActive) {
+                    g.longPressed = true;
+                    g.directDownActive = false;
+                    navigator.vibrate?.(18);
+                    void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py).then(() =>
+                      remoteApi.sendRemotePointer(activeHost.host_id, false, 2, px, py)
+                    ).then(() =>
+                      remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py)
+                    );
+                  }
+                }, 420);
+              }
+            }
+            return;
+          }
+
+          if (phase === "move") {
+            const p = g.pointers.get(e.pointerId);
+            if (!p) return;
+            const dxPx = e.clientX - p.x;
+            const dyPx = e.clientY - p.y;
+            p.x = e.clientX;
+            p.y = e.clientY;
+
+            if (g.pointers.size >= 2) {
+              const pts = Array.from(g.pointers.values());
+              const curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+              const midX = (pts[0].x + pts[1].x) / 2;
+              const midY = (pts[0].y + pts[1].y) / 2;
+              const midDx = midX - g.prevMidX;
+              const midDy = midY - g.prevMidY;
+              g.prevMidX = midX;
+              g.prevMidY = midY;
+              g.twoFingerMoved += Math.hypot(midDx, midDy);
+
+              const distDelta = Math.abs(curDist - g.pinchStartDist);
+              if (g.pinchStartDist > 24 && distDelta > 14) {
+                const nextZoom = g.pinchStartZoom * (curDist / g.pinchStartDist);
+                setVp({
+                  zoom: nextZoom,
+                  panX: viewportRef.current.panX,
+                  panY: viewportRef.current.panY,
+                });
+              } else if (desktopTouchMode === "trackpad") {
+                if (Math.abs(midDx) > 0.4 || Math.abs(midDy) > 0.4) {
+                  void remoteApi.sendRemoteWheel(activeHost.host_id, false, midDx * 1.45, midDy * 1.45);
+                }
+              } else if (viewportRef.current.zoom > 1.01) {
+                setVp({
+                  zoom: viewportRef.current.zoom,
+                  panX: viewportRef.current.panX + midDx / Math.max(1, stageRect.width * viewportRef.current.zoom),
+                  panY: viewportRef.current.panY + midDy / Math.max(1, stageRect.height * viewportRef.current.zoom),
+                });
+              }
+              return;
+            }
+
+            if (g.twoFingerActive || g.longPressed) return;
+            if (Math.hypot(e.clientX - p.startX, e.clientY - p.startY) > 8) {
+              g.moved = true;
+              clearLongPress();
+            }
+
+            if (desktopTouchMode === "trackpad") {
+              const { dnx, dny } = computeTrackpadDelta(
+                dxPx,
+                dyPx,
+                stageRect.width,
+                stageRect.height,
+                viewportRef.current.zoom
+              );
+              const nextX = Math.min(1, Math.max(0, virtualCursorRef.current.x + dnx));
+              const nextY = Math.min(1, Math.max(0, virtualCursorRef.current.y + dny));
+              updateVirtualCursor(nextX, nextY, true, g.doubleTapDragging);
+              const panned = autoPanForCursor(nextX, nextY, viewportRef.current);
+              if (panned !== viewportRef.current) setVp(panned);
+              void remoteApi.sendRemotePointer(
+                activeHost.host_id,
+                false,
+                g.doubleTapDragging ? 1 : 0,
+                Math.round(nextX * 65535),
+                Math.round(nextY * 65535)
+              );
+            } else if (g.directDownActive) {
+              const { nx: rx, ny: ry } = clientToRemoteNorm(
+                e.clientX,
+                e.clientY,
+                stageRect,
+                viewportRef.current
+              );
+              const px = Math.round(rx * 65535);
+              const py = Math.round(ry * 65535);
+              lastDesktopPosRef.current = { x: px, y: py };
+              void remoteApi.sendRemotePointer(activeHost.host_id, false, 1, px, py);
+            }
+            return;
+          }
+
+          // phase === "up"
+          clearLongPress();
+          const upPtr = g.pointers.get(e.pointerId);
+          g.pointers.delete(e.pointerId);
+
+          if (g.twoFingerActive) {
+            if (g.pointers.size === 0) {
+              if (
+                desktopTouchMode === "trackpad" &&
+                g.twoFingerMoved < 16 &&
+                performance.now() - g.twoFingerDownAt < 280
+              ) {
+                // 2-finger tap = instant Right Click!
+                const cur = virtualCursorRef.current;
+                const px = Math.round(cur.x * 65535);
+                const py = Math.round(cur.y * 65535);
+                void remoteApi.sendRemotePointer(activeHost.host_id, false, 2, px, py).then(() => {
+                  void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
+                });
+              }
+              g.twoFingerActive = false;
+            }
+            return;
+          }
+
+          if (desktopTouchMode === "trackpad") {
+            const cur = virtualCursorRef.current;
+            const px = Math.round(cur.x * 65535);
+            const py = Math.round(cur.y * 65535);
+            if (g.doubleTapDragging) {
+              g.doubleTapDragging = false;
+              updateVirtualCursor(cur.x, cur.y, true, false);
+              void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
+            } else if (
+              !g.moved &&
+              !g.longPressed &&
+              upPtr &&
+              performance.now() - upPtr.downAt < 280
+            ) {
+              g.lastTapAt = performance.now();
+              void remoteApi.sendRemotePointer(activeHost.host_id, false, 1, px, py).then(() => {
+                void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
+              });
+            }
+          } else if (g.directDownActive) {
+            g.directDownActive = false;
+            const { nx: rx, ny: ry } = clientToRemoteNorm(
+              e.clientX,
+              e.clientY,
+              stageRect,
+              viewportRef.current
+            );
+            const px = Math.round(rx * 65535);
+            const py = Math.round(ry * 65535);
+            lastDesktopPosRef.current = { x: px, y: py };
+            void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
+          }
+          return;
+        }
+
+        // ---- Desktop Native Mouse / Trackpad Control (Zero-Lag, rAF-Coalesced Hover, Side Buttons) ----
+        if (virtualCursorRef.current.visible) {
+          updateVirtualCursor(virtualCursorRef.current.x, virtualCursorRef.current.y, false, false);
+        }
+        const mouseButtonMask = (ev: React.PointerEvent<HTMLCanvasElement>, isDown: boolean) => {
+          const live = ev.buttons & 0x1f;
+          if (live !== 0 || !isDown) return live;
+          if (ev.button === 2) return 0x02;
+          if (ev.button === 1) return 0x04;
+          if (ev.button === 3) return 0x08;
+          if (ev.button === 4) return 0x10;
+          return 0x01;
+        };
+
+        if (relativeMouseLocked) {
+          const buttons = mouseButtonMask(e, phase === "down");
+          const dx = Math.round(e.movementX || 0);
+          const dy = Math.round(e.movementY || 0);
+          if (phase !== "move" || dx !== 0 || dy !== 0) {
+            void remoteApi.sendRemotePointer(activeHost.host_id, true, buttons, dx, dy);
+          }
+          return;
+        }
+
+        const { nx: rx, ny: ry } = clientToRemoteNorm(
+          e.clientX,
+          e.clientY,
+          stageRect,
+          viewportRef.current
+        );
+        const px = Math.round(rx * 65535);
+        const py = Math.round(ry * 65535);
+        lastDesktopPosRef.current = { x: px, y: py };
+
+        if (phase === "down") {
+          e.currentTarget.setPointerCapture?.(e.pointerId);
+          pendingMouseHoverRef.current = null;
+          const buttons = mouseButtonMask(e, true);
+          void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, px, py);
+        } else if (phase === "move") {
+          const buttons = e.buttons & 0x1f;
+          if (buttons === 0) {
+            // Coalesce free hover at native display refresh rate (60/120/144Hz) for zero stutter!
+            pendingMouseHoverRef.current = { hostId: activeHost.host_id, px, py };
+            if (!mouseHoverRafRef.current) {
+              mouseHoverRafRef.current = requestAnimationFrame(() => {
+                mouseHoverRafRef.current = 0;
+                const pending = pendingMouseHoverRef.current;
+                if (pending) {
+                  pendingMouseHoverRef.current = null;
+                  void remoteApi.sendRemotePointer(pending.hostId, false, 0, pending.px, pending.py);
+                }
+              });
+            }
+          } else {
+            pendingMouseHoverRef.current = null;
+            void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, px, py);
+          }
+        } else {
+          pendingMouseHoverRef.current = null;
+          const buttons = e.buttons & 0x1f;
+          void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, px, py);
+        }
+        return;
+      }
+
       const [tw, th] = activeTarget.resolution;
       const x = Math.round(nx * Math.max(1, tw - 1));
       const y = Math.round(ny * Math.max(1, th - 1));
-      void remoteApi.sendRemoteMultitouch(
-        activeHost.host_id,
-        [
-          {
-            slot: 0,
-            tracking_id: trackingId,
-            x,
-            y,
-            pressure: pressed ? 1000 : 0,
-          },
-        ],
-        false
-      );
+
+      const map = activePointersRef.current;
+      if (phase === "down") {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        let slot = 0;
+        const used = new Set(Array.from(map.values()).map((p) => p.slot));
+        while (used.has(slot) && slot < 10) slot++;
+        if (slot >= 10) return;
+        const trackingId = nextTrackingIdRef.current++;
+        map.set(e.pointerId, { slot, trackingId, x, y });
+      } else if (phase === "move") {
+        const entry = map.get(e.pointerId);
+        if (!entry) return;
+        entry.x = x;
+        entry.y = y;
+      }
+
+      const slots = Array.from(map.entries()).map(([pid, p]) => {
+        const lifting = phase === "up" && pid === e.pointerId;
+        return {
+          slot: p.slot,
+          tracking_id: lifting ? -1 : p.trackingId,
+          x: lifting ? x : p.x,
+          y: lifting ? y : p.y,
+          pressure: lifting ? 0 : 1000,
+        };
+      });
+
+      if (phase === "up") {
+        map.delete(e.pointerId);
+      }
+      if (slots.length > 0) {
+        void remoteApi.sendRemoteMultitouch(activeHost.host_id, slots, false);
+      }
     },
-    [activeHost, activeTarget]
+    [activeHost, activeTarget, activeIsDesktop, relativeMouseLocked, desktopTouchMode]
   );
+
+  // Track Pointer Lock state (Esc automatically releases pointer lock on desktop browsers/webviews).
+  useEffect(() => {
+    const onLockChange = () => {
+      setRelativeMouseLocked(document.pointerLockElement === canvasRef.current && canvasRef.current != null);
+    };
+    document.addEventListener("pointerlockchange", onLockChange);
+    return () => document.removeEventListener("pointerlockchange", onLockChange);
+  }, []);
+
+  // Poll synced remote cursor shape (`OP_CURSOR_SHAPE_SYNC`) and pushed auto-clipboard updates.
+  useEffect(() => {
+    if (!streamShouldRun || !activeHostId || !activeHostConnected) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      if (cancelled) return;
+      void remoteApi
+        .pollRemoteLiveMeta(activeHostId, lastPushedClipSeqRef.current)
+        .then((meta) => {
+          if (cancelled) return;
+          if (activeIsDesktop) {
+            const nextCss = meta.cursor_visible ? meta.cursor_css : "none";
+            setRemoteCursorCss((prev) => (prev === nextCss ? prev : nextCss));
+          }
+          if (
+            autoClipboard &&
+            meta.clipboard_text &&
+            meta.clipboard_seq > lastPushedClipSeqRef.current
+          ) {
+            lastPushedClipSeqRef.current = meta.clipboard_seq;
+            setQuickTextInput(meta.clipboard_text);
+            void navigator.clipboard?.writeText(meta.clipboard_text).catch(() => {});
+            showToast(t("stage.autoClipSyncedToast"));
+          }
+        })
+        .catch(() => {});
+    }, 220);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [streamShouldRun, activeHostId, activeHostConnected, activeIsDesktop, autoClipboard, showToast, t]);
+
+  // Native HTML5 Gamepad -> KRP `OP_INPUT_GAMEPAD` (0% CPU when no physical controller is attached).
+  useEffect(() => {
+    const checkPads = () => {
+      const pads = navigator.getGamepads ? Array.from(navigator.getGamepads()).filter(Boolean) : [];
+      setGamepadConnected(pads.length > 0);
+    };
+    checkPads();
+    window.addEventListener("gamepadconnected", checkPads);
+    window.addEventListener("gamepaddisconnected", checkPads);
+    return () => {
+      window.removeEventListener("gamepadconnected", checkPads);
+      window.removeEventListener("gamepaddisconnected", checkPads);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!gamepadConnected || !streamShouldRun || !activeHostId || !activeHostConnected) return;
+    let cancelled = false;
+    let rafId = 0;
+    let lastSig = "";
+    const quantAxis = (v: number) => Math.max(-32767, Math.min(32767, Math.round((Math.abs(v) < 0.08 ? 0 : v) * 32767)));
+    const tick = () => {
+      if (cancelled) return;
+      const pad = navigator.getGamepads?.().find((g): g is Gamepad => g != null && g.connected);
+      if (pad) {
+        let btns = 0;
+        const limit = Math.min(pad.buttons.length, 32);
+        for (let i = 0; i < limit; i++) {
+          if (pad.buttons[i]?.pressed) btns |= 1 << i;
+        }
+        const lx = quantAxis(pad.axes[0] ?? 0);
+        const ly = quantAxis(pad.axes[1] ?? 0);
+        const rx = quantAxis(pad.axes[2] ?? 0);
+        const ry = quantAxis(pad.axes[3] ?? 0);
+        const lt = Math.round(Math.max(0, Math.min(1, pad.buttons[6]?.value ?? 0)) * 65535);
+        const rt = Math.round(Math.max(0, Math.min(1, pad.buttons[7]?.value ?? 0)) * 65535);
+        const sig = `${btns}:${lx}:${ly}:${rx}:${ry}:${lt}:${rt}`;
+        if (sig !== lastSig) {
+          lastSig = sig;
+          void remoteApi
+            .sendRemoteGamepad(activeHostId, btns, lx, ly, rx, ry, lt, rt)
+            .catch(() => {});
+        }
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [gamepadConnected, streamShouldRun, activeHostId, activeHostConnected]);
+
+  const handleCanvasWheel = useCallback(
+    (e: React.WheelEvent<HTMLCanvasElement>) => {
+      if (!activeHost) return;
+      e.preventDefault();
+      const { lineUnits, dx, dy } = normalizeDesktopWheel(e);
+      void remoteApi.sendRemoteWheel(activeHost.host_id, lineUnits, dx, dy);
+    },
+    [activeHost]
+  );
+
+  const handleResetViewport = useCallback(() => {
+    viewportRef.current = DEFAULT_VIEWPORT;
+    setViewport(DEFAULT_VIEWPORT);
+  }, []);
+
+  const handleToggleStickyModifier = useCallback((bit: number) => {
+    const next = stickyModifiersRef.current ^ bit;
+    stickyModifiersRef.current = next;
+    setStickyModifiers(next);
+  }, []);
+
+  const handleTapVirtualHidKey = useCallback(
+    (usage: number) => {
+      if (!activeHost) return;
+      const mods = stickyModifiersRef.current;
+      void remoteApi
+        .sendRemoteHidKey(activeHost.host_id, usage, true, mods)
+        .then(() => remoteApi.sendRemoteHidKey(activeHost.host_id, usage, false, mods))
+        .catch(() => {});
+      if (mods !== 0) {
+        stickyModifiersRef.current = 0;
+        setStickyModifiers(0);
+      }
+    },
+    [activeHost]
+  );
+
+  const handleToggleRelativeMouse = useCallback(() => {
+    if (!activeIsDesktop) return;
+    if (document.pointerLockElement === canvasRef.current) {
+      document.exitPointerLock?.();
+    } else {
+      canvasRef.current?.requestPointerLock?.();
+    }
+  }, [activeIsDesktop]);
+
+  const handleChangeQualityPreset = useCallback(
+    (preset: StreamQualityPreset) => {
+      setQualityPreset(preset);
+      if (!activeHost || !activeTarget) return;
+      void remoteApi
+        .setRemoteStreamQuality(activeHost.host_id, activeTarget.id, preset)
+        .catch((err) => showToast(String(err)));
+    },
+    [activeHost, activeTarget, showToast]
+  );
+
+  const handleToggleAutoClipboard = useCallback(() => {
+    const next = !autoClipboard;
+    setAutoClipboard(next);
+    if (!activeHost) return;
+    void remoteApi
+      .setRemoteAutoClipboard(activeHost.host_id, next)
+      .catch((err) => showToast(String(err)));
+  }, [activeHost, autoClipboard, showToast]);
+
+  const handleSendKeyCombo = useCallback(
+    (combo: string) => {
+      if (!activeHost || !activeTarget) return;
+      void remoteApi
+        .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, combo)
+        .catch((err) => showToast(String(err)));
+    },
+    [activeHost, activeTarget, showToast]
+  );
+
+  const handleDesktopRightClick = useCallback(() => {
+    if (!activeHost || !activeIsDesktop) return;
+    const { x, y } = lastDesktopPosRef.current;
+    void remoteApi.sendRemotePointer(activeHost.host_id, false, 2, x, y).then(() => {
+      void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, x, y);
+    });
+  }, [activeHost, activeIsDesktop]);
 
   const handleLoadApps = useCallback(async () => {
     if (!activeHost || !activeTarget) return;
@@ -586,8 +2093,877 @@ export default function App() {
     }
   }, [activeHost, activeTarget, apkPathInput, showToast, t]);
 
+  const handleSendGenericFile = useCallback(async () => {
+    if (!activeHost || !activeTarget || !genericFilePath.trim()) return;
+    setSendingFile(true);
+    try {
+      const outcome = await remoteApi.pushLocalFileToRemote(
+        activeHost.host_id,
+        activeTarget.id,
+        genericFilePath.trim()
+      );
+      showToast(t("drawer.fileSentToast", { detail: outcome.detail }));
+    } catch (err) {
+      showToast(String(err));
+    } finally {
+      setSendingFile(false);
+    }
+  }, [activeHost, activeTarget, genericFilePath, showToast, t]);
+
   const policy = activeHost?.policy ?? account?.policy ?? flavorInfo?.policy;
-  const isPhysicalPhone = activeTarget?.capabilities.node_kind === "android_device";
+  const displayVersion = flavorInfo?.app_version ?? "0.1.0.0000";
+
+  const handleSubmitAccount = async () => {
+    if (authMode === "private") {
+      await handleSavePrivateCloud();
+      return;
+    }
+    setAuthBusy(true);
+    try {
+      const sess = await remoteApi.signInPioneerAccount(
+        emailInput,
+        passwordInput,
+        authMode === "register" ? displayNameInput : null,
+        authMode,
+        null
+      );
+      setAccount(sess);
+      manualDisconnectIdsRef.current.clear();
+      setAccountModalOpen(false);
+      setSelfAccountAck(false);
+      setPasswordInput("");
+      if (sess.cloud_url) {
+        void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+        void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+      }
+      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleSavePrivateCloud = async () => {
+    if (!privateNodeInput.trim()) return;
+    setPrivateBusy(true);
+    try {
+      const pc = await remoteApi.setPrivateCloudConfig(privateNodeInput.trim(), privateKeyInput);
+      setPrivateCloud(pc);
+      setPrivateNodeInput("");
+      setPrivateKeyInput("");
+      setAccountModalOpen(false);
+      manualDisconnectIdsRef.current.clear();
+      const peers = await remoteApi.listPrivateCloudPeers().catch(() => []);
+      setCloudNodes(peers);
+      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+      showToast(t("hosts.privateCloudSavedToast"));
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      setPrivateBusy(false);
+    }
+  };
+
+  const handleClearPrivateCloud = async () => {
+    setPrivateBusy(true);
+    try {
+      const pc = await remoteApi.clearPrivateCloudConfig();
+      setPrivateCloud(pc);
+      if (!account?.signed_in) {
+        setCloudNodes([]);
+      }
+      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      setPrivateBusy(false);
+    }
+  };
+
+  const toggleGroupCollapse = (groupId: string, defaultCollapsed = false) => {
+    setCollapsedGroups((prev) => ({
+      ...prev,
+      [groupId]: !(prev[groupId] ?? defaultCollapsed),
+    }));
+  };
+
+  const openSettings = () => {
+    if (isMobileClient()) {
+      setActiveSection("settings");
+      return;
+    }
+    void remoteApi.openSettingsWindow(t("mobile.navSettings")).catch(() => {
+      setActiveSection("settings");
+    });
+  };
+
+  const handleToggleWallTarget = (host: ConnectedHostView, target: RemoteTargetSummary) => {
+    const key = `${host.host_id}::${target.id}`;
+    if (wallTargetKeySet.has(key)) {
+      removeWallTarget(host.host_id, target.id);
+    } else {
+      addWallTarget(host.host_id, target.id);
+      setSelectedHostId(host.host_id);
+      setSelectedTargetId(target.id);
+    }
+  };
+
+  const handleEnterVmControl = (hostId: string, target: RemoteTargetSummary) => {
+    setSelectedHostId(hostId);
+    setSelectedTargetId(target.id);
+    if (isMobileClient()) {
+      addWallTarget(hostId, target.id);
+      setActiveSection("stage");
+      return;
+    }
+    void remoteApi.openVmRemoteWindow(hostId, target.id, target.name).catch(() => {
+      addWallTarget(hostId, target.id);
+      setActiveSection("stage");
+    });
+  };
+
+  const handleSelectConnectedTarget = (
+    host: ConnectedHostView,
+    target: RemoteTargetSummary,
+    dest: "stage" | "transfer"
+  ) => {
+    setSelectedHostId(host.host_id);
+    setSelectedTargetId(target.id);
+    if (dest === "stage") {
+      addWallTarget(host.host_id, target.id);
+    }
+    setActiveSection(dest);
+  };
+
+  const handleConnectCloudMesh = (
+    node: MeshNodeSummary,
+    targetId?: string,
+    dest: "window" | "wall" | "transfer" | "none" = "window"
+  ) => {
+    manualDisconnectIdsRef.current.delete(node.device_id);
+    if (node.requires_pin && !pinInput.trim()) {
+      setPinPromptInput("");
+      setPinPrompt({
+        label: node.display_name,
+        meshNode: node,
+        meshTargetId: targetId,
+        meshDest: dest,
+      });
+      return;
+    }
+    setConnecting(true);
+    void remoteApi
+      .smartConnectMeshNode(
+        node,
+        pinInput,
+        selectedSelfHostedId || null,
+        selectedOfficialNodeId || null
+      )
+      .then((view) => activateConnectedHost(view, targetId, dest))
+      .catch((e) => showToast(String(e)))
+      .finally(() => setConnecting(false));
+  };
+
+  const renderStageView = (singleWindow: boolean) => (
+    <RemoteStageView
+      t={t}
+      account={account}
+      wallEntries={
+        singleWindow
+          ? activeHost && activeTarget
+            ? [{ host: activeHost, target: activeTarget }]
+            : []
+          : wallEntries
+      }
+      singleWindowMode={singleWindow}
+      activeHost={activeHost}
+      activeTarget={activeTarget}
+      streamStats={streamStats}
+      hasFirstFrame={hasFirstFrame}
+      streamStale={streamStale}
+      setStreamStale={setStreamStale}
+      activeKeymap={activeKeymap}
+      keyboardInsetPx={keyboardInsetPx}
+      quickTextInput={quickTextInput}
+      setQuickTextInput={setQuickTextInput}
+      canvasRef={canvasRef}
+      stageBoxRef={stageBoxRef}
+      onCanvasPointer={handleCanvasPointer}
+      onCanvasWheel={handleCanvasWheel}
+      onDesktopRightClick={handleDesktopRightClick}
+      qualityPreset={qualityPreset}
+      onChangeQualityPreset={handleChangeQualityPreset}
+      relativeMouseLocked={relativeMouseLocked}
+      onToggleRelativeMouse={handleToggleRelativeMouse}
+      remoteCursorCss={remoteCursorCss}
+      autoClipboard={autoClipboard}
+      onToggleAutoClipboard={handleToggleAutoClipboard}
+      onSendKeyCombo={handleSendKeyCombo}
+      gamepadConnected={gamepadConnected}
+      desktopTouchMode={desktopTouchMode}
+      onChangeDesktopTouchMode={(m) => {
+        setDesktopTouchMode(m);
+        if (m === "touch" && virtualCursorRef.current.visible) {
+          virtualCursorRef.current = { ...virtualCursorRef.current, visible: false, dragging: false };
+          setVirtualCursor(virtualCursorRef.current);
+        }
+      }}
+      viewport={viewport}
+      onResetViewport={handleResetViewport}
+      virtualCursor={virtualCursor}
+      smartMacWinMap={smartMacWinMap}
+      onToggleSmartMacWinMap={() => setSmartMacWinMap((v) => !v)}
+      stickyModifiers={stickyModifiers}
+      onToggleStickyModifier={handleToggleStickyModifier}
+      onTapVirtualHidKey={handleTapVirtualHidKey}
+      onSelectTarget={(host, target) => {
+        setSelectedHostId(host.host_id);
+        setSelectedTargetId(target.id);
+      }}
+      onRemoveFromWall={(hostId, targetId) => removeWallTarget(hostId, targetId)}
+      onStartTarget={(hostId, targetId) => {
+        const foundHost = hosts.find((h) => h.host_id === hostId);
+        const found = foundHost?.targets.find((tg) => tg.id === targetId);
+        if (foundHost && found) {
+          startTargetIfNeeded(foundHost, found);
+        } else {
+          void remoteApi
+            .controlRemoteTarget(hostId, targetId, "start")
+            .then(refreshHosts)
+            .catch((err) => showToast(String(err)));
+        }
+      }}
+      onStopTarget={(hostId, targetId) => {
+        void remoteApi
+          .controlRemoteTarget(hostId, targetId, "stop")
+          .then(refreshHosts)
+          .catch((err) => showToast(String(err)));
+      }}
+      onReconnect={() => {
+        if (!activeHost || !activeTarget) return;
+        setStreamStale(false);
+        const targetHostId = activeHost.host_id;
+        const targetId = activeTarget.id;
+        const targetFps = activeTarget.refresh_rate || 90;
+        const preferH264 = Boolean(h264CodecRef.current && !h264RuntimeFailedRef.current);
+        const matchedNode = cloudNodes.find((n) => n.device_id === targetHostId);
+        if (!activeHost.connected && matchedNode) {
+          void remoteApi
+            .smartConnectMeshNode(
+              matchedNode,
+              pinInput,
+              selectedSelfHostedId || null,
+              selectedOfficialNodeId || null
+            )
+            .then(() => refreshHosts())
+            .then(() =>
+              remoteApi.subscribeRemoteStream(targetHostId, targetId, targetFps, preferH264)
+            )
+            .then(() => setStreamReconnectNonce((n) => n + 1))
+            .catch((err) => showToast(String(err)));
+          return;
+        }
+        void remoteApi
+          .subscribeRemoteStream(targetHostId, targetId, targetFps, preferH264)
+          .then(() => setStreamReconnectNonce((n) => n + 1))
+          .catch((err) => showToast(String(err)));
+      }}
+      onSendNav={(nav) => {
+        if (activeHost) void remoteApi.sendRemoteNav(activeHost.host_id, nav);
+      }}
+      onSendText={() => {
+        if (!activeHost || !quickTextInput) return;
+        void remoteApi
+          .sendRemoteText(activeHost.host_id, quickTextInput)
+          .then(() => setQuickTextInput(""))
+          .catch((err) => showToast(String(err)));
+      }}
+      onPushClipboard={() => {
+        if (!activeHost) return;
+        const tid = selectedTargetId ?? activeHost.targets[0]?.id ?? "primary";
+        const sendText = async () => {
+          let txt = quickTextInput;
+          if (!txt && navigator.clipboard?.readText) {
+            txt = await navigator.clipboard.readText().catch(() => "");
+          }
+          if (!txt) {
+            showToast(t("stage.clipEmpty"));
+            return;
+          }
+          await remoteApi.setRemoteClipboard(activeHost.host_id, tid, txt);
+          showToast(t("stage.clipPushed"));
+        };
+        void sendText().catch((err) => showToast(String(err)));
+      }}
+      onPullClipboard={() => {
+        if (!activeHost) return;
+        const tid = selectedTargetId ?? activeHost.targets[0]?.id ?? "primary";
+        void remoteApi
+          .getRemoteClipboard(activeHost.host_id, tid)
+          .then((txt) => {
+            if (!txt) {
+              showToast(t("stage.clipEmpty"));
+              return;
+            }
+            setQuickTextInput(txt);
+            void navigator.clipboard?.writeText(txt).catch(() => {});
+            showToast(t("stage.clipPulled", { count: txt.length }));
+          })
+          .catch((err) => showToast(String(err)));
+      }}
+      onBackToDevices={() => setActiveSection("devices")}
+      onOpenAuthModal={() => {
+        setAuthMode("login");
+        setAccountModalOpen(true);
+      }}
+    />
+  );
+
+  const renderSettingsView = () => (
+    <SettingsCenterView
+      t={t}
+      account={account}
+      policy={policy}
+      flavorInfo={flavorInfo}
+      privateCloud={privateCloud}
+      privateNodeInput={privateNodeInput}
+      setPrivateNodeInput={setPrivateNodeInput}
+      privateKeyInput={privateKeyInput}
+      setPrivateKeyInput={setPrivateKeyInput}
+      privateBusy={privateBusy}
+      onSavePrivateCloud={() => void handleSavePrivateCloud()}
+      onClearPrivateCloud={() => void handleClearPrivateCloud()}
+      agentHostStatus={agentHostStatus}
+      desktopPermissions={desktopPermissions}
+      agentPinDraft={agentPinDraft}
+      setAgentPinDraft={setAgentPinDraft}
+      language={language}
+      setLanguage={setLanguage}
+      locales={locales}
+      theme={theme}
+      setTheme={setTheme}
+      officialNodes={officialNodes}
+      selectedOfficialNodeId={selectedOfficialNodeId}
+      setSelectedOfficialNodeId={setSelectedOfficialNodeId}
+      selfHostedNodes={selfHostedNodes}
+      selectedSelfHostedId={selectedSelfHostedId}
+      setSelectedSelfHostedId={setSelectedSelfHostedId}
+      onOpenAuthModal={(mode) => {
+        setAuthMode(mode);
+        setAccountModalOpen(true);
+      }}
+      onOpenAccountManage={() => {
+        setCurrentPwdInput("");
+        setNewPwdInput("");
+        setDeletePwdInput("");
+        setAccountManageOpen(true);
+      }}
+      onSignOut={() =>
+        void remoteApi.signOutAccount().then((s) => {
+          setAccount(s);
+          setCloudNodes([]);
+          setOfficialNodes([]);
+          setHosts([]);
+          setSelectedHostId(null);
+          setSelectedTargetId(null);
+          void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+        })
+      }
+      onEmergencyStopAgent={() =>
+        void remoteApi
+          .stopAllAgentSessions("user_panic_stop")
+          .then((st) => {
+            setAgentHostStatus(st);
+            showToast(t("agentShield.stoppedToast"));
+          })
+          .catch((e) => showToast(String(e)))
+      }
+      onResumeAgentHost={() =>
+        void remoteApi
+          .resumeAgentHosting()
+          .then((st) => {
+            setAgentHostStatus(st);
+            showToast(t("agentShield.resumedToast", { port: st.krp_port }));
+          })
+          .catch((e) => {
+            void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
+            void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+            showToast(String(e));
+          })
+      }
+      onRequestCapturePerm={() => {
+        if (desktopPermissions?.supported) {
+          void remoteApi
+            .requestDesktopPermission("screen")
+            .then((perms) => {
+              setDesktopPermissions(perms);
+              void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+            })
+            .catch((e) => showToast(String(e)));
+        } else {
+          void remoteApi
+            .requestAndroidCapturePermission()
+            .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
+            .catch((e) => showToast(String(e)));
+        }
+      }}
+      onOpenA11yWizard={() => {
+        if (desktopPermissions?.supported) {
+          void remoteApi
+            .requestDesktopPermission("accessibility")
+            .then((perms) => {
+              setDesktopPermissions(perms);
+              void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+            })
+            .catch((e) => showToast(String(e)));
+        } else {
+          void remoteApi
+            .openAndroidPermissionWizard("accessibility")
+            .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
+            .catch((e) => showToast(String(e)));
+        }
+      }}
+      onSaveAgentPin={(pin) =>
+        void remoteApi
+          .setAgentSecurityPin(pin)
+          .then((st) => {
+            setAgentHostStatus(st);
+            if (pin) setAgentPinDraft("");
+            showToast(t(pin ? "agentShield.pinUpdatedToast" : "agentShield.pinClearedToast"));
+          })
+          .catch((e) => showToast(String(e)))
+      }
+      onRemoveSelfHostedRelay={(id) => {
+        void remoteApi
+          .removeSelfHostedRelay(id)
+          .then((next) => {
+            setSelfHostedNodes(next);
+            if (selectedSelfHostedId === id) setSelectedSelfHostedId("");
+          })
+          .catch((e) => showToast(String(e)));
+      }}
+      onOpenAddModal={() => setAddDeviceModalOpen(true)}
+    />
+  );
+
+  const sharedModals = (
+    <>
+      <AddDeviceModal
+        open={addDeviceModalOpen}
+        onClose={() => setAddDeviceModalOpen(false)}
+        t={t}
+        account={account}
+        privateCloud={privateCloud}
+        peerIdInput={peerIdInput}
+        setPeerIdInput={setPeerIdInput}
+        manualAddr={manualAddr}
+        setManualAddr={setManualAddr}
+        pinInput={pinInput}
+        setPinInput={setPinInput}
+        connecting={connecting}
+        scanning={scanning}
+        officialNodes={officialNodes}
+        selectedOfficialNodeId={selectedOfficialNodeId}
+        setSelectedOfficialNodeId={setSelectedOfficialNodeId}
+        selfHostedNodes={selfHostedNodes}
+        selectedSelfHostedId={selectedSelfHostedId}
+        setSelectedSelfHostedId={setSelectedSelfHostedId}
+        shNameInput={shNameInput}
+        setShNameInput={setShNameInput}
+        shUrlInput={shUrlInput}
+        setShUrlInput={setShUrlInput}
+        shPubkeyInput={shPubkeyInput}
+        setShPubkeyInput={setShPubkeyInput}
+        shKeyInput={shKeyInput}
+        setShKeyInput={setShKeyInput}
+        shRoomInput={shRoomInput}
+        setShRoomInput={setShRoomInput}
+        onOpenAuthModal={(mode) => {
+          setAuthMode(mode);
+          setAccountModalOpen(true);
+        }}
+        onScanLan={() => void handleScanLan()}
+        onConnectManual={() => {
+          setAddDeviceModalOpen(false);
+          void handleConnect(manualAddr, pinInput);
+        }}
+        onConnectPeerId={() => {
+          if (!peerIdInput.trim()) return;
+          setAddDeviceModalOpen(false);
+          setConnecting(true);
+          void remoteApi
+            .connectPrivateCloudPeerId(peerIdInput.trim(), pinInput)
+            .then((view) => activateConnectedHost(view, undefined, "wall"))
+            .catch((e) => showToast(String(e)))
+            .finally(() => setConnecting(false));
+        }}
+        onAddSelfHosted={() => {
+          if (!shUrlInput.trim()) return;
+          void remoteApi
+            .addSelfHostedRelay(shNameInput, shUrlInput, shKeyInput, shPubkeyInput)
+            .then((next) => {
+              setSelfHostedNodes(next);
+              if (next.length > 0) setSelectedSelfHostedId(next[next.length - 1].id);
+              setShNameInput("");
+              setShUrlInput("");
+              setShKeyInput("");
+              setShPubkeyInput("");
+            })
+            .catch((e) => showToast(String(e)));
+        }}
+        onConnectSelfHostedRoom={() => {
+          const picked = selfHostedNodes.find((s) => s.id === selectedSelfHostedId);
+          const wsUrl = picked?.ws_url ?? shUrlInput.trim();
+          const tok = picked?.access_token ?? shKeyInput;
+          if (!wsUrl) return;
+          setAddDeviceModalOpen(false);
+          setConnecting(true);
+          void remoteApi
+            .connectSelfHostedRoom(wsUrl, shRoomInput.trim(), tok, pinInput)
+            .then((view) => activateConnectedHost(view, undefined, "wall"))
+            .catch((e) => showToast(String(e)))
+            .finally(() => setConnecting(false));
+        }}
+      />
+
+      {accountModalOpen && (
+        <div className="kr-modal-backdrop" onClick={() => setAccountModalOpen(false)}>
+          <form
+            className="kr-card"
+            style={{ width: "100%", maxWidth: 400, padding: 18, display: "flex", flexDirection: "column", gap: 10 }}
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (authMode === "private") {
+                if (!privateBusy && privateNodeInput.trim()) void handleSavePrivateCloud();
+                return;
+              }
+              if (selfAccountAck && !authBusy) {
+                void handleSubmitAccount();
+              }
+            }}
+          >
+            <div style={{ fontSize: 15, fontWeight: 700 }}>{t("app.accountModalTitle")}</div>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
+              <button
+                type="button"
+                className={`kr-btn ${authMode === "login" ? "primary" : ""}`}
+                onClick={() => setAuthMode("login")}
+              >
+                {t("app.modeLogin")}
+              </button>
+              <button
+                type="button"
+                className={`kr-btn ${authMode === "register" ? "primary" : ""}`}
+                onClick={() => setAuthMode("register")}
+              >
+                {t("app.modeRegister")}
+              </button>
+              <button
+                type="button"
+                className={`kr-btn ${authMode === "private" ? "primary" : ""}`}
+                onClick={() => setAuthMode("private")}
+              >
+                {t("app.modePrivate")}
+              </button>
+            </div>
+            {authMode === "private" ? (
+              <>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                  {t("hosts.privateCloudDesc")}
+                </div>
+                {privateCloud?.peer_code && (
+                  <div
+                    style={{
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                    }}
+                  >
+                    <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                      {t("hosts.localPeerCodeLabel")}
+                    </span>
+                    <strong style={{ fontSize: 13.5, fontFamily: "ui-monospace, SFMono-Regular, monospace" }}>
+                      {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
+                    </strong>
+                  </div>
+                )}
+                <input
+                  className="kr-input"
+                  value={privateNodeInput}
+                  onChange={(e) => setPrivateNodeInput(e.target.value)}
+                  placeholder={t("hosts.privateNodePlaceholder")}
+                />
+                <input
+                  className="kr-input"
+                  type="password"
+                  value={privateKeyInput}
+                  onChange={(e) => setPrivateKeyInput(e.target.value)}
+                  placeholder={t("hosts.privateKeyPlaceholder")}
+                />
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    onClick={() => setAccountModalOpen(false)}
+                  >
+                    {t("app.cancel")}
+                  </button>
+                  <button
+                    type="submit"
+                    className="kr-btn primary"
+                    disabled={privateBusy || !privateNodeInput.trim()}
+                  >
+                    {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                  {t("app.accountModalDesc")}
+                </div>
+                <input
+                  className="kr-input"
+                  type="email"
+                  required
+                  value={emailInput}
+                  onChange={(e) => setEmailInput(e.target.value)}
+                  placeholder={t("app.emailPlaceholder")}
+                />
+                <input
+                  className="kr-input"
+                  type="password"
+                  required
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  placeholder={t("app.passwordPlaceholder")}
+                />
+                {authMode === "register" && (
+                  <input
+                    className="kr-input"
+                    value={displayNameInput}
+                    onChange={(e) => setDisplayNameInput(e.target.value)}
+                    placeholder={t("app.displayNamePlaceholder")}
+                  />
+                )}
+                <div
+                  style={{
+                    padding: "9px 10px",
+                    borderRadius: 8,
+                    background: "rgba(239, 68, 68, 0.14)",
+                    border: "1px solid rgba(239, 68, 68, 0.45)",
+                    color: "var(--danger-text)",
+                    fontSize: 11.5,
+                    lineHeight: 1.5,
+                  }}
+                >
+                  {t("app.securityWarnAgent")}
+                </div>
+                <label style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 11.5, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={selfAccountAck}
+                    onChange={(e) => setSelfAccountAck(e.target.checked)}
+                  />
+                  <span>{t("app.securityWarnAck")}</span>
+                </label>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    onClick={() => {
+                      setAccountModalOpen(false);
+                      setSelfAccountAck(false);
+                    }}
+                  >
+                    {t("app.cancel")}
+                  </button>
+                  <button type="submit" className="kr-btn primary" disabled={!selfAccountAck || authBusy}>
+                    {authMode === "register" ? t("app.confirmRegister") : t("app.confirmSignIn")}
+                  </button>
+                </div>
+              </>
+            )}
+          </form>
+        </div>
+      )}
+
+      {accountManageOpen && account?.signed_in && (
+        <div className="kr-modal-backdrop" onClick={() => setAccountManageOpen(false)}>
+          <div
+            className="kr-card"
+            style={{ width: "100%", maxWidth: 400, padding: 18, display: "flex", flexDirection: "column", gap: 12 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <div style={{ fontSize: 15, fontWeight: 700 }}>{t("app.accountManageTitle")}</div>
+              <button type="button" className="kr-btn" onClick={() => setAccountManageOpen(false)}>
+                {t("app.cancel")}
+              </button>
+            </div>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+              {account.display_name ?? account.email}
+            </div>
+            <form
+              style={{ display: "flex", flexDirection: "column", gap: 8 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                setAuthBusy(true);
+                void remoteApi
+                  .changeCloudPassword(currentPwdInput, newPwdInput)
+                  .then(() => {
+                    setCurrentPwdInput("");
+                    setNewPwdInput("");
+                    showToast(t("app.passwordChangedToast"));
+                  })
+                  .catch((err) => showToast(String(err)))
+                  .finally(() => setAuthBusy(false));
+              }}
+            >
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t("app.changePasswordTitle")}</div>
+              <input
+                className="kr-input"
+                type="password"
+                required
+                value={currentPwdInput}
+                onChange={(e) => setCurrentPwdInput(e.target.value)}
+                placeholder={t("app.currentPasswordPlaceholder")}
+              />
+              <input
+                className="kr-input"
+                type="password"
+                required
+                minLength={6}
+                value={newPwdInput}
+                onChange={(e) => setNewPwdInput(e.target.value)}
+                placeholder={t("app.newPasswordPlaceholder")}
+              />
+              <button type="submit" className="kr-btn primary" disabled={authBusy}>
+                {t("app.changePasswordBtn")}
+              </button>
+            </form>
+            <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--danger-text)" }}>
+                {t("app.deleteAccountTitle")}
+              </div>
+              <input
+                className="kr-input"
+                type="password"
+                value={deletePwdInput}
+                onChange={(e) => setDeletePwdInput(e.target.value)}
+                placeholder={t("app.deletePasswordPlaceholder")}
+              />
+              <button
+                type="button"
+                className="kr-btn danger"
+                disabled={!deletePwdInput || authBusy}
+                onClick={() => {
+                  setAuthBusy(true);
+                  void remoteApi
+                    .deleteCloudAccount(deletePwdInput)
+                    .then((fresh) => {
+                      setAccount(fresh);
+                      setCloudNodes([]);
+                      setOfficialNodes([]);
+                      setHosts([]);
+                      setAccountManageOpen(false);
+                      showToast(t("app.accountDeletedToast"));
+                    })
+                    .catch((err) => showToast(String(err)))
+                    .finally(() => setAuthBusy(false));
+                }}
+              >
+                {t("app.deleteAccountBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      <PinPromptModal
+        pinPrompt={pinPrompt}
+        pinPromptInput={pinPromptInput}
+        setPinPromptInput={setPinPromptInput}
+        onCancel={() => setPinPrompt(null)}
+        onConfirm={() => {
+          if (!pinPrompt || !pinPromptInput.trim()) return;
+          const target = pinPrompt;
+          const pin = pinPromptInput.trim();
+          setPinInput(pin);
+          setPinPrompt(null);
+          if (target.addr) {
+            void handleConnect(target.addr, pin);
+          } else if (target.meshNode) {
+            const n = target.meshNode;
+            setConnecting(true);
+            void remoteApi
+              .smartConnectMeshNode(
+                n,
+                pin,
+                selectedSelfHostedId || null,
+                selectedOfficialNodeId || null
+              )
+              .then((view) => activateConnectedHost(view, target.meshTargetId, target.meshDest ?? "window"))
+              .catch((err) => showToast(String(err)))
+              .finally(() => setConnecting(false));
+          }
+        }}
+        t={t}
+      />
+
+      <VmSwitchGuardModal
+        prompt={vmSwitchPrompt}
+        onStopOthersAndStart={() => {
+          const cur = vmSwitchPrompt;
+          setVmSwitchPrompt(null);
+          if (!cur) return;
+          showToast(t("hosts.autoStartingToast", { name: cur.target.name }));
+          void Promise.all(
+            cur.runningOthers.map((other) =>
+              remoteApi.controlRemoteTarget(cur.host.host_id, other.id, "stop").catch(() => {})
+            )
+          )
+            .then(() => remoteApi.controlRemoteTarget(cur.host.host_id, cur.target.id, "start"))
+            .then(refreshHosts)
+            .catch((e) => showToast(String(e)));
+        }}
+        onStartAnyway={() => {
+          const cur = vmSwitchPrompt;
+          setVmSwitchPrompt(null);
+          if (!cur) return;
+          startTargetDirect(cur.host.host_id, cur.target);
+        }}
+        onCancel={() => setVmSwitchPrompt(null)}
+        t={t}
+      />
+
+      {toast && (
+        <div
+          style={{
+            position: "fixed",
+            bottom: "calc(72px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))",
+            right: 14,
+            maxWidth: "calc(100vw - 28px)",
+            padding: "8px 12px",
+            borderRadius: 10,
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--border-strong)",
+            boxShadow: "var(--shadow-lg)",
+            fontSize: 12.5,
+            zIndex: 70,
+          }}
+        >
+          {toast}
+        </div>
+      )}
+    </>
+  );
 
   // Standalone single-app chrome-free layout (`docs/08` §7.3)
   if (standaloneReq) {
@@ -595,8 +2971,9 @@ export default function App() {
       <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", background: "#000" }}>
         <div
           style={{
-            height: 36,
-            padding: "0 10px",
+            minHeight: 36,
+            padding:
+              "calc(env(safe-area-inset-top, 0px) + 6px) calc(10px + env(safe-area-inset-right, 0px)) 6px calc(10px + env(safe-area-inset-left, 0px))",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
@@ -646,1295 +3023,485 @@ export default function App() {
           ) : (
             <canvas
               ref={canvasRef}
-              onPointerDown={(e) => {
-                pointerDownRef.current = true;
-                dispatchCanvasPointer(e.clientX, e.clientY, true, 1);
+              onPointerDown={(e) => handleCanvasPointer("down", e)}
+              onPointerMove={(e) => handleCanvasPointer("move", e)}
+              onPointerUp={(e) => handleCanvasPointer("up", e)}
+              onPointerCancel={(e) => handleCanvasPointer("up", e)}
+              style={{
+                maxWidth: "100%",
+                maxHeight: "100%",
+                aspectRatio: `${streamStats.w || activeTarget?.resolution[0] || 9} / ${streamStats.h || activeTarget?.resolution[1] || 16}`,
+                objectFit: "contain",
+                touchAction: "none",
               }}
-              onPointerMove={(e) => {
-                if (pointerDownRef.current) {
-                  dispatchCanvasPointer(e.clientX, e.clientY, true, 1);
-                }
-              }}
-              onPointerUp={(e) => {
-                if (pointerDownRef.current) {
-                  pointerDownRef.current = false;
-                  dispatchCanvasPointer(e.clientX, e.clientY, false, -1);
-                }
-              }}
-              style={{ maxWidth: "100%", maxHeight: "100%", objectFit: "contain", touchAction: "none" }}
             />
           )}
         </div>
-        {toast && (
-          <div
-            style={{
-              position: "fixed",
-              bottom: 14,
-              right: 14,
-              padding: "8px 12px",
-              borderRadius: 8,
-              background: "var(--bg-elevated)",
-              border: "1px solid var(--border-strong)",
-              fontSize: 12,
-            }}
-          >
-            {toast}
-          </div>
-        )}
+        {sharedModals}
+      </div>
+    );
+  }
+
+  if (windowView.kind === "settings") {
+    return (
+      <div className="kr-shell" style={{ display: "flex", flexDirection: "column" }}>
+        {renderSettingsView()}
+        {sharedModals}
+      </div>
+    );
+  }
+
+  if (windowView.kind === "vm") {
+    return (
+      <div className="kr-shell" style={{ display: "flex", flexDirection: "column" }}>
+        {renderStageView(true)}
+        {sharedModals}
       </div>
     );
   }
 
   return (
-    <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column" }}>
-      {/* Header */}
-      <header
-        style={{
-          height: 48,
-          padding: "0 14px",
-          background: "var(--bg-chrome)",
-          borderBottom: "1px solid var(--border-subtle)",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 10,
-          flexShrink: 0,
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <div
+    <div className="kr-shell">
+      {/* Desktop Left Primary Navigation Rail (matches Desktop prototype) */}
+      <aside className="kr-nav-rail">
+        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "2px 4px" }}>
+            <KuKuBotLogo size={34} />
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 15, fontWeight: 700, color: "var(--text-strong)", lineHeight: 1.15 }}>
+                {t("app.brand")}
+              </div>
+              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>KuKu Remote</div>
+            </div>
+          </div>
+
+          <nav style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <button
+              type="button"
+              className={`kr-nav-item ${activeSection === "devices" ? "active" : ""}`}
+              onClick={() => setActiveSection("devices")}
+            >
+              <MonitorIcon size={18} />
+              <span>{t("mobile.navDevices")}</span>
+            </button>
+            <button
+              type="button"
+              className={`kr-nav-item ${activeSection === "stage" ? "active" : ""}`}
+              onClick={() => setActiveSection("stage")}
+            >
+              <ScreenWallIcon size={18} />
+              <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {t("mobile.navWall")}
+              </span>
+              {wallEntries.length > 0 && (
+                <span style={{ width: 7, height: 7, borderRadius: 999, background: "var(--online)", flexShrink: 0 }} />
+              )}
+            </button>
+            <button
+              type="button"
+              className={`kr-nav-item ${activeSection === "transfer" ? "active" : ""}`}
+              onClick={() => setActiveSection("transfer")}
+            >
+              <FolderTransferIcon size={18} />
+              <span>{t("mobile.navTransfer")}</span>
+            </button>
+            <button
+              type="button"
+              className={`kr-nav-item ${activeSection === "settings" ? "active" : ""}`}
+              onClick={openSettings}
+            >
+              <SettingsGearIcon size={18} />
+              <span>{t("mobile.navSettings")}</span>
+            </button>
+          </nav>
+        </div>
+
+        <div style={{ display: "flex", flexDirection: "column", gap: 10, borderTop: "1px solid var(--border-subtle)", paddingTop: 12 }}>
+          <button
+            type="button"
+            onClick={() => {
+              if (account?.signed_in || privateCloud?.enabled) {
+                openSettings();
+              } else {
+                setAuthMode("login");
+                setAccountModalOpen(true);
+              }
+            }}
             style={{
-              width: 26,
-              height: 26,
-              borderRadius: 7,
-              background: "var(--accent-btn-grad)",
               display: "flex",
               alignItems: "center",
-              justifyContent: "center",
-              color: "#fff",
-              fontWeight: 800,
-              fontSize: 13,
+              gap: 10,
+              background: "transparent",
+              border: "none",
+              padding: "4px 2px",
+              cursor: "pointer",
+              color: "var(--text-primary)",
+              textAlign: "left",
             }}
           >
-            K
-          </div>
-          <div>
-            <div style={{ fontSize: 13.5, fontWeight: 700, lineHeight: 1.1 }}>{t("app.brand")}</div>
-            <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>{t("app.subtitle")}</div>
-          </div>
-          {policy && (
-            <span
+            <div
               style={{
-                padding: "3px 8px",
+                width: 32,
+                height: 32,
                 borderRadius: 999,
-                fontSize: 11,
-                fontWeight: 600,
-                background: "var(--accent-soft)",
-                border: "1px solid var(--accent-border)",
-                color: "var(--accent-text)",
-              }}
-            >
-              {t("app.pioneerBadge", {
-                plan: policy.badge_label,
-                lanFps: policy.max_lan_fps,
-                wanFps: policy.max_wan_fps,
-              })}
-            </span>
-          )}
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <select
-            className="kr-btn"
-            value={language}
-            onChange={(e) => setLanguage(e.target.value)}
-            style={{ padding: "0 8px" }}
-          >
-            {locales.map((loc) => (
-              <option key={loc.code} value={loc.code}>
-                {loc.nativeName}
-              </option>
-            ))}
-          </select>
-
-          <button
-            className="kr-btn"
-            onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
-          >
-            {theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
-          </button>
-
-          {account?.signed_in ? (
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                {t("app.signedInAs", { name: account.display_name ?? account.email ?? "" })}
-              </span>
-              {account.cloud_url && (
-                <button
-                  className="kr-btn"
-                  onClick={() => {
-                    void remoteApi
-                      .refreshCloudPolicy()
-                      .then((sess) => {
-                        setAccount(sess);
-                        void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
-                        void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
-                      })
-                      .catch((e) => showToast(String(e)));
-                  }}
-                >
-                  {t("app.refreshPolicyBtn")}
-                </button>
-              )}
-              <button
-                className="kr-btn"
-                onClick={() =>
-                  void remoteApi.signOutAccount().then((s) => {
-                    setAccount(s);
-                    setCloudNodes([]);
-                    setOfficialNodes([]);
-                  })
-                }
-              >
-                {t("app.signOutBtn")}
-              </button>
-            </div>
-          ) : (
-            <button className="kr-btn primary" onClick={() => setAccountModalOpen(true)}>
-              {t("app.signInBtn")}
-            </button>
-          )}
-        </div>
-      </header>
-
-      {/* Main 3-Pane Workspace */}
-      <div className="kr-workspace" style={{ flex: 1, display: "flex", minHeight: 0 }}>
-        {/* Left Sidebar: Device Mesh */}
-        <aside
-          className="kr-sidebar kr-scroll"
-          style={{
-            width: 280,
-            flexShrink: 0,
-            background: "var(--bg-chrome)",
-            borderRight: "1px solid var(--border-subtle)",
-            padding: 12,
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <span style={{ fontSize: 12, fontWeight: 700, color: "var(--text-secondary)" }}>
-              {t("hosts.sectionTitle")}
-            </span>
-            <button className="kr-btn" disabled={scanning} onClick={() => void handleScanLan()}>
-              {scanning ? t("hosts.scanningBtn") : t("hosts.scanBtn")}
-            </button>
-          </div>
-
-          {agentHostStatus?.supported && (
-            <div
-              className="kr-card"
-              style={{
+                background: account?.signed_in || privateCloud?.enabled ? "var(--accent-soft)" : "var(--bg-elevated)",
+                border: `1px solid ${account?.signed_in || privateCloud?.enabled ? "var(--accent-border)" : "var(--border-subtle)"}`,
                 display: "flex",
-                flexDirection: "column",
-                gap: 6,
-                borderColor: agentHostStatus.listening
-                  ? "rgba(239, 68, 68, 0.45)"
-                  : "var(--border-subtle)",
-                background: agentHostStatus.listening
-                  ? "rgba(239, 68, 68, 0.08)"
-                  : "var(--bg-subtle)",
-              }}
-            >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                <span style={{ fontSize: 11.5, fontWeight: 700 }}>
-                  {agentHostStatus.listening
-                    ? t("agentShield.listeningBadge", { port: agentHostStatus.krp_port })
-                    : t("agentShield.pausedBadge")}
-                </span>
-                {agentHostStatus.blackout_enabled && (
-                  <span style={{ fontSize: 10.5, fontWeight: 700, color: "var(--accent-text)" }}>
-                    {t("agentShield.blackoutActive")}
-                  </span>
-                )}
-              </div>
-              <div style={{ fontSize: 10.5, color: "var(--text-muted)", lineHeight: 1.4 }}>
-                {agentHostStatus.bound_account_user_id
-                  ? t("agentShield.boundAccountLine", { id: agentHostStatus.bound_account_user_id })
-                  : t("agentShield.unboundWarning")}
-              </div>
-              <div style={{ display: "flex", gap: 6 }}>
-                {agentHostStatus.listening ? (
-                  <button
-                    className="kr-btn"
-                    style={{
-                      flex: 1,
-                      background: "rgba(239, 68, 68, 0.16)",
-                      borderColor: "rgba(239, 68, 68, 0.45)",
-                      color: "#fca5a5",
-                      fontWeight: 700,
-                    }}
-                    onClick={() =>
-                      void remoteApi
-                        .stopAllAgentSessions("user_panic_stop")
-                        .then((st) => {
-                          setAgentHostStatus(st);
-                          showToast(t("agentShield.stoppedToast"));
-                        })
-                        .catch((e) => showToast(String(e)))
-                    }
-                  >
-                    {t("agentShield.emergencyStopBtn")}
-                  </button>
-                ) : (
-                  <button
-                    className="kr-btn primary"
-                    style={{ flex: 1 }}
-                    onClick={() =>
-                      void remoteApi
-                        .resumeAgentHosting()
-                        .then((st) => {
-                          setAgentHostStatus(st);
-                          showToast(t("agentShield.resumedToast", { port: st.krp_port }));
-                        })
-                        .catch((e) => showToast(String(e)))
-                    }
-                  >
-                    {t("agentShield.resumeHostBtn")}
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
-
-          <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-            <input
-              className="kr-input"
-              value={manualAddr}
-              onChange={(e) => setManualAddr(e.target.value)}
-              placeholder={t("hosts.manualAddrPlaceholder")}
-            />
-            <input
-              className="kr-input"
-              type="password"
-              value={pinInput}
-              onChange={(e) => setPinInput(e.target.value)}
-              placeholder={t("hosts.pinPlaceholder")}
-            />
-            <button
-              className="kr-btn primary"
-              disabled={connecting}
-              onClick={() => void handleConnect(manualAddr, pinInput)}
-            >
-              {connecting ? t("hosts.connectingBtn") : t("hosts.connectBtn")}
-            </button>
-          </div>
-
-          {cloudNodes.filter((n) => n.krp_port > 0).length > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 600 }}>
-                {t("hosts.cloudMeshLabel")}
-              </div>
-              {cloudNodes
-                .filter((n) => n.krp_port > 0)
-                .map((n) => (
-                  <div
-                    key={n.device_id}
-                    className="kr-card"
-                    style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
-                        {n.display_name}
-                      </div>
-                      <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                        {n.os_platform} · {n.online ? `${n.targets.length} targets` : t("hosts.nodeOffline")}
-                      </div>
-                    </div>
-                    <button
-                      className="kr-btn primary"
-                      disabled={!n.online || connecting}
-                      onClick={() => {
-                        setConnecting(true);
-                        void remoteApi
-                          .smartConnectMeshNode(
-                            n,
-                            pinInput,
-                            selectedSelfHostedId || null,
-                            selectedOfficialNodeId || null
-                          )
-                          .then(async (view) => {
-                            await refreshHosts();
-                            setSelectedHostId(view.host_id);
-                            if (view.targets.length > 0) {
-                              setSelectedTargetId(view.targets[0].id);
-                            }
-                          })
-                          .catch((e) => showToast(String(e)))
-                          .finally(() => setConnecting(false));
-                      }}
-                    >
-                      {t("hosts.relayConnectBtn")}
-                    </button>
-                  </div>
-                ))}
-            </div>
-          )}
-
-          <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-secondary)" }}>
-              {t("hosts.relaySectionTitle")}
-            </div>
-            {officialNodes.length > 0 && (
-              <select
-                className="kr-input"
-                value={selectedOfficialNodeId}
-                onChange={(e) => setSelectedOfficialNodeId(e.target.value)}
-              >
-                <option value="">{t("hosts.officialNodeAuto")}</option>
-                {officialNodes.map((on) => (
-                  <option key={on.node_id} value={on.node_id}>
-                    {on.display_name} ({on.region}) ✓
-                  </option>
-                ))}
-              </select>
-            )}
-            <select
-              className="kr-input"
-              value={selectedSelfHostedId}
-              onChange={(e) => setSelectedSelfHostedId(e.target.value)}
-            >
-              <option value="">{t("hosts.selfHostedDisabledOpt")}</option>
-              {selfHostedNodes.map((sh) => (
-                <option key={sh.id} value={sh.id}>
-                  {sh.name} ({sh.ws_url})
-                </option>
-              ))}
-            </select>
-            {selfHostedNodes.map((sh) => (
-              <div
-                key={sh.id}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 6,
-                  fontSize: 10.5,
-                  color: "var(--text-muted)",
-                }}
-              >
-                <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                  {sh.name} · {sh.ws_url}
-                </span>
-                <button
-                  className="kr-btn danger"
-                  style={{ padding: "1px 6px", fontSize: 10 }}
-                  onClick={() => {
-                    void remoteApi
-                      .removeSelfHostedRelay(sh.id)
-                      .then((next) => {
-                        setSelfHostedNodes(next);
-                        if (selectedSelfHostedId === sh.id) {
-                          setSelectedSelfHostedId("");
-                        }
-                      })
-                      .catch((e) => showToast(String(e)));
-                  }}
-                >
-                  ×
-                </button>
-              </div>
-            ))}
-            <input
-              className="kr-input"
-              value={shNameInput}
-              onChange={(e) => setShNameInput(e.target.value)}
-              placeholder={t("hosts.selfHostedNamePlaceholder")}
-            />
-            <input
-              className="kr-input"
-              value={shUrlInput}
-              onChange={(e) => setShUrlInput(e.target.value)}
-              placeholder={t("hosts.selfHostedUrlPlaceholder")}
-            />
-            <input
-              className="kr-input"
-              value={shPubkeyInput}
-              onChange={(e) => setShPubkeyInput(e.target.value)}
-              placeholder={t("hosts.selfHostedPubkeyPlaceholder")}
-            />
-            <div style={{ display: "flex", gap: 6 }}>
-              <input
-                className="kr-input"
-                type="password"
-                value={shKeyInput}
-                onChange={(e) => setShKeyInput(e.target.value)}
-                placeholder={t("hosts.selfHostedKeyPlaceholder")}
-              />
-              <button
-                className="kr-btn"
-                onClick={() => {
-                  if (!shUrlInput.trim()) return;
-                  void remoteApi
-                    .addSelfHostedRelay(shNameInput, shUrlInput, shKeyInput, shPubkeyInput)
-                    .then((next) => {
-                      setSelfHostedNodes(next);
-                      if (next.length > 0) {
-                        setSelectedSelfHostedId(next[next.length - 1].id);
-                      }
-                      setShNameInput("");
-                      setShUrlInput("");
-                      setShKeyInput("");
-                      setShPubkeyInput("");
-                    })
-                    .catch((e) => showToast(String(e)));
-                }}
-              >
-                {t("hosts.addSelfHostedBtn")}
-              </button>
-            </div>
-            <div style={{ fontSize: 10, color: "var(--text-muted)", lineHeight: 1.35 }}>
-              {t("hosts.selfHostedPrivacyHint")}
-            </div>
-            {(selectedSelfHostedId || shUrlInput.trim()) && (
-              <div style={{ display: "flex", gap: 6 }}>
-                <input
-                  className="kr-input"
-                  value={shRoomInput}
-                  onChange={(e) => setShRoomInput(e.target.value)}
-                  placeholder={t("hosts.selfHostedRoomPlaceholder")}
-                />
-                <button
-                  className="kr-btn primary"
-                  disabled={connecting || !shRoomInput.trim()}
-                  onClick={() => {
-                    const picked = selfHostedNodes.find((s) => s.id === selectedSelfHostedId);
-                    const wsUrl = picked?.ws_url ?? shUrlInput.trim();
-                    const tok = picked?.access_token ?? shKeyInput;
-                    if (!wsUrl) return;
-                    setConnecting(true);
-                    void remoteApi
-                      .connectSelfHostedRoom(wsUrl, shRoomInput.trim(), tok, pinInput)
-                      .then(async (view) => {
-                        await refreshHosts();
-                        setSelectedHostId(view.host_id);
-                        if (view.targets.length > 0) {
-                          setSelectedTargetId(view.targets[0].id);
-                        }
-                      })
-                      .catch((e) => showToast(String(e)))
-                      .finally(() => setConnecting(false));
-                  }}
-                >
-                  {t("hosts.connectRoomBtn")}
-                </button>
-              </div>
-            )}
-          </div>
-
-          {discovered.length > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 600 }}>
-                {t("hosts.discoveredLabel")}
-              </div>
-              {discovered.map((p) => (
-                <div
-                  key={p.beacon.host_id}
-                  className="kr-card"
-                  style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
-                >
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis" }}>
-                      {p.beacon.host_name}
-                    </div>
-                    <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                      {p.addr} · {p.beacon.running_count}/{p.beacon.target_count}
-                    </div>
-                  </div>
-                  <button
-                    className="kr-btn primary"
-                    onClick={() => void handleConnect(p.addr, pinInput)}
-                  >
-                    {t("hosts.connectBtn")}
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {hosts.length === 0 && bookmarks.length > 0 && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              <div style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 600 }}>
-                {t("hosts.bookmarksLabel")}
-              </div>
-              {bookmarks.map((bm) => (
-                <div
-                  key={bm.host_id}
-                  className="kr-card"
-                  style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}
-                >
-                  <div>
-                    <div style={{ fontSize: 12, fontWeight: 600 }}>{bm.host_name}</div>
-                    <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>{bm.addr}</div>
-                  </div>
-                  <button
-                    className="kr-btn"
-                    onClick={() => void handleConnect(bm.addr, bm.security_pin ?? null)}
-                  >
-                    {t("hosts.connectBtn")}
-                  </button>
-                </div>
-              ))}
-            </div>
-          )}
-
-          <div style={{ fontSize: 11, color: "var(--text-muted)", fontWeight: 600 }}>
-            {t("hosts.connectedLabel")}
-          </div>
-
-          {hosts.length === 0 ? (
-            <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.5 }}>
-              {t("hosts.emptyHint")}
-            </div>
-          ) : (
-            hosts.map((host) => (
-              <div key={host.host_id} className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 12.5, fontWeight: 700, display: "flex", alignItems: "center", gap: 6 }}>
-                      <span>{host.host_name}</span>
-                      <span
-                        style={{
-                          fontSize: 9.5,
-                          padding: "1px 5px",
-                          borderRadius: 4,
-                          background: "var(--bg-elevated)",
-                          color: "var(--text-secondary)",
-                        }}
-                      >
-                        {((): string => {
-                          const k: TransportPathKind = host.transport_kind;
-                          const label =
-                            k === "self_hosted_relay"
-                              ? t("hosts.pathSelfHosted")
-                              : k === "official_relay"
-                              ? t("hosts.pathOfficialRelay")
-                              : t("hosts.pathDirectP2p");
-                          return `${label} · ${host.rtt_ms}ms`;
-                        })()}
-                      </span>
-                    </div>
-                    <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                      {host.host_platform} · {host.addr}
-                    </div>
-                  </div>
-                  <button
-                    className="kr-btn danger"
-                    onClick={() => {
-                      void remoteApi.disconnectRemoteHost(host.host_id).then(refreshHosts);
-                    }}
-                  >
-                    {t("hosts.disconnectBtn")}
-                  </button>
-                </div>
-
-                {host.targets.map((tg) => {
-                  const isActive =
-                    activeHost?.host_id === host.host_id && activeTarget?.id === tg.id;
-                  const canLifecycle = tg.capabilities.android?.supports_vm_lifecycle ?? false;
-                  const canBlackout =
-                    tg.capabilities.android?.supports_amoled_blackout_keepawake ?? false;
-                  const isLive = tg.status === "running" || tg.status === "online";
-
-                  return (
-                    <div
-                      key={tg.id}
-                      style={{
-                        padding: 8,
-                        borderRadius: 8,
-                        border: isActive
-                          ? "1px solid var(--accent-border)"
-                          : "1px solid var(--border-subtle)",
-                        background: isActive ? "var(--accent-soft)" : "var(--bg-subbox)",
-                        display: "flex",
-                        flexDirection: "column",
-                        gap: 6,
-                      }}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                        <span style={{ fontSize: 12, fontWeight: 600 }}>{tg.name}</span>
-                        <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                          {tg.capabilities.node_kind === "android_device"
-                            ? t("hosts.phoneKind")
-                            : t("hosts.vmKind")}
-                          {tg.battery_percent != null
-                            ? ` · ${t("hosts.batteryBadge", { pct: tg.battery_percent })}`
-                            : ""}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                        {tg.status} · {tg.resolution[0]}x{tg.resolution[1]} @ {tg.refresh_rate}Hz
-                      </div>
-                      <div style={{ display: "flex", gap: 5, flexWrap: "wrap" }}>
-                        <button
-                          className={`kr-btn ${isActive ? "active" : "primary"}`}
-                          onClick={() => {
-                            setSelectedHostId(host.host_id);
-                            setSelectedTargetId(tg.id);
-                            if (isLive) {
-                              void remoteApi.subscribeRemoteStream(
-                                host.host_id,
-                                tg.id,
-                                tg.refresh_rate
-                              );
-                            }
-                          }}
-                        >
-                          {isActive ? t("hosts.watching") : t("hosts.watchStream")}
-                        </button>
-                        {canLifecycle && (
-                          <button
-                            className="kr-btn"
-                            onClick={() => {
-                              void remoteApi
-                                .controlRemoteTarget(
-                                  host.host_id,
-                                  tg.id,
-                                  isLive ? "stop" : "start"
-                                )
-                                .then(refreshHosts)
-                                .catch((e) => showToast(String(e)));
-                            }}
-                          >
-                            {isLive ? t("hosts.stopTarget") : t("hosts.startTarget")}
-                          </button>
-                        )}
-                        {canBlackout && (
-                          <button
-                            className="kr-btn"
-                            onClick={() =>
-                              void remoteApi
-                                .controlRemoteTarget(host.host_id, tg.id, "blackout_on")
-                                .catch((e) => showToast(String(e)))
-                            }
-                          >
-                            {t("hosts.blackoutOn")}
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            ))
-          )}
-        </aside>
-
-        {/* Center Viewport */}
-        <main
-          style={{
-            flex: 1,
-            minWidth: 0,
-            background: "var(--bg-stage-grad)",
-            display: "flex",
-            flexDirection: "column",
-          }}
-        >
-          {activeHost && activeTarget ? (
-            <>
-              <div
-                style={{
-                  height: 36,
-                  padding: "0 12px",
-                  borderBottom: "1px solid var(--border-subtle)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  fontSize: 11.5,
-                  color: "var(--text-secondary)",
-                }}
-              >
-                <div>
-                  <strong>{activeTarget.name}</strong>
-                  {isPhysicalPhone && (
-                    <span style={{ marginLeft: 10, color: "var(--accent-text)" }}>
-                      {t("stage.phoneNote")}
-                    </span>
-                  )}
-                </div>
-                <div>
-                  {t("stage.fpsBadge", {
-                    fps: streamStats.fps,
-                    w: streamStats.w || activeTarget.resolution[0],
-                    h: streamStats.h || activeTarget.resolution[1],
-                  })}
-                </div>
-              </div>
-
-              <div
-                style={{
-                  flex: 1,
-                  minHeight: 0,
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  padding: 12,
-                  position: "relative",
-                }}
-              >
-                <div style={{ position: "relative", maxWidth: "100%", maxHeight: "100%", display: "flex" }}>
-                  <canvas
-                    ref={canvasRef}
-                    onPointerDown={(e) => {
-                      pointerDownRef.current = true;
-                      dispatchCanvasPointer(e.clientX, e.clientY, true, 1);
-                    }}
-                    onPointerMove={(e) => {
-                      if (pointerDownRef.current) {
-                        dispatchCanvasPointer(e.clientX, e.clientY, true, 1);
-                      }
-                    }}
-                    onPointerUp={(e) => {
-                      if (pointerDownRef.current) {
-                        pointerDownRef.current = false;
-                        dispatchCanvasPointer(e.clientX, e.clientY, false, -1);
-                      }
-                    }}
-                    style={{
-                      maxWidth: "100%",
-                      maxHeight: "100%",
-                      borderRadius: 12,
-                      border: "1px solid var(--border-strong)",
-                      background: "#000",
-                      touchAction: "none",
-                    }}
-                  />
-                  {activeKeymap && (
-                    <div style={{ position: "absolute", inset: 0, pointerEvents: "none" }}>
-                      {activeKeymap.bindings.map((b, idx) => {
-                        const pos =
-                          b.action.kind === "joystick"
-                            ? { x: b.action.center_x_norm, y: b.action.center_y_norm, lbl: "WASD" }
-                            : b.action.kind === "tap" || b.action.kind === "rapid_tap" || b.action.kind === "auto_click"
-                            ? { x: b.action.x_norm, y: b.action.y_norm, lbl: b.trigger.replace("Key", "") }
-                            : b.action.kind === "aimed_skill"
-                            ? { x: b.action.origin_x_norm, y: b.action.origin_y_norm, lbl: b.trigger.replace("Key", "") }
-                            : null;
-                        if (!pos) return null;
-                        return (
-                          <div
-                            key={`${b.trigger}-${idx}`}
-                            style={{
-                              position: "absolute",
-                              left: `${pos.x * 100}%`,
-                              top: `${pos.y * 100}%`,
-                              transform: "translate(-50%, -50%)",
-                              padding: "3px 7px",
-                              borderRadius: 999,
-                              background: "rgba(16, 185, 129, 0.25)",
-                              border: "1px solid rgba(52, 211, 153, 0.7)",
-                              color: "#ecfdf5",
-                              fontSize: 10.5,
-                              fontWeight: 700,
-                            }}
-                          >
-                            {pos.lbl}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </div>
-
-              <div
-                style={{
-                  height: 44,
-                  padding: "0 12px",
-                  borderTop: "1px solid var(--border-subtle)",
-                  background: "var(--bg-chrome)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  gap: 8,
-                }}
-              >
-                <button
-                  className="kr-btn"
-                  onClick={() => void remoteApi.sendRemoteNav(activeHost.host_id, "back")}
-                >
-                  {t("stage.navBack")}
-                </button>
-                <button
-                  className="kr-btn"
-                  onClick={() => void remoteApi.sendRemoteNav(activeHost.host_id, "home")}
-                >
-                  {t("stage.navHome")}
-                </button>
-                <button
-                  className="kr-btn"
-                  onClick={() => void remoteApi.sendRemoteNav(activeHost.host_id, "recents")}
-                >
-                  {t("stage.navRecents")}
-                </button>
-                <button
-                  className="kr-btn"
-                  onClick={() => void remoteApi.sendRemoteNav(activeHost.host_id, "vol_up")}
-                >
-                  {t("stage.navVolUp")}
-                </button>
-                <button
-                  className="kr-btn"
-                  onClick={() => void remoteApi.sendRemoteNav(activeHost.host_id, "vol_down")}
-                >
-                  {t("stage.navVolDown")}
-                </button>
-                <button
-                  className="kr-btn"
-                  onClick={() => void remoteApi.sendRemoteNav(activeHost.host_id, "rotate")}
-                >
-                  {t("stage.navRotate")}
-                </button>
-                <div style={{ display: "flex", alignItems: "center", gap: 4, marginLeft: 8 }}>
-                  <input
-                    className="kr-input"
-                    style={{ width: 170 }}
-                    value={quickTextInput}
-                    onChange={(e) => setQuickTextInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && quickTextInput) {
-                        void remoteApi
-                          .sendRemoteText(activeHost.host_id, quickTextInput)
-                          .then(() => setQuickTextInput(""))
-                          .catch((err) => showToast(String(err)));
-                      }
-                    }}
-                    placeholder={t("stage.textInputPlaceholder")}
-                  />
-                  <button
-                    className="kr-btn primary"
-                    disabled={!quickTextInput}
-                    onClick={() => {
-                      if (!quickTextInput) return;
-                      void remoteApi
-                        .sendRemoteText(activeHost.host_id, quickTextInput)
-                        .then(() => setQuickTextInput(""))
-                        .catch((err) => showToast(String(err)));
-                    }}
-                  >
-                    {t("stage.sendTextBtn")}
-                  </button>
-                  <button
-                    className="kr-btn"
-                    onClick={() => {
-                      const tid = selectedTargetId ?? activeHost.targets[0]?.id ?? "primary";
-                      const sendText = async () => {
-                        let text = quickTextInput;
-                        if (!text && navigator.clipboard?.readText) {
-                          text = await navigator.clipboard.readText().catch(() => "");
-                        }
-                        if (!text) {
-                          showToast(t("stage.clipEmpty"));
-                          return;
-                        }
-                        await remoteApi.setRemoteClipboard(activeHost.host_id, tid, text);
-                        showToast(t("stage.clipPushed"));
-                      };
-                      void sendText().catch((err) => showToast(String(err)));
-                    }}
-                  >
-                    {t("stage.pushClipBtn")}
-                  </button>
-                  <button
-                    className="kr-btn"
-                    onClick={() => {
-                      const tid = selectedTargetId ?? activeHost.targets[0]?.id ?? "primary";
-                      void remoteApi
-                        .getRemoteClipboard(activeHost.host_id, tid)
-                        .then((txt) => {
-                          if (!txt) {
-                            showToast(t("stage.clipEmpty"));
-                            return;
-                          }
-                          setQuickTextInput(txt);
-                          void navigator.clipboard?.writeText(txt).catch(() => {});
-                          showToast(t("stage.clipPulled", { count: txt.length }));
-                        })
-                        .catch((err) => showToast(String(err)));
-                    }}
-                  >
-                    {t("stage.pullClipBtn")}
-                  </button>
-                </div>
-              </div>
-            </>
-          ) : (
-            <div
-              style={{
-                flex: 1,
-                display: "flex",
-                flexDirection: "column",
                 alignItems: "center",
                 justifyContent: "center",
-                textAlign: "center",
-                padding: 28,
+                flexShrink: 0,
               }}
             >
-              <div style={{ fontSize: 17, fontWeight: 700, marginBottom: 8 }}>
-                {t("stage.emptyTitle")}
+              <UserAvatarIcon size={16} />
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {account?.signed_in
+                  ? (account.display_name ?? account.email)
+                  : privateCloud?.enabled
+                    ? t("hosts.privateCloudHeaderLabel")
+                    : t("app.signInBtn")}
               </div>
-              <div style={{ fontSize: 12.5, color: "var(--text-secondary)", maxWidth: 460, lineHeight: 1.6 }}>
-                {t("stage.emptyDesc")}
+              <div style={{ fontSize: 10.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {account?.signed_in
+                  ? `v${displayVersion}`
+                  : privateCloud?.enabled
+                    ? `v${displayVersion} · ID ${privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}`
+                    : `v${displayVersion} · ${t("mobile.userCardSubtitle")}`}
               </div>
             </div>
-          )}
-        </main>
+          </button>
 
-        {/* Right Drawer: Apps / Desktop Shortcuts / APK Installer / Flavors */}
-        <aside
-          className="kr-drawer kr-scroll"
-          style={{
-            width: 310,
-            flexShrink: 0,
-            background: "var(--bg-chrome)",
-            borderLeft: "1px solid var(--border-subtle)",
-            padding: 12,
-            display: "flex",
-            flexDirection: "column",
-            gap: 10,
-          }}
-        >
           <div style={{ display: "flex", gap: 6 }}>
             <button
-              className={`kr-btn ${drawerTab === "apps" ? "active" : ""}`}
-              style={{ flex: 1 }}
-              onClick={() => setDrawerTab("apps")}
+              type="button"
+              className="kr-btn"
+              style={{ flex: 1, height: 32 }}
+              onClick={openSettings}
             >
-              {t("drawer.tabApps")}
+              {t("mobile.aboutAndSecurity")}
             </button>
             <button
-              className={`kr-btn ${drawerTab === "apk" ? "active" : ""}`}
-              style={{ flex: 1 }}
-              onClick={() => setDrawerTab("apk")}
+              type="button"
+              className="kr-btn"
+              style={{ width: 32, height: 32, padding: 0, flexShrink: 0 }}
+              title={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
+              aria-label={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
+              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
             >
-              {t("drawer.tabApk")}
-            </button>
-            <button
-              className={`kr-btn ${drawerTab === "presets" ? "active" : ""}`}
-              style={{ flex: 1 }}
-              onClick={() => setDrawerTab("presets")}
-            >
-              {t("drawer.tabPresets")}
+              {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
             </button>
           </div>
+        </div>
+      </aside>
 
-          {drawerTab === "apps" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <button
-                className="kr-btn primary"
-                disabled={!activeHost || !activeTarget || loadingApps}
-                onClick={() => void handleLoadApps()}
-              >
-                {loadingApps ? t("drawer.loadingApps") : t("drawer.loadAppsBtn")}
-              </button>
-
-              {apps.map((app) => (
-                <div
-                  key={app.package_name}
-                  className="kr-card"
-                  style={{ display: "flex", flexDirection: "column", gap: 6 }}
-                >
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    {app.icon_data_url ? (
-                      <img
-                        src={app.icon_data_url}
-                        alt={app.label}
-                        style={{ width: 28, height: 28, borderRadius: 6 }}
-                      />
-                    ) : (
-                      <div
-                        style={{
-                          width: 28,
-                          height: 28,
-                          borderRadius: 6,
-                          background: "var(--bg-elevated)",
-                        }}
-                      />
-                    )}
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ fontSize: 12, fontWeight: 600 }}>{app.label}</div>
-                      <div style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                        {app.package_name}
-                      </div>
-                    </div>
-                  </div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    <button
-                      className="kr-btn primary"
-                      onClick={() => {
-                        if (!activeHost || !activeTarget) return;
-                        void remoteApi.launchRemoteApp(
-                          activeHost.host_id,
-                          activeTarget.id,
-                          app.package_name,
-                          true,
-                          app.recommended_orientation
-                        );
-                      }}
-                    >
-                      {t("drawer.launchAppBtn")}
-                    </button>
-                    <button className="kr-btn" onClick={() => void handlePinShortcut(app)}>
-                      {t("drawer.pinDesktopBtn")}
-                    </button>
-                    <button className="kr-btn" onClick={() => void handleDownloadIosWebClip(app)}>
-                      {t("drawer.downloadWebClip")}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {drawerTab === "apk" && (
-            <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-                {t("drawer.dropHint")}
-              </div>
-              <input
-                className="kr-input"
-                value={apkPathInput}
-                onChange={(e) => setApkPathInput(e.target.value)}
-                placeholder={t("drawer.apkPathPlaceholder")}
-              />
-              <div style={{ display: "flex", gap: 6 }}>
-                <button className="kr-btn" style={{ flex: 1 }} onClick={() => void handleInspectApk()}>
-                  {t("drawer.inspectApkBtn")}
-                </button>
-                <button
-                  className="kr-btn primary"
-                  style={{ flex: 1 }}
-                  disabled={!activeHost || !activeTarget || !apkPathInput.trim() || installingApk}
-                  onClick={() => void handleInstallApk()}
-                >
-                  {installingApk ? t("drawer.installingApk") : t("drawer.installApkBtn")}
-                </button>
-              </div>
-              {apkPreview && (
-                <div
-                  style={{
-                    padding: 8,
-                    borderRadius: 8,
-                    background: "var(--bg-subbox)",
-                    border: "1px solid var(--border-subtle)",
-                    fontSize: 11.5,
-                    display: "flex",
-                    flexDirection: "column",
-                    gap: 4,
-                  }}
-                >
-                  <div style={{ fontWeight: 600 }}>
-                    {t("drawer.pkgSummary", {
-                      label: apkPreview.app_label,
-                      pkg: apkPreview.package_name,
-                      ver: apkPreview.version_name,
-                      sizeMb: (apkPreview.size_bytes / (1024 * 1024)).toFixed(1),
-                      splits: apkPreview.split_count,
-                    })}
-                  </div>
-                  <div
-                    style={{
-                      color: apkPreview.arm64_compatible
-                        ? "var(--accent-text)"
-                        : "var(--danger-text)",
-                    }}
-                  >
-                    {apkPreview.arm64_compatible
-                      ? t("drawer.abiCompatible")
-                      : t("drawer.abiIncompatible", { abis: apkPreview.native_abis.join(", ") })}
-                  </div>
-                </div>
+      {/* Main Content Column */}
+      <div className="kr-main-col">
+        {/* Clean Safe-Area Mobile Header (matches Mobile prototype right side) */}
+        <header className="kr-mobile-header">
+          <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+            <KuKuBotLogo size={26} />
+            <span style={{ fontSize: 17, fontWeight: 700, color: "var(--text-strong)", whiteSpace: "nowrap" }}>
+              {t("app.brand")}
+            </span>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ width: 34, height: 34, minHeight: 34, padding: 0, borderRadius: 999 }}
+              aria-label={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
+              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+            >
+              {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
+            </button>
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ width: 34, height: 34, minHeight: 34, padding: 0, borderRadius: 999 }}
+              aria-label={t("mobile.addDeviceBtn")}
+              onClick={() => setAddDeviceModalOpen(true)}
+            >
+              <ScanConnectIcon size={17} />
+            </button>
+            <button
+              type="button"
+              className={`kr-btn ${account?.signed_in || privateCloud?.enabled ? "" : "primary"}`}
+              style={{ height: 34, minHeight: 34, padding: "0 12px", borderRadius: 999, maxWidth: 140 }}
+              onClick={() => {
+                if (account?.signed_in || privateCloud?.enabled) {
+                  setActiveSection("settings");
+                } else {
+                  setAuthMode("login");
+                  setAccountModalOpen(true);
+                }
+              }}
+            >
+              {(account?.signed_in || privateCloud?.enabled) && (
+                <span style={{ width: 7, height: 7, borderRadius: 999, background: "var(--online)", flexShrink: 0 }} />
               )}
-            </div>
-          )}
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {account?.signed_in
+                  ? (account.display_name ?? account.email ?? t("mobile.tabMe"))
+                  : privateCloud?.enabled
+                    ? t("hosts.privateCloudHeaderLabel")
+                    : t("mobile.headerLoginBtn")}
+              </span>
+            </button>
+          </div>
+        </header>
 
-          {drawerTab === "presets" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {flavorInfo && (
-                <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                  <div style={{ fontSize: 12, fontWeight: 700 }}>{t("drawer.flavorCardTitle")}</div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                    {t("drawer.flavorLine", {
-                      flavor: flavorInfo.flavor,
-                      appId: flavorInfo.application_id,
-                      os: flavorInfo.os_platform,
-                    })}
-                  </div>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)", lineHeight: 1.5 }}>
-                    {t("drawer.desktopReserveNote")}
-                  </div>
-                </div>
-              )}
+        {activeSection === "devices" && (
+          <DeviceDashboard
+            t={t}
+            account={account}
+            privateCloud={privateCloud}
+            hosts={hosts}
+            cloudNodes={cloudNodes}
+            discovered={discovered}
+            bookmarks={bookmarks}
+            thumbnails={thumbnails}
+            agentHostStatus={agentHostStatus}
+            deviceFilter={deviceFilter}
+            setDeviceFilter={setDeviceFilter}
+            searchQuery={searchQuery}
+            setSearchQuery={setSearchQuery}
+            collapsedGroups={collapsedGroups}
+            toggleGroupCollapse={toggleGroupCollapse}
+            scanning={scanning}
+            connecting={connecting}
+            activeHostId={activeHost?.host_id ?? null}
+            activeTargetId={activeTarget?.id ?? null}
+            wallTargetKeys={wallTargetKeySet}
+            onScanLan={() => void handleScanLan()}
+            onRefreshSync={() => {
+              void handleScanLan();
+              void refreshHosts();
+              if (account?.signed_in && account.cloud_url) {
+                void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch((e) => showToast(String(e)));
+              } else if (privateCloud?.enabled) {
+                void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch((e) => showToast(String(e)));
+              }
+            }}
+            onOpenAddModal={() => setAddDeviceModalOpen(true)}
+            onOpenAuthModal={(mode) => {
+              setAuthMode(mode);
+              setAccountModalOpen(true);
+            }}
+            onOpenAgentSettings={openSettings}
+            onEnterVmControl={handleEnterVmControl}
+            onEnterCloudTarget={(node, targetId, dest) =>
+              handleConnectCloudMesh(node, targetId, dest)
+            }
+            onToggleWallTarget={handleToggleWallTarget}
+            onSelectConnectedTarget={(h, tg, dest) =>
+              handleSelectConnectedTarget(h, tg, dest)
+            }
+            onConnectCloudNode={(node, targetId) => handleConnectCloudMesh(node, targetId, "window")}
+            onConnectAddr={(label, addr, requiresPin, savedPin) => {
+              if (requiresPin && !pinInput.trim() && !savedPin) {
+                setPinPromptInput("");
+                setPinPrompt({ label, addr });
+                return;
+              }
+              void handleConnect(addr, savedPin ?? pinInput);
+            }}
+            onControlTarget={(hostId, targetId, action) => {
+              if (action === "start") {
+                const foundHost = hosts.find((h) => h.host_id === hostId);
+                const found = foundHost?.targets.find((tg) => tg.id === targetId);
+                if (foundHost && found) {
+                  startTargetIfNeeded(foundHost, found);
+                  return;
+                }
+              }
+              void remoteApi
+                .controlRemoteTarget(hostId, targetId, action)
+                .then(refreshHosts)
+                .catch((e) => showToast(String(e)));
+            }}
+            onRefreshHostTargets={(hostId) => {
+              void remoteApi.refreshHostTargets(hostId).then(refreshHosts).catch((e) => showToast(String(e)));
+            }}
+            onDisconnectHost={(hostId) => {
+              manualDisconnectIdsRef.current.add(hostId);
+              void remoteApi.disconnectRemoteHost(hostId).then(refreshHosts);
+            }}
+          />
+        )}
 
-              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-                  <div style={{ fontSize: 12, fontWeight: 700 }}>{t("drawer.presetsTitle")}</div>
-                  {activeKeymap && (
-                    <button className="kr-btn" onClick={() => setActiveKeymap(null)}>
-                      {t("drawer.disableKeymapBtn")}
-                    </button>
-                  )}
-                </div>
-                {presets.map((p) => {
-                  const isOn = activeKeymap?.package_name === `com.kukuvm.preset.${p.id}`;
-                  return (
-                    <div
-                      key={p.id}
-                      style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}
-                    >
-                      <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                        {t("drawer.presetRow", { name: p.name, count: p.binding_count })}
-                      </span>
-                      <button
-                        className={`kr-btn ${isOn ? "active" : ""}`}
-                        onClick={() => {
-                          if (isOn) {
-                            setActiveKeymap(null);
-                            return;
-                          }
-                          void remoteApi
-                            .getBuiltinKeymapProfile(p.id, `com.kukuvm.preset.${p.id}`)
-                            .then((prof) => {
-                              setActiveKeymap(prof);
-                              showToast(t("drawer.keymapActivated", { name: p.name }));
-                            })
-                            .catch((e) => showToast(String(e)));
-                        }}
-                      >
-                        {isOn ? t("drawer.activeKeymapBtn") : t("drawer.activateKeymapBtn")}
-                      </button>
-                    </div>
+        {activeSection === "stage" && renderStageView(false)}
+
+        {activeSection === "transfer" && (
+          <TransferToolsView
+            t={t}
+            hosts={hosts}
+            cloudNodes={cloudNodes}
+            activeHost={activeHost}
+            activeTarget={activeTarget}
+            onSelectTransferTarget={(hostId, targetId) => {
+              setSelectedHostId(hostId);
+              setSelectedTargetId(targetId);
+            }}
+            onConnectCloudHostForTransfer={(node, targetId) =>
+              handleConnectCloudMesh(node, targetId, "transfer")
+            }
+            onReconnectHost={async (hostId) => {
+              const matchedNode = cloudNodes.find((n) => n.device_id === hostId);
+              if (matchedNode) {
+                try {
+                  await remoteApi.smartConnectMeshNode(
+                    matchedNode,
+                    pinInput,
+                    selectedSelfHostedId || null,
+                    selectedOfficialNodeId || null
                   );
-                })}
-              </div>
-            </div>
-          )}
-        </aside>
+                  await refreshHosts();
+                  return true;
+                } catch {
+                  return false;
+                }
+              }
+              const existing = hosts.find((h) => h.host_id === hostId);
+              if (existing?.addr && !existing.addr.startsWith("ws")) {
+                try {
+                  await remoteApi.connectRemoteHost(existing.addr, pinInput || null);
+                  await refreshHosts();
+                  return true;
+                } catch {
+                  return false;
+                }
+              }
+              return false;
+            }}
+            apps={apps}
+            loadingApps={loadingApps}
+            apkPathInput={apkPathInput}
+            setApkPathInput={setApkPathInput}
+            apkPreview={apkPreview}
+            installingApk={installingApk}
+            apkFileInputRef={apkFileInputRef}
+            genericFileInputRef={genericFileInputRef}
+            genericFilePath={genericFilePath}
+            setGenericFilePath={setGenericFilePath}
+            sendingFile={sendingFile}
+            presets={presets}
+            activeKeymap={activeKeymap}
+            onGoDevices={() => setActiveSection("devices")}
+            onLoadApps={() => void handleLoadApps()}
+            onLaunchApp={(app) => {
+              if (!activeHost || !activeTarget) return;
+              void remoteApi.launchRemoteApp(
+                activeHost.host_id,
+                activeTarget.id,
+                app.package_name,
+                true,
+                app.recommended_orientation
+              );
+              handleEnterVmControl(activeHost.host_id, activeTarget);
+            }}
+            onPinShortcut={(app) => void handlePinShortcut(app)}
+            onDownloadWebClip={(app) => void handleDownloadIosWebClip(app)}
+            onPickApkFile={(file) => {
+              void remoteApi
+                .stageLocalPackageFile(file)
+                .then(async (staged) => {
+                  setApkPathInput(staged);
+                  setApkPreview(await remoteApi.inspectLocalPackage(staged));
+                })
+                .catch((err) => showToast(String(err)));
+            }}
+            onPickGenericFile={(file) => {
+              void remoteApi
+                .stageLocalPackageFile(file)
+                .then((staged) => setGenericFilePath(staged))
+                .catch((err) => showToast(String(err)));
+            }}
+            onInspectApk={() => void handleInspectApk()}
+            onInstallApk={() => void handleInstallApk()}
+            onSendGenericFile={() => void handleSendGenericFile()}
+            onTogglePreset={(p) => {
+              const isOn = activeKeymap?.package_name === `com.kukuvm.preset.${p.id}`;
+              if (isOn) {
+                setActiveKeymap(null);
+                return;
+              }
+              void remoteApi
+                .getBuiltinKeymapProfile(p.id, `com.kukuvm.preset.${p.id}`)
+                .then((prof) => {
+                  setActiveKeymap(prof);
+                  showToast(t("drawer.keymapActivated", { name: p.name }));
+                })
+                .catch((e) => showToast(String(e)));
+            }}
+            onDisableKeymap={() => setActiveKeymap(null)}
+            onShowToast={showToast}
+          />
+        )}
+
+        {activeSection === "settings" && renderSettingsView()}
+
+        {/* Mobile 5-Slot Bottom Tab Bar with Elevated Center Quick-Connect FAB */}
+        <nav className="kr-mobile-tabs">
+          <button
+            type="button"
+            className={`kr-mobile-tab-btn ${activeSection === "devices" ? "active" : ""}`}
+            onClick={() => setActiveSection("devices")}
+          >
+            <MonitorIcon size={19} />
+            <span>{t("mobile.tabDevices")}</span>
+          </button>
+          <button
+            type="button"
+            className={`kr-mobile-tab-btn ${activeSection === "stage" ? "active" : ""}`}
+            onClick={() => setActiveSection("stage")}
+          >
+            <ScreenWallIcon size={19} />
+            <span>{t("mobile.tabStage")}</span>
+            {wallEntries.length > 0 && (
+              <span
+                style={{
+                  position: "absolute",
+                  top: 6,
+                  right: "24%",
+                  width: 6,
+                  height: 6,
+                  borderRadius: 999,
+                  background: "var(--online)",
+                }}
+              />
+            )}
+          </button>
+          <button
+            type="button"
+            className="kr-fab-wrap"
+            onClick={() => setAddDeviceModalOpen(true)}
+          >
+            <span className="kr-fab-circle">
+              <ScanConnectIcon size={20} />
+            </span>
+            <span>{t("mobile.tabScanConnect")}</span>
+          </button>
+          <button
+            type="button"
+            className={`kr-mobile-tab-btn ${activeSection === "transfer" ? "active" : ""}`}
+            onClick={() => setActiveSection("transfer")}
+          >
+            <FolderTransferIcon size={19} />
+            <span>{t("mobile.tabTools")}</span>
+          </button>
+          <button
+            type="button"
+            className={`kr-mobile-tab-btn ${activeSection === "settings" ? "active" : ""}`}
+            onClick={() => setActiveSection("settings")}
+          >
+            <UserAvatarIcon size={19} />
+            <span>{t("mobile.tabMe")}</span>
+          </button>
+        </nav>
       </div>
 
-      {/* Pioneer Free Account Modal */}
-      {accountModalOpen && (
-        <div
-          style={{
-            position: "fixed",
-            inset: 0,
-            background: "var(--bg-modal-backdrop)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            zIndex: 50,
-          }}
-        >
-          <div className="kr-card" style={{ width: 380, padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ fontSize: 15, fontWeight: 700 }}>{t("app.accountModalTitle")}</div>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-              {t("app.accountModalDesc")}
-            </div>
-            <input
-              className="kr-input"
-              value={emailInput}
-              onChange={(e) => setEmailInput(e.target.value)}
-              placeholder={t("app.emailPlaceholder")}
-            />
-            <input
-              className="kr-input"
-              value={cloudUrlInput}
-              onChange={(e) => setCloudUrlInput(e.target.value)}
-              placeholder={t("app.cloudUrlPlaceholder")}
-            />
-            <div
-              style={{
-                padding: "9px 10px",
-                borderRadius: 8,
-                background: "rgba(239, 68, 68, 0.14)",
-                border: "1px solid rgba(239, 68, 68, 0.45)",
-                color: "var(--danger-text)",
-                fontSize: 11.5,
-                lineHeight: 1.5,
-              }}
-            >
-              {t("app.securityWarnAgent")}
-            </div>
-            <label
-              style={{
-                display: "flex",
-                alignItems: "flex-start",
-                gap: 7,
-                fontSize: 11.5,
-                color: "var(--text-primary)",
-                cursor: "pointer",
-              }}
-            >
-              <input
-                type="checkbox"
-                checked={selfAccountAck}
-                onChange={(e) => setSelfAccountAck(e.target.checked)}
-              />
-              <span>{t("app.securityWarnAck")}</span>
-            </label>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-              <button
-                className="kr-btn"
-                onClick={() => {
-                  setAccountModalOpen(false);
-                  setSelfAccountAck(false);
-                }}
-              >
-                {t("app.cancel")}
-              </button>
-              <button
-                className="kr-btn primary"
-                disabled={!selfAccountAck}
-                onClick={() => {
-                  void remoteApi
-                    .signInPioneerAccount(emailInput, cloudUrlInput)
-                    .then((sess) => {
-                      setAccount(sess);
-                      setAccountModalOpen(false);
-                      setSelfAccountAck(false);
-                      if (sess.cloud_url) {
-                        void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
-                        void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
-                      }
-                    })
-                    .catch((e) => showToast(String(e)));
-                }}
-              >
-                {t("app.confirmSignIn")}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {toast && (
-        <div
-          style={{
-            position: "fixed",
-            bottom: 14,
-            right: 14,
-            padding: "8px 12px",
-            borderRadius: 8,
-            background: "var(--bg-elevated)",
-            border: "1px solid var(--border-strong)",
-            fontSize: 12,
-            zIndex: 60,
-          }}
-        >
-          {toast}
-        </div>
-      )}
+      {sharedModals}
     </div>
   );
 }

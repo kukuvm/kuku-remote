@@ -1,20 +1,36 @@
 package com.kukuvm.remote.agent
 
+import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import android.util.Base64
+import android.view.WindowManager
+import android.webkit.WebView
 import androidx.activity.result.ActivityResult
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.kukuvm.remote.KukuWindowInsetsBridge
 import java.io.File
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 @InvokeArg
 class AgentInstallArgs {
@@ -31,23 +47,93 @@ class BlackoutArgs {
     var enabled: Boolean = false
 }
 
+@InvokeArg
+class AgentTouchArgs {
+    var pointerId: Int = 0
+    var phase: String = "down" // "down" | "move" | "up" | "cancel"
+    var normX: Float = 0.5f
+    var normY: Float = 0.5f
+}
+
+@InvokeArg
+class AgentNavArgs {
+    var action: String = "back" // "back" | "home" | "recents" | "lock"
+}
+
+@InvokeArg
+class AgentFrameArgs {
+    var sinceSeq: Long = 0L
+}
+
+@InvokeArg
+class AgentBitrateArgs {
+    var bitrateBps: Int = 2_000_000
+}
+
+@InvokeArg
+class AgentCaptureModeArgs {
+    var h264: Boolean = true
+}
+
+@InvokeArg
+class AgentClipboardArgs {
+    var text: String = ""
+}
+
+@InvokeArg
+class AgentLaunchAppArgs {
+    var packageName: String = ""
+}
+
+@InvokeArg
+class AgentVolumeArgs {
+    var direction: Int = 1 // +1 raise, -1 lower
+}
+
+@InvokeArg
+class AgentBarThemeArgs {
+    var light: Boolean = false
+}
+
 /**
  * Tauri 2 Android Agent Plugin (`com.kukuvm.remote.agent` & `.full`, `docs/08` §6.2).
  *
- * Compiled ONLY into `agent` and `full` productFlavors (physically omitted from `controller` APK).
+ * Powers both Android-to-Android direct mutual control and Apple (`macOS`/`iOS`)-to-Android
+ * control with hardware `MediaCodec` H.264 streaming, 10-slot Accessibility multitouch,
+ * system clipboard/app launch/volume/wake/lock, and mandatory anti-spy kill switches.
  */
 @TauriPlugin
 class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
+
+    override fun load(webView: WebView) {
+        super.load(webView)
+        KukuWindowInsetsBridge.attach(activity, webView)
+    }
+
+    @Command
+    fun setSystemBarTheme(invoke: Invoke) {
+        val args = invoke.parseArgs(AgentBarThemeArgs::class.java)
+        KukuWindowInsetsBridge.setSystemBarTheme(activity, args.light)
+        invoke.resolve()
+    }
 
     @Command
     fun getAgentStatus(invoke: Invoke) {
         val svc = KukuAccessibilityService.instance
         val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val bm = activity.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val batteryPct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            ?.takeIf { it in 0..100 }
         val ret = JSObject()
         ret.put("accessibilityEnabled", svc != null)
         ret.put("mediaProjectionActive", KukuMediaProjectionService.isCapturing())
+        ret.put("h264Active", KukuMediaProjectionService.isH264Active())
         ret.put("batteryWhitelist", pm?.isIgnoringBatteryOptimizations(activity.packageName) == true)
         ret.put("manufacturer", Build.MANUFACTURER)
+        ret.put("model", Build.MODEL)
+        if (batteryPct != null) {
+            ret.put("batteryPercent", batteryPct)
+        }
         invoke.resolve(ret)
     }
 
@@ -59,6 +145,16 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve(ret)
             return
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+        ) {
+            ActivityCompat.requestPermissions(
+                activity,
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                1903,
+            )
+        }
         val mpm = activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         startActivityForResult(invoke, mpm.createScreenCaptureIntent(), "onMediaProjectionResult")
     }
@@ -67,10 +163,30 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     private fun onMediaProjectionResult(invoke: Invoke, result: ActivityResult) {
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
+            val dm = activity.resources.displayMetrics
+            val rawW: Int
+            val rawH: Int
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val wm = activity.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                val bounds = wm.currentWindowMetrics.bounds
+                rawW = bounds.width().coerceAtLeast(360)
+                rawH = bounds.height().coerceAtLeast(360)
+            } else {
+                rawW = dm.widthPixels.coerceAtLeast(360)
+                rawH = dm.heightPixels.coerceAtLeast(360)
+            }
+            val longEdge = max(rawW, rawH)
+            val scale = if (longEdge > 1280) 1280.0 / longEdge else 1.0
+            val capW = ((rawW * scale).roundToInt().coerceAtLeast(320)) and -2
+            val capH = ((rawH * scale).roundToInt().coerceAtLeast(320)) and -2
+
             val svcIntent = Intent(activity, KukuMediaProjectionService::class.java).apply {
                 action = KukuMediaProjectionService.ACTION_START
                 putExtra(KukuMediaProjectionService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(KukuMediaProjectionService.EXTRA_RESULT_DATA, data)
+                putExtra(KukuMediaProjectionService.EXTRA_WIDTH, capW)
+                putExtra(KukuMediaProjectionService.EXTRA_HEIGHT, capH)
+                putExtra(KukuMediaProjectionService.EXTRA_DPI, dm.densityDpi.coerceIn(120, 640))
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 activity.startForegroundService(svcIntent)
@@ -83,6 +199,227 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         } else {
             invoke.reject("screen capture permission denied by user")
         }
+    }
+
+    @Command
+    fun dispatchTouch(invoke: Invoke) {
+        val svc = KukuAccessibilityService.instance
+        if (svc == null) {
+            invoke.reject("accessibility service not enabled")
+            return
+        }
+        val args = invoke.parseArgs(AgentTouchArgs::class.java)
+        val phase = when (args.phase.lowercase()) {
+            "down" -> PointerPhase.DOWN
+            "move" -> PointerPhase.MOVE
+            "up" -> PointerPhase.UP
+            "cancel" -> PointerPhase.CANCEL
+            else -> PointerPhase.CANCEL
+        }
+        val ok = svc.dispatchNormalizedTouch(args.pointerId, phase, args.normX, args.normY)
+        val ret = JSObject()
+        ret.put("ok", ok)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun performGlobalNav(invoke: Invoke) {
+        val svc = KukuAccessibilityService.instance
+        if (svc == null) {
+            invoke.reject("accessibility service not enabled")
+            return
+        }
+        val args = invoke.parseArgs(AgentNavArgs::class.java)
+        val action = when (args.action.lowercase()) {
+            "home" -> GlobalNavAction.HOME
+            "recents" -> GlobalNavAction.RECENTS
+            "lock" -> GlobalNavAction.LOCK_SCREEN
+            else -> GlobalNavAction.BACK
+        }
+        val ok = svc.performNav(action)
+        val ret = JSObject()
+        ret.put("ok", ok)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun adjustVolume(invoke: Invoke) {
+        val args = invoke.parseArgs(AgentVolumeArgs::class.java)
+        val am = activity.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        val dir = if (args.direction >= 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+        am?.adjustVolume(dir, AudioManager.FLAG_SHOW_UI)
+        val ret = JSObject()
+        ret.put("ok", am != null)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun wakeScreen(invoke: Invoke) {
+        val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        @Suppress("DEPRECATION")
+        val wl = pm?.newWakeLock(
+            PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+            "kuku:remote_wake",
+        )
+        runCatching { wl?.acquire(3_000L) }
+        val ret = JSObject()
+        ret.put("ok", wl != null)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun getSystemClipboard(invoke: Invoke) {
+        activity.runOnUiThread {
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val text = runCatching {
+                cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                    ?.getItemAt(0)
+                    ?.coerceToText(activity)
+                    ?.toString()
+            }.getOrNull().orEmpty()
+            val ret = JSObject()
+            ret.put("text", text)
+            invoke.resolve(ret)
+        }
+    }
+
+    @Command
+    fun setSystemClipboard(invoke: Invoke) {
+        val text = invoke.parseArgs(AgentClipboardArgs::class.java).text
+        activity.runOnUiThread {
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            runCatching {
+                cm?.setPrimaryClip(ClipData.newPlainText("KuKu Remote", text))
+            }
+            val ret = JSObject()
+            ret.put("ok", cm != null)
+            invoke.resolve(ret)
+        }
+    }
+
+    @Command
+    fun listInstalledApps(invoke: Invoke) {
+        val pm = activity.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, 0)
+            }
+        }.getOrDefault(emptyList())
+
+        val arr = JSArray()
+        val seen = HashSet<String>()
+        for (ri in resolved) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (!seen.add(pkg)) continue
+            val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(pkg)
+            val appInfo = ri.activityInfo?.applicationInfo
+            val isGame = appInfo != null &&
+                (appInfo.category == ApplicationInfo.CATEGORY_GAME ||
+                    (appInfo.flags and ApplicationInfo.FLAG_IS_GAME) != 0)
+            val versionName = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L)).versionName
+                } else {
+                    @Suppress("DEPRECATION")
+                    pm.getPackageInfo(pkg, 0).versionName
+                }
+            }.getOrNull().orEmpty()
+            val item = JSObject()
+            item.put("packageName", pkg)
+            item.put("label", label)
+            item.put("versionName", versionName.ifBlank { "1.0" })
+            item.put("isGame", isGame)
+            item.put("recommendedOrientation", if (isGame) "landscape" else "portrait")
+            arr.put(item)
+        }
+        val ret = JSObject()
+        ret.put("apps", arr)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun launchApp(invoke: Invoke) {
+        val pkg = invoke.parseArgs(AgentLaunchAppArgs::class.java).packageName.trim()
+        if (pkg.isEmpty()) {
+            invoke.reject("empty package name")
+            return
+        }
+        val launch = activity.packageManager.getLaunchIntentForPackage(pkg)
+        if (launch == null) {
+            invoke.reject("app '$pkg' is not launchable")
+            return
+        }
+        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        runCatching {
+            activity.startActivity(launch)
+            val ret = JSObject()
+            ret.put("detail", "launched $pkg")
+            invoke.resolve(ret)
+        }.onFailure { err ->
+            invoke.reject(err.message ?: "failed to launch $pkg")
+        }
+    }
+
+    @Command
+    fun getLatestH264Frame(invoke: Invoke) {
+        val args = invoke.parseArgs(AgentFrameArgs::class.java)
+        val ret = JSObject()
+        ret.put("capturing", KukuMediaProjectionService.isCapturing())
+        ret.put("h264Active", KukuMediaProjectionService.isH264Active())
+        val unit = KukuMediaProjectionService.popNextH264Frame(args.sinceSeq)
+        if (unit != null) {
+            ret.put("seq", unit.seq)
+            ret.put("width", unit.width)
+            ret.put("height", unit.height)
+            ret.put("keyframe", unit.keyframe)
+            ret.put("annexBBase64", Base64.encodeToString(unit.annexB, Base64.NO_WRAP))
+        } else {
+            ret.put("seq", KukuMediaProjectionService.latestH264Seq())
+        }
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun requestH264Keyframe(invoke: Invoke) {
+        KukuMediaProjectionService.requestSyncFrame()
+        invoke.resolve()
+    }
+
+    @Command
+    fun setH264Bitrate(invoke: Invoke) {
+        val bps = invoke.parseArgs(AgentBitrateArgs::class.java).bitrateBps
+        KukuMediaProjectionService.setBitrate(bps)
+        invoke.resolve()
+    }
+
+    @Command
+    fun setCaptureMode(invoke: Invoke) {
+        val h264 = invoke.parseArgs(AgentCaptureModeArgs::class.java).h264
+        KukuMediaProjectionService.setCaptureMode(h264)
+        invoke.resolve()
+    }
+
+    @Command
+    fun getLatestFrame(invoke: Invoke) {
+        val args = invoke.parseArgs(AgentFrameArgs::class.java)
+        val seq = KukuMediaProjectionService.latestFrameSeq()
+        val ret = JSObject()
+        ret.put("capturing", KukuMediaProjectionService.isCapturing())
+        ret.put("h264Active", KukuMediaProjectionService.isH264Active())
+        ret.put("seq", seq)
+        if (seq > args.sinceSeq) {
+            val snap = KukuMediaProjectionService.snapshotLatestFrame()
+            if (snap != null) {
+                ret.put("width", snap.second)
+                ret.put("height", snap.third)
+                ret.put("rgbaBase64", Base64.encodeToString(snap.first, Base64.NO_WRAP))
+            }
+        }
+        invoke.resolve(ret)
     }
 
     @Command

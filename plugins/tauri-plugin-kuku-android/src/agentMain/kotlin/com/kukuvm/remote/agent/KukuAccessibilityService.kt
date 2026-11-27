@@ -2,9 +2,18 @@ package com.kukuvm.remote.agent
 
 import android.accessibilityservice.AccessibilityService
 import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.view.Gravity
 import android.view.KeyEvent
+import android.view.View
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import android.widget.FrameLayout
+import android.widget.TextView
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -23,6 +32,8 @@ class KukuAccessibilityService : AccessibilityService() {
 
     private var synthesizer: AccessibilitySlotSynthesizer? = null
     private val lastVolumeDownMs = AtomicLong(0L)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var blackoutView: View? = null
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -58,6 +69,7 @@ class KukuAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        hideBlackoutOverlay()
         synthesizer?.releaseAllPointers()
         synthesizer = null
         serviceConnected.set(false)
@@ -95,6 +107,59 @@ class KukuAccessibilityService : AccessibilityService() {
             setRemoteSessionActiveCount(1)
         }
         setBlackoutState(enabled)
+        if (enabled) {
+            showBlackoutOverlay()
+        } else {
+            hideBlackoutOverlay()
+        }
+    }
+
+    private fun showBlackoutOverlay() {
+        mainHandler.post {
+            if (!blackoutEnabled.get() || blackoutView != null) {
+                return@post
+            }
+            val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return@post
+            val container = FrameLayout(this).apply {
+                setBackgroundColor(Color.BLACK)
+            }
+            val hint = TextView(this).apply {
+                text = "KuKu Remote Privacy Blackout · Vol-Down x2 to disconnect"
+                setTextColor(0x33FFFFFF)
+                textSize = 11f
+                gravity = Gravity.CENTER
+            }
+            container.addView(
+                hint,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+                ),
+            )
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.OPAQUE,
+            )
+            runCatching {
+                wm.addView(container, params)
+                blackoutView = container
+            }
+        }
+    }
+
+    private fun hideBlackoutOverlay() {
+        mainHandler.post {
+            val view = blackoutView ?: return@post
+            blackoutView = null
+            val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return@post
+            runCatching { wm.removeViewImmediate(view) }
+        }
     }
 
     companion object {
@@ -120,12 +185,17 @@ class KukuAccessibilityService : AccessibilityService() {
             activeRemoteSessions.set(count.coerceAtLeast(0))
             if (count <= 0) {
                 blackoutEnabled.set(false)
+                instance?.hideBlackoutOverlay()
                 instance?.synthesizer?.releaseAllPointers()
             }
         }
 
         fun setBlackoutState(enabled: Boolean) {
-            blackoutEnabled.set(enabled && activeRemoteSessions.get() > 0)
+            val active = enabled && activeRemoteSessions.get() > 0
+            blackoutEnabled.set(active)
+            if (!active) {
+                instance?.hideBlackoutOverlay()
+            }
         }
 
         fun registerEmergencyDisconnectListener(listener: (String) -> Unit) {
@@ -139,6 +209,7 @@ class KukuAccessibilityService : AccessibilityService() {
         fun triggerEmergencyDisconnect(reason: String) {
             activeRemoteSessions.set(0)
             blackoutEnabled.set(false)
+            instance?.hideBlackoutOverlay()
             instance?.synthesizer?.releaseAllPointers()
             instance?.let { svc ->
                 svc.sendBroadcast(
