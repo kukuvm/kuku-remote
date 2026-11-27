@@ -545,6 +545,12 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
 static KukuMacCaptureOutput *gCapture = nil;
 static os_unfair_lock gInitLock = OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock gPermProbeLock = OS_UNFAIR_LOCK_INIT;
+static volatile int gScreenCaptureConfirmed = 0;
+static volatile int gScreenCaptureRequested = 0;
+static volatile int gScreenCaptureProbeInFlight = 0;
+static CFAbsoluteTime gLastScreenCaptureProbeAt = 0.0;
+static NSString * const kKukuScreenCapturePromptedKey = @"kuku.screenCapturePromptedOnce";
 
 static KukuMacCaptureOutput *kuku_get_capture_singleton(void) {
     os_unfair_lock_lock(&gInitLock);
@@ -556,16 +562,101 @@ static KukuMacCaptureOutput *kuku_get_capture_singleton(void) {
     return inst;
 }
 
+static int kuku_probe_sck_sync_ms(int timeout_ms) {
+    __block int granted = 0;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                               onScreenWindowsOnly:YES
+                                                 completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+        if (!error && content && content.displays.count > 0) {
+            granted = 1;
+            gScreenCaptureConfirmed = 1;
+        }
+        dispatch_semaphore_signal(sem);
+    }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeout_ms * NSEC_PER_MSEC));
+    return granted;
+}
+
+static void kuku_trigger_async_sck_probe_if_prompted(void) {
+    if (gScreenCaptureConfirmed) {
+        return;
+    }
+    BOOL promptedBefore = (gScreenCaptureRequested != 0)
+        || [[NSUserDefaults standardUserDefaults] boolForKey:kKukuScreenCapturePromptedKey];
+    if (!promptedBefore) {
+        return;
+    }
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    os_unfair_lock_lock(&gPermProbeLock);
+    if (gScreenCaptureProbeInFlight || (now - gLastScreenCaptureProbeAt) < 0.65) {
+        os_unfair_lock_unlock(&gPermProbeLock);
+        return;
+    }
+    gScreenCaptureProbeInFlight = 1;
+    gLastScreenCaptureProbeAt = now;
+    os_unfair_lock_unlock(&gPermProbeLock);
+
+    [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                               onScreenWindowsOnly:YES
+                                                 completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+        if (!error && content && content.displays.count > 0) {
+            gScreenCaptureConfirmed = 1;
+        }
+        os_unfair_lock_lock(&gPermProbeLock);
+        gScreenCaptureProbeInFlight = 0;
+        os_unfair_lock_unlock(&gPermProbeLock);
+    }];
+}
+
 int kuku_macos_preflight_screen_capture(void) {
-    return CGPreflightScreenCaptureAccess() ? 1 : 0;
+    if (gScreenCaptureConfirmed) {
+        return 1;
+    }
+    if (CGPreflightScreenCaptureAccess()) {
+        gScreenCaptureConfirmed = 1;
+        return 1;
+    }
+    // `CGPreflightScreenCaptureAccess()` caches `false` for the lifetime of a process launched
+    // before Screen Recording was toggled ON. Once the user has initiated authorization, probe
+    // `SCShareableContent` asynchronously so toggling the switch ON is detected within <0.8s
+    // without restarting the app and without ever popping an unrequested dialog on first launch.
+    kuku_trigger_async_sck_probe_if_prompted();
+    return gScreenCaptureConfirmed ? 1 : 0;
+}
+
+int kuku_macos_probe_screen_capture_live(void) {
+    if (gScreenCaptureConfirmed || CGPreflightScreenCaptureAccess()) {
+        gScreenCaptureConfirmed = 1;
+        return 1;
+    }
+    BOOL promptedBefore = (gScreenCaptureRequested != 0)
+        || [[NSUserDefaults standardUserDefaults] boolForKey:kKukuScreenCapturePromptedKey];
+    if (!promptedBefore) {
+        return 0;
+    }
+    return kuku_probe_sck_sync_ms(350);
 }
 
 int kuku_macos_request_screen_capture(void) {
-    return CGRequestScreenCaptureAccess() ? 1 : 0;
+    gScreenCaptureRequested = 1;
+    [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kKukuScreenCapturePromptedKey];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    if (gScreenCaptureConfirmed || CGPreflightScreenCaptureAccess()) {
+        gScreenCaptureConfirmed = 1;
+        return 1;
+    }
+    BOOL ok = CGRequestScreenCaptureAccess();
+    if (ok) {
+        gScreenCaptureConfirmed = 1;
+        return 1;
+    }
+    return 0;
 }
 
 int kuku_macos_is_accessibility_trusted(void) {
-    return AXIsProcessTrusted() ? 1 : 0;
+    NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt : @NO};
+    return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts) ? 1 : 0;
 }
 
 int kuku_macos_prompt_accessibility(void) {
@@ -574,9 +665,6 @@ int kuku_macos_prompt_accessibility(void) {
 }
 
 int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h, uint32_t fps) {
-    if (!CGPreflightScreenCaptureAccess()) {
-        return -1;
-    }
     KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
     os_unfair_lock_lock(&cap->_lock);
     BOOL alreadySame = cap->_active && cap->_displayId == display_id && cap->_stream != nil;
@@ -669,6 +757,7 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
             if (startErr) {
                 resultCode = -5;
             } else {
+                gScreenCaptureConfirmed = 1;
                 os_unfair_lock_lock(&cap->_lock);
                 cap->_stream = stream;
                 cap->_displayId = target.displayID;

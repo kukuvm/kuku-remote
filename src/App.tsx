@@ -329,6 +329,12 @@ export default function App() {
     h: 0,
   });
 
+  const desktopPermsComplete = Boolean(
+    !desktopPermissions?.supported ||
+      ((desktopPermissions.screen_capture_granted || agentHostStatus?.screen_capture_granted) &&
+        (desktopPermissions.input_control_granted || agentHostStatus?.input_control_granted)),
+  );
+
   useEffect(() => {
     const refreshPermissionsAndAgent = () => {
       void remoteApi
@@ -340,15 +346,23 @@ export default function App() {
         .then(setAgentHostStatus)
         .catch(() => {});
     };
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        refreshPermissionsAndAgent();
+      }
+    };
     refreshPermissionsAndAgent();
     window.addEventListener("focus", refreshPermissionsAndAgent);
+    document.addEventListener("visibilitychange", onVisibility);
     const shouldPoll = windowView.kind === "settings" || activeSection === "settings";
-    const timer = shouldPoll ? window.setInterval(refreshPermissionsAndAgent, 2500) : null;
+    const pollMs = desktopPermsComplete ? 2500 : 750;
+    const timer = shouldPoll ? window.setInterval(refreshPermissionsAndAgent, pollMs) : null;
     return () => {
       window.removeEventListener("focus", refreshPermissionsAndAgent);
+      document.removeEventListener("visibilitychange", onVisibility);
       if (timer !== null) window.clearInterval(timer);
     };
-  }, [activeSection, windowView.kind]);
+  }, [activeSection, windowView.kind, desktopPermsComplete]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -2654,6 +2668,12 @@ export default function App() {
             .then((perms) => {
               setDesktopPermissions(perms);
               void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+              for (const delay of [500, 1200, 2200]) {
+                window.setTimeout(() => {
+                  void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
+                  void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+                }, delay);
+              }
             })
             .catch((e) => showToast(String(e)));
         } else {
@@ -2670,6 +2690,12 @@ export default function App() {
             .then((perms) => {
               setDesktopPermissions(perms);
               void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+              for (const delay of [500, 1200, 2200]) {
+                window.setTimeout(() => {
+                  void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
+                  void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+                }, delay);
+              }
             })
             .catch((e) => showToast(String(e)));
         } else {

@@ -36,6 +36,10 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
+    "macOS": {
+      "signingIdentity": "-",
+      "minimumSystemVersion": "13.0"
+    },
     "fileAssociations": [
       {
         "ext": ["apk", "apks"],
