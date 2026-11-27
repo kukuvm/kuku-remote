@@ -1391,7 +1391,7 @@ async fn connect_via_relay_paths(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let rtts: Vec<RelayNodeRttProbe> = if explicit_node.is_none() {
-        probe_official_relay_rtts(c, tok).await
+        peek_or_warm_official_relay_rtts(c, tok)
     } else {
         Vec::new()
     };
@@ -1432,6 +1432,28 @@ async fn connect_via_relay_paths(
 static RELAY_RTT_TABLE_CACHE: OnceLock<
     RwLock<Option<(String, Vec<RelayNodeRttProbe>, Instant)>>,
 > = OnceLock::new();
+
+/// Non-blocking 0ms RTT table lookup for instant cold connections: returns cached RTT probes if
+/// warm (<180s), or returns empty immediately while refreshing the RTT cache in the background.
+pub fn peek_or_warm_official_relay_rtts(
+    cloud: &CloudClient,
+    access_token: &str,
+) -> Vec<RelayNodeRttProbe> {
+    let cache = RELAY_RTT_TABLE_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = cache.read() {
+        if let Some((ref base, ref list, ts)) = *guard {
+            if base == &cloud.base_url && ts.elapsed() < Duration::from_secs(180) {
+                return list.clone();
+            }
+        }
+    }
+    let c_bg = cloud.clone();
+    let tok_bg = access_token.to_owned();
+    crate::spawn_detached("kuku-relay-rtt-warm", async move {
+        let _ = probe_official_relay_rtts(&c_bg, &tok_bg).await;
+    });
+    Vec::new()
+}
 
 /// Probes all verified Official Relay nodes in parallel (450ms budget, 120s cache) so `KuKu Cloud`
 /// can combine client-observed RTT with real-time server load (sessions / bandwidth / CPU) when
@@ -1522,11 +1544,27 @@ pub async fn smart_connect_mesh_node(
         }
     }
 
-    let has_initial_direct = !initial_direct.is_empty();
-    let has_lan_direct = initial_direct.iter().any(|a| {
+    let my_lan_prefixes: HashSet<[u8; 3]> = crate::discovery::detect_local_lan_ips(0)
+        .into_iter()
+        .filter_map(|s| match s.parse::<std::net::SocketAddr>().ok()?.ip() {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Some([o[0], o[1], o[2]])
+            }
+            std::net::IpAddr::V6(_) => None,
+        })
+        .collect();
+    let same_lan_subnet = initial_direct.iter().any(|a| {
         a.parse::<std::net::SocketAddr>()
             .ok()
-            .is_some_and(|sa| crate::ws::is_private_lan_ip(&sa.ip()))
+            .is_some_and(|sa| match sa.ip() {
+                std::net::IpAddr::V4(v4) if v4.is_loopback() => true,
+                std::net::IpAddr::V4(v4) if crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4)) => {
+                    let o = v4.octets();
+                    my_lan_prefixes.contains(&[o[0], o[1], o[2]])
+                }
+                _ => false,
+            })
     });
     let has_cloud_token = cloud.is_some()
         && access_token.is_some_and(|s| !s.trim().is_empty());
@@ -1640,10 +1678,10 @@ pub async fn smart_connect_mesh_node(
         return direct_p2p_fut.await;
     }
 
-    let head_start = if has_lan_direct {
-        Duration::from_millis(140)
-    } else if has_initial_direct || has_cloud_token {
-        Duration::from_millis(60)
+    // Only delay Relay when we actually share the target's /24 LAN subnet (or loopback).
+    // On 4G/5G cellular or cross-subnet WAN, race Direct P2P + PunchHole + Relay at t=0ms!
+    let head_start = if same_lan_subnet {
+        Duration::from_millis(120)
     } else {
         Duration::ZERO
     };

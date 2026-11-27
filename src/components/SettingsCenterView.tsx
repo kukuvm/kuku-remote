@@ -300,7 +300,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 className="kr-btn"
                 style={{
                   flex: 1,
-                  borderColor: screenGranted ? "rgba(34, 197, 94, 0.45)" : undefined,
+                  borderColor: screenGranted ? "var(--online-border)" : undefined,
                   color: screenGranted ? "var(--online-text)" : undefined,
                 }}
                 onClick={onRequestCapturePerm}
@@ -313,7 +313,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 className="kr-btn"
                 style={{
                   flex: 1,
-                  borderColor: inputGranted ? "rgba(34, 197, 94, 0.45)" : undefined,
+                  borderColor: inputGranted ? "var(--online-border)" : undefined,
                   color: inputGranted ? "var(--online-text)" : undefined,
                 }}
                 onClick={onOpenA11yWizard}

@@ -299,8 +299,13 @@ mod tests {
         assert_eq!(navs.lock().unwrap().as_slice(), &[NavActionCode::Home]);
 
         // 4. Upload real `kuku-launcher.apk` twice: 1st upload streams chunks, 2nd hits instant SHA-256 dedup!
-        let apk_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        let mono_apk = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("./fixtures/kuku-launcher.apk");
+        let apk_path = if mono_apk.is_file() {
+            mono_apk
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/bin/kuku-launcher.apk")
+        };
         let (pkg1, _, dedup1) = client
             .upload_and_install_package(&apk_path, "primary", true)
             .await

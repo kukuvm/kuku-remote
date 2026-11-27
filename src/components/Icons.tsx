@@ -1,24 +1,30 @@
+import { useId } from "react";
+
 export function KukuLogo({ size = 28 }: { size?: number }) {
+  const uid = useId().replace(/:/g, "");
+  const bgId = `kr_bg_${uid}`;
+  const boltId = `kr_bolt_${uid}`;
   return (
     <svg width={size} height={size} viewBox="0 0 512 512" fill="none" aria-hidden="true">
       <defs>
-        <linearGradient id="krvm_bg_dark" x1="256" y1="32" x2="256" y2="480" gradientUnits="userSpaceOnUse">
+        <linearGradient id={bgId} x1="256" y1="32" x2="256" y2="480" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#27272A" />
           <stop offset="100%" stopColor="#09090B" />
         </linearGradient>
-        <linearGradient id="krvm_android_green" x1="150" y1="120" x2="380" y2="390" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#4ADE80" />
-          <stop offset="100%" stopColor="#16A34A" />
+        <linearGradient id={boltId} x1="210" y1="128" x2="380" y2="384" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#A855F7" />
+          <stop offset="50%" stopColor="#6366F1" />
+          <stop offset="100%" stopColor="#06B6D4" />
         </linearGradient>
       </defs>
-      <rect x="32" y="32" width="448" height="448" rx="104" fill="url(#krvm_bg_dark)" />
-      <rect x="34" y="34" width="444" height="444" rx="102" stroke="#FFFFFF" strokeOpacity="0.14" strokeWidth="4" />
-      <rect x="152" y="128" width="54" height="256" rx="27" fill="#FFFFFF" />
+      <rect x="32" y="32" width="448" height="448" rx="104" fill={`url(#${bgId})`} />
+      <rect x="34" y="34" width="444" height="444" rx="102" stroke="#FFFFFF" strokeOpacity="0.12" strokeWidth="4" />
+      <rect x="148" y="128" width="54" height="256" rx="27" fill="#FFFFFF" />
       <path
-        d="M324 144C335 133 353 133 364 144C375 155 375 173 364 184L284 256L364 328C375 339 375 357 364 368C353 379 335 379 324 368L226 276C214 265 214 247 226 236L324 144Z"
-        fill="url(#krvm_android_green)"
+        d="M336 132C349 124 365 136 360 151L318 236H366C380 236 387 253 377 263L264 376C252 388 232 376 238 360L278 272H232C218 272 211 255 221 245L336 132Z"
+        fill={`url(#${boltId})`}
       />
-      <circle cx="356" cy="256" r="22" fill="#4ADE80" />
+      <circle cx="368" cy="336" r="18" fill="#22D3EE" />
     </svg>
   );
 }
@@ -69,7 +75,7 @@ export function SettingsGearIcon({ size = 18 }: { size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
       <circle cx="12" cy="12" r="3" />
-      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0-4h-.09a1.65 1.65 0 0 0-1.51 1z" />
     </svg>
   );
 }

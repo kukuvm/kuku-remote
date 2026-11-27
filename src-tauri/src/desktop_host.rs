@@ -2053,6 +2053,10 @@ mod platform {
                 send_vk_chord(&[0x12, 0x09]); // Alt+Tab
                 Ok("sent Alt+Tab".into())
             }
+            "mission_control" | "win_tab" => {
+                send_vk_chord(&[0x5B, 0x09]); // Win+Tab (Windows Task View)
+                Ok("sent Win+Tab".into())
+            }
             "win_d" | "show_desktop" => {
                 send_vk_chord(&[0x5B, 0x44]); // Win+D
                 Ok("sent Win+D".into())

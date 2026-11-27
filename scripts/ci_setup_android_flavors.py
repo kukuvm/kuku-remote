@@ -4,6 +4,7 @@
 import os
 import pathlib
 import re
+import shutil
 import sys
 
 def resolve_remote_root() -> pathlib.Path:
@@ -197,6 +198,28 @@ def patch_cargo_feature(flavor: str):
     cargo_toml.write_text(updated, encoding="utf-8")
 
 
+def sync_brand_icons():
+    src_android_icons = REMOTE_ROOT / "src-tauri" / "icons" / "android"
+    dst_res = ANDROID_GEN / "app" / "src" / "main" / "res"
+    if src_android_icons.exists() and dst_res.exists():
+        for mipmap_dir in src_android_icons.glob("mipmap-*"):
+            target_dir = dst_res / mipmap_dir.name
+            target_dir.mkdir(parents=True, exist_ok=True)
+            for png in mipmap_dir.glob("*.png"):
+                shutil.copy2(png, target_dir / png.name)
+    values_dir = dst_res / "values"
+    if values_dir.exists():
+        for xml_file in values_dir.glob("*.xml"):
+            txt = xml_file.read_text(encoding="utf-8")
+            if "ic_launcher_background" in txt:
+                updated = re.sub(
+                    r'(<color\s+name="ic_launcher_background">)\s*#[0-9A-Fa-f]+\s*(</color>)',
+                    r"\1#18181B\2",
+                    txt,
+                )
+                xml_file.write_text(updated, encoding="utf-8")
+
+
 def main():
     flavor = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("KUKU_ANDROID_FLAVOR", "full")).strip()
     if flavor not in FLAVOR_META:
@@ -209,6 +232,7 @@ def main():
     patch_plugin_gradle()
     patch_build_task()
     patch_cargo_feature(flavor)
+    sync_brand_icons()
     print(f"Configured Android flavor={flavor} ({FLAVOR_META[flavor][0]}) at {ANDROID_GEN}")
 
 

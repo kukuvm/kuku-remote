@@ -383,7 +383,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               justifyContent: "space-between",
               gap: 8,
               padding: "9px 12px",
-              borderColor: agentHostStatus.listening ? "rgba(34, 197, 94, 0.35)" : "var(--border-subtle)",
+              borderColor: agentHostStatus.listening ? "var(--online-border)" : "var(--border-subtle)",
             }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
