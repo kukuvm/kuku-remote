@@ -234,10 +234,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       {agentHostStatus?.supported && (() => {
         const isDesktopPerms = Boolean(desktopPermissions?.supported);
         const screenGranted = isDesktopPerms
-          ? Boolean(desktopPermissions?.screen_capture_granted)
+          ? Boolean(desktopPermissions?.screen_capture_granted || agentHostStatus.screen_capture_granted)
           : Boolean(agentHostStatus.screen_capture_granted);
         const inputGranted = isDesktopPerms
-          ? Boolean(desktopPermissions?.input_control_granted)
+          ? Boolean(desktopPermissions?.input_control_granted || agentHostStatus.input_control_granted)
           : Boolean(agentHostStatus.input_control_granted);
         const screenPermLabel = isDesktopPerms
           ? t("agentShield.desktopScreenPermBtn")

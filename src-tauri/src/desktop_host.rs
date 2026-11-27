@@ -295,6 +295,7 @@ mod platform {
     unsafe extern "C" {
         // From `src/macos_capture.m` (`ScreenCaptureKit` + TCC helpers)
         fn kuku_macos_preflight_screen_capture() -> i32;
+        fn kuku_macos_probe_screen_capture_live() -> i32;
         fn kuku_macos_request_screen_capture() -> i32;
         fn kuku_macos_is_accessibility_trusted() -> i32;
         fn kuku_macos_prompt_accessibility() -> i32;
@@ -433,6 +434,14 @@ mod platform {
     pub fn request_permission(kind: &str) -> bool {
         match kind {
             "screen" | "capture" => {
+                if unsafe { kuku_macos_probe_screen_capture_live() != 0 } {
+                    return true;
+                }
+                // Purge any stale ad-hoc CDHash entry for `com.kukuvm.remote` so macOS TCC
+                // binds the authorization toggle to the exact running `.app` bundle.
+                let _ = Command::new("/usr/bin/tccutil")
+                    .args(["reset", "ScreenCapture", "com.kukuvm.remote"])
+                    .status();
                 let ok = unsafe { kuku_macos_request_screen_capture() != 0 };
                 if !ok {
                     let _ = Command::new("open")
@@ -442,6 +451,15 @@ mod platform {
                 ok
             }
             "accessibility" | "input" => {
+                if unsafe { kuku_macos_is_accessibility_trusted() != 0 } {
+                    return true;
+                }
+                // Purge any stale ad-hoc CDHash / linker-signed TCC entry for `com.kukuvm.remote`
+                // before prompting so `AXIsProcessTrustedWithOptions` registers the current binary
+                // and takes effect immediately without requiring an app restart.
+                let _ = Command::new("/usr/bin/tccutil")
+                    .args(["reset", "Accessibility", "com.kukuvm.remote"])
+                    .status();
                 let ok = unsafe { kuku_macos_prompt_accessibility() != 0 };
                 if !ok {
                     let _ = Command::new("open")
