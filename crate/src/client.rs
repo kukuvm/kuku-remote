@@ -1374,16 +1374,17 @@ fn rgb565_to_rgba(rgb565: &[u8], expected_rgba_len: usize) -> Option<Vec<u8>> {
     if rgb565.len() * 2 != expected_rgba_len {
         return None;
     }
-    let mut out = Vec::with_capacity(expected_rgba_len);
-    for pair in rgb565.chunks_exact(2) {
+    let mut out = vec![0u8; expected_rgba_len];
+    for (pair, dst) in rgb565.chunks_exact(2).zip(out.chunks_exact_mut(4)) {
         let px = u16::from_le_bytes([pair[0], pair[1]]);
         let r5 = ((px >> 11) & 0x1f) as u8;
         let g6 = ((px >> 5) & 0x3f) as u8;
         let b5 = (px & 0x1f) as u8;
-        out.push((r5 << 3) | (r5 >> 2));
-        out.push((g6 << 2) | (g6 >> 4));
-        out.push((b5 << 3) | (b5 >> 2));
-        out.push(255);
+        let r = u32::from((r5 << 3) | (r5 >> 2));
+        let g = u32::from((g6 << 2) | (g6 >> 4));
+        let b = u32::from((b5 << 3) | (b5 >> 2));
+        let rgba32 = r | (g << 8) | (b << 16) | 0xFF00_0000;
+        dst.copy_from_slice(&rgba32.to_le_bytes());
     }
     Some(out)
 }
@@ -1448,8 +1449,16 @@ pub(crate) fn decode_video_packet_with_state(
             if *pw != hdr.width || *ph != hdr.height || prev.len() != delta.len() {
                 return None;
             }
-            for (dst, d) in prev.iter_mut().zip(delta.iter()) {
-                *dst ^= *d;
+            let mut prev_chunks = prev.chunks_exact_mut(8);
+            let delta_chunks = delta.chunks_exact(8);
+            let delta_rem = delta_chunks.remainder();
+            for (p, d) in (&mut prev_chunks).zip(delta_chunks) {
+                let vp = u64::from_ne_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
+                let vd = u64::from_ne_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+                p.copy_from_slice(&(vp ^ vd).to_ne_bytes());
+            }
+            for (dst, &d) in prev_chunks.into_remainder().iter_mut().zip(delta_rem.iter()) {
+                *dst ^= d;
             }
             rgb565_to_rgba(prev, expected_len)?
         }
