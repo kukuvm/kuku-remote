@@ -15,12 +15,28 @@ export class CrispFrameRenderer {
   private uSharpenLoc: WebGLUniformLocation | null = null;
   private texW = 0;
   private texH = 0;
+  private cssW = 0;
+  private cssH = 0;
+  private resizeObserver: ResizeObserver | null = null;
   private glFailed = false;
   private onContextLostBound: ((e: Event) => void) | null = null;
   private onContextRestoredBound: (() => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
+    const initRect = canvas.getBoundingClientRect();
+    this.cssW = initRect.width;
+    this.cssH = initRect.height;
+    if (typeof ResizeObserver !== "undefined") {
+      this.resizeObserver = new ResizeObserver((entries) => {
+        const entry = entries[0];
+        if (entry) {
+          this.cssW = entry.contentRect.width;
+          this.cssH = entry.contentRect.height;
+        }
+      });
+      this.resizeObserver.observe(canvas);
+    }
     this.onContextLostBound = (e: Event) => {
       e.preventDefault();
       this.program = null;
@@ -41,6 +57,16 @@ export class CrispFrameRenderer {
     this.initWebGL();
   }
 
+  private getCachedCssSize(): { width: number; height: number } {
+    if (this.cssW > 0 && this.cssH > 0) {
+      return { width: this.cssW, height: this.cssH };
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    this.cssW = rect.width;
+    this.cssH = rect.height;
+    return { width: this.cssW, height: this.cssH };
+  }
+
   private initWebGL() {
     if (this.gl || this.glFailed) return;
     const gl = this.canvas.getContext("webgl", {
@@ -49,8 +75,9 @@ export class CrispFrameRenderer {
       depth: false,
       stencil: false,
       preserveDrawingBuffer: false,
+      desynchronized: true,
       powerPreference: "high-performance",
-    });
+    } as WebGLContextAttributes);
     if (!gl) {
       this.glFailed = true;
       return;
@@ -162,7 +189,7 @@ export class CrispFrameRenderer {
     if (this.gl && !this.gl.isContextLost() && this.program && this.texture) {
       const gl = this.gl;
       const dpr = Math.max(1, window.devicePixelRatio || 1);
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this.getCachedCssSize();
       const maxBackingW = Math.min(2880, Math.round(w * 1.5));
       const maxBackingH = Math.min(2880, Math.round(h * 1.5));
       const targetW =
@@ -223,9 +250,11 @@ export class CrispFrameRenderer {
         );
       }
 
-      gl.viewport(0, 0, targetW, targetH);
-      gl.clearColor(0.02, 0.02, 0.025, 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (vx > 0 || vy > 0) {
+        gl.viewport(0, 0, targetW, targetH);
+        gl.clearColor(0.02, 0.02, 0.025, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
 
       gl.viewport(vx, vy, Math.max(1, vw), Math.max(1, vh));
       gl.useProgram(this.program);
@@ -258,7 +287,7 @@ export class CrispFrameRenderer {
     if (this.gl && !this.gl.isContextLost() && this.program && this.texture) {
       const gl = this.gl;
       const dpr = Math.max(1, window.devicePixelRatio || 1);
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this.getCachedCssSize();
       const maxBackingW = Math.min(2880, Math.round(w * 1.5));
       const maxBackingH = Math.min(2880, Math.round(h * 1.5));
       const targetW =
@@ -290,20 +319,34 @@ export class CrispFrameRenderer {
       }
 
       gl.bindTexture(gl.TEXTURE_2D, this.texture);
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        frame as unknown as TexImageSource
-      );
-      this.texW = w;
-      this.texH = h;
+      if (this.texW === w && this.texH === h) {
+        gl.texSubImage2D(
+          gl.TEXTURE_2D,
+          0,
+          0,
+          0,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          frame as unknown as TexImageSource
+        );
+      } else {
+        gl.texImage2D(
+          gl.TEXTURE_2D,
+          0,
+          gl.RGBA,
+          gl.RGBA,
+          gl.UNSIGNED_BYTE,
+          frame as unknown as TexImageSource
+        );
+        this.texW = w;
+        this.texH = h;
+      }
 
-      gl.viewport(0, 0, targetW, targetH);
-      gl.clearColor(0.02, 0.02, 0.025, 1.0);
-      gl.clear(gl.COLOR_BUFFER_BIT);
+      if (vx > 0 || vy > 0) {
+        gl.viewport(0, 0, targetW, targetH);
+        gl.clearColor(0.02, 0.02, 0.025, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+      }
 
       gl.viewport(vx, vy, Math.max(1, vw), Math.max(1, vh));
       gl.useProgram(this.program);
@@ -324,6 +367,10 @@ export class CrispFrameRenderer {
   }
 
   public dispose() {
+    if (this.resizeObserver) {
+      this.resizeObserver.disconnect();
+      this.resizeObserver = null;
+    }
     if (this.onContextLostBound) {
       this.canvas.removeEventListener("webglcontextlost", this.onContextLostBound, false);
       this.onContextLostBound = null;

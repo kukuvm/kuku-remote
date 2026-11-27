@@ -1437,7 +1437,9 @@ export default function App() {
     };
 
     void connectWs();
-    scheduleFallbackPoll(0);
+    // Give localhost binary WebSocket a brief head-start before falling back to Tauri IPC polling
+    // so we avoid wasted JSON/IPC framebuffer copies on every session startup.
+    scheduleFallbackPoll(120);
 
     const watchdog = window.setInterval(() => {
       if (cancelled) return;

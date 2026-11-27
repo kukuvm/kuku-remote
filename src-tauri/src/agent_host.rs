@@ -1115,7 +1115,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             #[cfg(target_os = "windows")]
             {
                 let prev = self.desktop_last_capture_ms.load(Ordering::Relaxed);
-                if now.saturating_sub(prev) >= 16
+                // DXGI Desktop Duplication supports up to 120 FPS (<0.05ms when static via WAIT_TIMEOUT).
+                if now.saturating_sub(prev) >= 8
                     && self
                         .desktop_last_capture_ms
                         .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
@@ -1180,7 +1181,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             {
                 let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
                 let prev = self.desktop_last_capture_ms.load(Ordering::Relaxed);
-                if cur_seq == 0 || now.saturating_sub(prev) >= 16 {
+                if cur_seq == 0 || now.saturating_sub(prev) >= 8 {
                     self.desktop_last_capture_ms.store(now, Ordering::Relaxed);
                     if let Some((w, h, seq, rgba)) = desktop_host::capture_monitor_rgba_now(&mon) {
                         let frame = (w, h, seq, 0u16, Arc::new(rgba));
