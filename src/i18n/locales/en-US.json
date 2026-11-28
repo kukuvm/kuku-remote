@@ -577,6 +577,15 @@
     "incomingApprovalTitle": "Incoming Remote Control Request",
     "incomingApprovalDesc": "\"{name}\" ({os} · {addr}) is requesting remote control of this device.",
     "incomingRejectBtn": "Reject",
-    "incomingAcceptBtn": "Accept ({sec}s)"
+    "incomingAcceptBtn": "Accept ({sec}s)",
+    "netSessionState": "Session Health",
+    "netStateHealthy": "Healthy Low-Latency",
+    "netStateDegraded": "Degraded · Smooth Priority",
+    "netStateStill": "Still-Frame Power Save",
+    "netFecStatus": "Adaptive 0-RTT FEC",
+    "netFecActive": "Active · {count} recovered (0ms)",
+    "netFecStandbyRecovered": "Standby ({count} recovered)",
+    "netFecSuppressed": "Suppressed on clean link (0%)",
+    "netPipelineStages": "Pipeline (Cap/Enc/Pace/Dec)"
   }
 }

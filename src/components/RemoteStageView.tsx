@@ -10,6 +10,7 @@ import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
   KeymapProfile,
+  PipelineDiagnostics,
   RemoteTargetSummary,
   StreamQualityPreset,
 } from "../types/remote";
@@ -60,6 +61,7 @@ interface RemoteStageViewProps {
   activeCodecLabel?: string;
   liveSpeedKbps?: number;
   autoEquilibriumTier?: number;
+  pipelineDiag?: PipelineDiagnostics;
   relativeMouseLocked?: boolean;
   onToggleRelativeMouse?: () => void;
   remoteCursorCss?: string;
@@ -322,6 +324,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     activeCodecLabel = "HEVC / H.264",
     liveSpeedKbps = 0,
     autoEquilibriumTier = 1,
+    pipelineDiag,
     relativeMouseLocked = false,
     onToggleRelativeMouse,
     remoteCursorCss = "default",
@@ -681,6 +684,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
               {hasFirstFrame && activeHost?.connected && (
                 <span
                   className="kr-status-pill"
+                  title={
+                    pipelineDiag
+                      ? `${t("kuku.netPipelineStages")}: ${pipelineDiag.captureMs.toFixed(1)} / ${pipelineDiag.encodeMs.toFixed(1)} / ${pipelineDiag.pacerMs.toFixed(1)} / ${pipelineDiag.decodeMs.toFixed(1)} ms · ${
+                          pipelineDiag.fecActive
+                            ? t("kuku.netFecActive", { count: pipelineDiag.fecRecovered })
+                            : pipelineDiag.fecRecovered > 0
+                            ? t("kuku.netFecStandbyRecovered", { count: pipelineDiag.fecRecovered })
+                            : t("kuku.netFecSuppressed")
+                        }`
+                      : undefined
+                  }
                   style={{
                     background: udpFastActive ? "rgba(16, 185, 129, 0.14)" : "rgba(148, 163, 184, 0.14)",
                     color: udpFastActive ? "#34d399" : "var(--text-secondary)",
@@ -1640,6 +1654,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 activeCodecLabel={activeCodecLabel}
                 liveSpeedKbps={liveSpeedKbps}
                 autoEquilibriumTier={autoEquilibriumTier}
+                pipelineDiag={pipelineDiag}
                 targetFps={targetFps}
                 onChangeTargetFps={(fps) => onChangeTargetFps?.(fps)}
                 qualityPreset={qualityPreset}

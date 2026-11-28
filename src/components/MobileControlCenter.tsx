@@ -3,6 +3,7 @@ import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
   KeymapProfile,
+  PipelineDiagnostics,
   RemoteTargetSummary,
   StreamQualityPreset,
 } from "../types/remote";
@@ -34,6 +35,7 @@ interface MobileControlCenterProps {
   activeCodecLabel?: string;
   liveSpeedKbps?: number;
   autoEquilibriumTier?: number;
+  pipelineDiag?: PipelineDiagnostics;
   targetFps: number;
   onChangeTargetFps: (fps: number) => void;
   qualityPreset: StreamQualityPreset;
@@ -129,6 +131,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     activeCodecLabel = "HEVC / H.264",
     liveSpeedKbps = 0,
     autoEquilibriumTier = 1,
+    pipelineDiag,
     targetFps,
     onChangeTargetFps,
     qualityPreset,
@@ -965,6 +968,48 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <span>{t("kuku.netRtt")}</span>
                 <strong style={{ color: "#34d399" }}>{rttDisplay} ms</strong>
               </div>
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.netSessionState")}</span>
+                <strong
+                  style={{
+                    color:
+                      pipelineDiag?.sessionState === "degraded" ? "#f59e0b" : "#34d399",
+                  }}
+                >
+                  {pipelineDiag?.sessionState === "degraded"
+                    ? t("kuku.netStateDegraded")
+                    : pipelineDiag?.sessionState === "still"
+                    ? t("kuku.netStateStill")
+                    : t("kuku.netStateHealthy")}
+                </strong>
+              </div>
+              {udpFastActive && (
+                <div className="kr-kuku-row-item">
+                  <span>{t("kuku.netFecStatus")}</span>
+                  <strong
+                    style={{
+                      color: pipelineDiag?.fecActive ? "#67e8f9" : "#34d399",
+                    }}
+                  >
+                    {pipelineDiag?.fecActive
+                      ? t("kuku.netFecActive", { count: pipelineDiag.fecRecovered })
+                      : (pipelineDiag?.fecRecovered ?? 0) > 0
+                      ? t("kuku.netFecStandbyRecovered", {
+                          count: pipelineDiag?.fecRecovered ?? 0,
+                        })
+                      : t("kuku.netFecSuppressed")}
+                  </strong>
+                </div>
+              )}
+              {pipelineDiag && (
+                <div className="kr-kuku-row-item">
+                  <span>{t("kuku.netPipelineStages")}</span>
+                  <strong style={{ fontVariantNumeric: "tabular-nums" }}>
+                    {pipelineDiag.captureMs.toFixed(1)} / {pipelineDiag.encodeMs.toFixed(1)} /{" "}
+                    {pipelineDiag.pacerMs.toFixed(1)} / {pipelineDiag.decodeMs.toFixed(1)} ms
+                  </strong>
+                </div>
+              )}
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netLiveSpeed")}</span>
                 <strong style={{ color: "#67e8f9" }}>

@@ -367,6 +367,7 @@ mod platform {
         fn kuku_macos_capture_set_max_height(max_h: u32);
         fn kuku_macos_capture_set_fps(fps: u32);
         fn kuku_macos_capture_request_h264_keyframe();
+        fn kuku_macos_capture_wake(wake_fps: u32);
         fn kuku_macos_capture_take_video(
             after_seq: u32,
             out_w: *mut u32,
@@ -569,6 +570,10 @@ mod platform {
 
     pub fn request_h264_keyframe() {
         unsafe { kuku_macos_capture_request_h264_keyframe() };
+    }
+
+    pub fn wake_capture(wake_fps: u32) {
+        unsafe { kuku_macos_capture_wake(wake_fps) };
     }
 
     pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
@@ -1769,6 +1774,7 @@ mod platform {
     pub fn set_max_height(_max_h: u32) {}
     pub fn set_capture_fps(_fps: u32) {}
     pub fn request_h264_keyframe() {}
+    pub fn wake_capture(_wake_fps: u32) {}
     pub fn take_captured_video(_after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
         None
     }
@@ -2424,6 +2430,7 @@ mod platform {
     pub fn set_max_height(_max_h: u32) {}
     pub fn set_capture_fps(_fps: u32) {}
     pub fn request_h264_keyframe() {}
+    pub fn wake_capture(_wake_fps: u32) {}
     pub fn take_captured_video(_after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
         None
     }
@@ -2473,7 +2480,7 @@ pub use platform::{
     latest_capture_seq, latest_h264_seq, list_monitors, permission_status, request_h264_keyframe,
     request_permission, send_key_combo, set_capture_fps, set_clipboard, set_h264_bitrate,
     set_h264_mode, set_hevc_mode, set_max_height, stop_capture, take_captured_h264,
-    take_captured_rgba, take_captured_video,
+    take_captured_rgba, take_captured_video, wake_capture,
 };
 
 #[cfg(target_os = "windows")]
