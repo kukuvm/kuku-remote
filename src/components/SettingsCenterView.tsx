@@ -3,8 +3,10 @@ import type {
   AccountSessionView,
   AgentHostStatusView,
   BuildFlavorInfo,
+  ConnectedHostView,
   DesktopPermissionStatus,
   EntitlementPolicy,
+  MeshNodeSummary,
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
   SelfHostedRelayNode,
@@ -27,6 +29,11 @@ interface SettingsCenterViewProps {
   onClearPrivateCloud: () => void;
   agentHostStatus: AgentHostStatusView | null;
   desktopPermissions?: DesktopPermissionStatus | null;
+  cloudNodes?: MeshNodeSummary[];
+  hosts?: ConnectedHostView[];
+  onSaveDeviceName?: (deviceName: string | null) => void;
+  onRefreshMyDevices?: () => void;
+  onRemoteSignOutDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
   agentPinDraft: string;
   setAgentPinDraft: (val: string) => void;
   language: string;
@@ -48,7 +55,15 @@ interface SettingsCenterViewProps {
   onOpenAccountManage: () => void;
   onSignOut: () => void;
   onEmergencyStopAgent: () => void;
+  onDisconnectActiveAgent?: () => void;
   onResumeAgentHost: () => void;
+  onUpdateHostPreferences?: (opts: {
+    rememberHostingState?: boolean;
+    launchAtLogin?: boolean;
+    closeToTray?: boolean;
+    silentAutostart?: boolean;
+  }) => void;
+  onOpenMobileAutostartWizard?: () => void;
   onRequestCapturePerm: () => void;
   onOpenA11yWizard: () => void;
   onOpenRestrictedSettings: () => void;
@@ -97,6 +112,11 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onClearPrivateCloud,
     agentHostStatus,
     desktopPermissions,
+    cloudNodes = [],
+    hosts = [],
+    onSaveDeviceName,
+    onRefreshMyDevices,
+    onRemoteSignOutDevice,
     agentPinDraft,
     setAgentPinDraft,
     language,
@@ -118,7 +138,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onOpenAccountManage,
     onSignOut,
     onEmergencyStopAgent,
+    onDisconnectActiveAgent,
     onResumeAgentHost,
+    onUpdateHostPreferences,
+    onOpenMobileAutostartWizard,
     onRequestCapturePerm,
     onOpenA11yWizard,
     onOpenRestrictedSettings,
@@ -130,6 +153,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRemoveSelfHostedRelay,
     onOpenAddModal,
   } = props;
+
+  const selfDeviceId =
+    agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || "";
+  const [deviceNameDraft, setDeviceNameDraft] = useState<string>(
+    agentHostStatus?.host_name ?? ""
+  );
+  const [confirmSignOutDeviceId, setConfirmSignOutDeviceId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (agentHostStatus?.host_name) {
+      setDeviceNameDraft((prev) => (prev ? prev : agentHostStatus.host_name!));
+    }
+  }, [agentHostStatus?.host_name]);
 
   const [tokenCountdown, setTokenCountdown] = useState(() =>
     formatTokenCountdown(agentHostStatus?.dynamic_token_expires_at_ms)
@@ -292,6 +328,167 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         )}
       </div>
 
+      {/* My Devices (Account Device Management & Anti-Mistouch Remote Sign-Out) */}
+      {account?.signed_in && (() => {
+        const otherDevices = cloudNodes.filter(
+          (n) => !selfDeviceId || n.device_id !== selfDeviceId
+        );
+        const selfMeshEntry = cloudNodes.find(
+          (n) => Boolean(selfDeviceId) && n.device_id === selfDeviceId
+        );
+        const selfName =
+          agentHostStatus?.host_name ||
+          selfMeshEntry?.display_name ||
+          account.display_name ||
+          flavorInfo?.os_platform ||
+          "KuKu Device";
+
+        return (
+          <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span style={{ fontSize: 14, fontWeight: 700 }}>{t("kuku.myDevicesCardTitle")}</span>
+              {onRefreshMyDevices && (
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                  onClick={onRefreshMyDevices}
+                >
+                  {t("kuku.myDevicesRefreshBtn")}
+                </button>
+              )}
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+              {t("kuku.myDevicesSubtitle")}
+            </div>
+
+            <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+              {/* Current Device Row */}
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "8px 10px",
+                  borderRadius: 9,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--accent-border)",
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span style={{ fontSize: 13, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {selfName}
+                    </span>
+                    <span className="kr-status-pill online" style={{ padding: "0 6px", fontSize: 10.5 }}>
+                      {t("kuku.myDevicesSelfTag")}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                    {flavorInfo?.os_platform ?? "local"}
+                  </div>
+                </div>
+                {isMobile && (
+                  <button
+                    type="button"
+                    className="kr-btn danger"
+                    style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5, flexShrink: 0 }}
+                    onClick={onSignOut}
+                  >
+                    {t("app.signOutBtn")}
+                  </button>
+                )}
+              </div>
+
+              {/* Other Devices Bound to Current Account */}
+              {otherDevices.map((dev) => {
+                const isConfirming = confirmSignOutDeviceId === dev.device_id;
+                const liveConn = hosts.find((h) => h.host_id === dev.device_id && h.connected);
+                const isOnline = Boolean(dev.online || liveConn);
+                const addrs =
+                  dev.lan_addrs && dev.lan_addrs.length > 0
+                    ? dev.lan_addrs
+                    : liveConn
+                    ? [liveConn.addr]
+                    : [];
+
+                return (
+                  <div
+                    key={dev.device_id}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      padding: "8px 10px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span style={{ fontSize: 13, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {dev.display_name}
+                        </span>
+                        <span className={`kr-status-pill ${isOnline ? "online" : "offline"}`} style={{ padding: "0 6px", fontSize: 10.5 }}>
+                          {isOnline ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                        {dev.os_platform}
+                      </div>
+                    </div>
+
+                    {isMobile && onRemoteSignOutDevice ? (
+                      isConfirming ? (
+                        <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            className="kr-btn danger"
+                            style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
+                            onClick={() => {
+                              setConfirmSignOutDeviceId(null);
+                              onRemoteSignOutDevice(dev.device_id, addrs, dev.display_name);
+                            }}
+                          >
+                            {t("kuku.myDevicesConfirmSignOutBtn")}
+                          </button>
+                          <button
+                            type="button"
+                            className="kr-btn"
+                            style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
+                            onClick={() => setConfirmSignOutDeviceId(null)}
+                          >
+                            {t("app.cancel")}
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="kr-btn danger"
+                          style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5, flexShrink: 0 }}
+                          onClick={() => setConfirmSignOutDeviceId(dev.device_id)}
+                        >
+                          {t("kuku.myDevicesSignOutBtn")}
+                        </button>
+                      )
+                    ) : null}
+                  </div>
+                );
+              })}
+
+              {otherDevices.length === 0 && (
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)", padding: "2px 2px" }}>
+                  {t("kuku.myDevicesEmptyHint")}
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Mobile App Security Lock (PIN / Gesture + Biometric) */}
       {isMobile && (
         <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -437,6 +634,42 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 ? t("agentShield.boundAccountLine", { id: agentHostStatus.bound_account_user_id })
                 : t("agentShield.unboundWarning")}
             </div>
+
+            {/* Custom Controlled Host Device Name */}
+            {onSaveDeviceName && (
+              <div
+                style={{
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 5,
+                  padding: "8px 10px",
+                  borderRadius: 9,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                }}
+              >
+                <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                  {t("kuku.deviceNameLabel")}
+                </div>
+                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  <input
+                    className="kr-input"
+                    style={{ flex: 1, minWidth: 0 }}
+                    value={deviceNameDraft}
+                    onChange={(e) => setDeviceNameDraft(e.target.value)}
+                    placeholder={agentHostStatus.host_name || t("kuku.deviceNamePlaceholder")}
+                  />
+                  <button
+                    type="button"
+                    className="kr-btn primary"
+                    style={{ flexShrink: 0 }}
+                    onClick={() => onSaveDeviceName(deviceNameDraft.trim() || null)}
+                  >
+                    {t("kuku.deviceNameSaveBtn")}
+                  </button>
+                </div>
+              </div>
+            )}
             {!agentHostStatus.listening && !permissionsReady && (
               <div style={{ fontSize: 11.5, color: "#d97706", lineHeight: 1.45 }}>
                 {t("agentShield.permGateHint", { missing: missingPerms.join(missingSeparator) })}
@@ -709,6 +942,170 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 }
               />
             </label>
+
+            {/* 5. Background Resident, Host State Memory & Launch at Login */}
+            <div
+              style={{
+                borderTop: "1px solid var(--border-subtle)",
+                paddingTop: 9,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-secondary)" }}>
+                {t("kuku.hostPersistenceSection")}
+              </div>
+
+              {(agentHostStatus.active_controllers?.length ?? 0) > 0 && onDisconnectActiveAgent && (
+                <div
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: 9,
+                    background: "rgba(16, 185, 129, 0.12)",
+                    border: "1px solid rgba(16, 185, 129, 0.42)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                  }}
+                >
+                  <span style={{ fontSize: 11.5, color: "var(--online-text)", fontWeight: 600 }}>
+                    {t("kuku.guardTitleMulti", {
+                      count: agentHostStatus.active_controllers!.length,
+                      name: agentHostStatus.active_controllers![0].client_name,
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    className="kr-btn danger"
+                    style={{ height: 26, minHeight: 26, padding: "0 9px", fontSize: 11 }}
+                    onClick={onDisconnectActiveAgent}
+                  >
+                    {t("kuku.guardDisconnectBtn")}
+                  </button>
+                </div>
+              )}
+
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  cursor: "pointer",
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                    {t("kuku.rememberHostStateTitle")}
+                  </div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {t("kuku.rememberHostStateDesc")}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={agentHostStatus.remember_hosting_state ?? true}
+                  onChange={(e) =>
+                    onUpdateHostPreferences?.({ rememberHostingState: e.target.checked })
+                  }
+                />
+              </label>
+
+              {!isMobile ? (
+                <>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("kuku.launchAtLoginTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("kuku.launchAtLoginDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(agentHostStatus.launch_at_login)}
+                      onChange={(e) =>
+                        onUpdateHostPreferences?.({ launchAtLogin: e.target.checked })
+                      }
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("kuku.closeToTrayTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("kuku.closeToTrayDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={agentHostStatus.close_to_tray ?? true}
+                      onChange={(e) =>
+                        onUpdateHostPreferences?.({ closeToTray: e.target.checked })
+                      }
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("kuku.silentAutostartTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("kuku.silentAutostartDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={agentHostStatus.silent_autostart ?? true}
+                      onChange={(e) =>
+                        onUpdateHostPreferences?.({ silentAutostart: e.target.checked })
+                      }
+                    />
+                  </label>
+                </>
+              ) : (
+                !isDesktopPerms &&
+                onOpenMobileAutostartWizard && (
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    onClick={onOpenMobileAutostartWizard}
+                  >
+                    {t("kuku.mobileAutostartBtn")}
+                  </button>
+                )
+              )}
+            </div>
           </div>
         );
       })()}
@@ -716,6 +1113,29 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       {/* Appearance & Language */}
       <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         <div style={{ fontSize: 14, fontWeight: 700 }}>{t("mobile.mePrefsSection")}</div>
+        {!agentHostStatus?.supported && onSaveDeviceName && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+              {t("kuku.deviceNameLabel")}
+            </span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <input
+                className="kr-input"
+                style={{ flex: 1, minWidth: 0 }}
+                value={deviceNameDraft}
+                onChange={(e) => setDeviceNameDraft(e.target.value)}
+                placeholder={t("kuku.deviceNamePlaceholder")}
+              />
+              <button
+                type="button"
+                className="kr-btn primary"
+                onClick={() => onSaveDeviceName(deviceNameDraft.trim() || null)}
+              >
+                {t("kuku.deviceNameSaveBtn")}
+              </button>
+            </div>
+          </div>
+        )}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>{t("mobile.meLanguageLabel")}</span>
           <select

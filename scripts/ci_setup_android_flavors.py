@@ -226,6 +226,69 @@ def sync_brand_icons():
                 xml_file.write_text(updated, encoding="utf-8")
 
 
+def patch_main_activity():
+    main_kt = (
+        ANDROID_GEN
+        / "app"
+        / "src"
+        / "main"
+        / "java"
+        / "com"
+        / "kukuvm"
+        / "remote"
+        / "MainActivity.kt"
+    )
+    if not main_kt.parent.exists():
+        return
+    main_kt.write_text(
+        """package com.kukuvm.remote
+
+import android.os.Bundle
+import android.webkit.WebView
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.enableEdgeToEdge
+
+class MainActivity : TauriActivity() {
+  private var appWebView: WebView? = null
+
+  override val handleBackNavigation: Boolean = false
+
+  override fun onWebViewCreate(webView: WebView) {
+    super.onWebViewCreate(webView)
+    appWebView = webView
+  }
+
+  override fun onCreate(savedInstanceState: Bundle?) {
+    enableEdgeToEdge()
+    super.onCreate(savedInstanceState)
+
+    onBackPressedDispatcher.addCallback(
+      this,
+      object : OnBackPressedCallback(true) {
+        override fun handleOnBackPressed() {
+          val wv = appWebView
+          if (wv == null) {
+            moveTaskToBack(true)
+            return
+          }
+          wv.evaluateJavascript(
+            "(typeof window.__kukuHandleAndroidBack === 'function' ? window.__kukuHandleAndroidBack() : 'minimize')"
+          ) { rawResult ->
+            val normalized = rawResult?.trim()?.trim('"') ?: "minimize"
+            if (normalized != "handled") {
+              moveTaskToBack(true)
+            }
+          }
+        }
+      },
+    )
+  }
+}
+""",
+        encoding="utf-8",
+    )
+
+
 def main():
     flavor = (sys.argv[1] if len(sys.argv) > 1 else os.environ.get("KUKU_ANDROID_FLAVOR", "full")).strip()
     if flavor not in FLAVOR_META:
@@ -239,6 +302,7 @@ def main():
     patch_build_task()
     patch_cargo_feature(flavor)
     sync_brand_icons()
+    patch_main_activity()
     print(f"Configured Android flavor={flavor} ({FLAVOR_META[flavor][0]}) at {ANDROID_GEN}")
 
 

@@ -74,6 +74,8 @@ interface MobileControlCenterProps {
   onToggleShowMicInQuickBar: () => void;
   autoHideToolbar: boolean;
   onToggleAutoHideToolbar: () => void;
+  showHudStats?: boolean;
+  onToggleShowHudStats?: () => void;
   edgeShortcutsVisible: boolean;
   onToggleEdgeShortcuts: () => void;
   forceSafeRelay: boolean;
@@ -170,6 +172,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onToggleShowMicInQuickBar,
     autoHideToolbar,
     onToggleAutoHideToolbar,
+    showHudStats = false,
+    onToggleShowHudStats,
     edgeShortcutsVisible,
     onToggleEdgeShortcuts,
     forceSafeRelay,
@@ -900,6 +904,18 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <ToggleSwitch checked={autoHideToolbar} onChange={onToggleAutoHideToolbar} />
               </div>
 
+              {onToggleShowHudStats && (
+                <div className="kr-kuku-row-item">
+                  <div>
+                    <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.showHudStatsTitle")}</div>
+                    <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
+                      {t("kuku.showHudStatsDesc")}
+                    </div>
+                  </div>
+                  <ToggleSwitch checked={showHudStats} onChange={onToggleShowHudStats} />
+                </div>
+              )}
+
               {onToggleAutoClipboard && (
                 <div className="kr-kuku-row-item">
                   <span>{t("kuku.moreAutoClip")}</span>
@@ -952,6 +968,17 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
           <>
             {renderBackHeader(t("kuku.moreNetworkStatus"), "more")}
             <div className="kr-kuku-card-group">
+              {onToggleShowHudStats && (
+                <div className="kr-kuku-row-item">
+                  <div>
+                    <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.showHudStatsTitle")}</div>
+                    <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
+                      {t("kuku.showHudStatsDesc")}
+                    </div>
+                  </div>
+                  <ToggleSwitch checked={showHudStats} onChange={onToggleShowHudStats} />
+                </div>
+              )}
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netTransport")}</span>
                 <strong style={{ color: "#67e8f9" }}>

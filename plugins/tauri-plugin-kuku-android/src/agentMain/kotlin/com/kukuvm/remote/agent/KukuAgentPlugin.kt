@@ -110,6 +110,13 @@ class AgentBiometricArgs {
     var cancelText: String = ""
 }
 
+@InvokeArg
+class AgentGuardSyncArgs {
+    var activeCount: Int = 0
+    var controllerName: String = ""
+    var activityLabel: String = ""
+}
+
 /**
  * Tauri 2 Android Agent Plugin (`com.kukuvm.remote.agent` & `.full`, `docs/08` §6.2).
  *
@@ -120,9 +127,14 @@ class AgentBiometricArgs {
 @TauriPlugin
 class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
 
+    private val disconnectListener: (String) -> Unit = { reason ->
+        pendingDisconnectReason.set(reason)
+    }
+
     override fun load(webView: WebView) {
         super.load(webView)
         KukuWindowInsetsBridge.attach(activity, webView)
+        KukuAccessibilityService.registerEmergencyDisconnectListener(disconnectListener)
     }
 
     @Command
@@ -152,6 +164,31 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("model", Build.MODEL)
         if (batteryPct != null) {
             ret.put("batteryPercent", batteryPct)
+        }
+        val pendingReason = pendingDisconnectReason.getAndSet(null)
+        if (!pendingReason.isNullOrBlank()) {
+            ret.put("pendingDisconnectReason", pendingReason)
+        }
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun syncRemoteGuardState(invoke: Invoke) {
+        val args = invoke.parseArgs(AgentGuardSyncArgs::class.java)
+        KukuAccessibilityService.updateRemoteGuardState(
+            args.activeCount,
+            args.controllerName,
+            args.activityLabel,
+        )
+        KukuMediaProjectionService.updateLiveSessionNotice(
+            args.activeCount,
+            args.controllerName,
+            args.activityLabel,
+        )
+        val ret = JSObject()
+        val pendingReason = pendingDisconnectReason.getAndSet(null)
+        if (!pendingReason.isNullOrBlank()) {
+            ret.put("pendingDisconnectReason", pendingReason)
         }
         invoke.resolve(ret)
     }
@@ -544,5 +581,9 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         val ret = JSObject()
         ret.put("granted", granted)
         invoke.resolve(ret)
+    }
+
+    companion object {
+        private val pendingDisconnectReason = java.util.concurrent.atomic.AtomicReference<String?>(null)
     }
 }

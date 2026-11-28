@@ -15,13 +15,19 @@ use kuku_remote::{
 };
 use tokio::sync::watch;
 
-use crate::{AgentHostStatusView, PendingControlApprovalView};
+use crate::{ActiveControllerSessionView, AgentHostStatusView, PendingControlApprovalView};
 use crate::desktop_host::{self, DesktopInputState, DesktopMonitorInfo};
 
 const DYNAMIC_TOKEN_TTL_MS: u64 = 5 * 60 * 1000;
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PersistedHostSecuritySettings {
+    #[serde(default)]
+    pub custom_device_name: Option<String>,
     #[serde(default)]
     pub security_pin: Option<String>,
     #[serde(default)]
@@ -30,6 +36,30 @@ pub struct PersistedHostSecuritySettings {
     pub manual_approval_enabled: bool,
     #[serde(default)]
     pub require_verify_for_same_account: bool,
+    #[serde(default)]
+    pub hosting_remembered: bool,
+    #[serde(default = "default_true")]
+    pub remember_hosting_state: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub silent_autostart: bool,
+}
+
+impl Default for PersistedHostSecuritySettings {
+    fn default() -> Self {
+        Self {
+            custom_device_name: None,
+            security_pin: None,
+            dynamic_token_enabled: false,
+            manual_approval_enabled: false,
+            require_verify_for_same_account: false,
+            hosting_remembered: false,
+            remember_hosting_state: true,
+            close_to_tray: true,
+            silent_autostart: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -151,7 +181,7 @@ struct QueuedH264Unit {
 ///   listeners, drops blackout mode, and suppresses outbound frames/input until re-armed.
 pub struct LocalAgentHostBackend {
     host_id: String,
-    host_name: String,
+    host_name: RwLock<String>,
     os_platform: String,
     staging_dir: PathBuf,
     security_config_file: PathBuf,
@@ -163,6 +193,13 @@ pub struct LocalAgentHostBackend {
     require_verify_for_same_account: AtomicBool,
     self_hosted_enforced: AtomicBool,
     pending_approval: Mutex<Option<PendingApprovalSlot>>,
+    hosting_remembered: AtomicBool,
+    remember_hosting_state: AtomicBool,
+    close_to_tray: AtomicBool,
+    silent_autostart: AtomicBool,
+    kick_cooldown_until_ms: AtomicU64,
+    active_controllers: RwLock<Vec<ActiveControllerSessionView>>,
+    last_guard_push_ms: AtomicU64,
     blackout_enabled: AtomicBool,
     shield_paused: AtomicBool,
     prefer_h264: AtomicBool,
@@ -240,10 +277,15 @@ impl LocalAgentHostBackend {
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+        let initial_host_name = saved_sec
+            .custom_device_name
+            .as_deref()
+            .and_then(|s| crate::sanitize_custom_device_name(Some(s)))
+            .unwrap_or(host_name);
         let now_ms = now_epoch_ms();
         Self {
             host_id,
-            host_name,
+            host_name: RwLock::new(initial_host_name),
             os_platform,
             staging_dir,
             security_config_file,
@@ -255,6 +297,13 @@ impl LocalAgentHostBackend {
             require_verify_for_same_account: AtomicBool::new(saved_sec.require_verify_for_same_account),
             self_hosted_enforced: AtomicBool::new(false),
             pending_approval: Mutex::new(None),
+            hosting_remembered: AtomicBool::new(saved_sec.hosting_remembered),
+            remember_hosting_state: AtomicBool::new(saved_sec.remember_hosting_state),
+            close_to_tray: AtomicBool::new(saved_sec.close_to_tray),
+            silent_autostart: AtomicBool::new(saved_sec.silent_autostart),
+            kick_cooldown_until_ms: AtomicU64::new(0),
+            active_controllers: RwLock::new(Vec::new()),
+            last_guard_push_ms: AtomicU64::new(0),
             blackout_enabled: AtomicBool::new(false),
             // Local host mode is OFF by default until the user completes required OS permissions
             // and explicitly enables hosting in the Security Center.
@@ -335,7 +384,7 @@ impl LocalAgentHostBackend {
                     };
 
                     status_tick = status_tick.wrapping_add(1);
-                    if status_tick % 400 == 1 {
+                    if status_tick % 24 == 1 {
                         if let Ok(st) = handle
                             .0
                             .run_mobile_plugin::<serde_json::Value>("getAgentStatus", serde_json::json!({}))
@@ -344,6 +393,28 @@ impl LocalAgentHostBackend {
                                 if pct <= 100 {
                                     backend.battery_percent.store(pct as u8, Ordering::Relaxed);
                                 }
+                            }
+                            if let Some(reason) = st
+                                .get("pendingDisconnectReason")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                if let Some(app_st) = app.try_state::<crate::RemoteAppState>() {
+                                    if reason == "notification_stop_button"
+                                        || reason == "media_projection_stopped"
+                                    {
+                                        let _ = crate::commands::stop_all_agent_sessions_inner(
+                                            &app_st,
+                                            reason,
+                                        );
+                                    } else {
+                                        let _ = crate::commands::disconnect_active_agent_sessions_inner(
+                                            &app_st,
+                                            reason,
+                                        );
+                                    }
+                                }
+                                continue;
                             }
                         }
                     }
@@ -455,19 +526,202 @@ impl LocalAgentHostBackend {
         }
     }
 
+    pub fn current_host_name(&self) -> String {
+        self.host_name
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(crate::detect_local_device_name)
+    }
+
+    pub fn set_host_name(&self, next_name: String, is_custom: bool) {
+        if let Ok(mut g) = self.host_name.write() {
+            *g = next_name;
+        }
+        let pin = self.security_pin.read().ok().and_then(|g| g.clone());
+        let custom_opt = if is_custom {
+            Some(self.current_host_name())
+        } else {
+            None
+        };
+        self.persist_security_settings_with_name(pin, custom_opt);
+        self.notify_guard_ui_changed();
+    }
+
     fn persist_security_settings(&self) {
         let pin = self.security_pin.read().ok().and_then(|g| g.clone());
+        let existing_custom: Option<String> = fs::read_to_string(&self.security_config_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<PersistedHostSecuritySettings>(&raw).ok())
+            .and_then(|s| s.custom_device_name);
+        self.persist_security_settings_with_name(pin, existing_custom);
+    }
+
+    fn persist_security_settings_with_name(
+        &self,
+        pin: Option<String>,
+        custom_device_name: Option<String>,
+    ) {
         let cfg = PersistedHostSecuritySettings {
+            custom_device_name,
             security_pin: pin,
             dynamic_token_enabled: self.dynamic_token_enabled.load(Ordering::SeqCst),
             manual_approval_enabled: self.manual_approval_enabled.load(Ordering::SeqCst),
             require_verify_for_same_account: self
                 .require_verify_for_same_account
                 .load(Ordering::SeqCst),
+            hosting_remembered: self.hosting_remembered.load(Ordering::SeqCst),
+            remember_hosting_state: self.remember_hosting_state.load(Ordering::SeqCst),
+            close_to_tray: self.close_to_tray.load(Ordering::SeqCst),
+            silent_autostart: self.silent_autostart.load(Ordering::SeqCst),
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             let _ = fs::write(&self.security_config_file, json);
         }
+    }
+
+    pub fn mark_hosting_remembered(&self, remembered: bool) {
+        self.hosting_remembered.store(remembered, Ordering::SeqCst);
+        self.persist_security_settings();
+        self.notify_guard_ui_changed();
+    }
+
+    pub fn should_auto_restore_hosting(&self) -> bool {
+        self.remember_hosting_state.load(Ordering::SeqCst)
+            && self.hosting_remembered.load(Ordering::SeqCst)
+    }
+
+    pub fn close_to_tray(&self) -> bool {
+        self.close_to_tray.load(Ordering::SeqCst)
+    }
+
+    pub fn silent_autostart(&self) -> bool {
+        self.silent_autostart.load(Ordering::SeqCst)
+    }
+
+    pub fn set_host_preferences(
+        &self,
+        remember_hosting_state: Option<bool>,
+        close_to_tray: Option<bool>,
+        silent_autostart: Option<bool>,
+    ) {
+        if let Some(v) = remember_hosting_state {
+            self.remember_hosting_state.store(v, Ordering::SeqCst);
+            if !v {
+                self.hosting_remembered.store(false, Ordering::SeqCst);
+            } else if !self.is_shield_paused() && self.krp_port() > 0 {
+                self.hosting_remembered.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Some(v) = close_to_tray {
+            self.close_to_tray.store(v, Ordering::SeqCst);
+        }
+        if let Some(v) = silent_autostart {
+            self.silent_autostart.store(v, Ordering::SeqCst);
+        }
+        self.persist_security_settings();
+        self.notify_guard_ui_changed();
+    }
+
+    pub fn active_controller_count(&self) -> usize {
+        self.active_controllers
+            .read()
+            .map(|g| g.len())
+            .unwrap_or(0)
+    }
+
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn format_activity_zh(kind: &str, detail: Option<&str>) -> String {
+        let short_detail = detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                Path::new(s)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(s)
+            });
+        match kind {
+            "mouse_click" => "鼠标点击操作中".to_owned(),
+            "mouse_move" => "鼠标指针移动中".to_owned(),
+            "mouse_scroll" => "鼠标滚轮浏览中".to_owned(),
+            "keyboard_input" => "正在输入键盘按键".to_owned(),
+            "shortcut_combo" => match short_detail {
+                Some(d) => format!("触发系统快捷键 ({d})"),
+                None => "触发系统快捷键".to_owned(),
+            },
+            "touch_control" => "正在触控屏幕".to_owned(),
+            "system_nav" => "触发系统导航操作".to_owned(),
+            "gamepad_input" => "手柄操控中".to_owned(),
+            "clipboard_sync" => "正在同步系统剪贴板".to_owned(),
+            "file_upload" => match short_detail {
+                Some(d) => format!("正在发送文件: {d}"),
+                None => "正在向本机发送文件".to_owned(),
+            },
+            "apk_install" => match short_detail {
+                Some(d) => format!("正在安装应用: {d}"),
+                None => "正在远程安装应用".to_owned(),
+            },
+            "file_download" => match short_detail {
+                Some(d) => format!("正在读取文件: {d}"),
+                None => "正在读取本机文件".to_owned(),
+            },
+            "launch_app" => match short_detail {
+                Some(d) => format!("正在启动应用: {d}"),
+                None => "正在启动本机应用".to_owned(),
+            },
+            "privacy_blackout" => "已开启防窥黑屏托管".to_owned(),
+            _ => "正在实时观看屏幕".to_owned(),
+        }
+    }
+
+    pub fn notify_guard_ui_changed(&self) {
+        if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
+            #[cfg(not(mobile))]
+            crate::desktop_tray::refresh_desktop_tray_and_guard(&app);
+            #[cfg(mobile)]
+            {
+                use tauri::Emitter;
+                let _ = app.emit("agent-host-guard-updated", ());
+            }
+            #[cfg(target_os = "android")]
+            self.sync_android_guard_overlay(&app);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn sync_android_guard_overlay(&self, app: &tauri::AppHandle) {
+        use tauri::Manager;
+        let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() else {
+            return;
+        };
+        let (count, peer_name, activity_text) = self
+            .active_controllers
+            .read()
+            .ok()
+            .map(|list| {
+                let c = list.len();
+                if let Some(first) = list.first() {
+                    let act = Self::format_activity_zh(
+                        &first.last_activity_kind,
+                        first.last_activity_detail.as_deref(),
+                    );
+                    (c, first.client_name.clone(), act)
+                } else {
+                    (0, String::new(), String::new())
+                }
+            })
+            .unwrap_or((0, String::new(), String::new()));
+
+        let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+            "syncRemoteGuardState",
+            serde_json::json!({
+                "activeCount": count,
+                "controllerName": peer_name,
+                "activityLabel": activity_text,
+            }),
+        );
     }
 
     pub fn set_security_pin(&self, pin: Option<String>) {
@@ -636,7 +890,7 @@ impl LocalAgentHostBackend {
                     LanDiscoveryBeacon {
                         protocol_version: 1,
                         host_id: beacon_self.host_id.clone(),
-                        host_name: beacon_self.host_name.clone(),
+                        host_name: beacon_self.current_host_name(),
                         platform: beacon_self.os_platform.clone(),
                         krp_port: port,
                         requires_pin: beacon_self.requires_pin(),
@@ -666,13 +920,19 @@ impl LocalAgentHostBackend {
         self.krp_port.store(0, Ordering::SeqCst);
     }
 
-    /// Emergency anti-spy kill switch (`notification button`, `Vol-Down x2`, or UI Panic Stop).
-    pub fn emergency_stop(&self, reason: &str) {
-        self.shield_paused.store(true, Ordering::SeqCst);
+    /// Evicts all currently connected remote controllers immediately (with a 10-second anti-reconnect
+    /// shield + rotated reconnect secret) while preserving remembered standby configuration.
+    pub fn disconnect_active_controllers(&self, reason: &str) {
+        kuku_remote::rotate_host_reconnect_secret_epoch();
+        self.kick_cooldown_until_ms
+            .store(now_epoch_ms().saturating_add(10_000), Ordering::SeqCst);
         self.blackout_enabled.store(false, Ordering::SeqCst);
         self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut g) = self.last_disconnect_reason.write() {
             *g = Some(reason.to_owned());
+        }
+        if let Ok(mut list) = self.active_controllers.write() {
+            list.clear();
         }
         if let Ok(mut hq) = self.h264_queue.lock() {
             hq.clear();
@@ -687,6 +947,35 @@ impl LocalAgentHostBackend {
             }
         }
         self.stop_lan_listener();
+        self.notify_guard_ui_changed();
+    }
+
+    /// Emergency anti-spy kill switch (`notification button`, `Vol-Down x2`, or UI Panic Stop).
+    pub fn emergency_stop(&self, reason: &str) {
+        kuku_remote::rotate_host_reconnect_secret_epoch();
+        self.shield_paused.store(true, Ordering::SeqCst);
+        self.blackout_enabled.store(false, Ordering::SeqCst);
+        self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.last_disconnect_reason.write() {
+            *g = Some(reason.to_owned());
+        }
+        if let Ok(mut list) = self.active_controllers.write() {
+            list.clear();
+        }
+        if let Ok(mut hq) = self.h264_queue.lock() {
+            hq.clear();
+        }
+        #[cfg(target_os = "android")]
+        self.sync_android_blackout(false);
+        if self.is_desktop_host() {
+            desktop_host::stop_capture();
+            self.desktop_last_poll_ms.store(0, Ordering::Relaxed);
+            if let Ok(mut g) = self.desktop_active_display.write() {
+                *g = None;
+            }
+        }
+        self.stop_lan_listener();
+        self.notify_guard_ui_changed();
     }
 
     pub fn requires_pin(&self) -> bool {
@@ -871,9 +1160,21 @@ impl LocalAgentHostBackend {
                 target_os = "macos",
                 target_os = "windows"
             )),
+            host_id: self.host_id.clone(),
+            host_name: self.current_host_name(),
             listening: !paused && port > 0,
             shield_paused: paused,
             krp_port: port,
+            hosting_remembered: self.hosting_remembered.load(Ordering::SeqCst),
+            remember_hosting_state: self.remember_hosting_state.load(Ordering::SeqCst),
+            launch_at_login: crate::autostart::is_autostart_enabled(),
+            close_to_tray: self.close_to_tray.load(Ordering::SeqCst),
+            silent_autostart: self.silent_autostart.load(Ordering::SeqCst),
+            active_controllers: self
+                .active_controllers
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
             requires_pin: self.requires_pin(),
             has_static_pin: self.has_static_pin(),
             dynamic_token_enabled: dyn_enabled,
@@ -918,7 +1219,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn host_identity(&self) -> (String, String, String) {
         (
             self.host_id.clone(),
-            self.host_name.clone(),
+            self.current_host_name(),
             self.os_platform.clone(),
         )
     }
@@ -1067,10 +1368,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn sign_out_host_account(&self, caller_platform: &str) -> Result<(), String> {
         let caller = caller_platform.trim().to_ascii_lowercase();
         if !matches!(caller.as_str(), "android" | "ios") {
-            return Err("仅手机端可远程退出电脑端账号，电脑端不可退出任何账号".into());
-        }
-        if !self.is_desktop_host() {
-            return Err("仅允许远程退出电脑端（Windows/macOS/Linux）账号".into());
+            return Err("仅手机端可远程退出其他设备账号，电脑端不可退出任何账号".into());
         }
         use tauri::{Emitter, Manager};
         let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) else {
@@ -1082,6 +1380,96 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         crate::commands::force_sign_out_state(&state, "signed_out_by_mobile");
         let _ = app.emit("account-remotely-signed-out", serde_json::json!({ "by": caller }));
         Ok(())
+    }
+
+    fn check_connection_allowed(&self) -> Result<(), (String, String)> {
+        if self.is_shield_paused() {
+            return Err((
+                "agent_shield_paused".into(),
+                "agent_shield_paused: 被控端当前未开启远程被控".into(),
+            ));
+        }
+        let until = self.kick_cooldown_until_ms.load(Ordering::SeqCst);
+        let now = now_epoch_ms();
+        if until > now {
+            return Err((
+                "kicked_by_host_user".into(),
+                "kicked_by_host_user: 被控端用户已主动断开本次远控连接".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn on_controller_connected(
+        &self,
+        session_id: &str,
+        client_name: &str,
+        client_platform: &str,
+        peer_desc: &str,
+        is_relay: bool,
+    ) {
+        let now = now_epoch_ms();
+        let entry = ActiveControllerSessionView {
+            session_id: session_id.to_owned(),
+            client_name: if client_name.trim().is_empty() {
+                "KuKu Controller".into()
+            } else {
+                client_name.trim().to_owned()
+            },
+            client_platform: client_platform.to_owned(),
+            peer_addr: peer_desc.to_owned(),
+            is_relay,
+            connected_at_ms: now,
+            last_activity_kind: "stream_view".into(),
+            last_activity_detail: None,
+            last_activity_at_ms: now,
+        };
+        if let Ok(mut list) = self.active_controllers.write() {
+            list.retain(|s| s.session_id != session_id);
+            list.push(entry);
+        }
+        self.last_guard_push_ms.store(now, Ordering::Relaxed);
+        self.notify_guard_ui_changed();
+    }
+
+    fn on_controller_activity(
+        &self,
+        session_id: &str,
+        activity_kind: &str,
+        detail: Option<&str>,
+    ) {
+        let now = now_epoch_ms();
+        let mut kind_changed = false;
+        if let Ok(mut list) = self.active_controllers.write() {
+            if let Some(sess) = list.iter_mut().find(|s| s.session_id == session_id) {
+                let next_detail = detail.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+                if sess.last_activity_kind != activity_kind || sess.last_activity_detail != next_detail {
+                    kind_changed = true;
+                    sess.last_activity_kind = activity_kind.to_owned();
+                    sess.last_activity_detail = next_detail;
+                }
+                sess.last_activity_at_ms = now;
+            }
+        }
+        let prev_push = self.last_guard_push_ms.load(Ordering::Relaxed);
+        if kind_changed || now.saturating_sub(prev_push) >= 1_200 {
+            self.last_guard_push_ms.store(now, Ordering::Relaxed);
+            self.notify_guard_ui_changed();
+        }
+    }
+
+    fn on_controller_disconnected(&self, session_id: &str) {
+        let mut became_empty = false;
+        if let Ok(mut list) = self.active_controllers.write() {
+            list.retain(|s| s.session_id != session_id);
+            became_empty = list.is_empty();
+        }
+        if became_empty {
+            self.blackout_enabled.store(false, Ordering::SeqCst);
+            #[cfg(target_os = "android")]
+            self.sync_android_blackout(false);
+        }
+        self.notify_guard_ui_changed();
     }
 
     fn bound_account_user_id(&self) -> Option<String> {
@@ -1105,7 +1493,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             if monitors.is_empty() {
                 return vec![RemoteTargetSummary {
                     id: "display-0".into(),
-                    name: format!("{} · Display 1", self.host_name),
+                    name: format!("{} · Display 1", self.current_host_name()),
                     status,
                     resolution: (1920, 1080),
                     refresh_rate: 60,
@@ -1141,7 +1529,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let bat = self.battery_percent.load(Ordering::Relaxed);
         vec![RemoteTargetSummary {
             id: "primary".into(),
-            name: self.host_name.clone(),
+            name: self.current_host_name(),
             status: if self.is_shield_paused() {
                 "stopped".into()
             } else {
@@ -2558,5 +2946,80 @@ mod tests {
         assert!(validate_host_permissions("android", true, true).is_ok());
 
         assert!(validate_host_permissions("windows", true, true).is_ok());
+    }
+
+    #[tokio::test]
+    async fn host_remembers_enabled_state_tracks_live_controller_activity_and_enforces_kick_cooldown() {
+        let root_dir = temp_staging_dir("persist-and-guard");
+        let staging = root_dir.join("staging");
+        let _ = fs::create_dir_all(&staging);
+        let backend = Arc::new(LocalAgentHostBackend::new(
+            "desk-persist-1".into(),
+            "Studio Mac".into(),
+            "macos".into(),
+            staging.clone(),
+            Some("owner-guard".into()),
+        ));
+        assert!(!backend.should_auto_restore_hosting());
+
+        let port = backend.start_lan_listener(0);
+        assert_ne!(port, 0);
+        backend.mark_hosting_remembered(true);
+        assert!(backend.should_auto_restore_hosting());
+
+        // Reloading from the same data directory must remember `hosting_remembered = true`
+        let reloaded = LocalAgentHostBackend::new(
+            "desk-persist-1".into(),
+            "Studio Mac".into(),
+            "macos".into(),
+            staging.clone(),
+            Some("owner-guard".into()),
+        );
+        assert!(reloaded.should_auto_restore_hosting());
+        assert!(reloaded.close_to_tray());
+        assert!(reloaded.silent_autostart());
+
+        // Connect a controller and verify live session + behavior tracking
+        let cli = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
+            "Xiaomi 15 Pro",
+            "android",
+            None,
+            None,
+            Some("owner-guard".into()),
+        )
+        .await
+        .expect("controller should connect");
+
+        let st_connected = backend.status_view();
+        assert_eq!(st_connected.active_controllers.len(), 1);
+        assert_eq!(st_connected.active_controllers[0].client_name, "Xiaomi 15 Pro");
+        assert_eq!(st_connected.active_controllers[0].client_platform, "android");
+
+        cli.set_clipboard("display-0", "GuardTest").await.expect("clipboard sync");
+        let st_clip = backend.status_view();
+        assert_eq!(st_clip.active_controllers[0].last_activity_kind, "clipboard_sync");
+
+        // Host user clicks Disconnect: active session is evicted and immediate auto-reconnect is blocked
+        backend.disconnect_active_controllers("guard_banner_disconnect");
+        assert_eq!(backend.status_view().active_controllers.len(), 0);
+        assert!(backend.should_auto_restore_hosting(), "disconnecting session must keep remembered standby");
+
+        let port2 = backend.start_lan_listener(0);
+        let reconn_err = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port2}"),
+            "Xiaomi 15 Pro",
+            "android",
+            None,
+            None,
+            Some("owner-guard".into()),
+        )
+        .await
+        .err()
+        .expect("immediate auto-reconnect during kick cooldown must be rejected");
+        assert!(
+            reconn_err.contains("kicked_by_host_user"),
+            "unexpected error: {reconn_err}"
+        );
     }
 }

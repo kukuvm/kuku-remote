@@ -892,6 +892,10 @@ select {
     z-index: 55;
   }
 
+  .kr-stage-main.kr-css-rotated-90 .kr-kuku-top-hud {
+    left: calc(max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)) + 10px);
+  }
+
   .kr-kuku-bar-btn {
     pointer-events: auto;
     height: 44px;

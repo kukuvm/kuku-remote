@@ -40,6 +40,7 @@ import {
   UserAvatarIcon,
 } from "./components/Icons";
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
+import { HostGuardFloatingWindow, InAppHostGuardStrip } from "./components/HostGuardBanner";
 import { RemoteStageView } from "./components/RemoteStageView";
 import { TransferToolsView } from "./components/TransferToolsView";
 import { SettingsCenterView } from "./components/SettingsCenterView";
@@ -87,6 +88,7 @@ import type {
 type QueryWindowView =
   | { kind: "main" }
   | { kind: "settings" }
+  | { kind: "host-guard" }
   | { kind: "vm"; hostId: string; targetId: string };
 
 const WALL_TARGETS_STORAGE_KEY = "kuku-remote-wall-targets";
@@ -116,6 +118,7 @@ function parseQueryWindowView(): QueryWindowView {
   if (typeof window === "undefined") return { kind: "main" };
   const params = new URLSearchParams(window.location.search);
   const view = params.get("view");
+  if (view === "host-guard") return { kind: "host-guard" };
   if (view === "settings") return { kind: "settings" };
   if (view === "vm") {
     const hostId = params.get("hostId") ?? "";
@@ -224,6 +227,8 @@ export default function App() {
   const [desktopPermissions, setDesktopPermissions] = useState<DesktopPermissionStatus | null>(null);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
+  const stageBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const lastRootBackPressRef = useRef<number>(0);
   const cachedCanvasRectRef = useRef<DOMRect | null>(null);
   const cachedStageRectRef = useRef<DOMRect | null>(null);
   const cachedWrapRectRef = useRef<DOMRect | null>(null);
@@ -613,6 +618,70 @@ export default function App() {
     }, 4000);
   }, []);
 
+  // Android / Mobile In-App Back Navigation: swiping Back closes open sheets/modals first,
+  // then returns from Stage/Settings/Transfer to the Device List instead of exiting to launcher!
+  const androidBackImplRef = useRef<() => "handled" | "minimize">(() => "minimize");
+  androidBackImplRef.current = () => {
+    if (activeSection === "stage" && stageBackHandlerRef.current?.()) {
+      return "handled";
+    }
+    if (pinPrompt) {
+      setPinPrompt(null);
+      return "handled";
+    }
+    if (qrScannerOpen) {
+      setQrScannerOpen(false);
+      return "handled";
+    }
+    if (vmSwitchPrompt) {
+      setVmSwitchPrompt(null);
+      return "handled";
+    }
+    if (appLockSetupOpen) {
+      setAppLockSetupOpen(false);
+      return "handled";
+    }
+    if (accountModalOpen) {
+      setAccountModalOpen(false);
+      setSelfAccountAck(false);
+      return "handled";
+    }
+    if (accountManageOpen) {
+      setAccountManageOpen(false);
+      return "handled";
+    }
+    if (addDeviceModalOpen) {
+      setAddDeviceModalOpen(false);
+      return "handled";
+    }
+    if (miniPipOpen) {
+      setMiniPipOpen(false);
+      return "handled";
+    }
+    if (activeSection !== "devices") {
+      setCssRotated90(false);
+      setActiveSection("devices");
+      return "handled";
+    }
+    const now = Date.now();
+    if (now - lastRootBackPressRef.current > 2000) {
+      lastRootBackPressRef.current = now;
+      showToast(t("kuku.pressBackAgainToast"));
+      return "handled";
+    }
+    lastRootBackPressRef.current = 0;
+    return "minimize";
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const w = window as Window & { __kukuHandleAndroidBack?: () => "handled" | "minimize" };
+    w.__kukuHandleAndroidBack = () => androidBackImplRef.current();
+    return () => {
+      delete w.__kukuHandleAndroidBack;
+    };
+  }, []);
+
   const isPinAuthError = useCallback((err: unknown): boolean => {
     const s = String(err);
     return /pin_or_token_required|invalid_pin_or_token|\u5b89\u5168\u7801|\u5b89\u5168\u4ee4\u724c|security pin|security code/i.test(s);
@@ -641,14 +710,35 @@ export default function App() {
     return () => document.removeEventListener("visibilitychange", onVis);
   }, [appLockConfig.enabled]);
 
-  // Listen for real-time Tauri host approval requests & mobile-initiated remote desktop sign-out
+  // Listen for real-time Tauri host approval requests, guard updates, tray navigation & remote sign-out
+  const mobileHostAutoRestoreTriedRef = useRef(false);
   useEffect(() => {
     let unlistenApproval: (() => void) | undefined;
+    let unlistenGuard: (() => void) | undefined;
+    let unlistenNavSection: (() => void) | undefined;
     let unlistenSignOut: (() => void) | undefined;
     void listen("incoming-control-approval", () => {
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
     }).then((fn) => {
       unlistenApproval = fn;
+    });
+    void listen("agent-host-guard-updated", () => {
+      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+    }).then((fn) => {
+      unlistenGuard = fn;
+    });
+    void listen<string>("navigate-main-section", (ev) => {
+      if (
+        ev.payload === "devices" ||
+        ev.payload === "stage" ||
+        ev.payload === "apps" ||
+        ev.payload === "transfer" ||
+        ev.payload === "settings"
+      ) {
+        setActiveSection(ev.payload);
+      }
+    }).then((fn) => {
+      unlistenNavSection = fn;
     });
     void listen("account-remotely-signed-out", () => {
       void remoteApi.getAccountSession().then(setAccount).catch(() => {});
@@ -666,9 +756,44 @@ export default function App() {
     });
     return () => {
       unlistenApproval?.();
+      unlistenGuard?.();
+      unlistenNavSection?.();
       unlistenSignOut?.();
     };
   }, [showToast, t]);
+
+  // Mobile Android: auto-restore remembered host state on launch (if Accessibility is already on)
+  useEffect(() => {
+    if (
+      !isMobileClient() ||
+      windowView.kind !== "main" ||
+      mobileHostAutoRestoreTriedRef.current ||
+      !agentHostStatus?.supported ||
+      agentHostStatus.listening ||
+      !agentHostStatus.hosting_remembered ||
+      agentHostStatus.remember_hosting_state === false
+    ) {
+      return;
+    }
+    mobileHostAutoRestoreTriedRef.current = true;
+    if (agentHostStatus.screen_capture_granted && agentHostStatus.input_control_granted) {
+      void remoteApi.resumeAgentHosting().then(setAgentHostStatus).catch(() => {});
+    } else if (agentHostStatus.input_control_granted && !agentHostStatus.screen_capture_granted) {
+      void remoteApi
+        .requestAndroidCapturePermission()
+        .then(() => remoteApi.resumeAgentHosting())
+        .then(setAgentHostStatus)
+        .catch(() => {});
+    }
+  }, [
+    agentHostStatus?.supported,
+    agentHostStatus?.listening,
+    agentHostStatus?.hosting_remembered,
+    agentHostStatus?.remember_hosting_state,
+    agentHostStatus?.screen_capture_granted,
+    agentHostStatus?.input_control_granted,
+    windowView.kind,
+  ]);
 
   // Temporary Device Idle Watchdog (Desktop: auto-expire after XX mins with zero remote session)
   useEffect(() => {
@@ -713,9 +838,16 @@ export default function App() {
     t,
   ]);
 
+  const selfDeviceId =
+    agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || "";
+  const selfDeviceIdRef = useRef(selfDeviceId);
+  selfDeviceIdRef.current = selfDeviceId;
+
   const refreshHosts = useCallback(async () => {
     try {
-      const list = (await remoteApi.listConnectedHosts()).filter((h) => h.connected);
+      const list = (await remoteApi.listConnectedHosts()).filter(
+        (h) => h.connected && (!selfDeviceIdRef.current || h.host_id !== selfDeviceIdRef.current)
+      );
       setHosts(list);
 
       const liveIds = new Set(list.map((h) => h.host_id));
@@ -976,6 +1108,9 @@ export default function App() {
 
   // Initial bootstrap: lean path for `?view=vm` & `?view=settings`, full sync for main window.
   useEffect(() => {
+    if (windowView.kind === "host-guard") {
+      return;
+    }
     void refreshHosts();
     void remoteApi.getBuildFlavorInfo().then(setFlavorInfo).catch(() => {});
     void remoteApi.getRemoteFrameWsPort().catch(() => {});
@@ -990,7 +1125,15 @@ export default function App() {
     if (windowView.kind === "settings") {
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
       void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
-      void remoteApi.getAccountSession().then(setAccount).catch(() => {});
+      void remoteApi
+        .getAccountSession()
+        .then((acc) => {
+          setAccount(acc);
+          if (acc.signed_in && acc.cloud_url) {
+            void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+          }
+        })
+        .catch(() => {});
       void remoteApi.listSelfHostedRelays().then(setSelfHostedNodes).catch(() => {});
       void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
       return;
@@ -1102,6 +1245,9 @@ export default function App() {
     const connectedIds = new Set(hosts.map((h) => h.host_id));
     for (const node of cloudNodes) {
       if (
+        (selfDeviceId && node.device_id === selfDeviceId) ||
+        (account?.device_id && node.device_id === account.device_id) ||
+        (privateCloud?.device_id && node.device_id === privateCloud.device_id) ||
         !node.online ||
         node.krp_port <= 0 ||
         node.requires_pin ||
@@ -1128,8 +1274,11 @@ export default function App() {
         });
     }
   }, [
+    selfDeviceId,
     account?.signed_in,
+    account?.device_id,
     privateCloud?.enabled,
+    privateCloud?.device_id,
     cloudNodes,
     hosts,
     selectedSelfHostedId,
@@ -1431,15 +1580,23 @@ export default function App() {
           if (freshMeshNodes.length > 0) setCloudNodes(freshMeshNodes);
 
           let reconnectedView: ConnectedHostView | null = null;
+          let kickedOrPausedByHost = false;
+          const checkHostRejected = (err: unknown): null => {
+            const msg = String(err);
+            if (/kicked_by_host_user|agent_shield_paused|manual_rejected/i.test(msg)) {
+              kickedOrPausedByHost = true;
+            }
+            return null;
+          };
 
           const lanHit = lanPeers.find((p) => p.beacon.host_id === hostId);
           if (lanHit) {
             reconnectedView = await remoteApi
               .connectRemoteHost(lanHit.addr, savedPin, false)
-              .catch(() => null);
+              .catch(checkHostRejected);
           }
 
-          if (!reconnectedView) {
+          if (!reconnectedView && !kickedOrPausedByHost) {
             const meshNode =
               freshMeshNodes.find((n) => n.device_id === hostId) ??
               cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
@@ -1452,19 +1609,33 @@ export default function App() {
                   selectedOfficialLatestRef.current || null,
                   true
                 )
-                .catch(() => null);
+                .catch(checkHostRejected);
             }
           }
 
           if (
             !reconnectedView &&
+            !kickedOrPausedByHost &&
             targetHost.addr &&
             !targetHost.addr.startsWith("ws://") &&
             !targetHost.addr.startsWith("wss://")
           ) {
             reconnectedView = await remoteApi
               .connectRemoteHost(targetHost.addr, savedPin, false)
-              .catch(() => null);
+              .catch(checkHostRejected);
+          }
+
+          if (kickedOrPausedByHost) {
+            if (!cancelled) {
+              manualDisconnectIdsRef.current.add(hostId);
+              pendingReconnectRef.current.delete(hostId);
+              setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+              setRetainedStage(null);
+              setStageReconnectStatus(null);
+              setActiveSection("devices");
+              showToast(t("kuku.kickedByHostToast"));
+            }
+            return;
           }
 
           if (reconnectedView && reconnectedView.connected) {
@@ -3442,6 +3613,7 @@ export default function App() {
       canvasRef={canvasRef}
       stageBoxRef={stageBoxRef}
       stageWrapRef={stageWrapRef}
+      stageBackHandlerRef={stageBackHandlerRef}
       onCanvasPointer={handleCanvasPointer}
       onCanvasWheel={handleCanvasWheel}
       onDesktopRightClick={handleDesktopRightClick}
@@ -3728,6 +3900,43 @@ export default function App() {
       onClearPrivateCloud={() => void handleClearPrivateCloud()}
       agentHostStatus={agentHostStatus}
       desktopPermissions={desktopPermissions}
+      cloudNodes={cloudNodes}
+      hosts={hosts}
+      onSaveDeviceName={(deviceName) => {
+        void remoteApi
+          .setLocalDeviceName(deviceName)
+          .then((st) => {
+            setAgentHostStatus(st);
+            if (account?.signed_in && account.cloud_url) {
+              void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+            }
+            showToast(t("kuku.deviceNameSavedToast", { name: st.host_name ?? "" }));
+          })
+          .catch((e) => showToast(String(e)));
+      }}
+      onRefreshMyDevices={() => {
+        void refreshHosts();
+        if (account?.signed_in && account.cloud_url) {
+          void remoteApi
+            .listCloudMeshNodes()
+            .then(setCloudNodes)
+            .catch((e) => showToast(String(e)));
+        }
+      }}
+      onRemoteSignOutDevice={(deviceId, lanAddrs, displayName) => {
+        if (!isMobileUi) return;
+        void remoteApi
+          .remoteSignOutDesktopDevice(deviceId, lanAddrs)
+          .then(() => {
+            disconnectHostCleanly(deviceId);
+            setCloudNodes((prev) => prev.filter((n) => n.device_id !== deviceId));
+            if (account?.signed_in && account.cloud_url) {
+              void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+            }
+            showToast(t("kuku.deviceSignedOutToast", { name: displayName }));
+          })
+          .catch((e) => showToast(String(e)));
+      }}
       agentPinDraft={agentPinDraft}
       setAgentPinDraft={setAgentPinDraft}
       language={language}
@@ -3786,6 +3995,15 @@ export default function App() {
           })
           .catch((e) => showToast(String(e)))
       }
+      onDisconnectActiveAgent={() =>
+        void remoteApi
+          .disconnectActiveAgentSessions("settings_disconnect_active")
+          .then((st) => {
+            setAgentHostStatus(st);
+            showToast(t("kuku.guardDisconnectedToast"));
+          })
+          .catch((e) => showToast(String(e)))
+      }
       onResumeAgentHost={() =>
         void remoteApi
           .resumeAgentHosting()
@@ -3799,6 +4017,19 @@ export default function App() {
             showToast(String(e));
           })
       }
+      onUpdateHostPreferences={(opts) => {
+        void remoteApi
+          .setAgentHostPreferences(opts)
+          .then(setAgentHostStatus)
+          .catch((e) => showToast(String(e)));
+      }}
+      onOpenMobileAutostartWizard={() => {
+        void remoteApi.openAndroidPermissionWizard("battery").catch(() => {});
+        void remoteApi
+          .openAndroidPermissionWizard("autostart")
+          .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
+          .catch((e) => showToast(String(e)));
+      }}
       onRequestCapturePerm={() => {
         if (desktopPermissions?.supported) {
           void remoteApi
@@ -4544,6 +4775,10 @@ export default function App() {
     );
   }
 
+  if (windowView.kind === "host-guard") {
+    return <HostGuardFloatingWindow t={t} />;
+  }
+
   if (windowView.kind === "settings") {
     return (
       <div
@@ -4767,6 +5002,31 @@ export default function App() {
           </div>
         </header>
 
+        {(agentHostStatus?.active_controllers?.length ?? 0) > 0 && (
+          <InAppHostGuardStrip
+            t={t}
+            controllers={agentHostStatus!.active_controllers!}
+            onDisconnectActive={() => {
+              void remoteApi
+                .disconnectActiveAgentSessions("in_app_guard_disconnect")
+                .then((st) => {
+                  setAgentHostStatus(st);
+                  showToast(t("kuku.guardDisconnectedToast"));
+                })
+                .catch((e) => showToast(String(e)));
+            }}
+            onStopHosting={() => {
+              void remoteApi
+                .stopAllAgentSessions("in_app_guard_pause_host")
+                .then((st) => {
+                  setAgentHostStatus(st);
+                  showToast(t("agentShield.stoppedToast"));
+                })
+                .catch((e) => showToast(String(e)));
+            }}
+          />
+        )}
+
         {activeSection === "devices" && (
           <DeviceDashboard
             t={t}
@@ -4850,20 +5110,6 @@ export default function App() {
                 });
             }}
             onDisconnectHost={(hostId) => disconnectHostCleanly(hostId)}
-            onRemoteSignOutDesktop={(deviceId, lanAddrs, displayName) => {
-              if (!isMobileUi) return;
-              void remoteApi
-                .remoteSignOutDesktopDevice(deviceId, lanAddrs)
-                .then(() => {
-                  disconnectHostCleanly(deviceId);
-                  setCloudNodes((prev) => prev.filter((n) => n.device_id !== deviceId));
-                  if (account?.signed_in && account.cloud_url) {
-                    void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
-                  }
-                  showToast(t("kuku.desktopSignedOutToast", { name: displayName }));
-                })
-                .catch((e) => showToast(String(e)));
-            }}
           />
         )}
 

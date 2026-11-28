@@ -13,8 +13,10 @@
 
 #[cfg(feature = "role-agent")]
 pub mod agent_host;
+pub mod autostart;
 pub mod commands;
 pub mod desktop_host;
+pub mod desktop_tray;
 pub mod frame_ws;
 pub mod qr_login;
 
@@ -204,11 +206,41 @@ pub struct PendingControlApprovalView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveControllerSessionView {
+    pub session_id: String,
+    pub client_name: String,
+    pub client_platform: String,
+    pub peer_addr: String,
+    pub is_relay: bool,
+    pub connected_at_ms: u64,
+    pub last_activity_kind: String,
+    #[serde(default)]
+    pub last_activity_detail: Option<String>,
+    pub last_activity_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentHostStatusView {
     pub supported: bool,
+    #[serde(default)]
+    pub host_id: String,
+    #[serde(default)]
+    pub host_name: String,
     pub listening: bool,
     pub shield_paused: bool,
     pub krp_port: u16,
+    #[serde(default)]
+    pub hosting_remembered: bool,
+    #[serde(default)]
+    pub remember_hosting_state: bool,
+    #[serde(default)]
+    pub launch_at_login: bool,
+    #[serde(default)]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub silent_autostart: bool,
+    #[serde(default)]
+    pub active_controllers: Vec<ActiveControllerSessionView>,
     #[serde(default)]
     pub requires_pin: bool,
     #[serde(default)]
@@ -342,17 +374,17 @@ impl RemoteAppState {
         #[cfg(feature = "role-agent")]
         let agent_backend = Arc::new(agent_host::LocalAgentHostBackend::new(
             device_id.clone(),
-            detect_local_device_name(),
+            resolve_local_device_name(&data_dir),
             current_os_label().to_owned(),
             data_dir.join("staging"),
             account.lease.as_ref().map(|l| l.user_id.clone()),
         ));
 
         let standby_sh_config = kuku_remote::load_standby_self_hosted(&data_dir);
-        let has_self_hosted = standby_sh_config.is_some()
+        let _has_self_hosted = standby_sh_config.is_some()
             || !kuku_remote::load_self_hosted_relays(&data_dir).is_empty();
         #[cfg(feature = "role-agent")]
-        agent_backend.set_self_hosted_enforced(has_self_hosted);
+        agent_backend.set_self_hosted_enforced(_has_self_hosted);
         let standby_sh_shutdown = None;
 
         // Temporary device sessions MUST never survive an app close / restart!
@@ -394,7 +426,7 @@ impl RemoteAppState {
                 // explicitly enables local host mode in Security Center.
                 let reg = kuku_proto::MeshDeviceRegistration {
                     device_id: device_id.clone(),
-                    display_name: detect_local_device_name(),
+                    display_name: resolve_local_device_name(&data_dir),
                     os_platform: current_os_label().to_owned(),
                     node_kind: crate::commands::current_node_kind(),
                     apk_flavor: Some(active_apk_flavor()),
@@ -517,6 +549,49 @@ pub(crate) fn detect_local_device_name() -> String {
         }
     }
     format!("KuKu Remote ({})", current_os_label())
+}
+
+pub(crate) fn sanitize_custom_device_name(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(48)
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+pub(crate) fn resolve_local_device_name(data_dir: &Path) -> String {
+    let custom_file = data_dir.join("device-name.txt");
+    if let Ok(raw) = fs::read_to_string(&custom_file) {
+        if let Some(custom) = sanitize_custom_device_name(Some(&raw)) {
+            return custom;
+        }
+    }
+    detect_local_device_name()
+}
+
+pub(crate) fn persist_local_device_name(data_dir: &Path, custom: Option<&str>) -> String {
+    let custom_file = data_dir.join("device-name.txt");
+    match sanitize_custom_device_name(custom) {
+        Some(clean) => {
+            let _ = fs::write(&custom_file, &clean);
+            clean
+        }
+        None => {
+            let _ = fs::remove_file(&custom_file);
+            detect_local_device_name()
+        }
+    }
 }
 
 fn resolve_remote_data_dir() -> PathBuf {
@@ -717,14 +792,18 @@ pub(crate) fn spawn_vm_remote_window(
     }
 }
 
-fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>) {
+fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pkgs = Vec::new();
     let mut launch = None;
+    let mut autostart = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if a == "--launch-uri" && i + 1 < args.len() {
+        if a == "--autostart" || a == "--minimized" {
+            autostart = true;
+            i += 1;
+        } else if a == "--launch-uri" && i + 1 < args.len() {
             launch = RemoteAppLaunchUri::parse(&args[i + 1]);
             i += 2;
         } else if a.starts_with("kukuremote://") {
@@ -740,12 +819,12 @@ fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>) {
             i += 1;
         }
     }
-    (pkgs, launch)
+    (pkgs, launch, autostart)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let (cli_pkgs, cli_launch) = parse_startup_cli();
+    let (cli_pkgs, cli_launch, cli_autostart) = parse_startup_cli();
     let builder = tauri::Builder::default();
     #[cfg(all(target_os = "android", feature = "role-agent"))]
     let builder = builder.plugin(init_android_agent_plugin());
@@ -753,6 +832,41 @@ pub fn run() {
     let builder = builder.plugin(init_android_controller_plugin());
 
     let app = builder
+        .on_window_event(|window, event| {
+            #[cfg(not(mobile))]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !desktop_tray::is_quitting() {
+                    if window.label() == desktop_tray::HOST_GUARD_WINDOW_LABEL {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        return;
+                    }
+                    if window.label() == "main" {
+                        let should_hide_to_tray = window
+                            .app_handle()
+                            .try_state::<RemoteAppState>()
+                            .map(|st| {
+                                #[cfg(feature = "role-agent")]
+                                {
+                                    st.agent_backend.close_to_tray()
+                                }
+                                #[cfg(not(feature = "role-agent"))]
+                                {
+                                    let _ = st;
+                                    true
+                                }
+                            })
+                            .unwrap_or(true);
+                        if should_hide_to_tray {
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
+                    }
+                }
+            }
+            #[cfg(mobile)]
+            let _ = (window, event);
+        })
         .setup(move |app| {
             #[cfg(mobile)]
             let data_dir = app
@@ -785,8 +899,28 @@ pub fn run() {
                 } else if let Ok(mut slot) = state.pending_launch.lock() {
                     *slot = Some(req);
                 }
+            } else if cli_autostart {
+                #[cfg(not(mobile))]
+                {
+                    #[cfg(feature = "role-agent")]
+                    let hide_on_boot = state.agent_backend.silent_autostart();
+                    #[cfg(not(feature = "role-agent"))]
+                    let hide_on_boot = true;
+                    if hide_on_boot {
+                        if let Some(main_win) = app.get_webview_window("main") {
+                            let _ = main_win.hide();
+                        }
+                    }
+                }
+                #[cfg(mobile)]
+                let _ = cli_autostart;
             }
             app.manage(state);
+            if let Some(st) = app.try_state::<RemoteAppState>() {
+                commands::try_auto_restore_agent_hosting(&st);
+            }
+            desktop_tray::setup_desktop_tray(app.handle());
+            desktop_tray::refresh_desktop_tray_and_guard(app.handle());
             let watcher_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 loop {
@@ -813,6 +947,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_build_flavor_info,
+            commands::set_local_device_name,
             commands::get_account_session,
             commands::sign_in_pioneer_account,
             commands::start_desktop_qr_login,
@@ -892,7 +1027,10 @@ pub fn run() {
             commands::take_pending_package_paths,
             commands::get_agent_host_status,
             commands::stop_all_agent_sessions,
+            commands::disconnect_active_agent_sessions,
             commands::resume_agent_hosting,
+            commands::set_agent_host_preferences,
+            commands::show_main_app_window,
             commands::set_agent_security_pin,
             commands::set_agent_security_options,
             commands::rotate_agent_dynamic_token,
@@ -910,6 +1048,10 @@ pub fn run() {
         .expect("failed to build KuKu Remote Tauri application");
 
     app.run(|app_handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = &event {
+            desktop_tray::show_main_window(app_handle, None);
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if let tauri::RunEvent::Opened { urls } = &event {
             for url in urls {

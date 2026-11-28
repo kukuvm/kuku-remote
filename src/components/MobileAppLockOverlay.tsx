@@ -56,9 +56,10 @@ export function hashLockSecret(secret: string): string {
 interface GesturePadProps {
   onComplete: (pattern: string) => void;
   errorFlash?: boolean;
+  surface?: "dark" | "card";
 }
 
-function NineDotGesturePad({ onComplete, errorFlash }: GesturePadProps) {
+function NineDotGesturePad({ onComplete, errorFlash, surface = "dark" }: GesturePadProps) {
   const padRef = useRef<HTMLDivElement | null>(null);
   const [selected, setSelected] = useState<number[]>([]);
   const [cursor, setCursor] = useState<{ x: number; y: number } | null>(null);
@@ -104,7 +105,22 @@ function NineDotGesturePad({ onComplete, errorFlash }: GesturePadProps) {
     }
   };
 
-  const strokeColor = errorFlash ? "#ef4444" : "#38bdf8";
+  const isCard = surface === "card";
+  const strokeColor = errorFlash ? "#ef4444" : isCard ? "#6366f1" : "#38bdf8";
+  const activeRingFill = errorFlash
+    ? "rgba(239, 68, 68, 0.16)"
+    : isCard
+    ? "rgba(99, 102, 241, 0.16)"
+    : "rgba(56, 189, 248, 0.2)";
+  const idleRingFill = isCard
+    ? "rgba(99, 102, 241, 0.07)"
+    : "rgba(255, 255, 255, 0.06)";
+  const idleRingStroke = isCard
+    ? "rgba(100, 116, 139, 0.52)"
+    : "rgba(255, 255, 255, 0.28)";
+  const idleDotFill = isCard
+    ? "var(--text-secondary, #475569)"
+    : "rgba(255, 255, 255, 0.72)";
 
   return (
     <div
@@ -115,6 +131,9 @@ function NineDotGesturePad({ onComplete, errorFlash }: GesturePadProps) {
         touchAction: "none",
         userSelect: "none",
         position: "relative",
+        borderRadius: isCard ? 16 : undefined,
+        background: isCard ? "var(--bg-muted, rgba(148, 163, 184, 0.1))" : undefined,
+        border: isCard ? "1px solid var(--border-subtle, rgba(148, 163, 184, 0.28))" : undefined,
       }}
       onPointerDown={(e) => {
         e.currentTarget.setPointerCapture?.(e.pointerId);
@@ -169,15 +188,15 @@ function NineDotGesturePad({ onComplete, errorFlash }: GesturePadProps) {
                 cx={pt.x}
                 cy={pt.y}
                 r={22}
-                fill={active ? "rgba(56, 189, 248, 0.2)" : "rgba(255, 255, 255, 0.06)"}
-                stroke={active ? strokeColor : "rgba(255, 255, 255, 0.28)"}
-                strokeWidth="2"
+                fill={active ? activeRingFill : idleRingFill}
+                stroke={active ? strokeColor : idleRingStroke}
+                strokeWidth="2.2"
               />
               <circle
                 cx={pt.x}
                 cy={pt.y}
-                r={active ? 7 : 4.5}
-                fill={active ? strokeColor : "rgba(255, 255, 255, 0.65)"}
+                r={active ? 7.5 : 5.5}
+                fill={active ? strokeColor : idleDotFill}
               />
             </g>
           );
@@ -531,6 +550,7 @@ export function AppLockSetupModal({
               {gesture1 ? t("kuku.appLockGestureConfirmHint") : t("kuku.appLockGestureFirstHint")}
             </div>
             <NineDotGesturePad
+              surface="card"
               onComplete={(pat) => {
                 const count = pat.split("-").length;
                 if (count < 4) {

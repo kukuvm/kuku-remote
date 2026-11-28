@@ -88,6 +88,12 @@ class KukuMediaProjectionService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
+            ACTION_DISCONNECT_SESSIONS -> {
+                KukuAccessibilityService.triggerEmergencyDisconnect("notification_disconnect")
+                updateNoticeInternal(0, "", "")
+                return START_NOT_STICKY
+            }
+
             ACTION_STOP_CAPTURE -> {
                 KukuAccessibilityService.triggerEmergencyDisconnect("notification_stop_button")
                 stopCaptureInternal()
@@ -97,7 +103,11 @@ class KukuMediaProjectionService : Service() {
 
             ACTION_START_CAPTURE -> {
                 ensureNotificationChannel()
-                val notice = buildAntiSpyNotification(peerLabel = intent.getStringExtra(EXTRA_PEER_LABEL))
+                val notice = buildAntiSpyNotification(
+                    activeCount = 0,
+                    peerLabel = intent.getStringExtra(EXTRA_PEER_LABEL),
+                    activityLabel = null,
+                )
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     startForeground(
                         NOTIFICATION_ID,
@@ -213,7 +223,7 @@ class KukuMediaProjectionService : Service() {
             rawH = dm.heightPixels.coerceAtLeast(360)
         }
         val longEdge = max(rawW, rawH)
-        var scale = if (longEdge > 1280) 1280.0 / longEdge else 1.0
+        var scale = if (longEdge > 1920) 1920.0 / longEdge else 1.0
         val shortLimit = targetMaxShortEdge.get()
         if (shortLimit > 0) {
             val curShort = minOf(rawW, rawH) * scale
@@ -221,8 +231,8 @@ class KukuMediaProjectionService : Service() {
                 scale *= shortLimit.toDouble() / curShort
             }
         }
-        val capW = ((rawW * scale).roundToInt().coerceAtLeast(240)) and -2
-        val capH = ((rawH * scale).roundToInt().coerceAtLeast(240)) and -2
+        val capW = ((rawW * scale).roundToInt().coerceAtLeast(360)) and -2
+        val capH = ((rawH * scale).roundToInt().coerceAtLeast(360)) and -2
         return Pair(capW, capH)
     }
 
@@ -267,8 +277,8 @@ class KukuMediaProjectionService : Service() {
 
     private fun tryStartCodecByMime(mime: String, width: Int, height: Int, isHevc: Boolean): Surface? {
         return runCatching {
-            val fps = targetFps.get().coerceIn(15, 60)
-            val bps = targetBitrateBps.get().coerceIn(110_000, 12_000_000)
+            val fps = targetFps.get().coerceIn(8, 60)
+            val bps = targetBitrateBps.get().coerceIn(2_000_000, 16_000_000)
             val format = MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(
                     MediaFormat.KEY_COLOR_FORMAT,
@@ -457,7 +467,7 @@ class KukuMediaProjectionService : Service() {
     }
 
     private fun updateBitrateInternal(bitrateBps: Int) {
-        val clamped = bitrateBps.coerceIn(110_000, 12_000_000)
+        val clamped = bitrateBps.coerceIn(2_000_000, 16_000_000)
         if (kotlin.math.abs(clamped - targetBitrateBps.get()) < 24_000) return
         targetBitrateBps.set(clamped)
         val codec = mediaCodec ?: return
@@ -472,13 +482,13 @@ class KukuMediaProjectionService : Service() {
     private fun updateStreamShapeInternal(maxShortEdge: Int?, fps: Int?, useHevc: Boolean?) {
         var needsReconfig = false
         if (maxShortEdge != null) {
-            val normEdge = if (maxShortEdge <= 0) 0 else maxShortEdge.coerceIn(240, 1080)
+            val normEdge = if (maxShortEdge <= 0) 0 else maxShortEdge.coerceIn(720, 1440)
             if (targetMaxShortEdge.getAndSet(normEdge) != normEdge) {
                 needsReconfig = true
             }
         }
         if (fps != null) {
-            val normFps = fps.coerceIn(15, 60)
+            val normFps = fps.coerceIn(8, 60)
             targetFps.set(normFps)
         }
         if (useHevc != null && preferHevc.getAndSet(useHevc) != useHevc) {
@@ -537,7 +547,11 @@ class KukuMediaProjectionService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun buildAntiSpyNotification(peerLabel: String?): Notification {
+    private fun buildAntiSpyNotification(
+        activeCount: Int,
+        peerLabel: String?,
+        activityLabel: String?,
+    ): Notification {
         val stopIntent = Intent(this, KukuMediaProjectionService::class.java).apply {
             action = ACTION_STOP_CAPTURE
         }
@@ -547,26 +561,64 @@ class KukuMediaProjectionService : Service() {
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val peerText = peerLabel?.takeIf { it.isNotBlank() } ?: "Same-account KuKu Controller"
-        return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("KuKu Remote Control Active")
-            .setContentText("Controlled by $peerText. Tap Stop or double-press Vol-Down to cut off.")
-            .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setOngoing(true)
+        val disconnectIntent = Intent(this, KukuMediaProjectionService::class.java).apply {
+            action = ACTION_DISCONNECT_SESSIONS
+        }
+        val disconnectPending = PendingIntent.getService(
+            this,
+            902,
+            disconnectIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val builder = if (activeCount > 0) {
+            val peerText = peerLabel?.takeIf { it.isNotBlank() } ?: "同账号远端设备"
+            val actText = activityLabel?.takeIf { it.isNotBlank() } ?: "正在实时观看屏幕"
+            Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle("正在被远程控制 · $peerText")
+                .setContentText("$actText（点击下方按钮或连按两次音量下键立即断开）")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setOngoing(true)
+                .addAction(
+                    Notification.Action.Builder(
+                        null,
+                        "断开本次连接",
+                        disconnectPending,
+                    ).build(),
+                )
+        } else {
+            Notification.Builder(this, CHANNEL_ID)
+                .setContentTitle("KuKu 远程被控待命中")
+                .setContentText("本机被控已开启，当前暂无设备连入")
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setOngoing(true)
+        }
+        return builder
             .addAction(
                 Notification.Action.Builder(
                     null,
-                    "Stop Remote Control",
+                    "关闭被控",
                     stopPending,
                 ).build(),
             )
             .build()
     }
 
+    private fun updateNoticeInternal(activeCount: Int, peerLabel: String, activityLabel: String) {
+        if (!capturing.get()) return
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        runCatching {
+            manager.notify(
+                NOTIFICATION_ID,
+                buildAntiSpyNotification(activeCount, peerLabel, activityLabel),
+            )
+        }
+    }
+
     companion object {
         const val ACTION_START_CAPTURE = "com.kukuvm.remote.agent.START_CAPTURE"
         const val ACTION_START = ACTION_START_CAPTURE
         const val ACTION_STOP_CAPTURE = "com.kukuvm.remote.agent.STOP_CAPTURE"
+        const val ACTION_DISCONNECT_SESSIONS = "com.kukuvm.remote.agent.DISCONNECT_SESSIONS"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA_INTENT = "data_intent"
         const val EXTRA_RESULT_DATA = EXTRA_DATA_INTENT
@@ -585,8 +637,8 @@ class KukuMediaProjectionService : Service() {
         private val preferH264 = AtomicBoolean(true)
         private val preferHevc = AtomicBoolean(false)
         private val h264Active = AtomicBoolean(false)
-        private val targetBitrateBps = AtomicInteger(1_500_000)
-        private val targetMaxShortEdge = AtomicInteger(720)
+        private val targetBitrateBps = AtomicInteger(3_800_000)
+        private val targetMaxShortEdge = AtomicInteger(1080)
         private val targetFps = AtomicInteger(60)
 
         private val frameLock = Any()
@@ -657,7 +709,7 @@ class KukuMediaProjectionService : Service() {
 
         fun setBitrate(bitrateBps: Int) {
             activeService?.updateBitrateInternal(bitrateBps)
-                ?: targetBitrateBps.set(bitrateBps.coerceIn(110_000, 12_000_000))
+                ?: targetBitrateBps.set(bitrateBps.coerceIn(2_000_000, 16_000_000))
         }
 
         fun setStreamShape(maxShortEdge: Int?, fps: Int?, useHevc: Boolean?) {
@@ -666,10 +718,10 @@ class KukuMediaProjectionService : Service() {
                 svc.updateStreamShapeInternal(maxShortEdge, fps, useHevc)
             } else {
                 if (maxShortEdge != null) {
-                    targetMaxShortEdge.set(if (maxShortEdge <= 0) 0 else maxShortEdge.coerceIn(240, 1080))
+                    targetMaxShortEdge.set(if (maxShortEdge <= 0) 0 else maxShortEdge.coerceIn(720, 1440))
                 }
                 if (fps != null) {
-                    targetFps.set(fps.coerceIn(15, 60))
+                    targetFps.set(fps.coerceIn(8, 60))
                 }
                 if (useHevc != null) {
                     preferHevc.set(useHevc)
@@ -679,6 +731,10 @@ class KukuMediaProjectionService : Service() {
 
         fun setCaptureMode(useH264: Boolean) {
             activeService?.setCaptureModeInternal(useH264) ?: preferH264.set(useH264)
+        }
+
+        fun updateLiveSessionNotice(activeCount: Int, peerLabel: String, activityLabel: String) {
+            activeService?.updateNoticeInternal(activeCount, peerLabel, activityLabel)
         }
 
         fun snapshotLatestFrame(): Triple<ByteArray, Int, Int>? = synchronized(frameLock) {
