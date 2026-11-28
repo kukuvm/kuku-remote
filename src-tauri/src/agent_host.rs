@@ -136,6 +136,7 @@ struct QueuedH264Unit {
     seq: u32,
     rotation_deg: u16,
     keyframe: bool,
+    is_hevc: bool,
     annex_b: Arc<Vec<u8>>,
 }
 
@@ -165,6 +166,8 @@ pub struct LocalAgentHostBackend {
     blackout_enabled: AtomicBool,
     shield_paused: AtomicBool,
     prefer_h264: AtomicBool,
+    prefer_hevc: AtomicBool,
+    target_max_height: AtomicU32,
     battery_percent: AtomicU8,
     krp_port: AtomicU16,
     emergency_revoked_count: AtomicU64,
@@ -257,6 +260,8 @@ impl LocalAgentHostBackend {
             // and explicitly enables hosting in the Security Center.
             shield_paused: AtomicBool::new(true),
             prefer_h264: AtomicBool::new(true),
+            prefer_hevc: AtomicBool::new(false),
+            target_max_height: AtomicU32::new(0),
             battery_percent: AtomicU8::new(u8::MAX),
             krp_port: AtomicU16::new(0),
             emergency_revoked_count: AtomicU64::new(0),
@@ -373,13 +378,18 @@ impl LocalAgentHostBackend {
                                     .get("keyframe")
                                     .and_then(|v| v.as_bool())
                                     .unwrap_or(false);
+                                let is_hevc = res
+                                    .get("hevc")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or(false);
                                 if let Some(annex_b) = decode_base64_bytes(b64) {
                                     last_h264_seq = seq;
-                                    backend.push_frame_h264(
+                                    backend.push_frame_video(
                                         w as u32,
                                         h as u32,
                                         0,
                                         is_key,
+                                        is_hevc,
                                         Arc::new(annex_b),
                                     );
                                 } else {
@@ -559,6 +569,18 @@ impl LocalAgentHostBackend {
         keyframe: bool,
         annex_b: Arc<Vec<u8>>,
     ) {
+        self.push_frame_video(width, height, rotation_deg, keyframe, false, annex_b);
+    }
+
+    pub fn push_frame_video(
+        &self,
+        width: u32,
+        height: u32,
+        rotation_deg: u16,
+        keyframe: bool,
+        is_hevc: bool,
+        annex_b: Arc<Vec<u8>>,
+    ) {
         let next_seq = self.last_frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
         if let Ok(mut g) = self.latest_frame.write() {
             g.0 = width;
@@ -578,6 +600,7 @@ impl LocalAgentHostBackend {
                 seq: next_seq,
                 rotation_deg,
                 keyframe,
+                is_hevc,
                 annex_b,
             });
         }
@@ -1626,10 +1649,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             {
                 let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
                 let prev = self.desktop_last_capture_ms.load(Ordering::Relaxed);
+                let short_cap = self.target_max_height.load(Ordering::Relaxed);
                 if cur_seq == 0 || now.saturating_sub(prev) >= 8 {
                     self.desktop_last_capture_ms.store(now, Ordering::Relaxed);
                     if let Some((w, h, seq, rgba)) = desktop_host::capture_monitor_rgba_now(&mon) {
-                        let frame = (w, h, seq, 0u16, Arc::new(rgba));
+                        let (out_w, out_h, out_rgba) =
+                            desktop_host::downscale_rgba_short_edge(w, h, &rgba, short_cap)
+                                .unwrap_or((w, h, rgba));
+                        let frame = (out_w, out_h, seq, 0u16, Arc::new(out_rgba));
                         if let Ok(mut g) = self.latest_frame.write() {
                             *g = frame.clone();
                         }
@@ -1651,6 +1678,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         #[cfg(target_os = "ios")]
         if self.os_platform == "ios" {
             let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
+            let short_cap = self.target_max_height.load(Ordering::Relaxed);
             let mut w = 0u32;
             let mut h = 0u32;
             let mut seq = 0u32;
@@ -1662,7 +1690,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             if got != 0 && !ptr.is_null() && len > 0 {
                 let slice = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
                 unsafe { kuku_ios_free_buf(ptr) };
-                let frame = (w, h, seq, 0u16, Arc::new(slice));
+                let (out_w, out_h, out_rgba) =
+                    desktop_host::downscale_rgba_short_edge(w, h, &slice, short_cap)
+                        .unwrap_or((w, h, slice));
+                let frame = (out_w, out_h, seq, 0u16, Arc::new(out_rgba));
                 if let Ok(mut g) = self.latest_frame.write() {
                     *g = frame.clone();
                 }
@@ -1678,6 +1709,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         target_id: &str,
         after_seq: u32,
     ) -> Option<(u32, u32, u32, u16, bool, Arc<Vec<u8>>)> {
+        self.latest_video_frame(target_id, after_seq)
+            .map(|(_, w, h, seq, rot, is_key, bytes)| (w, h, seq, rot, is_key, bytes))
+    }
+
+    fn latest_video_frame(
+        &self,
+        target_id: &str,
+        after_seq: u32,
+    ) -> Option<(kuku_proto::VideoFrameCodec, u32, u32, u32, u16, bool, Arc<Vec<u8>>)> {
         if self.is_shield_paused() {
             return None;
         }
@@ -1700,8 +1740,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     *g = Some(mon.id.clone());
                 }
             }
-            if let Some((w, h, seq, is_key, annex_b)) = desktop_host::take_captured_h264(after_seq) {
-                return Some((w, h, seq, 0, is_key, Arc::new(annex_b)));
+            if let Some((is_hevc, w, h, seq, is_key, annex_b)) =
+                desktop_host::take_captured_video(after_seq)
+            {
+                let codec = if is_hevc {
+                    kuku_proto::VideoFrameCodec::HevcAnnexB
+                } else {
+                    kuku_proto::VideoFrameCodec::H264AnnexB
+                };
+                return Some((codec, w, h, seq, 0, is_key, Arc::new(annex_b)));
             }
             return None;
         }
@@ -1710,9 +1757,18 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let chosen = if after_seq == 0 {
             hq.iter().rev().find(|f| f.keyframe)
         } else {
-            hq.iter().find(|f| f.seq > after_seq)
+            hq.iter()
+                .rev()
+                .find(|f| f.seq > after_seq && f.keyframe)
+                .or_else(|| hq.iter().find(|f| f.seq > after_seq))
         }?;
+        let codec = if chosen.is_hevc {
+            kuku_proto::VideoFrameCodec::HevcAnnexB
+        } else {
+            kuku_proto::VideoFrameCodec::H264AnnexB
+        };
         Some((
+            codec,
             chosen.width,
             chosen.height,
             chosen.seq,
@@ -1777,10 +1833,42 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn set_h264_fps(&self, _target_id: &str, fps: u32) {
         #[cfg(target_os = "macos")]
         if self.is_desktop_host() {
-            desktop_host::set_capture_fps(fps.clamp(15, 144));
+            desktop_host::set_capture_fps(fps.clamp(12, 144));
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "android")]
+        {
+            use tauri::Manager;
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
+                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                    let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+                        "setStreamShape",
+                        serde_json::json!({ "fps": fps.clamp(15, 60) }),
+                    );
+                }
+            }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "macos")))]
         let _ = fps;
+    }
+
+    fn set_h264_max_height(&self, _target_id: &str, max_height_px: u32) {
+        self.target_max_height.store(max_height_px, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        if self.is_desktop_host() {
+            desktop_host::set_max_height(max_height_px);
+        }
+        #[cfg(target_os = "android")]
+        {
+            use tauri::Manager;
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
+                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                    let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+                        "setStreamShape",
+                        serde_json::json!({ "maxShortEdge": max_height_px }),
+                    );
+                }
+            }
+        }
     }
 
     fn set_preferred_stream_h264(&self, _target_id: &str, prefer_h264: bool) {
@@ -1797,6 +1885,26 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "setCaptureMode",
                         serde_json::json!({ "h264": prefer_h264 }),
+                    );
+                }
+            }
+        }
+    }
+
+    fn set_preferred_stream_hevc(&self, _target_id: &str, prefer_hevc: bool) {
+        self.prefer_hevc.store(prefer_hevc, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        if self.is_desktop_host() {
+            desktop_host::set_hevc_mode(prefer_hevc);
+        }
+        #[cfg(target_os = "android")]
+        {
+            use tauri::Manager;
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
+                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                    let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+                        "setStreamShape",
+                        serde_json::json!({ "hevc": prefer_hevc }),
                     );
                 }
             }

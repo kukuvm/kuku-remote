@@ -56,6 +56,10 @@ interface RemoteStageViewProps {
   onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
   sessionTrafficBytes?: number;
   liveRttMs?: number;
+  udpFastActive?: boolean;
+  activeCodecLabel?: string;
+  liveSpeedKbps?: number;
+  autoEquilibriumTier?: number;
   relativeMouseLocked?: boolean;
   onToggleRelativeMouse?: () => void;
   remoteCursorCss?: string;
@@ -314,6 +318,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onApplyStreamQuality,
     sessionTrafficBytes = 0,
     liveRttMs = 0,
+    udpFastActive = false,
+    activeCodecLabel = "HEVC / H.264",
+    liveSpeedKbps = 0,
+    autoEquilibriumTier = 1,
     relativeMouseLocked = false,
     onToggleRelativeMouse,
     remoteCursorCss = "default",
@@ -611,19 +619,86 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   {Math.round(viewport.zoom * 100)}% ↺
                 </button>
               )}
-              {isTargetRunning && onChangeQualityPreset && (
+              {isTargetRunning && (onApplyStreamQuality || onChangeQualityPreset) && (
                 <select
                   aria-label="quality"
                   className="kr-input"
                   value={qualityPreset}
-                  onChange={(e) => onChangeQualityPreset(e.target.value as StreamQualityPreset)}
+                  onChange={(e) => {
+                    const next = e.target.value as StreamQualityPreset;
+                    if (onApplyStreamQuality) {
+                      onApplyStreamQuality(next, null);
+                    } else if (onChangeQualityPreset) {
+                      onChangeQualityPreset(next);
+                    }
+                  }}
                   style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11.5, width: "auto" }}
                 >
                   <option value="auto">{t("stage.qualityAuto")}</option>
                   <option value="ultra">{t("stage.qualityUltra")}</option>
                   <option value="balanced">{t("stage.qualityBalanced")}</option>
                   <option value="smooth">{t("stage.qualitySmooth")}</option>
+                  <option value="low">{t("stage.qualityLow")}</option>
+                  <option value="ultra_low">{t("stage.qualityUltraLow")}</option>
                 </select>
+              )}
+              {isTargetRunning && onChangeTargetFps && (
+                <select
+                  aria-label="fps-cap"
+                  className="kr-input"
+                  value={String(targetFps)}
+                  onChange={(e) => onChangeTargetFps(Number(e.target.value))}
+                  style={{ height: 26, minHeight: 26, padding: "0 6px", fontSize: 11.5, width: "auto" }}
+                >
+                  {[15, 30, 60, 90, 144].map((fpsVal) => (
+                    <option key={fpsVal} value={String(fpsVal)}>
+                      {t("stage.fpsCapOption", { fps: fpsVal })}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {isTargetRunning && onApplyStreamQuality && (
+                <select
+                  aria-label="custom-bitrate"
+                  className="kr-input"
+                  value={customBitrateMbps != null ? String(customBitrateMbps) : ""}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    onApplyStreamQuality(qualityPreset, raw === "" ? null : Number(raw));
+                  }}
+                  style={{ height: 26, minHeight: 26, padding: "0 6px", fontSize: 11.5, width: "auto" }}
+                >
+                  <option value="">{t("stage.bitrateAuto")}</option>
+                  <option value="0.2">200 Kbps</option>
+                  <option value="0.5">500 Kbps</option>
+                  <option value="1">1 Mbps</option>
+                  <option value="2">2 Mbps</option>
+                  <option value="6">6 Mbps</option>
+                  <option value="15">15 Mbps</option>
+                  <option value="25">25 Mbps</option>
+                </select>
+              )}
+              {hasFirstFrame && activeHost?.connected && (
+                <span
+                  className="kr-status-pill"
+                  style={{
+                    background: udpFastActive ? "rgba(16, 185, 129, 0.14)" : "rgba(148, 163, 184, 0.14)",
+                    color: udpFastActive ? "#34d399" : "var(--text-secondary)",
+                    borderColor: udpFastActive ? "rgba(52, 211, 153, 0.35)" : "var(--border-subtle)",
+                    fontVariantNumeric: "tabular-nums",
+                  }}
+                >
+                  {udpFastActive ? t("stage.udpFastBadge") : t("stage.tcpRelayBadge")}
+                  {" · "}
+                  {activeCodecLabel}
+                  {" · "}
+                  {liveSpeedKbps <= 1
+                    ? t("stage.idleZeroSpeed")
+                    : liveSpeedKbps >= 1024
+                    ? `${(liveSpeedKbps / 1000).toFixed(1)} Mbps`
+                    : `${Math.max(1, Math.round(liveSpeedKbps / 8))} KB/s`}
+                  {liveRttMs > 0 ? ` · ${Math.round(liveRttMs)}ms` : ""}
+                </span>
               )}
               {isDesktopTarget && (
                 <button
@@ -754,6 +829,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     {streamStats.fps > 0 && (
                       <span style={{ color: "#67e8f9", fontVariantNumeric: "tabular-nums" }}>
                         {streamStats.fps}fps
+                        {liveSpeedKbps > 0
+                          ? ` · ${
+                              liveSpeedKbps >= 1024
+                                ? `${(liveSpeedKbps / 1024).toFixed(1)}M`
+                                : `${Math.max(1, Math.round(liveSpeedKbps / 8))}KB/s`
+                            }`
+                          : ""}
                       </span>
                     )}
                   </button>
@@ -1554,6 +1636,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 streamStats={streamStats}
                 sessionTrafficBytes={sessionTrafficBytes}
                 liveRttMs={liveRttMs}
+                udpFastActive={udpFastActive}
+                activeCodecLabel={activeCodecLabel}
+                liveSpeedKbps={liveSpeedKbps}
+                autoEquilibriumTier={autoEquilibriumTier}
                 targetFps={targetFps}
                 onChangeTargetFps={(fps) => onChangeTargetFps?.(fps)}
                 qualityPreset={qualityPreset}

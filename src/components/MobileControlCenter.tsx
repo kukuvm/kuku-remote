@@ -30,6 +30,10 @@ interface MobileControlCenterProps {
   streamStats: { fps: number; w: number; h: number };
   sessionTrafficBytes: number;
   liveRttMs: number;
+  udpFastActive?: boolean;
+  activeCodecLabel?: string;
+  liveSpeedKbps?: number;
+  autoEquilibriumTier?: number;
   targetFps: number;
   onChangeTargetFps: (fps: number) => void;
   qualityPreset: StreamQualityPreset;
@@ -121,6 +125,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     streamStats,
     sessionTrafficBytes,
     liveRttMs,
+    udpFastActive = false,
+    activeCodecLabel = "HEVC / H.264",
+    liveSpeedKbps = 0,
+    autoEquilibriumTier = 1,
     targetFps,
     onChangeTargetFps,
     qualityPreset,
@@ -191,25 +199,37 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
 
   const trafficMb = sessionTrafficBytes / (1024 * 1024);
   const privacyProtected = blackoutEnabled || hostMuted || lockHostOnExit;
+  const autoTierMbpsMap = [4.8, 2.4, 1.15, 0.65, 0.36, 0.185];
   const effectiveMbps =
     customBitrateMbps != null
       ? customBitrateMbps
       : qualityPreset === "ultra"
-      ? 14
+      ? 8.5
       : qualityPreset === "balanced"
-      ? 8
+      ? 3.0
       : qualityPreset === "smooth"
-      ? 3
-      : 6;
-  const estMbPerMin = Math.max(8, Math.round(effectiveMbps * 7.5));
+      ? 1.1
+      : qualityPreset === "low"
+      ? 0.45
+      : qualityPreset === "ultra_low"
+      ? 0.18
+      : autoTierMbpsMap[Math.min(5, Math.max(0, autoEquilibriumTier))] ?? 1.2;
+  const estMbPerMin = (effectiveMbps * 7.5).toFixed(effectiveMbps < 1 ? 1 : 0);
   const rttDisplay = liveRttMs > 0 ? liveRttMs : activeHost.rtt_ms || 12;
-  const qualitySummary = customBitrateMbps
-    ? `${customBitrateMbps}M`
-    : qualityPreset === "ultra"
-    ? t("kuku.qUhdShort")
-    : qualityPreset === "balanced"
-    ? t("kuku.qHdShort")
-    : t("kuku.qAuto");
+  const qualitySummary =
+    customBitrateMbps != null
+      ? `${customBitrateMbps}M`
+      : qualityPreset === "ultra"
+      ? t("kuku.qUhdShort")
+      : qualityPreset === "balanced"
+      ? t("kuku.qHdShort")
+      : qualityPreset === "smooth"
+      ? t("kuku.qSmoothShort")
+      : qualityPreset === "low"
+      ? t("kuku.qLowShort")
+      : qualityPreset === "ultra_low"
+      ? t("kuku.qUltraLowShort")
+      : t("kuku.qAuto");
 
   const renderBackHeader = (title: string, backTo: ControlCenterPage = "main") => (
     <div className="kr-kuku-subhead">
@@ -491,7 +511,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>{t("kuku.lblFps")}</div>
             <div className="kr-kuku-card-group" style={{ padding: 6 }}>
               <div className="kr-kuku-segmented">
-                {[30, 60, 90, 144].map((fps) => (
+                {[15, 30, 60, 90, 144].map((fps) => (
                   <button
                     key={fps}
                     type="button"
@@ -525,7 +545,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   onClick={() => {
                     setQualityTab("custom");
                     if (customBitrateMbps == null) {
-                      onApplyStreamQuality("ultra", 16);
+                      onApplyStreamQuality("balanced", 1.0);
                     }
                   }}
                 >
@@ -534,23 +554,30 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               </div>
 
               {qualityTab === "preset" ? (
-                <div className="kr-kuku-segmented">
+                <div
+                  style={{
+                    display: "grid",
+                    gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                    gap: 6,
+                  }}
+                >
                   {[
-                    { label: t("kuku.qAuto"), preset: "auto" as StreamQualityPreset, custom: null },
-                    { label: t("kuku.qHd8"), preset: "balanced" as StreamQualityPreset, custom: null },
-                    { label: t("kuku.qUhd14"), preset: "ultra" as StreamQualityPreset, custom: null },
-                    { label: t("kuku.qRaw30"), preset: "ultra" as StreamQualityPreset, custom: 30 },
+                    { label: t("kuku.qAutoSmart"), preset: "auto" as StreamQualityPreset },
+                    { label: t("kuku.qUltraLow"), preset: "ultra_low" as StreamQualityPreset },
+                    { label: t("kuku.qLowFast"), preset: "low" as StreamQualityPreset },
+                    { label: t("kuku.qSmooth1"), preset: "smooth" as StreamQualityPreset },
+                    { label: t("kuku.qHd8"), preset: "balanced" as StreamQualityPreset },
+                    { label: t("kuku.qUhd14"), preset: "ultra" as StreamQualityPreset },
                   ].map((opt) => {
                     const isSelected =
-                      opt.custom === 30
-                        ? customBitrateMbps === 30
-                        : customBitrateMbps == null && qualityPreset === opt.preset;
+                      customBitrateMbps == null && qualityPreset === opt.preset;
                     return (
                       <button
-                        key={opt.label}
+                        key={opt.preset}
                         type="button"
                         className={`kr-kuku-seg-btn ${isSelected ? "active" : ""}`}
-                        onClick={() => onApplyStreamQuality(opt.preset, opt.custom)}
+                        style={{ height: 34, fontSize: 12 }}
+                        onClick={() => onApplyStreamQuality(opt.preset, null)}
                       >
                         {opt.label}
                       </button>
@@ -558,20 +585,62 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   })}
                 </div>
               ) : (
-                <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "4px 2px" }}>
+                <div style={{ display: "flex", flexDirection: "column", gap: 8, padding: "4px 2px" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
                     <span>{t("kuku.targetBitrate")}</span>
-                    <strong style={{ color: "#67e8f9" }}>{customBitrateMbps ?? 16} Mbps</strong>
+                    <strong style={{ color: "#67e8f9" }}>
+                      {(customBitrateMbps ?? 1) < 1
+                        ? `${Math.round((customBitrateMbps ?? 0.2) * 1000)} Kbps (${customBitrateMbps}M)`
+                        : `${customBitrateMbps ?? 1} Mbps`}
+                    </strong>
                   </div>
                   <input
                     type="range"
-                    min={1}
-                    max={35}
-                    step={1}
-                    value={customBitrateMbps ?? 16}
-                    onChange={(e) => onApplyStreamQuality("ultra", Number(e.target.value))}
+                    min={0.15}
+                    max={25}
+                    step={0.05}
+                    value={customBitrateMbps ?? 1}
+                    onChange={(e) => {
+                      const val = Math.round(Number(e.target.value) * 20) / 20;
+                      const basePreset: StreamQualityPreset =
+                        val <= 0.3
+                          ? "ultra_low"
+                          : val <= 0.7
+                          ? "low"
+                          : val <= 1.8
+                          ? "smooth"
+                          : val <= 5
+                          ? "balanced"
+                          : "ultra";
+                      onApplyStreamQuality(basePreset, val);
+                    }}
                     style={{ width: "100%", accentColor: "#6366f1" }}
                   />
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {[0.2, 0.5, 1, 2, 6, 15].map((mb) => (
+                      <button
+                        key={mb}
+                        type="button"
+                        className={`kr-btn ${customBitrateMbps === mb ? "primary" : ""}`}
+                        style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11.5 }}
+                        onClick={() => {
+                          const basePreset: StreamQualityPreset =
+                            mb <= 0.3
+                              ? "ultra_low"
+                              : mb <= 0.7
+                              ? "low"
+                              : mb <= 1.8
+                              ? "smooth"
+                              : mb <= 5
+                              ? "balanced"
+                              : "ultra";
+                          onApplyStreamQuality(basePreset, mb);
+                        }}
+                      >
+                        {mb < 1 ? `${Math.round(mb * 1000)}K` : `${mb}M`}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
 
@@ -883,7 +952,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netTransport")}</span>
                 <strong style={{ color: "#67e8f9" }}>
-                  {activeHost.transport_kind === "direct_p2p"
+                  {udpFastActive
+                    ? t("kuku.netKrpUdp")
+                    : activeHost.transport_kind === "direct_p2p"
                     ? t("kuku.netDirectP2p")
                     : activeHost.transport_kind === "self_hosted_relay"
                     ? t("kuku.netSelfRelay")
@@ -893,6 +964,16 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netRtt")}</span>
                 <strong style={{ color: "#34d399" }}>{rttDisplay} ms</strong>
+              </div>
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.netLiveSpeed")}</span>
+                <strong style={{ color: "#67e8f9" }}>
+                  {liveSpeedKbps <= 0
+                    ? t("kuku.netIdleZeroSpeed")
+                    : liveSpeedKbps >= 1024
+                    ? `${(liveSpeedKbps / 1024).toFixed(2)} Mbps (${Math.round(liveSpeedKbps / 8)} KB/s)`
+                    : `${Math.max(1, Math.round(liveSpeedKbps / 8))} KB/s`}
+                </strong>
               </div>
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netFpsCap")}</span>
@@ -908,11 +989,15 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               </div>
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netCodec")}</span>
-                <strong>H.264 High Profile (Zero-B)</strong>
+                <strong>{activeCodecLabel}</strong>
               </div>
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netBitrate")}</span>
-                <strong>{effectiveMbps} Mbps</strong>
+                <strong>
+                  {effectiveMbps < 1
+                    ? `${Math.round(effectiveMbps * 1000)} Kbps`
+                    : `${effectiveMbps.toFixed(1)} Mbps`}
+                </strong>
               </div>
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netTraffic")}</span>

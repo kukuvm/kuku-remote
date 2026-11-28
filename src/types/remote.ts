@@ -1,10 +1,18 @@
 export type AndroidApkFlavor = "controller" | "agent" | "full";
-export type StreamQualityPreset = "auto" | "ultra" | "balanced" | "smooth";
+export type StreamQualityPreset =
+  | "auto"
+  | "ultra"
+  | "balanced"
+  | "smooth"
+  | "low"
+  | "ultra_low";
 export interface RemoteSessionLiveMeta {
   cursor_css: string;
   cursor_visible: boolean;
   clipboard_seq: number;
   clipboard_text: string | null;
+  live_rtt_ms?: number;
+  udp_active?: boolean;
 }
 export type RemoteNodeKind =
   | "kuku_vm_instance"

@@ -90,6 +90,11 @@ if [ -d "$APPLE_GEN/Assets.xcassets/AppIcon.appiconset" ]; then
   /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" "$APP_DIR/Info.plist" 2>/dev/null || true
 fi
 
+if [ -d "$ROOT_DIR/kuku-remote/dist" ]; then
+  rm -rf "$APPLE_GEN/assets"
+  mkdir -p "$APPLE_GEN/assets"
+  cp -R "$ROOT_DIR/kuku-remote/dist/"* "$APPLE_GEN/assets/"
+fi
 if [ -d "$APPLE_GEN/assets" ]; then
   cp -R "$APPLE_GEN/assets" "$APP_DIR/assets"
 fi
