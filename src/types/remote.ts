@@ -29,6 +29,7 @@ export interface RemoteSessionLiveMeta {
   decode_ms?: number;
   fec_active?: boolean;
   fec_recovered?: number;
+  quality_tier?: number;
   session_state?: "connected" | "degraded" | "still" | string;
 }
 export type RemoteNodeKind =

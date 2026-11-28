@@ -241,6 +241,7 @@ export default function App() {
     dragging: boolean;
   }>({ x: 0.5, y: 0.5, visible: false, dragging: false });
   const virtualCursorRef = useRef({ x: 0.5, y: 0.5, visible: false, dragging: false });
+  const virtualCursorDomRef = useRef<HTMLDivElement | null>(null);
   const [smartMacWinMap, setSmartMacWinMap] = useState<boolean>(true);
   const [stickyModifiers, setStickyModifiers] = useState<number>(0);
   const stickyModifiersRef = useRef<number>(0);
@@ -1995,11 +1996,17 @@ export default function App() {
       bwWindowBytes += buf.byteLength;
       if (lastPktArriveAt > 0 && buf.byteLength > 20) {
         const gap = nowPerf - lastPktArriveAt;
-        if (gap >= 1 && gap <= 450) {
+        if (gap >= 2 && gap <= 75) {
           const jitterSample = Math.abs(gap - expectedGapMs);
           expectedGapMs = expectedGapMs * 0.85 + gap * 0.15;
           liveTelemetryRef.current.jitterEmaMs = Math.round(
             liveTelemetryRef.current.jitterEmaMs * 0.78 + jitterSample * 0.22
+          );
+        } else if (gap > 75) {
+          // Static-screen 0 KB/s idle skip followed by mouse wakeup: decay jitter instead of spiking!
+          expectedGapMs = 16.7;
+          liveTelemetryRef.current.jitterEmaMs = Math.round(
+            liveTelemetryRef.current.jitterEmaMs * 0.8
           );
         }
       }
@@ -2292,12 +2299,20 @@ export default function App() {
         const updateVirtualCursor = (x: number, y: number, visible: boolean, dragging: boolean) => {
           const clampedX = Math.min(1, Math.max(0, x));
           const clampedY = Math.min(1, Math.max(0, y));
+          const prev = virtualCursorRef.current;
           virtualCursorRef.current = { x: clampedX, y: clampedY, visible, dragging };
           lastDesktopPosRef.current = {
             x: Math.round(clampedX * 65535),
             y: Math.round(clampedY * 65535),
           };
-          setVirtualCursor({ x: clampedX, y: clampedY, visible, dragging });
+          if (virtualCursorDomRef.current) {
+            virtualCursorDomRef.current.style.left = `${clampedX * 100}%`;
+            virtualCursorDomRef.current.style.top = `${clampedY * 100}%`;
+          }
+          // Only trigger React state re-render when visibility or drag-ring state changes (0ms 120Hz move!).
+          if (prev.visible !== visible || prev.dragging !== dragging || (!virtualCursorDomRef.current && visible)) {
+            setVirtualCursor({ x: clampedX, y: clampedY, visible, dragging });
+          }
           if (visible && !dragging) {
             scheduleCursorAutoHide();
           }
@@ -2799,6 +2814,9 @@ export default function App() {
             liveTelemetryRef.current.udpActive = meta.udp_active;
             setUdpFastActive(meta.udp_active);
           }
+          if (typeof meta.quality_tier === "number") {
+            setAutoEquilibriumTier(meta.quality_tier);
+          }
           setPipelineDiag({
             captureMs: typeof meta.capture_ms === "number" ? meta.capture_ms : 0,
             encodeMs: typeof meta.encode_ms === "number" ? meta.encode_ms : 0,
@@ -2837,9 +2855,11 @@ export default function App() {
     };
   }, [streamShouldRun, activeHostId, activeHostConnected, autoClipboard, showToast, t]);
 
-  // Client-Side Intelligent Speed / Quality Equilibrium Engine (`客户端根据传输速度智能寻找平衡点`):
-  // Continuously balances frame latency, arrival jitter, RTT, and throughput across 6 tiers (`360p`..`1080p`)
-  // with a 15s congestion-ceiling memory so weak networks stay buttery-smooth without oscillation!
+  // Authoritative Host BBR QoS Mode (`Auto`):
+  // The host's `VideoQosController` measures true standing queue delay (`rtt - baseline_rtt`),
+  // socket send backpressure, and UDP packet loss hints without mistaking high geographic RTT
+  // or static-screen frame gaps for congestion. Keep client `manual_max_height_px` / `manual_bitrate`
+  // cleared (`null`) in `Auto` mode so the host never gets locked down to 360p/540p on mouse motion!
   useEffect(() => {
     if (
       !streamShouldRun ||
@@ -2851,105 +2871,15 @@ export default function App() {
     ) {
       return;
     }
-    const EQUILIBRIUM_TIERS: ReadonlyArray<{
-      fps: number;
-      height: number;
-      kbps: number;
-    }> = [
-      { fps: 60, height: 1080, kbps: 4800 }, // Tier 0: LAN / High-speed KRP-UDP
-      { fps: 60, height: 1080, kbps: 2400 }, // Tier 1: Fast Wi-Fi / 5G
-      { fps: 45, height: 720, kbps: 1150 },  // Tier 2: Standard WAN / Relay equilibrium
-      { fps: 30, height: 540, kbps: 650 },   // Tier 3: Constrained cellular / busy NAT
-      { fps: 24, height: 480, kbps: 360 },   // Tier 4: Low-speed 4G / cross-border relay
-      { fps: 16, height: 360, kbps: 185 },   // Tier 5: Ultra-low survival (~1.4 MB/min)
-    ];
-
-    const isRelay = activeHost?.transport_kind !== "direct_p2p";
-    const initRtt = activeHost?.rtt_ms ?? 30;
-    let curTier = isRelay ? (initRtt > 95 ? 3 : 2) : initRtt > 50 ? 2 : 1;
-    let cleanTicks = 0;
-    let ceilingTier = 0;
-    let ceilingUntil = 0;
-    let lastSentTier = -1;
-
-    const pushTier = (tierIdx: number) => {
-      if (tierIdx === lastSentTier) return;
-      lastSentTier = tierIdx;
-      setAutoEquilibriumTier(tierIdx);
-      const spec = EQUILIBRIUM_TIERS[tierIdx];
-      const cappedFps = Math.min(spec.fps, Math.max(15, targetStreamFps || 60));
-      void remoteApi
-        .setRemoteStreamQuality(
-          activeHostId,
-          activeTargetId,
-          "auto",
-          cappedFps,
-          spec.height,
-          spec.kbps
-        )
-        .catch(() => {});
-    };
-
-    pushTier(curTier);
-
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      const tel = liveTelemetryRef.current;
-      const rtt = tel.rttMs || activeHost?.rtt_ms || 25;
-      const jitter = tel.jitterEmaMs;
-      const decode = tel.decodeEmaMs;
-
-      const severeCongestion = rtt > 240 || jitter > 48 || decode > 34;
-      const mildCongestion = rtt > 135 || jitter > 28 || decode > 22;
-
-      if (severeCongestion && curTier < EQUILIBRIUM_TIERS.length - 1) {
-        const nextTier = Math.min(EQUILIBRIUM_TIERS.length - 1, curTier + 2);
-        ceilingTier = Math.max(ceilingTier, curTier + 1);
-        ceilingUntil = now + 15_000;
-        curTier = nextTier;
-        cleanTicks = 0;
-        pushTier(curTier);
-        return;
-      }
-
-      if (mildCongestion && curTier < EQUILIBRIUM_TIERS.length - 1) {
-        const nextTier = curTier + 1;
-        ceilingTier = now < ceilingUntil ? Math.max(ceilingTier, nextTier) : nextTier;
-        ceilingUntil = now + 15_000;
-        curTier = nextTier;
-        cleanTicks = 0;
-        pushTier(curTier);
-        return;
-      }
-
-      if (jitter <= 16 && decode <= 15 && rtt <= 105) {
-        cleanTicks += 1;
-        const minAllowedTier =
-          now < ceilingUntil
-            ? ceilingTier
-            : isRelay && !tel.udpActive
-            ? 1
-            : 0;
-        if (cleanTicks >= 4 && curTier > minAllowedTier) {
-          curTier -= 1;
-          cleanTicks = 0;
-          pushTier(curTier);
-        }
-      } else {
-        cleanTicks = 0;
-      }
-    }, 1300);
-
-    return () => {
-      window.clearInterval(timer);
-    };
+    const reqFps = Math.max(15, targetStreamFps || 60);
+    void remoteApi
+      .setRemoteStreamQuality(activeHostId, activeTargetId, "auto", reqFps, null, null)
+      .catch(() => {});
   }, [
     streamShouldRun,
     activeHostId,
     activeTargetId,
     activeHostConnected,
-    activeHost?.transport_kind,
-    activeHost?.rtt_ms,
     qualityPreset,
     customBitrateMbps,
     targetStreamFps,
@@ -3573,6 +3503,7 @@ export default function App() {
       viewport={viewport}
       onResetViewport={handleResetViewport}
       virtualCursor={virtualCursor}
+      virtualCursorDomRef={virtualCursorDomRef}
       pointerSpeed={pointerSpeed}
       onChangePointerSpeed={setPointerSpeed}
       autoHideCursor={autoHideCursor}

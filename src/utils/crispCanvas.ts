@@ -190,8 +190,8 @@ export class CrispFrameRenderer {
       const gl = this.gl;
       const dpr = Math.max(1, window.devicePixelRatio || 1);
       const rect = this.getCachedCssSize();
-      const maxBackingW = Math.min(2880, Math.round(w * 1.5));
-      const maxBackingH = Math.min(2880, Math.round(h * 1.5));
+      const maxBackingW = Math.min(3840, Math.round(w * 2));
+      const maxBackingH = Math.min(3840, Math.round(h * 2));
       const targetW =
         rect.width > 0
           ? Math.max(w, Math.min(maxBackingW, Math.round(rect.width * dpr)))
@@ -288,8 +288,8 @@ export class CrispFrameRenderer {
       const gl = this.gl;
       const dpr = Math.max(1, window.devicePixelRatio || 1);
       const rect = this.getCachedCssSize();
-      const maxBackingW = Math.min(2880, Math.round(w * 1.5));
-      const maxBackingH = Math.min(2880, Math.round(h * 1.5));
+      const maxBackingW = Math.min(3840, Math.round(w * 2));
+      const maxBackingH = Math.min(3840, Math.round(h * 2));
       const targetW =
         rect.width > 0
           ? Math.max(w, Math.min(maxBackingW, Math.round(rect.width * dpr)))

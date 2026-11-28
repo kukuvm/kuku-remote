@@ -110,10 +110,10 @@ static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps)
         VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, avgNum);
         CFRelease(avgNum);
     }
-    // Tight 1.36x 1-second burst cap (`17 / 100` bytes/sec, floor 18 KB/s = 144 Kbps) so cellular/relay
-    // links never suffer bufferbloat spikes while window drags remain responsive.
-    int32_t burstBytes = (int32_t)(((uint64_t)bps * 17ULL) / 100ULL);
-    if (burstBytes < 18432) burstBytes = 18432;
+    // 2.56x 1-second peak burst allowance (`32 / 100` bytes/sec, floor 64 KB/s) so IDR keyframes and
+    // cursor-triggered UI popups/menus never starve subsequent motion P-frames into high-QP blur.
+    int32_t burstBytes = (int32_t)(((uint64_t)bps * 32ULL) / 100ULL);
+    if (burstBytes < 65536) burstBytes = 65536;
     double periodSecs = 1.0;
     CFNumberRef bytesNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &burstBytes);
     CFNumberRef secsNum = CFNumberCreate(NULL, kCFNumberFloat64Type, &periodSecs);
@@ -314,15 +314,15 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         _vtWidth = 0;
         _vtHeight = 0;
         _vtFps = 60;
-        _vtBitrateBps = 2200000;
-        _desiredBitrateBps = 2200000;
+        _vtBitrateBps = 3200000;
+        _desiredBitrateBps = 3200000;
         _vtFrameIndex = 0;
         _lastVtEncodeNs = 0;
         _preferH264 = YES;
         _preferHevc = NO;
         _vtIsHevc = NO;
         _forceKeyframe = YES;
-        _idleSettleLeft = 1;
+        _idleSettleLeft = 2;
         _lastRgbaCopyTick = 0;
         memset(_h264Ring, 0, sizeof(_h264Ring));
         _h264Head = 0;
@@ -490,6 +490,12 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopNum);
         CFRelease(gopNum);
     }
+    float spatialQuality = 0.76f;
+    CFNumberRef qualNum = CFNumberCreate(NULL, kCFNumberFloat32Type, &spatialQuality);
+    if (qualNum) {
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, qualNum);
+        CFRelease(qualNum);
+    }
     kuku_vt_apply_bitrate(session, bps);
 
     if (VTCompressionSessionPrepareToEncodeFrames(session) != noErr) {
@@ -570,7 +576,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         }
         _idleSettleLeft -= 1;
     } else if (hasDirtyPixels) {
-        _idleSettleLeft = 1;
+        _idleSettleLeft = 2;
     }
     if (forceKey) {
         _forceKeyframe = NO;

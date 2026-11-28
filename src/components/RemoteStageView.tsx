@@ -74,6 +74,7 @@ interface RemoteStageViewProps {
   viewport?: ViewportTransform;
   onResetViewport?: () => void;
   virtualCursor?: { x: number; y: number; visible: boolean; dragging: boolean };
+  virtualCursorDomRef?: RefObject<HTMLDivElement | null>;
   pointerSpeed?: number;
   onChangePointerSpeed?: (speed: number) => void;
   autoHideCursor?: boolean;
@@ -337,6 +338,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     viewport = { zoom: 1, panX: 0, panY: 0 },
     onResetViewport,
     virtualCursor,
+    virtualCursorDomRef,
     pointerSpeed = 1.3,
     onChangePointerSpeed,
     autoHideCursor = true,
@@ -923,13 +925,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           Math.abs(viewport.panY) > 0.005)
                           ? `scale(${viewport.zoom}) translate3d(${viewport.panX * 100}%, ${viewport.panY * 100}%, 0)`
                           : undefined,
-                      willChange:
-                        isDesktopTarget &&
-                        (viewport.zoom > 1.005 ||
-                          Math.abs(viewport.panX) > 0.005 ||
-                          Math.abs(viewport.panY) > 0.005)
-                          ? "transform"
-                          : undefined,
                     }}
                   >
                     <canvas
@@ -951,6 +946,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       virtualCursor?.visible &&
                       remoteCursorCss !== "none" && (
                         <div
+                          ref={virtualCursorDomRef}
                           style={{
                             position: "absolute",
                             left: `${virtualCursor.x * 100}%`,
