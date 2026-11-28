@@ -577,6 +577,15 @@
     "incomingApprovalTitle": "收到远程控制接入申请",
     "incomingApprovalDesc": "设备「{name}」（{os} · {addr}）请求远程控制本机，是否允许接入？",
     "incomingRejectBtn": "拒绝接入",
-    "incomingAcceptBtn": "允许控制 ({sec}s)"
+    "incomingAcceptBtn": "允许控制 ({sec}s)",
+    "netSessionState": "链路状态",
+    "netStateHealthy": "稳定低延迟",
+    "netStateDegraded": "弱网自适应保流畅",
+    "netStateStill": "静止省流待命",
+    "netFecStatus": "自适应前向纠错",
+    "netFecActive": "已启用 · 0ms 恢复 {count} 帧",
+    "netFecStandbyRecovered": "好网静默 (累计恢复 {count} 帧)",
+    "netFecSuppressed": "好网静默省流 (0% 冗余)",
+    "netPipelineStages": "管线耗时 (采/编/发/解)"
   }
 }

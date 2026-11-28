@@ -1071,6 +1071,42 @@ void kuku_macos_capture_request_h264_keyframe(void) {
     os_unfair_lock_unlock(&cap->_lock);
 }
 
+void kuku_macos_capture_wake(uint32_t wake_fps) {
+    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
+    if (wake_fps < 15) wake_fps = 15;
+    if (wake_fps > 144) wake_fps = 144;
+    SCStream *activeStream = nil;
+    uint32_t curW = 0;
+    uint32_t curH = 0;
+    os_unfair_lock_lock(&cap->_lock);
+    cap->_idleSettleLeft = 2;
+    if (cap->_active && cap->_stream != nil && cap->_targetFps < wake_fps) {
+        cap->_targetFps = wake_fps;
+        activeStream = cap->_stream;
+        if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
+            kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, &curW, &curH);
+        } else {
+            curW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
+            curH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
+        }
+    }
+    os_unfair_lock_unlock(&cap->_lock);
+    os_unfair_lock_lock(&cap->_vtLock);
+    cap->_lastVtEncodeNs = 0;
+    os_unfair_lock_unlock(&cap->_vtLock);
+    if (activeStream && curW >= 240 && curH >= 240) {
+        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+        cfg.width = curW;
+        cfg.height = curH;
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+        cfg.showsCursor = NO;
+        cfg.capturesAudio = NO;
+        cfg.queueDepth = 3;
+        cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)wake_fps);
+        [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+    }
+}
+
 int kuku_macos_capture_take_video(
     uint32_t after_seq,
     uint32_t *out_w,

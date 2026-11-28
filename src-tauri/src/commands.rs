@@ -1404,6 +1404,7 @@ pub async fn reset_remote_network_stack(
         }
         map.retain(|_, c| {
             if c.is_connected() {
+                let _ = c.rebind_udp_fast_path();
                 true
             } else {
                 c.disconnect();
@@ -1946,6 +1947,13 @@ pub struct RemoteSessionLiveMeta {
     pub clipboard_text: Option<String>,
     pub live_rtt_ms: u32,
     pub udp_active: bool,
+    pub capture_ms: f32,
+    pub encode_ms: f32,
+    pub pacer_ms: f32,
+    pub decode_ms: f32,
+    pub fec_active: bool,
+    pub fec_recovered: u64,
+    pub session_state: String,
 }
 
 #[tauri::command]
@@ -1957,6 +1965,14 @@ pub fn poll_remote_live_meta(
     let client = get_client(&state, &host_id)?;
     let cur = client.latest_cursor_shape();
     let clip = client.pushed_clipboard_since(since_clipboard_seq);
+    let telem = client.pipeline_telemetry();
+    let session_state = if telem.degraded {
+        "degraded"
+    } else if telem.still_mode {
+        "still"
+    } else {
+        "connected"
+    };
     Ok(RemoteSessionLiveMeta {
         cursor_css: cur.shape.as_css_cursor().to_owned(),
         cursor_visible: cur.visible,
@@ -1964,6 +1980,13 @@ pub fn poll_remote_live_meta(
         clipboard_text: clip.map(|(_, t)| t),
         live_rtt_ms: client.live_rtt_ms(),
         udp_active: client.is_udp_active(),
+        capture_ms: telem.capture_ms,
+        encode_ms: telem.encode_ms,
+        pacer_ms: telem.pacer_ms,
+        decode_ms: telem.decode_ms,
+        fec_active: telem.fec_active,
+        fec_recovered: telem.fec_recovered,
+        session_state: session_state.to_owned(),
     })
 }
 

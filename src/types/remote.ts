@@ -6,6 +6,16 @@ export type StreamQualityPreset =
   | "smooth"
   | "low"
   | "ultra_low";
+export interface PipelineDiagnostics {
+  captureMs: number;
+  encodeMs: number;
+  pacerMs: number;
+  decodeMs: number;
+  fecActive: boolean;
+  fecRecovered: number;
+  sessionState: "connected" | "degraded" | "still";
+}
+
 export interface RemoteSessionLiveMeta {
   cursor_css: string;
   cursor_visible: boolean;
@@ -13,6 +23,13 @@ export interface RemoteSessionLiveMeta {
   clipboard_text: string | null;
   live_rtt_ms?: number;
   udp_active?: boolean;
+  capture_ms?: number;
+  encode_ms?: number;
+  pacer_ms?: number;
+  decode_ms?: number;
+  fec_active?: boolean;
+  fec_recovered?: number;
+  session_state?: "connected" | "degraded" | "still" | string;
 }
 export type RemoteNodeKind =
   | "kuku_vm_instance"

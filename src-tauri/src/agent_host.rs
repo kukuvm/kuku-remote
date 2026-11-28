@@ -1967,6 +1967,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         Err(format!("unsupported key combo '{combo}'"))
     }
 
+    fn wake_capture(&self, _target_id: &str, moving_fps: u32) {
+        if self.is_shield_paused() {
+            return;
+        }
+        if self.is_desktop_host() {
+            self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
+            desktop_host::wake_capture(moving_fps.clamp(15, 144));
+        }
+    }
+
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());

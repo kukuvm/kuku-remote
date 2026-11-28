@@ -70,12 +70,18 @@ def patch_app_gradle(flavor: str):
     text = re.sub(r"minSdk\s*=\s*\d+", "minSdk = 29", text)
     text = re.sub(r'applicationId\s*=\s*"[^"]+"', f'applicationId = "{app_id}"', text)
 
-    version_file = REMOTE_ROOT.parent / "VERSION"
-    app_ver = (
-        version_file.read_text(encoding="utf-8").strip()
-        if version_file.exists()
-        else "0.1.0.0000"
-    )
+    app_ver = "0.1.0.0000"
+    for v_cand in (REMOTE_ROOT / "VERSION", REMOTE_ROOT.parent / "VERSION"):
+        if v_cand.exists():
+            app_ver = v_cand.read_text(encoding="utf-8").strip()
+            break
+    else:
+        tauri_conf = REMOTE_ROOT / "src-tauri" / "tauri.conf.json"
+        if tauri_conf.exists():
+            import json
+            raw_v = json.loads(tauri_conf.read_text(encoding="utf-8")).get("version", "0.1.0")
+            parts = raw_v.split(".")
+            app_ver = f"{raw_v}.{int(parts[2]):04d}" if len(parts) == 3 and parts[2].isdigit() else raw_v
     ver_parts = app_ver.split(".")
     build_seq = (1000 + int(ver_parts[3])) if len(ver_parts) == 4 and ver_parts[3].isdigit() else 1000
     text = re.sub(r'versionName\s*=\s*[^\n]+', f'versionName = "{app_ver}"', text)

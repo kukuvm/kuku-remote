@@ -291,6 +291,23 @@ export default function App() {
   const [activeCodecLabel, setActiveCodecLabel] = useState<string>("HEVC / H.264");
   const [liveSpeedKbps, setLiveSpeedKbps] = useState<number>(0);
   const [autoEquilibriumTier, setAutoEquilibriumTier] = useState<number>(1);
+  const [pipelineDiag, setPipelineDiag] = useState<{
+    captureMs: number;
+    encodeMs: number;
+    pacerMs: number;
+    decodeMs: number;
+    fecActive: boolean;
+    fecRecovered: number;
+    sessionState: "connected" | "degraded" | "still";
+  }>({
+    captureMs: 0,
+    encodeMs: 0,
+    pacerMs: 0,
+    decodeMs: 0,
+    fecActive: false,
+    fecRecovered: 0,
+    sessionState: "connected",
+  });
   const liveTelemetryRef = useRef<{
     decodeEmaMs: number;
     jitterEmaMs: number;
@@ -2782,6 +2799,23 @@ export default function App() {
             liveTelemetryRef.current.udpActive = meta.udp_active;
             setUdpFastActive(meta.udp_active);
           }
+          setPipelineDiag({
+            captureMs: typeof meta.capture_ms === "number" ? meta.capture_ms : 0,
+            encodeMs: typeof meta.encode_ms === "number" ? meta.encode_ms : 0,
+            pacerMs: typeof meta.pacer_ms === "number" ? meta.pacer_ms : 0,
+            decodeMs:
+              typeof meta.decode_ms === "number" && meta.decode_ms > 0
+                ? meta.decode_ms
+                : liveTelemetryRef.current.decodeEmaMs,
+            fecActive: Boolean(meta.fec_active),
+            fecRecovered: typeof meta.fec_recovered === "number" ? meta.fec_recovered : 0,
+            sessionState:
+              meta.session_state === "degraded"
+                ? "degraded"
+                : meta.session_state === "still"
+                ? "still"
+                : "connected",
+          });
           if (
             autoClipboard &&
             meta.clipboard_text &&
@@ -3520,6 +3554,7 @@ export default function App() {
       activeCodecLabel={activeCodecLabel}
       liveSpeedKbps={liveSpeedKbps}
       autoEquilibriumTier={autoEquilibriumTier}
+      pipelineDiag={pipelineDiag}
       relativeMouseLocked={relativeMouseLocked}
       onToggleRelativeMouse={handleToggleRelativeMouse}
       remoteCursorCss={remoteCursorCss}
