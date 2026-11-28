@@ -58,6 +58,8 @@ typedef struct {
     BOOL _preferHevc;
     BOOL _vtIsHevc;
     BOOL _forceKeyframe;
+    BOOL _awaitingKeyframe;
+    uint64_t _lastOverflowIdrNs;
     uint8_t _idleSettleLeft;
     uint64_t _lastRgbaCopyTick;
     KukuH264Slot _h264Ring[KUKU_H264_RING_CAP];
@@ -322,6 +324,8 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         _preferHevc = NO;
         _vtIsHevc = NO;
         _forceKeyframe = YES;
+        _awaitingKeyframe = NO;
+        _lastOverflowIdrNs = 0;
         _idleSettleLeft = 2;
         _lastRgbaCopyTick = 0;
         memset(_h264Ring, 0, sizeof(_h264Ring));
@@ -348,15 +352,34 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
     os_unfair_lock_lock(&_lock);
     if (isKey) {
         // Fresh IDR supersedes stale GOPs so viewers never decode outdated frames
+        _awaitingKeyframe = NO;
         [self clearH264RingLocked];
-    } else if (_h264Count >= KUKU_H264_RING_CAP) {
-        // Never drop an intermediate P-frame silently: breaking reference continuity causes
-        // macroblock mosaic across the entire GOP. Flush ring and force an immediate IDR instead.
-        [self clearH264RingLocked];
-        _forceKeyframe = YES;
+    } else if (_awaitingKeyframe) {
+        // Skip trailing P-frames while waiting for a fresh live IDR catch-up keyframe
         os_unfair_lock_unlock(&_lock);
         free(bytes);
         return;
+    } else if (_h264Count >= 6) {
+        // Live catch-up cap: if >=6 unsent P-frames (>100ms) accumulate in the capture ring because
+        // cellular/WAN send rate briefly dipped below SCStream capture rate, stop appending stale
+        // P-frames and request an immediate live IDR keyframe so video NEVER trails behind input!
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (_lastOverflowIdrNs == 0 || (nowNs - _lastOverflowIdrNs) >= 280000000ULL) {
+            _lastOverflowIdrNs = nowNs;
+            _forceKeyframe = YES;
+            _awaitingKeyframe = YES;
+            os_unfair_lock_unlock(&_lock);
+            free(bytes);
+            return;
+        }
+        if (_h264Count >= KUKU_H264_RING_CAP) {
+            [self clearH264RingLocked];
+            _forceKeyframe = YES;
+            _awaitingKeyframe = YES;
+            os_unfair_lock_unlock(&_lock);
+            free(bytes);
+            return;
+        }
     }
     _h264Seq += 1;
     if (_h264Seq == 0) {
@@ -463,8 +486,16 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
     }
 
     VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-    // Strict zero B-frames (`AllowFrameReordering = NO`) for 0ms decode reorder delay.
+    // Strict zero B-frames (`AllowFrameReordering = NO`) + zero lookahead (`MaxFrameDelayCount = 0`)
+    // + speed priority for <1.5ms hardware encode latency with 0 buffered frames!
     VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+    int32_t zeroFrameDelay = 0;
+    CFNumberRef delayNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &zeroFrameDelay);
+    if (delayNum) {
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxFrameDelayCount, delayNum);
+        CFRelease(delayNum);
+    }
     if (actualHevc) {
         VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
     } else {
@@ -591,6 +622,7 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         uint32_t effCapFps = targetFps >= 10 ? targetFps : 30;
         uint64_t minIntervalNs = 1000000000ULL / (uint64_t)(effCapFps + 2);
         os_unfair_lock_lock(&_vtLock);
+        VTCompressionSessionRef sessionToFlush = NULL;
         BOOL paceSkip = (!forceKey && _vtFrameIndex > 0 && _lastVtEncodeNs > 0 && (nowNs - _lastVtEncodeNs) < minIntervalNs);
         if (paceSkip) {
             h264Encoded = YES;
@@ -623,9 +655,16 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
             }
             if (encSt == noErr) {
                 h264Encoded = YES;
+                sessionToFlush = (VTCompressionSessionRef)CFRetain(_vtSession);
             }
         }
         os_unfair_lock_unlock(&_vtLock);
+        if (sessionToFlush) {
+            // Immediately flush the encoded frame out of Apple Silicon Media Engine so single
+            // post-keystroke / post-click dirty frames NEVER wait inside VideoToolbox for a next frame!
+            VTCompressionSessionCompleteFrames(sessionToFlush, kCMTimeInvalid);
+            CFRelease(sessionToFlush);
+        }
     }
 
     // Zero-copy win: when hardware H.264 is active, skip CPU BGRA->RGBA copy on 99% of frames!
@@ -914,7 +953,7 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
         // cursor (native CSS cursor on desktop, single virtual cursor on mobile) via OP_CURSOR_SHAPE_SYNC.
         cfg.showsCursor = NO;
         cfg.capturesAudio = NO;
-        cfg.queueDepth = 3;
+        cfg.queueDepth = 2;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
 
         SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:cap];
@@ -1028,7 +1067,7 @@ void kuku_macos_capture_set_max_height(uint32_t max_h) {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
         cfg.showsCursor = NO;
         cfg.capturesAudio = NO;
-        cfg.queueDepth = 3;
+        cfg.queueDepth = 2;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)curFps);
         [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
     }
@@ -1063,7 +1102,7 @@ void kuku_macos_capture_set_fps(uint32_t fps) {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
         cfg.showsCursor = NO;
         cfg.capturesAudio = NO;
-        cfg.queueDepth = 3;
+        cfg.queueDepth = 2;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
         [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
     }
@@ -1107,7 +1146,7 @@ void kuku_macos_capture_wake(uint32_t wake_fps) {
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
         cfg.showsCursor = NO;
         cfg.capturesAudio = NO;
-        cfg.queueDepth = 3;
+        cfg.queueDepth = 2;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)wake_fps);
         [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
     }

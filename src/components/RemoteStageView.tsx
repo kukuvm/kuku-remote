@@ -36,6 +36,7 @@ interface RemoteStageViewProps {
   onToggleKeymapMaster?: () => void;
   onSelectPreset?: (preset: BuiltinKeymapSummary) => void;
   keyboardInsetPx: number;
+  softKeyboardVisible?: boolean;
   quickTextInput: string;
   setQuickTextInput: (v: string) => void;
   canvasRef: RefObject<HTMLCanvasElement | null>;
@@ -305,6 +306,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onToggleKeymapMaster,
     onSelectPreset,
     keyboardInsetPx,
+    softKeyboardVisible = false,
     quickTextInput,
     setQuickTextInput,
     canvasRef,
@@ -1897,6 +1899,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 isMacTarget={isMacTarget}
                 cssRotated90={cssRotated90}
                 keyboardInsetPx={keyboardInsetPx}
+                softKeyboardVisible={softKeyboardVisible}
                 stickyModifiers={stickyModifiers}
                 onSetModifiers={(mask) => onSetStickyModifiers?.(mask)}
                 onTapHidKey={(usage, mods) => onTapVirtualHidKey?.(usage, mods)}
