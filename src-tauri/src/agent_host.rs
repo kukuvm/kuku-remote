@@ -15,8 +15,119 @@ use kuku_remote::{
 };
 use tokio::sync::watch;
 
-use crate::AgentHostStatusView;
+use crate::{AgentHostStatusView, PendingControlApprovalView};
 use crate::desktop_host::{self, DesktopInputState, DesktopMonitorInfo};
+
+const DYNAMIC_TOKEN_TTL_MS: u64 = 5 * 60 * 1000;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub struct PersistedHostSecuritySettings {
+    #[serde(default)]
+    pub security_pin: Option<String>,
+    #[serde(default)]
+    pub dynamic_token_enabled: bool,
+    #[serde(default)]
+    pub manual_approval_enabled: bool,
+    #[serde(default)]
+    pub require_verify_for_same_account: bool,
+}
+
+#[derive(Debug, Clone)]
+struct DynamicTokenState {
+    current_token: String,
+    expires_at_ms: u64,
+    prev_token: Option<String>,
+    prev_grace_until_ms: u64,
+}
+
+impl DynamicTokenState {
+    fn generate_random_code() -> String {
+        use rand::Rng;
+        const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        let mut rng = rand::rng();
+        let mut out = String::with_capacity(8);
+        for _ in 0..8 {
+            let idx = rng.random_range(0..ALPHABET.len());
+            out.push(ALPHABET[idx] as char);
+        }
+        out
+    }
+
+    fn new_fresh(now_ms: u64) -> Self {
+        Self {
+            current_token: Self::generate_random_code(),
+            expires_at_ms: now_ms + DYNAMIC_TOKEN_TTL_MS,
+            prev_token: None,
+            prev_grace_until_ms: 0,
+        }
+    }
+
+    fn ensure_current(&mut self, now_ms: u64) {
+        if now_ms >= self.expires_at_ms || self.current_token.is_empty() {
+            let old = std::mem::replace(&mut self.current_token, Self::generate_random_code());
+            if !old.is_empty() {
+                self.prev_token = Some(old);
+                self.prev_grace_until_ms = now_ms + 15_000;
+            }
+            self.expires_at_ms = now_ms + DYNAMIC_TOKEN_TTL_MS;
+        }
+    }
+
+    fn rotate_now(&mut self, now_ms: u64) {
+        self.current_token = Self::generate_random_code();
+        self.expires_at_ms = now_ms + DYNAMIC_TOKEN_TTL_MS;
+        self.prev_token = None;
+        self.prev_grace_until_ms = 0;
+    }
+
+    fn matches(&mut self, given: &str, now_ms: u64) -> bool {
+        self.ensure_current(now_ms);
+        let normalized: String = given
+            .trim()
+            .chars()
+            .filter(|c| *c != '-' && !c.is_whitespace())
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        if normalized.is_empty() {
+            return false;
+        }
+        if normalized == self.current_token {
+            return true;
+        }
+        if now_ms <= self.prev_grace_until_ms {
+            if let Some(ref prev) = self.prev_token {
+                if &normalized == prev {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+struct PendingApprovalSlot {
+    view: PendingControlApprovalView,
+    tx: tokio::sync::oneshot::Sender<bool>,
+}
+
+#[cfg(target_os = "ios")]
+#[allow(dead_code)]
+unsafe extern "C" {
+    fn kuku_ios_is_screen_capture_available() -> i32;
+    fn kuku_ios_is_capturing() -> i32;
+    fn kuku_ios_latest_capture_seq() -> u32;
+    fn kuku_ios_start_screen_capture() -> i32;
+    fn kuku_ios_stop_screen_capture();
+    fn kuku_ios_take_rgba_frame(
+        after_seq: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_seq: *mut u32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn kuku_ios_free_buf(ptr: *mut u8);
+}
 
 #[derive(Debug, Clone)]
 struct QueuedH264Unit {
@@ -42,8 +153,15 @@ pub struct LocalAgentHostBackend {
     host_name: String,
     os_platform: String,
     staging_dir: PathBuf,
+    security_config_file: PathBuf,
     bound_user_id: RwLock<Option<String>>,
     security_pin: RwLock<Option<String>>,
+    dynamic_token_enabled: AtomicBool,
+    dynamic_token_state: Mutex<DynamicTokenState>,
+    manual_approval_enabled: AtomicBool,
+    require_verify_for_same_account: AtomicBool,
+    self_hosted_enforced: AtomicBool,
+    pending_approval: Mutex<Option<PendingApprovalSlot>>,
     blackout_enabled: AtomicBool,
     shield_paused: AtomicBool,
     prefer_h264: AtomicBool,
@@ -67,7 +185,6 @@ pub struct LocalAgentHostBackend {
     desktop_last_capture_ms: AtomicU64,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     desktop_active_display: RwLock<Option<String>>,
-    #[cfg(target_os = "android")]
     app_handle: RwLock<Option<tauri::AppHandle>>,
     #[cfg(target_os = "android")]
     active_touch_slots: Mutex<std::collections::HashMap<u32, i32>>,
@@ -111,14 +228,30 @@ impl LocalAgentHostBackend {
             },
         ];
 
-        let is_desktop = matches!(os_platform.as_str(), "macos" | "windows");
+        let is_desktop = matches!(os_platform.as_str(), "macos" | "windows" | "linux");
+        let security_config_file = staging_dir
+            .parent()
+            .unwrap_or(&staging_dir)
+            .join("host_security.json");
+        let saved_sec: PersistedHostSecuritySettings = fs::read_to_string(&security_config_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let now_ms = now_epoch_ms();
         Self {
             host_id,
             host_name,
             os_platform,
             staging_dir,
+            security_config_file,
             bound_user_id: RwLock::new(initial_bound_user_id),
-            security_pin: RwLock::new(None),
+            security_pin: RwLock::new(saved_sec.security_pin.filter(|s| !s.trim().is_empty())),
+            dynamic_token_enabled: AtomicBool::new(saved_sec.dynamic_token_enabled),
+            dynamic_token_state: Mutex::new(DynamicTokenState::new_fresh(now_ms)),
+            manual_approval_enabled: AtomicBool::new(saved_sec.manual_approval_enabled),
+            require_verify_for_same_account: AtomicBool::new(saved_sec.require_verify_for_same_account),
+            self_hosted_enforced: AtomicBool::new(false),
+            pending_approval: Mutex::new(None),
             blackout_enabled: AtomicBool::new(false),
             // Local host mode is OFF by default until the user completes required OS permissions
             // and explicitly enables hosting in the Security Center.
@@ -142,7 +275,6 @@ impl LocalAgentHostBackend {
             desktop_last_poll_ms: AtomicU64::new(0),
             desktop_last_capture_ms: AtomicU64::new(0),
             desktop_active_display: RwLock::new(None),
-            #[cfg(target_os = "android")]
             app_handle: RwLock::new(None),
             #[cfg(target_os = "android")]
             active_touch_slots: Mutex::new(std::collections::HashMap::new()),
@@ -171,11 +303,11 @@ impl LocalAgentHostBackend {
     }
 
     pub fn attach_app_handle(self: &Arc<Self>, app: tauri::AppHandle) {
+        if let Ok(mut g) = self.app_handle.write() {
+            *g = Some(app.clone());
+        }
         #[cfg(target_os = "android")]
         {
-            if let Ok(mut g) = self.app_handle.write() {
-                *g = Some(app.clone());
-            }
             let backend = Arc::clone(self);
             tauri::async_runtime::spawn(async move {
                 use tauri::Manager;
@@ -313,10 +445,95 @@ impl LocalAgentHostBackend {
         }
     }
 
+    fn persist_security_settings(&self) {
+        let pin = self.security_pin.read().ok().and_then(|g| g.clone());
+        let cfg = PersistedHostSecuritySettings {
+            security_pin: pin,
+            dynamic_token_enabled: self.dynamic_token_enabled.load(Ordering::SeqCst),
+            manual_approval_enabled: self.manual_approval_enabled.load(Ordering::SeqCst),
+            require_verify_for_same_account: self
+                .require_verify_for_same_account
+                .load(Ordering::SeqCst),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&cfg) {
+            let _ = fs::write(&self.security_config_file, json);
+        }
+    }
+
     pub fn set_security_pin(&self, pin: Option<String>) {
         if let Ok(mut g) = self.security_pin.write() {
             *g = pin.filter(|s| !s.trim().is_empty());
         }
+        self.persist_security_settings();
+    }
+
+    pub fn set_security_options(
+        &self,
+        dynamic_token_enabled: Option<bool>,
+        manual_approval_enabled: Option<bool>,
+        require_verify_for_same_account: Option<bool>,
+    ) {
+        if let Some(v) = dynamic_token_enabled {
+            self.dynamic_token_enabled.store(v, Ordering::SeqCst);
+            if v {
+                if let Ok(mut st) = self.dynamic_token_state.lock() {
+                    st.ensure_current(now_epoch_ms());
+                }
+            }
+        }
+        if let Some(v) = manual_approval_enabled {
+            self.manual_approval_enabled.store(v, Ordering::SeqCst);
+        }
+        if let Some(v) = require_verify_for_same_account {
+            self.require_verify_for_same_account.store(v, Ordering::SeqCst);
+        }
+        // Self-hosted nodes MUST ALWAYS keep at least one verification mechanism active
+        if self.self_hosted_enforced.load(Ordering::SeqCst) && !self.has_any_active_verification() {
+            self.dynamic_token_enabled.store(true, Ordering::SeqCst);
+        }
+        self.persist_security_settings();
+    }
+
+    pub fn rotate_dynamic_token_now(&self) {
+        if let Ok(mut st) = self.dynamic_token_state.lock() {
+            st.rotate_now(now_epoch_ms());
+        }
+        self.dynamic_token_enabled.store(true, Ordering::SeqCst);
+        self.persist_security_settings();
+    }
+
+    pub fn set_self_hosted_enforced(&self, enforced: bool) {
+        self.self_hosted_enforced.store(enforced, Ordering::SeqCst);
+        if enforced && !self.has_any_active_verification() {
+            self.dynamic_token_enabled.store(true, Ordering::SeqCst);
+            self.persist_security_settings();
+        }
+    }
+
+    pub fn has_static_pin(&self) -> bool {
+        self.security_pin
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|p| !p.trim().is_empty()))
+            .unwrap_or(false)
+    }
+
+    pub fn has_any_active_verification(&self) -> bool {
+        self.has_static_pin()
+            || self.dynamic_token_enabled.load(Ordering::SeqCst)
+            || self.manual_approval_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn resolve_manual_approval(&self, request_id: &str, approved: bool) -> bool {
+        if let Ok(mut slot) = self.pending_approval.lock() {
+            if slot.as_ref().is_some_and(|s| s.view.request_id == request_id) {
+                if let Some(taken) = slot.take() {
+                    let _ = taken.tx.send(approved);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub fn krp_port(&self) -> u16 {
@@ -448,11 +665,10 @@ impl LocalAgentHostBackend {
     }
 
     pub fn requires_pin(&self) -> bool {
-        self.security_pin
-            .read()
-            .ok()
-            .and_then(|g| g.as_ref().map(|p| !p.trim().is_empty()))
-            .unwrap_or(false)
+        if self.self_hosted_enforced.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.has_static_pin() || self.dynamic_token_enabled.load(Ordering::SeqCst)
     }
 
     #[cfg(target_os = "android")]
@@ -561,7 +777,12 @@ impl LocalAgentHostBackend {
             }
             return (false, false);
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android")))]
+        #[cfg(target_os = "ios")]
+        {
+            let screen_ok = unsafe { kuku_ios_is_capturing() != 0 };
+            return (screen_ok, true);
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios")))]
         {
             (false, false)
         }
@@ -571,9 +792,57 @@ impl LocalAgentHostBackend {
         let port = self.krp_port.load(Ordering::SeqCst);
         let paused = self.shield_paused.load(Ordering::SeqCst);
         let (screen_capture_granted, input_control_granted) = self.permission_grants();
+        let now_ms = now_epoch_ms();
+        let dyn_enabled = self.dynamic_token_enabled.load(Ordering::SeqCst)
+            || (self.self_hosted_enforced.load(Ordering::SeqCst)
+                && !self.has_static_pin()
+                && !self.manual_approval_enabled.load(Ordering::SeqCst));
+        let (dynamic_token, dynamic_token_expires_at_ms) = if dyn_enabled {
+            if let Ok(mut st) = self.dynamic_token_state.lock() {
+                st.ensure_current(now_ms);
+                let raw = st.current_token.clone();
+                let formatted = if raw.len() == 8 {
+                    format!("{}-{}", &raw[0..4], &raw[4..8])
+                } else {
+                    raw
+                };
+                (Some(formatted), st.expires_at_ms)
+            } else {
+                (None, 0)
+            }
+        } else {
+            (None, 0)
+        };
+        let pending_approval = self.pending_approval.lock().ok().and_then(|mut g| {
+            if g.as_ref().is_some_and(|s| s.view.expires_at_ms <= now_ms) {
+                *g = None;
+            }
+            g.as_ref().map(|s| s.view.clone())
+        });
+        #[cfg(target_os = "android")]
+        let restricted_settings_likely = {
+            use tauri::Manager;
+            self.app_handle
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .and_then(|app| {
+                    let h = app.try_state::<crate::KukuAndroidAgentHandle>()?;
+                    let st = h
+                        .0
+                        .run_mobile_plugin::<serde_json::Value>("getAgentStatus", serde_json::json!({}))
+                        .ok()?;
+                    st.get("restrictedSettingsLikely").and_then(|v| v.as_bool())
+                })
+                .unwrap_or(false)
+        };
+        #[cfg(not(target_os = "android"))]
+        let restricted_settings_likely = false;
+
         AgentHostStatusView {
             supported: cfg!(any(
                 target_os = "android",
+                target_os = "ios",
                 target_os = "macos",
                 target_os = "windows"
             )),
@@ -581,6 +850,17 @@ impl LocalAgentHostBackend {
             shield_paused: paused,
             krp_port: port,
             requires_pin: self.requires_pin(),
+            has_static_pin: self.has_static_pin(),
+            dynamic_token_enabled: dyn_enabled,
+            dynamic_token,
+            dynamic_token_expires_at_ms,
+            manual_approval_enabled: self.manual_approval_enabled.load(Ordering::SeqCst),
+            require_verify_for_same_account: self
+                .require_verify_for_same_account
+                .load(Ordering::SeqCst),
+            self_hosted_security_enforced: self.self_hosted_enforced.load(Ordering::SeqCst),
+            pending_approval,
+            restricted_settings_likely,
             screen_capture_granted,
             input_control_granted,
             bound_account_user_id: self.bound_account_user_id(),
@@ -619,20 +899,164 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn requires_pin(&self) -> bool {
-        self.security_pin
-            .read()
-            .map(|g| g.as_ref().is_some_and(|p| !p.is_empty()))
-            .unwrap_or(false)
+        LocalAgentHostBackend::requires_pin(self)
     }
 
     fn verify_pin(&self, pin: Option<&str>) -> bool {
-        let Ok(guard) = self.security_pin.read() else {
-            return false;
-        };
-        match guard.as_deref() {
-            None | Some("") => true,
-            Some(expected) => pin.is_some_and(|given| given == expected),
+        self.verify_pin_or_token(pin)
+    }
+
+    fn requires_verification_for(
+        &self,
+        client_account_uid: Option<&str>,
+        is_self_hosted: bool,
+        is_lan: bool,
+    ) -> bool {
+        if is_self_hosted || self.self_hosted_enforced.load(Ordering::SeqCst) {
+            return true;
         }
+        if let Some(host_uid) = self.bound_account_user_id() {
+            if host_uid.starts_with("private:") {
+                return true;
+            }
+            if client_account_uid == Some(host_uid.as_str()) {
+                return self.require_verify_for_same_account.load(Ordering::SeqCst)
+                    && self.has_any_active_verification();
+            }
+        }
+        if is_lan {
+            return true;
+        }
+        self.has_any_active_verification()
+    }
+
+    fn verify_pin_or_token(&self, credential: Option<&str>) -> bool {
+        let Some(given) = credential.map(str::trim).filter(|s| !s.is_empty()) else {
+            return !self.has_any_active_verification()
+                && !self.self_hosted_enforced.load(Ordering::SeqCst);
+        };
+        if let Ok(guard) = self.security_pin.read() {
+            if let Some(ref expected) = *guard {
+                if !expected.trim().is_empty() && given == expected.trim() {
+                    return true;
+                }
+            }
+        }
+        let dyn_on = self.dynamic_token_enabled.load(Ordering::SeqCst)
+            || (self.self_hosted_enforced.load(Ordering::SeqCst)
+                && !self.has_static_pin()
+                && !self.manual_approval_enabled.load(Ordering::SeqCst));
+        if dyn_on {
+            if let Ok(mut st) = self.dynamic_token_state.lock() {
+                if st.matches(given, now_epoch_ms()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn verify_pin_channel_bound(&self, transcript_id: &[u8; 32], proof: &str) -> Option<bool> {
+        let clean = proof.trim();
+        if clean.is_empty() {
+            return Some(false);
+        }
+        if let Ok(guard) = self.security_pin.read() {
+            if let Some(ref expected) = *guard {
+                if !expected.trim().is_empty()
+                    && kuku_remote::verify_exact_pin_channel_binding(transcript_id, clean, expected)
+                {
+                    return Some(true);
+                }
+            }
+        }
+        let dyn_on = self.dynamic_token_enabled.load(Ordering::SeqCst)
+            || (self.self_hosted_enforced.load(Ordering::SeqCst)
+                && !self.has_static_pin()
+                && !self.manual_approval_enabled.load(Ordering::SeqCst));
+        if dyn_on {
+            if let Ok(mut st) = self.dynamic_token_state.lock() {
+                let now = now_epoch_ms();
+                st.ensure_current(now);
+                if kuku_remote::verify_dynamic_token_channel_binding(
+                    transcript_id,
+                    clean,
+                    &st.current_token,
+                ) {
+                    return Some(true);
+                }
+                if now <= st.prev_grace_until_ms {
+                    if let Some(ref prev) = st.prev_token {
+                        if kuku_remote::verify_dynamic_token_channel_binding(
+                            transcript_id,
+                            clean,
+                            prev,
+                        ) {
+                            return Some(true);
+                        }
+                    }
+                }
+            }
+        }
+        Some(false)
+    }
+
+    fn allows_manual_approval(&self) -> bool {
+        self.manual_approval_enabled.load(Ordering::SeqCst)
+    }
+
+    fn enqueue_manual_approval(
+        &self,
+        client_name: &str,
+        client_platform: &str,
+        peer_desc: &str,
+        is_self_hosted: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
+        if !self.manual_approval_enabled.load(Ordering::SeqCst) {
+            return None;
+        }
+        let now_ms = now_epoch_ms();
+        let req_id = format!("apr_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+        let view = PendingControlApprovalView {
+            request_id: req_id,
+            client_name: client_name.to_owned(),
+            client_platform: client_platform.to_owned(),
+            peer_addr: peer_desc.to_owned(),
+            is_self_hosted,
+            expires_at_ms: now_ms + 30_000,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if let Ok(mut slot) = self.pending_approval.lock() {
+            *slot = Some(PendingApprovalSlot {
+                view: view.clone(),
+                tx,
+            });
+        }
+        if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
+            use tauri::Emitter;
+            let _ = app.emit("incoming-control-approval", &view);
+        }
+        Some(rx)
+    }
+
+    fn sign_out_host_account(&self, caller_platform: &str) -> Result<(), String> {
+        let caller = caller_platform.trim().to_ascii_lowercase();
+        if !matches!(caller.as_str(), "android" | "ios") {
+            return Err("仅手机端可远程退出电脑端账号，电脑端不可退出任何账号".into());
+        }
+        if !self.is_desktop_host() {
+            return Err("仅允许远程退出电脑端（Windows/macOS/Linux）账号".into());
+        }
+        use tauri::{Emitter, Manager};
+        let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) else {
+            return Err("host app handle unavailable".into());
+        };
+        let Some(state) = app.try_state::<crate::RemoteAppState>() else {
+            return Err("host state unavailable".into());
+        };
+        crate::commands::force_sign_out_state(&state, "signed_out_by_mobile");
+        let _ = app.emit("account-remotely-signed-out", serde_json::json!({ "by": caller }));
+        Ok(())
     }
 
     fn bound_account_user_id(&self) -> Option<String> {
@@ -679,7 +1103,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 })
                 .collect();
         }
-        if !cfg!(target_os = "android") && self.os_platform != "android" {
+        if !cfg!(any(target_os = "android", target_os = "ios"))
+            && !matches!(self.os_platform.as_str(), "android" | "ios")
+        {
             return Vec::new();
         }
         let (w, h) = self
@@ -1116,8 +1542,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     .ok()
                     .map(|g| g.as_deref() != Some(mon.id.as_str()))
                     .unwrap_or(true)
-                    || desktop_host::latest_capture_seq() == 0;
-                if need_start && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 60)) {
+                    || (desktop_host::latest_capture_seq() == 0 && desktop_host::latest_h264_seq() == 0);
+                if need_start
+                    && desktop_host::permission_status().screen_capture_granted
+                    && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
+                {
                     if let Ok(mut g) = self.desktop_active_display.write() {
                         *g = Some(mon.id.clone());
                     }
@@ -1170,8 +1599,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     .ok()
                     .map(|g| g.as_deref() != Some(mon.id.as_str()))
                     .unwrap_or(true)
-                    || desktop_host::latest_capture_seq() == 0;
-                if need_start && desktop_host::ensure_capture_started(&mon, 60) {
+                    || (desktop_host::latest_capture_seq() == 0 && desktop_host::latest_h264_seq() == 0);
+                if need_start
+                    && desktop_host::permission_status().screen_capture_granted
+                    && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
+                {
                     if let Ok(mut g) = self.desktop_active_display.write() {
                         *g = Some(mon.id.clone());
                     }
@@ -1216,6 +1648,28 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 return None;
             }
         }
+        #[cfg(target_os = "ios")]
+        if self.os_platform == "ios" {
+            let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
+            let mut w = 0u32;
+            let mut h = 0u32;
+            let mut seq = 0u32;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut len: usize = 0;
+            let got = unsafe {
+                kuku_ios_take_rgba_frame(cur_seq, &mut w, &mut h, &mut seq, &mut ptr, &mut len)
+            };
+            if got != 0 && !ptr.is_null() && len > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+                unsafe { kuku_ios_free_buf(ptr) };
+                let frame = (w, h, seq, 0u16, Arc::new(slice));
+                if let Ok(mut g) = self.latest_frame.write() {
+                    *g = frame.clone();
+                }
+                self.last_frame_seq.store(seq, Ordering::SeqCst);
+                return Some(frame);
+            }
+        }
         self.latest_frame.read().ok().map(|g| g.clone())
     }
 
@@ -1238,7 +1692,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 .ok()
                 .map(|g| g.as_deref() != Some(mon.id.as_str()))
                 .unwrap_or(true);
-            if need_start && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 60)) {
+            if need_start
+                && desktop_host::permission_status().screen_capture_granted
+                && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
+            {
                 if let Ok(mut g) = self.desktop_active_display.write() {
                     *g = Some(mon.id.clone());
                 }
@@ -1263,6 +1720,17 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             chosen.keyframe,
             Arc::clone(&chosen.annex_b),
         ))
+    }
+
+    fn has_native_h264_ring(&self, _target_id: &str) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            return self.is_desktop_host();
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     fn request_h264_keyframe(&self, _target_id: &str) {
@@ -1304,6 +1772,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(not(any(target_os = "android", target_os = "macos")))]
         let _ = bitrate_bps;
+    }
+
+    fn set_h264_fps(&self, _target_id: &str, fps: u32) {
+        #[cfg(target_os = "macos")]
+        if self.is_desktop_host() {
+            desktop_host::set_capture_fps(fps.clamp(15, 144));
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = fps;
     }
 
     fn set_preferred_stream_h264(&self, _target_id: &str, prefer_h264: bool) {
@@ -1692,6 +2169,11 @@ pub fn validate_host_permissions(
             }
             if !input_control_granted {
                 missing.push("无障碍触控");
+            }
+        }
+        "ios" => {
+            if !screen_capture_granted {
+                missing.push("ReplayKit 屏幕共享权限");
             }
         }
         _ => {}

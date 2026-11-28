@@ -32,6 +32,8 @@ import type {
  * Automatically falls back to `invoke(...)` whenever the WebSocket is not currently open.
  */
 const liveFrameSockets = new Map<string, WebSocket>();
+const sessionTrafficBytes = new Map<string, number>();
+const textEncoder = new TextEncoder();
 
 function getOpenFrameSocket(hostId: string): WebSocket | null {
   const ws = liveFrameSockets.get(hostId);
@@ -50,6 +52,20 @@ export const remoteApi = {
     if (liveFrameSockets.get(hostId) === ws) {
       liveFrameSockets.delete(hostId);
     }
+  },
+
+  recordSessionTraffic(hostId: string, byteLength: number): void {
+    if (byteLength > 0) {
+      sessionTrafficBytes.set(hostId, (sessionTrafficBytes.get(hostId) ?? 0) + byteLength);
+    }
+  },
+
+  getSessionTrafficBytes(hostId: string): number {
+    return sessionTrafficBytes.get(hostId) ?? 0;
+  },
+
+  resetSessionTraffic(hostId: string): void {
+    sessionTrafficBytes.delete(hostId);
   },
 
   getBuildFlavorInfo(): Promise<BuildFlavorInfo> {
@@ -186,7 +202,8 @@ export const remoteApi = {
     node: MeshNodeSummary,
     securityPin?: string | null,
     selfHostedRelayId?: string | null,
-    preferredOfficialNodeId?: string | null
+    preferredOfficialNodeId?: string | null,
+    forceReconnect = false
   ): Promise<ConnectedHostView> {
     return invoke<ConnectedHostView>("smart_connect_mesh_node", {
       node,
@@ -197,6 +214,13 @@ export const remoteApi = {
         preferredOfficialNodeId && preferredOfficialNodeId.trim()
           ? preferredOfficialNodeId.trim()
           : null,
+      forceReconnect,
+    });
+  },
+
+  resetNetworkStack(evictHostId?: string | null): Promise<void> {
+    return invoke<void>("reset_remote_network_stack", {
+      evictHostId: evictHostId && evictHostId.trim() ? evictHostId.trim() : null,
     });
   },
 
@@ -255,17 +279,43 @@ export const remoteApi = {
     return invoke<void>("subscribe_remote_stream", { hostId, targetId, maxFps, preferH264 });
   },
 
+  unsubscribeRemoteStream(hostId: string): Promise<void> {
+    return invoke<void>("unsubscribe_remote_stream", { hostId });
+  },
+
+  reconnectHostViaRelay(
+    hostId: string,
+    securityPin?: string | null
+  ): Promise<ConnectedHostView> {
+    return invoke<ConnectedHostView>("reconnect_host_via_relay", {
+      hostId,
+      securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
+    });
+  },
+
   requestRemoteKeyframe(hostId: string): Promise<void> {
     const ws = getOpenFrameSocket(hostId);
     if (ws) {
-      // Compact 8-byte OP_VIDEO_ACK (0x11) with VIDEO_ACK_FLAG_REQUEST_KEYFRAME (0x01)
+      // Compact 8-byte OP_VIDEO_ACK (0x11): [0]=0x11, [1..5]=acked_seq_le, [5]=flags(0x01), [6..8]=render_delay_le
       const pkt = new Uint8Array(8);
       pkt[0] = 0x11;
-      pkt[1] = 0x01;
+      pkt[5] = 0x01;
       ws.send(pkt);
       return Promise.resolve();
     }
     return invoke<void>("request_remote_keyframe", { hostId });
+  },
+
+  sendRemoteVideoAck(hostId: string, ackedSeq: number, renderDelayMs: number): void {
+    const ws = getOpenFrameSocket(hostId);
+    if (!ws) return;
+    const buf = new ArrayBuffer(8);
+    const dv = new DataView(buf);
+    dv.setUint8(0, 0x11); // OP_VIDEO_ACK
+    dv.setUint32(1, ackedSeq >>> 0, true);
+    dv.setUint8(5, 0x00);
+    dv.setUint16(6, Math.min(65535, Math.max(0, renderDelayMs | 0)), true);
+    ws.send(new Uint8Array(buf));
   },
 
   getRemoteFrameWsPort(): Promise<number> {
@@ -498,6 +548,20 @@ export const remoteApi = {
   },
 
   sendRemoteText(hostId: string, text: string): Promise<void> {
+    if (!text) return Promise.resolve();
+    const ws = getOpenFrameSocket(hostId);
+    if (ws) {
+      const utf8 = textEncoder.encode(text);
+      if (utf8.byteLength > 0 && utf8.byteLength <= 65535) {
+        const pkt = new Uint8Array(3 + utf8.byteLength);
+        pkt[0] = 0x04; // OP_INPUT_TEXT_COMMIT
+        pkt[1] = utf8.byteLength & 0xff;
+        pkt[2] = (utf8.byteLength >> 8) & 0xff;
+        pkt.set(utf8, 3);
+        ws.send(pkt);
+        return Promise.resolve();
+      }
+    }
     return invoke<void>("send_remote_text", { hostId, text });
   },
 
@@ -689,18 +753,107 @@ export const remoteApi = {
     });
   },
 
+  setAgentSecurityOptions(opts: {
+    dynamicTokenEnabled?: boolean;
+    manualApprovalEnabled?: boolean;
+    requireVerifyForSameAccount?: boolean;
+  }): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("set_agent_security_options", {
+      dynamicTokenEnabled: opts.dynamicTokenEnabled ?? null,
+      manualApprovalEnabled: opts.manualApprovalEnabled ?? null,
+      requireVerifyForSameAccount: opts.requireVerifyForSameAccount ?? null,
+    });
+  },
+
+  rotateAgentDynamicToken(): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("rotate_agent_dynamic_token");
+  },
+
+  resolveIncomingControlApproval(
+    requestId: string,
+    approved: boolean
+  ): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("resolve_incoming_control_approval", {
+      requestId,
+      approved,
+    });
+  },
+
+  startDesktopQrLogin(cloudUrl?: string | null) {
+    return invoke<import("../types/remote").DesktopQrLoginChallengeView>(
+      "start_desktop_qr_login",
+      { cloudUrl: cloudUrl ?? null }
+    );
+  },
+
+  pollDesktopQrLogin(qrId: string) {
+    return invoke<import("../types/remote").DesktopQrLoginChallengeView>(
+      "poll_desktop_qr_login",
+      { qrId }
+    );
+  },
+
+  scanQrLoginUri(qrUri: string) {
+    return invoke<import("../types/remote").ScannedQrLoginInfo>("scan_qr_login_uri", {
+      qrUri,
+    });
+  },
+
+  confirmQrLoginUri(
+    qrUri: string,
+    trustMode: "trusted" | "temporary",
+    idleTimeoutMins?: number
+  ): Promise<void> {
+    return invoke<void>("confirm_qr_login_uri", {
+      qrUri,
+      trustMode,
+      idleTimeoutMins: idleTimeoutMins ?? 30,
+    });
+  },
+
+  expireTemporarySession() {
+    return invoke<import("../types/remote").AccountSessionView>("expire_temporary_session");
+  },
+
+  remoteSignOutDesktopDevice(targetDeviceId: string, lanAddrs?: string[]): Promise<void> {
+    return invoke<void>("remote_sign_out_desktop_device", {
+      targetDeviceId,
+      lanAddrs: lanAddrs ?? null,
+    });
+  },
+
   requestAndroidCapturePermission(): Promise<{ capturing?: boolean }> {
-    return invoke<{ capturing?: boolean }>("plugin:kuku-android|requestScreenCapture");
+    return invoke<{ capturing?: boolean }>("request_mobile_screen_capture");
   },
 
   openAndroidPermissionWizard(
     step: "restricted_settings" | "accessibility" | "battery" | "autostart"
   ): Promise<{ opened?: boolean }> {
-    return invoke<{ opened?: boolean }>("plugin:kuku-android|openPermissionWizard", { step });
+    return invoke<{ opened?: boolean }>("open_mobile_permission_wizard", { step });
   },
 
   setAndroidSystemBarTheme(light: boolean): Promise<void> {
-    return invoke<void>("plugin:kuku-android|setSystemBarTheme", { light });
+    return invoke<void>("set_mobile_system_bar_theme", { light });
+  },
+
+  checkMobileBiometric(): Promise<boolean> {
+    return invoke<boolean>("check_mobile_biometric");
+  },
+
+  authenticateMobileBiometric(
+    title?: string,
+    subtitle?: string,
+    cancelText?: string
+  ): Promise<boolean> {
+    return invoke<boolean>("authenticate_mobile_biometric", {
+      title: title ?? null,
+      subtitle: subtitle ?? null,
+      cancelText: cancelText ?? null,
+    });
+  },
+
+  ensureMobileCameraPermission(): Promise<boolean> {
+    return invoke<boolean>("ensure_mobile_camera_permission");
   },
 
   async stageLocalPackageFile(file: File): Promise<string> {

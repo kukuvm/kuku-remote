@@ -12,6 +12,7 @@ interface AddDeviceModalProps {
   open: boolean;
   onClose: () => void;
   t: (key: string, params?: Record<string, string | number>) => string;
+  isMobile: boolean;
   account: AccountSessionView | null;
   privateCloud: PrivateCloudStatusView | null;
   peerIdInput: string;
@@ -38,7 +39,8 @@ interface AddDeviceModalProps {
   setShKeyInput: (v: string) => void;
   shRoomInput: string;
   setShRoomInput: (v: string) => void;
-  onOpenAuthModal: (mode: "login" | "register" | "private") => void;
+  onOpenQrScanner: () => void;
+  onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
   onScanLan: () => void;
   onConnectManual: () => void;
   onConnectPeerId: () => void;
@@ -51,6 +53,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
   const {
     onClose,
     t,
+    isMobile,
     account,
     privateCloud,
     peerIdInput,
@@ -77,6 +80,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     setShKeyInput,
     shRoomInput,
     setShRoomInput,
+    onOpenQrScanner,
     onOpenAuthModal,
     onScanLan,
     onConnectManual,
@@ -105,6 +109,40 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
             {t("app.cancel")}
           </button>
         </div>
+
+        {/* Mobile Quick Entry: Scan Desktop QR Code to Sign In PC */}
+        {isMobile && (
+          <div
+            style={{
+              padding: 12,
+              borderRadius: 10,
+              border: "1px solid var(--accent-border)",
+              background: "var(--accent-soft)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontSize: 13, fontWeight: 700 }}>{t("kuku.qrScanDesktopBtn")}</div>
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2, lineHeight: 1.4 }}>
+                {t("kuku.qrScanDesktopDesc")}
+              </div>
+            </div>
+            <button
+              type="button"
+              className="kr-btn primary"
+              style={{ flexShrink: 0 }}
+              onClick={() => {
+                onClose();
+                onOpenQrScanner();
+              }}
+            >
+              {t("kuku.modeQrTab")}
+            </button>
+          </div>
+        )}
 
         {/* Cloud Account Auto-Sync or Zero-Login Private Cloud */}
         {privateCloud?.enabled ? (
@@ -158,10 +196,10 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   style={{ flex: 1 }}
                   onClick={() => {
                     onClose();
-                    onOpenAuthModal("login");
+                    onOpenAuthModal(isMobile ? "login" : "qr");
                   }}
                 >
-                  {t("app.modeLogin")}
+                  {isMobile ? t("app.modeLogin") : t("kuku.modeQrTab")}
                 </button>
                 <button
                   type="button"
@@ -320,7 +358,12 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
 }
 
 interface PinPromptModalProps {
-  pinPrompt: { label: string; addr?: string; meshNode?: MeshNodeSummary } | null;
+  pinPrompt: {
+    label: string;
+    addr?: string;
+    meshNode?: MeshNodeSummary;
+    retryWithPin?: (pin: string) => void;
+  } | null;
   pinPromptInput: string;
   setPinPromptInput: (v: string) => void;
   onCancel: () => void;

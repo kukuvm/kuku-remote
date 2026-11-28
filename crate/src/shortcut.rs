@@ -314,6 +314,7 @@ pub fn create_windows_remote_shortcut(
     Ok(path)
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn resolve_target_dir(destination: &str, apps_subpath: &str) -> Result<PathBuf, String> {
     let home = home_dir()?;
     let dir = match destination.trim() {

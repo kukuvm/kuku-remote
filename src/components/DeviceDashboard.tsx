@@ -21,6 +21,7 @@ export type DeviceFilterKind = "all" | "vm" | "desktop" | "phone" | "history";
 
 interface DeviceDashboardProps {
   t: (key: string, params?: Record<string, string | number>) => string;
+  isMobile: boolean;
   account: AccountSessionView | null;
   privateCloud: PrivateCloudStatusView | null;
   hosts: ConnectedHostView[];
@@ -43,7 +44,7 @@ interface DeviceDashboardProps {
   onScanLan: () => void;
   onRefreshSync: () => void;
   onOpenAddModal: () => void;
-  onOpenAuthModal: (mode: "login" | "register" | "private") => void;
+  onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
   onOpenAgentSettings: () => void;
   onEnterVmControl: (hostId: string, target: RemoteTargetSummary) => void;
   onEnterCloudTarget: (node: MeshNodeSummary, targetId: string, dest: "window" | "wall") => void;
@@ -62,6 +63,7 @@ interface DeviceDashboardProps {
   ) => void;
   onRefreshHostTargets: (hostId: string) => void;
   onDisconnectHost: (hostId: string) => void;
+  onRemoteSignOutDesktop: (deviceId: string, lanAddrs: string[], displayName: string) => void;
 }
 
 function isDesktopHostNode(
@@ -104,20 +106,26 @@ function isDesktopPeerPlatform(osPlatform: string): boolean {
 function transportBadgeText(
   t: (k: string) => string,
   kind: TransportPathKind,
-  rttMs: number
+  rttMs: number,
+  onlyRtt = false
 ): string {
+  const ms = Math.max(1, rttMs);
+  if (onlyRtt) {
+    return `${ms}ms`;
+  }
   const lbl =
     kind === "self_hosted_relay"
       ? t("hosts.pathSelfHosted")
       : kind === "official_relay"
       ? t("hosts.pathOfficialRelay")
       : t("hosts.pathDirectP2p");
-  return `${lbl} · ${rttMs}ms`;
+  return `${lbl} · ${ms}ms`;
 }
 
 export function DeviceDashboard(props: DeviceDashboardProps) {
   const {
     t,
+    isMobile,
     account,
     privateCloud,
     hosts,
@@ -151,13 +159,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onControlTarget,
     onRefreshHostTargets,
     onDisconnectHost,
+    onRemoteSignOutDesktop,
   } = props;
 
   const q = searchQuery.trim().toLowerCase();
   const liveHosts = hosts.filter((h) => h.connected);
   const connectedIds = new Set(liveHosts.map((h) => h.host_id));
   const cloudNodeIds = new Set(
-    cloudNodes.filter((n) => n.krp_port > 0).map((n) => n.device_id)
+    cloudNodes.map((n) => n.device_id)
   );
   const discoveredById = new Map(discovered.map((p) => [p.beacon.host_id, p]));
 
@@ -170,9 +179,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const classifyBucket = (
     targets: RemoteTargetSummary[],
     osPlatform: string,
-    nodeKind?: string | null
+    nodeKind?: string | null,
+    krpPort = 1
   ): HostBucket => {
     if (isDesktopHostNode(targets, nodeKind)) return "desktop";
+    if (krpPort <= 0 && isDesktopPeerPlatform(osPlatform)) return "desktop";
     if (isVmHostNode(targets, osPlatform, nodeKind)) return "vm";
     return "phone";
   };
@@ -181,14 +192,21 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     ...liveHosts.map((host) => ({
       kind: "connected" as const,
       host,
-      bucket: classifyBucket(host.targets, host.host_platform),
+      bucket: classifyBucket(host.targets, host.host_platform, undefined, 1),
     })),
     ...cloudNodes
-      .filter((n) => n.krp_port > 0 && !connectedIds.has(n.device_id))
+      .filter(
+        (n) =>
+          !connectedIds.has(n.device_id) &&
+          n.device_id !== account?.device_id &&
+          (n.krp_port > 0 ||
+            isDesktopHostNode(n.targets, n.node_kind) ||
+            isDesktopPeerPlatform(n.os_platform))
+      )
       .map((node) => ({
         kind: "cloud" as const,
         node,
-        bucket: classifyBucket(node.targets, node.os_platform, node.node_kind),
+        bucket: classifyBucket(node.targets, node.os_platform, node.node_kind, node.krp_port),
       })),
   ];
 
@@ -435,9 +453,20 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               </div>
             </div>
             <div style={{ display: "flex", gap: 8, flexShrink: 0, flexWrap: "wrap" }}>
-              <button className="kr-btn primary" onClick={() => onOpenAuthModal("login")}>
-                {t("app.modeLogin")}
-              </button>
+              {isMobile ? (
+                <button className="kr-btn primary" onClick={() => onOpenAuthModal("login")}>
+                  {t("app.modeLogin")}
+                </button>
+              ) : (
+                <>
+                  <button className="kr-btn primary" onClick={() => onOpenAuthModal("qr")}>
+                    {t("kuku.modeQrTab")}
+                  </button>
+                  <button className="kr-btn" onClick={() => onOpenAuthModal("login")}>
+                    {t("app.modeLogin")}
+                  </button>
+                </>
+              )}
               <button className="kr-btn" onClick={() => onOpenAuthModal("register")}>
                 {t("app.modeRegister")}
               </button>
@@ -461,7 +490,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               const hostName = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
               const subLine =
                 entry.kind === "connected"
-                  ? transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms)
+                  ? transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms, isMobile)
                   : entry.node.online
                   ? t("hosts.targetsCount", { count: entry.node.targets.length })
                   : t("hosts.nodeOffline");
@@ -525,27 +554,53 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             };
 
                             return (
-                              <div key={tg.id} className="kr-vm-card">
-                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                                  <span style={{ fontSize: 13.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                    {tg.name}
-                                  </span>
-                                  <span className={`kr-status-pill ${isLive ? "online" : "offline"}`}>
-                                    {isLive ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
-                                  </span>
+                              <div
+                                key={tg.id}
+                                className="kr-vm-card kr-mobile-direct-card"
+                                onClick={(e) => {
+                                  const el = e.target as HTMLElement | null;
+                                  if (el?.closest("button")) return;
+                                  openTargetFromCard();
+                                }}
+                              >
+                                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
+                                    <span className="kr-show-mobile" style={{ flexShrink: 0 }}>
+                                      <KukuLogo size={26} />
+                                    </span>
+                                    <div style={{ minWidth: 0 }}>
+                                      <div style={{ fontSize: 13.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                        {tg.name}
+                                      </div>
+                                      <div className="kr-show-mobile" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                        {tg.resolution[0]}×{tg.resolution[1]} · {tg.refresh_rate}Hz
+                                      </div>
+                                    </div>
+                                  </div>
+                                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                                    <span className={`kr-status-pill ${isLive ? "online" : "offline"}`}>
+                                      {isLive ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                                    </span>
+                                    <span className="kr-show-mobile" style={{ fontSize: 14, color: "var(--text-muted)" }}>
+                                      ›
+                                    </span>
+                                  </div>
                                 </div>
 
                                 <div
                                   role="button"
                                   tabIndex={0}
-                                  onClick={openTargetFromCard}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openTargetFromCard();
+                                  }}
                                   onKeyDown={(e) => {
                                     if (e.key === "Enter" || e.key === " ") {
                                       e.preventDefault();
                                       openTargetFromCard();
                                     }
                                   }}
-                                  className={`kr-vm-preview ${isLive && thumb ? "has-thumb" : isLive ? "" : "offline"}`}
+                                  className={`kr-vm-preview kr-hide-mobile ${isLive && thumb ? "has-thumb" : isLive ? "" : "offline"}`}
                                   style={{ cursor: "pointer" }}
                                 >
                                   {isLive && thumb ? (
@@ -577,7 +632,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   )}
                                 </div>
 
-                                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                                {/* Desktop Only: Screen Wall + Outer Boot/Stop Buttons (hidden on mobile per UX spec) */}
+                                <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                                   {entry.kind === "connected" ? (
                                     <>
                                       <button
@@ -646,9 +702,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     ? thumbnails[`${entry.host.host_id}:${primaryTarget.id}`]
                     : undefined;
                   return (
-                    <div key={entry.host.host_id} className="kr-phone-card">
+                    <div
+                      key={entry.host.host_id}
+                      className="kr-phone-card kr-mobile-direct-card"
+                      onClick={(e) => {
+                        const el = e.target as HTMLElement | null;
+                        if (el?.closest("button")) return;
+                        if (primaryTarget) onEnterVmControl(entry.host.host_id, primaryTarget);
+                      }}
+                    >
                       <div
-                        className="kr-phone-thumb"
+                        className="kr-phone-thumb kr-hide-mobile"
                         style={{ overflow: "hidden", cursor: primaryTarget ? "pointer" : "default" }}
                         onClick={() => {
                           if (primaryTarget) onEnterVmControl(entry.host.host_id, primaryTarget);
@@ -664,16 +728,56 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           <MacHostIcon size={26} />
                         )}
                       </div>
+                      <span className="kr-mobile-device-badge kr-show-mobile">
+                        <MacHostIcon size={20} />
+                      </span>
                       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
-                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                          <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
+                          <span style={{ flex: "1 1 auto", minWidth: 0, fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {entry.host.host_name}
                           </span>
-                          <span className="kr-status-pill online">
-                            {transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms)}
-                          </span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                            <span className="kr-status-pill online" style={{ padding: "0 7px", fontSize: 11 }}>
+                              {transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms, true)}
+                            </span>
+                            <button
+                              type="button"
+                              className="kr-btn kr-show-mobile"
+                              style={{ height: 26, minHeight: 26, padding: "0 7px", fontSize: 11, whiteSpace: "nowrap" }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onDisconnectHost(entry.host.host_id);
+                              }}
+                            >
+                              {t("hosts.disconnectBtn")}
+                            </button>
+                            {isMobile && account?.signed_in && (
+                              <button
+                                type="button"
+                                className="kr-btn danger kr-show-mobile"
+                                style={{ height: 26, minHeight: 26, padding: "0 7px", fontSize: 11, whiteSpace: "nowrap" }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const meshMatch = cloudNodes.find(
+                                    (cn) => cn.device_id === entry.host.host_id
+                                  );
+                                  onRemoteSignOutDesktop(
+                                    entry.host.host_id,
+                                    meshMatch?.lan_addrs ?? [entry.host.addr],
+                                    entry.host.host_name
+                                  );
+                                }}
+                              >
+                                {t("kuku.signOutDesktopShortBtn")}
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                        <div className="kr-show-mobile" style={{ fontSize: 11.5, color: "var(--text-secondary)", alignItems: "center", justifyContent: "space-between" }}>
+                          <span>{t("hosts.bgKeepaliveHint")}</span>
+                          <span style={{ color: "var(--accent-text)", fontWeight: 600 }}>{t("hosts.tapToControl")} ›</span>
+                        </div>
+                        <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                           {targets.map((tg) => (
                             <button
                               key={tg.id}
@@ -715,24 +819,61 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                 }
 
                 const n = entry.node;
+                const canStreamDesktop = n.online && n.krp_port > 0;
                 return (
-                  <div key={n.device_id} className="kr-phone-card">
-                    <div className="kr-phone-thumb">
+                  <div
+                    key={n.device_id}
+                    className="kr-phone-card kr-mobile-direct-card"
+                    onClick={(e) => {
+                      const el = e.target as HTMLElement | null;
+                      if (el?.closest("button")) return;
+                      if (canStreamDesktop && !connecting) onConnectCloudNode(n, n.targets[0]?.id);
+                    }}
+                  >
+                    <div className="kr-phone-thumb kr-hide-mobile">
                       {n.online ? <MacHostIcon size={26} /> : <OfflineScreenArt size={26} />}
                     </div>
+                    <span className="kr-mobile-device-badge kr-show-mobile">
+                      <MacHostIcon size={20} />
+                    </span>
                     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                         <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {n.display_name}
                         </span>
-                        <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
-                          {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
-                        </span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
+                            {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                          </span>
+                          {isMobile && account?.signed_in && (
+                            <button
+                              type="button"
+                              className="kr-btn danger kr-show-mobile"
+                              style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                onRemoteSignOutDesktop(n.device_id, n.lan_addrs, n.display_name);
+                              }}
+                            >
+                              {t("kuku.signOutDesktopBtn")}
+                            </button>
+                          )}
+                          {canStreamDesktop && (
+                            <span className="kr-show-mobile" style={{ fontSize: 14, color: "var(--text-muted)" }}>
+                              ›
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <div style={{ display: "flex", gap: 6 }}>
+                      {n.online && n.krp_port <= 0 && (
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                          {t("kuku.desktopSignedInNoHost")}
+                        </div>
+                      )}
+                      <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
                         <button
                           className="kr-btn primary"
-                          disabled={!n.online || connecting}
+                          disabled={!canStreamDesktop || connecting}
                           onClick={() => onConnectCloudNode(n, n.targets[0]?.id)}
                         >
                           {t("hosts.watchStream")}
@@ -762,8 +903,16 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     const phoneThumb = tg ? thumbnails[`${entry.host.host_id}:${tg.id}`] : undefined;
 
                     return (
-                      <div key={entry.host.host_id} className="kr-phone-card">
-                        <div className="kr-phone-thumb" style={{ overflow: "hidden" }}>
+                      <div
+                        key={entry.host.host_id}
+                        className="kr-phone-card kr-mobile-direct-card"
+                        onClick={(e) => {
+                          const el = e.target as HTMLElement | null;
+                          if (el?.closest("button")) return;
+                          if (tg) onSelectConnectedTarget(entry.host, tg, "stage");
+                        }}
+                      >
+                        <div className="kr-phone-thumb kr-hide-mobile" style={{ overflow: "hidden" }}>
                           {phoneThumb ? (
                             <img
                               src={phoneThumb}
@@ -774,16 +923,36 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             <PhoneDeviceIcon size={24} />
                           )}
                         </div>
+                        <span className="kr-mobile-device-badge kr-show-mobile">
+                          <PhoneDeviceIcon size={20} />
+                        </span>
                         <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                             <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                               {entry.host.host_name}
                             </span>
-                            <span className="kr-status-pill online">
-                              {transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms)}
-                            </span>
+                            <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                              <span className="kr-status-pill online" style={{ padding: "0 7px", fontSize: 11 }}>
+                                {transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms, true)}
+                              </span>
+                              <button
+                                type="button"
+                                className="kr-btn danger kr-show-mobile"
+                                style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onDisconnectHost(entry.host.host_id);
+                                }}
+                              >
+                                {t("hosts.disconnectBtn")}
+                              </button>
+                            </div>
                           </div>
-                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <div className="kr-show-mobile" style={{ fontSize: 11.5, color: "var(--text-secondary)", alignItems: "center", justifyContent: "space-between" }}>
+                            <span>{t("hosts.bgKeepaliveHint")}</span>
+                            <span style={{ color: "var(--accent-text)", fontWeight: 600 }}>{t("hosts.tapToControl")} ›</span>
+                          </div>
+                          <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                             {tg && (
                               <>
                                 <button
@@ -819,20 +988,38 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
 
                   const n = entry.node;
                   return (
-                    <div key={n.device_id} className="kr-phone-card">
-                      <div className="kr-phone-thumb">
+                    <div
+                      key={n.device_id}
+                      className="kr-phone-card kr-mobile-direct-card"
+                      onClick={(e) => {
+                        const el = e.target as HTMLElement | null;
+                        if (el?.closest("button")) return;
+                        if (n.online && !connecting) onConnectCloudNode(n);
+                      }}
+                    >
+                      <div className="kr-phone-thumb kr-hide-mobile">
                         {n.online ? <PhoneDeviceIcon size={24} /> : <OfflineScreenArt size={26} />}
                       </div>
+                      <span className="kr-mobile-device-badge kr-show-mobile">
+                        <PhoneDeviceIcon size={20} />
+                      </span>
                       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                           <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                             {n.display_name}
                           </span>
-                          <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
-                            {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
-                          </span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
+                              {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                            </span>
+                            {n.online && (
+                              <span className="kr-show-mobile" style={{ fontSize: 14, color: "var(--text-muted)" }}>
+                                ›
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        <div style={{ display: "flex", gap: 6 }}>
+                        <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
                           <button
                             className="kr-btn primary"
                             disabled={!n.online || connecting}
@@ -850,14 +1037,29 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               unconnectedDiscovered
                 .filter((p) => matchesQuery(p.beacon.host_name) || matchesQuery(p.addr))
                 .map((p) => (
-                  <div key={p.beacon.host_id} className="kr-phone-card">
-                    <div className="kr-phone-thumb">
+                  <div
+                    key={p.beacon.host_id}
+                    className="kr-phone-card kr-mobile-direct-card"
+                    onClick={(e) => {
+                      const el = e.target as HTMLElement | null;
+                      if (el?.closest("button")) return;
+                      if (!connecting) onConnectAddr(p.beacon.host_name, p.addr, p.beacon.requires_pin);
+                    }}
+                  >
+                    <div className="kr-phone-thumb kr-hide-mobile">
                       {isDesktopPeerPlatform(p.beacon.platform) ? (
                         <MacHostIcon size={26} />
                       ) : (
                         <PhoneDeviceIcon size={24} />
                       )}
                     </div>
+                    <span className="kr-mobile-device-badge kr-show-mobile">
+                      {isDesktopPeerPlatform(p.beacon.platform) ? (
+                        <MacHostIcon size={20} />
+                      ) : (
+                        <PhoneDeviceIcon size={20} />
+                      )}
+                    </span>
                     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                         <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -869,7 +1071,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         {p.addr} · {p.beacon.running_count}/{p.beacon.target_count}
                         {p.beacon.requires_pin ? ` · ${t("hosts.pinNeededBadge")}` : ""}
                       </div>
-                      <div style={{ display: "flex", gap: 6 }}>
+                      <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
                         <button
                           className="kr-btn primary"
                           disabled={connecting}
@@ -886,10 +1088,21 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               unconnectedBookmarks
                 .filter((bm) => matchesQuery(bm.host_name) || matchesQuery(bm.addr))
                 .map((bm) => (
-                  <div key={bm.host_id} className="kr-phone-card">
-                    <div className="kr-phone-thumb">
+                  <div
+                    key={bm.host_id}
+                    className="kr-phone-card kr-mobile-direct-card"
+                    onClick={(e) => {
+                      const el = e.target as HTMLElement | null;
+                      if (el?.closest("button")) return;
+                      if (!connecting) onConnectAddr(bm.host_name, bm.addr, false, bm.security_pin);
+                    }}
+                  >
+                    <div className="kr-phone-thumb kr-hide-mobile">
                       <MacHostIcon size={26} />
                     </div>
+                    <span className="kr-mobile-device-badge kr-show-mobile">
+                      <MacHostIcon size={20} />
+                    </span>
                     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                         <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
@@ -898,7 +1111,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         <span className="kr-status-pill offline">{t("hosts.bookmarksLabel")}</span>
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>{bm.addr}</div>
-                      <div style={{ display: "flex", gap: 6 }}>
+                      <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
                         <button
                           className="kr-btn"
                           disabled={connecting}

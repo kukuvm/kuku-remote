@@ -28,13 +28,17 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
       return null;
     }
     const candidates = [
+      "avc1.64002a",
+      "avc1.640028",
+      "avc1.4d402a",
+      "avc1.4d4028",
+      "avc1.42e02a",
       "avc1.42e028",
       "avc1.42c028",
       "avc1.420028",
       "avc1.42e01f",
       "avc1.42c01f",
       "avc1.42001f",
-      "avc1.4d4028",
     ];
     const accelModes: HardwareAcceleration[] = ["prefer-hardware", "no-preference"];
     for (const hardwareAcceleration of accelModes) {
@@ -191,6 +195,8 @@ export class HardwareH264StreamDecoder {
   private configuredW = 0;
   private configuredH = 0;
   private activeAvcC: Uint8Array | null = null;
+  private cachedAvcC: Uint8Array | null = null;
+  private cachedCodec = "";
   private lastSps: Uint8Array | null = null;
   private lastPps: Uint8Array | null = null;
   private useAnnexBFallback = false;
@@ -199,19 +205,20 @@ export class HardwareH264StreamDecoder {
   private lastKeyframeReqAt = 0;
   private errorCount = 0;
   private disposed = false;
-  private metaByTs = new Map<number, { w: number; h: number; seq: number }>();
-  private onFrame: (frame: VideoFrame, w: number, h: number, seq: number) => void;
+  private metaByTs = new Map<number, { w: number; h: number; seq: number; fedAt: number }>();
+  private onFrame: (frame: VideoFrame, w: number, h: number, seq: number, decodeMs: number) => void;
   private onNeedKeyframe: () => void;
   private onFatalFallback: () => void;
 
   constructor(
     codec: string,
-    onFrame: (frame: VideoFrame, w: number, h: number, seq: number) => void,
+    onFrame: (frame: VideoFrame, w: number, h: number, seq: number, decodeMs: number) => void,
     onNeedKeyframe: () => void,
     onFatalFallback: () => void,
     hardwareAcceleration: HardwareAcceleration = "prefer-hardware"
   ) {
     this.fallbackCodec = codec;
+    this.cachedCodec = codec;
     this.hardwareAcceleration = hardwareAcceleration;
     this.onFrame = onFrame;
     this.onNeedKeyframe = onNeedKeyframe;
@@ -220,7 +227,7 @@ export class HardwareH264StreamDecoder {
 
   private requestKeyframeThrottled() {
     const now = performance.now();
-    if (now - this.lastKeyframeReqAt >= 400) {
+    if (now - this.lastKeyframeReqAt >= 260) {
       this.lastKeyframeReqAt = now;
       this.onNeedKeyframe();
     }
@@ -256,44 +263,68 @@ export class HardwareH264StreamDecoder {
           }
           const meta = this.metaByTs.get(vf.timestamp);
           this.metaByTs.delete(vf.timestamp);
-          if (this.metaByTs.size > 64) {
+          if (this.metaByTs.size > 96) {
             this.metaByTs.clear();
           }
           const fw = meta?.w || vf.displayWidth || vf.codedWidth;
           const fh = meta?.h || vf.displayHeight || vf.codedHeight;
           const fseq = meta?.seq || Math.max(1, Math.round(vf.timestamp / 16667));
+          const decodeMs = meta ? Math.max(0, Math.round(performance.now() - meta.fedAt)) : 4;
           this.errorCount = 0;
-          this.onFrame(vf, fw, fh, fseq);
+          this.onFrame(vf, fw, fh, fseq, decodeMs);
         },
         error: () => {
           if (this.disposed) return;
           this.errorCount++;
           this.closeDecoder();
           this.waitingForKey = true;
-          if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 1) {
+          if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
             this.hardwareAcceleration = "no-preference";
-            this.requestKeyframeThrottled();
-          } else if (!this.useAnnexBFallback && this.errorCount === 2) {
+          } else if (!this.useAnnexBFallback && this.errorCount === 4) {
             this.useAnnexBFallback = true;
-            this.requestKeyframeThrottled();
-          } else if (this.errorCount >= 4) {
+          } else if (this.errorCount >= 10) {
             this.onFatalFallback();
-          } else {
-            this.requestKeyframeThrottled();
+            return;
           }
+          this.requestKeyframeThrottled();
         },
       });
-      const cfg: VideoDecoderConfig = {
-        codec,
-        codedWidth: w,
-        codedHeight: h,
-        hardwareAcceleration: this.hardwareAcceleration,
-        optimizeForLatency: true,
-      };
-      if (description) {
-        cfg.description = description;
+      const codecAttempts = Array.from(
+        new Set([
+          codec,
+          codec.startsWith("avc1.64") ? "avc1.64002a" : "avc1.4d402a",
+          this.fallbackCodec,
+          "avc1.42e028",
+        ])
+      );
+      let configured = false;
+      for (const candidateCodec of codecAttempts) {
+        try {
+          const cfg: VideoDecoderConfig = {
+            codec: candidateCodec,
+            codedWidth: w,
+            codedHeight: h,
+            hardwareAcceleration: this.hardwareAcceleration,
+            optimizeForLatency: true,
+          };
+          if (description) {
+            cfg.description = description;
+          }
+          dec.configure(cfg);
+          configured = true;
+          break;
+        } catch {
+          // Try normalized profile/level codec string for Qualcomm/MTK MediaCodec
+        }
       }
-      dec.configure(cfg);
+      if (!configured) {
+        try {
+          dec.close();
+        } catch {
+          // ignore
+        }
+        throw new Error("VideoDecoder configure rejected all H.264 codec candidates");
+      }
       this.decoder = dec;
       this.configuredW = w;
       this.configuredH = h;
@@ -301,15 +332,16 @@ export class HardwareH264StreamDecoder {
       return true;
     } catch {
       this.errorCount++;
-      if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 1) {
+      this.waitingForKey = true;
+      if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
         this.hardwareAcceleration = "no-preference";
-        this.requestKeyframeThrottled();
-      } else if (!this.useAnnexBFallback && this.errorCount === 2) {
+      } else if (!this.useAnnexBFallback && this.errorCount === 4) {
         this.useAnnexBFallback = true;
-        this.requestKeyframeThrottled();
-      } else if (this.errorCount >= 4) {
+      } else if (this.errorCount >= 10) {
         this.onFatalFallback();
+        return false;
       }
+      this.requestKeyframeThrottled();
       return false;
     }
   }
@@ -335,11 +367,14 @@ export class HardwareH264StreamDecoder {
 
     if (!this.useAnnexBFallback) {
       const parsed = parseAnnexBToAvc(rawAnnexB);
-      if (parsed.sps && parsed.sps.byteLength >= 4) {
+      let paramsChanged = false;
+      if (parsed.sps && parsed.sps.byteLength >= 4 && !arraysEqual(this.lastSps, parsed.sps)) {
         this.lastSps = new Uint8Array(parsed.sps);
+        paramsChanged = true;
       }
-      if (parsed.pps && parsed.pps.byteLength >= 1) {
+      if (parsed.pps && parsed.pps.byteLength >= 1 && !arraysEqual(this.lastPps, parsed.pps)) {
         this.lastPps = new Uint8Array(parsed.pps);
+        paramsChanged = true;
       }
       if (parsed.hasIdr) {
         isKey = true;
@@ -351,9 +386,13 @@ export class HardwareH264StreamDecoder {
         }
         return true;
       }
-      const built = buildAvcCDecoderConfig(this.lastSps, this.lastPps);
-      targetCodec = built.codec;
-      targetDesc = built.avcC;
+      if (paramsChanged || !this.cachedAvcC) {
+        const built = buildAvcCDecoderConfig(this.lastSps, this.lastPps);
+        this.cachedAvcC = built.avcC;
+        this.cachedCodec = built.codec;
+      }
+      targetCodec = this.cachedCodec;
+      targetDesc = this.cachedAvcC;
       chunkBytes = parsed.avccPayload;
     }
 
@@ -363,16 +402,25 @@ export class HardwareH264StreamDecoder {
         return true;
       }
       this.waitingForKey = false;
+    } else if (!isKey && this.lastFedSeq > 0) {
+      const expectedSeq = (this.lastFedSeq + 1) >>> 0;
+      if (seq !== expectedSeq) {
+        // Strict P-frame reference continuity: NEVER feed out-of-order or skipped P-frames!
+        // Immediately request a fresh IDR keyframe so macroblock mosaic can never appear.
+        this.waitingForKey = true;
+        this.requestKeyframeThrottled();
+        return true;
+      }
     }
 
     if (!this.ensureDecoder(w, h, targetCodec, targetDesc) || !this.decoder) return true;
 
-    if (isKey && this.decoder.decodeQueueSize > 6) {
+    if (isKey && this.decoder.decodeQueueSize > 5) {
       this.closeDecoder();
       if (!this.ensureDecoder(w, h, targetCodec, targetDesc) || !this.decoder) return true;
     }
 
-    if (this.decoder.decodeQueueSize > 16 && !isKey) {
+    if (this.decoder.decodeQueueSize > 12 && !isKey) {
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;
@@ -380,7 +428,7 @@ export class HardwareH264StreamDecoder {
 
     this.lastFedSeq = seq;
     const ts = seq * 16667;
-    this.metaByTs.set(ts, { w, h, seq });
+    this.metaByTs.set(ts, { w, h, seq, fedAt: performance.now() });
     try {
       const chunk = new EncodedVideoChunk({
         type: isKey ? "key" : "delta",
@@ -392,17 +440,15 @@ export class HardwareH264StreamDecoder {
       this.errorCount++;
       this.closeDecoder();
       this.waitingForKey = true;
-      if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 1) {
+      if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
         this.hardwareAcceleration = "no-preference";
-        this.requestKeyframeThrottled();
-      } else if (!this.useAnnexBFallback && this.errorCount === 2) {
+      } else if (!this.useAnnexBFallback && this.errorCount === 4) {
         this.useAnnexBFallback = true;
-        this.requestKeyframeThrottled();
-      } else if (this.errorCount >= 4) {
+      } else if (this.errorCount >= 10) {
         this.onFatalFallback();
-      } else {
-        this.requestKeyframeThrottled();
+        return true;
       }
+      this.requestKeyframeThrottled();
     }
     return true;
   }

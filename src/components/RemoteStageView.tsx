@@ -1,13 +1,23 @@
-import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type RefObject,
+} from "react";
 import type {
   AccountSessionView,
+  BuiltinKeymapSummary,
   ConnectedHostView,
   KeymapProfile,
   RemoteTargetSummary,
   StreamQualityPreset,
 } from "../types/remote";
-import type { DesktopTouchMode, ViewportTransform } from "../utils/uuDesktopInput";
+import type { DesktopTouchMode, ViewportTransform } from "../utils/kukuDesktopInput";
 import { KukuLogo, OfflineScreenArt } from "./Icons";
+import { MobileKeyboardDock } from "./MobileKeyboardDock";
+import { MobileControlCenter } from "./MobileControlCenter";
+import { LandscapeEdgeTriggers, MobileGestureGuide } from "./MobileGestureGuide";
 
 interface RemoteStageViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -21,6 +31,9 @@ interface RemoteStageViewProps {
   streamStale: boolean;
   setStreamStale: (v: boolean) => void;
   activeKeymap: KeymapProfile | null;
+  presets?: BuiltinKeymapSummary[];
+  onToggleKeymapMaster?: () => void;
+  onSelectPreset?: (preset: BuiltinKeymapSummary) => void;
   keyboardInsetPx: number;
   quickTextInput: string;
   setQuickTextInput: (v: string) => void;
@@ -37,6 +50,12 @@ interface RemoteStageViewProps {
   onFloatingWheelDelta?: (dy: number) => void;
   qualityPreset?: StreamQualityPreset;
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
+  targetFps?: number;
+  onChangeTargetFps?: (fps: number) => void;
+  customBitrateMbps?: number | null;
+  onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
+  sessionTrafficBytes?: number;
+  liveRttMs?: number;
   relativeMouseLocked?: boolean;
   onToggleRelativeMouse?: () => void;
   remoteCursorCss?: string;
@@ -49,16 +68,53 @@ interface RemoteStageViewProps {
   viewport?: ViewportTransform;
   onResetViewport?: () => void;
   virtualCursor?: { x: number; y: number; visible: boolean; dragging: boolean };
+  pointerSpeed?: number;
+  onChangePointerSpeed?: (speed: number) => void;
+  autoHideCursor?: boolean;
+  onToggleAutoHideCursor?: () => void;
+  viewOnlyMode?: boolean;
+  onToggleViewOnlyMode?: () => void;
+  cssRotated90?: boolean;
+  onToggleRotateScreen?: () => void;
+  rightClickModeHeld?: boolean;
+  onRightClickModeHold?: (held: boolean) => void;
+  onModifierHold?: (bit: number, held: boolean) => void;
+  hostMuted?: boolean;
+  onToggleHostMuted?: () => void;
+  restoreSoundOnExit?: boolean;
+  onToggleRestoreSoundOnExit?: () => void;
+  blackoutEnabled?: boolean;
+  onToggleBlackout?: () => void;
+  lockHostOnExit?: boolean;
+  onToggleLockHostOnExit?: () => void;
+  autoUnlockEnabled?: boolean;
+  autoUnlockPassword?: string;
+  onChangeAutoUnlock?: (enabled: boolean, password: string) => void;
+  onTriggerAutoUnlockNow?: () => void;
+  forceSafeRelay?: boolean;
+  onToggleForceSafeRelay?: () => void;
+  onEnterMiniWindow?: () => void;
+  onOpenFileTransfer?: () => void;
+  onDisconnectSession?: () => void;
   smartMacWinMap?: boolean;
   onToggleSmartMacWinMap?: () => void;
   stickyModifiers?: number;
   onToggleStickyModifier?: (bit: number) => void;
-  onTapVirtualHidKey?: (usage: number) => void;
+  onSetStickyModifiers?: (mask: number) => void;
+  onTapVirtualHidKey?: (usage: number, modifiersOverride?: number) => void;
+  onDirectText?: (text: string) => void;
   onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
   onRemoveFromWall: (hostId: string, targetId: string) => void;
   onStartTarget: (hostId: string, targetId: string) => void;
   onStopTarget?: (hostId: string, targetId: string) => void;
   onReconnect: () => void;
+  reconnectStatus?: {
+    active: boolean;
+    attempt: number;
+    maxAttempts: number;
+    exhausted: boolean;
+  } | null;
+  onRetryReconnectNow?: () => void;
   onSendNav: (
     nav: "back" | "home" | "recents" | "vol_up" | "vol_down" | "rotate" | "wake" | "lock"
   ) => void;
@@ -69,10 +125,68 @@ interface RemoteStageViewProps {
   onOpenAuthModal: () => void;
 }
 
-function UuMouseIcon({ highlight }: { highlight: "left" | "right" | "middle" }) {
+const GUIDE_SEEN_KEY = "kuku-remote-guide-v2-seen";
+const MOUSE_BTN_POS_KEY = "kuku.remote.mouseBtnPos.v1";
+
+interface MouseBtnCoord {
+  xPct: number;
+  yPct: number;
+}
+
+interface SavedMouseBtnLayout {
+  portrait: { left: MouseBtnCoord; right: MouseBtnCoord };
+  landscape: { left: MouseBtnCoord; right: MouseBtnCoord };
+}
+
+const DEFAULT_MOUSE_BTN_LAYOUT: SavedMouseBtnLayout = {
+  portrait: {
+    left: { xPct: 38, yPct: 79 },
+    right: { xPct: 62, yPct: 79 },
+  },
+  landscape: {
+    left: { xPct: 70, yPct: 78 },
+    right: { xPct: 81, yPct: 78 },
+  },
+};
+
+function loadSavedMouseBtnLayout(): SavedMouseBtnLayout {
+  if (typeof window === "undefined") return DEFAULT_MOUSE_BTN_LAYOUT;
+  try {
+    const raw = window.localStorage.getItem(MOUSE_BTN_POS_KEY);
+    if (!raw) return DEFAULT_MOUSE_BTN_LAYOUT;
+    const p = JSON.parse(raw) as Partial<SavedMouseBtnLayout>;
+    const clampPt = (pt: Partial<MouseBtnCoord> | undefined, fb: MouseBtnCoord): MouseBtnCoord => ({
+      xPct: typeof pt?.xPct === "number" ? Math.min(92, Math.max(8, pt.xPct)) : fb.xPct,
+      yPct: typeof pt?.yPct === "number" ? Math.min(86, Math.max(10, pt.yPct)) : fb.yPct,
+    });
+    return {
+      portrait: {
+        left: clampPt(p.portrait?.left, DEFAULT_MOUSE_BTN_LAYOUT.portrait.left),
+        right: clampPt(p.portrait?.right, DEFAULT_MOUSE_BTN_LAYOUT.portrait.right),
+      },
+      landscape: {
+        left: clampPt(p.landscape?.left, DEFAULT_MOUSE_BTN_LAYOUT.landscape.left),
+        right: clampPt(p.landscape?.right, DEFAULT_MOUSE_BTN_LAYOUT.landscape.right),
+      },
+    };
+  } catch {
+    return DEFAULT_MOUSE_BTN_LAYOUT;
+  }
+}
+
+function saveMouseBtnLayout(next: SavedMouseBtnLayout): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(MOUSE_BTN_POS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function KukuMouseIcon({ highlight }: { highlight: "left" | "right" | "middle" }) {
   return (
-    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-      <rect x="5.5" y="2.5" width="13" height="19" rx="6.5" fill="rgba(212,212,216,0.82)" />
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+      <rect x="5.5" y="2.5" width="13" height="19" rx="6.5" fill="rgba(228,228,231,0.78)" />
       {highlight === "left" && (
         <path
           d="M12 2.5 C8.41 2.5 5.5 5.41 5.5 9 V11 H12 V2.5 Z"
@@ -94,25 +208,31 @@ function UuMouseIcon({ highlight }: { highlight: "left" | "right" | "middle" }) 
   );
 }
 
+/**
+ * Crisp, compact macOS-proportioned virtual cursor (`14px` arrow instead of oversized `22px`).
+ */
 function VirtualCursorGraphic({ cssCursor }: { cssCursor: string }) {
   if (cssCursor === "text") {
     return (
       <svg
-        width="20"
-        height="24"
+        width="13"
+        height="16"
         viewBox="0 0 20 24"
-        style={{ transform: "translate(-10px, -12px)", filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.9))" }}
+        style={{
+          transform: "translate(-6.5px, -8px)",
+          filter: "drop-shadow(0 1px 1.8px rgba(0,0,0,0.92))",
+        }}
       >
         <path
           d="M6 3 H14 M10 3 V21 M6 21 H14"
           stroke="#ffffff"
-          strokeWidth="2.2"
+          strokeWidth="2.4"
           strokeLinecap="round"
         />
         <path
           d="M6 3 H14 M10 3 V21 M6 21 H14"
           stroke="#111827"
-          strokeWidth="0.9"
+          strokeWidth="1.0"
           strokeLinecap="round"
         />
       </svg>
@@ -121,16 +241,19 @@ function VirtualCursorGraphic({ cssCursor }: { cssCursor: string }) {
   if (cssCursor === "pointer") {
     return (
       <svg
-        width="23"
-        height="23"
+        width="15"
+        height="15"
         viewBox="0 0 24 24"
-        style={{ transform: "translate(-6px, -2px)", filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.88))" }}
+        style={{
+          transform: "translate(-4px, -1.5px)",
+          filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.88))",
+        }}
       >
         <path
           d="M9 2.5a1.5 1.5 0 0 1 1.5 1.5v5.2h1.2a1.4 1.4 0 0 1 1.4 1.2h1.1a1.4 1.4 0 0 1 1.4 1.3h1a1.4 1.4 0 0 1 1.4 1.4v3.4c0 2.8-2.2 5-5 5h-2.2c-2.1 0-3.9-1.2-4.7-3.1l-1.9-4.3a1.4 1.4 0 0 1 2.5-1.2l.8 1.6V4A1.5 1.5 0 0 1 9 2.5Z"
           fill="#ffffff"
           stroke="#111827"
-          strokeWidth="1.5"
+          strokeWidth="1.6"
           strokeLinejoin="round"
         />
       </svg>
@@ -138,16 +261,19 @@ function VirtualCursorGraphic({ cssCursor }: { cssCursor: string }) {
   }
   return (
     <svg
-      width="22"
-      height="22"
+      width="14"
+      height="14"
       viewBox="0 0 24 24"
-      style={{ filter: "drop-shadow(0 1px 2.5px rgba(0,0,0,0.9))" }}
+      style={{
+        transform: "translate(-1.5px, -1px)",
+        filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.92))",
+      }}
     >
       <path
         d="M3 2 L3 19 L8 14.5 L11.5 21 L14 19.7 L10.6 13.3 L17.2 13.3 Z"
         fill="#ffffff"
         stroke="#111827"
-        strokeWidth="1.6"
+        strokeWidth="1.7"
         strokeLinejoin="round"
       />
     </svg>
@@ -166,6 +292,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     streamStale,
     setStreamStale,
     activeKeymap,
+    presets = [],
+    onToggleKeymapMaster,
+    onSelectPreset,
     keyboardInsetPx,
     quickTextInput,
     setQuickTextInput,
@@ -179,6 +308,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onFloatingWheelDelta,
     qualityPreset = "auto",
     onChangeQualityPreset,
+    targetFps = 60,
+    onChangeTargetFps,
+    customBitrateMbps = null,
+    onApplyStreamQuality,
+    sessionTrafficBytes = 0,
+    liveRttMs = 0,
     relativeMouseLocked = false,
     onToggleRelativeMouse,
     remoteCursorCss = "default",
@@ -191,16 +326,48 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     viewport = { zoom: 1, panX: 0, panY: 0 },
     onResetViewport,
     virtualCursor,
+    pointerSpeed = 1.3,
+    onChangePointerSpeed,
+    autoHideCursor = true,
+    onToggleAutoHideCursor,
+    viewOnlyMode = false,
+    onToggleViewOnlyMode,
+    cssRotated90 = false,
+    onToggleRotateScreen,
+    rightClickModeHeld = false,
+    onRightClickModeHold,
+    onModifierHold,
+    hostMuted = false,
+    onToggleHostMuted,
+    restoreSoundOnExit = true,
+    onToggleRestoreSoundOnExit,
+    blackoutEnabled = false,
+    onToggleBlackout,
+    lockHostOnExit = false,
+    onToggleLockHostOnExit,
+    autoUnlockEnabled = false,
+    autoUnlockPassword = "",
+    onChangeAutoUnlock,
+    onTriggerAutoUnlockNow,
+    forceSafeRelay = false,
+    onToggleForceSafeRelay,
+    onEnterMiniWindow,
+    onOpenFileTransfer,
+    onDisconnectSession,
     smartMacWinMap = true,
     onToggleSmartMacWinMap,
     stickyModifiers = 0,
     onToggleStickyModifier,
+    onSetStickyModifiers,
     onTapVirtualHidKey,
+    onDirectText,
     onSelectTarget,
     onRemoveFromWall,
     onStartTarget,
     onStopTarget,
     onReconnect,
+    reconnectStatus = null,
+    onRetryReconnectNow,
     onSendNav,
     onSendText,
     onPushClipboard,
@@ -212,15 +379,49 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [keybarOpen, setKeybarOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
-  // Mobile UU-style states
+  // Mobile KuKu states
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
+  const [keyboardObstaclePx, setKeyboardObstaclePx] = useState(0);
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   const [floatingMouseVisible, setFloatingMouseVisible] = useState(true);
+  const [micEnabled, setMicEnabled] = useState(false);
+  const [showMicInQuickBar, setShowMicInQuickBar] = useState(false);
+  const [autoHideToolbar, setAutoHideToolbar] = useState(false);
+  const [toolbarAutoHidden, setToolbarAutoHidden] = useState(false);
+  const [edgeShortcutsVisible, setEdgeShortcutsVisible] = useState(true);
+  const [gestureGuideOpen, setGestureGuideOpen] = useState(false);
+  const [isNativeLandscape, setIsNativeLandscape] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth > window.innerHeight : false
+  );
+
   const [leftBtnHeld, setLeftBtnHeld] = useState(false);
   const [rightBtnHeld, setRightBtnHeld] = useState(false);
   const [midBtnHeld, setMidBtnHeld] = useState(false);
+  const [mouseBtnLayout, setMouseBtnLayout] = useState<SavedMouseBtnLayout>(() =>
+    loadSavedMouseBtnLayout()
+  );
+  const [draggingMouseBtn, setDraggingMouseBtn] = useState<"left" | "right" | null>(null);
+  const mouseBtnGestureRef = useRef<{
+    which: "left" | "right" | null;
+    pointerId: number;
+    downAt: number;
+    startClientX: number;
+    startClientY: number;
+    startXPct: number;
+    startYPct: number;
+    repositioning: boolean;
+  }>({
+    which: null,
+    pointerId: -1,
+    downAt: 0,
+    startClientX: 0,
+    startClientY: 0,
+    startXPct: 0,
+    startYPct: 0,
+    repositioning: false,
+  });
+  const floatingLayerRef = useRef<HTMLDivElement | null>(null);
   const [wheelThumbOffsetPx, setWheelThumbOffsetPx] = useState(0);
-  const mobileInputRef = useRef<HTMLInputElement | null>(null);
   const wheelDragRef = useRef<{ active: boolean; lastY: number; startY: number }>({
     active: false,
     lastY: 0,
@@ -228,11 +429,47 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   });
 
   useEffect(() => {
-    if (mobileKeyboardOpen) {
-      const id = window.setTimeout(() => mobileInputRef.current?.focus(), 40);
-      return () => window.clearTimeout(id);
+    const onResize = () => {
+      setIsNativeLandscape(window.innerWidth > window.innerHeight);
+    };
+    window.addEventListener("resize", onResize, { passive: true });
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const isTargetRunning =
+    activeTarget?.status === "running" || activeTarget?.status === "online";
+  const isDesktopTarget = Boolean(
+    activeTarget &&
+      (activeTarget.capabilities.desktop ||
+        activeTarget.capabilities.node_kind === "windows_desktop" ||
+        activeTarget.capabilities.node_kind === "mac_os_desktop" ||
+        activeTarget.capabilities.node_kind === "linux_desktop")
+  );
+  const isMacTarget = activeTarget?.capabilities.node_kind === "mac_os_desktop";
+  const isLandscapeStage = isNativeLandscape || cssRotated90;
+
+  // Show interactive 3-step KuKu Gesture Guide once on first mobile desktop session
+  useEffect(() => {
+    if (!hasFirstFrame || !isDesktopTarget || typeof window === "undefined") return;
+    const isMobile =
+      window.matchMedia("(max-width: 900px)").matches ||
+      /android|iphone|ipad/i.test(navigator.userAgent);
+    if (!isMobile) return;
+    if (!window.localStorage.getItem(GUIDE_SEEN_KEY)) {
+      window.localStorage.setItem(GUIDE_SEEN_KEY, "1");
+      setGestureGuideOpen(true);
     }
-  }, [mobileKeyboardOpen]);
+  }, [hasFirstFrame, isDesktopTarget]);
+
+  // Auto-hide 4-button bar after 4s idle when `autoHideToolbar` is enabled
+  useEffect(() => {
+    if (!autoHideToolbar || mobileKeyboardOpen || mobileActionsOpen) {
+      setToolbarAutoHidden(false);
+      return;
+    }
+    const id = window.setTimeout(() => setToolbarAutoHidden(true), 4000);
+    return () => window.clearTimeout(id);
+  }, [autoHideToolbar, mobileKeyboardOpen, mobileActionsOpen, toolbarAutoHidden]);
 
   const toggleFullscreen = () => {
     if (typeof document === "undefined") return;
@@ -248,17 +485,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         .catch(() => {});
     }
   };
-
-  const isTargetRunning =
-    activeTarget?.status === "running" || activeTarget?.status === "online";
-  const isDesktopTarget = Boolean(
-    activeTarget &&
-      (activeTarget.capabilities.desktop ||
-        activeTarget.capabilities.node_kind === "windows_desktop" ||
-        activeTarget.capabilities.node_kind === "mac_os_desktop" ||
-        activeTarget.capabilities.node_kind === "linux_desktop")
-  );
-  const isMacTarget = activeTarget?.capabilities.node_kind === "mac_os_desktop";
 
   // Combine current host's targets (e.g. Display 1 / Display 2) with wallEntries for easy switching
   const switchableTargets: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }> = (() => {
@@ -276,7 +502,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 
   return (
     <main
-      className="kr-stage-main"
+      className={`kr-stage-main${isLandscapeStage ? " kr-landscape-mode" : ""}${
+        cssRotated90 ? " kr-css-rotated-90" : ""
+      }`}
       style={{
         flex: 1,
         minWidth: 0,
@@ -284,6 +512,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         background: "var(--bg-stage-grad)",
         display: "flex",
         flexDirection: "column",
+        position: "relative",
       }}
     >
       {/* Desktop Top Switcher Bar (hidden on mobile immersive session via .kr-stage-desktop-topbar) */}
@@ -446,7 +675,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           const frameH = Math.max(1, streamStats.h || activeTarget.resolution[1] || 1080);
           const isStopped = activeTarget.status === "stopped" || activeTarget.status === "failed";
           const isStarting = activeTarget.status === "starting";
-          const showPreFrameCard = isStopped || !hasFirstFrame;
+          const isAutoReconnecting = Boolean(
+            reconnectStatus && (reconnectStatus.active || reconnectStatus.exhausted)
+          );
+          const showPreFrameCard = (isStopped || !hasFirstFrame) && !isAutoReconnecting;
+          const effectiveObstaclePx = mobileKeyboardOpen
+            ? Math.max(keyboardObstaclePx, keyboardInsetPx)
+            : keyboardInsetPx;
 
           return (
             <>
@@ -454,20 +689,34 @@ export function RemoteStageView(props: RemoteStageViewProps) {
               <div
                 ref={stageWrapRef}
                 className="kr-stage-viewport-wrap"
-                style={{ position: "relative" }}
+                style={{
+                  position: "relative",
+                  paddingBottom:
+                    effectiveObstaclePx > 0 && !cssRotated90
+                      ? `${effectiveObstaclePx}px`
+                      : mobileKeyboardOpen && cssRotated90 && effectiveObstaclePx > keyboardInsetPx
+                      ? `${effectiveObstaclePx - keyboardInsetPx}px`
+                      : undefined,
+                  paddingRight:
+                    keyboardInsetPx > 0 && cssRotated90 ? `${keyboardInsetPx}px` : undefined,
+                  transition: "padding 0.18s cubic-bezier(0.22, 1, 0.36, 1)",
+                }}
                 onPointerDown={(e) => {
+                  if (toolbarAutoHidden) setToolbarAutoHidden(false);
                   const targetEl = e.target as HTMLElement | null;
-                  if (targetEl?.closest("button, input, select, .kr-uu-floating-ctl")) return;
+                  if (targetEl?.closest("button, input, textarea, select, .kr-kuku-floating-ctl")) {
+                    return;
+                  }
                   onCanvasPointer("down", e);
                 }}
                 onPointerMove={(e) => {
                   const targetEl = e.target as HTMLElement | null;
-                  if (targetEl?.closest(".kr-uu-floating-ctl")) return;
+                  if (targetEl?.closest(".kr-kuku-floating-ctl")) return;
                   onCanvasPointer("move", e);
                 }}
                 onPointerUp={(e) => {
                   const targetEl = e.target as HTMLElement | null;
-                  if (targetEl?.closest(".kr-uu-floating-ctl")) return;
+                  if (targetEl?.closest(".kr-kuku-floating-ctl")) return;
                   onCanvasPointer("up", e);
                 }}
                 onPointerCancel={(e) => onCanvasPointer("up", e)}
@@ -476,17 +725,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   if (isDesktopTarget) e.preventDefault();
                 }}
               >
-                {/* Mobile Minimal Top HUD (Zoom Reset + Subtle Back/Status Pill) */}
-                <div className="kr-uu-top-hud">
+                {/* Mobile Minimal Translucent Top HUD (Back Keep-Alive + Zoom Reset + View-Only Badge) */}
+                <div className="kr-kuku-top-hud">
                   <button
                     type="button"
-                    className="kr-uu-hud-pill kr-uu-floating-ctl"
+                    className="kr-kuku-hud-pill kr-kuku-floating-ctl"
                     onClick={onBackToDevices}
                   >
                     <span style={{ fontSize: 13, lineHeight: 1 }}>‹</span>
                     <span
                       style={{
-                        maxWidth: 120,
+                        maxWidth: 118,
                         overflow: "hidden",
                         textOverflow: "ellipsis",
                         whiteSpace: "nowrap",
@@ -509,17 +758,51 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     )}
                   </button>
 
-                  {isDesktopTarget && viewport.zoom > 1.02 && onResetViewport && (
-                    <button
-                      type="button"
-                      className="kr-uu-hud-pill kr-uu-floating-ctl"
-                      onClick={onResetViewport}
-                    >
-                      <span>{Math.round(viewport.zoom * 100)}%</span>
-                      <span style={{ color: "#22d3ee" }}>↺</span>
-                    </button>
-                  )}
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    {viewOnlyMode && (
+                      <button
+                        type="button"
+                        className="kr-kuku-hud-pill kr-kuku-floating-ctl"
+                        onClick={onToggleViewOnlyMode}
+                      >
+                        <span style={{ color: "#fbbf24" }}>{t("kuku.viewOnlyHud")}</span>
+                      </button>
+                    )}
+                    {isDesktopTarget &&
+                      (viewport.zoom > 1.02 ||
+                        Math.abs(viewport.panX) > 0.02 ||
+                        Math.abs(viewport.panY) > 0.02) &&
+                      onResetViewport && (
+                      <button
+                        type="button"
+                        className="kr-kuku-hud-pill kr-kuku-floating-ctl"
+                        onClick={onResetViewport}
+                      >
+                        <span>{Math.round(viewport.zoom * 100)}%</span>
+                        <span style={{ color: "#22d3ee" }}>↺</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
+
+                {/* Landscape Left-Edge Hold Trigger Pills (`右键模式` / `Shift` / `⌘/Ctrl`, 界面样式 13) */}
+                {isDesktopTarget &&
+                  hasFirstFrame &&
+                  !isStopped &&
+                  !viewOnlyMode &&
+                  isLandscapeStage &&
+                  edgeShortcutsVisible &&
+                  onRightClickModeHold &&
+                  onModifierHold && (
+                    <LandscapeEdgeTriggers
+                      t={t}
+                      visible={true}
+                      isMacTarget={isMacTarget}
+                      rightClickModeHeld={rightClickModeHeld}
+                      onRightClickModeHold={onRightClickModeHold}
+                      onModifierHold={onModifierHold}
+                    />
+                  )}
 
                 <div
                   ref={stageBoxRef}
@@ -538,10 +821,19 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       position: "relative",
                       transformOrigin: "center center",
                       transform:
-                        isDesktopTarget && viewport.zoom > 1.005
+                        isDesktopTarget &&
+                        (viewport.zoom > 1.005 ||
+                          Math.abs(viewport.panX) > 0.005 ||
+                          Math.abs(viewport.panY) > 0.005)
                           ? `scale(${viewport.zoom}) translate3d(${viewport.panX * 100}%, ${viewport.panY * 100}%, 0)`
                           : undefined,
-                      willChange: isDesktopTarget && viewport.zoom > 1.005 ? "transform" : undefined,
+                      willChange:
+                        isDesktopTarget &&
+                        (viewport.zoom > 1.005 ||
+                          Math.abs(viewport.panX) > 0.005 ||
+                          Math.abs(viewport.panY) > 0.005)
+                          ? "transform"
+                          : undefined,
                     }}
                   >
                     <canvas
@@ -577,13 +869,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             <div
                               style={{
                                 position: "absolute",
-                                left: -12,
-                                top: -12,
-                                width: 24,
-                                height: 24,
+                                left: -9,
+                                top: -9,
+                                width: 18,
+                                height: 18,
                                 borderRadius: 999,
-                                border: "2px solid #3b82f6",
-                                background: "rgba(59, 130, 246, 0.24)",
+                                border: "1.8px solid #38bdf8",
+                                background: "rgba(56, 189, 248, 0.24)",
                               }}
                             />
                           )}
@@ -639,7 +931,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       {isStopped && activeTarget.capabilities.android?.supports_vm_lifecycle && (
                         <button
                           type="button"
-                          className="kr-btn primary kr-uu-floating-ctl"
+                          className="kr-btn primary kr-kuku-floating-ctl"
                           onClick={() => onStartTarget(activeHost.host_id, activeTarget.id)}
                         >
                           {t("stage.startNowBtn")}
@@ -649,7 +941,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       {!isStopped && streamStale && (
                         <button
                           type="button"
-                          className="kr-btn primary kr-uu-floating-ctl"
+                          className="kr-btn primary kr-kuku-floating-ctl"
                           onClick={() => {
                             setStreamStale(false);
                             onReconnect();
@@ -661,9 +953,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     </div>
                   )}
 
-                  {!showPreFrameCard && streamStale && (
+                  {!showPreFrameCard && streamStale && !isAutoReconnecting && (
                     <div
-                      className="kr-uu-floating-ctl"
+                      className="kr-kuku-floating-ctl"
                       style={{
                         position: "absolute",
                         top: 40,
@@ -671,7 +963,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         transform: "translateX(-50%)",
                         padding: "5px 12px",
                         borderRadius: 999,
-                        background: "rgba(9, 13, 22, 0.9)",
+                        background: "rgba(9, 13, 22, 0.78)",
+                        backdropFilter: "blur(12px)",
                         border: "1px solid var(--border-strong)",
                         color: "#f59e0b",
                         fontSize: 11.5,
@@ -694,6 +987,108 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       >
                         {t("stage.reconnectBtn")}
                       </button>
+                    </div>
+                  )}
+
+                  {isAutoReconnecting && reconnectStatus && (
+                    <div
+                      className="kr-kuku-floating-ctl"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      style={{
+                        position: "absolute",
+                        inset: 0,
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        zIndex: 28,
+                        background: hasFirstFrame ? "rgba(0, 0, 0, 0.42)" : "rgba(0, 0, 0, 0.72)",
+                      }}
+                    >
+                      <div
+                        style={{
+                          minWidth: 196,
+                          maxWidth: 280,
+                          padding: reconnectStatus.active ? "20px 26px" : "18px 22px",
+                          borderRadius: 14,
+                          background: "rgba(13, 18, 28, 0.94)",
+                          backdropFilter: "blur(16px)",
+                          WebkitBackdropFilter: "blur(16px)",
+                          border: "1px solid rgba(255, 255, 255, 0.12)",
+                          boxShadow: "0 16px 40px rgba(0, 0, 0, 0.65)",
+                          display: "flex",
+                          flexDirection: "column",
+                          alignItems: "center",
+                          gap: 12,
+                          textAlign: "center",
+                          color: "#f8fafc",
+                        }}
+                      >
+                        {reconnectStatus.active ? (
+                          <>
+                            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                              <circle
+                                cx="12"
+                                cy="12"
+                                r="9"
+                                stroke="rgba(255, 255, 255, 0.16)"
+                                strokeWidth="2.4"
+                              />
+                              <path
+                                d="M21 12a9 9 0 0 0-9-9"
+                                stroke="#ffffff"
+                                strokeWidth="2.4"
+                                strokeLinecap="round"
+                              >
+                                <animateTransform
+                                  attributeName="transform"
+                                  type="rotate"
+                                  from="0 12 12"
+                                  to="360 12 12"
+                                  dur="0.85s"
+                                  repeatCount="indefinite"
+                                />
+                              </path>
+                            </svg>
+                            <div
+                              style={{
+                                fontSize: 14,
+                                fontWeight: 600,
+                                letterSpacing: "0.01em",
+                                fontVariantNumeric: "tabular-nums",
+                              }}
+                            >
+                              {t("kuku.reconnectingAttempt", {
+                                current: reconnectStatus.attempt,
+                                max: reconnectStatus.maxAttempts,
+                              })}
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div style={{ fontSize: 13.5, fontWeight: 600, lineHeight: 1.45 }}>
+                              {t("kuku.reconnectExhaustedTitle")}
+                            </div>
+                            <div style={{ display: "flex", gap: 8, width: "100%", justifyContent: "center" }}>
+                              <button
+                                type="button"
+                                className="kr-btn primary"
+                                style={{ height: 32, minHeight: 32, fontSize: 12, padding: "0 12px" }}
+                                onClick={() => onRetryReconnectNow?.()}
+                              >
+                                {t("kuku.reconnectRetryBtn")}
+                              </button>
+                              <button
+                                type="button"
+                                className="kr-btn"
+                                style={{ height: 32, minHeight: 32, fontSize: 12, padding: "0 12px" }}
+                                onClick={onBackToDevices}
+                              >
+                                {t("kuku.reconnectExitBtn")}
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
                     </div>
                   )}
 
@@ -721,8 +1116,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               transform: "translate(-50%, -50%)",
                               padding: "3px 7px",
                               borderRadius: 999,
-                              background: "rgba(37, 99, 235, 0.3)",
-                              border: "1px solid rgba(96, 165, 250, 0.75)",
+                              background: "rgba(99, 102, 241, 0.32)",
+                              border: "1px solid rgba(103, 232, 249, 0.72)",
                               color: "#eff6ff",
                               fontSize: 10.5,
                               fontWeight: 700,
@@ -736,174 +1131,273 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   )}
                 </div>
 
-                {/* UU-Remote Translucent Floating Mouse Buttons & Vertical Wheel Strip (Mobile Desktop Mode) */}
+                {/* KuKu-Remote Translucent Floating Mouse Buttons & Vertical Wheel Strip */}
                 {isDesktopTarget &&
                   hasFirstFrame &&
                   !isStopped &&
+                  !viewOnlyMode &&
                   floatingMouseVisible &&
-                  !mobileKeyboardOpen && (
-                    <div className="kr-uu-floating-layer">
-                      {/* Right-Edge Middle Mouse Button + Vertical Touch Scroll Strip */}
-                      <div
-                        style={{
-                          position: "absolute",
-                          right: 12,
-                          bottom: 84,
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 10,
-                        }}
-                      >
-                        <button
-                          type="button"
-                          aria-label="Middle Click"
-                          className={`kr-uu-mouse-circle kr-uu-floating-ctl ${midBtnHeld ? "pressed" : ""}`}
-                          style={{ width: 44, height: 44 }}
-                          onPointerDown={(e) => {
-                            e.stopPropagation();
-                            e.currentTarget.setPointerCapture?.(e.pointerId);
-                            setMidBtnHeld(true);
-                            onFloatingMouseButton?.(0x04, true);
-                          }}
-                          onPointerUp={(e) => {
-                            e.stopPropagation();
-                            setMidBtnHeld(false);
-                            onFloatingMouseButton?.(0x04, false);
-                          }}
-                          onPointerCancel={(e) => {
-                            e.stopPropagation();
-                            setMidBtnHeld(false);
-                            onFloatingMouseButton?.(0x04, false);
-                          }}
-                        >
-                          <UuMouseIcon highlight="middle" />
-                        </button>
+                  !mobileKeyboardOpen && (() => {
+                    const orientKey = isLandscapeStage ? "landscape" : "portrait";
+                    const curPos = mouseBtnLayout[orientKey];
 
+                    const handleMouseBtnDown = (
+                      which: "left" | "right",
+                      mask: number,
+                      e: ReactPointerEvent<HTMLButtonElement>
+                    ) => {
+                      e.stopPropagation();
+                      e.currentTarget.setPointerCapture?.(e.pointerId);
+                      const pt = curPos[which];
+                      mouseBtnGestureRef.current = {
+                        which,
+                        pointerId: e.pointerId,
+                        downAt: performance.now(),
+                        startClientX: e.clientX,
+                        startClientY: e.clientY,
+                        startXPct: pt.xPct,
+                        startYPct: pt.yPct,
+                        repositioning: false,
+                      };
+                      if (which === "left") setLeftBtnHeld(true);
+                      else setRightBtnHeld(true);
+                      navigator.vibrate?.(8);
+                      onFloatingMouseButton?.(mask, true);
+                    };
+
+                    const handleMouseBtnMove = (
+                      which: "left" | "right",
+                      mask: number,
+                      e: ReactPointerEvent<HTMLButtonElement>
+                    ) => {
+                      e.stopPropagation();
+                      const g = mouseBtnGestureRef.current;
+                      if (g.which !== which || g.pointerId !== e.pointerId) return;
+                      const rawDx = e.clientX - g.startClientX;
+                      const rawDy = e.clientY - g.startClientY;
+                      const dist = Math.hypot(rawDx, rawDy);
+                      if (!g.repositioning) {
+                        // Hold >= 260ms + drag the button > 10px enters free reposition mode!
+                        // Holding still keeps normal mouse-button-down for trackpad window drag.
+                        if (performance.now() - g.downAt >= 260 && dist >= 10) {
+                          g.repositioning = true;
+                          setDraggingMouseBtn(which);
+                          if (which === "left") setLeftBtnHeld(false);
+                          else setRightBtnHeld(false);
+                          onFloatingMouseButton?.(mask, false);
+                          navigator.vibrate?.(20);
+                        } else {
+                          return;
+                        }
+                      }
+                      const layerEl = floatingLayerRef.current;
+                      if (!layerEl) return;
+                      const rect = layerEl.getBoundingClientRect();
+                      const spanW = Math.max(1, cssRotated90 ? rect.height : rect.width);
+                      const spanH = Math.max(1, cssRotated90 ? rect.width : rect.height);
+                      const effDx = cssRotated90 ? rawDy : rawDx;
+                      const effDy = cssRotated90 ? -rawDx : rawDy;
+                      const maxYPct = isLandscapeStage ? 88 : 85;
+                      const maxXPct = isLandscapeStage ? 88 : 92;
+                      const nextXPct = Math.min(
+                        maxXPct,
+                        Math.max(8, g.startXPct + (effDx / spanW) * 100)
+                      );
+                      const nextYPct = Math.min(
+                        maxYPct,
+                        Math.max(10, g.startYPct + (effDy / spanH) * 100)
+                      );
+                      setMouseBtnLayout((prev) => {
+                        const updated: SavedMouseBtnLayout = {
+                          ...prev,
+                          [orientKey]: {
+                            ...prev[orientKey],
+                            [which]: {
+                              xPct: Math.round(nextXPct * 10) / 10,
+                              yPct: Math.round(nextYPct * 10) / 10,
+                            },
+                          },
+                        };
+                        saveMouseBtnLayout(updated);
+                        return updated;
+                      });
+                    };
+
+                    const handleMouseBtnUp = (
+                      which: "left" | "right",
+                      mask: number,
+                      e: ReactPointerEvent<HTMLButtonElement>
+                    ) => {
+                      e.stopPropagation();
+                      const g = mouseBtnGestureRef.current;
+                      const wasRepositioning = g.which === which && g.repositioning;
+                      if (g.which === which) {
+                        g.which = null;
+                        g.repositioning = false;
+                      }
+                      setDraggingMouseBtn(null);
+                      if (which === "left") setLeftBtnHeld(false);
+                      else setRightBtnHeld(false);
+                      if (!wasRepositioning) {
+                        onFloatingMouseButton?.(mask, false);
+                      }
+                    };
+
+                    return (
+                      <div ref={floatingLayerRef} className="kr-kuku-floating-layer">
                         <div
-                          role="slider"
-                          aria-label="Scroll Wheel"
-                          aria-valuenow={wheelThumbOffsetPx}
-                          className="kr-uu-wheel-strip kr-uu-floating-ctl"
-                          onPointerDown={(e) => {
-                            e.stopPropagation();
-                            e.currentTarget.setPointerCapture?.(e.pointerId);
-                            wheelDragRef.current = {
-                              active: true,
-                              lastY: e.clientY,
-                              startY: e.clientY,
-                            };
-                          }}
-                          onPointerMove={(e) => {
-                            e.stopPropagation();
-                            if (!wheelDragRef.current.active) return;
-                            const dy = e.clientY - wheelDragRef.current.lastY;
-                            wheelDragRef.current.lastY = e.clientY;
-                            const offset = Math.max(
-                              -30,
-                              Math.min(30, e.clientY - wheelDragRef.current.startY)
-                            );
-                            setWheelThumbOffsetPx(offset);
-                            if (Math.abs(dy) >= 0.5) {
-                              onFloatingWheelDelta?.(-dy * 2.4);
-                            }
-                          }}
-                          onPointerUp={(e) => {
-                            e.stopPropagation();
-                            wheelDragRef.current.active = false;
-                            setWheelThumbOffsetPx(0);
-                          }}
-                          onPointerCancel={(e) => {
-                            e.stopPropagation();
-                            wheelDragRef.current.active = false;
-                            setWheelThumbOffsetPx(0);
+                          style={{
+                            position: "absolute",
+                            right: isLandscapeStage ? 68 : 12,
+                            bottom: isLandscapeStage ? 22 : 148,
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 10,
                           }}
                         >
-                          <div
-                            className="kr-uu-wheel-thumb"
-                            style={{ transform: `translateY(${wheelThumbOffsetPx}px)` }}
+                          <button
+                            type="button"
+                            aria-label="Middle Click"
+                            className={`kr-kuku-mouse-circle kr-kuku-floating-ctl ${midBtnHeld ? "pressed" : ""}`}
+                            style={{ width: 42, height: 42, background: "rgba(24, 26, 34, 0.36)" }}
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              e.currentTarget.setPointerCapture?.(e.pointerId);
+                              setMidBtnHeld(true);
+                              onFloatingMouseButton?.(0x04, true);
+                            }}
+                            onPointerUp={(e) => {
+                              e.stopPropagation();
+                              setMidBtnHeld(false);
+                              onFloatingMouseButton?.(0x04, false);
+                            }}
+                            onPointerCancel={(e) => {
+                              e.stopPropagation();
+                              setMidBtnHeld(false);
+                              onFloatingMouseButton?.(0x04, false);
+                            }}
                           >
-                            <svg width="10" height="7" viewBox="0 0 10 7" fill="currentColor">
-                              <path d="M5 0L9.5 6.5H0.5L5 0Z" />
-                            </svg>
+                            <KukuMouseIcon highlight="middle" />
+                          </button>
+
+                          <div
+                            role="slider"
+                            aria-label="Scroll Wheel"
+                            aria-valuenow={wheelThumbOffsetPx}
+                            className="kr-kuku-wheel-strip kr-kuku-floating-ctl"
+                            style={{ background: "rgba(22, 24, 32, 0.36)" }}
+                            onPointerDown={(e) => {
+                              e.stopPropagation();
+                              e.currentTarget.setPointerCapture?.(e.pointerId);
+                              const coord = cssRotated90 ? -e.clientX : e.clientY;
+                              wheelDragRef.current = {
+                                active: true,
+                                lastY: coord,
+                                startY: coord,
+                              };
+                            }}
+                            onPointerMove={(e) => {
+                              e.stopPropagation();
+                              if (!wheelDragRef.current.active) return;
+                              const coord = cssRotated90 ? -e.clientX : e.clientY;
+                              const dy = coord - wheelDragRef.current.lastY;
+                              wheelDragRef.current.lastY = coord;
+                              const offset = Math.max(
+                                -28,
+                                Math.min(28, coord - wheelDragRef.current.startY)
+                              );
+                              setWheelThumbOffsetPx(offset);
+                              if (Math.abs(dy) >= 0.5) {
+                                onFloatingWheelDelta?.(-dy * 2.4);
+                              }
+                            }}
+                            onPointerUp={(e) => {
+                              e.stopPropagation();
+                              wheelDragRef.current.active = false;
+                              setWheelThumbOffsetPx(0);
+                            }}
+                            onPointerCancel={(e) => {
+                              e.stopPropagation();
+                              wheelDragRef.current.active = false;
+                              setWheelThumbOffsetPx(0);
+                            }}
+                          >
                             <div
-                              style={{
-                                width: 6,
-                                height: 6,
-                                borderRadius: 999,
-                                background: "#2563eb",
-                              }}
-                            />
-                            <svg width="10" height="7" viewBox="0 0 10 7" fill="currentColor">
-                              <path d="M5 7L0.5 0.5H9.5L5 7Z" />
-                            </svg>
+                              className="kr-kuku-wheel-thumb"
+                              style={{ transform: `translateY(${wheelThumbOffsetPx}px)` }}
+                            >
+                              <svg width="10" height="7" viewBox="0 0 10 7" fill="currentColor">
+                                <path d="M5 0L9.5 6.5H0.5L5 0Z" />
+                              </svg>
+                              <div
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 999,
+                                  background: "#6366f1",
+                                }}
+                              />
+                              <svg width="10" height="7" viewBox="0 0 10 7" fill="currentColor">
+                                <path d="M5 7L0.5 0.5H9.5L5 7Z" />
+                              </svg>
+                            </div>
                           </div>
                         </div>
-                      </div>
 
-                      {/* Bottom-Center Left Mouse (hold-to-drag!) + Right Mouse Pair */}
-                      <div
-                        style={{
-                          position: "absolute",
-                          left: "50%",
-                          bottom: 16,
-                          transform: "translateX(-50%)",
-                          display: "flex",
-                          alignItems: "center",
-                          gap: 22,
-                        }}
-                      >
+                        {/* Draggable & Globally Persisted Left Mouse Button (long-press + drag to move) */}
                         <button
                           type="button"
-                          aria-label="Left Click / Hold to Drag"
-                          className={`kr-uu-mouse-circle kr-uu-floating-ctl ${leftBtnHeld ? "pressed" : ""}`}
-                          onPointerDown={(e) => {
-                            e.stopPropagation();
-                            e.currentTarget.setPointerCapture?.(e.pointerId);
-                            setLeftBtnHeld(true);
-                            navigator.vibrate?.(8);
-                            onFloatingMouseButton?.(0x01, true);
+                          aria-label="Left Click / Hold to Drag / Long-Press Move"
+                          className={`kr-kuku-mouse-circle kr-kuku-floating-ctl ${
+                            leftBtnHeld ? "pressed" : ""
+                          } ${draggingMouseBtn === "left" ? "dragging-pos" : ""}`}
+                          style={{
+                            position: "absolute",
+                            left: `${curPos.left.xPct}%`,
+                            top: `${curPos.left.yPct}%`,
+                            transform: leftBtnHeld
+                              ? "translate(-50%, -50%) scale(0.93)"
+                              : draggingMouseBtn === "left"
+                              ? "translate(-50%, -50%) scale(1.08)"
+                              : "translate(-50%, -50%)",
+                            background: "rgba(24, 26, 34, 0.36)",
                           }}
-                          onPointerUp={(e) => {
-                            e.stopPropagation();
-                            setLeftBtnHeld(false);
-                            onFloatingMouseButton?.(0x01, false);
-                          }}
-                          onPointerCancel={(e) => {
-                            e.stopPropagation();
-                            setLeftBtnHeld(false);
-                            onFloatingMouseButton?.(0x01, false);
-                          }}
+                          onPointerDown={(e) => handleMouseBtnDown("left", 0x01, e)}
+                          onPointerMove={(e) => handleMouseBtnMove("left", 0x01, e)}
+                          onPointerUp={(e) => handleMouseBtnUp("left", 0x01, e)}
+                          onPointerCancel={(e) => handleMouseBtnUp("left", 0x01, e)}
                         >
-                          <UuMouseIcon highlight="left" />
+                          <KukuMouseIcon highlight="left" />
                         </button>
 
+                        {/* Draggable & Globally Persisted Right Mouse Button (long-press + drag to move) */}
                         <button
                           type="button"
-                          aria-label="Right Click"
-                          className={`kr-uu-mouse-circle kr-uu-floating-ctl ${rightBtnHeld ? "pressed" : ""}`}
-                          onPointerDown={(e) => {
-                            e.stopPropagation();
-                            e.currentTarget.setPointerCapture?.(e.pointerId);
-                            setRightBtnHeld(true);
-                            navigator.vibrate?.(10);
-                            onFloatingMouseButton?.(0x02, true);
+                          aria-label="Right Click / Long-Press Move"
+                          className={`kr-kuku-mouse-circle kr-kuku-floating-ctl ${
+                            rightBtnHeld ? "pressed" : ""
+                          } ${draggingMouseBtn === "right" ? "dragging-pos" : ""}`}
+                          style={{
+                            position: "absolute",
+                            left: `${curPos.right.xPct}%`,
+                            top: `${curPos.right.yPct}%`,
+                            transform: rightBtnHeld
+                              ? "translate(-50%, -50%) scale(0.93)"
+                              : draggingMouseBtn === "right"
+                              ? "translate(-50%, -50%) scale(1.08)"
+                              : "translate(-50%, -50%)",
+                            background: "rgba(24, 26, 34, 0.36)",
                           }}
-                          onPointerUp={(e) => {
-                            e.stopPropagation();
-                            setRightBtnHeld(false);
-                            onFloatingMouseButton?.(0x02, false);
-                          }}
-                          onPointerCancel={(e) => {
-                            e.stopPropagation();
-                            setRightBtnHeld(false);
-                            onFloatingMouseButton?.(0x02, false);
-                          }}
+                          onPointerDown={(e) => handleMouseBtnDown("right", 0x02, e)}
+                          onPointerMove={(e) => handleMouseBtnMove("right", 0x02, e)}
+                          onPointerUp={(e) => handleMouseBtnUp("right", 0x02, e)}
+                          onPointerCancel={(e) => handleMouseBtnUp("right", 0x02, e)}
                         >
-                          <UuMouseIcon highlight="right" />
+                          <KukuMouseIcon highlight="right" />
                         </button>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                 {/* Desktop Collapsed Toolbar Restore Pill (desktop only) */}
                 {isDesktopTarget && toolbarCollapsed && (
@@ -928,519 +1422,207 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 )}
               </div>
 
-              {/* Mobile Floating Soft Keyboard & Special Key Strip (positioned cleanly above OS IME) */}
-              {mobileKeyboardOpen && (
+              {/* Translucent KuKu Direct IME + 2-Page Swipable PC Keyboard Dock (图 1–图 3) */}
+              <MobileKeyboardDock
+                t={t}
+                open={mobileKeyboardOpen}
+                isMacTarget={isMacTarget}
+                cssRotated90={cssRotated90}
+                keyboardInsetPx={keyboardInsetPx}
+                stickyModifiers={stickyModifiers}
+                onSetModifiers={(mask) => onSetStickyModifiers?.(mask)}
+                onTapHidKey={(usage, mods) => onTapVirtualHidKey?.(usage, mods)}
+                onDirectText={(txt) => onDirectText?.(txt)}
+                onObstaclePxChange={setKeyboardObstaclePx}
+                onClose={() => {
+                  setMobileKeyboardOpen(false);
+                  setKeyboardObstaclePx(0);
+                }}
+              />
+
+              {/* KuKu-Remote Frosted-Glass 4-Slot Bar (Bottom in Portrait, Right Rail in Landscape!) */}
+              {!mobileKeyboardOpen && (
                 <div
-                  className="kr-show-mobile"
-                  style={{
-                    flexDirection: "column",
-                    gap: 8,
-                    padding: `8px 10px ${keyboardInsetPx > 0 ? keyboardInsetPx + 6 : 8}px`,
-                    background: "#121318",
-                    borderTop: "1px solid rgba(255,255,255,0.12)",
-                    zIndex: 25,
-                  }}
+                  className={`kr-kuku-bottom-bar kr-kuku-floating-ctl ${
+                    toolbarAutoHidden ? "auto-hidden" : ""
+                  }`}
                 >
-                  <div
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      gap: 6,
-                      overflowX: "auto",
-                      paddingBottom: 2,
-                      scrollbarWidth: "none",
+                  {isDesktopTarget ? (
+                    <>
+                      <button
+                        type="button"
+                        className="kr-kuku-bar-btn"
+                        onClick={() => onSendKeyCombo?.("mission_control")}
+                      >
+                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <rect x="3" y="4" width="8" height="7" rx="1.5" />
+                          <rect x="13" y="4" width="8" height="7" rx="1.5" />
+                          <rect x="3" y="13" width="8" height="7" rx="1.5" />
+                          <rect x="13" y="13" width="8" height="7" rx="1.5" />
+                        </svg>
+                        <span>{t("stage.mobileShowWindows")}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="kr-kuku-bar-btn"
+                        onClick={() => onSendKeyCombo?.("show_desktop")}
+                      >
+                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <rect x="3" y="4" width="18" height="14" rx="2" />
+                          <line x1="8" y1="21" x2="16" y2="21" />
+                          <line x1="12" y1="18" x2="12" y2="21" />
+                        </svg>
+                        <span>{t("stage.mobileShowDesktop")}</span>
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="kr-kuku-bar-btn"
+                        onClick={() => onSendNav("back")}
+                      >
+                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                          <polyline points="15 18 9 12 15 6" />
+                        </svg>
+                        <span>{t("stage.navBack")}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        className="kr-kuku-bar-btn"
+                        onClick={() => onSendNav("home")}
+                      >
+                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <circle cx="12" cy="12" r="8" />
+                        </svg>
+                        <span>{t("stage.navHome")}</span>
+                      </button>
+                    </>
+                  )}
+
+                  <button
+                    type="button"
+                    className={`kr-kuku-bar-btn ${mobileKeyboardOpen ? "active" : ""}`}
+                    onClick={() => {
+                      setMobileActionsOpen(false);
+                      setMobileKeyboardOpen((v) => !v);
                     }}
                   >
-                    {onToggleStickyModifier &&
-                      isDesktopTarget &&
-                      [
-                        { bit: 0x01, label: "Ctrl" },
-                        { bit: 0x08, label: isMacTarget ? "Cmd" : "Win" },
-                        { bit: 0x04, label: isMacTarget ? "Opt" : "Alt" },
-                        { bit: 0x02, label: "Shift" },
-                      ].map((m) => (
-                        <button
-                          key={m.bit}
-                          type="button"
-                          className={`kr-btn ${(stickyModifiers & m.bit) !== 0 ? "primary" : ""}`}
-                          style={{ height: 30, minHeight: 30, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
-                          onClick={() => onToggleStickyModifier(m.bit)}
-                        >
-                          {m.label}
-                        </button>
-                      ))}
-                    {onTapVirtualHidKey &&
-                      [
-                        { u: 0x29, l: "Esc" },
-                        { u: 0x2b, l: "Tab" },
-                        { u: 0x2a, l: "⌫" },
-                        { u: 0x28, l: "↵" },
-                        { u: 0x50, l: "←" },
-                        { u: 0x52, l: "↑" },
-                        { u: 0x51, l: "↓" },
-                        { u: 0x4f, l: "→" },
-                      ].map((k) => (
-                        <button
-                          key={k.u}
-                          type="button"
-                          className="kr-btn"
-                          style={{ height: 30, minHeight: 30, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
-                          onClick={() => onTapVirtualHidKey(k.u)}
-                        >
-                          {k.l}
-                        </button>
-                      ))}
-                    {onSendKeyCombo && isDesktopTarget && (
-                      <>
-                        <button
-                          type="button"
-                          className="kr-btn"
-                          style={{ height: 30, minHeight: 30, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
-                          onClick={() => onSendKeyCombo(isMacTarget ? "cmd_c" : "ctrl_c")}
-                        >
-                          {t("stage.mobileCopyBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          className="kr-btn"
-                          style={{ height: 30, minHeight: 30, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
-                          onClick={() => onSendKeyCombo(isMacTarget ? "cmd_v" : "ctrl_v")}
-                        >
-                          {t("stage.mobilePasteBtn")}
-                        </button>
-                      </>
-                    )}
-                  </div>
+                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="2" y="5" width="20" height="14" rx="2" />
+                      <line x1="6" y1="9" x2="6.01" y2="9" />
+                      <line x1="10" y1="9" x2="10.01" y2="9" />
+                      <line x1="14" y1="9" x2="14.01" y2="9" />
+                      <line x1="18" y1="9" x2="18.01" y2="9" />
+                      <line x1="8" y1="15" x2="16" y2="15" />
+                    </svg>
+                    <span>{t("stage.mobileKeyboard")}</span>
+                  </button>
 
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <input
-                      ref={mobileInputRef}
-                      className="kr-input"
-                      style={{ flex: 1, minWidth: 0, height: 38, fontSize: 14 }}
-                      value={quickTextInput}
-                      onChange={(e) => setQuickTextInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          if (quickTextInput) {
-                            onSendText();
-                          } else {
-                            onTapVirtualHidKey?.(0x28);
-                          }
-                        } else if (e.key === "Backspace" && !quickTextInput) {
-                          e.preventDefault();
-                          onTapVirtualHidKey?.(0x2a);
-                        }
-                      }}
-                      placeholder={t("stage.textInputPlaceholder")}
-                    />
-                    <button
-                      type="button"
-                      className="kr-btn primary"
-                      style={{ height: 38, minHeight: 38, padding: "0 14px", flexShrink: 0 }}
-                      onClick={() => {
-                        if (quickTextInput) {
-                          onSendText();
-                        } else {
-                          onTapVirtualHidKey?.(0x28);
-                        }
-                      }}
-                    >
-                      {t("stage.sendTextBtn")}
-                    </button>
-                    <button
-                      type="button"
-                      className="kr-btn"
-                      style={{ height: 38, minHeight: 38, padding: "0 10px", flexShrink: 0 }}
-                      onClick={() => setMobileKeyboardOpen(false)}
-                    >
-                      ✕
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {/* UU-Remote 4-Slot Mobile Bottom Bar */}
-              <div className="kr-uu-bottom-bar">
-                {isDesktopTarget ? (
-                  <>
-                    <button
-                      type="button"
-                      className="kr-uu-bar-btn"
-                      onClick={() => onSendKeyCombo?.("mission_control")}
-                    >
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                        <rect x="3" y="4" width="8" height="7" rx="1.5" />
-                        <rect x="13" y="4" width="8" height="7" rx="1.5" />
-                        <rect x="3" y="13" width="8" height="7" rx="1.5" />
-                        <rect x="13" y="13" width="8" height="7" rx="1.5" />
-                      </svg>
-                      <span>{t("stage.mobileShowWindows")}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="kr-uu-bar-btn"
-                      onClick={() => onSendKeyCombo?.("show_desktop")}
-                    >
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                        <rect x="3" y="4" width="18" height="14" rx="2" />
-                        <line x1="8" y1="21" x2="16" y2="21" />
-                        <line x1="12" y1="18" x2="12" y2="21" />
-                      </svg>
-                      <span>{t("stage.mobileShowDesktop")}</span>
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="kr-uu-bar-btn"
-                      onClick={() => onSendNav("back")}
-                    >
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                        <polyline points="15 18 9 12 15 6" />
-                      </svg>
-                      <span>{t("stage.navBack")}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="kr-uu-bar-btn"
-                      onClick={() => onSendNav("home")}
-                    >
-                      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                        <circle cx="12" cy="12" r="8" />
-                      </svg>
-                      <span>{t("stage.navHome")}</span>
-                    </button>
-                  </>
-                )}
-
-                <button
-                  type="button"
-                  className={`kr-uu-bar-btn ${mobileKeyboardOpen ? "active" : ""}`}
-                  onClick={() => setMobileKeyboardOpen((v) => !v)}
-                >
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                    <rect x="2" y="5" width="20" height="14" rx="2" />
-                    <line x1="6" y1="9" x2="6.01" y2="9" />
-                    <line x1="10" y1="9" x2="10.01" y2="9" />
-                    <line x1="14" y1="9" x2="14.01" y2="9" />
-                    <line x1="18" y1="9" x2="18.01" y2="9" />
-                    <line x1="8" y1="15" x2="16" y2="15" />
-                  </svg>
-                  <span>{t("stage.mobileKeyboard")}</span>
-                </button>
-
-                <button
-                  type="button"
-                  className={`kr-uu-bar-btn ${mobileActionsOpen ? "active" : ""}`}
-                  onClick={() => setMobileActionsOpen(true)}
-                >
-                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                    <rect x="3" y="5" width="18" height="5" rx="2.5" />
-                    <circle cx="8" cy="7.5" r="1" fill="currentColor" />
-                    <rect x="3" y="14" width="18" height="5" rx="2.5" />
-                    <circle cx="16" cy="16.5" r="1" fill="currentColor" />
-                  </svg>
-                  <span>{t("stage.mobileActions")}</span>
-                </button>
-              </div>
-
-              {/* UU-Remote Mobile Actions Bottom Sheet */}
-              {mobileActionsOpen && (
-                <div
-                  className="kr-uu-sheet-backdrop"
-                  onClick={() => setMobileActionsOpen(false)}
-                >
-                  <div
-                    className="kr-uu-sheet"
-                    onClick={(e) => e.stopPropagation()}
+                  <button
+                    type="button"
+                    className={`kr-kuku-bar-btn ${mobileActionsOpen ? "active" : ""}`}
+                    onClick={() => {
+                      setMobileKeyboardOpen(false);
+                      setMobileActionsOpen(true);
+                    }}
                   >
-                    <div
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: 10,
-                      }}
-                    >
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 15, fontWeight: 700, color: "#fff" }}>
-                          {activeTarget.name} · {activeHost.host_name}
-                        </div>
-                        <div style={{ fontSize: 11.5, color: "#a1a1aa", marginTop: 2 }}>
-                          {frameW}×{frameH} · {streamStats.fps > 0 ? `${streamStats.fps} FPS` : "60Hz"} ·{" "}
-                          {activeHost.transport_kind === "direct_p2p"
-                            ? t("stage.transportDirect")
-                            : t("stage.transportRelay")}
-                        </div>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                        <button
-                          type="button"
-                          className="kr-btn danger"
-                          style={{ height: 34, minHeight: 34, padding: "0 12px" }}
-                          onClick={() => {
-                            setMobileActionsOpen(false);
-                            onBackToDevices();
-                          }}
-                        >
-                          {t("stage.mobileExitSession")}
-                        </button>
-                        <button
-                          type="button"
-                          className="kr-btn"
-                          style={{ height: 34, minHeight: 34, padding: "0 12px" }}
-                          onClick={() => setMobileActionsOpen(false)}
-                        >
-                          {t("stage.mobileCloseSheet")}
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Pointer & Touch Mode */}
-                    {isDesktopTarget && (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                        <div style={{ fontSize: 12, fontWeight: 600, color: "#a1a1aa" }}>
-                          {t("stage.mobileTouchModeSection")}
-                        </div>
-                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                          <button
-                            type="button"
-                            className={`kr-btn ${desktopTouchMode === "trackpad" ? "primary" : ""}`}
-                            onClick={() => onChangeDesktopTouchMode?.("trackpad")}
-                          >
-                            {t("stage.touchModeTrackpad")}
-                          </button>
-                          <button
-                            type="button"
-                            className={`kr-btn ${desktopTouchMode === "touch" ? "primary" : ""}`}
-                            onClick={() => onChangeDesktopTouchMode?.("touch")}
-                          >
-                            {t("stage.touchModeDirect")}
-                          </button>
-                        </div>
-                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                          <button
-                            type="button"
-                            className={`kr-btn ${floatingMouseVisible ? "active" : ""}`}
-                            onClick={() => setFloatingMouseVisible((v) => !v)}
-                          >
-                            {t("stage.mobileFloatingMouseLabel")}
-                          </button>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            onClick={() => {
-                              onResetViewport?.();
-                              setMobileActionsOpen(false);
-                            }}
-                          >
-                            {t("stage.mobileResetZoomBtn")}
-                          </button>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Video Quality Presets */}
-                    {onChangeQualityPreset && (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                        <div style={{ fontSize: 12, fontWeight: 600, color: "#a1a1aa" }}>
-                          {t("stage.mobileQualitySection")}
-                        </div>
-                        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6 }}>
-                          {(["auto", "smooth", "balanced", "ultra"] as StreamQualityPreset[]).map((q) => (
-                            <button
-                              key={q}
-                              type="button"
-                              className={`kr-btn ${qualityPreset === q ? "primary" : ""}`}
-                              style={{ padding: "0 6px", fontSize: 12 }}
-                              onClick={() => onChangeQualityPreset(q)}
-                            >
-                              {q === "auto"
-                                ? t("stage.qualityAuto")
-                                : q === "smooth"
-                                ? t("stage.qualitySmooth")
-                                : q === "balanced"
-                                ? t("stage.qualityBalanced")
-                                : t("stage.qualityUltra")}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Multi-Monitor / Wall Target Switcher */}
-                    {switchableTargets.length > 1 && (
-                      <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                        <div style={{ fontSize: 12, fontWeight: 600, color: "#a1a1aa" }}>
-                          {t("stage.mobileMonitorSection")}
-                        </div>
-                        <div style={{ display: "flex", gap: 8, overflowX: "auto", paddingBottom: 2 }}>
-                          {switchableTargets.map(({ host: h, target: tg }) => {
-                            const selected =
-                              activeHost.host_id === h.host_id && activeTarget.id === tg.id;
-                            return (
-                              <button
-                                key={`${h.host_id}:${tg.id}`}
-                                type="button"
-                                className={`kr-btn ${selected ? "primary" : ""}`}
-                                style={{ flexShrink: 0 }}
-                                onClick={() => {
-                                  onSelectTarget(h, tg);
-                                  setMobileActionsOpen(false);
-                                }}
-                              >
-                                {tg.name}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Quick System Shortcuts */}
-                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <div style={{ fontSize: 12, fontWeight: 600, color: "#a1a1aa" }}>
-                        {t("stage.mobileShortcutsSection")}
-                      </div>
-                      {isDesktopTarget ? (
-                        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            onClick={() => {
-                              onSendKeyCombo?.("alt_tab");
-                              setMobileActionsOpen(false);
-                            }}
-                          >
-                            {t("stage.desktopSwitchApp")}
-                          </button>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            onClick={() => {
-                              onSendKeyCombo?.(isMacTarget ? "cmd_space" : "task_manager");
-                              setMobileActionsOpen(false);
-                            }}
-                          >
-                            {isMacTarget ? t("stage.desktopSpotlight") : t("stage.desktopTaskMgr")}
-                          </button>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            onClick={() => {
-                              onSendKeyCombo?.("lock_screen");
-                              setMobileActionsOpen(false);
-                            }}
-                          >
-                            {t("stage.desktopLockScreen")}
-                          </button>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            onClick={() => {
-                              onSendKeyCombo?.(isMacTarget ? "cmd_c" : "ctrl_c");
-                              setMobileActionsOpen(false);
-                            }}
-                          >
-                            {t("stage.mobileCopyBtn")}
-                          </button>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            onClick={() => {
-                              onSendKeyCombo?.(isMacTarget ? "cmd_v" : "ctrl_v");
-                              setMobileActionsOpen(false);
-                            }}
-                          >
-                            {t("stage.mobilePasteBtn")}
-                          </button>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            onClick={() => {
-                              onSendKeyCombo?.(isMacTarget ? "cmd_a" : "ctrl_a");
-                              setMobileActionsOpen(false);
-                            }}
-                          >
-                            {t("stage.mobileSelectAllBtn")}
-                          </button>
-                        </div>
-                      ) : (
-                        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 8 }}>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            onClick={() => onSendNav("recents")}
-                          >
-                            {t("stage.navRecents")}
-                          </button>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            onClick={() => onSendNav("vol_up")}
-                          >
-                            {t("stage.navVolUp")}
-                          </button>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            onClick={() => onSendNav("vol_down")}
-                          >
-                            {t("stage.navVolDown")}
-                          </button>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            onClick={() => onSendNav("rotate")}
-                          >
-                            {t("stage.navRotate")}
-                          </button>
-                        </div>
-                      )}
-                    </div>
-
-                    {/* Clipboard Sync */}
-                    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <div style={{ fontSize: 12, fontWeight: 600, color: "#a1a1aa" }}>
-                        {t("stage.mobileClipboardSection")}
-                      </div>
-                      <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 8 }}>
-                        <button
-                          type="button"
-                          className={`kr-btn ${autoClipboard ? "active" : ""}`}
-                          onClick={onToggleAutoClipboard}
-                        >
-                          {t("stage.autoClipBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          className="kr-btn"
-                          onClick={() => {
-                            onPushClipboard();
-                            setMobileActionsOpen(false);
-                          }}
-                        >
-                          {t("stage.pushClipBtn")}
-                        </button>
-                        <button
-                          type="button"
-                          className="kr-btn"
-                          onClick={() => {
-                            onPullClipboard();
-                            setMobileActionsOpen(false);
-                          }}
-                        >
-                          {t("stage.pullClipBtn")}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
+                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="3" y="5" width="18" height="5" rx="2.5" />
+                      <circle cx="8" cy="7.5" r="1" fill="currentColor" />
+                      <rect x="3" y="14" width="18" height="5" rx="2.5" />
+                      <circle cx="16" cy="16.5" r="1" fill="currentColor" />
+                    </svg>
+                    <span>{t("stage.mobileActions")}</span>
+                  </button>
                 </div>
               )}
+
+              {/* Complete KuKu-Remote Frosted Control Center (`操作` 图 4–图 11) */}
+              <MobileControlCenter
+                t={t}
+                open={mobileActionsOpen}
+                onClose={() => setMobileActionsOpen(false)}
+                activeHost={activeHost}
+                activeTarget={activeTarget}
+                isDesktopTarget={isDesktopTarget}
+                isMacTarget={isMacTarget}
+                switchableTargets={switchableTargets}
+                onSelectTarget={onSelectTarget}
+                streamStats={streamStats}
+                sessionTrafficBytes={sessionTrafficBytes}
+                liveRttMs={liveRttMs}
+                targetFps={targetFps}
+                onChangeTargetFps={(fps) => onChangeTargetFps?.(fps)}
+                qualityPreset={qualityPreset}
+                customBitrateMbps={customBitrateMbps}
+                onApplyStreamQuality={(preset, mbps) =>
+                  onApplyStreamQuality?.(preset, mbps) ?? onChangeQualityPreset?.(preset)
+                }
+                desktopTouchMode={desktopTouchMode}
+                onChangeDesktopTouchMode={(m) => onChangeDesktopTouchMode?.(m)}
+                floatingMouseVisible={floatingMouseVisible}
+                onToggleFloatingMouse={() => setFloatingMouseVisible((v) => !v)}
+                pointerSpeed={pointerSpeed}
+                onChangePointerSpeed={(s) => onChangePointerSpeed?.(s)}
+                autoHideCursor={autoHideCursor}
+                onToggleAutoHideCursor={() => onToggleAutoHideCursor?.()}
+                smartMacWinMap={smartMacWinMap}
+                onToggleSmartMacWinMap={() => onToggleSmartMacWinMap?.()}
+                gamepadConnected={gamepadConnected}
+                viewOnlyMode={viewOnlyMode}
+                onToggleViewOnlyMode={() => onToggleViewOnlyMode?.()}
+                landscapeRotated={isLandscapeStage}
+                onToggleRotateScreen={() => onToggleRotateScreen?.()}
+                hostMuted={hostMuted}
+                onToggleHostMuted={() => onToggleHostMuted?.()}
+                restoreSoundOnExit={restoreSoundOnExit}
+                onToggleRestoreSoundOnExit={() => onToggleRestoreSoundOnExit?.()}
+                blackoutEnabled={blackoutEnabled}
+                onToggleBlackout={() => onToggleBlackout?.()}
+                lockHostOnExit={lockHostOnExit}
+                onToggleLockHostOnExit={() => onToggleLockHostOnExit?.()}
+                autoUnlockEnabled={autoUnlockEnabled}
+                autoUnlockPassword={autoUnlockPassword}
+                onChangeAutoUnlock={(en, pwd) => onChangeAutoUnlock?.(en, pwd)}
+                onTriggerAutoUnlockNow={() => onTriggerAutoUnlockNow?.()}
+                micEnabled={micEnabled}
+                onToggleMic={() => setMicEnabled((v) => !v)}
+                showMicInQuickBar={showMicInQuickBar}
+                onToggleShowMicInQuickBar={() => setShowMicInQuickBar((v) => !v)}
+                autoHideToolbar={autoHideToolbar}
+                onToggleAutoHideToolbar={() => setAutoHideToolbar((v) => !v)}
+                edgeShortcutsVisible={edgeShortcutsVisible}
+                onToggleEdgeShortcuts={() => setEdgeShortcutsVisible((v) => !v)}
+                forceSafeRelay={forceSafeRelay}
+                onToggleForceSafeRelay={() => onToggleForceSafeRelay?.()}
+                presets={presets}
+                activeKeymap={activeKeymap}
+                onToggleKeymapMaster={() => onToggleKeymapMaster?.()}
+                onSelectPreset={(p) => onSelectPreset?.(p)}
+                autoClipboard={autoClipboard}
+                onToggleAutoClipboard={onToggleAutoClipboard}
+                onPushClipboard={onPushClipboard}
+                onPullClipboard={onPullClipboard}
+                onSendKeyCombo={onSendKeyCombo}
+                onSendNav={onSendNav}
+                onResetViewport={onResetViewport}
+                onToggleFullscreen={toggleFullscreen}
+                onEnterMiniWindow={() => onEnterMiniWindow?.()}
+                onOpenFileTransfer={() => onOpenFileTransfer?.()}
+                onOpenGestureGuide={() => setGestureGuideOpen(true)}
+                onExitKeepBackground={onBackToDevices}
+                onDisconnectSession={() => onDisconnectSession?.()}
+              />
+
+              {/* 3-Step Interactive Control Guide (`操控指南` 图 12–图 14) */}
+              <MobileGestureGuide
+                t={t}
+                open={gestureGuideOpen}
+                onClose={() => setGestureGuideOpen(false)}
+              />
 
               {/* Desktop Keybar & Bottom Toolbar (hidden on mobile via .kr-stage-desktop-*) */}
               {isDesktopTarget && keybarOpen && !toolbarCollapsed && (

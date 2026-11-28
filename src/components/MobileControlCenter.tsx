@@ -1,0 +1,990 @@
+import { useState } from "react";
+import type {
+  BuiltinKeymapSummary,
+  ConnectedHostView,
+  KeymapProfile,
+  RemoteTargetSummary,
+  StreamQualityPreset,
+} from "../types/remote";
+import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
+
+export type ControlCenterPage =
+  | "main"
+  | "display"
+  | "security"
+  | "peripherals"
+  | "more"
+  | "network"
+  | "shortcuts";
+
+interface MobileControlCenterProps {
+  t: (key: string, params?: Record<string, string | number>) => string;
+  open: boolean;
+  onClose: () => void;
+  activeHost: ConnectedHostView;
+  activeTarget: RemoteTargetSummary;
+  isDesktopTarget: boolean;
+  isMacTarget: boolean;
+  switchableTargets: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }>;
+  onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  streamStats: { fps: number; w: number; h: number };
+  sessionTrafficBytes: number;
+  liveRttMs: number;
+  targetFps: number;
+  onChangeTargetFps: (fps: number) => void;
+  qualityPreset: StreamQualityPreset;
+  customBitrateMbps: number | null;
+  onApplyStreamQuality: (preset: StreamQualityPreset, customMbps: number | null) => void;
+  desktopTouchMode: DesktopTouchMode;
+  onChangeDesktopTouchMode: (mode: DesktopTouchMode) => void;
+  floatingMouseVisible: boolean;
+  onToggleFloatingMouse: () => void;
+  pointerSpeed: number;
+  onChangePointerSpeed: (v: number) => void;
+  autoHideCursor: boolean;
+  onToggleAutoHideCursor: () => void;
+  smartMacWinMap: boolean;
+  onToggleSmartMacWinMap: () => void;
+  gamepadConnected: boolean;
+  viewOnlyMode: boolean;
+  onToggleViewOnlyMode: () => void;
+  landscapeRotated: boolean;
+  onToggleRotateScreen: () => void;
+  hostMuted: boolean;
+  onToggleHostMuted: () => void;
+  restoreSoundOnExit: boolean;
+  onToggleRestoreSoundOnExit: () => void;
+  blackoutEnabled: boolean;
+  onToggleBlackout: () => void;
+  lockHostOnExit: boolean;
+  onToggleLockHostOnExit: () => void;
+  autoUnlockEnabled: boolean;
+  autoUnlockPassword: string;
+  onChangeAutoUnlock: (enabled: boolean, password: string) => void;
+  onTriggerAutoUnlockNow: () => void;
+  micEnabled: boolean;
+  onToggleMic: () => void;
+  showMicInQuickBar: boolean;
+  onToggleShowMicInQuickBar: () => void;
+  autoHideToolbar: boolean;
+  onToggleAutoHideToolbar: () => void;
+  edgeShortcutsVisible: boolean;
+  onToggleEdgeShortcuts: () => void;
+  forceSafeRelay: boolean;
+  onToggleForceSafeRelay: () => void;
+  presets: BuiltinKeymapSummary[];
+  activeKeymap: KeymapProfile | null;
+  onToggleKeymapMaster: () => void;
+  onSelectPreset: (p: BuiltinKeymapSummary) => void;
+  autoClipboard: boolean;
+  onToggleAutoClipboard?: () => void;
+  onPushClipboard: () => void;
+  onPullClipboard: () => void;
+  onSendKeyCombo?: (combo: string) => void;
+  onSendNav: (
+    nav: "back" | "home" | "recents" | "vol_up" | "vol_down" | "rotate" | "wake" | "lock"
+  ) => void;
+  onResetViewport?: () => void;
+  onToggleFullscreen: () => void;
+  onEnterMiniWindow: () => void;
+  onOpenFileTransfer: () => void;
+  onOpenGestureGuide: () => void;
+  onExitKeepBackground: () => void;
+  onDisconnectSession: () => void;
+}
+
+function ToggleSwitch({ checked, onChange }: { checked: boolean; onChange: () => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      className={`kr-kuku-switch ${checked ? "on" : ""}`}
+      onClick={onChange}
+    >
+      <span className="kr-kuku-switch-knob" />
+    </button>
+  );
+}
+
+export function MobileControlCenter(props: MobileControlCenterProps) {
+  const {
+    t,
+    open,
+    onClose,
+    activeHost,
+    activeTarget,
+    isDesktopTarget,
+    isMacTarget,
+    switchableTargets,
+    onSelectTarget,
+    streamStats,
+    sessionTrafficBytes,
+    liveRttMs,
+    targetFps,
+    onChangeTargetFps,
+    qualityPreset,
+    customBitrateMbps,
+    onApplyStreamQuality,
+    desktopTouchMode,
+    onChangeDesktopTouchMode,
+    floatingMouseVisible,
+    onToggleFloatingMouse,
+    pointerSpeed,
+    onChangePointerSpeed,
+    autoHideCursor,
+    onToggleAutoHideCursor,
+    smartMacWinMap,
+    onToggleSmartMacWinMap,
+    gamepadConnected,
+    viewOnlyMode,
+    onToggleViewOnlyMode,
+    landscapeRotated,
+    onToggleRotateScreen,
+    hostMuted,
+    onToggleHostMuted,
+    restoreSoundOnExit,
+    onToggleRestoreSoundOnExit,
+    blackoutEnabled,
+    onToggleBlackout,
+    lockHostOnExit,
+    onToggleLockHostOnExit,
+    autoUnlockEnabled,
+    autoUnlockPassword,
+    onChangeAutoUnlock,
+    onTriggerAutoUnlockNow,
+    micEnabled,
+    onToggleMic,
+    showMicInQuickBar,
+    onToggleShowMicInQuickBar,
+    autoHideToolbar,
+    onToggleAutoHideToolbar,
+    edgeShortcutsVisible,
+    onToggleEdgeShortcuts,
+    forceSafeRelay,
+    onToggleForceSafeRelay,
+    presets,
+    activeKeymap,
+    onToggleKeymapMaster,
+    onSelectPreset,
+    autoClipboard,
+    onToggleAutoClipboard,
+    onPushClipboard,
+    onPullClipboard,
+    onSendKeyCombo,
+    onSendNav,
+    onResetViewport,
+    onToggleFullscreen,
+    onEnterMiniWindow,
+    onOpenFileTransfer,
+    onOpenGestureGuide,
+    onExitKeepBackground,
+    onDisconnectSession,
+  } = props;
+
+  const [page, setPage] = useState<ControlCenterPage>("main");
+  const [qualityTab, setQualityTab] = useState<"preset" | "custom">(
+    customBitrateMbps != null ? "custom" : "preset"
+  );
+
+  if (!open) return null;
+
+  const trafficMb = sessionTrafficBytes / (1024 * 1024);
+  const privacyProtected = blackoutEnabled || hostMuted || lockHostOnExit;
+  const effectiveMbps =
+    customBitrateMbps != null
+      ? customBitrateMbps
+      : qualityPreset === "ultra"
+      ? 14
+      : qualityPreset === "balanced"
+      ? 8
+      : qualityPreset === "smooth"
+      ? 3
+      : 6;
+  const estMbPerMin = Math.max(8, Math.round(effectiveMbps * 7.5));
+  const rttDisplay = liveRttMs > 0 ? liveRttMs : activeHost.rtt_ms || 12;
+  const qualitySummary = customBitrateMbps
+    ? `${customBitrateMbps}M`
+    : qualityPreset === "ultra"
+    ? t("kuku.qUhdShort")
+    : qualityPreset === "balanced"
+    ? t("kuku.qHdShort")
+    : t("kuku.qAuto");
+
+  const renderBackHeader = (title: string, backTo: ControlCenterPage = "main") => (
+    <div className="kr-kuku-subhead">
+      <button
+        type="button"
+        className="kr-kuku-back-btn"
+        onClick={() => setPage(backTo)}
+      >
+        ‹
+      </button>
+      <span className="kr-kuku-subhead-title">{title}</span>
+      <button
+        type="button"
+        className="kr-kuku-back-btn"
+        onClick={onClose}
+      >
+        ✕
+      </button>
+    </div>
+  );
+
+  return (
+    <div
+      className="kr-kuku-sheet-backdrop"
+      onClick={() => {
+        setPage("main");
+        onClose();
+      }}
+    >
+      <div
+        className="kr-kuku-sheet kr-kuku-floating-ctl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        {page === "main" && (
+          <>
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  fontSize: 12.5,
+                  color: "rgba(228, 228, 231, 0.88)",
+                }}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span style={{ opacity: 0.78 }}>⇅</span>
+                  <span>{t("kuku.trafficUsed")}</span>
+                </span>
+                <strong style={{ fontVariantNumeric: "tabular-nums", color: "#fff" }}>
+                  {trafficMb.toFixed(2)} MB
+                </strong>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setPage("security")}
+                style={{
+                  alignSelf: "flex-start",
+                  background: "transparent",
+                  border: "none",
+                  padding: "2px 0",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  color: privacyProtected ? "#34d399" : "#f59e0b",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  cursor: "pointer",
+                }}
+              >
+                <span>🛡</span>
+                <span>{privacyProtected ? t("kuku.privacyOk") : t("kuku.privacyWarn")}</span>
+              </button>
+            </div>
+
+            <div className="kr-kuku-quick-strip">
+              <button
+                type="button"
+                className="kr-kuku-quick-tile"
+                onClick={() => {
+                  onClose();
+                  onExitKeepBackground();
+                }}
+              >
+                <span style={{ fontSize: 18 }}>⇥</span>
+                <span>{t("kuku.exitKeepBg")}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`kr-kuku-quick-tile ${landscapeRotated ? "active" : ""}`}
+                onClick={onToggleRotateScreen}
+              >
+                <span style={{ fontSize: 18 }}>⟳</span>
+                <span>{t("kuku.rotateScreen")}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`kr-kuku-quick-tile ${!hostMuted ? "active" : ""}`}
+                onClick={onToggleHostMuted}
+              >
+                <span style={{ fontSize: 18 }}>{hostMuted ? "🔇" : "🔊"}</span>
+                <span>{hostMuted ? t("kuku.soundMuted") : t("kuku.soundOn")}</span>
+              </button>
+
+              <button
+                type="button"
+                className={`kr-kuku-quick-tile ${viewOnlyMode ? "active" : ""}`}
+                onClick={onToggleViewOnlyMode}
+              >
+                <span style={{ fontSize: 18 }}>👁</span>
+                <span>{t("kuku.viewOnly")}</span>
+              </button>
+
+              <button
+                type="button"
+                className="kr-kuku-quick-tile"
+                onClick={() => {
+                  onClose();
+                  onEnterMiniWindow();
+                }}
+              >
+                <span style={{ fontSize: 18 }}>⧉</span>
+                <span>{t("kuku.miniWindow")}</span>
+              </button>
+
+              <button
+                type="button"
+                className="kr-kuku-quick-tile"
+                onClick={() => {
+                  onResetViewport?.();
+                  onToggleFullscreen();
+                  onClose();
+                }}
+              >
+                <span style={{ fontSize: 18 }}>⛶</span>
+                <span>{t("kuku.fullscreenWin")}</span>
+              </button>
+
+              {showMicInQuickBar && (
+                <button
+                  type="button"
+                  className={`kr-kuku-quick-tile ${micEnabled ? "active" : ""}`}
+                  onClick={onToggleMic}
+                >
+                  <span style={{ fontSize: 18 }}>🎙</span>
+                  <span>{t("kuku.microphone")}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                className="kr-kuku-quick-tile danger"
+                onClick={() => {
+                  onClose();
+                  onDisconnectSession();
+                }}
+              >
+                <span style={{ fontSize: 18 }}>✕</span>
+                <span>{t("kuku.disconnectNow")}</span>
+              </button>
+            </div>
+
+            <div style={{ fontSize: 12, fontWeight: 600, color: "rgba(212, 212, 216, 0.72)" }}>
+              {t("kuku.sectionControls")}
+            </div>
+
+            <div className="kr-kuku-card-group">
+              <div className="kr-kuku-row-item">
+                <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                  <span className="kr-kuku-keycap-badge">A</span>
+                  <span style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.enableKeymap")}</span>
+                </div>
+                <ToggleSwitch checked={Boolean(activeKeymap)} onChange={onToggleKeymapMaster} />
+              </div>
+              {activeKeymap && presets.length > 0 && (
+                <div style={{ display: "flex", gap: 6, overflowX: "auto", padding: "0 12px 10px" }}>
+                  {presets.map((p) => {
+                    const selected = activeKeymap.package_name === `com.kukuvm.preset.${p.id}`;
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`kr-btn ${selected ? "primary" : ""}`}
+                        style={{ height: 28, minHeight: 28, fontSize: 11.5, flexShrink: 0 }}
+                        onClick={() => onSelectPreset(p)}
+                      >
+                        {p.name}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+
+            {isDesktopTarget && (
+              <div className="kr-kuku-card-group" style={{ padding: 10, gap: 10 }}>
+                <div className="kr-kuku-segmented">
+                  <button
+                    type="button"
+                    className={`kr-kuku-seg-btn ${desktopTouchMode === "touch" ? "active" : ""}`}
+                    onClick={() => onChangeDesktopTouchMode("touch")}
+                  >
+                    {t("kuku.modeDirectTouch")}
+                  </button>
+                  <button
+                    type="button"
+                    className={`kr-kuku-seg-btn ${desktopTouchMode === "trackpad" ? "active" : ""}`}
+                    onClick={() => onChangeDesktopTouchMode("trackpad")}
+                  >
+                    {t("kuku.modeMousePtr")}
+                  </button>
+                </div>
+                <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
+                  <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.showMouseBtns")}</span>
+                  <ToggleSwitch checked={floatingMouseVisible} onChange={onToggleFloatingMouse} />
+                </div>
+              </div>
+            )}
+
+            <div className="kr-kuku-card-group">
+              <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("display")}>
+                <span className="kr-kuku-nav-left">
+                  <span>🖥</span>
+                  <span>{t("kuku.menuDisplay")}</span>
+                </span>
+                <span className="kr-kuku-nav-right">
+                  <span>{t("kuku.fpsSummary", { fps: targetFps, quality: qualitySummary })}</span>
+                  <span>›</span>
+                </span>
+              </button>
+
+              <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("security")}>
+                <span className="kr-kuku-nav-left">
+                  <span>🛡</span>
+                  <span>{t("kuku.menuSecurity")}</span>
+                </span>
+                <span className="kr-kuku-nav-right">›</span>
+              </button>
+
+              <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("peripherals")}>
+                <span className="kr-kuku-nav-left">
+                  <span>🔌</span>
+                  <span>{t("kuku.menuPeripherals")}</span>
+                </span>
+                <span className="kr-kuku-nav-right">›</span>
+              </button>
+
+              <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("more")}>
+                <span className="kr-kuku-nav-left">
+                  <span>⊞</span>
+                  <span>{t("kuku.menuMore")}</span>
+                </span>
+                <span className="kr-kuku-nav-right">
+                  <span>{rttDisplay} ms</span>
+                  <span>›</span>
+                </span>
+              </button>
+            </div>
+
+            <div className="kr-kuku-card-group">
+              <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("shortcuts")}>
+                <span className="kr-kuku-nav-left">
+                  <span>{isMacTarget ? "⌘" : "⊞"}</span>
+                  <span>{t("kuku.menuShortcuts")}</span>
+                </span>
+                <span className="kr-kuku-nav-right">›</span>
+              </button>
+            </div>
+          </>
+        )}
+
+        {page === "display" && (
+          <>
+            {renderBackHeader(t("kuku.menuDisplay"))}
+
+            <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>{t("kuku.lblFps")}</div>
+            <div className="kr-kuku-card-group" style={{ padding: 6 }}>
+              <div className="kr-kuku-segmented">
+                {[30, 60, 90, 144].map((fps) => (
+                  <button
+                    key={fps}
+                    type="button"
+                    className={`kr-kuku-seg-btn ${targetFps === fps ? "active" : ""}`}
+                    onClick={() => onChangeTargetFps(fps)}
+                  >
+                    {t("kuku.fpsUnit", { fps })}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>{t("kuku.lblQuality")}</div>
+            <div className="kr-kuku-card-group" style={{ padding: 10, gap: 10 }}>
+              <div className="kr-kuku-segmented">
+                <button
+                  type="button"
+                  className={`kr-kuku-seg-btn ${qualityTab === "preset" ? "active" : ""}`}
+                  onClick={() => {
+                    setQualityTab("preset");
+                    if (customBitrateMbps != null) {
+                      onApplyStreamQuality(qualityPreset, null);
+                    }
+                  }}
+                >
+                  {t("kuku.tabPresetQuality")}
+                </button>
+                <button
+                  type="button"
+                  className={`kr-kuku-seg-btn ${qualityTab === "custom" ? "active" : ""}`}
+                  onClick={() => {
+                    setQualityTab("custom");
+                    if (customBitrateMbps == null) {
+                      onApplyStreamQuality("ultra", 16);
+                    }
+                  }}
+                >
+                  {t("kuku.tabCustomBitrate")}
+                </button>
+              </div>
+
+              {qualityTab === "preset" ? (
+                <div className="kr-kuku-segmented">
+                  {[
+                    { label: t("kuku.qAuto"), preset: "auto" as StreamQualityPreset, custom: null },
+                    { label: t("kuku.qHd8"), preset: "balanced" as StreamQualityPreset, custom: null },
+                    { label: t("kuku.qUhd14"), preset: "ultra" as StreamQualityPreset, custom: null },
+                    { label: t("kuku.qRaw30"), preset: "ultra" as StreamQualityPreset, custom: 30 },
+                  ].map((opt) => {
+                    const isSelected =
+                      opt.custom === 30
+                        ? customBitrateMbps === 30
+                        : customBitrateMbps == null && qualityPreset === opt.preset;
+                    return (
+                      <button
+                        key={opt.label}
+                        type="button"
+                        className={`kr-kuku-seg-btn ${isSelected ? "active" : ""}`}
+                        onClick={() => onApplyStreamQuality(opt.preset, opt.custom)}
+                      >
+                        {opt.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: "4px 2px" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
+                    <span>{t("kuku.targetBitrate")}</span>
+                    <strong style={{ color: "#67e8f9" }}>{customBitrateMbps ?? 16} Mbps</strong>
+                  </div>
+                  <input
+                    type="range"
+                    min={1}
+                    max={35}
+                    step={1}
+                    value={customBitrateMbps ?? 16}
+                    onChange={(e) => onApplyStreamQuality("ultra", Number(e.target.value))}
+                    style={{ width: "100%", accentColor: "#6366f1" }}
+                  />
+                </div>
+              )}
+
+              <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.9)" }}>
+                {t("kuku.estDataPerMin", { mb: estMbPerMin })}
+              </div>
+            </div>
+
+            <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>
+              {t("kuku.multiMonitorTitle")}
+            </div>
+            <div className="kr-kuku-card-group">
+              {switchableTargets.map(({ host, target }) => {
+                const selected =
+                  host.host_id === activeHost.host_id && target.id === activeTarget.id;
+                return (
+                  <button
+                    key={`${host.host_id}:${target.id}`}
+                    type="button"
+                    className="kr-kuku-nav-row"
+                    onClick={() => {
+                      onSelectTarget(host, target);
+                      onClose();
+                    }}
+                  >
+                    <span className="kr-kuku-nav-left">
+                      <span
+                        style={{
+                          width: 16,
+                          height: 16,
+                          borderRadius: 999,
+                          border: `2px solid ${selected ? "#6366f1" : "rgba(255,255,255,0.35)"}`,
+                          background: selected ? "#6366f1" : "transparent",
+                          display: "inline-block",
+                        }}
+                      />
+                      <span>{target.name}</span>
+                    </span>
+                    <span className="kr-kuku-nav-right">
+                      {target.resolution[0]}×{target.resolution[1]} · {target.refresh_rate}Hz
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+        {page === "security" && (
+          <>
+            {renderBackHeader(t("kuku.menuSecurity"))}
+
+            <div className="kr-kuku-card-group">
+              <div className="kr-kuku-row-item">
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.secBlackoutTitle")}</div>
+                  <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)", marginTop: 2 }}>
+                    {t("kuku.secBlackoutDesc")}
+                  </div>
+                </div>
+                <ToggleSwitch checked={blackoutEnabled} onChange={onToggleBlackout} />
+              </div>
+
+              <div className="kr-kuku-row-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+                  <div>
+                    <div style={{ fontSize: 14, fontWeight: 600 }}>{t("kuku.secAutoUnlockTitle")}</div>
+                    <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)", marginTop: 2 }}>
+                      {t("kuku.secAutoUnlockDesc")}
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={autoUnlockEnabled}
+                    onChange={() => onChangeAutoUnlock(!autoUnlockEnabled, autoUnlockPassword)}
+                  />
+                </div>
+                {autoUnlockEnabled && (
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input
+                      type="password"
+                      className="kr-input"
+                      style={{ flex: 1, height: 34, fontSize: 13 }}
+                      value={autoUnlockPassword}
+                      onChange={(e) => onChangeAutoUnlock(true, e.target.value)}
+                      placeholder={t("kuku.secAutoUnlockPh")}
+                    />
+                    <button
+                      type="button"
+                      className="kr-btn primary"
+                      style={{ height: 34, minHeight: 34, fontSize: 12 }}
+                      disabled={!autoUnlockPassword}
+                      onClick={() => {
+                        onTriggerAutoUnlockNow();
+                        onClose();
+                      }}
+                    >
+                      {t("kuku.secUnlockNowBtn")}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              <div className="kr-kuku-row-item">
+                <span style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.secLockOnExit")}</span>
+                <ToggleSwitch checked={lockHostOnExit} onChange={onToggleLockHostOnExit} />
+              </div>
+
+              <div className="kr-kuku-row-item">
+                <span style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.secHostMute")}</span>
+                <ToggleSwitch checked={hostMuted} onChange={onToggleHostMuted} />
+              </div>
+
+              <div className="kr-kuku-row-item">
+                <span style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.secRestoreSound")}</span>
+                <ToggleSwitch checked={restoreSoundOnExit} onChange={onToggleRestoreSoundOnExit} />
+              </div>
+            </div>
+          </>
+        )}
+
+        {page === "peripherals" && (
+          <>
+            {renderBackHeader(t("kuku.menuPeripherals"))}
+
+            <div className="kr-kuku-card-group">
+              <div className="kr-kuku-row-item">
+                <span>{isMacTarget ? t("kuku.periphKbdMac") : t("kuku.periphKbdStd")}</span>
+                <ToggleSwitch checked={smartMacWinMap} onChange={onToggleSmartMacWinMap} />
+              </div>
+
+              {isDesktopTarget && (
+                <>
+                  <div className="kr-kuku-row-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13.5 }}>
+                      <span>{t("kuku.periphPtrSpeed")}</span>
+                      <strong style={{ color: "#67e8f9" }}>{pointerSpeed.toFixed(1)}x</strong>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.6}
+                      max={2.2}
+                      step={0.1}
+                      value={pointerSpeed}
+                      onChange={(e) => onChangePointerSpeed(Number(e.target.value))}
+                      style={{ width: "100%", accentColor: "#6366f1" }}
+                    />
+                  </div>
+
+                  <div className="kr-kuku-row-item">
+                    <div>
+                      <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.periphAutoHideTitle")}</div>
+                      <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
+                        {t("kuku.periphAutoHideDesc")}
+                      </div>
+                    </div>
+                    <ToggleSwitch checked={autoHideCursor} onChange={onToggleAutoHideCursor} />
+                  </div>
+
+                  <div className="kr-kuku-row-item">
+                    <div>
+                      <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.periphEdgeZonesTitle")}</div>
+                      <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
+                        {t("kuku.periphEdgeZonesDesc")}
+                      </div>
+                    </div>
+                    <ToggleSwitch checked={edgeShortcutsVisible} onChange={onToggleEdgeShortcuts} />
+                  </div>
+                </>
+              )}
+
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.periphGamepad")}</span>
+                <span style={{ fontSize: 12.5, color: gamepadConnected ? "#34d399" : "rgba(161,161,170,0.85)" }}>
+                  {gamepadConnected ? t("kuku.periphConnected") : t("kuku.periphNone")}
+                </span>
+              </div>
+            </div>
+
+            <div className="kr-kuku-card-group">
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.microphone")}</span>
+                <ToggleSwitch checked={micEnabled} onChange={onToggleMic} />
+              </div>
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.periphShowMicQuick")}</span>
+                <ToggleSwitch checked={showMicInQuickBar} onChange={onToggleShowMicInQuickBar} />
+              </div>
+            </div>
+          </>
+        )}
+
+        {page === "more" && (
+          <>
+            {renderBackHeader(t("kuku.menuMore"))}
+
+            <div className="kr-kuku-card-group">
+              <button
+                type="button"
+                className="kr-kuku-nav-row"
+                onClick={() => {
+                  onClose();
+                  onOpenFileTransfer();
+                }}
+              >
+                <span className="kr-kuku-nav-left">
+                  <span>📁</span>
+                  <span>{t("kuku.moreFileTransfer")}</span>
+                </span>
+                <span className="kr-kuku-nav-right">›</span>
+              </button>
+
+              <button
+                type="button"
+                className="kr-kuku-nav-row"
+                onClick={() => setPage("network")}
+              >
+                <span className="kr-kuku-nav-left">
+                  <span>📶</span>
+                  <span>{t("kuku.moreNetworkStatus")}</span>
+                </span>
+                <span className="kr-kuku-nav-right">
+                  <span style={{ color: "#34d399" }}>{rttDisplay} ms</span>
+                  <span>›</span>
+                </span>
+              </button>
+
+              <div className="kr-kuku-row-item">
+                <div>
+                  <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.moreSafeRelayTitle")}</div>
+                  <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
+                    {t("kuku.moreSafeRelayDesc")}
+                  </div>
+                </div>
+                <ToggleSwitch checked={forceSafeRelay} onChange={onToggleForceSafeRelay} />
+              </div>
+
+              <button
+                type="button"
+                className="kr-kuku-nav-row"
+                onClick={() => {
+                  onClose();
+                  onEnterMiniWindow();
+                }}
+              >
+                <span className="kr-kuku-nav-left">
+                  <span>⧉</span>
+                  <span>{t("kuku.miniWindow")}</span>
+                </span>
+                <span className="kr-kuku-nav-right">›</span>
+              </button>
+
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.moreAutoHideBar")}</span>
+                <ToggleSwitch checked={autoHideToolbar} onChange={onToggleAutoHideToolbar} />
+              </div>
+
+              {onToggleAutoClipboard && (
+                <div className="kr-kuku-row-item">
+                  <span>{t("kuku.moreAutoClip")}</span>
+                  <ToggleSwitch checked={autoClipboard} onChange={onToggleAutoClipboard} />
+                </div>
+              )}
+
+              <button
+                type="button"
+                className="kr-kuku-nav-row"
+                onClick={() => {
+                  onClose();
+                  onOpenGestureGuide();
+                }}
+              >
+                <span className="kr-kuku-nav-left">
+                  <span>📖</span>
+                  <span>{t("kuku.moreGuide")}</span>
+                </span>
+                <span className="kr-kuku-nav-right">›</span>
+              </button>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <button
+                type="button"
+                className="kr-btn"
+                onClick={() => {
+                  onPushClipboard();
+                  onClose();
+                }}
+              >
+                {t("kuku.morePushClip")}
+              </button>
+              <button
+                type="button"
+                className="kr-btn"
+                onClick={() => {
+                  onPullClipboard();
+                  onClose();
+                }}
+              >
+                {t("kuku.morePullClip")}
+              </button>
+            </div>
+          </>
+        )}
+
+        {page === "network" && (
+          <>
+            {renderBackHeader(t("kuku.moreNetworkStatus"), "more")}
+            <div className="kr-kuku-card-group">
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.netTransport")}</span>
+                <strong style={{ color: "#67e8f9" }}>
+                  {activeHost.transport_kind === "direct_p2p"
+                    ? t("kuku.netDirectP2p")
+                    : activeHost.transport_kind === "self_hosted_relay"
+                    ? t("kuku.netSelfRelay")
+                    : t("kuku.netOfficialRelay")}
+                </strong>
+              </div>
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.netRtt")}</span>
+                <strong style={{ color: "#34d399" }}>{rttDisplay} ms</strong>
+              </div>
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.netFpsCap")}</span>
+                <strong>
+                  {streamStats.fps > 0 ? `${streamStats.fps} FPS` : t("kuku.netIdleZeroFps")} / {targetFps} FPS
+                </strong>
+              </div>
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.netRes")}</span>
+                <strong>
+                  {streamStats.w || activeTarget.resolution[0]} × {streamStats.h || activeTarget.resolution[1]}
+                </strong>
+              </div>
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.netCodec")}</span>
+                <strong>H.264 High Profile (Zero-B)</strong>
+              </div>
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.netBitrate")}</span>
+                <strong>{effectiveMbps} Mbps</strong>
+              </div>
+              <div className="kr-kuku-row-item">
+                <span>{t("kuku.netTraffic")}</span>
+                <strong>{trafficMb.toFixed(2)} MB</strong>
+              </div>
+            </div>
+          </>
+        )}
+
+        {page === "shortcuts" && (
+          <>
+            {renderBackHeader(t("kuku.menuShortcuts"))}
+            {isDesktopTarget ? (
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                {[
+                  { label: isMacTarget ? t("kuku.scMissionMac") : t("kuku.scTaskViewWin"), combo: "mission_control" },
+                  { label: t("kuku.scShowDesktop"), combo: "show_desktop" },
+                  { label: isMacTarget ? t("kuku.scSwitchMac") : t("kuku.scSwitchWin"), combo: "alt_tab" },
+                  { label: isMacTarget ? t("kuku.scSpotlight") : t("kuku.scTaskMgr"), combo: isMacTarget ? "cmd_space" : "task_manager" },
+                  { label: isMacTarget ? t("kuku.scForceQuitMac") : t("kuku.scTaskMgr"), combo: "force_quit" },
+                  { label: t("kuku.scScreenshot"), combo: "screenshot" },
+                  { label: t("kuku.scLock"), combo: "lock_screen" },
+                  { label: t("kuku.scCloseWin"), combo: "close_window" },
+                  { label: t("kuku.scCopy"), combo: "copy" },
+                  { label: t("kuku.scPaste"), combo: "paste" },
+                  { label: t("kuku.scSelectAll"), combo: "select_all" },
+                  { label: t("kuku.scUndo"), combo: "undo" },
+                ].map((item) => (
+                  <button
+                    key={item.combo}
+                    type="button"
+                    className="kr-btn"
+                    style={{ justifyContent: "flex-start", height: 40 }}
+                    onClick={() => {
+                      onSendKeyCombo?.(item.combo);
+                      onClose();
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                {[
+                  { label: t("kuku.navBack"), nav: "back" as const },
+                  { label: t("kuku.navHome"), nav: "home" as const },
+                  { label: t("kuku.navRecents"), nav: "recents" as const },
+                  { label: t("kuku.navRotate"), nav: "rotate" as const },
+                  { label: t("kuku.navVolUp"), nav: "vol_up" as const },
+                  { label: t("kuku.navVolDown"), nav: "vol_down" as const },
+                  { label: t("kuku.navWake"), nav: "wake" as const },
+                  { label: t("kuku.navLock"), nav: "lock" as const },
+                ].map((item) => (
+                  <button
+                    key={item.nav}
+                    type="button"
+                    className="kr-btn"
+                    style={{ height: 40 }}
+                    onClick={() => {
+                      onSendNav(item.nav);
+                      onClose();
+                    }}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

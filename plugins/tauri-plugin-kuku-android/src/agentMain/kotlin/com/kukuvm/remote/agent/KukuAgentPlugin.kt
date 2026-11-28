@@ -27,6 +27,7 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import com.kukuvm.remote.KukuBiometricBridge
 import com.kukuvm.remote.KukuWindowInsetsBridge
 import java.io.File
 import kotlin.math.max
@@ -95,6 +96,13 @@ class AgentBarThemeArgs {
     var light: Boolean = false
 }
 
+@InvokeArg
+class AgentBiometricArgs {
+    var title: String = ""
+    var subtitle: String = ""
+    var cancelText: String = ""
+}
+
 /**
  * Tauri 2 Android Agent Plugin (`com.kukuvm.remote.agent` & `.full`, `docs/08` §6.2).
  *
@@ -120,15 +128,19 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     @Command
     fun getAgentStatus(invoke: Invoke) {
         val svc = KukuAccessibilityService.instance
+        val a11ySettingOn = OemKeepAliveHelper.isAccessibilityEnabledInSettings(activity)
         val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
         val bm = activity.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
         val batteryPct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
             ?.takeIf { it in 0..100 }
         val ret = JSObject()
-        ret.put("accessibilityEnabled", svc != null)
+        ret.put("accessibilityEnabled", svc != null || a11ySettingOn)
+        ret.put("accessibilityBound", svc != null)
+        ret.put("restrictedSettingsLikely", OemKeepAliveHelper.isRestrictedSettingsLikely(activity))
         ret.put("mediaProjectionActive", KukuMediaProjectionService.isCapturing())
         ret.put("h264Active", KukuMediaProjectionService.isH264Active())
         ret.put("batteryWhitelist", pm?.isIgnoringBatteryOptimizations(activity.packageName) == true)
+        ret.put("biometricAvailable", KukuBiometricBridge.isAvailable(activity))
         ret.put("manufacturer", Build.MANUFACTURER)
         ret.put("model", Build.MODEL)
         if (batteryPct != null) {
@@ -149,13 +161,19 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) !=
                 PackageManager.PERMISSION_GRANTED
         ) {
-            ActivityCompat.requestPermissions(
-                activity,
-                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
-                1903,
-            )
+            runCatching {
+                ActivityCompat.requestPermissions(
+                    activity,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    1903,
+                )
+            }
         }
-        val mpm = activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        val mpm = activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (mpm == null) {
+            invoke.reject("MediaProjectionManager unavailable on this device")
+            return
+        }
         startActivityForResult(invoke, mpm.createScreenCaptureIntent(), "onMediaProjectionResult")
     }
 
@@ -188,14 +206,27 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
                 putExtra(KukuMediaProjectionService.EXTRA_HEIGHT, capH)
                 putExtra(KukuMediaProjectionService.EXTRA_DPI, dm.densityDpi.coerceIn(120, 640))
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                activity.startForegroundService(svcIntent)
-            } else {
-                activity.startService(svcIntent)
+            val startRes = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    activity.startForegroundService(svcIntent)
+                } else {
+                    activity.startService(svcIntent)
+                }
             }
-            val ret = JSObject()
-            ret.put("capturing", true)
-            invoke.resolve(ret)
+            if (startRes.isFailure) {
+                invoke.reject(startRes.exceptionOrNull()?.message ?: "failed to start screen capture service")
+                return
+            }
+            Thread {
+                var waited = 0
+                while (!KukuMediaProjectionService.isCapturing() && waited < 600) {
+                    Thread.sleep(40)
+                    waited += 40
+                }
+                val ret = JSObject()
+                ret.put("capturing", KukuMediaProjectionService.isCapturing())
+                invoke.resolve(ret)
+            }.start()
         } else {
             invoke.reject("screen capture permission denied by user")
         }
@@ -458,6 +489,45 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         }
         val ret = JSObject()
         ret.put("opened", opened)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun checkBiometric(invoke: Invoke) {
+        val ret = JSObject()
+        ret.put("available", KukuBiometricBridge.isAvailable(activity))
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun authenticateBiometric(invoke: Invoke) {
+        val args = invoke.parseArgs(AgentBiometricArgs::class.java)
+        KukuBiometricBridge.authenticate(
+            activity = activity,
+            title = args.title,
+            subtitle = args.subtitle,
+            cancelText = args.cancelText,
+        ) { ok, err ->
+            val ret = JSObject()
+            ret.put("authenticated", ok)
+            if (err != null) {
+                ret.put("error", err)
+            }
+            invoke.resolve(ret)
+        }
+    }
+
+    @Command
+    fun ensureCameraPermission(invoke: Invoke) {
+        val granted = ContextCompat.checkSelfPermission(activity, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            runCatching {
+                ActivityCompat.requestPermissions(activity, arrayOf(Manifest.permission.CAMERA), 1909)
+            }
+        }
+        val ret = JSObject()
+        ret.put("granted", granted)
         invoke.resolve(ret)
     }
 }

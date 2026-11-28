@@ -77,6 +77,40 @@ export interface AccountSessionView {
   policy: EntitlementPolicy;
   cloud_online?: boolean;
   cloud_error?: string | null;
+  trust_mode?: "trusted" | "temporary" | string;
+  temp_idle_timeout_mins?: number;
+}
+
+export interface DesktopQrLoginChallengeView {
+  qr_id: string;
+  qr_uri: string;
+  expires_at_ms: number;
+  status: "pending" | "scanned" | "confirmed" | "expired" | string;
+  scanner_email: string | null;
+  scanner_name: string | null;
+  trust_mode: string;
+  idle_timeout_mins: number;
+  session: AccountSessionView | null;
+}
+
+export interface ScannedQrLoginInfo {
+  qr_uri: string;
+  qr_id: string;
+  desktop_device_id: string;
+  desktop_name: string;
+  os_platform: string;
+  lan_addrs: string[];
+  cloud_qr_id?: string | null;
+  cloud_url: string;
+}
+
+export interface PendingControlApprovalView {
+  request_id: string;
+  client_name: string;
+  client_platform: string;
+  peer_addr: string;
+  is_self_hosted: boolean;
+  expires_at_ms: number;
 }
 
 export interface MeshNodeSummary {
@@ -309,6 +343,15 @@ export interface AgentHostStatusView {
   shield_paused: boolean;
   krp_port: number;
   requires_pin?: boolean;
+  has_static_pin?: boolean;
+  dynamic_token_enabled?: boolean;
+  dynamic_token?: string | null;
+  dynamic_token_expires_at_ms?: number;
+  manual_approval_enabled?: boolean;
+  require_verify_for_same_account?: boolean;
+  self_hosted_security_enforced?: boolean;
+  pending_approval?: PendingControlApprovalView | null;
+  restricted_settings_likely?: boolean;
   screen_capture_granted?: boolean;
   input_control_granted?: boolean;
   bound_account_user_id: string | null;

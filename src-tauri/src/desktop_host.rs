@@ -161,6 +161,10 @@ pub fn hid_usage_to_macos_keycode(usage: u16) -> Option<u16> {
         0x43 => 0x6D, // F10
         0x44 => 0x67, // F11
         0x45 => 0x6F, // F12
+        0x46 => 0x69, // PrintScreen -> F13
+        0x47 => 0x6B, // ScrollLock -> F14
+        0x48 => 0x71, // Pause -> F15
+        0x49 => 0x72, // Insert -> Help/Insert
         0x4A => 0x73, // Home
         0x4B => 0x74, // PageUp
         0x4C => 0x75, // ForwardDelete
@@ -207,6 +211,9 @@ pub fn hid_usage_to_windows_vk(usage: u16) -> Option<u16> {
         0x38 => 0xBF,                         // VK_OEM_2 '/'
         0x39 => 0x14,                         // VK_CAPITAL
         0x3A..=0x45 => 0x70 + (usage - 0x3A), // F1-F12
+        0x46 => 0x2C,                         // VK_SNAPSHOT (PrintScreen)
+        0x47 => 0x91,                         // VK_SCROLL (ScrollLock)
+        0x48 => 0x13,                         // VK_PAUSE
         0x49 => 0x2D,                         // VK_INSERT
         0x4A => 0x24,                         // VK_HOME
         0x4B => 0x21,                         // VK_PRIOR (PageUp)
@@ -303,6 +310,7 @@ mod platform {
         fn kuku_macos_capture_stop();
         fn kuku_macos_capture_set_h264_mode(enabled: i32);
         fn kuku_macos_capture_set_h264_bitrate(bitrate_bps: u32);
+        fn kuku_macos_capture_set_fps(fps: u32);
         fn kuku_macos_capture_request_h264_keyframe();
         fn kuku_macos_capture_take_h264(
             after_seq: u32,
@@ -325,6 +333,7 @@ mod platform {
         ) -> i32;
         fn kuku_macos_free_buffer(ptr: *mut u8);
         fn kuku_macos_current_cursor_shape() -> u8;
+        fn kuku_macos_trigger_dock_action(kind: i32) -> i32;
 
         // From CoreGraphics & CoreFoundation
         fn CGGetActiveDisplayList(
@@ -351,6 +360,7 @@ mod platform {
             wheel2: i32,
             wheel3: i32,
         ) -> *mut c_void;
+        fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
         fn CGEventCreateKeyboardEvent(
             source: *const c_void,
             virtual_key: u16,
@@ -437,11 +447,7 @@ mod platform {
                 if unsafe { kuku_macos_probe_screen_capture_live() != 0 } {
                     return true;
                 }
-                // Purge any stale ad-hoc CDHash entry for `com.kukuvm.remote` so macOS TCC
-                // binds the authorization toggle to the exact running `.app` bundle.
-                let _ = Command::new("/usr/bin/tccutil")
-                    .args(["reset", "ScreenCapture", "com.kukuvm.remote"])
-                    .status();
+                // Never call `tccutil reset` here: resetting TCC wipes existing user grants!
                 let ok = unsafe { kuku_macos_request_screen_capture() != 0 };
                 if !ok {
                     let _ = Command::new("open")
@@ -454,12 +460,6 @@ mod platform {
                 if unsafe { kuku_macos_is_accessibility_trusted() != 0 } {
                     return true;
                 }
-                // Purge any stale ad-hoc CDHash / linker-signed TCC entry for `com.kukuvm.remote`
-                // before prompting so `AXIsProcessTrustedWithOptions` registers the current binary
-                // and takes effect immediately without requiring an app restart.
-                let _ = Command::new("/usr/bin/tccutil")
-                    .args(["reset", "Accessibility", "com.kukuvm.remote"])
-                    .status();
                 let ok = unsafe { kuku_macos_prompt_accessibility() != 0 };
                 if !ok {
                     let _ = Command::new("open")
@@ -473,7 +473,7 @@ mod platform {
     }
 
     pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
-        let desired_fps = fps.max(monitor.refresh_rate.clamp(30, 120)).clamp(30, 120);
+        let desired_fps = fps.max(monitor.refresh_rate.clamp(30, 144)).clamp(30, 144);
         let rc = unsafe { kuku_macos_capture_start(monitor.native_id as u32, 1920, 1200, desired_fps) };
         rc == 0
     }
@@ -488,6 +488,10 @@ mod platform {
 
     pub fn set_h264_bitrate(bitrate_bps: u32) {
         unsafe { kuku_macos_capture_set_h264_bitrate(bitrate_bps) };
+    }
+
+    pub fn set_capture_fps(fps: u32) {
+        unsafe { kuku_macos_capture_set_fps(fps) };
     }
 
     pub fn request_h264_keyframe() {
@@ -786,33 +790,92 @@ mod platform {
                 if let Some(kc) = hid_usage_to_macos_keycode(*usb_hid_usage) {
                     let flags = modifiers_to_cg_flags(*modifiers);
                     unsafe {
-                        let ev = CGEventCreateKeyboardEvent(ptr::null(), kc, *pressed);
+                        // kCGEventSourceStateHIDSystemState = 1 ensures clean delivery without inheriting
+                        // stale host modifier state across AppKit, Electron, and terminal apps.
+                        let src = CGEventSourceCreate(1);
+                        let ev = CGEventCreateKeyboardEvent(src, kc, *pressed);
                         if !ev.is_null() {
-                            if flags != 0 {
-                                CGEventSetFlags(ev, flags);
-                            }
+                            CGEventSetFlags(ev, flags);
                             CGEventPost(K_CG_HID_EVENT_TAP, ev);
                             CFRelease(ev.cast());
+                        }
+                        if !src.is_null() {
+                            CFRelease(src);
                         }
                     }
                 }
             }
             KrpInputPacket::TextCommit(text) => {
-                let utf16: Vec<u16> = text.encode_utf16().collect();
-                for chunk in utf16.chunks(16) {
-                    unsafe {
-                        let down = CGEventCreateKeyboardEvent(ptr::null(), 0, true);
+                unsafe {
+                    let src = CGEventSourceCreate(1);
+                    let mut utf16_run: Vec<u16> = Vec::new();
+                    let flush_run = |buf: &mut Vec<u16>| {
+                        if buf.is_empty() {
+                            return;
+                        }
+                        for chunk in buf.chunks(16) {
+                            let down = CGEventCreateKeyboardEvent(src, 0, true);
+                            if !down.is_null() {
+                                CGEventSetFlags(down, 0);
+                                CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                                CFRelease(down.cast());
+                            }
+                            let up = CGEventCreateKeyboardEvent(src, 0, false);
+                            if !up.is_null() {
+                                CGEventSetFlags(up, 0);
+                                CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                                CFRelease(up.cast());
+                            }
+                        }
+                        buf.clear();
+                    };
+                    let tap_key = |keycode: u16| {
+                        let down = CGEventCreateKeyboardEvent(src, keycode, true);
                         if !down.is_null() {
-                            CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                            CGEventSetFlags(down, 0);
                             CGEventPost(K_CG_HID_EVENT_TAP, down);
                             CFRelease(down.cast());
                         }
-                        let up = CGEventCreateKeyboardEvent(ptr::null(), 0, false);
+                        let up = CGEventCreateKeyboardEvent(src, keycode, false);
                         if !up.is_null() {
-                            CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                            CGEventSetFlags(up, 0);
                             CGEventPost(K_CG_HID_EVENT_TAP, up);
                             CFRelease(up.cast());
                         }
+                    };
+                    let mut chars = text.chars().peekable();
+                    while let Some(ch) = chars.next() {
+                        match ch {
+                            '\r' => {
+                                if chars.peek() == Some(&'\n') {
+                                    let _ = chars.next();
+                                }
+                                flush_run(&mut utf16_run);
+                                tap_key(0x24); // Return
+                            }
+                            '\n' => {
+                                flush_run(&mut utf16_run);
+                                tap_key(0x24); // Return
+                            }
+                            '\t' => {
+                                flush_run(&mut utf16_run);
+                                tap_key(0x30); // Tab
+                            }
+                            '\x08' | '\x7f' => {
+                                flush_run(&mut utf16_run);
+                                tap_key(0x33); // Backspace
+                            }
+                            _ => {
+                                let mut tmp = [0u16; 2];
+                                utf16_run.extend_from_slice(ch.encode_utf16(&mut tmp));
+                            }
+                        }
+                    }
+                    flush_run(&mut utf16_run);
+                    if !src.is_null() {
+                        CFRelease(src);
                     }
                 }
             }
@@ -882,21 +945,21 @@ mod platform {
 
     fn tap_macos_combo(keycode: u16, flags: u64) {
         unsafe {
-            let down = CGEventCreateKeyboardEvent(ptr::null(), keycode, true);
+            let src = CGEventSourceCreate(1);
+            let down = CGEventCreateKeyboardEvent(src, keycode, true);
             if !down.is_null() {
-                if flags != 0 {
-                    CGEventSetFlags(down, flags);
-                }
+                CGEventSetFlags(down, flags);
                 CGEventPost(K_CG_HID_EVENT_TAP, down);
                 CFRelease(down.cast());
             }
-            let up = CGEventCreateKeyboardEvent(ptr::null(), keycode, false);
+            let up = CGEventCreateKeyboardEvent(src, keycode, false);
             if !up.is_null() {
-                if flags != 0 {
-                    CGEventSetFlags(up, flags);
-                }
+                CGEventSetFlags(up, flags);
                 CGEventPost(K_CG_HID_EVENT_TAP, up);
                 CFRelease(up.cast());
+            }
+            if !src.is_null() {
+                CFRelease(src);
             }
         }
     }
@@ -907,6 +970,26 @@ mod platform {
                 let _ = Command::new("pmset").arg("displaysleepnow").spawn();
                 Ok("locked macOS display".into())
             }
+            "wake_screen" => {
+                let _ = Command::new("caffeinate").args(["-u", "-t", "2"]).spawn();
+                Ok("woke macOS display".into())
+            }
+            "host_mute_on" => {
+                let _ = Command::new("osascript")
+                    .args(["-e", "set volume with output muted"])
+                    .spawn();
+                Ok("muted macOS host output".into())
+            }
+            "host_mute_off" => {
+                let _ = Command::new("osascript")
+                    .args(["-e", "set volume without output muted"])
+                    .spawn();
+                Ok("unmuted macOS host output".into())
+            }
+            "screenshot" => {
+                tap_macos_combo(0x14, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_SHIFT); // Cmd+Shift+3
+                Ok("captured macOS screenshot".into())
+            }
             "alt_tab" | "cmd_tab" => {
                 tap_macos_combo(0x30, K_CG_EVENT_FLAG_COMMAND); // Cmd+Tab
                 Ok("sent Cmd+Tab".into())
@@ -915,34 +998,62 @@ mod platform {
                 tap_macos_combo(0x31, K_CG_EVENT_FLAG_COMMAND); // Cmd+Space
                 Ok("sent Cmd+Space".into())
             }
-            "mission_control" => {
-                tap_macos_combo(0x7E, K_CG_EVENT_FLAG_CONTROL); // Ctrl+Up
-                Ok("sent Mission Control".into())
+            "mission_control" | "win_tab" => {
+                unsafe {
+                    let _ = kuku_macos_trigger_dock_action(1);
+                }
+                Ok("triggered macOS Mission Control".into())
             }
             "win_d" | "show_desktop" => {
-                tap_macos_combo(0x67, 0); // F11 Show Desktop
-                Ok("sent Show Desktop".into())
+                unsafe {
+                    let _ = kuku_macos_trigger_dock_action(2);
+                }
+                Ok("triggered macOS Show Desktop".into())
             }
             "task_manager" | "ctrl_alt_del" | "force_quit" => {
                 // Cmd+Option+Esc opens macOS Force Quit Applications window
                 tap_macos_combo(0x35, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_ALTERNATE);
                 Ok("sent Force Quit (Cmd+Option+Esc)".into())
             }
-            "ctrl_c" | "cmd_c" => {
+            "ctrl_c" | "cmd_c" | "copy" => {
                 tap_macos_combo(0x08, K_CG_EVENT_FLAG_COMMAND);
                 Ok("sent Cmd+C".into())
             }
-            "ctrl_v" | "cmd_v" => {
+            "ctrl_x" | "cmd_x" | "cut" => {
+                tap_macos_combo(0x07, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+X".into())
+            }
+            "ctrl_v" | "cmd_v" | "paste" => {
                 tap_macos_combo(0x09, K_CG_EVENT_FLAG_COMMAND);
                 Ok("sent Cmd+V".into())
             }
-            "ctrl_a" | "cmd_a" => {
+            "ctrl_a" | "cmd_a" | "select_all" => {
                 tap_macos_combo(0x00, K_CG_EVENT_FLAG_COMMAND);
                 Ok("sent Cmd+A".into())
             }
-            "ctrl_z" | "cmd_z" => {
+            "ctrl_z" | "cmd_z" | "undo" => {
                 tap_macos_combo(0x06, K_CG_EVENT_FLAG_COMMAND);
                 Ok("sent Cmd+Z".into())
+            }
+            "ctrl_y" | "cmd_shift_z" | "redo" => {
+                tap_macos_combo(0x06, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_SHIFT);
+                Ok("sent Cmd+Shift+Z".into())
+            }
+            "ctrl_s" | "cmd_s" | "save" => {
+                tap_macos_combo(0x01, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+S".into())
+            }
+            "ctrl_f" | "cmd_f" | "find" => {
+                tap_macos_combo(0x03, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+F".into())
+            }
+            "close_window" | "cmd_w" | "alt_f4" => {
+                tap_macos_combo(0x0D, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+W".into())
+            }
+            "minimize_window" | "cmd_m" => {
+                tap_macos_combo(0x2E, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+M".into())
             }
             other => Err(format!("unsupported macOS key combo '{other}'")),
         }
@@ -1553,6 +1664,7 @@ mod platform {
 
     pub fn set_h264_mode(_enabled: bool) {}
     pub fn set_h264_bitrate(_bitrate_bps: u32) {}
+    pub fn set_capture_fps(_fps: u32) {}
     pub fn request_h264_keyframe() {}
     pub fn take_captured_h264(_after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
         None
@@ -2069,25 +2181,57 @@ mod platform {
                 send_vk_tap(0x5B); // LWIN
                 Ok("sent Windows Start".into())
             }
-            "mission_control" => {
-                send_vk_chord(&[0x5B, 0x09]); // Win+Tab Task View
-                Ok("sent Win+Tab".into())
-            }
-            "ctrl_c" | "cmd_c" => {
+            "ctrl_c" | "cmd_c" | "copy" => {
                 send_vk_chord(&[0x11, 0x43]);
                 Ok("sent Ctrl+C".into())
             }
-            "ctrl_v" | "cmd_v" => {
+            "ctrl_x" | "cmd_x" | "cut" => {
+                send_vk_chord(&[0x11, 0x58]);
+                Ok("sent Ctrl+X".into())
+            }
+            "ctrl_v" | "cmd_v" | "paste" => {
                 send_vk_chord(&[0x11, 0x56]);
                 Ok("sent Ctrl+V".into())
             }
-            "ctrl_a" | "cmd_a" => {
+            "ctrl_a" | "cmd_a" | "select_all" => {
                 send_vk_chord(&[0x11, 0x41]);
                 Ok("sent Ctrl+A".into())
             }
-            "ctrl_z" | "cmd_z" => {
+            "ctrl_z" | "cmd_z" | "undo" => {
                 send_vk_chord(&[0x11, 0x5A]);
                 Ok("sent Ctrl+Z".into())
+            }
+            "ctrl_y" | "cmd_shift_z" | "redo" => {
+                send_vk_chord(&[0x11, 0x59]);
+                Ok("sent Ctrl+Y".into())
+            }
+            "ctrl_s" | "cmd_s" | "save" => {
+                send_vk_chord(&[0x11, 0x53]);
+                Ok("sent Ctrl+S".into())
+            }
+            "ctrl_f" | "cmd_f" | "find" => {
+                send_vk_chord(&[0x11, 0x46]);
+                Ok("sent Ctrl+F".into())
+            }
+            "close_window" | "cmd_w" | "alt_f4" => {
+                send_vk_chord(&[0x12, 0x73]); // Alt+F4
+                Ok("sent Alt+F4".into())
+            }
+            "minimize_window" | "cmd_m" => {
+                send_vk_chord(&[0x5B, 0x28]); // Win+Down
+                Ok("sent Win+Down".into())
+            }
+            "screenshot" => {
+                send_vk_chord(&[0x5B, 0x10, 0x53]); // Win+Shift+S
+                Ok("sent Win+Shift+S".into())
+            }
+            "host_mute_on" | "host_mute_off" => {
+                send_vk_tap(0xAD); // VK_VOLUME_MUTE
+                Ok("toggled Windows volume mute".into())
+            }
+            "wake_screen" => {
+                send_vk_tap(0x10); // benign Shift tap wakes display
+                Ok("woke Windows display".into())
             }
             other => Err(format!("unsupported Windows key combo '{other}'")),
         }
@@ -2170,6 +2314,7 @@ mod platform {
 
     pub fn set_h264_mode(_enabled: bool) {}
     pub fn set_h264_bitrate(_bitrate_bps: u32) {}
+    pub fn set_capture_fps(_fps: u32) {}
     pub fn request_h264_keyframe() {}
     pub fn take_captured_h264(_after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
         None
@@ -2215,8 +2360,8 @@ mod platform {
 pub use platform::{
     current_cursor_shape, dispatch_input, ensure_capture_started, get_clipboard,
     latest_capture_seq, latest_h264_seq, list_monitors, permission_status, request_h264_keyframe,
-    request_permission, send_key_combo, set_clipboard, set_h264_bitrate, set_h264_mode,
-    stop_capture, take_captured_h264, take_captured_rgba,
+    request_permission, send_key_combo, set_capture_fps, set_clipboard, set_h264_bitrate,
+    set_h264_mode, stop_capture, take_captured_h264, take_captured_rgba,
 };
 
 #[cfg(target_os = "windows")]

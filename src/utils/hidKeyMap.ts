@@ -1,7 +1,7 @@
 import type { RemoteNodeKind } from "../types/remote";
 
 /**
- * Full USB HID Usage Page 0x07 key table for UU-Remote-grade desktop & VM keyboard feel
+ * Full USB HID Usage Page 0x07 key table for KuKu-Remote-grade desktop & VM keyboard feel
  * (including numpad, function keys, navigation cluster, and smart Mac↔Win shortcut adaptation).
  */
 const CODE_TO_HID: Record<string, number> = {
@@ -128,7 +128,7 @@ export function isLocalMacClient(): boolean {
 }
 
 /**
- * UU-Remote-style smart cross-OS shortcut adapter:
+ * KuKu-Remote-style smart cross-OS shortcut adapter:
  * - Mac controlling Windows: maps Command (Meta) ↔ Ctrl so Cmd+C/V/X/A/Z/S/F/W/T work natively on Windows.
  * - Windows/Linux controlling macOS: maps Ctrl ↔ Command so Ctrl+C/V/X/A/Z/S/F/W/T work natively on macOS.
  */

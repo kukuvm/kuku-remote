@@ -23,11 +23,12 @@ import {
   pinchZoomAround,
   type DesktopTouchMode,
   type ViewportTransform,
-} from "./utils/uuDesktopInput";
+} from "./utils/kukuDesktopInput";
 
 // Pre-warm WebCodecs H.264 hardware capability check at module boot so entering a session subscribes in 0ms.
 void probeWebCodecsH264();
 import {
+  AppsLauncherIcon,
   FolderTransferIcon,
   KuKuBotLogo,
   MonitorIcon,
@@ -48,6 +49,18 @@ import {
   VmSwitchGuardModal,
   type VmSwitchGuardState,
 } from "./components/RemoteModals";
+import {
+  DesktopQrLoginPanel,
+  IncomingApprovalModal,
+  MobileQrScannerModal,
+} from "./components/QrLoginAndScanModals";
+import {
+  AppLockSetupModal,
+  loadAppLockConfig,
+  MobileAppLockOverlay,
+  saveAppLockConfig,
+  type AppLockConfig,
+} from "./components/MobileAppLockOverlay";
 import { useI18n } from "./i18n";
 import type {
   AccountSessionView,
@@ -160,7 +173,19 @@ export default function App() {
   const [account, setAccount] = useState<AccountSessionView | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [accountManageOpen, setAccountManageOpen] = useState(false);
-  const [authMode, setAuthMode] = useState<"login" | "register" | "private">("login");
+  const [authMode, setAuthMode] = useState<"qr" | "login" | "register" | "private">(() =>
+    isMobileClient() ? "login" : "qr"
+  );
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
+  const [appLockConfig, setAppLockConfig] = useState<AppLockConfig>(() => loadAppLockConfig());
+  const [appLocked, setAppLocked] = useState<boolean>(
+    () => isMobileClient() && loadAppLockConfig().enabled
+  );
+  const [appLockSetupOpen, setAppLockSetupOpen] = useState(false);
+  const [biometricAvailable, setBiometricAvailable] = useState(false);
+  const appHiddenAtRef = useRef<number>(0);
+  const lastRemoteActiveAtRef = useRef<number>(Date.now());
+  const prevHostInputEventsRef = useRef<number>(0);
   const [emailInput, setEmailInput] = useState("");
   const [passwordInput, setPasswordInput] = useState("");
   const [displayNameInput, setDisplayNameInput] = useState("");
@@ -176,7 +201,9 @@ export default function App() {
   const apkFileInputRef = useRef<HTMLInputElement | null>(null);
   const genericFileInputRef = useRef<HTMLInputElement | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
-  const [activeSection, setActiveSection] = useState<"devices" | "stage" | "transfer" | "settings">("devices");
+  const [activeSection, setActiveSection] = useState<
+    "devices" | "stage" | "apps" | "transfer" | "settings"
+  >("devices");
   const [deviceFilter, setDeviceFilter] = useState<DeviceFilterKind>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
@@ -226,10 +253,13 @@ export default function App() {
     lastTapAt: number;
     doubleTapDragging: boolean;
     twoFingerActive: boolean;
+    twoFingerMode: "undecided" | "scroll" | "pinch_pan";
     twoFingerDownAt: number;
     twoFingerMoved: number;
-    pinchStartDist: number;
-    pinchStartZoom: number;
+    initDist: number;
+    initMidX: number;
+    initMidY: number;
+    prevDist: number;
     prevMidX: number;
     prevMidY: number;
     directDownActive: boolean;
@@ -241,15 +271,49 @@ export default function App() {
     lastTapAt: 0,
     doubleTapDragging: false,
     twoFingerActive: false,
+    twoFingerMode: "undecided",
     twoFingerDownAt: 0,
     twoFingerMoved: 0,
-    pinchStartDist: 0,
-    pinchStartZoom: 1,
+    initDist: 0,
+    initMidX: 0,
+    initMidY: 0,
+    prevDist: 0,
     prevMidX: 0,
     prevMidY: 0,
     directDownActive: false,
   });
   const [qualityPreset, setQualityPreset] = useState<StreamQualityPreset>("auto");
+  const [targetStreamFps, setTargetStreamFps] = useState<number>(60);
+  const [customBitrateMbps, setCustomBitrateMbps] = useState<number | null>(null);
+  const [sessionTrafficBytes, setSessionTrafficBytes] = useState<number>(0);
+  const [pointerSpeed, setPointerSpeed] = useState<number>(1.3);
+  const [autoHideCursor, setAutoHideCursor] = useState<boolean>(true);
+  const autoHideCursorRef = useRef<boolean>(true);
+  const cursorHideTimerRef = useRef<number>(0);
+  const [viewOnlyMode, setViewOnlyMode] = useState<boolean>(false);
+  const viewOnlyModeRef = useRef<boolean>(false);
+  const [cssRotated90, setCssRotated90] = useState<boolean>(false);
+  const cssRotated90Ref = useRef<boolean>(false);
+  const [rightClickModeHeld, setRightClickModeHeld] = useState<boolean>(false);
+  const rightClickModeHeldRef = useRef<boolean>(false);
+  const heldEdgeModifiersRef = useRef<number>(0);
+  const [hostMuted, setHostMuted] = useState<boolean>(false);
+  const [restoreSoundOnExit, setRestoreSoundOnExit] = useState<boolean>(true);
+  const [blackoutEnabled, setBlackoutEnabled] = useState<boolean>(false);
+  const [lockHostOnExit, setLockHostOnExit] = useState<boolean>(false);
+  const [autoUnlockMap, setAutoUnlockMap] = useState<
+    Record<string, { enabled: boolean; password: string }>
+  >(() => {
+    if (typeof window === "undefined") return {};
+    try {
+      const raw = window.localStorage.getItem("kuku-remote-auto-unlock-v1");
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [forceSafeRelay, setForceSafeRelay] = useState<boolean>(false);
+  const [miniPipOpen, setMiniPipOpen] = useState<boolean>(false);
   const [relativeMouseLocked, setRelativeMouseLocked] = useState(false);
   const [remoteCursorCss, setRemoteCursorCss] = useState("default");
   const [autoClipboard, setAutoClipboard] = useState(false);
@@ -321,12 +385,25 @@ export default function App() {
   const [streamStale, setStreamStale] = useState(false);
   const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const [streamReconnectNonce, setStreamReconnectNonce] = useState(0);
+  const [retainedStage, setRetainedStage] = useState<{
+    host: ConnectedHostView;
+    target: RemoteTargetSummary;
+  } | null>(null);
+  const [stageReconnectStatus, setStageReconnectStatus] = useState<{
+    active: boolean;
+    attempt: number;
+    maxAttempts: number;
+    exhausted: boolean;
+  } | null>(null);
+  const [stageReconnectTrigger, setStageReconnectTrigger] = useState(0);
+  const networkSwitchTimerRef = useRef<number>(0);
   const [pinPrompt, setPinPrompt] = useState<{
     label: string;
     addr?: string;
     meshNode?: MeshNodeSummary;
     meshTargetId?: string;
     meshDest?: "window" | "wall" | "transfer" | "none";
+    retryWithPin?: (pin: string) => void;
   } | null>(null);
   const [pinPromptInput, setPinPromptInput] = useState("");
   const [keyboardInsetPx, setKeyboardInsetPx] = useState(0);
@@ -436,16 +513,44 @@ export default function App() {
 
   useEffect(() => {
     const vv = window.visualViewport;
-    if (!vv) return;
-    const onViewportChange = () => {
-      const inset = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
-      setKeyboardInsetPx(inset > 80 ? inset : 0);
+    let fullHeight = window.innerHeight;
+    let lastOrient = window.innerWidth > window.innerHeight;
+    let nativeIme =
+      Number((window as Window & { __KUKU_IME_BOTTOM__?: number }).__KUKU_IME_BOTTOM__ ?? 0) || 0;
+
+    const recomputeInset = () => {
+      const curOrient = window.innerWidth > window.innerHeight;
+      if (curOrient !== lastOrient) {
+        lastOrient = curOrient;
+        fullHeight = window.innerHeight;
+      } else if (nativeIme <= 0 && window.innerHeight > fullHeight) {
+        fullHeight = window.innerHeight;
+      }
+      const layoutShrink = Math.max(0, fullHeight - window.innerHeight);
+      const vvShrink = vv
+        ? Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))
+        : 0;
+      const uncompensatedNative = Math.max(0, Math.round(nativeIme - layoutShrink));
+      const effective = Math.max(vvShrink, uncompensatedNative);
+      setKeyboardInsetPx(effective > 48 ? effective : 0);
     };
-    vv.addEventListener("resize", onViewportChange);
-    vv.addEventListener("scroll", onViewportChange);
+
+    const onNativeIme = (ev: Event) => {
+      const detail = (ev as CustomEvent<number>).detail;
+      nativeIme = typeof detail === "number" && Number.isFinite(detail) ? detail : 0;
+      recomputeInset();
+    };
+
+    recomputeInset();
+    window.addEventListener("kuku-ime-inset", onNativeIme);
+    window.addEventListener("resize", recomputeInset, { passive: true });
+    vv?.addEventListener("resize", recomputeInset);
+    vv?.addEventListener("scroll", recomputeInset);
     return () => {
-      vv.removeEventListener("resize", onViewportChange);
-      vv.removeEventListener("scroll", onViewportChange);
+      window.removeEventListener("kuku-ime-inset", onNativeIme);
+      window.removeEventListener("resize", recomputeInset);
+      vv?.removeEventListener("resize", recomputeInset);
+      vv?.removeEventListener("scroll", recomputeInset);
     };
   }, []);
 
@@ -470,6 +575,106 @@ export default function App() {
       setToast((cur) => (cur === msg ? null : cur));
     }, 4000);
   }, []);
+
+  const isPinAuthError = useCallback((err: unknown): boolean => {
+    const s = String(err);
+    return /pin_or_token_required|invalid_pin_or_token|\u5b89\u5168\u7801|\u5b89\u5168\u4ee4\u724c|security pin|security code/i.test(s);
+  }, []);
+
+  // Mobile Biometrics check + App Lock background re-lock (> 15s in background)
+  useEffect(() => {
+    if (!isMobileClient()) return;
+    void remoteApi
+      .checkMobileBiometric()
+      .then(setBiometricAvailable)
+      .catch(() => {});
+    const onVis = () => {
+      if (document.hidden) {
+        appHiddenAtRef.current = Date.now();
+      } else if (
+        appLockConfig.enabled &&
+        appHiddenAtRef.current > 0 &&
+        Date.now() - appHiddenAtRef.current >= 15_000
+      ) {
+        appHiddenAtRef.current = 0;
+        setAppLocked(true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, [appLockConfig.enabled]);
+
+  // Listen for real-time Tauri host approval requests & mobile-initiated remote desktop sign-out
+  useEffect(() => {
+    let unlistenApproval: (() => void) | undefined;
+    let unlistenSignOut: (() => void) | undefined;
+    void listen("incoming-control-approval", () => {
+      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+    }).then((fn) => {
+      unlistenApproval = fn;
+    });
+    void listen("account-remotely-signed-out", () => {
+      void remoteApi.getAccountSession().then(setAccount).catch(() => {});
+      setCloudNodes([]);
+      setOfficialNodes([]);
+      setHosts([]);
+      setRetainedStage(null);
+      setStageReconnectStatus(null);
+      setSelectedHostId(null);
+      setSelectedTargetId(null);
+      void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+      showToast(t("kuku.remoteSignedOutToast"));
+    }).then((fn) => {
+      unlistenSignOut = fn;
+    });
+    return () => {
+      unlistenApproval?.();
+      unlistenSignOut?.();
+    };
+  }, [showToast, t]);
+
+  // Temporary Device Idle Watchdog (Desktop: auto-expire after XX mins with zero remote session)
+  useEffect(() => {
+    if (isMobileClient() || !account?.signed_in || account.trust_mode !== "temporary") {
+      return;
+    }
+    const timeoutMs = Math.max(1, account.temp_idle_timeout_mins ?? 30) * 60_000;
+    lastRemoteActiveAtRef.current = Date.now();
+    const timer = window.setInterval(() => {
+      const hasOutgoingSession = hosts.some((h) => h.connected);
+      const curHostEvents = agentHostStatus?.input_events_received ?? 0;
+      const hadIncomingActivity = curHostEvents > prevHostInputEventsRef.current;
+      prevHostInputEventsRef.current = curHostEvents;
+      if (hasOutgoingSession || hadIncomingActivity) {
+        lastRemoteActiveAtRef.current = Date.now();
+        return;
+      }
+      if (Date.now() - lastRemoteActiveAtRef.current >= timeoutMs) {
+        void remoteApi
+          .expireTemporarySession()
+          .then((fresh) => {
+            setAccount(fresh);
+            setCloudNodes([]);
+            setOfficialNodes([]);
+            setHosts([]);
+            setSelectedHostId(null);
+            setSelectedTargetId(null);
+            void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+            showToast(t("kuku.tempDeviceExpiredToast"));
+          })
+          .catch(() => {});
+      }
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [
+    account?.signed_in,
+    account?.trust_mode,
+    account?.temp_idle_timeout_mins,
+    hosts,
+    agentHostStatus?.input_events_received,
+    showToast,
+    t,
+  ]);
 
   const refreshHosts = useCallback(async () => {
     try {
@@ -657,12 +862,16 @@ export default function App() {
         const bms = await remoteApi.listSavedBookmarks();
         setBookmarks(bms);
       } catch (err) {
+        if (isPinAuthError(err)) {
+          setPinPromptInput("");
+          setPinPrompt({ label: cleanAddr, addr: cleanAddr });
+        }
         showToast(String(err));
       } finally {
         setConnecting(false);
       }
     },
-    [activateConnectedHost, showToast]
+    [activateConnectedHost, isPinAuthError, showToast]
   );
 
   const hasTransitioningTarget = useMemo(
@@ -999,15 +1208,273 @@ export default function App() {
     [wallEntries, selectedHostId, selectedTargetId]
   );
 
-  const activeHost =
-    windowView.kind === "main" && !standaloneReq && activeSection === "stage"
-      ? stageEntry?.host ?? null
+  const liveActiveHost =
+    windowView.kind === "main" && !standaloneReq && (activeSection === "stage" || miniPipOpen)
+      ? stageEntry?.host ?? selectedHostObj
       : selectedHostObj;
 
-  const activeTarget: RemoteTargetSummary | null =
-    windowView.kind === "main" && !standaloneReq && activeSection === "stage"
-      ? stageEntry?.target ?? null
+  const liveActiveTarget: RemoteTargetSummary | null =
+    windowView.kind === "main" && !standaloneReq && (activeSection === "stage" || miniPipOpen)
+      ? stageEntry?.target ?? selectedTargetObj
       : selectedTargetObj;
+
+  const stageContextActive =
+    windowView.kind === "vm" ||
+    Boolean(standaloneReq) ||
+    (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen));
+
+  useEffect(() => {
+    if (
+      liveActiveHost &&
+      liveActiveTarget &&
+      !manualDisconnectIdsRef.current.has(liveActiveHost.host_id)
+    ) {
+      setRetainedStage((prev) => {
+        if (
+          prev &&
+          prev.host === liveActiveHost &&
+          prev.target === liveActiveTarget
+        ) {
+          return prev;
+        }
+        return { host: liveActiveHost, target: liveActiveTarget };
+      });
+      if (liveActiveHost.connected) {
+        setStageReconnectStatus(null);
+      }
+    }
+  }, [liveActiveHost, liveActiveTarget]);
+
+  const activeHost: ConnectedHostView | null =
+    liveActiveHost ??
+    (stageContextActive &&
+    retainedStage &&
+    !manualDisconnectIdsRef.current.has(retainedStage.host.host_id)
+      ? { ...retainedStage.host, connected: false }
+      : null);
+
+  const activeTarget: RemoteTargetSummary | null =
+    liveActiveTarget ??
+    (stageContextActive &&
+    retainedStage &&
+    !manualDisconnectIdsRef.current.has(retainedStage.host.host_id)
+      ? retainedStage.target
+      : null);
+
+  // Refs for network-switch & 5-attempt auto-reconnect handlers so running retry loops read fresh state
+  const accountLatestRef = useRef(account);
+  accountLatestRef.current = account;
+  const privateCloudLatestRef = useRef(privateCloud);
+  privateCloudLatestRef.current = privateCloud;
+  const cloudNodesLatestRef = useRef(cloudNodes);
+  cloudNodesLatestRef.current = cloudNodes;
+  const selectedSelfHostedLatestRef = useRef(selectedSelfHostedId);
+  selectedSelfHostedLatestRef.current = selectedSelfHostedId;
+  const selectedOfficialLatestRef = useRef(selectedOfficialNodeId);
+  selectedOfficialLatestRef.current = selectedOfficialNodeId;
+  const pinInputLatestRef = useRef(pinInput);
+  pinInputLatestRef.current = pinInput;
+  const retainedStageLatestRef = useRef(retainedStage);
+  retainedStageLatestRef.current = retainedStage;
+  const stageContextActiveRef = useRef(stageContextActive);
+  stageContextActiveRef.current = stageContextActive;
+
+  // Detect cellular <-> Wi-Fi network transitions immediately (`online` + NetworkInformation `change`)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const navConn = (
+      navigator as Navigator & {
+        connection?: EventTarget | null;
+      }
+    ).connection;
+
+    const handleNetSwitch = () => {
+      if (networkSwitchTimerRef.current) {
+        window.clearTimeout(networkSwitchTimerRef.current);
+      }
+      networkSwitchTimerRef.current = window.setTimeout(() => {
+        networkSwitchTimerRef.current = 0;
+        if (typeof navigator !== "undefined" && navigator.onLine === false) {
+          // Offline transition: evict dead socket so stage enters 1/5..5/5 reconnect immediately
+          const curStageHostId = stageContextActiveRef.current
+            ? retainedStageLatestRef.current?.host.host_id ?? null
+            : null;
+          void remoteApi
+            .resetNetworkStack(curStageHostId)
+            .then(() => refreshHosts())
+            .catch(() => {});
+          return;
+        }
+        const curStageHostId = stageContextActiveRef.current
+          ? retainedStageLatestRef.current?.host.host_id ?? null
+          : null;
+        void remoteApi
+          .resetNetworkStack(curStageHostId)
+          .then(async () => {
+            await refreshHosts();
+            void remoteApi.scanLanHosts(450).then(setDiscovered).catch(() => {});
+            if (accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url) {
+              void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+            } else if (privateCloudLatestRef.current?.enabled) {
+              void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+            }
+            if (curStageHostId) {
+              setStageReconnectTrigger((n) => n + 1);
+            }
+          })
+          .catch(() => {});
+      }, 350);
+    };
+
+    window.addEventListener("online", handleNetSwitch);
+    window.addEventListener("offline", handleNetSwitch);
+    navConn?.addEventListener?.("change", handleNetSwitch);
+    return () => {
+      if (networkSwitchTimerRef.current) {
+        window.clearTimeout(networkSwitchTimerRef.current);
+      }
+      window.removeEventListener("online", handleNetSwitch);
+      window.removeEventListener("offline", handleNetSwitch);
+      navConn?.removeEventListener?.("change", handleNetSwitch);
+    };
+  }, [refreshHosts]);
+
+  // 5-Attempt (`1/5` .. `5/5`) Stage Auto-Reconnect Loop across Wi-Fi / 5G / Relay / LAN switches (图 3)
+  const needsStageAutoReconnect = Boolean(
+    stageContextActive &&
+      retainedStage &&
+      (!liveActiveHost || !liveActiveHost.connected) &&
+      !manualDisconnectIdsRef.current.has(retainedStage.host.host_id)
+  );
+  const retainedHostIdForReconnect = retainedStage?.host.host_id ?? null;
+
+  useEffect(() => {
+    if (!needsStageAutoReconnect || !retainedStageLatestRef.current) {
+      return;
+    }
+    let cancelled = false;
+    const MAX_ATTEMPTS = 5;
+
+    const runReconnectLoop = async () => {
+      const snap = retainedStageLatestRef.current;
+      if (!snap) return;
+      const targetHost = snap.host;
+      const targetId = snap.target.id;
+      const hostId = targetHost.host_id;
+      const savedPin =
+        savedAddrPinsRef.current.get(targetHost.addr) ??
+        (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
+
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
+        setStageReconnectStatus({
+          active: true,
+          attempt,
+          maxAttempts: MAX_ATTEMPTS,
+          exhausted: false,
+        });
+
+        try {
+          await remoteApi.resetNetworkStack(hostId).catch(() => {});
+          if (cancelled) return;
+
+          await new Promise((r) => window.setTimeout(r, attempt === 1 ? 250 : 900));
+          if (cancelled) return;
+
+          const [lanPeers, freshMeshNodes] = await Promise.all([
+            remoteApi.scanLanHosts(450).catch(() => [] as DiscoveredPeer[]),
+            accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url
+              ? remoteApi.listCloudMeshNodes().catch(() => [] as MeshNodeSummary[])
+              : privateCloudLatestRef.current?.enabled
+              ? remoteApi.listPrivateCloudPeers().catch(() => [] as MeshNodeSummary[])
+              : Promise.resolve([] as MeshNodeSummary[]),
+          ]);
+          if (cancelled) return;
+          if (lanPeers.length > 0) setDiscovered(lanPeers);
+          if (freshMeshNodes.length > 0) setCloudNodes(freshMeshNodes);
+
+          let reconnectedView: ConnectedHostView | null = null;
+
+          const lanHit = lanPeers.find((p) => p.beacon.host_id === hostId);
+          if (lanHit) {
+            reconnectedView = await remoteApi
+              .connectRemoteHost(lanHit.addr, savedPin, false)
+              .catch(() => null);
+          }
+
+          if (!reconnectedView) {
+            const meshNode =
+              freshMeshNodes.find((n) => n.device_id === hostId) ??
+              cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
+            if (meshNode) {
+              reconnectedView = await remoteApi
+                .smartConnectMeshNode(
+                  meshNode,
+                  savedPin,
+                  selectedSelfHostedLatestRef.current || null,
+                  selectedOfficialLatestRef.current || null,
+                  true
+                )
+                .catch(() => null);
+            }
+          }
+
+          if (
+            !reconnectedView &&
+            targetHost.addr &&
+            !targetHost.addr.startsWith("ws://") &&
+            !targetHost.addr.startsWith("wss://")
+          ) {
+            reconnectedView = await remoteApi
+              .connectRemoteHost(targetHost.addr, savedPin, false)
+              .catch(() => null);
+          }
+
+          if (reconnectedView && reconnectedView.connected) {
+            await refreshHosts();
+            if (!cancelled) {
+              setSelectedHostId(reconnectedView.host_id);
+              const nextTarget =
+                reconnectedView.targets.find((tg) => tg.id === targetId) ??
+                reconnectedView.targets[0];
+              if (nextTarget) {
+                setSelectedTargetId(nextTarget.id);
+              }
+              setStageReconnectStatus(null);
+              setStreamStale(false);
+              setStreamReconnectNonce((n) => n + 1);
+            }
+            return;
+          }
+        } catch {
+          // continue to next retry attempt
+        }
+
+        if (attempt < MAX_ATTEMPTS && !cancelled) {
+          await new Promise((r) => window.setTimeout(r, 1500));
+        }
+      }
+
+      if (!cancelled) {
+        setStageReconnectStatus({
+          active: false,
+          attempt: MAX_ATTEMPTS,
+          maxAttempts: MAX_ATTEMPTS,
+          exhausted: true,
+        });
+      }
+    };
+
+    void runReconnectLoop();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    needsStageAutoReconnect,
+    retainedHostIdForReconnect,
+    stageReconnectTrigger,
+    refreshHosts,
+  ]);
 
   // L3 keyboard-to-multitouch real-time dispatcher when a KeymapProfile HUD is activated.
   useEffect(() => {
@@ -1211,18 +1678,68 @@ export default function App() {
   const activeTargetStatus = activeTarget?.status ?? null;
   const activeTargetRefresh = activeTarget?.refresh_rate ?? 144;
   const streamShouldRun =
-    windowView.kind === "vm" || Boolean(standaloneReq) || (windowView.kind === "main" && activeSection === "stage");
+    windowView.kind === "vm" ||
+    Boolean(standaloneReq) ||
+    (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen));
 
-  // High-FPS WebGL GPU stream loop via localhost binary WebSocket push (with zero-stutter IPC fallback).
   useEffect(() => {
+    autoHideCursorRef.current = autoHideCursor;
+    if (!autoHideCursor && cursorHideTimerRef.current) {
+      window.clearTimeout(cursorHideTimerRef.current);
+      cursorHideTimerRef.current = 0;
+    }
+  }, [autoHideCursor]);
+
+  useEffect(() => {
+    viewOnlyModeRef.current = viewOnlyMode;
+  }, [viewOnlyMode]);
+
+  useEffect(() => {
+    cssRotated90Ref.current = cssRotated90;
+  }, [cssRotated90]);
+
+  useEffect(() => {
+    rightClickModeHeldRef.current = rightClickModeHeld;
+  }, [rightClickModeHeld]);
+
+  // Reset per-session decoder failure guard & hide virtual cursor by default whenever switching target
+  useEffect(() => {
+    h264RuntimeFailedRef.current = false;
+    setForceSafeRelay(false);
+    virtualCursorRef.current = { x: 0.5, y: 0.5, visible: false, dragging: false };
+    setVirtualCursor(virtualCursorRef.current);
+    if (activeHostId) {
+      setSessionTrafficBytes(remoteApi.getSessionTrafficBytes(activeHostId));
+    }
+  }, [activeHostId, activeTargetId]);
+
+  const prevStreamTargetKeyRef = useRef<string>("");
+
+  // Reset per-session frame state ONLY when switching to a different host/target,
+  // NOT when `activeHostConnected` flickers during cellular <-> Wi-Fi auto-reconnect (keeps last frame & zoom intact!).
+  useEffect(() => {
+    const curTargetKey = activeHostId && activeTargetId ? `${activeHostId}::${activeTargetId}` : "";
+    const switchedTarget = curTargetKey !== prevStreamTargetKeyRef.current;
+    prevStreamTargetKeyRef.current = curTargetKey;
+
     lastSeqRef.current = 0;
     activePointersRef.current.clear();
-    viewportRef.current = DEFAULT_VIEWPORT;
-    setViewport(DEFAULT_VIEWPORT);
-    setStreamStale(false);
-    setHasFirstFrame(false);
-    setStreamStats({ fps: 0, w: 0, h: 0 });
-    if (!streamShouldRun || !activeHostId || !activeTargetId) return;
+    if (switchedTarget) {
+      viewportRef.current = DEFAULT_VIEWPORT;
+      setViewport(DEFAULT_VIEWPORT);
+      setStreamStale(false);
+      setHasFirstFrame(false);
+      setStreamStats({ fps: 0, w: 0, h: 0 });
+    } else if (!activeHostConnected) {
+      setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
+    }
+    if (!streamShouldRun || !activeHostId || !activeTargetId) {
+      if (activeHostId && activeHostConnected) {
+        // Pause frame transmission in background (`0 KB/s`) while keeping the KRP session warm!
+        void remoteApi.unsubscribeRemoteStream(activeHostId).catch(() => {});
+      }
+      return;
+    }
     const activeState = activeTargetStatus === "running" || activeTargetStatus === "online";
     if (!activeState) return;
 
@@ -1316,12 +1833,17 @@ export default function App() {
 
     const ensureH264Decoder = (support: H264CodecSupport): HardwareH264StreamDecoder => {
       if (!h264Decoder) {
+        let ackCounter = 0;
         h264Decoder = new HardwareH264StreamDecoder(
           support.codec,
-          (frame, w, h, seq) => {
+          (frame, w, h, seq, decodeMs) => {
             if (cancelled) {
               frame.close();
               return;
+            }
+            ackCounter = (ackCounter + 1) % 10;
+            if (ackCounter === 0) {
+              remoteApi.sendRemoteVideoAck(activeHostId, seq, decodeMs);
             }
             if (pendingVideoFrame) {
               pendingVideoFrame.frame.close();
@@ -1341,7 +1863,7 @@ export default function App() {
             if (cancelled || h264RuntimeFailedRef.current) return;
             h264RuntimeFailedRef.current = true;
             void remoteApi
-              .subscribeRemoteStream(activeHostId, activeTargetId, activeTargetRefresh || 144, false)
+              .subscribeRemoteStream(activeHostId, activeTargetId, targetStreamFps || activeTargetRefresh || 60, false)
               .catch(() => {});
           },
           support.hardwareAcceleration
@@ -1357,18 +1879,40 @@ export default function App() {
       if (preferH264 && support) {
         ensureH264Decoder(support);
       }
+      const reqFps = Math.max(30, targetStreamFps || activeTargetRefresh || 60);
       void remoteApi
         .subscribeRemoteStream(
           activeHostId,
           activeTargetId,
-          activeTargetRefresh || 144,
+          reqFps,
           preferH264
         )
+        .then(() => {
+          if (!cancelled && (customBitrateMbps != null || qualityPreset !== "auto")) {
+            void remoteApi
+              .setRemoteStreamQuality(
+                activeHostId,
+                activeTargetId,
+                qualityPreset,
+                reqFps,
+                null,
+                customBitrateMbps != null ? customBitrateMbps * 1000 : null
+              )
+              .catch(() => {});
+          }
+        })
         .catch(() => {});
     });
 
+    let lastTrafficUiSyncAt = 0;
     const enqueueBuffer = (buf: ArrayBuffer) => {
       if (cancelled) return;
+      remoteApi.recordSessionTraffic(activeHostId, buf.byteLength);
+      const nowPerf = performance.now();
+      if (nowPerf - lastTrafficUiSyncAt >= 650) {
+        lastTrafficUiSyncAt = nowPerf;
+        setSessionTrafficBytes(remoteApi.getSessionTrafficBytes(activeHostId));
+      }
       // 7-byte OP_CURSOR_SHAPE_SYNC (0x08) pushed directly over frame_ws (< 1ms latency)
       if (buf.byteLength === 7) {
         const u8 = new Uint8Array(buf);
@@ -1574,7 +2118,29 @@ export default function App() {
       window.removeEventListener("resize", invalidate);
       window.removeEventListener("scroll", invalidate, true);
     };
-  }, [activeSection, activeHostId, activeTargetId]);
+  }, [
+    activeSection,
+    miniPipOpen,
+    cssRotated90,
+    activeHostId,
+    activeTargetId,
+  ]);
+
+  const scheduleCursorAutoHide = useCallback(() => {
+    if (cursorHideTimerRef.current) {
+      window.clearTimeout(cursorHideTimerRef.current);
+      cursorHideTimerRef.current = 0;
+    }
+    if (!autoHideCursorRef.current) return;
+    cursorHideTimerRef.current = window.setTimeout(() => {
+      cursorHideTimerRef.current = 0;
+      const cur = virtualCursorRef.current;
+      if (cur.visible && !cur.dragging) {
+        virtualCursorRef.current = { ...cur, visible: false };
+        setVirtualCursor(virtualCursorRef.current);
+      }
+    }, 2500);
+  }, []);
 
   const handleCanvasPointer = useCallback(
     (
@@ -1603,8 +2169,16 @@ export default function App() {
         }
         const stageRect = cachedStageRectRef.current;
         const wrapRect = cachedWrapRectRef.current;
+        const isRot90 = cssRotated90Ref.current;
+        const effBoxW = isRot90 ? stageRect.height : stageRect.width;
+        const effBoxH = isRot90 ? stageRect.width : stageRect.height;
+        const effWrapW = isRot90 ? wrapRect.height : wrapRect.width;
+        const effWrapH = isRot90 ? wrapRect.width : wrapRect.height;
+        const remoteAspect =
+          (streamStats.w || activeTarget.resolution[0] || 1920) /
+          Math.max(1, streamStats.h || activeTarget.resolution[1] || 1080);
         const setVp = (next: ViewportTransform) => {
-          const clamped = clampViewport(next);
+          const clamped = clampViewport(next, effBoxW, effBoxH, effWrapW, effWrapH);
           viewportRef.current = clamped;
           setViewport(clamped);
         };
@@ -1617,9 +2191,14 @@ export default function App() {
             y: Math.round(clampedY * 65535),
           };
           setVirtualCursor({ x: clampedX, y: clampedY, visible, dragging });
+          if (visible && !dragging) {
+            scheduleCursorAutoHide();
+          }
         };
+        const effectiveModifiers = stickyModifiersRef.current | heldEdgeModifiersRef.current;
+        const clickBtnMask = rightClickModeHeldRef.current ? 2 : 1;
 
-        // ---- UU-Remote Mobile/Tablet Touch Control (Trackpad + Direct Touch + Pinch Zoom) ----
+        // ---- KuKu-Remote Mobile/Tablet Touch Control (Trackpad + Direct Touch + Pinch Zoom) ----
         if (e.pointerType === "touch") {
           const g = touchGestureRef.current;
           const clearLongPress = () => {
@@ -1645,52 +2224,65 @@ export default function App() {
                 g.doubleTapDragging = false;
                 const vc = virtualCursorRef.current;
                 updateVirtualCursor(vc.x, vc.y, desktopTouchMode === "trackpad", false);
-                void remoteApi.sendRemotePointer(
-                  activeHost.host_id,
-                  false,
-                  0,
-                  Math.round(vc.x * 65535),
-                  Math.round(vc.y * 65535)
-                );
+                if (!viewOnlyModeRef.current) {
+                  void remoteApi.sendRemotePointer(
+                    activeHost.host_id,
+                    false,
+                    0,
+                    Math.round(vc.x * 65535),
+                    Math.round(vc.y * 65535)
+                  );
+                }
               }
               if (g.directDownActive) {
                 g.directDownActive = false;
-                void remoteApi.sendRemotePointer(
-                  activeHost.host_id,
-                  false,
-                  0,
-                  lastDesktopPosRef.current.x,
-                  lastDesktopPosRef.current.y
-                );
+                if (!viewOnlyModeRef.current) {
+                  void remoteApi.sendRemotePointer(
+                    activeHost.host_id,
+                    false,
+                    0,
+                    lastDesktopPosRef.current.x,
+                    lastDesktopPosRef.current.y
+                  );
+                }
               }
               const pts = Array.from(g.pointers.values());
+              const initDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+              const initMidX = (pts[0].x + pts[1].x) / 2;
+              const initMidY = (pts[0].y + pts[1].y) / 2;
               g.twoFingerActive = true;
+              g.twoFingerMode = desktopTouchMode === "touch" ? "pinch_pan" : "undecided";
               g.twoFingerDownAt = performance.now();
               g.twoFingerMoved = 0;
-              g.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-              g.pinchStartZoom = viewportRef.current.zoom;
-              g.prevMidX = (pts[0].x + pts[1].x) / 2;
-              g.prevMidY = (pts[0].y + pts[1].y) / 2;
+              g.initDist = initDist;
+              g.initMidX = initMidX;
+              g.initMidY = initMidY;
+              g.prevDist = initDist;
+              g.prevMidX = initMidX;
+              g.prevMidY = initMidY;
               return;
             }
+
+            if (viewOnlyModeRef.current) return;
 
             if (g.pointers.size === 1) {
               g.moved = false;
               g.longPressed = false;
               g.twoFingerActive = false;
+              g.twoFingerMode = "undecided";
 
               if (desktopTouchMode === "trackpad") {
                 const vc = virtualCursorRef.current;
                 const now = performance.now();
                 if (now - g.lastTapAt < 300) {
-                  // UU-Remote double-tap-and-drag: immediately press Left Mouse for smooth window drag/text selection!
+                  // KuKu-Remote double-tap-and-drag: immediately press Left Mouse for smooth window drag/text selection!
                   g.doubleTapDragging = true;
                   g.lastTapAt = 0;
                   updateVirtualCursor(vc.x, vc.y, true, true);
                   void remoteApi.sendRemotePointer(
                     activeHost.host_id,
                     false,
-                    1,
+                    clickBtnMask,
                     Math.round(vc.x * 65535),
                     Math.round(vc.y * 65535)
                   );
@@ -1717,7 +2309,8 @@ export default function App() {
                   e.clientX,
                   e.clientY,
                   stageRect,
-                  viewportRef.current
+                  viewportRef.current,
+                  isRot90
                 );
                 const px = Math.round(rx * 65535);
                 const py = Math.round(ry * 65535);
@@ -1726,7 +2319,7 @@ export default function App() {
                   updateVirtualCursor(rx, ry, false, false);
                 }
                 g.directDownActive = true;
-                void remoteApi.sendRemotePointer(activeHost.host_id, false, 1, px, py);
+                void remoteApi.sendRemotePointer(activeHost.host_id, false, clickBtnMask, px, py);
                 clearLongPress();
                 g.longPressTimer = window.setTimeout(() => {
                   g.longPressTimer = 0;
@@ -1743,6 +2336,7 @@ export default function App() {
                 }, 420);
               }
             }
+            void effectiveModifiers;
             return;
           }
 
@@ -1759,48 +2353,79 @@ export default function App() {
               const curDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
               const midX = (pts[0].x + pts[1].x) / 2;
               const midY = (pts[0].y + pts[1].y) / 2;
-              const midDx = midX - g.prevMidX;
-              const midDy = midY - g.prevMidY;
+              const rawMidDx = midX - g.prevMidX;
+              const rawMidDy = midY - g.prevMidY;
+              const midDx = isRot90 ? rawMidDy : rawMidDx;
+              const midDy = isRot90 ? -rawMidDx : rawMidDy;
+              const prevDist = g.prevDist || curDist;
+              g.prevDist = curDist;
               g.prevMidX = midX;
               g.prevMidY = midY;
               g.twoFingerMoved += Math.hypot(midDx, midDy);
 
-              const distDelta = Math.abs(curDist - g.pinchStartDist);
-              if (g.pinchStartDist > 24 && distDelta > 10) {
-                const nextRawZoom = g.pinchStartZoom * (curDist / g.pinchStartDist);
-                const anchor =
-                  desktopTouchMode === "trackpad" && virtualCursorRef.current.visible
-                    ? { nx: virtualCursorRef.current.x, ny: virtualCursorRef.current.y }
-                    : clientToRemoteNorm(midX, midY, stageRect, viewportRef.current);
-                setVp(
-                  pinchZoomAround(
-                    viewportRef.current,
-                    nextRawZoom,
-                    anchor.nx,
-                    anchor.ny,
-                    midDx,
-                    midDy,
-                    stageRect.width,
-                    stageRect.height
-                  )
-                );
-                g.pinchStartDist = curDist;
-                g.pinchStartZoom = viewportRef.current.zoom;
-              } else if (desktopTouchMode === "trackpad") {
-                if (Math.abs(midDx) > 0.4 || Math.abs(midDy) > 0.4) {
-                  void remoteApi.sendRemoteWheel(activeHost.host_id, false, midDx * 1.45, midDy * 1.45);
+              // Scroll-First 2-Finger Intent Lock:
+              // Sliding two fingers up/down/sideways locks cleanly into wheel scroll and NEVER
+              // triggers accidental zoom; intentional radial pinch locks into simultaneous zoom+pan!
+              if (g.twoFingerMode === "undecided") {
+                const rawSpanDelta = Math.abs(curDist - g.initDist);
+                const rawTotalMidX = midX - g.initMidX;
+                const rawTotalMidY = midY - g.initMidY;
+                const totalMidMove = Math.hypot(rawTotalMidX, rawTotalMidY);
+                const totalVertMove = Math.abs(isRot90 ? -rawTotalMidX : rawTotalMidY);
+                const d0x = pts[0].x - pts[0].startX;
+                const d0y = pts[0].y - pts[0].startY;
+                const d1x = pts[1].x - pts[1].startX;
+                const d1y = pts[1].y - pts[1].startY;
+                const sameDirection = d0x * d1x + d0y * d1y > 0;
+
+                if (
+                  (totalVertMove >= 8 && rawSpanDelta < 28) ||
+                  (totalMidMove >= 10 && sameDirection && totalMidMove >= rawSpanDelta * 0.72)
+                ) {
+                  g.twoFingerMode = "scroll";
+                } else if (
+                  g.initDist > 22 &&
+                  rawSpanDelta >= 26 &&
+                  rawSpanDelta > totalMidMove * 1.12
+                ) {
+                  g.twoFingerMode = "pinch_pan";
+                } else {
+                  return;
                 }
-              } else if (viewportRef.current.zoom > 1.01) {
-                setVp({
-                  zoom: viewportRef.current.zoom,
-                  panX: viewportRef.current.panX + midDx / Math.max(1, stageRect.width * viewportRef.current.zoom),
-                  panY: viewportRef.current.panY + midDy / Math.max(1, stageRect.height * viewportRef.current.zoom),
-                });
               }
+
+              if (g.twoFingerMode === "scroll") {
+                if (!viewOnlyModeRef.current && (Math.abs(midDx) > 0.3 || Math.abs(midDy) > 0.3)) {
+                  void remoteApi.sendRemoteWheel(activeHost.host_id, false, midDx * 1.65, midDy * 1.65);
+                }
+                return;
+              }
+
+              // Simultaneous 2-finger pinch-zoom + free 2D canvas drag (up / down / left / right)
+              const frameScale = prevDist > 16 && curDist > 16 ? curDist / prevDist : 1;
+              const nextRawZoom = viewportRef.current.zoom * frameScale;
+              const anchor =
+                desktopTouchMode === "trackpad" && virtualCursorRef.current.visible
+                  ? { nx: virtualCursorRef.current.x, ny: virtualCursorRef.current.y }
+                  : clientToRemoteNorm(midX, midY, stageRect, viewportRef.current, isRot90);
+              setVp(
+                pinchZoomAround(
+                  viewportRef.current,
+                  nextRawZoom,
+                  anchor.nx,
+                  anchor.ny,
+                  midDx,
+                  midDy,
+                  effBoxW,
+                  effBoxH,
+                  effWrapW,
+                  effWrapH
+                )
+              );
               return;
             }
 
-            if (g.twoFingerActive || g.longPressed) return;
+            if (viewOnlyModeRef.current || g.twoFingerActive || g.longPressed) return;
             if (Math.hypot(e.clientX - p.startX, e.clientY - p.startY) > 8) {
               g.moved = true;
               clearLongPress();
@@ -1812,20 +2437,23 @@ export default function App() {
                 dyPx,
                 wrapRect.width || stageRect.width,
                 wrapRect.height || stageRect.height,
-                viewportRef.current.zoom
+                viewportRef.current.zoom,
+                pointerSpeed,
+                isRot90,
+                remoteAspect
               );
               const nextX = Math.min(1, Math.max(0, virtualCursorRef.current.x + dnx));
               const nextY = Math.min(1, Math.max(0, virtualCursorRef.current.y + dny));
-              const heldBtns = (g.doubleTapDragging ? 1 : 0) | heldFloatingButtonsRef.current;
+              const heldBtns = (g.doubleTapDragging ? clickBtnMask : 0) | heldFloatingButtonsRef.current;
               updateVirtualCursor(nextX, nextY, true, heldBtns !== 0);
               const panned = autoPanForCursor(
                 nextX,
                 nextY,
                 viewportRef.current,
-                stageRect.width,
-                stageRect.height,
-                wrapRect.width,
-                wrapRect.height
+                effBoxW,
+                effBoxH,
+                effWrapW,
+                effWrapH
               );
               if (panned !== viewportRef.current) setVp(panned);
               void remoteApi.sendRemotePointer(
@@ -1840,12 +2468,13 @@ export default function App() {
                 e.clientX,
                 e.clientY,
                 stageRect,
-                viewportRef.current
+                viewportRef.current,
+                isRot90
               );
               const px = Math.round(rx * 65535);
               const py = Math.round(ry * 65535);
               lastDesktopPosRef.current = { x: px, y: py };
-              void remoteApi.sendRemotePointer(activeHost.host_id, false, 1, px, py);
+              void remoteApi.sendRemotePointer(activeHost.host_id, false, clickBtnMask, px, py);
             }
             return;
           }
@@ -1858,7 +2487,9 @@ export default function App() {
           if (g.twoFingerActive) {
             if (g.pointers.size === 0) {
               if (
+                !viewOnlyModeRef.current &&
                 desktopTouchMode === "trackpad" &&
+                g.twoFingerMode === "undecided" &&
                 g.twoFingerMoved < 16 &&
                 performance.now() - g.twoFingerDownAt < 280
               ) {
@@ -1871,9 +2502,12 @@ export default function App() {
                 });
               }
               g.twoFingerActive = false;
+              g.twoFingerMode = "undecided";
             }
             return;
           }
+
+          if (viewOnlyModeRef.current) return;
 
           if (desktopTouchMode === "trackpad") {
             const cur = virtualCursorRef.current;
@@ -1890,7 +2524,7 @@ export default function App() {
               performance.now() - upPtr.downAt < 280
             ) {
               g.lastTapAt = performance.now();
-              void remoteApi.sendRemotePointer(activeHost.host_id, false, 1, px, py).then(() => {
+              void remoteApi.sendRemotePointer(activeHost.host_id, false, clickBtnMask, px, py).then(() => {
                 void remoteApi.sendRemotePointer(activeHost.host_id, false, 0, px, py);
               });
             }
@@ -1900,7 +2534,8 @@ export default function App() {
               e.clientX,
               e.clientY,
               stageRect,
-              viewportRef.current
+              viewportRef.current,
+              isRot90
             );
             const px = Math.round(rx * 65535);
             const py = Math.round(ry * 65535);
@@ -1909,6 +2544,8 @@ export default function App() {
           }
           return;
         }
+
+        if (viewOnlyModeRef.current) return;
 
         // ---- Desktop Native Mouse / Trackpad Control (Zero-Lag, rAF-Coalesced Hover, Side Buttons) ----
         if (virtualCursorRef.current.visible) {
@@ -1976,6 +2613,7 @@ export default function App() {
         return;
       }
 
+      if (viewOnlyModeRef.current) return;
       const [tw, th] = activeTarget.resolution;
       const x = Math.round(nx * Math.max(1, tw - 1));
       const y = Math.round(ny * Math.max(1, th - 1));
@@ -2014,7 +2652,17 @@ export default function App() {
         void remoteApi.sendRemoteMultitouch(activeHost.host_id, slots, false);
       }
     },
-    [activeHost, activeTarget, activeIsDesktop, relativeMouseLocked, desktopTouchMode]
+    [
+      activeHost,
+      activeTarget,
+      activeIsDesktop,
+      relativeMouseLocked,
+      desktopTouchMode,
+      pointerSpeed,
+      streamStats.w,
+      streamStats.h,
+      scheduleCursorAutoHide,
+    ]
   );
 
   // Track Pointer Lock state (Esc automatically releases pointer lock on desktop browsers/webviews).
@@ -2128,20 +2776,79 @@ export default function App() {
     setStickyModifiers(next);
   }, []);
 
+  const handleSetStickyModifiers = useCallback((mask: number) => {
+    stickyModifiersRef.current = mask;
+    setStickyModifiers(mask);
+  }, []);
+
   const handleTapVirtualHidKey = useCallback(
-    (usage: number) => {
-      if (!activeHost) return;
-      const mods = stickyModifiersRef.current;
+    (usage: number, modifiersOverride?: number) => {
+      if (!activeHost || viewOnlyModeRef.current) return;
+      const mods =
+        modifiersOverride !== undefined
+          ? modifiersOverride
+          : stickyModifiersRef.current | heldEdgeModifiersRef.current;
       void remoteApi
         .sendRemoteHidKey(activeHost.host_id, usage, true, mods)
         .then(() => remoteApi.sendRemoteHidKey(activeHost.host_id, usage, false, mods))
         .catch(() => {});
-      if (mods !== 0) {
+      if (modifiersOverride === undefined && stickyModifiersRef.current !== 0) {
         stickyModifiersRef.current = 0;
         setStickyModifiers(0);
       }
     },
     [activeHost]
+  );
+
+  const handleDirectText = useCallback(
+    (text: string) => {
+      if (!activeHost || !text || viewOnlyModeRef.current) return;
+      void remoteApi.sendRemoteText(activeHost.host_id, text).catch((err) => showToast(String(err)));
+    },
+    [activeHost, showToast]
+  );
+
+  const handleToggleRotateScreen = useCallback(() => {
+    const nextRot = !cssRotated90Ref.current;
+    const scr = (window.screen as Screen & {
+      orientation?: { lock?: (mode: string) => Promise<void>; unlock?: () => void };
+    })?.orientation;
+    if (scr?.lock) {
+      scr
+        .lock(nextRot ? "landscape" : "portrait")
+        .then(() => {
+          setCssRotated90(false);
+        })
+        .catch(() => {
+          // OS Portrait Lock active or WebView denies screen.orientation.lock -> instant CSS 90° rotation!
+          setCssRotated90(nextRot);
+        });
+    } else {
+      setCssRotated90(nextRot);
+    }
+  }, []);
+
+  const handleApplyStreamQuality = useCallback(
+    (preset: StreamQualityPreset, customMbps: number | null, nextFps?: number) => {
+      const fpsVal = nextFps ?? targetStreamFps;
+      setQualityPreset(preset);
+      setCustomBitrateMbps(customMbps);
+      if (nextFps !== undefined) {
+        setTargetStreamFps(nextFps);
+      }
+      if (!activeHost || !activeTarget) return;
+      void remoteApi
+        .setRemoteStreamQuality(
+          activeHost.host_id,
+          activeTarget.id,
+          preset,
+          fpsVal,
+          null,
+          customMbps != null ? customMbps * 1000 : null
+        )
+        .catch((err) => showToast(String(err)));
+    },
+    [activeHost, activeTarget, targetStreamFps, showToast]
   );
 
   const handleToggleRelativeMouse = useCallback(() => {
@@ -2152,17 +2859,6 @@ export default function App() {
       canvasRef.current?.requestPointerLock?.();
     }
   }, [activeIsDesktop]);
-
-  const handleChangeQualityPreset = useCallback(
-    (preset: StreamQualityPreset) => {
-      setQualityPreset(preset);
-      if (!activeHost || !activeTarget) return;
-      void remoteApi
-        .setRemoteStreamQuality(activeHost.host_id, activeTarget.id, preset)
-        .catch((err) => showToast(String(err)));
-    },
-    [activeHost, activeTarget, showToast]
-  );
 
   const handleToggleAutoClipboard = useCallback(() => {
     const next = !autoClipboard;
@@ -2320,6 +3016,7 @@ export default function App() {
   const displayVersion = flavorInfo?.app_version ?? "0.1.0.0000";
 
   const handleSubmitAccount = async () => {
+    if (authMode === "qr") return;
     if (authMode === "private") {
       await handleSavePrivateCloud();
       return;
@@ -2418,6 +3115,7 @@ export default function App() {
   const handleEnterVmControl = (hostId: string, target: RemoteTargetSummary) => {
     setSelectedHostId(hostId);
     setSelectedTargetId(target.id);
+    setMiniPipOpen(false);
     if (isMobileClient()) {
       addWallTarget(hostId, target.id);
       setActiveSection("stage");
@@ -2428,6 +3126,36 @@ export default function App() {
       setActiveSection("stage");
     });
   };
+
+  const disconnectHostCleanly = useCallback(
+    (hostId: string) => {
+      const hostObj = hosts.find((h) => h.host_id === hostId);
+      const tid = hostObj?.targets[0]?.id ?? "display-0";
+      if (lockHostOnExit) {
+        void remoteApi.sendRemoteKeyCombo(hostId, tid, "lock_screen").catch(() => {});
+      }
+      if (restoreSoundOnExit && hostMuted) {
+        void remoteApi.sendRemoteKeyCombo(hostId, tid, "host_mute_off").catch(() => {});
+        setHostMuted(false);
+      }
+      if (blackoutEnabled) {
+        void remoteApi.controlRemoteTarget(hostId, tid, "blackout_off").catch(() => {});
+        setBlackoutEnabled(false);
+      }
+      remoteApi.resetSessionTraffic(hostId);
+      setSessionTrafficBytes(0);
+      setMiniPipOpen(false);
+      setCssRotated90(false);
+      setStageReconnectStatus(null);
+      setRetainedStage((prev) => (prev?.host.host_id === hostId ? null : prev));
+      manualDisconnectIdsRef.current.add(hostId);
+      knownConnectedRef.current.delete(hostId);
+      pendingReconnectRef.current.delete(hostId);
+      setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+      void remoteApi.disconnectRemoteHost(hostId).then(refreshHosts);
+    },
+    [hosts, lockHostOnExit, restoreSoundOnExit, hostMuted, blackoutEnabled, refreshHosts]
+  );
 
   const handleSelectConnectedTarget = (
     host: ConnectedHostView,
@@ -2467,7 +3195,18 @@ export default function App() {
         selectedOfficialNodeId || null
       )
       .then((view) => activateConnectedHost(view, targetId, dest))
-      .catch((e) => showToast(String(e)))
+      .catch((e) => {
+        if (isPinAuthError(e)) {
+          setPinPromptInput("");
+          setPinPrompt({
+            label: node.display_name,
+            meshNode: node,
+            meshTargetId: targetId,
+            meshDest: dest,
+          });
+        }
+        showToast(String(e));
+      })
       .finally(() => setConnecting(false));
   };
 
@@ -2490,6 +3229,30 @@ export default function App() {
       streamStale={streamStale}
       setStreamStale={setStreamStale}
       activeKeymap={activeKeymap}
+      presets={presets}
+      onToggleKeymapMaster={() => {
+        if (activeKeymap) {
+          setActiveKeymap(null);
+        } else if (presets.length > 0) {
+          const p = presets[0];
+          void remoteApi
+            .getBuiltinKeymapProfile(p.id, `com.kukuvm.preset.${p.id}`)
+            .then((prof) => {
+              setActiveKeymap(prof);
+              showToast(t("drawer.keymapActivated", { name: p.name }));
+            })
+            .catch((e) => showToast(String(e)));
+        }
+      }}
+      onSelectPreset={(p) => {
+        void remoteApi
+          .getBuiltinKeymapProfile(p.id, `com.kukuvm.preset.${p.id}`)
+          .then((prof) => {
+            setActiveKeymap(prof);
+            showToast(t("drawer.keymapActivated", { name: p.name }));
+          })
+          .catch((e) => showToast(String(e)));
+      }}
       keyboardInsetPx={keyboardInsetPx}
       quickTextInput={quickTextInput}
       setQuickTextInput={setQuickTextInput}
@@ -2527,7 +3290,13 @@ export default function App() {
         void remoteApi.sendRemoteWheel(activeHost.host_id, false, 0, dy);
       }}
       qualityPreset={qualityPreset}
-      onChangeQualityPreset={handleChangeQualityPreset}
+      onChangeQualityPreset={(preset) => handleApplyStreamQuality(preset, null)}
+      targetFps={targetStreamFps}
+      onChangeTargetFps={(fps) => handleApplyStreamQuality(qualityPreset, customBitrateMbps, fps)}
+      customBitrateMbps={customBitrateMbps}
+      onApplyStreamQuality={(preset, mbps) => handleApplyStreamQuality(preset, mbps)}
+      sessionTrafficBytes={sessionTrafficBytes}
+      liveRttMs={activeHost?.rtt_ms ?? 0}
       relativeMouseLocked={relativeMouseLocked}
       onToggleRelativeMouse={handleToggleRelativeMouse}
       remoteCursorCss={remoteCursorCss}
@@ -2546,11 +3315,109 @@ export default function App() {
       viewport={viewport}
       onResetViewport={handleResetViewport}
       virtualCursor={virtualCursor}
+      pointerSpeed={pointerSpeed}
+      onChangePointerSpeed={setPointerSpeed}
+      autoHideCursor={autoHideCursor}
+      onToggleAutoHideCursor={() => setAutoHideCursor((v) => !v)}
+      viewOnlyMode={viewOnlyMode}
+      onToggleViewOnlyMode={() => setViewOnlyMode((v) => !v)}
+      cssRotated90={cssRotated90}
+      onToggleRotateScreen={handleToggleRotateScreen}
+      rightClickModeHeld={rightClickModeHeld}
+      onRightClickModeHold={setRightClickModeHeld}
+      onModifierHold={(bit, held) => {
+        if (held) {
+          heldEdgeModifiersRef.current |= bit;
+        } else {
+          heldEdgeModifiersRef.current &= ~bit;
+        }
+      }}
+      hostMuted={hostMuted}
+      onToggleHostMuted={() => {
+        if (!activeHost || !activeTarget) return;
+        const next = !hostMuted;
+        setHostMuted(next);
+        void remoteApi
+          .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, next ? "host_mute_on" : "host_mute_off")
+          .catch((e) => showToast(String(e)));
+      }}
+      restoreSoundOnExit={restoreSoundOnExit}
+      onToggleRestoreSoundOnExit={() => setRestoreSoundOnExit((v) => !v)}
+      blackoutEnabled={blackoutEnabled}
+      onToggleBlackout={() => {
+        if (!activeHost || !activeTarget) return;
+        const next = !blackoutEnabled;
+        setBlackoutEnabled(next);
+        void remoteApi
+          .controlRemoteTarget(activeHost.host_id, activeTarget.id, next ? "blackout_on" : "blackout_off")
+          .then(refreshHosts)
+          .catch((e) => showToast(String(e)));
+      }}
+      lockHostOnExit={lockHostOnExit}
+      onToggleLockHostOnExit={() => setLockHostOnExit((v) => !v)}
+      autoUnlockEnabled={Boolean(activeHost && autoUnlockMap[activeHost.host_id]?.enabled)}
+      autoUnlockPassword={(activeHost && autoUnlockMap[activeHost.host_id]?.password) ?? ""}
+      onChangeAutoUnlock={(enabled, password) => {
+        if (!activeHost) return;
+        setAutoUnlockMap((prev) => {
+          const next = { ...prev, [activeHost.host_id]: { enabled, password } };
+          try {
+            window.localStorage.setItem("kuku-remote-auto-unlock-v1", JSON.stringify(next));
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+      }}
+      onTriggerAutoUnlockNow={() => {
+        if (!activeHost || !activeTarget) return;
+        const pwd = autoUnlockMap[activeHost.host_id]?.password;
+        if (!pwd) return;
+        void remoteApi
+          .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, "wake_screen")
+          .then(() => new Promise((r) => window.setTimeout(r, 180)))
+          .then(() => remoteApi.sendRemoteText(activeHost.host_id, `${pwd}\n`))
+          .catch((e) => showToast(String(e)));
+      }}
+      forceSafeRelay={forceSafeRelay}
+      onToggleForceSafeRelay={() => {
+        if (!activeHost) return;
+        const next = !forceSafeRelay;
+        setForceSafeRelay(next);
+        if (next) {
+          void remoteApi
+            .reconnectHostViaRelay(activeHost.host_id, pinInput || null)
+            .then(() => refreshHosts())
+            .then(() => setStreamReconnectNonce((n) => n + 1))
+            .then(() => showToast(t("kuku.relaySwitchedToast")))
+            .catch((e) => {
+              setForceSafeRelay(false);
+              showToast(String(e));
+            });
+        }
+      }}
+      onEnterMiniWindow={() => {
+        setCssRotated90(false);
+        setMiniPipOpen(true);
+        setActiveSection("devices");
+      }}
+      onOpenFileTransfer={() => {
+        setCssRotated90(false);
+        setActiveSection("transfer");
+      }}
+      onDisconnectSession={() => {
+        if (activeHost) {
+          disconnectHostCleanly(activeHost.host_id);
+        }
+        setActiveSection("devices");
+      }}
       smartMacWinMap={smartMacWinMap}
       onToggleSmartMacWinMap={() => setSmartMacWinMap((v) => !v)}
       stickyModifiers={stickyModifiers}
       onToggleStickyModifier={handleToggleStickyModifier}
+      onSetStickyModifiers={handleSetStickyModifiers}
       onTapVirtualHidKey={handleTapVirtualHidKey}
+      onDirectText={handleDirectText}
       onSelectTarget={(host, target) => {
         setSelectedHostId(host.host_id);
         setSelectedTargetId(target.id);
@@ -2577,31 +3444,23 @@ export default function App() {
       onReconnect={() => {
         if (!activeHost || !activeTarget) return;
         setStreamStale(false);
+        if (!activeHost.connected) {
+          setStageReconnectTrigger((n) => n + 1);
+          return;
+        }
         const targetHostId = activeHost.host_id;
         const targetId = activeTarget.id;
         const targetFps = activeTarget.refresh_rate || 90;
         const preferH264 = Boolean(h264CodecRef.current && !h264RuntimeFailedRef.current);
-        const matchedNode = cloudNodes.find((n) => n.device_id === targetHostId);
-        if (!activeHost.connected && matchedNode) {
-          void remoteApi
-            .smartConnectMeshNode(
-              matchedNode,
-              pinInput,
-              selectedSelfHostedId || null,
-              selectedOfficialNodeId || null
-            )
-            .then(() => refreshHosts())
-            .then(() =>
-              remoteApi.subscribeRemoteStream(targetHostId, targetId, targetFps, preferH264)
-            )
-            .then(() => setStreamReconnectNonce((n) => n + 1))
-            .catch((err) => showToast(String(err)));
-          return;
-        }
         void remoteApi
           .subscribeRemoteStream(targetHostId, targetId, targetFps, preferH264)
           .then(() => setStreamReconnectNonce((n) => n + 1))
           .catch((err) => showToast(String(err)));
+      }}
+      reconnectStatus={stageReconnectStatus}
+      onRetryReconnectNow={() => {
+        setStageReconnectStatus(null);
+        setStageReconnectTrigger((n) => n + 1);
       }}
       onSendNav={(nav) => {
         if (activeHost) void remoteApi.sendRemoteNav(activeHost.host_id, nav);
@@ -2646,17 +3505,27 @@ export default function App() {
           })
           .catch((err) => showToast(String(err)));
       }}
-      onBackToDevices={() => setActiveSection("devices")}
+      onBackToDevices={() => {
+        setCssRotated90(false);
+        if (stageReconnectStatus?.exhausted) {
+          setStageReconnectStatus(null);
+          setRetainedStage(null);
+        }
+        setActiveSection("devices");
+      }}
       onOpenAuthModal={() => {
-        setAuthMode("login");
+        setAuthMode(isMobileClient() ? "login" : "qr");
         setAccountModalOpen(true);
       }}
     />
   );
 
+  const isMobileUi = isMobileClient();
+
   const renderSettingsView = () => (
     <SettingsCenterView
       t={t}
+      isMobile={isMobileUi}
       account={account}
       policy={policy}
       flavorInfo={flavorInfo}
@@ -2682,7 +3551,18 @@ export default function App() {
       setSelectedOfficialNodeId={setSelectedOfficialNodeId}
       selfHostedNodes={selfHostedNodes}
       selectedSelfHostedId={selectedSelfHostedId}
-      setSelectedSelfHostedId={setSelectedSelfHostedId}
+      setSelectedSelfHostedId={(val) => {
+        setSelectedSelfHostedId(val);
+        window.setTimeout(() => {
+          void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+        }, 120);
+      }}
+      appLockConfig={appLockConfig}
+      onOpenAppLockSetup={() => setAppLockSetupOpen(true)}
+      onLockNow={() => {
+        if (appLockConfig.enabled) setAppLocked(true);
+      }}
+      onOpenQrScanner={() => setQrScannerOpen(true)}
       onOpenAuthModal={(mode) => {
         setAuthMode(mode);
         setAccountModalOpen(true);
@@ -2693,17 +3573,21 @@ export default function App() {
         setDeletePwdInput("");
         setAccountManageOpen(true);
       }}
-      onSignOut={() =>
-        void remoteApi.signOutAccount().then((s) => {
-          setAccount(s);
-          setCloudNodes([]);
-          setOfficialNodes([]);
-          setHosts([]);
-          setSelectedHostId(null);
-          setSelectedTargetId(null);
-          void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-        })
-      }
+      onSignOut={() => {
+        if (!isMobileUi) return;
+        void remoteApi
+          .signOutAccount()
+          .then((s) => {
+            setAccount(s);
+            setCloudNodes([]);
+            setOfficialNodes([]);
+            setHosts([]);
+            setSelectedHostId(null);
+            setSelectedTargetId(null);
+            void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+          })
+          .catch((e) => showToast(String(e)));
+      }}
       onEmergencyStopAgent={() =>
         void remoteApi
           .stopAllAgentSessions("user_panic_stop")
@@ -2744,7 +3628,14 @@ export default function App() {
         } else {
           void remoteApi
             .requestAndroidCapturePermission()
-            .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
+            .then(() => {
+              void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+              for (const delay of [400, 1000, 2200]) {
+                window.setTimeout(() => {
+                  void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+                }, delay);
+              }
+            })
             .catch((e) => showToast(String(e)));
         }
       }}
@@ -2770,6 +3661,12 @@ export default function App() {
             .catch((e) => showToast(String(e)));
         }
       }}
+      onOpenRestrictedSettings={() => {
+        void remoteApi
+          .openAndroidPermissionWizard("restricted_settings")
+          .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
+          .catch((e) => showToast(String(e)));
+      }}
       onSaveAgentPin={(pin) =>
         void remoteApi
           .setAgentSecurityPin(pin)
@@ -2780,12 +3677,34 @@ export default function App() {
           })
           .catch((e) => showToast(String(e)))
       }
+      onUpdateSecurityOptions={(opts) => {
+        void remoteApi
+          .setAgentSecurityOptions(opts)
+          .then(setAgentHostStatus)
+          .catch((e) => showToast(String(e)));
+      }}
+      onRotateDynamicToken={() => {
+        void remoteApi
+          .rotateAgentDynamicToken()
+          .then(setAgentHostStatus)
+          .catch((e) => showToast(String(e)));
+      }}
+      onCopyDynamicToken={(token) => {
+        void navigator.clipboard
+          ?.writeText(token)
+          .then(() => showToast(t("kuku.secDynamicTokenCopied")))
+          .catch(() => {});
+      }}
+      onRefreshAgentStatus={() => {
+        void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+      }}
       onRemoveSelfHostedRelay={(id) => {
         void remoteApi
           .removeSelfHostedRelay(id)
           .then((next) => {
             setSelfHostedNodes(next);
             if (selectedSelfHostedId === id) setSelectedSelfHostedId("");
+            void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
           })
           .catch((e) => showToast(String(e)));
       }}
@@ -2799,6 +3718,7 @@ export default function App() {
         open={addDeviceModalOpen}
         onClose={() => setAddDeviceModalOpen(false)}
         t={t}
+        isMobile={isMobileUi}
         account={account}
         privateCloud={privateCloud}
         peerIdInput={peerIdInput}
@@ -2825,6 +3745,7 @@ export default function App() {
         setShKeyInput={setShKeyInput}
         shRoomInput={shRoomInput}
         setShRoomInput={setShRoomInput}
+        onOpenQrScanner={() => setQrScannerOpen(true)}
         onOpenAuthModal={(mode) => {
           setAuthMode(mode);
           setAccountModalOpen(true);
@@ -2835,14 +3756,27 @@ export default function App() {
           void handleConnect(manualAddr, pinInput);
         }}
         onConnectPeerId={() => {
-          if (!peerIdInput.trim()) return;
+          const targetPeer = peerIdInput.trim();
+          if (!targetPeer) return;
           setAddDeviceModalOpen(false);
-          setConnecting(true);
-          void remoteApi
-            .connectPrivateCloudPeerId(peerIdInput.trim(), pinInput)
-            .then((view) => activateConnectedHost(view, undefined, "wall"))
-            .catch((e) => showToast(String(e)))
-            .finally(() => setConnecting(false));
+          const attemptPeer = (pinVal: string) => {
+            setConnecting(true);
+            void remoteApi
+              .connectPrivateCloudPeerId(targetPeer, pinVal)
+              .then((view) => activateConnectedHost(view, undefined, "wall"))
+              .catch((e) => {
+                if (isPinAuthError(e)) {
+                  setPinPromptInput("");
+                  setPinPrompt({
+                    label: `ID ${targetPeer}`,
+                    retryWithPin: attemptPeer,
+                  });
+                }
+                showToast(String(e));
+              })
+              .finally(() => setConnecting(false));
+          };
+          attemptPeer(pinInput);
         }}
         onAddSelfHosted={() => {
           if (!shUrlInput.trim()) return;
@@ -2855,6 +3789,7 @@ export default function App() {
               setShUrlInput("");
               setShKeyInput("");
               setShPubkeyInput("");
+              void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
             })
             .catch((e) => showToast(String(e)));
         }}
@@ -2862,14 +3797,27 @@ export default function App() {
           const picked = selfHostedNodes.find((s) => s.id === selectedSelfHostedId);
           const wsUrl = picked?.ws_url ?? shUrlInput.trim();
           const tok = picked?.access_token ?? shKeyInput;
+          const roomVal = shRoomInput.trim();
           if (!wsUrl) return;
           setAddDeviceModalOpen(false);
-          setConnecting(true);
-          void remoteApi
-            .connectSelfHostedRoom(wsUrl, shRoomInput.trim(), tok, pinInput)
-            .then((view) => activateConnectedHost(view, undefined, "wall"))
-            .catch((e) => showToast(String(e)))
-            .finally(() => setConnecting(false));
+          const attemptRoom = (pinVal: string) => {
+            setConnecting(true);
+            void remoteApi
+              .connectSelfHostedRoom(wsUrl, roomVal, tok, pinVal)
+              .then((view) => activateConnectedHost(view, undefined, "wall"))
+              .catch((e) => {
+                if (isPinAuthError(e)) {
+                  setPinPromptInput("");
+                  setPinPrompt({
+                    label: roomVal || wsUrl,
+                    retryWithPin: attemptRoom,
+                  });
+                }
+                showToast(String(e));
+              })
+              .finally(() => setConnecting(false));
+          };
+          attemptRoom(pinInput);
         }}
       />
 
@@ -2877,10 +3825,11 @@ export default function App() {
         <div className="kr-modal-backdrop" onClick={() => setAccountModalOpen(false)}>
           <form
             className="kr-card"
-            style={{ width: "100%", maxWidth: 400, padding: 18, display: "flex", flexDirection: "column", gap: 10 }}
+            style={{ width: "100%", maxWidth: 410, padding: 18, display: "flex", flexDirection: "column", gap: 10 }}
             onClick={(e) => e.stopPropagation()}
             onSubmit={(e) => {
               e.preventDefault();
+              if (authMode === "qr") return;
               if (authMode === "private") {
                 if (!privateBusy && privateNodeInput.trim()) void handleSavePrivateCloud();
                 return;
@@ -2890,150 +3839,207 @@ export default function App() {
               }
             }}
           >
-            <div style={{ fontSize: 15, fontWeight: 700 }}>{t("app.accountModalTitle")}</div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <div style={{ fontSize: 15, fontWeight: 700 }}>
+                {!isMobileUi && authMode === "qr" ? t("kuku.modeQrTab") : t("app.accountModalTitle")}
+              </div>
               <button
                 type="button"
-                className={`kr-btn ${authMode === "login" ? "primary" : ""}`}
-                onClick={() => setAuthMode("login")}
+                className="kr-btn"
+                style={{ height: 28, minHeight: 28, padding: "0 8px" }}
+                onClick={() => setAccountModalOpen(false)}
               >
-                {t("app.modeLogin")}
-              </button>
-              <button
-                type="button"
-                className={`kr-btn ${authMode === "register" ? "primary" : ""}`}
-                onClick={() => setAuthMode("register")}
-              >
-                {t("app.modeRegister")}
-              </button>
-              <button
-                type="button"
-                className={`kr-btn ${authMode === "private" ? "primary" : ""}`}
-                onClick={() => setAuthMode("private")}
-              >
-                {t("app.modePrivate")}
+                ✕
               </button>
             </div>
-            {authMode === "private" ? (
-              <>
-                <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-                  {t("hosts.privateCloudDesc")}
-                </div>
-                {privateCloud?.peer_code && (
-                  <div
-                    style={{
-                      padding: "8px 10px",
-                      borderRadius: 8,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                    }}
-                  >
-                    <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                      {t("hosts.localPeerCodeLabel")}
-                    </span>
-                    <strong style={{ fontSize: 13.5, fontFamily: "ui-monospace, SFMono-Regular, monospace" }}>
-                      {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
-                    </strong>
-                  </div>
-                )}
-                <input
-                  className="kr-input"
-                  value={privateNodeInput}
-                  onChange={(e) => setPrivateNodeInput(e.target.value)}
-                  placeholder={t("hosts.privateNodePlaceholder")}
-                />
-                <input
-                  className="kr-input"
-                  type="password"
-                  value={privateKeyInput}
-                  onChange={(e) => setPrivateKeyInput(e.target.value)}
-                  placeholder={t("hosts.privateKeyPlaceholder")}
-                />
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-                  <button
-                    type="button"
-                    className="kr-btn"
-                    onClick={() => setAccountModalOpen(false)}
-                  >
-                    {t("app.cancel")}
-                  </button>
-                  <button
-                    type="submit"
-                    className="kr-btn primary"
-                    disabled={privateBusy || !privateNodeInput.trim()}
-                  >
-                    {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
-                  </button>
-                </div>
-              </>
+
+            {!isMobileUi && authMode === "qr" ? (
+              <DesktopQrLoginPanel
+                t={t}
+                onSwitchOtherMethods={() => setAuthMode("login")}
+                onShowToast={showToast}
+                onSuccess={(sess, trustMode) => {
+                  setAccount(sess);
+                  manualDisconnectIdsRef.current.clear();
+                  setAccountModalOpen(false);
+                  if (sess.cloud_url) {
+                    void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+                    void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+                  }
+                  void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+                  showToast(
+                    trustMode === "temporary"
+                      ? t("kuku.trustBadgeTemp", { mins: sess.temp_idle_timeout_mins ?? 30 })
+                      : t("kuku.qrLoginSuccessToast")
+                  );
+                }}
+              />
             ) : (
               <>
-                <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-                  {t("app.accountModalDesc")}
-                </div>
-                <input
-                  className="kr-input"
-                  type="email"
-                  required
-                  value={emailInput}
-                  onChange={(e) => setEmailInput(e.target.value)}
-                  placeholder={t("app.emailPlaceholder")}
-                />
-                <input
-                  className="kr-input"
-                  type="password"
-                  required
-                  value={passwordInput}
-                  onChange={(e) => setPasswordInput(e.target.value)}
-                  placeholder={t("app.passwordPlaceholder")}
-                />
-                {authMode === "register" && (
-                  <input
-                    className="kr-input"
-                    value={displayNameInput}
-                    onChange={(e) => setDisplayNameInput(e.target.value)}
-                    placeholder={t("app.displayNamePlaceholder")}
-                  />
-                )}
                 <div
                   style={{
-                    padding: "9px 10px",
-                    borderRadius: 8,
-                    background: "rgba(239, 68, 68, 0.14)",
-                    border: "1px solid rgba(239, 68, 68, 0.45)",
-                    color: "var(--danger-text)",
-                    fontSize: 11.5,
-                    lineHeight: 1.5,
+                    display: "grid",
+                    gridTemplateColumns: isMobileUi ? "1fr 1fr 1fr" : "repeat(4, 1fr)",
+                    gap: 6,
                   }}
                 >
-                  {t("app.securityWarnAgent")}
-                </div>
-                <label style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 11.5, cursor: "pointer" }}>
-                  <input
-                    type="checkbox"
-                    checked={selfAccountAck}
-                    onChange={(e) => setSelfAccountAck(e.target.checked)}
-                  />
-                  <span>{t("app.securityWarnAck")}</span>
-                </label>
-                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  {!isMobileUi && (
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ padding: "0 6px", fontSize: 12 }}
+                      onClick={() => setAuthMode("qr")}
+                    >
+                      {t("kuku.modeQrTab")}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    className="kr-btn"
-                    onClick={() => {
-                      setAccountModalOpen(false);
-                      setSelfAccountAck(false);
-                    }}
+                    className={`kr-btn ${authMode === "login" ? "primary" : ""}`}
+                    style={{ padding: "0 6px", fontSize: 12 }}
+                    onClick={() => setAuthMode("login")}
                   >
-                    {t("app.cancel")}
+                    {t("app.modeLogin")}
                   </button>
-                  <button type="submit" className="kr-btn primary" disabled={!selfAccountAck || authBusy}>
-                    {authMode === "register" ? t("app.confirmRegister") : t("app.confirmSignIn")}
+                  <button
+                    type="button"
+                    className={`kr-btn ${authMode === "register" ? "primary" : ""}`}
+                    style={{ padding: "0 6px", fontSize: 12 }}
+                    onClick={() => setAuthMode("register")}
+                  >
+                    {t("app.modeRegister")}
+                  </button>
+                  <button
+                    type="button"
+                    className={`kr-btn ${authMode === "private" ? "primary" : ""}`}
+                    style={{ padding: "0 6px", fontSize: 12 }}
+                    onClick={() => setAuthMode("private")}
+                  >
+                    {t("app.modePrivate")}
                   </button>
                 </div>
+                {authMode === "private" ? (
+                  <>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                      {t("hosts.privateCloudDesc")}
+                    </div>
+                    {privateCloud?.peer_code && (
+                      <div
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 8,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border-subtle)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                        }}
+                      >
+                        <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                          {t("hosts.localPeerCodeLabel")}
+                        </span>
+                        <strong style={{ fontSize: 13.5, fontFamily: "ui-monospace, SFMono-Regular, monospace" }}>
+                          {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
+                        </strong>
+                      </div>
+                    )}
+                    <input
+                      className="kr-input"
+                      value={privateNodeInput}
+                      onChange={(e) => setPrivateNodeInput(e.target.value)}
+                      placeholder={t("hosts.privateNodePlaceholder")}
+                    />
+                    <input
+                      className="kr-input"
+                      type="password"
+                      value={privateKeyInput}
+                      onChange={(e) => setPrivateKeyInput(e.target.value)}
+                      placeholder={t("hosts.privateKeyPlaceholder")}
+                    />
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        onClick={() => setAccountModalOpen(false)}
+                      >
+                        {t("app.cancel")}
+                      </button>
+                      <button
+                        type="submit"
+                        className="kr-btn primary"
+                        disabled={privateBusy || !privateNodeInput.trim()}
+                      >
+                        {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                      {t("app.accountModalDesc")}
+                    </div>
+                    <input
+                      className="kr-input"
+                      type="email"
+                      required
+                      value={emailInput}
+                      onChange={(e) => setEmailInput(e.target.value)}
+                      placeholder={t("app.emailPlaceholder")}
+                    />
+                    <input
+                      className="kr-input"
+                      type="password"
+                      required
+                      value={passwordInput}
+                      onChange={(e) => setPasswordInput(e.target.value)}
+                      placeholder={t("app.passwordPlaceholder")}
+                    />
+                    {authMode === "register" && (
+                      <input
+                        className="kr-input"
+                        value={displayNameInput}
+                        onChange={(e) => setDisplayNameInput(e.target.value)}
+                        placeholder={t("app.displayNamePlaceholder")}
+                      />
+                    )}
+                    <div
+                      style={{
+                        padding: "9px 10px",
+                        borderRadius: 8,
+                        background: "rgba(239, 68, 68, 0.14)",
+                        border: "1px solid rgba(239, 68, 68, 0.45)",
+                        color: "var(--danger-text)",
+                        fontSize: 11.5,
+                        lineHeight: 1.5,
+                      }}
+                    >
+                      {t("app.securityWarnAgent")}
+                    </div>
+                    <label style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 11.5, cursor: "pointer" }}>
+                      <input
+                        type="checkbox"
+                        checked={selfAccountAck}
+                        onChange={(e) => setSelfAccountAck(e.target.checked)}
+                      />
+                      <span>{t("app.securityWarnAck")}</span>
+                    </label>
+                    <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        onClick={() => {
+                          setAccountModalOpen(false);
+                          setSelfAccountAck(false);
+                        }}
+                      >
+                        {t("app.cancel")}
+                      </button>
+                      <button type="submit" className="kr-btn primary" disabled={!selfAccountAck || authBusy}>
+                        {authMode === "register" ? t("app.confirmRegister") : t("app.confirmSignIn")}
+                      </button>
+                    </div>
+                  </>
+                )}
               </>
             )}
           </form>
@@ -3094,42 +4100,101 @@ export default function App() {
                 {t("app.changePasswordBtn")}
               </button>
             </form>
-            <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--danger-text)" }}>
-                {t("app.deleteAccountTitle")}
+            {isMobileUi ? (
+              <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--danger-text)" }}>
+                  {t("app.deleteAccountTitle")}
+                </div>
+                <input
+                  className="kr-input"
+                  type="password"
+                  value={deletePwdInput}
+                  onChange={(e) => setDeletePwdInput(e.target.value)}
+                  placeholder={t("app.deletePasswordPlaceholder")}
+                />
+                <button
+                  type="button"
+                  className="kr-btn danger"
+                  disabled={!deletePwdInput || authBusy}
+                  onClick={() => {
+                    setAuthBusy(true);
+                    void remoteApi
+                      .deleteCloudAccount(deletePwdInput)
+                      .then((fresh) => {
+                        setAccount(fresh);
+                        setCloudNodes([]);
+                        setOfficialNodes([]);
+                        setHosts([]);
+                        setAccountManageOpen(false);
+                        showToast(t("app.accountDeletedToast"));
+                      })
+                      .catch((err) => showToast(String(err)))
+                      .finally(() => setAuthBusy(false));
+                  }}
+                >
+                  {t("app.deleteAccountBtn")}
+                </button>
               </div>
-              <input
-                className="kr-input"
-                type="password"
-                value={deletePwdInput}
-                onChange={(e) => setDeletePwdInput(e.target.value)}
-                placeholder={t("app.deletePasswordPlaceholder")}
-              />
-              <button
-                type="button"
-                className="kr-btn danger"
-                disabled={!deletePwdInput || authBusy}
-                onClick={() => {
-                  setAuthBusy(true);
-                  void remoteApi
-                    .deleteCloudAccount(deletePwdInput)
-                    .then((fresh) => {
-                      setAccount(fresh);
-                      setCloudNodes([]);
-                      setOfficialNodes([]);
-                      setHosts([]);
-                      setAccountManageOpen(false);
-                      showToast(t("app.accountDeletedToast"));
-                    })
-                    .catch((err) => showToast(String(err)))
-                    .finally(() => setAuthBusy(false));
-                }}
-              >
-                {t("app.deleteAccountBtn")}
-              </button>
-            </div>
+            ) : (
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)", borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
+                {t("kuku.desktopNoSignOutHint")}
+              </div>
+            )}
           </div>
         </div>
+      )}
+
+      <MobileQrScannerModal
+        open={qrScannerOpen}
+        onClose={() => setQrScannerOpen(false)}
+        t={t}
+        signedIn={Boolean(account?.signed_in)}
+        onRequireSignIn={() => {
+          setAuthMode("login");
+          setAccountModalOpen(true);
+        }}
+        onConfirmed={() => {
+          if (account?.signed_in && account.cloud_url) {
+            void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+          }
+        }}
+        onShowToast={showToast}
+      />
+
+      <AppLockSetupModal
+        open={appLockSetupOpen}
+        config={appLockConfig}
+        biometricAvailable={biometricAvailable}
+        t={t}
+        onSave={(nextCfg) => {
+          setAppLockConfig(nextCfg);
+          saveAppLockConfig(nextCfg);
+          if (!nextCfg.enabled) {
+            setAppLocked(false);
+          }
+          showToast(t("kuku.appLockSavedToast"));
+        }}
+        onClose={() => setAppLockSetupOpen(false)}
+      />
+
+      <IncomingApprovalModal
+        pending={agentHostStatus?.pending_approval ?? null}
+        t={t}
+        onResolve={(requestId, approved) => {
+          void remoteApi
+            .resolveIncomingControlApproval(requestId, approved)
+            .then(setAgentHostStatus)
+            .catch((e) => showToast(String(e)));
+        }}
+      />
+
+      {isMobileUi && (
+        <MobileAppLockOverlay
+          locked={appLocked}
+          config={appLockConfig}
+          t={t}
+          onUnlock={() => setAppLocked(false)}
+        />
       )}
 
       <PinPromptModal
@@ -3143,7 +4208,9 @@ export default function App() {
           const pin = pinPromptInput.trim();
           setPinInput(pin);
           setPinPrompt(null);
-          if (target.addr) {
+          if (target.retryWithPin) {
+            target.retryWithPin(pin);
+          } else if (target.addr) {
             void handleConnect(target.addr, pin);
           } else if (target.meshNode) {
             const n = target.meshNode;
@@ -3290,7 +4357,10 @@ export default function App() {
 
   if (windowView.kind === "settings") {
     return (
-      <div className="kr-shell" style={{ display: "flex", flexDirection: "column" }}>
+      <div
+        className={`kr-shell${isMobileUi ? " kr-is-mobile" : ""}`}
+        style={{ display: "flex", flexDirection: "column" }}
+      >
         {renderSettingsView()}
         {sharedModals}
       </div>
@@ -3300,7 +4370,7 @@ export default function App() {
   if (windowView.kind === "vm") {
     return (
       <div
-        className="kr-shell kr-mobile-immersive-stage"
+        className={`kr-shell${isMobileUi ? " kr-is-mobile" : ""} kr-mobile-immersive-stage`}
         style={{ display: "flex", flexDirection: "column" }}
       >
         {renderStageView(true)}
@@ -3314,7 +4384,11 @@ export default function App() {
   );
 
   return (
-    <div className={`kr-shell${isImmersiveMobileStage ? " kr-mobile-immersive-stage" : ""}`}>
+    <div
+      className={`kr-shell${isMobileUi ? " kr-is-mobile" : ""}${
+        isImmersiveMobileStage ? " kr-mobile-immersive-stage" : ""
+      }`}
+    >
       {/* Desktop Left Primary Navigation Rail (matches Desktop prototype) */}
       <aside className="kr-nav-rail">
         <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
@@ -3376,7 +4450,7 @@ export default function App() {
               if (account?.signed_in || privateCloud?.enabled) {
                 openSettings();
               } else {
-                setAuthMode("login");
+                setAuthMode(isMobileUi ? "login" : "qr");
                 setAccountModalOpen(true);
               }
             }}
@@ -3507,6 +4581,7 @@ export default function App() {
         {activeSection === "devices" && (
           <DeviceDashboard
             t={t}
+            isMobile={isMobileUi}
             account={account}
             privateCloud={privateCloud}
             hosts={hosts}
@@ -3585,21 +4660,36 @@ export default function App() {
                   void refreshHosts();
                 });
             }}
-            onDisconnectHost={(hostId) => {
-              manualDisconnectIdsRef.current.add(hostId);
-              knownConnectedRef.current.delete(hostId);
-              pendingReconnectRef.current.delete(hostId);
-              setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-              void remoteApi.disconnectRemoteHost(hostId).then(refreshHosts);
+            onDisconnectHost={(hostId) => disconnectHostCleanly(hostId)}
+            onRemoteSignOutDesktop={(deviceId, lanAddrs, displayName) => {
+              if (!isMobileUi) return;
+              void remoteApi
+                .remoteSignOutDesktopDevice(deviceId, lanAddrs)
+                .then(() => {
+                  disconnectHostCleanly(deviceId);
+                  setCloudNodes((prev) => prev.filter((n) => n.device_id !== deviceId));
+                  if (account?.signed_in && account.cloud_url) {
+                    void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+                  }
+                  showToast(t("kuku.desktopSignedOutToast", { name: displayName }));
+                })
+                .catch((e) => showToast(String(e)));
             }}
           />
         )}
 
         {activeSection === "stage" && renderStageView(false)}
 
-        {activeSection === "transfer" && (
+        {(activeSection === "transfer" || activeSection === "apps") && (
           <TransferToolsView
             t={t}
+            mode={
+              activeSection === "apps"
+                ? "apps-only"
+                : isMobileClient()
+                ? "files-only"
+                : "all"
+            }
             hosts={hosts}
             cloudNodes={cloudNodes}
             activeHost={activeHost}
@@ -3706,7 +4796,82 @@ export default function App() {
 
         {activeSection === "settings" && renderSettingsView()}
 
-        {/* Mobile 5-Slot Bottom Tab Bar with Elevated Center Quick-Connect FAB */}
+        {/* Floating In-App Mini-Window (小窗模式 PiP) when browsing other tabs */}
+        {miniPipOpen && activeSection !== "stage" && activeHost && activeTarget && (
+          <div className="kr-mini-pip">
+            <div
+              style={{
+                position: "absolute",
+                top: 0,
+                left: 0,
+                right: 0,
+                padding: "4px 6px",
+                background: "linear-gradient(180deg, rgba(0,0,0,0.72), transparent)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                zIndex: 3,
+                fontSize: 10.5,
+                color: "#fff",
+              }}
+            >
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 120 }}>
+                {activeHost.host_name}
+              </span>
+              <div style={{ display: "flex", gap: 4 }}>
+                <button
+                  type="button"
+                  style={{
+                    border: "none",
+                    background: "rgba(99,102,241,0.75)",
+                    color: "#fff",
+                    borderRadius: 5,
+                    padding: "1px 6px",
+                    fontSize: 10,
+                    cursor: "pointer",
+                  }}
+                  onClick={() => {
+                    setMiniPipOpen(false);
+                    setActiveSection("stage");
+                  }}
+                >
+                  {t("kuku.pipExpand")}
+                </button>
+                <button
+                  type="button"
+                  style={{
+                    border: "none",
+                    background: "rgba(255,255,255,0.22)",
+                    color: "#fff",
+                    borderRadius: 5,
+                    padding: "1px 5px",
+                    fontSize: 10,
+                    cursor: "pointer",
+                  }}
+                  onClick={() => setMiniPipOpen(false)}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+            <canvas
+              ref={canvasRef}
+              onClick={() => {
+                setMiniPipOpen(false);
+                setActiveSection("stage");
+              }}
+              style={{
+                width: "100%",
+                height: "100%",
+                objectFit: "contain",
+                display: "block",
+                cursor: "pointer",
+              }}
+            />
+          </div>
+        )}
+
+        {/* Mobile 5-Slot Bottom Tab Bar: 设备 | 应用 | 扫网连 | 文件 | 我的 (`多控` replaced by `应用`) */}
         <nav className="kr-mobile-tabs">
           <button
             type="button"
@@ -3718,12 +4883,12 @@ export default function App() {
           </button>
           <button
             type="button"
-            className={`kr-mobile-tab-btn ${activeSection === "stage" ? "active" : ""}`}
-            onClick={() => setActiveSection("stage")}
+            className={`kr-mobile-tab-btn ${activeSection === "apps" ? "active" : ""}`}
+            onClick={() => setActiveSection("apps")}
           >
-            <ScreenWallIcon size={19} />
-            <span>{t("mobile.tabStage")}</span>
-            {wallEntries.length > 0 && (
+            <AppsLauncherIcon size={19} />
+            <span>{t("mobile.tabApps")}</span>
+            {hosts.length > 0 && (
               <span
                 style={{
                   position: "absolute",
