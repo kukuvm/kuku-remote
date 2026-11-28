@@ -264,6 +264,8 @@ pub async fn sign_in_pioneer_account(
             policy: res.policy,
             cloud_online: initial_online,
             cloud_error: initial_err,
+            trust_mode: "trusted".into(),
+            temp_idle_timeout_mins: 30,
         }
     } else {
         #[cfg(feature = "role-agent")]
@@ -282,6 +284,8 @@ pub async fn sign_in_pioneer_account(
             policy: EntitlementPolicy::pioneer_free(),
             cloud_online: false,
             cloud_error: None,
+            trust_mode: "trusted".into(),
+            temp_idle_timeout_mins: 30,
         }
     };
 
@@ -292,8 +296,153 @@ pub async fn sign_in_pioneer_account(
     Ok(session)
 }
 
-#[tauri::command]
-pub fn sign_out_account(state: State<'_, RemoteAppState>) -> AccountSessionView {
+pub(crate) fn activate_logged_in_session(
+    state: &RemoteAppState,
+    res: kuku_proto::CloudLoginResponse,
+    cloud_url: Option<String>,
+    trust_mode: kuku_proto::DeviceTrustMode,
+    idle_timeout_mins: u32,
+) -> AccountSessionView {
+    let is_temp = trust_mode == kuku_proto::DeviceTrustMode::Temporary;
+    let tm_str = if is_temp { "temporary" } else { "trusted" }.to_owned();
+    let clamped_idle = idle_timeout_mins.clamp(5, 720);
+    let node_kind = current_node_kind();
+
+    let mut cloud_online = false;
+    let mut cloud_err = None;
+
+    if let Some(ref url) = cloud_url {
+        if !is_temp {
+            let _ = save_cloud_session(
+                &state.data_dir,
+                &PersistedCloudSession {
+                    cloud_base_url: url.clone(),
+                    access_token: res.access_token.clone(),
+                    refresh_token: res.refresh_token.clone(),
+                    lease: res.lease.clone(),
+                },
+            );
+        } else {
+            clear_cloud_session(&state.data_dir);
+        }
+
+        #[cfg(all(
+            feature = "role-agent",
+            any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+        ))]
+        let (krp_port, lan_addrs, targets, host_backend): (
+            u16,
+            Vec<String>,
+            Vec<RemoteTargetSummary>,
+            Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
+        ) = {
+            state
+                .agent_backend
+                .set_bound_user_id(Some(res.lease.user_id.clone()));
+            if !state.agent_backend.is_shield_paused() {
+                if state.agent_backend.krp_port() == 0 {
+                    state
+                        .agent_backend
+                        .start_lan_listener(kuku_proto::DEFAULT_KRP_PORT);
+                }
+                (
+                    state.agent_backend.krp_port(),
+                    state.agent_backend.lan_addrs_if_listening(),
+                    state.agent_backend.list_targets(),
+                    Some(Arc::clone(&state.agent_backend) as Arc<dyn kuku_remote::RemoteHostBackend>),
+                )
+            } else {
+                (0, Vec::new(), Vec::new(), None)
+            }
+        };
+        #[cfg(not(all(
+            feature = "role-agent",
+            any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+        )))]
+        let (krp_port, lan_addrs, targets, host_backend): (
+            u16,
+            Vec<String>,
+            Vec<RemoteTargetSummary>,
+            Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
+        ) = (0, Vec::new(), Vec::new(), None);
+
+        if !res.access_token.is_empty() {
+            let reg = MeshDeviceRegistration {
+                device_id: state.device_id.clone(),
+                display_name: crate::detect_local_device_name(),
+                os_platform: current_os_label().to_owned(),
+                node_kind,
+                apk_flavor: Some(active_apk_flavor()),
+                public_key_hex: res.lease.public_key_hex.clone(),
+                krp_port,
+                lan_addrs,
+                wan_addrs: Vec::new(),
+                requires_pin: {
+                    #[cfg(feature = "role-agent")]
+                    {
+                        state.agent_backend.requires_pin()
+                    }
+                    #[cfg(not(feature = "role-agent"))]
+                    {
+                        false
+                    }
+                },
+                targets,
+            };
+            let handle = spawn_cloud_mesh_agent(
+                url.clone(),
+                res.access_token.clone(),
+                reg,
+                res.policy.clone(),
+                host_backend,
+            );
+            cloud_online = handle.is_online();
+            cloud_err = handle.last_error();
+            if let Ok(mut ch) = state.cloud_handle.lock() {
+                if let Some(prev) = ch.take() {
+                    prev.shutdown();
+                }
+                *ch = Some(handle);
+            }
+        }
+    } else {
+        #[cfg(feature = "role-agent")]
+        state.agent_backend.set_bound_user_id(Some(res.user_id.clone()));
+    }
+
+    let session = AccountSessionView {
+        signed_in: true,
+        email: Some(res.email),
+        display_name: Some(res.display_name),
+        cloud_url,
+        device_id: state.device_id.clone(),
+        access_token: Some(res.access_token).filter(|s| !s.is_empty()),
+        refresh_token: if is_temp {
+            None
+        } else {
+            Some(res.refresh_token).filter(|s| !s.is_empty())
+        },
+        lease: Some(res.lease),
+        policy: res.policy,
+        cloud_online,
+        cloud_error: cloud_err,
+        trust_mode: tm_str,
+        temp_idle_timeout_mins: clamped_idle,
+    };
+
+    if let Ok(mut g) = state.account.write() {
+        *g = session.clone();
+    }
+    if is_temp {
+        clear_cloud_session(&state.data_dir);
+        save_account(&state.data_dir, &AccountSessionView::default());
+    } else {
+        save_account(&state.data_dir, &session);
+    }
+    session
+}
+
+pub(crate) fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSessionView {
     if let Ok(mut ch) = state.cloud_handle.lock() {
         if let Some(prev) = ch.take() {
             prev.shutdown();
@@ -302,16 +451,190 @@ pub fn sign_out_account(state: State<'_, RemoteAppState>) -> AccountSessionView 
     #[cfg(feature = "role-agent")]
     {
         state.agent_backend.set_bound_user_id(None);
-        state.agent_backend.emergency_stop("account_signed_out");
+        state.agent_backend.emergency_stop(reason);
     }
+    #[cfg(not(feature = "role-agent"))]
+    let _ = reason;
     clear_cloud_session(&state.data_dir);
     let fresh = AccountSessionView::default();
     if let Ok(mut g) = state.account.write() {
         *g = fresh.clone();
     }
     save_account(&state.data_dir, &fresh);
-    reconfigure_private_cloud_standby(&state);
+    reconfigure_private_cloud_standby(state);
     fresh
+}
+
+#[tauri::command]
+pub fn sign_out_account(state: State<'_, RemoteAppState>) -> Result<AccountSessionView, String> {
+    // Policy: Desktop (`Windows / macOS / Linux`) CANNOT manually sign out a trusted account;
+    // only mobile devices can sign out accounts (or desktop temporary sessions auto-expiring).
+    if !matches!(current_os_label(), "android" | "ios") {
+        let is_temp = state
+            .account
+            .read()
+            .map(|a| a.trust_mode == "temporary")
+            .unwrap_or(false);
+        if !is_temp {
+            return Err("电脑端禁止退出信任账号，请在手机端设备列表中退出该电脑账号".into());
+        }
+    }
+    Ok(force_sign_out_state(&state, "account_signed_out"))
+}
+
+#[tauri::command]
+pub fn expire_temporary_session(state: State<'_, RemoteAppState>) -> AccountSessionView {
+    let is_temp = state
+        .account
+        .read()
+        .map(|a| a.trust_mode == "temporary")
+        .unwrap_or(false);
+    if is_temp {
+        force_sign_out_state(&state, "temporary_session_expired")
+    } else {
+        get_account_session(state)
+    }
+}
+
+#[tauri::command]
+pub async fn start_desktop_qr_login(
+    cloud_url: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::qr_login::DesktopQrLoginChallengeView, String> {
+    crate::qr_login::start_desktop_qr_challenge(&state, cloud_url).await
+}
+
+#[tauri::command]
+pub async fn poll_desktop_qr_login(
+    qr_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::qr_login::DesktopQrLoginChallengeView, String> {
+    crate::qr_login::poll_desktop_qr_challenge(&qr_id, &state).await
+}
+
+#[tauri::command]
+pub async fn scan_qr_login_uri(
+    qr_uri: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::qr_login::ScannedQrLoginInfo, String> {
+    crate::qr_login::scan_qr_login_from_mobile(&qr_uri, &state).await
+}
+
+#[tauri::command]
+pub async fn confirm_qr_login_uri(
+    qr_uri: String,
+    trust_mode: String,
+    idle_timeout_mins: Option<u32>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    crate::qr_login::confirm_qr_login_from_mobile(
+        &qr_uri,
+        &trust_mode,
+        idle_timeout_mins.unwrap_or(30),
+        &state,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn remote_sign_out_desktop_device(
+    target_device_id: String,
+    lan_addrs: Option<Vec<String>>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let caller_os = current_os_label();
+    if !matches!(caller_os, "android" | "ios") {
+        return Err("仅手机端可在设备列表中退出电脑端账号，电脑端不能退出任何账号".into());
+    }
+    let mut succeeded = false;
+    let mut last_err = String::new();
+
+    // 1. If already connected via KRP in `state.clients`, send `SignOutHostAccount` directly!
+    let connected_client = state
+        .clients
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&target_device_id).cloned())
+        .filter(|c| c.is_connected());
+    if let Some(cli) = connected_client {
+        match cli.sign_out_host_account().await {
+            Ok(()) => {
+                cli.disconnect();
+                if let Ok(mut map) = state.clients.lock() {
+                    map.remove(&target_device_id);
+                }
+                succeeded = true;
+            }
+            Err(e) => last_err = e,
+        }
+    }
+
+    // 2. If LAN addresses are known and not yet signed out, dial fast KRP LAN RPC to sign out immediately
+    let (acc_url, acc_tok, acc_uid) = state
+        .account
+        .read()
+        .map(|a| {
+            (
+                a.cloud_url.clone(),
+                a.access_token.clone(),
+                a.lease.as_ref().map(|l| l.user_id.clone()),
+            )
+        })
+        .unwrap_or((None, None, None));
+
+    if !succeeded {
+        if let Some(addrs) = lan_addrs {
+            for addr in addrs {
+                if addr.trim().is_empty() || addr.ends_with(":0") {
+                    continue;
+                }
+                if let Ok(Ok(cli)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(1200),
+                    KrpRemoteClient::connect_with_account(
+                        &addr,
+                        "KuKu-Mobile-Admin",
+                        caller_os,
+                        None,
+                        acc_tok.clone(),
+                        acc_uid.clone(),
+                    ),
+                )
+                .await
+                {
+                    if cli.sign_out_host_account().await.is_ok() {
+                        cli.disconnect();
+                        succeeded = true;
+                        break;
+                    }
+                    cli.disconnect();
+                }
+            }
+        }
+    }
+
+    // 3. Revoke on KuKu Cloud & push `RemoteAccountSignOut` over `/v1/signal`
+    if let (Some(url), Some(tok)) = (acc_url, acc_tok) {
+        match CloudClient::new(&url)
+            .sign_out_remote_device(&tok, caller_os, &target_device_id)
+            .await
+        {
+            Ok(()) => succeeded = true,
+            Err(e) => {
+                if last_err.is_empty() {
+                    last_err = e;
+                }
+            }
+        }
+    }
+
+    if !succeeded {
+        return Err(if last_err.is_empty() {
+            "无法触达目标电脑执行退出账号（请确保目标电脑在线或处于同一局域网）".into()
+        } else {
+            last_err
+        });
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -391,6 +714,11 @@ pub async fn refresh_cloud_session(
             lease: res.lease.clone(),
         },
     );
+    let (cur_trust, cur_idle) = state
+        .account
+        .read()
+        .map(|a| (a.trust_mode.clone(), a.temp_idle_timeout_mins))
+        .unwrap_or_else(|_| ("trusted".into(), 30));
     let view = AccountSessionView {
         signed_in: true,
         email: Some(res.email),
@@ -403,6 +731,8 @@ pub async fn refresh_cloud_session(
         policy: res.policy,
         cloud_online: false,
         cloud_error: None,
+        trust_mode: cur_trust,
+        temp_idle_timeout_mins: cur_idle,
     };
     if let Ok(mut g) = state.account.write() {
         *g = view.clone();
@@ -447,7 +777,7 @@ pub async fn delete_cloud_account(
         return Err("not signed in to KuKu Cloud".into());
     };
     CloudClient::new(&url).delete_account(&tok, &password).await?;
-    Ok(sign_out_account(state))
+    Ok(force_sign_out_state(&state, "account_deleted"))
 }
 
 #[tauri::command]
@@ -540,10 +870,8 @@ pub fn add_self_hosted_relay(
     server_pubkey_hex: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<Vec<SelfHostedRelayNode>, String> {
-    let clean_ws = ws_url.trim().trim_end_matches('/').to_owned();
-    if !(clean_ws.starts_with("ws://") || clean_ws.starts_with("wss://")) {
-        return Err("self-hosted relay URL must start with ws:// or wss://".into());
-    }
+    let clean_ws = kuku_proto::normalize_private_node_ws_url(&ws_url)?;
+    let clean_key = kuku_proto::validate_self_hosted_access_key(access_token.as_deref())?;
     let clean_pk = server_pubkey_hex
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
@@ -562,13 +890,13 @@ pub fn add_self_hosted_relay(
         id: format!("sh-{}", uuid::Uuid::new_v4().simple()),
         name: label,
         ws_url: clean_ws,
-        access_token: access_token
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty()),
+        access_token: Some(clean_key),
         server_pubkey_hex: clean_pk,
     };
     list.push(node);
     save_self_hosted_relays(&state.data_dir, &list)?;
+    #[cfg(feature = "role-agent")]
+    state.agent_backend.set_self_hosted_enforced(true);
     Ok(list)
 }
 
@@ -580,6 +908,19 @@ pub fn remove_self_hosted_relay(
     let mut list = load_self_hosted_relays(&state.data_dir);
     list.retain(|n| n.id != id);
     save_self_hosted_relays(&state.data_dir, &list)?;
+    #[cfg(feature = "role-agent")]
+    {
+        let has_standby = state
+            .standby_sh_config
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| load_standby_self_hosted(&state.data_dir))
+            .is_some();
+        state
+            .agent_backend
+            .set_self_hosted_enforced(has_standby || !list.is_empty());
+    }
     Ok(list)
 }
 
@@ -656,6 +997,16 @@ fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
     }
     #[cfg(feature = "role-agent")]
     {
+        let standby_active = state
+            .standby_sh_config
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .or_else(|| load_standby_self_hosted(&state.data_dir))
+            .is_some();
+        let any_sh = standby_active || !load_self_hosted_relays(&state.data_dir).is_empty();
+        state.agent_backend.set_self_hosted_enforced(any_sh);
+
         let has_cloud_lease = state
             .account
             .read()
@@ -724,15 +1075,13 @@ pub async fn set_private_cloud_config(
     state: State<'_, RemoteAppState>,
 ) -> Result<PrivateCloudStatusView, String> {
     let clean_ws = kuku_proto::normalize_private_node_ws_url(&node_addr)?;
-    let clean_key = access_key
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    probe_private_node_connection(&clean_ws, clean_key.as_deref()).await?;
+    let clean_key = kuku_proto::validate_self_hosted_access_key(access_key.as_deref())?;
+    probe_private_node_connection(&clean_ws, Some(&clean_key)).await?;
 
     let cfg = StandbySelfHostedConfig {
         ws_url: clean_ws,
         room_id: kuku_proto::derive_peer_code(&state.device_id),
-        access_token: clean_key,
+        access_token: Some(clean_key),
     };
     save_standby_self_hosted(&state.data_dir, &cfg)?;
     if let Ok(mut g) = state.standby_sh_config.write() {
@@ -944,11 +1293,18 @@ pub async fn smart_connect_mesh_node(
     security_pin: Option<String>,
     self_hosted_relay_id: Option<String>,
     preferred_official_node_id: Option<String>,
+    force_reconnect: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<ConnectedHostView, String> {
     let conn_lock = state.connect_lock_for(&node.device_id);
     let _conn_guard = conn_lock.lock().await;
-    if let Ok(map) = state.clients.lock() {
+    if force_reconnect.unwrap_or(false) {
+        if let Ok(mut map) = state.clients.lock() {
+            if let Some(stale) = map.remove(&node.device_id) {
+                stale.disconnect();
+            }
+        }
+    } else if let Ok(map) = state.clients.lock() {
         if let Some(existing) = map.get(&node.device_id) {
             if existing.is_connected() {
                 return Ok(ConnectedHostView {
@@ -1033,6 +1389,35 @@ pub async fn smart_connect_mesh_node(
         }
     }
     Ok(view)
+}
+
+#[tauri::command]
+pub async fn reset_remote_network_stack(
+    evict_host_id: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    if let Ok(mut map) = state.clients.lock() {
+        if let Some(hid) = evict_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(prev) = map.remove(hid) {
+                prev.disconnect();
+            }
+        }
+        map.retain(|_, c| {
+            if c.is_connected() {
+                true
+            } else {
+                c.disconnect();
+                false
+            }
+        });
+    }
+    kuku_remote::reset_network_transports();
+    if let Ok(g) = state.cloud_handle.lock() {
+        if let Some(h) = g.as_ref() {
+            h.reconnect_now();
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1288,6 +1673,123 @@ pub async fn subscribe_remote_stream(
     client
         .subscribe_stream_with_codecs(&target_id, max_fps.unwrap_or(90), codecs)
         .await
+}
+
+#[tauri::command]
+pub async fn unsubscribe_remote_stream(
+    host_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let Ok(client) = get_client(&state, &host_id) else {
+        return Ok(());
+    };
+    let _ = client.unsubscribe_stream().await;
+    Ok(())
+}
+
+/// Session-scoped toggle ("使用安全中转连接"): switches an active session onto Official Cloud Relay
+/// or Self-Hosted Private Relay without requiring manual peer code re-entry.
+#[tauri::command]
+pub async fn reconnect_host_via_relay(
+    host_id: String,
+    security_pin: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<ConnectedHostView, String> {
+    let pin_opt = security_pin
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            state
+                .bookmarks
+                .read()
+                .ok()
+                .and_then(|bms| bms.iter().find(|b| b.host_id == host_id).and_then(|b| b.security_pin.clone()))
+        });
+
+    // 1. Try Official KuKu Cloud Relay if signed in
+    let (url_opt, token_opt, uid_opt) = state
+        .account
+        .read()
+        .map(|a| {
+            (
+                a.cloud_url.clone(),
+                a.access_token.clone(),
+                a.lease.as_ref().map(|l| l.user_id.clone()),
+            )
+        })
+        .unwrap_or((None, None, None));
+    if let (Some(url), Some(tok)) = (url_opt, token_opt) {
+        if let Ok(ticket) = CloudClient::new(&url)
+            .open_relay_session_with_node(&tok, &host_id, None)
+            .await
+        {
+            let client = KrpRemoteClient::connect_via_relay_with_account(
+                &ticket.controller_ws_url(),
+                TransportPathKind::OfficialRelay,
+                "KuKu-Remote-Relay",
+                current_os_label(),
+                pin_opt,
+                Some(tok),
+                uid_opt,
+            )
+            .await?;
+            let view = ConnectedHostView {
+                host_id: client.host_id.clone(),
+                host_name: client.host_name.clone(),
+                host_platform: client.host_platform.clone(),
+                addr: format!("relay://{}", host_id),
+                connected: client.is_connected(),
+                transport_kind: client.transport_kind,
+                rtt_ms: client.handshake_rtt_ms,
+                policy: ticket.policy,
+                targets: client.cached_targets(),
+            };
+            if let Ok(mut map) = state.clients.lock() {
+                if let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
+                    prev.disconnect();
+                }
+            }
+            return Ok(view);
+        }
+    }
+
+    // 2. Try Private Self-Hosted Relay room
+    let cfg_opt = state
+        .standby_sh_config
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(|| load_standby_self_hosted(&state.data_dir));
+    if let Some(cfg) = cfg_opt {
+        let peer_code = kuku_proto::derive_peer_code(&host_id);
+        let client = connect_self_hosted_room(
+            &cfg.ws_url,
+            &peer_code,
+            cfg.access_token.as_deref(),
+            "KuKu-Remote-SafeRelay",
+            current_os_label(),
+            pin_opt,
+        )
+        .await?;
+        let view = ConnectedHostView {
+            host_id: client.host_id.clone(),
+            host_name: client.host_name.clone(),
+            host_platform: client.host_platform.clone(),
+            addr: client.addr.clone(),
+            connected: client.is_connected(),
+            transport_kind: TransportPathKind::SelfHostedRelay,
+            rtt_ms: client.handshake_rtt_ms,
+            policy: client.cached_policy(),
+            targets: client.cached_targets(),
+        };
+        if let Ok(mut map) = state.clients.lock() {
+            if let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
+                prev.disconnect();
+            }
+        }
+        return Ok(view);
+    }
+
+    Err("未登录官方云或未配置私有中继节点，无法切换安全中转连接".into())
 }
 
 #[tauri::command]
@@ -2132,6 +2634,15 @@ pub fn get_agent_host_status(state: State<'_, RemoteAppState>) -> AgentHostStatu
             blackout_enabled: false,
             emergency_revoked_count: 0,
             requires_pin: false,
+            has_static_pin: false,
+            dynamic_token_enabled: false,
+            dynamic_token: None,
+            dynamic_token_expires_at_ms: 0,
+            manual_approval_enabled: false,
+            require_verify_for_same_account: false,
+            self_hosted_security_enforced: false,
+            pending_approval: None,
+            restricted_settings_likely: false,
             screen_capture_granted: false,
             input_control_granted: false,
             last_disconnect_reason: None,
@@ -2156,11 +2667,12 @@ pub fn set_agent_security_pin(
         let cleaned = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         if let Some(ref p) = cleaned {
             if p.len() < 4 || p.len() > 16 {
-                return Err("security PIN must be 4–16 characters".into());
+                return Err("安全码长度需为 4–16 位字符".into());
             }
         }
         state.agent_backend.set_security_pin(cleaned);
-        if state.agent_backend.bound_account_user_id().is_none() && !state.agent_backend.requires_pin()
+        if state.agent_backend.bound_account_user_id().is_none()
+            && !state.agent_backend.has_any_active_verification()
         {
             state.agent_backend.stop_lan_listener();
         } else if cfg!(target_os = "android")
@@ -2171,6 +2683,68 @@ pub fn set_agent_security_pin(
                 .agent_backend
                 .start_lan_listener(kuku_proto::DEFAULT_KRP_PORT);
         }
+        Ok(state.agent_backend.status_view())
+    }
+}
+
+#[tauri::command]
+pub fn set_agent_security_options(
+    dynamic_token_enabled: Option<bool>,
+    manual_approval_enabled: Option<bool>,
+    require_verify_for_same_account: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<AgentHostStatusView, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (
+            dynamic_token_enabled,
+            manual_approval_enabled,
+            require_verify_for_same_account,
+            state,
+        );
+        return Err("agent host role is not enabled in this edition".into());
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.set_security_options(
+            dynamic_token_enabled,
+            manual_approval_enabled,
+            require_verify_for_same_account,
+        );
+        Ok(state.agent_backend.status_view())
+    }
+}
+
+#[tauri::command]
+pub fn rotate_agent_dynamic_token(state: State<'_, RemoteAppState>) -> Result<AgentHostStatusView, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        return Err("agent host role is not enabled in this edition".into());
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.rotate_dynamic_token_now();
+        Ok(state.agent_backend.status_view())
+    }
+}
+
+#[tauri::command]
+pub fn resolve_incoming_control_approval(
+    request_id: String,
+    approved: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<AgentHostStatusView, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (request_id, approved, state);
+        return Err("agent host role is not enabled in this edition".into());
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        let _ = state
+            .agent_backend
+            .resolve_manual_approval(&request_id, approved);
         Ok(state.agent_backend.status_view())
     }
 }
@@ -2248,7 +2822,7 @@ pub fn resume_agent_hosting(state: State<'_, RemoteAppState>) -> Result<AgentHos
     }
     #[cfg(all(
         feature = "role-agent",
-        any(target_os = "android", target_os = "macos", target_os = "windows")
+        any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
     ))]
     {
         let (screen_ok, input_ok) = state.agent_backend.permission_grants();
@@ -2262,10 +2836,10 @@ pub fn resume_agent_hosting(state: State<'_, RemoteAppState>) -> Result<AgentHos
             .or_else(|| load_standby_self_hosted(&state.data_dir))
             .is_some();
         if state.agent_backend.bound_account_user_id().is_none()
-            && !state.agent_backend.requires_pin()
+            && !state.agent_backend.has_any_active_verification()
             && !has_standby_cfg
         {
-            return Err("请先配置自建私有云、登录账号或设置安全码".into());
+            return Err("请先登录账号，或开启安全码 / 5分钟安全令牌 / 手动接收申请".into());
         }
         let port = state
             .agent_backend
@@ -2307,11 +2881,11 @@ pub fn resume_agent_hosting(state: State<'_, RemoteAppState>) -> Result<AgentHos
     }
     #[cfg(all(
         feature = "role-agent",
-        not(any(target_os = "android", target_os = "macos", target_os = "windows"))
+        not(any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows"))
     ))]
     {
         let _ = state;
-        Err("agent host role is only active on Android, macOS, and Windows devices".into())
+        Err("agent host role is only active on Android, iOS, macOS, and Windows devices".into())
     }
 }
 
@@ -2324,4 +2898,269 @@ pub fn get_desktop_permissions() -> crate::desktop_host::DesktopPermissionStatus
 pub fn request_desktop_permission(kind: String) -> crate::desktop_host::DesktopPermissionStatus {
     let _ = crate::desktop_host::request_permission(&kind);
     crate::desktop_host::permission_status()
+}
+
+#[tauri::command]
+pub async fn request_mobile_screen_capture(app: AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(all(target_os = "android", feature = "role-agent"))]
+    {
+        use tauri::Manager;
+        let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() else {
+            return Err("当前版本未启用手机被控组件（请安装 KuKu 远程全能版或守护版）".into());
+        };
+        let h_app = app.clone();
+        return tokio::task::spawn_blocking(move || {
+            let h = h_app
+                .try_state::<crate::KukuAndroidAgentHandle>()
+                .ok_or_else(|| "Android agent plugin unavailable".to_owned())?;
+            h.0.run_mobile_plugin::<serde_json::Value>("requestScreenCapture", serde_json::json!({}))
+                .map_err(|e| format!("开启屏幕录制失败: {e}"))
+        })
+        .await
+        .map_err(|e| e.to_string())
+        .and_then(|r| {
+            let _ = handle;
+            r
+        });
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        unsafe extern "C" {
+            fn kuku_ios_start_screen_capture() -> i32;
+        }
+        return tokio::task::spawn_blocking(move || {
+            let ok = unsafe { kuku_ios_start_screen_capture() != 0 };
+            if ok {
+                Ok(serde_json::json!({ "capturing": true }))
+            } else {
+                Err("iOS ReplayKit 屏幕共享未授权或被取消".to_owned())
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(all(target_os = "android", feature = "role-agent"), target_os = "ios")))]
+    {
+        let _ = app;
+        Err("mobile screen capture is only supported on Android (Full/Agent) and iOS".into())
+    }
+}
+
+#[tauri::command]
+pub fn open_mobile_permission_wizard(
+    step: String,
+    app: AppHandle,
+) -> Result<serde_json::Value, String> {
+    #[cfg(all(target_os = "android", feature = "role-agent"))]
+    {
+        use tauri::Manager;
+        let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() else {
+            return Err("当前版本未启用手机被控组件".into());
+        };
+        return handle
+            .0
+            .run_mobile_plugin::<serde_json::Value>(
+                "openPermissionWizard",
+                serde_json::json!({ "step": step }),
+            )
+            .map_err(|e| format!("无法打开权限引导: {e}"));
+    }
+    #[cfg(not(all(target_os = "android", feature = "role-agent")))]
+    {
+        let _ = (step, app);
+        Ok(serde_json::json!({ "opened": false }))
+    }
+}
+
+#[tauri::command]
+pub fn set_mobile_system_bar_theme(light: bool, app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        #[cfg(feature = "role-agent")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+                "setSystemBarTheme",
+                serde_json::json!({ "light": light }),
+            );
+            return Ok(());
+        }
+        #[cfg(feature = "role-controller")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
+            let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+                "setSystemBarTheme",
+                serde_json::json!({ "light": light }),
+            );
+            return Ok(());
+        }
+    }
+    let _ = (light, app);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn check_mobile_biometric(app: AppHandle) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        #[cfg(feature = "role-agent")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Ok(res) =
+                handle
+                    .0
+                    .run_mobile_plugin::<serde_json::Value>("checkBiometric", serde_json::json!({}))
+            {
+                return res
+                    .get("available")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            }
+        }
+        #[cfg(feature = "role-controller")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
+            if let Ok(res) =
+                handle
+                    .0
+                    .run_mobile_plugin::<serde_json::Value>("checkBiometric", serde_json::json!({}))
+            {
+                return res
+                    .get("available")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            }
+        }
+        return false;
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        unsafe extern "C" {
+            fn kuku_ios_biometric_available() -> i32;
+        }
+        return unsafe { kuku_ios_biometric_available() != 0 };
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        false
+    }
+}
+
+#[tauri::command]
+pub async fn authenticate_mobile_biometric(
+    title: Option<String>,
+    subtitle: Option<String>,
+    cancel_text: Option<String>,
+    app: AppHandle,
+) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        let t = title.unwrap_or_else(|| "KuKu 远程安全锁".into());
+        let s = subtitle.unwrap_or_else(|| "请验证指纹或生物识别解锁".into());
+        let c = cancel_text.unwrap_or_else(|| "使用密码/手势".into());
+        return tokio::task::spawn_blocking(move || {
+            use tauri::Manager;
+            #[cfg(feature = "role-agent")]
+            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                let res = handle
+                    .0
+                    .run_mobile_plugin::<serde_json::Value>(
+                        "authenticateBiometric",
+                        serde_json::json!({ "title": t, "subtitle": s, "cancelText": c }),
+                    )
+                    .map_err(|e| e.to_string())?;
+                return Ok(res
+                    .get("authenticated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false));
+            }
+            #[cfg(feature = "role-controller")]
+            if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
+                let res = handle
+                    .0
+                    .run_mobile_plugin::<serde_json::Value>(
+                        "authenticateBiometric",
+                        serde_json::json!({ "title": t, "subtitle": s, "cancelText": c }),
+                    )
+                    .map_err(|e| e.to_string())?;
+                return Ok(res
+                    .get("authenticated")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false));
+            }
+            Ok(false)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (title, cancel_text, app);
+        let reason = subtitle.unwrap_or_else(|| "验证面容 ID 或触控 ID 以解锁 KuKu 远程".into());
+        return tokio::task::spawn_blocking(move || {
+            unsafe extern "C" {
+                fn kuku_ios_authenticate_biometric(reason_utf8: *const std::ffi::c_char) -> i32;
+            }
+            let cstr = std::ffi::CString::new(reason).unwrap_or_default();
+            Ok(unsafe { kuku_ios_authenticate_biometric(cstr.as_ptr()) != 0 })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = (title, subtitle, cancel_text, app);
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub async fn ensure_mobile_camera_permission(app: AppHandle) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        #[cfg(feature = "role-agent")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+                "ensureCameraPermission",
+                serde_json::json!({}),
+            ) {
+                return res
+                    .get("granted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            }
+        }
+        #[cfg(feature = "role-controller")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
+            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+                "ensureCameraPermission",
+                serde_json::json!({}),
+            ) {
+                return res
+                    .get("granted")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+            }
+        }
+        return false;
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        return tokio::task::spawn_blocking(move || {
+            unsafe extern "C" {
+                fn kuku_ios_ensure_camera_permission() -> i32;
+            }
+            unsafe { kuku_ios_ensure_camera_permission() != 0 }
+        })
+        .await
+        .unwrap_or(false);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        true
+    }
 }

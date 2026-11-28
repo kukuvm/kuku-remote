@@ -9,12 +9,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kuku_proto::{
     AndroidApkFlavor, CloudChangePasswordRequest, CloudDeleteAccountRequest, CloudLoginRequest,
-    CloudLoginResponse, CloudPolicyRefreshResponse, CloudRefreshRequest, CloudRegisterRequest,
-    DeviceMeshLease, EntitlementPolicy, MeshDeviceRegistration, MeshNodeSummary,
-    OfficialRelayNodeCert, RelayNodeRttProbe, RelaySessionRequest, RelaySessionTicket,
-    RemoteNodeKind, SelfHostedPeerAnnounce, SelfHostedPeersResponse, SelfHostedRelayNode,
-    SignalEnvelope, TransportPathKind, derive_peer_code, percent_encode, private_node_scope_id,
-    ws_to_http_base,
+    CloudLoginResponse, CloudPolicyRefreshResponse, CloudQrConfirmRequest, CloudQrCreateRequest,
+    CloudQrCreateResponse, CloudQrStatusResponse, CloudRefreshRequest, CloudRegisterRequest,
+    CloudRemoteDeviceSignOutRequest, DeviceMeshLease, EntitlementPolicy, MeshDeviceRegistration,
+    MeshNodeSummary, OfficialRelayNodeCert, RelayNodeRttProbe, RelaySessionRequest,
+    RelaySessionTicket, RemoteNodeKind, SelfHostedPeerAnnounce, SelfHostedPeersResponse,
+    SelfHostedRelayNode, SignalEnvelope, TransportPathKind, derive_peer_code, percent_encode,
+    private_node_scope_id, ws_to_http_base,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -183,17 +184,17 @@ pub async fn probe_private_node_connection(
     ws_url: &str,
     access_token: Option<&str>,
 ) -> Result<(), String> {
+    let clean_key = kuku_proto::validate_self_hosted_access_key(access_token)?;
     let http_base = ws_to_http_base(ws_url);
     let client = build_cloud_http_client(Duration::from_secs(4));
-    let clean_key = access_token.map(str::trim).filter(|s| !s.is_empty());
-    let url = match clean_key {
-        Some(tok) => format!("{http_base}/v1/self-hosted/peers?token={}", percent_encode(tok)),
-        None => format!("{http_base}/v1/self-hosted/peers"),
-    };
-    let mut req = client.get(url).timeout(Duration::from_secs(4));
-    if let Some(tok) = clean_key {
-        req = req.header("x-kuku-relay-key", tok);
-    }
+    let url = format!(
+        "{http_base}/v1/self-hosted/peers?token={}",
+        percent_encode(&clean_key)
+    );
+    let req = client
+        .get(url)
+        .timeout(Duration::from_secs(4))
+        .header("x-kuku-relay-key", &clean_key);
     let resp = req
         .send()
         .await
@@ -201,17 +202,8 @@ pub async fn probe_private_node_connection(
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
         return Err("自建私有节点密钥错误（Access Key 不匹配）".into());
     }
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        // Fallback for older kuku-relay binaries without peer directory route
-        let health = client
-            .get(format!("{http_base}/healthz"))
-            .timeout(Duration::from_secs(4))
-            .send()
-            .await
-            .map_err(|e| format!("无法连接自建私有节点 ({ws_url}): {e}"))?;
-        if health.status().is_success() {
-            return Ok(());
-        }
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err("密钥错误尝试过于频繁，已被节点临时限流，请稍后再试".into());
     }
     if !resp.status().is_success() {
         let status = resp.status();
@@ -254,17 +246,17 @@ pub async fn list_private_node_peers(
     ws_url: &str,
     access_token: Option<&str>,
 ) -> Result<Vec<MeshNodeSummary>, String> {
+    let clean_key = kuku_proto::validate_self_hosted_access_key(access_token)?;
     let http_base = ws_to_http_base(ws_url);
     let client = build_cloud_http_client(Duration::from_secs(5));
-    let clean_key = access_token.map(str::trim).filter(|s| !s.is_empty());
-    let url = match clean_key {
-        Some(tok) => format!("{http_base}/v1/self-hosted/peers?token={}", percent_encode(tok)),
-        None => format!("{http_base}/v1/self-hosted/peers"),
-    };
-    let mut req = client.get(url).timeout(Duration::from_secs(5));
-    if let Some(tok) = clean_key {
-        req = req.header("x-kuku-relay-key", tok);
-    }
+    let url = format!(
+        "{http_base}/v1/self-hosted/peers?token={}",
+        percent_encode(&clean_key)
+    );
+    let req = client
+        .get(url)
+        .timeout(Duration::from_secs(5))
+        .header("x-kuku-relay-key", &clean_key);
     let resp = req
         .send()
         .await
@@ -281,7 +273,7 @@ pub async fn list_private_node_peers(
         .json::<SelfHostedPeersResponse>()
         .await
         .map_err(|e| format!("invalid self-hosted peers payload: {e}"))?;
-    let scope_id = private_node_scope_id(clean_key);
+    let scope_id = private_node_scope_id(Some(&clean_key));
     let peers: Vec<MeshNodeSummary> = parsed
         .peers
         .into_iter()
@@ -330,13 +322,11 @@ pub fn spawn_private_node_standby_worker(
     } else {
         cfg.room_id.trim().to_owned()
     };
-    let clean_key = cfg
-        .access_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let ws_token = clean_key.clone().unwrap_or_else(|| "selfhosted".to_owned());
+    let Ok(ws_token) = kuku_proto::validate_self_hosted_access_key(cfg.access_token.as_deref()) else {
+        tracing::warn!("refusing to start self-hosted standby worker without a valid Access Key");
+        return shut_tx;
+    };
+    let clean_key = Some(ws_token.clone());
 
     // 1. Standby WebSocket relay listener on `{peer_code}` with warm standby replenishment:
     //    the instant a standby socket pairs with an incoming controller, immediately spawn the next
@@ -467,11 +457,10 @@ pub async fn connect_self_hosted_room(
     if clean_room.is_empty() {
         return Err("远端设备识别码 / 房间号不能为空".into());
     }
-    let clean_key = access_token.map(str::trim).filter(|s| !s.is_empty());
-    let token = clean_key.unwrap_or("selfhosted");
-    let encoded_token = percent_encode(token);
+    let clean_key = kuku_proto::validate_self_hosted_access_key(access_token)?;
+    let encoded_token = percent_encode(&clean_key);
     let ctrl_url = format!("{clean_ws}/v1/relay/{clean_room}?role=controller&token={encoded_token}");
-    let scope_uid = private_node_scope_id(clean_key);
+    let scope_uid = private_node_scope_id(Some(&clean_key));
     crate::client::KrpRemoteClient::connect_via_relay_with_account(
         &ctrl_url,
         TransportPathKind::SelfHostedRelay,
@@ -482,6 +471,49 @@ pub async fn connect_self_hosted_room(
         Some(scope_uid),
     )
     .await
+}
+
+/// Blocks SSRF against loopback, cloud-metadata (`169.254.0.0/16`), and (for Official Cloud tickets)
+/// internal RFC1918 LAN addresses when connected to a public `KuKu Cloud` server.
+fn is_ssrf_internal_ws_target(ws_url: &str, is_self_hosted: bool) -> bool {
+    let trimmed = ws_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("wss://")
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?']).next().unwrap_or("");
+    let host = if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+    .trim()
+    .to_ascii_lowercase();
+
+    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host == "0.0.0.0" {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                if v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() {
+                    return true;
+                }
+                if !is_self_hosted && v4.is_private() {
+                    return true;
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_loopback() || v6.is_unspecified() || v6.is_unicast_link_local() || v6.is_multicast() {
+                    return true;
+                }
+                if !is_self_hosted && v6.is_unique_local() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Converts `http(s)://host:port` to `ws(s)://host:port/v1/signal`.
@@ -496,7 +528,7 @@ pub fn http_base_to_ws_signal(base_url: &str) -> String {
     }
 }
 
-static SHARED_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_HTTP_CLIENT: OnceLock<RwLock<reqwest::Client>> = OnceLock::new();
 static WHOAMI_CACHE: OnceLock<RwLock<Option<(String, String, Instant)>>> = OnceLock::new();
 static NEAREST_RELAY_CACHE: OnceLock<
     RwLock<Option<(String, OfficialRelayNodeCert, u32, Instant)>>,
@@ -504,24 +536,65 @@ static NEAREST_RELAY_CACHE: OnceLock<
 static SELF_HOSTED_PUBKEY_CACHE: OnceLock<RwLock<Option<(String, String, Instant)>>> =
     OnceLock::new();
 
-fn shared_http_client() -> &'static reqwest::Client {
-    SHARED_HTTP_CLIENT.get_or_init(|| {
-        let mut builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(10))
-            .connect_timeout(Duration::from_secs(4))
-            .pool_max_idle_per_host(8)
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_nodelay(true)
-            .user_agent("KuKuRemote/0.1.0");
-        if let Ok(tls) = crate::ws::rustls_http_client_config() {
-            builder = builder.tls_backend_preconfigured(tls);
-        }
-        builder.build().unwrap_or_else(|_| reqwest::Client::new())
-    })
+fn make_fresh_http_client() -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_millis(3200))
+        .pool_max_idle_per_host(4)
+        .pool_idle_timeout(Duration::from_secs(6))
+        .tcp_nodelay(true)
+        .user_agent("KuKuRemote/0.1.0");
+    if let Ok(tls) = crate::ws::rustls_http_client_config() {
+        builder = builder.tls_backend_preconfigured(tls);
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn shared_http_client() -> reqwest::Client {
+    let lock = SHARED_HTTP_CLIENT.get_or_init(|| RwLock::new(make_fresh_http_client()));
+    lock.read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| make_fresh_http_client())
 }
 
 fn build_cloud_http_client(_timeout: Duration) -> reqwest::Client {
-    shared_http_client().clone()
+    shared_http_client()
+}
+
+/// Flushes pooled HTTP/TLS keep-alive sockets, stale `/v1/signal` brokers, and WAN IP / Relay RTT
+/// caches immediately after an OS network switch (e.g. Android 5G <-> Wi-Fi roaming) so reconnect
+/// attempts dial over the newly active interface without hanging on blackholed sockets.
+pub fn reset_network_transports() {
+    if let Some(lock) = SHARED_HTTP_CLIENT.get() {
+        if let Ok(mut g) = lock.write() {
+            *g = make_fresh_http_client();
+        }
+    }
+    if let Some(w) = WHOAMI_CACHE.get() {
+        if let Ok(mut g) = w.write() {
+            *g = None;
+        }
+    }
+    if let Some(n) = NEAREST_RELAY_CACHE.get() {
+        if let Ok(mut g) = n.write() {
+            *g = None;
+        }
+    }
+    if let Some(ne) = NEAREST_RELAY_EMPTY_CACHE.get() {
+        if let Ok(mut g) = ne.write() {
+            *g = None;
+        }
+    }
+    if let Some(rt) = RELAY_RTT_TABLE_CACHE.get() {
+        if let Ok(mut g) = rt.write() {
+            *g = None;
+        }
+    }
+    if let Some(br) = ACTIVE_SIGNAL_BROKERS.get() {
+        if let Ok(mut g) = br.write() {
+            g.clear();
+        }
+    }
 }
 
 /// Async REST client talking to `services/KuKu Cloud`.
@@ -869,6 +942,137 @@ impl CloudClient {
             .map(str::to_owned)
             .ok_or_else(|| "missing authority_pubkey_hex".into())
     }
+
+    pub async fn qr_create(&self, req: &CloudQrCreateRequest) -> Result<CloudQrCreateResponse, String> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/auth/qr/create", self.base_url))
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| format!("QR create failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("qr_create_{}: {}", status.as_u16(), Self::extract_err_message(status, &text)));
+        }
+        resp.json::<CloudQrCreateResponse>()
+            .await
+            .map_err(|e| format!("invalid QR create JSON: {e}"))
+    }
+
+    pub async fn qr_status(&self, qr_id: &str, secret: &str) -> Result<CloudQrStatusResponse, String> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/v1/auth/qr/{}/status?secret={}",
+                self.base_url,
+                percent_encode(qr_id),
+                percent_encode(secret)
+            ))
+            .send()
+            .await
+            .map_err(|e| format!("QR status failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudQrStatusResponse>()
+            .await
+            .map_err(|e| format!("invalid QR status JSON: {e}"))
+    }
+
+    pub async fn qr_scan(&self, access_token: &str, qr_id: &str) -> Result<serde_json::Value, String> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/auth/qr/{}/scan", self.base_url, percent_encode(qr_id)))
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("QR scan notify failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("qr_scan_{}: {}", status.as_u16(), Self::extract_err_message(status, &text)));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn qr_confirm(
+        &self,
+        access_token: &str,
+        qr_id: &str,
+        req: &CloudQrConfirmRequest,
+    ) -> Result<(), String> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/auth/qr/{}/confirm", self.base_url, percent_encode(qr_id)))
+            .bearer_auth(access_token)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| format!("QR confirm failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("qr_confirm_{}: {}", status.as_u16(), Self::extract_err_message(status, &text)));
+        }
+        Ok(())
+    }
+
+    pub async fn register_mesh_device_http(
+        &self,
+        access_token: &str,
+        reg: &MeshDeviceRegistration,
+    ) -> Result<MeshNodeSummary, String> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/mesh/devices/register", self.base_url))
+            .bearer_auth(access_token)
+            .json(reg)
+            .send()
+            .await
+            .map_err(|e| format!("register mesh device failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<MeshNodeSummary>()
+            .await
+            .map_err(|e| format!("invalid mesh summary JSON: {e}"))
+    }
+
+    pub async fn sign_out_remote_device(
+        &self,
+        access_token: &str,
+        caller_platform: &str,
+        target_device_id: &str,
+    ) -> Result<(), String> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/v1/mesh/devices/{}/signout",
+                self.base_url,
+                percent_encode(target_device_id)
+            ))
+            .bearer_auth(access_token)
+            .json(&CloudRemoteDeviceSignOutRequest {
+                caller_platform: caller_platform.to_owned(),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("remote device signout failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        Ok(())
+    }
 }
 
 enum SignalBrokerCmd {
@@ -1113,9 +1317,13 @@ async fn verify_self_hosted_pubkey_if_pinned(sh: &SelfHostedRelayNode) -> Result
             }
         }
     }
-    let resp = shared_http_client()
+    let mut req = shared_http_client()
         .get(format!("{http_base}/v1/rendezvous/whoami"))
-        .timeout(Duration::from_millis(2500))
+        .timeout(Duration::from_millis(2500));
+    if let Some(ref tok) = sh.access_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("x-kuku-relay-key", *tok);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("self-hosted relay pubkey check failed: {e}"))?;
@@ -1322,14 +1530,9 @@ async fn connect_via_relay_paths(
     if let Some(sh) = preferred_self_hosted {
         let self_hosted_res: Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> =
             async {
+                let room_token =
+                    kuku_proto::validate_self_hosted_access_key(sh.access_token.as_deref())?;
                 verify_self_hosted_pubkey_if_pinned(sh).await?;
-                let room_token = sh
-                    .access_token
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("selfhosted")
-                    .to_owned();
                 let (relay_ws_url, effective_uid) =
                     if let (Some(c), Some(tok)) = (cloud, access_token.filter(|s| !s.trim().is_empty())) {
                         let session_id = uuid::Uuid::new_v4().to_string();
@@ -1659,16 +1862,42 @@ pub async fn smart_connect_mesh_node(
                         }
                     }
                     res = set.join_next(), if !set.is_empty() => {
-                        if let Some(Ok(Ok(Ok(client)))) = res {
-                            set.abort_all();
-                            return Ok((client, TransportPathKind::DirectP2p));
+                        if let Some(Ok(Ok(probe_res))) = res {
+                            match probe_res {
+                                Ok(client) => {
+                                    set.abort_all();
+                                    return Ok((client, TransportPathKind::DirectP2p));
+                                }
+                                Err(err) if err.contains("pin_or_token_required")
+                                    || err.contains("安全码")
+                                    || err.contains("安全令牌")
+                                    || err.contains("被控端已拒绝") =>
+                                {
+                                    set.abort_all();
+                                    return Err(err);
+                                }
+                                Err(_) => {}
+                            }
                         }
                     }
                 }
             } else if let Some(res) = set.join_next().await {
-                if let Ok(Ok(Ok(client))) = res {
-                    set.abort_all();
-                    return Ok((client, TransportPathKind::DirectP2p));
+                if let Ok(Ok(probe_res)) = res {
+                    match probe_res {
+                        Ok(client) => {
+                            set.abort_all();
+                            return Ok((client, TransportPathKind::DirectP2p));
+                        }
+                        Err(err) if err.contains("pin_or_token_required")
+                            || err.contains("安全码")
+                            || err.contains("安全令牌")
+                            || err.contains("被控端已拒绝") =>
+                        {
+                            set.abort_all();
+                            return Err(err);
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
         }
@@ -1758,6 +1987,7 @@ pub struct CloudMeshHandle {
     pub last_error: Arc<RwLock<Option<String>>>,
     pub auth_expired: Arc<std::sync::atomic::AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
+    reconnect_tx: watch::Sender<u64>,
 }
 
 impl CloudMeshHandle {
@@ -1779,6 +2009,12 @@ impl CloudMeshHandle {
 
     pub fn is_auth_expired(&self) -> bool {
         self.auth_expired.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Forces the `/v1/signal` WebSocket to immediately drop any blackholed socket and reconnect
+    /// over the newly active OS network route (e.g. cellular <-> Wi-Fi switch).
+    pub fn reconnect_now(&self) {
+        self.reconnect_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub fn shutdown(&self) {
@@ -1803,6 +2039,7 @@ pub fn spawn_cloud_mesh_agent(
     let last_error = Arc::new(RwLock::new(None));
     let auth_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+    let (reconnect_tx, mut reconnect_rx) = watch::channel(0u64);
 
     let nodes_task = Arc::clone(&nodes);
     let policy_task = Arc::clone(&policy);
@@ -1816,6 +2053,8 @@ pub fn spawn_cloud_mesh_agent(
             if *shutdown_rx.borrow() {
                 break;
             }
+            let _ = reconnect_rx.borrow_and_update();
+            let mut fast_rebind = false;
             match client_ws_connect(&ws_url, "/v1/signal").await {
                 Err(err) => {
                     connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1831,6 +2070,7 @@ pub fn spawn_cloud_mesh_agent(
                     reg_now.requires_pin = b.requires_pin();
                 }
                 if reg_now.krp_port > 0 {
+                    reg_now.lan_addrs = crate::discovery::detect_local_lan_ips(reg_now.krp_port);
                     if let Some(pub_ip) =
                         CloudClient::new(&cloud_base_url).cached_whoami_nonblocking()
                     {
@@ -1910,6 +2150,19 @@ pub fn spawn_cloud_mesh_agent(
                                                 *pg = p;
                                             }
                                         }
+                                        SignalEnvelope::RemoteAccountSignOut {
+                                            target_device_id,
+                                            ..
+                                        } => {
+                                            if target_device_id == reg_now.device_id {
+                                                auth_expired_task.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                );
+                                                let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
+                                                return;
+                                            }
+                                        }
                                         SignalEnvelope::PunchHoleReady {
                                             session_id,
                                             host_addrs,
@@ -1928,12 +2181,13 @@ pub fn spawn_cloud_mesh_agent(
                                         } => {
                                             let scheme_ok = relay_ws_url.starts_with("wss://")
                                                 || relay_ws_url.starts_with("ws://");
-                                            let is_loopback_target = relay_ws_url.contains("127.0.0.1")
-                                                || relay_ws_url.contains("localhost")
-                                                || relay_ws_url.contains("[::1]");
-                                            let cloud_is_loopback = cloud_base_url.contains("127.0.0.1")
-                                                || cloud_base_url.contains("localhost");
-                                            if scheme_ok && (cloud_is_loopback || !is_loopback_target) {
+                                            let host_tok_ok = !host_token.trim().is_empty();
+                                            let cloud_is_local = cloud_base_url.contains("127.0.0.1")
+                                                || cloud_base_url.contains("localhost")
+                                                || cloud_base_url.contains("[::1]");
+                                            let target_blocked = !cloud_is_local
+                                                && is_ssrf_internal_ws_target(&relay_ws_url, is_self_hosted);
+                                            if scheme_ok && host_tok_ok && !target_blocked {
                                                 if let Some(ref b) = host_backend {
                                                     let sep = if relay_ws_url.contains('?') { '&' } else { '?' };
                                                     let host_url = format!("{relay_ws_url}{sep}role=host&token={host_token}");
@@ -2022,6 +2276,11 @@ pub fn spawn_cloud_mesh_agent(
                                 connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
                                 return;
                             }
+                        }
+                        _ = reconnect_rx.changed() => {
+                            connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                            fast_rebind = true;
+                            break;
                         }
                         cmd_opt = broker_rx.recv() => {
                             if let Some(cmd) = cmd_opt {
@@ -2120,7 +2379,17 @@ pub fn spawn_cloud_mesh_agent(
             if *shutdown_rx.borrow() {
                 break;
             }
-            tokio::time::sleep(Duration::from_secs(2)).await;
+            if !fast_rebind {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = reconnect_rx.changed() => {}
+                    _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
+                }
+            }
         }
     });
 
@@ -2131,6 +2400,7 @@ pub fn spawn_cloud_mesh_agent(
         last_error,
         auth_expired,
         shutdown_tx,
+        reconnect_tx,
     }
 }
 

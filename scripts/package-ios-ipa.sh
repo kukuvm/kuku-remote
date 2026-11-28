@@ -47,6 +47,11 @@ xcrun --sdk iphoneos clang++ \
   -framework SystemConfiguration \
   -framework CoreText \
   -framework CoreImage \
+  -framework AVFoundation \
+  -framework CoreMedia \
+  -framework CoreVideo \
+  -framework LocalAuthentication \
+  -framework ReplayKit \
   -framework UserNotifications \
   -liconv \
   -lz \
@@ -69,6 +74,10 @@ cp "$APPLE_GEN/kuku-remote-app_iOS/Info.plist" "$APP_DIR/Info.plist"
   /usr/libexec/PlistBuddy -c "Add :MinimumOSVersion string 15.0" "$APP_DIR/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :DTPlatformName iphoneos" "$APP_DIR/Info.plist" 2>/dev/null || \
   /usr/libexec/PlistBuddy -c "Add :DTPlatformName string iphoneos" "$APP_DIR/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription KuKu Remote uses the camera to scan QR login and device pairing codes." "$APP_DIR/Info.plist" 2>/dev/null || \
+  /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string KuKu Remote uses the camera to scan QR login and device pairing codes." "$APP_DIR/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :NSFaceIDUsageDescription KuKu Remote uses Face ID to unlock your security lock." "$APP_DIR/Info.plist" 2>/dev/null || \
+  /usr/libexec/PlistBuddy -c "Add :NSFaceIDUsageDescription string KuKu Remote uses Face ID to unlock your security lock." "$APP_DIR/Info.plist"
 
 if [ -d "$APPLE_GEN/Assets.xcassets/AppIcon.appiconset" ]; then
   cp "$APPLE_GEN/Assets.xcassets/AppIcon.appiconset/AppIcon-60x60@2x.png" "$APP_DIR/AppIcon60x60@2x.png" 2>/dev/null || true

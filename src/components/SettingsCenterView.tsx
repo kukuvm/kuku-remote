@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -8,9 +9,11 @@ import type {
   PrivateCloudStatusView,
   SelfHostedRelayNode,
 } from "../types/remote";
+import type { AppLockConfig } from "./MobileAppLockOverlay";
 
 interface SettingsCenterViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
+  isMobile: boolean;
   account: AccountSessionView | null;
   policy: EntitlementPolicy | undefined;
   flavorInfo: BuildFlavorInfo | null;
@@ -37,21 +40,51 @@ interface SettingsCenterViewProps {
   selfHostedNodes: SelfHostedRelayNode[];
   selectedSelfHostedId: string;
   setSelectedSelfHostedId: (val: string) => void;
-  onOpenAuthModal: (mode: "login" | "register" | "private") => void;
+  appLockConfig: AppLockConfig;
+  onOpenAppLockSetup: () => void;
+  onLockNow: () => void;
+  onOpenQrScanner: () => void;
+  onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
   onOpenAccountManage: () => void;
   onSignOut: () => void;
   onEmergencyStopAgent: () => void;
   onResumeAgentHost: () => void;
   onRequestCapturePerm: () => void;
   onOpenA11yWizard: () => void;
+  onOpenRestrictedSettings: () => void;
   onSaveAgentPin: (pin: string | null) => void;
+  onUpdateSecurityOptions: (opts: {
+    dynamicTokenEnabled?: boolean;
+    manualApprovalEnabled?: boolean;
+    requireVerifyForSameAccount?: boolean;
+  }) => void;
+  onRotateDynamicToken: () => void;
+  onCopyDynamicToken: (token: string) => void;
+  onRefreshAgentStatus: () => void;
   onRemoveSelfHostedRelay: (id: string) => void;
   onOpenAddModal: () => void;
+}
+
+function formatTokenCountdown(expiresAtMs?: number): string {
+  if (!expiresAtMs) return "05:00";
+  const sec = Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+function formatDynamicTokenDisplay(raw: string): string {
+  const clean = raw.trim();
+  if (clean.length === 8) {
+    return `${clean.slice(0, 4)}-${clean.slice(4)}`;
+  }
+  return clean;
 }
 
 export function SettingsCenterView(props: SettingsCenterViewProps) {
   const {
     t,
+    isMobile,
     account,
     flavorInfo,
     privateCloud,
@@ -77,6 +110,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     selfHostedNodes,
     selectedSelfHostedId,
     setSelectedSelfHostedId,
+    appLockConfig,
+    onOpenAppLockSetup,
+    onLockNow,
+    onOpenQrScanner,
     onOpenAuthModal,
     onOpenAccountManage,
     onSignOut,
@@ -84,10 +121,42 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onResumeAgentHost,
     onRequestCapturePerm,
     onOpenA11yWizard,
+    onOpenRestrictedSettings,
     onSaveAgentPin,
+    onUpdateSecurityOptions,
+    onRotateDynamicToken,
+    onCopyDynamicToken,
+    onRefreshAgentStatus,
     onRemoveSelfHostedRelay,
     onOpenAddModal,
   } = props;
+
+  const [tokenCountdown, setTokenCountdown] = useState(() =>
+    formatTokenCountdown(agentHostStatus?.dynamic_token_expires_at_ms)
+  );
+
+  useEffect(() => {
+    if (!agentHostStatus?.dynamic_token_enabled || !agentHostStatus?.dynamic_token_expires_at_ms) {
+      return;
+    }
+    const exp = agentHostStatus.dynamic_token_expires_at_ms;
+    setTokenCountdown(formatTokenCountdown(exp));
+    let refreshed = false;
+    const timer = window.setInterval(() => {
+      const remSec = Math.max(0, Math.ceil((exp - Date.now()) / 1000));
+      setTokenCountdown(formatTokenCountdown(exp));
+      if (remSec <= 0 && !refreshed) {
+        refreshed = true;
+        onRefreshAgentStatus();
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [
+    agentHostStatus?.dynamic_token_enabled,
+    agentHostStatus?.dynamic_token_expires_at_ms,
+    agentHostStatus?.dynamic_token,
+    onRefreshAgentStatus,
+  ]);
 
   return (
     <div
@@ -140,16 +209,58 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </span>
               </div>
             )}
-            <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
-              {account.cloud_url && (
-                <button className="kr-btn" style={{ flex: 1 }} onClick={onOpenAccountManage}>
-                  {t("app.accountManageBtn")}
+            {!isMobile && (
+              <div
+                style={{
+                  fontSize: 11.5,
+                  padding: "7px 10px",
+                  borderRadius: 8,
+                  background:
+                    account.trust_mode === "temporary"
+                      ? "rgba(245, 158, 11, 0.12)"
+                      : "var(--bg-elevated)",
+                  border: `1px solid ${
+                    account.trust_mode === "temporary"
+                      ? "rgba(245, 158, 11, 0.4)"
+                      : "var(--border-subtle)"
+                  }`,
+                  color: "var(--text-secondary)",
+                  lineHeight: 1.45,
+                }}
+              >
+                {account.trust_mode === "temporary"
+                  ? t("kuku.trustBadgeTemp", { mins: account.temp_idle_timeout_mins ?? 30 })
+                  : t("kuku.trustBadgeTrusted")}
+              </div>
+            )}
+            {isMobile ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 2 }}>
+                <button className="kr-btn primary" onClick={onOpenQrScanner}>
+                  {t("kuku.qrScanDesktopBtn")}
                 </button>
-              )}
-              <button className="kr-btn danger" style={{ flex: 1 }} onClick={onSignOut}>
-                {t("app.signOutBtn")}
-              </button>
-            </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {account.cloud_url && (
+                    <button className="kr-btn" style={{ flex: 1 }} onClick={onOpenAccountManage}>
+                      {t("app.accountManageBtn")}
+                    </button>
+                  )}
+                  <button className="kr-btn danger" style={{ flex: 1 }} onClick={onSignOut}>
+                    {t("app.signOutBtn")}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                {account.cloud_url && (
+                  <button className="kr-btn" onClick={onOpenAccountManage}>
+                    {t("app.accountManageBtn")}
+                  </button>
+                )}
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                  {t("kuku.desktopNoSignOutHint")}
+                </div>
+              </>
+            )}
           </>
         ) : (
           <>
@@ -157,16 +268,65 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               {t("hosts.signInPromptDesc")}
             </div>
             <div style={{ display: "flex", gap: 8 }}>
-              <button className="kr-btn primary" style={{ flex: 1 }} onClick={() => onOpenAuthModal("login")}>
-                {t("app.modeLogin")}
-              </button>
-              <button className="kr-btn" style={{ flex: 1 }} onClick={() => onOpenAuthModal("register")}>
-                {t("app.modeRegister")}
-              </button>
+              {isMobile ? (
+                <>
+                  <button className="kr-btn primary" style={{ flex: 1 }} onClick={() => onOpenAuthModal("login")}>
+                    {t("app.modeLogin")}
+                  </button>
+                  <button className="kr-btn" style={{ flex: 1 }} onClick={() => onOpenAuthModal("register")}>
+                    {t("app.modeRegister")}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button className="kr-btn primary" style={{ flex: 1 }} onClick={() => onOpenAuthModal("qr")}>
+                    {t("kuku.modeQrTab")}
+                  </button>
+                  <button className="kr-btn" style={{ flex: 1 }} onClick={() => onOpenAuthModal("login")}>
+                    {t("app.modeLogin")}
+                  </button>
+                </>
+              )}
             </div>
           </>
         )}
       </div>
+
+      {/* Mobile App Security Lock (PIN / Gesture + Biometric) */}
+      {isMobile && (
+        <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <span style={{ fontSize: 14, fontWeight: 700 }}>{t("kuku.appLockCardTitle")}</span>
+            {appLockConfig.enabled && (
+              <span className="kr-status-pill online">ON</span>
+            )}
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            {!appLockConfig.enabled
+              ? t("kuku.appLockStatusOff")
+              : `${
+                  appLockConfig.mode === "gesture"
+                    ? t("kuku.appLockStatusGesture")
+                    : t("kuku.appLockStatusPin")
+                }${appLockConfig.biometricEnabled ? t("kuku.appLockBioSuffix") : ""}`}
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className={`kr-btn ${appLockConfig.enabled ? "" : "primary"}`}
+              style={{ flex: 1 }}
+              onClick={onOpenAppLockSetup}
+            >
+              {appLockConfig.enabled ? t("kuku.appLockManageBtn") : t("kuku.appLockSetupBtn")}
+            </button>
+            {appLockConfig.enabled && (
+              <button type="button" className="kr-btn" style={{ flex: 1 }} onClick={onLockNow}>
+                {t("kuku.appLockNowBtn")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* RustDesk-Style Zero-Login Private Cloud Card */}
       <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -298,12 +458,17 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             <div style={{ display: "flex", gap: 8 }}>
               <button
                 className="kr-btn"
+                disabled={screenGranted}
                 style={{
                   flex: 1,
                   borderColor: screenGranted ? "var(--online-border)" : undefined,
                   color: screenGranted ? "var(--online-text)" : undefined,
+                  opacity: screenGranted ? 0.92 : undefined,
+                  cursor: screenGranted ? "default" : "pointer",
                 }}
-                onClick={onRequestCapturePerm}
+                onClick={() => {
+                  if (!screenGranted) onRequestCapturePerm();
+                }}
               >
                 {`${screenPermLabel} · ${t(
                   screenGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
@@ -311,26 +476,74 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               </button>
               <button
                 className="kr-btn"
+                disabled={inputGranted}
                 style={{
                   flex: 1,
                   borderColor: inputGranted ? "var(--online-border)" : undefined,
                   color: inputGranted ? "var(--online-text)" : undefined,
+                  opacity: inputGranted ? 0.92 : undefined,
+                  cursor: inputGranted ? "default" : "pointer",
                 }}
-                onClick={onOpenA11yWizard}
+                onClick={() => {
+                  if (!inputGranted) onOpenA11yWizard();
+                }}
               >
                 {`${inputPermLabel} · ${t(
                   inputGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
                 )}`}
               </button>
             </div>
-            <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+
+            {!isDesktopPerms && !inputGranted && (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 9,
+                  background: "rgba(245, 158, 11, 0.11)",
+                  border: "1px solid rgba(245, 158, 11, 0.35)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                  {t("kuku.restrictedSettingsHint")}
+                </div>
+                <button type="button" className="kr-btn" onClick={onOpenRestrictedSettings}>
+                  {t("kuku.restrictedSettingsBtn")}
+                </button>
+              </div>
+            )}
+
+            {agentHostStatus.self_hosted_security_enforced && (
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 9,
+                  background: "rgba(16, 185, 129, 0.12)",
+                  border: "1px solid rgba(16, 185, 129, 0.42)",
+                  fontSize: 11.5,
+                  color: "var(--online-text)",
+                  lineHeight: 1.45,
+                }}
+              >
+                {t("kuku.selfHostedEnforcedBanner")}
+              </div>
+            )}
+
+            {/* 1. Unified Static Security Code */}
+            <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 2 }}>
               <input
                 className="kr-input"
                 type="password"
                 style={{ flex: 1, minWidth: 0 }}
                 value={agentPinDraft}
                 onChange={(e) => setAgentPinDraft(e.target.value)}
-                placeholder={t("agentShield.pinSectionLabel")}
+                placeholder={
+                  agentHostStatus.has_static_pin
+                    ? t("agentShield.pinSetPlaceholderActive")
+                    : t("agentShield.pinSectionLabel")
+                }
               />
               <button
                 className="kr-btn"
@@ -339,12 +552,163 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               >
                 {t("agentShield.pinSetBtn")}
               </button>
-              {agentHostStatus.requires_pin && (
+              {agentHostStatus.has_static_pin && (
                 <button className="kr-btn" onClick={() => onSaveAgentPin(null)}>
                   {t("agentShield.pinClearBtn")}
                 </button>
               )}
             </div>
+
+            {/* 2. 5-Minute Auto-Rotating Dynamic Security Token */}
+            <div
+              style={{
+                borderTop: "1px solid var(--border-subtle)",
+                paddingTop: 9,
+                display: "flex",
+                flexDirection: "column",
+                gap: 7,
+              }}
+            >
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  cursor: "pointer",
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t("kuku.secDynamicTokenTitle")}</div>
+                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {t("kuku.secDynamicTokenDesc")}
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={Boolean(agentHostStatus.dynamic_token_enabled)}
+                  disabled={Boolean(
+                    agentHostStatus.self_hosted_security_enforced &&
+                      !agentHostStatus.has_static_pin &&
+                      !agentHostStatus.manual_approval_enabled
+                  )}
+                  onChange={(e) =>
+                    onUpdateSecurityOptions({ dynamicTokenEnabled: e.target.checked })
+                  }
+                />
+              </label>
+
+              {agentHostStatus.dynamic_token_enabled && agentHostStatus.dynamic_token && (
+                <div
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: 9,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--accent-border)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <span
+                      style={{
+                        fontSize: 15,
+                        fontWeight: 700,
+                        letterSpacing: "0.08em",
+                        fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                        color: "var(--accent-text)",
+                      }}
+                    >
+                      {formatDynamicTokenDisplay(agentHostStatus.dynamic_token)}
+                    </span>
+                    <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                      {t("kuku.secDynamicTokenTtl", { time: tokenCountdown })}
+                    </span>
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
+                      onClick={() => onCopyDynamicToken(agentHostStatus.dynamic_token!)}
+                    >
+                      {t("kuku.secDynamicTokenCopy")}
+                    </button>
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
+                      onClick={onRotateDynamicToken}
+                    >
+                      {t("kuku.secDynamicTokenRotate")}
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 3. Manual Approval for Incoming Control Requests */}
+            <label
+              style={{
+                borderTop: "1px solid var(--border-subtle)",
+                paddingTop: 8,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                cursor: "pointer",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t("kuku.secManualApprovalTitle")}</div>
+                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  {t("kuku.secManualApprovalDesc")}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={Boolean(agentHostStatus.manual_approval_enabled)}
+                onChange={(e) =>
+                  onUpdateSecurityOptions({ manualApprovalEnabled: e.target.checked })
+                }
+              />
+            </label>
+
+            {/* 4. Require Security Verification Even for Same Account (optional on Official, mandatory on Self-Hosted) */}
+            <label
+              style={{
+                borderTop: "1px solid var(--border-subtle)",
+                paddingTop: 8,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                cursor: agentHostStatus.self_hosted_security_enforced ? "default" : "pointer",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                  {t("kuku.secSameAccountVerifyTitle")}
+                </div>
+                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                  {t("kuku.secSameAccountVerifyDesc")}
+                </div>
+              </div>
+              <input
+                type="checkbox"
+                checked={Boolean(
+                  agentHostStatus.self_hosted_security_enforced ||
+                    agentHostStatus.require_verify_for_same_account
+                )}
+                disabled={Boolean(agentHostStatus.self_hosted_security_enforced)}
+                onChange={(e) =>
+                  onUpdateSecurityOptions({ requireVerifyForSameAccount: e.target.checked })
+                }
+              />
+            </label>
           </div>
         );
       })()}

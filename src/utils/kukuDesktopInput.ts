@@ -1,5 +1,5 @@
 /**
- * UU-Remote-inspired Desktop Ergonomics Engine:
+ * KuKu-Remote Desktop Ergonomics Engine:
  * - Trackpad mode (mobile default): full-screen relative virtual cursor with natural acceleration curve,
  *   1-finger tap (left click), double-tap (double click), double-tap-and-drag or Left-Button hold+drag,
  *   1-finger long-press or 2-finger tap (right click), 2-finger slide (smooth wheel scroll),
@@ -24,22 +24,39 @@ export const DEFAULT_VIEWPORT: ViewportTransform = {
   panY: 0,
 };
 
-export function clampViewport(v: ViewportTransform): ViewportTransform {
+export function clampViewport(
+  v: ViewportTransform,
+  boxWidth = 0,
+  boxHeight = 0,
+  wrapWidth = 0,
+  wrapHeight = 0
+): ViewportTransform {
   const zoom = Math.min(5, Math.max(1, v.zoom));
-  if (zoom <= 1.005) {
+  const zoomBoundX = (zoom - 1) / (2 * zoom);
+  const zoomBoundY = (zoom - 1) / (2 * zoom);
+  const containerBoundX =
+    boxWidth > 0 && wrapWidth > boxWidth
+      ? Math.max(0, (wrapWidth - boxWidth * 0.35) / (2 * boxWidth * zoom))
+      : 0;
+  const containerBoundY =
+    boxHeight > 0 && wrapHeight > boxHeight
+      ? Math.max(0, (wrapHeight - boxHeight * 0.35) / (2 * boxHeight * zoom))
+      : 0;
+  const maxPanX = Math.min(0.88, Math.max(zoomBoundX, containerBoundX));
+  const maxPanY = Math.min(0.88, Math.max(zoomBoundY, containerBoundY));
+  if (zoom <= 1.005 && Math.abs(v.panX) < 0.008 && Math.abs(v.panY) < 0.008) {
     return { zoom: 1, panX: 0, panY: 0 };
   }
-  const maxPan = (zoom - 1) / (2 * zoom);
   return {
-    zoom,
-    panX: Math.min(maxPan, Math.max(-maxPan, v.panX)),
-    panY: Math.min(maxPan, Math.max(-maxPan, v.panY)),
+    zoom: zoom <= 1.005 ? 1 : zoom,
+    panX: Math.min(maxPanX, Math.max(-maxPanX, v.panX)),
+    panY: Math.min(maxPanY, Math.max(-maxPanY, v.panY)),
   };
 }
 
 /**
  * Zooms smoothly around a normalized `[0..1, 0..1]` anchor point on the remote desktop
- * (plus optional screen-pixel pan delta `(midDxPx, midDyPx)`), matching UU Remote pinch feel.
+ * while simultaneously applying free 2D canvas pan `(midDxPx, midDyPx)` across the viewport.
  */
 export function pinchZoomAround(
   prev: ViewportTransform,
@@ -49,20 +66,19 @@ export function pinchZoomAround(
   midDxPx: number,
   midDyPx: number,
   boxWidth: number,
-  boxHeight: number
+  boxHeight: number,
+  wrapWidth = 0,
+  wrapHeight = 0
 ): ViewportTransform {
   const z0 = Math.max(1, prev.zoom);
   const z1 = Math.min(5, Math.max(1, nextRawZoom));
-  if (z1 <= 1.005) {
-    return { zoom: 1, panX: 0, panY: 0 };
-  }
   const ax = Math.min(1, Math.max(0, anchorNx)) - 0.5;
   const ay = Math.min(1, Math.max(0, anchorNy)) - 0.5;
   const dSx = midDxPx / Math.max(1, boxWidth);
   const dSy = midDyPx / Math.max(1, boxHeight);
   const panX1 = (z0 / z1) * (ax + prev.panX) + dSx / z1 - ax;
   const panY1 = (z0 / z1) * (ay + prev.panY) + dSy / z1 - ay;
-  return clampViewport({ zoom: z1, panX: panX1, panY: panY1 });
+  return clampViewport({ zoom: z1, panX: panX1, panY: panY1 }, boxWidth, boxHeight, wrapWidth, wrapHeight);
 }
 
 /**
@@ -73,10 +89,19 @@ export function clientToRemoteNorm(
   clientX: number,
   clientY: number,
   stageRect: DOMRect,
-  vp: ViewportTransform
+  vp: ViewportTransform,
+  rotated90 = false
 ): { nx: number; ny: number } {
-  const sx = (clientX - stageRect.left) / Math.max(1, stageRect.width);
-  const sy = (clientY - stageRect.top) / Math.max(1, stageRect.height);
+  let sx: number;
+  let sy: number;
+  if (rotated90) {
+    // Under CSS `rotate(90deg)`, visual +X maps along screen +Y and visual +Y maps along screen -X (right-to-left)
+    sx = (clientY - stageRect.top) / Math.max(1, stageRect.height);
+    sy = (stageRect.right - clientX) / Math.max(1, stageRect.width);
+  } else {
+    sx = (clientX - stageRect.left) / Math.max(1, stageRect.width);
+    sy = (clientY - stageRect.top) / Math.max(1, stageRect.height);
+  }
   const nx = 0.5 + (sx - 0.5) / vp.zoom - vp.panX;
   const ny = 0.5 + (sy - 0.5) / vp.zoom - vp.panY;
   return {
@@ -86,9 +111,10 @@ export function clientToRemoteNorm(
 }
 
 /**
- * Computes UU-Remote-style trackpad acceleration:
- * - Micro finger movements stay 1:1 for razor-sharp clicks on tiny Windows/macOS UI elements.
- * - Brisk flicks accelerate smoothly so a single thumb sweep crosses a 2K/4K screen effortlessly.
+ * Computes isotropic (1:1 equal physical speed in X and Y) KuKu-Remote trackpad acceleration:
+ * - Moving 1mm horizontally and 1mm vertically moves the exact same distance in remote pixels
+ *   and on-screen visual distance, eliminating vertical drag/sluggishness on portrait phones.
+ * - Micro finger movements stay 1:1 for razor-sharp clicks; brisk flicks accelerate smoothly.
  */
 export function computeTrackpadDelta(
   dxPx: number,
@@ -96,16 +122,23 @@ export function computeTrackpadDelta(
   stageWidth: number,
   stageHeight: number,
   zoom: number,
-  sensitivity = 1.28
+  sensitivity = 1.28,
+  rotated90 = false,
+  remoteAspect = 16 / 9
 ): { dnx: number; dny: number } {
-  const speed = Math.hypot(dxPx, dyPx);
-  const accel = 0.92 + Math.min(2.45, speed * 0.088);
+  const lx = rotated90 ? dyPx : dxPx;
+  const ly = rotated90 ? -dxPx : dyPx;
+  const speed = Math.hypot(lx, ly);
+  const accel = 0.96 + Math.min(2.55, speed * 0.092);
   const effScale = (sensitivity * accel) / Math.max(1, zoom * 0.85);
-  const refW = Math.max(260, stageWidth);
-  const refH = Math.max(180, stageHeight);
+  const viewW = Math.max(240, rotated90 ? stageHeight : stageWidth);
+  const viewH = Math.max(240, rotated90 ? stageWidth : stageHeight);
+  const baseSpan = Math.min(viewW, viewH);
+  const aspect = Math.min(3.5, Math.max(0.4, remoteAspect || 16 / 9));
+  const sqrtAspect = Math.sqrt(aspect);
   return {
-    dnx: (dxPx * effScale) / refW,
-    dny: (dyPx * effScale) / refH,
+    dnx: (lx * effScale) / (baseSpan * sqrtAspect),
+    dny: (ly * effScale * sqrtAspect) / baseSpan,
   };
 }
 
@@ -155,11 +188,17 @@ export function autoPanForCursor(
   }
 
   if (nextCenterX === viewCenterX && nextCenterY === viewCenterY) return vp;
-  return clampViewport({
-    zoom: vp.zoom,
-    panX: 0.5 - nextCenterX,
-    panY: 0.5 - nextCenterY,
-  });
+  return clampViewport(
+    {
+      zoom: vp.zoom,
+      panX: 0.5 - nextCenterX,
+      panY: 0.5 - nextCenterY,
+    },
+    boxWidth,
+    boxHeight,
+    wrapWidth,
+    wrapHeight
+  );
 }
 
 /**

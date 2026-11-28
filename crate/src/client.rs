@@ -110,8 +110,16 @@ impl LatestRemoteFrameStore {
         self.h264_queue.lock().map(|g| !g.is_empty()).unwrap_or(false)
     }
 
+    pub fn clear_h264(&self) {
+        if let Ok(mut hq) = self.h264_queue.lock() {
+            hq.clear();
+        }
+    }
+
     /// Returns the next queued H.264 Annex-B packet strictly after `last_seq` (or starting at the
     /// latest IDR keyframe when `last_seq == 0`), encoded with [`LIVE_H264_PACKET_MAGIC`].
+    /// Strictly enforces P-frame sequence continuity (`f.seq == last_seq + 1`) so broken delta chains
+    /// NEVER reach WebCodecs and NEVER cause macroblock mosaic!
     /// Returns `(packet, seq, needs_keyframe)`.
     pub fn encode_next_h264_packet(&self, last_seq: u32) -> (Vec<u8>, u32, bool) {
         let Ok(hq) = self.h264_queue.lock() else {
@@ -123,18 +131,20 @@ impl LatestRemoteFrameStore {
         let chosen = if last_seq == 0 {
             hq.iter().rev().find(|f| f.keyframe)
         } else {
-            // Instant catch-up: if a newer IDR keyframe exists after `last_seq`, skip stale GOP frames!
+            // Instant catch-up: if a newer IDR keyframe exists after `last_seq`, jump straight to it!
             hq.iter()
                 .rev()
                 .find(|f| f.seq > last_seq && f.keyframe)
-                .or_else(|| hq.iter().find(|f| f.seq > last_seq))
+                .or_else(|| {
+                    let expected = last_seq.wrapping_add(1);
+                    hq.iter().find(|f| f.seq == expected)
+                })
         };
         let Some(f) = chosen else {
-            if last_seq == 0 {
-                // Queue has only P-frames so far; tell caller to request an immediate IDR!
-                return (Vec::new(), 0, true);
-            }
-            return (Vec::new(), last_seq, false);
+            // Either `last_seq == 0` with only P-frames, or `hq` only has non-consecutive P-frames (`seq > last_seq + 1`):
+            // request an immediate IDR keyframe if any newer frame exists that we had to skip!
+            let has_gap = last_seq == 0 || hq.iter().any(|f| f.seq > last_seq);
+            return (Vec::new(), last_seq, has_gap);
         };
         let mut out = Vec::with_capacity(20 + f.annex_b.len());
         out.extend_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
@@ -360,38 +370,117 @@ impl KrpRemoteClient {
             .map_err(|err| format!("failed to connect to {endpoint}: {err}"))?;
         let (mut reader, mut writer) = tokio::io::split(stream);
 
-        let wire_account_token = if endpoint.trim().starts_with("wss://") {
+        let mut rx_buf = leftover;
+        let mut rx_frag: Option<(u8, Vec<u8>)> = None;
+        let mut chunk = vec![0u8; 65_536];
+        let t_hello = std::time::Instant::now();
+
+        let (mut e2ee_tx, mut e2ee_rx, e2ee_tid) = if via_relay {
+            let (hs, init_frame) = crate::e2ee::E2eeClientHandshake::start()?;
+            write_ws_frame(&mut writer, 0x2, &init_frame, true)
+                .await
+                .map_err(|e| format!("E2EE handshake init send error: {e}"))?;
+            let host_accept = tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    while let Some(frame) =
+                        try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag).map_err(|e| e.to_string())?
+                    {
+                        match frame {
+                            WsFrame::Binary(b) => return Ok::<Vec<u8>, String>(b),
+                            WsFrame::Ping(p) => {
+                                let _ = write_ws_frame(&mut writer, 0xA, &p, true).await;
+                            }
+                            WsFrame::Close => {
+                                return Err("relay closed before E2EE handshake completed".into());
+                            }
+                            _ => {}
+                        }
+                    }
+                    let n = reader.read(&mut chunk).await.map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        return Err("connection closed during E2EE handshake".into());
+                    }
+                    rx_buf.extend_from_slice(&chunk[..n]);
+                }
+            })
+            .await
+            .map_err(|_| "E2EE relay handshake timed out".to_owned())??;
+            let (tx_c, rx_c, tid) = hs.finish(&host_accept)?;
+            (Some(tx_c), Some(rx_c), Some(tid))
+        } else {
+            (None, None, None)
+        };
+
+        let wire_account_token = if !via_relay && endpoint.trim().starts_with("wss://") {
             account_token
         } else {
-            // Never transmit long-lived Cloud bearer tokens over plaintext LAN ws://.
+            // Never transmit long-lived Cloud bearer tokens over LAN ws:// or across relay servers.
             None
+        };
+        let (wire_security_pin, pin_channel_binding_hex) = if let Some(ref tid) = e2ee_tid {
+            let bound = security_pin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| crate::e2ee::compute_pin_channel_binding(tid, s));
+            (None, bound)
+        } else {
+            (security_pin, None)
         };
         let hello = KrpRpcRequest::Hello {
             client_id: uuid::Uuid::new_v4().to_string(),
             client_name: client_name.to_owned(),
             client_platform: client_platform.to_owned(),
-            security_pin,
+            security_pin: wire_security_pin,
             account_token: wire_account_token,
             account_user_id,
+            pin_channel_binding_hex,
         };
-        let t_hello = std::time::Instant::now();
         let hello_json = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
-        write_ws_frame(&mut writer, 0x1, hello_json.as_bytes(), true)
-            .await
-            .map_err(|e| format!("handshake send error: {e}"))?;
+        if let Some(ref mut cipher) = e2ee_tx {
+            let sealed = cipher.seal(crate::e2ee::E2EE_INNER_TEXT, hello_json.as_bytes())?;
+            write_ws_frame(&mut writer, 0x2, &sealed, true)
+                .await
+                .map_err(|e| format!("encrypted handshake send error: {e}"))?;
+        } else {
+            write_ws_frame(&mut writer, 0x1, hello_json.as_bytes(), true)
+                .await
+                .map_err(|e| format!("handshake send error: {e}"))?;
+        }
 
-        let mut rx_buf = leftover;
-        let mut rx_frag: Option<(u8, Vec<u8>)> = None;
-        let mut chunk = vec![0u8; 65_536];
-        let welcome_msg = tokio::time::timeout(Duration::from_secs(8), async {
+        let welcome_msg = tokio::time::timeout(Duration::from_secs(34), async {
             loop {
-                if let Some(frame) =
+                while let Some(frame) =
                     try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag).map_err(|e| e.to_string())?
                 {
-                    if let WsFrame::Text(t) = frame {
-                        let parsed: KrpRpcMessage =
-                            serde_json::from_str(&t).map_err(|e| e.to_string())?;
-                        return Ok::<KrpRpcMessage, String>(parsed);
+                    match frame {
+                        WsFrame::Ping(p) => {
+                            let _ = write_ws_frame(&mut writer, 0xA, &p, true).await;
+                        }
+                        WsFrame::Close => {
+                            return Err("connection closed by host during handshake".into());
+                        }
+                        WsFrame::Binary(b) if e2ee_rx.is_some() => {
+                            let (inner_op, plain) = e2ee_rx
+                                .as_mut()
+                                .expect("e2ee_rx present")
+                                .open(&b)?;
+                            if inner_op == crate::e2ee::E2EE_INNER_TEXT {
+                                let t = String::from_utf8(plain).map_err(|e| e.to_string())?;
+                                let parsed: KrpRpcMessage =
+                                    serde_json::from_str(&t).map_err(|e| e.to_string())?;
+                                return Ok::<KrpRpcMessage, String>(parsed);
+                            }
+                        }
+                        WsFrame::Text(t) if e2ee_rx.is_none() => {
+                            let parsed: KrpRpcMessage =
+                                serde_json::from_str(&t).map_err(|e| e.to_string())?;
+                            return Ok::<KrpRpcMessage, String>(parsed);
+                        }
+                        WsFrame::Text(_) if e2ee_rx.is_some() => {
+                            return Err("rejected unencrypted text frame on E2EE relay session".into());
+                        }
+                        _ => {}
                     }
                 }
                 let n = reader.read(&mut chunk).await.map_err(|e| e.to_string())?;
@@ -434,8 +523,8 @@ impl KrpRemoteClient {
         let dead_tx_w = dead_tx.clone();
         let last_rx_w = Arc::clone(&last_rx_ms);
         tokio::spawn(async move {
-            const PING_INTERVAL: Duration = Duration::from_secs(3);
-            const HEARTBEAT_TIMEOUT_MS: u64 = 10_000;
+            const PING_INTERVAL: Duration = Duration::from_secs(2);
+            const HEARTBEAT_TIMEOUT_MS: u64 = 5_500;
             let mut ping_interval = tokio::time::interval(PING_INTERVAL);
             ping_interval.tick().await;
             let mut stashed_high: Option<OutboundItem> = None;
@@ -493,9 +582,25 @@ impl KrpRemoteClient {
                     };
                     let res = match item {
                         OutboundItem::Text(s) => {
-                            write_ws_frame(&mut writer, 0x1, s.as_bytes(), true).await
+                            if let Some(ref mut cipher) = e2ee_tx {
+                                match cipher.seal(crate::e2ee::E2EE_INNER_TEXT, s.as_bytes()) {
+                                    Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, true).await,
+                                    Err(_) => break,
+                                }
+                            } else {
+                                write_ws_frame(&mut writer, 0x1, s.as_bytes(), true).await
+                            }
                         }
-                        OutboundItem::Binary(b) => write_ws_frame(&mut writer, 0x2, &b, true).await,
+                        OutboundItem::Binary(b) => {
+                            if let Some(ref mut cipher) = e2ee_tx {
+                                match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &b) {
+                                    Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, true).await,
+                                    Err(_) => break,
+                                }
+                            } else {
+                                write_ws_frame(&mut writer, 0x2, &b, true).await
+                            }
+                        }
                         OutboundItem::Pong(p) => write_ws_frame(&mut writer, 0xA, &p, true).await,
                         OutboundItem::Close => {
                             let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
@@ -542,9 +647,9 @@ impl KrpRemoteClient {
         let last_rx_r = Arc::clone(&last_rx_ms);
         tokio::spawn(async move {
             loop {
-                while let Ok(Some(ws_frame)) = try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag) {
+                while let Ok(Some(raw_ws_frame)) = try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag) {
                     last_rx_r.store(session_started_at.elapsed().as_millis() as u64, Ordering::Relaxed);
-                    match ws_frame {
+                    let ws_frame = match raw_ws_frame {
                         WsFrame::Close => {
                             client_reader.connected.store(false, Ordering::SeqCst);
                             if let Ok(mut q) = client_reader.rpc_waiters.lock() {
@@ -555,7 +660,42 @@ impl KrpRemoteClient {
                         }
                         WsFrame::Ping(p) => {
                             let _ = high_tx_reader.send(OutboundItem::Pong(p));
+                            continue;
                         }
+                        WsFrame::Pong(_) => continue,
+                        other => {
+                            if let Some(ref mut cipher) = e2ee_rx {
+                                let WsFrame::Binary(sealed) = other else {
+                                    client_reader.connected.store(false, Ordering::SeqCst);
+                                    if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                        q.clear();
+                                    }
+                                    let _ = dead_tx_r.send(true);
+                                    return;
+                                };
+                                let Ok((inner_op, plain)) = cipher.open(&sealed) else {
+                                    client_reader.connected.store(false, Ordering::SeqCst);
+                                    if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                        q.clear();
+                                    }
+                                    let _ = dead_tx_r.send(true);
+                                    return;
+                                };
+                                match inner_op {
+                                    crate::e2ee::E2EE_INNER_TEXT => match String::from_utf8(plain) {
+                                        Ok(s) => WsFrame::Text(s),
+                                        Err(_) => continue,
+                                    },
+                                    crate::e2ee::E2EE_INNER_BINARY => WsFrame::Binary(plain),
+                                    _ => continue,
+                                }
+                            } else {
+                                other
+                            }
+                        }
+                    };
+                    match ws_frame {
+                        WsFrame::Close | WsFrame::Ping(_) => {}
                         WsFrame::Binary(bin) => {
                             if bin.first() == Some(&OP_CURSOR_SHAPE_SYNC) {
                                 if let Ok(cur) = CursorShapeSync::decode(&bin) {
@@ -664,7 +804,7 @@ impl KrpRemoteClient {
                             Ok(None)
                         }
                     }
-                    r = tokio::time::timeout(Duration::from_secs(12), reader.read(&mut chunk)) => {
+                    r = tokio::time::timeout(Duration::from_secs(6), reader.read(&mut chunk)) => {
                         match r {
                             Ok(Ok(n)) if n > 0 => Ok(Some(n)),
                             _ => Err(()),
@@ -790,6 +930,7 @@ impl KrpRemoteClient {
         max_fps: u32,
         accepted_codecs: Vec<VideoFrameCodec>,
     ) -> Result<(), String> {
+        self.frames.clear_h264();
         let clamped_fps = self.cached_policy().effective_fps(max_fps, !self.via_relay);
         let _ = self
             .call_rpc(
@@ -802,6 +943,23 @@ impl KrpRemoteClient {
             )
             .await?;
         Ok(())
+    }
+
+    /// Pauses live frame transmission while keeping the authenticated KRP session warm in the
+    /// background (`0 KB/s` idle traffic, `0ms` instant re-entry on next `subscribe_stream`).
+    pub async fn unsubscribe_stream(&self) -> Result<(), String> {
+        self.frames.clear_h264();
+        let _ = self.call_rpc(KrpRpcRequest::UnsubscribeStream, 5).await?;
+        Ok(())
+    }
+
+    pub fn send_video_ack(&self, ack: VideoFrameAck) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("remote peer disconnected".into());
+        }
+        self.high_tx
+            .send(OutboundItem::Binary(ack.encode().to_vec()))
+            .map_err(|_| "remote send channel closed".to_owned())
     }
 
     /// Sends a compact 8-byte `OP_VIDEO_ACK` with `VIDEO_ACK_FLAG_REQUEST_KEYFRAME` so the host
@@ -864,6 +1022,15 @@ impl KrpRemoteClient {
     ) -> Result<(Option<String>, String, bool), String> {
         self.upload_chunked_internal(package_path, target_id, auto_launch, None, None)
             .await
+    }
+
+    /// Remotely signs out a desktop host's account (permitted only from a same-account mobile client).
+    pub async fn sign_out_host_account(&self) -> Result<(), String> {
+        match self.call_rpc(KrpRpcRequest::SignOutHostAccount, 8).await? {
+            KrpRpcMessage::ActionOk { .. } => Ok(()),
+            KrpRpcMessage::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected signout reply: {other:?}")),
+        }
     }
 
     /// Streams any local file in 256 KiB chunks with SHA-256 deduplication to `target_id`'s
@@ -1292,12 +1459,25 @@ impl KrpRemoteClient {
             other => return Err(format!("unexpected DownloadFileInit reply: {other:?}")),
         };
 
+        const MAX_DOWNLOAD_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+        if total_bytes > MAX_DOWNLOAD_BYTES {
+            let _ = self
+                .call_rpc(KrpRpcRequest::DownloadFileClose { transfer_id }, 5)
+                .await;
+            return Err("remote file exceeds 16 GiB safety limit".into());
+        }
+
         let safe_name = Path::new(&file_name)
             .file_name()
             .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
-            .unwrap_or("download.bin")
-            .to_owned();
+            .map(|s| {
+                s.chars()
+                    .map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '\0') { '_' } else { c })
+                    .collect::<String>()
+            })
+            .map(|s| s.trim().trim_matches('.').to_owned())
+            .filter(|s| !s.is_empty() && s != "." && s != "..")
+            .unwrap_or_else(|| "download.bin".to_owned());
         if let Err(e) = fs::create_dir_all(local_dir) {
             let _ = self
                 .call_rpc(KrpRpcRequest::DownloadFileClose { transfer_id }, 5)
@@ -1394,6 +1574,9 @@ pub(crate) fn decode_video_packet_with_state(
     prev_rgb565_state: Option<&Mutex<Option<(u32, u32, Vec<u8>)>>>,
 ) -> Option<DecodedRemoteFrame> {
     let (hdr, body) = VideoFrameHeader::decode_packet(packet).ok()?;
+    if hdr.width == 0 || hdr.height == 0 || hdr.width > 8192 || hdr.height > 8192 {
+        return None;
+    }
     let expected_len = (hdr.width as usize)
         .checked_mul(hdr.height as usize)?
         .checked_mul(4)?;

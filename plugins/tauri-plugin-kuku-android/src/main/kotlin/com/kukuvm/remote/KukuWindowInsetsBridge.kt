@@ -6,18 +6,56 @@ import android.os.Build
 import android.webkit.WebView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import kotlin.math.roundToInt
 
 /**
  * Bridges real Android Edge-to-Edge WindowInsets (status bar, display cutout,
- * and navigation bar) to CSS variables `--kuku-safe-*` on `<html>`, and keeps
- * system bar icon contrast aligned with the active light/dark theme.
+ * navigation bar, and soft keyboard IME height) to CSS variables `--kuku-safe-*`
+ * & `--kuku-ime-bottom` on `<html>`, firing `'kuku-ime-inset'` events so floating
+ * input docks track the soft keyboard instantaneously.
  */
 object KukuWindowInsetsBridge {
     @Volatile
     private var attachedWebView: WebView? = null
+
+    private fun pushInsetsToJs(webView: WebView, density: Float, insets: WindowInsetsCompat) {
+        val bars = insets.getInsets(
+            WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
+        )
+        val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+        val topDp = (bars.top / density).roundToInt().coerceAtLeast(0)
+        val bottomDp = (bars.bottom / density).roundToInt().coerceAtLeast(0)
+        val leftDp = (bars.left / density).roundToInt().coerceAtLeast(0)
+        val rightDp = (bars.right / density).roundToInt().coerceAtLeast(0)
+        val imeBottomDp = (ime.bottom / density).roundToInt().coerceAtLeast(0)
+        val js = buildString {
+            append("window.__KUKU_SAFE_INSETS__={top:")
+            append(topDp)
+            append(",bottom:")
+            append(bottomDp)
+            append(",left:")
+            append(leftDp)
+            append(",right:")
+            append(rightDp)
+            append("};")
+            append("window.__KUKU_IME_BOTTOM__=").append(imeBottomDp).append(";")
+            append("if(document&&document.documentElement){")
+            append("var s=document.documentElement.style;")
+            append("s.setProperty('--kuku-safe-top','").append(topDp).append("px');")
+            append("s.setProperty('--kuku-safe-bottom','").append(bottomDp).append("px');")
+            append("s.setProperty('--kuku-safe-left','").append(leftDp).append("px');")
+            append("s.setProperty('--kuku-safe-right','").append(rightDp).append("px');")
+            append("s.setProperty('--kuku-ime-bottom','").append(imeBottomDp).append("px');")
+            append("}")
+            append("window.dispatchEvent(new CustomEvent('kuku-ime-inset',{detail:")
+            append(imeBottomDp)
+            append("}));")
+        }
+        webView.post { webView.evaluateJavascript(js, null) }
+    }
 
     fun attach(activity: Activity, webView: WebView) {
         attachedWebView = webView
@@ -38,35 +76,23 @@ object KukuWindowInsetsBridge {
                 }
             }
             ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
-                val bars = insets.getInsets(
-                    WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout(),
-                )
                 val density = v.resources.displayMetrics.density.coerceAtLeast(1f)
-                val topDp = (bars.top / density).roundToInt()
-                val bottomDp = (bars.bottom / density).roundToInt()
-                val leftDp = (bars.left / density).roundToInt()
-                val rightDp = (bars.right / density).roundToInt()
-                val js = buildString {
-                    append("window.__KUKU_SAFE_INSETS__={top:")
-                    append(topDp)
-                    append(",bottom:")
-                    append(bottomDp)
-                    append(",left:")
-                    append(leftDp)
-                    append(",right:")
-                    append(rightDp)
-                    append("};")
-                    append("if(document&&document.documentElement){")
-                    append("var s=document.documentElement.style;")
-                    append("s.setProperty('--kuku-safe-top','").append(topDp).append("px');")
-                    append("s.setProperty('--kuku-safe-bottom','").append(bottomDp).append("px');")
-                    append("s.setProperty('--kuku-safe-left','").append(leftDp).append("px');")
-                    append("s.setProperty('--kuku-safe-right','").append(rightDp).append("px');")
-                    append("}")
-                }
-                v.post { webView.evaluateJavascript(js, null) }
+                pushInsetsToJs(webView, density, insets)
                 insets
             }
+            ViewCompat.setWindowInsetsAnimationCallback(
+                webView,
+                object : WindowInsetsAnimationCompat.Callback(DISPATCH_MODE_CONTINUE_ON_SUBTREE) {
+                    override fun onProgress(
+                        insets: WindowInsetsCompat,
+                        runningAnimations: MutableList<WindowInsetsAnimationCompat>,
+                    ): WindowInsetsCompat {
+                        val density = webView.resources.displayMetrics.density.coerceAtLeast(1f)
+                        pushInsetsToJs(webView, density, insets)
+                        return insets
+                    }
+                },
+            )
             ViewCompat.requestApplyInsets(webView)
         }
     }

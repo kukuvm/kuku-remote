@@ -16,6 +16,7 @@ import type {
 
 interface TransferToolsViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
+  mode?: "all" | "files-only" | "apps-only";
   hosts: ConnectedHostView[];
   cloudNodes: MeshNodeSummary[];
   activeHost: ConnectedHostView | null;
@@ -481,6 +482,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
 export function TransferToolsView(props: TransferToolsViewProps) {
   const {
     t,
+    mode = "all",
     hosts,
     cloudNodes,
     activeHost,
@@ -511,7 +513,11 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     onShowToast,
   } = props;
 
-  const [subTab, setSubTab] = useState<"files" | "tools">("files");
+  const [subTab, setSubTab] = useState<"files" | "tools">(
+    mode === "apps-only" ? "tools" : "files"
+  );
+  const effectiveSubTab: "files" | "tools" =
+    mode === "apps-only" ? "tools" : mode === "files-only" ? "files" : subTab;
 
   // Local pane state
   const [localListing, setLocalListing] = useState<RemoteFilesListing | null>(null);
@@ -607,9 +613,25 @@ export function TransferToolsView(props: TransferToolsViewProps) {
   );
 
   useEffect(() => {
-    void loadLocalDir(null, false);
+    if (mode !== "apps-only") {
+      void loadLocalDir(null, false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [mode]);
+
+  useEffect(() => {
+    if (
+      effectiveSubTab === "tools" &&
+      isTargetLive &&
+      activeTarget &&
+      !activeTarget.capabilities.desktop &&
+      apps.length === 0 &&
+      !loadingApps
+    ) {
+      onLoadApps();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [effectiveSubTab, isTargetLive, activeTarget?.id]);
 
   useEffect(() => {
     setRemoteListing(null);
@@ -860,24 +882,26 @@ export function TransferToolsView(props: TransferToolsViewProps) {
             )}
           </div>
 
-          <div style={{ display: "flex", gap: 6 }}>
-            <button
-              type="button"
-              className={`kr-btn ${subTab === "files" ? "primary" : ""}`}
-              style={{ height: 30 }}
-              onClick={() => setSubTab("files")}
-            >
-              {t("drawer.fmTabFiles")}
-            </button>
-            <button
-              type="button"
-              className={`kr-btn ${subTab === "tools" ? "primary" : ""}`}
-              style={{ height: 30 }}
-              onClick={() => setSubTab("tools")}
-            >
-              {t("drawer.fmTabTools")}
-            </button>
-          </div>
+          {mode === "all" && (
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                type="button"
+                className={`kr-btn ${effectiveSubTab === "files" ? "primary" : ""}`}
+                style={{ height: 30 }}
+                onClick={() => setSubTab("files")}
+              >
+                {t("drawer.fmTabFiles")}
+              </button>
+              <button
+                type="button"
+                className={`kr-btn ${effectiveSubTab === "tools" ? "primary" : ""}`}
+                style={{ height: 30 }}
+                onClick={() => setSubTab("tools")}
+              >
+                {t("drawer.fmTabTools")}
+              </button>
+            </div>
+          )}
         </div>
 
         {connectedTargetEntries.length === 0 && (
@@ -907,7 +931,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       </div>
 
       {/* RustDesk-Style Dual-Pane Bidirectional File Browser + Queue */}
-      {subTab === "files" && (
+      {effectiveSubTab === "files" && (
         <div className="kr-fm-shell">
           <FileBrowserPane
             t={t}
@@ -1094,16 +1118,77 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         </div>
       )}
 
-      {/* Secondary Tools Tab: APK Installer, Remote Apps, Keymap Presets */}
-      {subTab === "tools" && (
+      {/* Secondary Tools Tab: Remote Apps first (for instant mobile Apps tab), APK Installer, Keymap Presets */}
+      {effectiveSubTab === "tools" && (
         <div
           style={{
             display: "grid",
-            gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
+            gridTemplateColumns: "repeat(auto-fit, minmax(290px, 1fr))",
             gap: 14,
             alignItems: "start",
           }}
         >
+          {/* Remote Applications & Shortcuts (Primary card in mobile 应用 tab) */}
+          <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span style={{ fontSize: 14, fontWeight: 700 }}>{t("drawer.tabApps")}</span>
+              <button
+                className="kr-btn primary"
+                disabled={!activeHost || !activeTarget || loadingApps}
+                onClick={onLoadApps}
+              >
+                {loadingApps ? t("drawer.loadingApps") : t("drawer.loadAppsBtn")}
+              </button>
+            </div>
+            {apps.length === 0 && !loadingApps && (
+              <div style={{ fontSize: 12, color: "var(--text-muted)", lineHeight: 1.55 }}>
+                {activeTarget?.capabilities.desktop
+                  ? t("mobile.appsDesktopTargetHint")
+                  : t("mobile.appsEmptyHint")}
+              </div>
+            )}
+            {apps.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {apps.map((app) => (
+                  <div
+                    key={app.package_name}
+                    style={{
+                      padding: 10,
+                      borderRadius: 10,
+                      border: "1px solid var(--border-subtle)",
+                      background: "var(--bg-subbox)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                      {app.icon_data_url ? (
+                        <img src={app.icon_data_url} alt={app.label} style={{ width: 32, height: 32, borderRadius: 8 }} />
+                      ) : (
+                        <div style={{ width: 32, height: 32, borderRadius: 8, background: "var(--bg-elevated)" }} />
+                      )}
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ fontSize: 13, fontWeight: 600 }}>{app.label}</div>
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      <button className="kr-btn primary" onClick={() => onLaunchApp(app)}>
+                        {t("drawer.launchAppBtn")}
+                      </button>
+                      <button className="kr-btn kr-hide-mobile" onClick={() => onPinShortcut(app)}>
+                        {t("drawer.pinDesktopBtn")}
+                      </button>
+                      <button className="kr-btn" onClick={() => onDownloadWebClip(app)}>
+                        {t("drawer.downloadWebClip")}
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           {/* APK / APKS Installer */}
           <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ fontSize: 14, fontWeight: 700 }}>{t("drawer.tabApk")}</div>
@@ -1173,60 +1258,6 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                     ? t("drawer.abiCompatible")
                     : t("drawer.abiIncompatible", { abis: apkPreview.native_abis.join(", ") })}
                 </div>
-              </div>
-            )}
-          </div>
-
-          {/* Remote Applications & Shortcuts */}
-          <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ fontSize: 14, fontWeight: 700 }}>{t("drawer.tabApps")}</span>
-              <button
-                className="kr-btn primary"
-                disabled={!activeHost || !activeTarget || loadingApps}
-                onClick={onLoadApps}
-              >
-                {loadingApps ? t("drawer.loadingApps") : t("drawer.loadAppsBtn")}
-              </button>
-            </div>
-            {apps.length > 0 && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {apps.map((app) => (
-                  <div
-                    key={app.package_name}
-                    style={{
-                      padding: 10,
-                      borderRadius: 10,
-                      border: "1px solid var(--border-subtle)",
-                      background: "var(--bg-subbox)",
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                      {app.icon_data_url ? (
-                        <img src={app.icon_data_url} alt={app.label} style={{ width: 32, height: 32, borderRadius: 8 }} />
-                      ) : (
-                        <div style={{ width: 32, height: 32, borderRadius: 8, background: "var(--bg-elevated)" }} />
-                      )}
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontSize: 13, fontWeight: 600 }}>{app.label}</div>
-                      </div>
-                    </div>
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                      <button className="kr-btn primary" onClick={() => onLaunchApp(app)}>
-                        {t("drawer.launchAppBtn")}
-                      </button>
-                      <button className="kr-btn" onClick={() => onPinShortcut(app)}>
-                        {t("drawer.pinDesktopBtn")}
-                      </button>
-                      <button className="kr-btn" onClick={() => onDownloadWebClip(app)}>
-                        {t("drawer.downloadWebClip")}
-                      </button>
-                    </div>
-                  </div>
-                ))}
               </div>
             )}
           </div>

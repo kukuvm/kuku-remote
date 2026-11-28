@@ -192,9 +192,7 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
                                 0x2 => {
                                     if payload.first() == Some(&OP_VIDEO_ACK) {
                                         if let Ok(ack) = VideoFrameAck::decode(&payload) {
-                                            if ack.requests_keyframe() {
-                                                let _ = client.request_keyframe();
-                                            }
+                                            let _ = client.send_video_ack(ack);
                                         }
                                     } else if let Ok(input_pkt) = KrpInputPacket::decode(&payload) {
                                         let _ = client.send_input_now(&input_pkt);

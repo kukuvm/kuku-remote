@@ -3,8 +3,10 @@ package com.kukuvm.remote.agent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageInstaller
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
 
@@ -15,6 +17,42 @@ import android.provider.Settings
  */
 object OemKeepAliveHelper {
 
+    fun isAccessibilityEnabledInSettings(context: Context): Boolean {
+        if (KukuAccessibilityService.isConnected() || KukuAccessibilityService.instance != null) {
+            return true
+        }
+        val enabled = runCatching {
+            Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1
+        }.getOrDefault(false)
+        if (!enabled) return false
+        val raw = runCatching {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+        }.getOrNull().orEmpty()
+        if (raw.isBlank()) return false
+        val fullComp = ComponentName(context.packageName, KukuAccessibilityService::class.java.name)
+        val flatFull = fullComp.flattenToString()
+        val flatShort = fullComp.flattenToShortString()
+        return raw.split(':').any { entry ->
+            entry.equals(flatFull, ignoreCase = true) || entry.equals(flatShort, ignoreCase = true)
+        }
+    }
+
+    fun isRestrictedSettingsLikely(context: Context): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return false
+        }
+        if (isAccessibilityEnabledInSettings(context)) {
+            return false
+        }
+        return runCatching {
+            val src = context.packageManager.getInstallSourceInfo(context.packageName)
+            val sourceType = src.packageSource
+            sourceType == PackageInstaller.PACKAGE_SOURCE_LOCAL_FILE ||
+                sourceType == PackageInstaller.PACKAGE_SOURCE_DOWNLOADED_FILE ||
+                sourceType == PackageInstaller.PACKAGE_SOURCE_UNSPECIFIED
+        }.getOrDefault(true)
+    }
+
     fun openAppDetailsForRestrictedSettings(context: Context): Boolean {
         val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
             data = Uri.fromParts("package", context.packageName, null)
@@ -24,10 +62,22 @@ object OemKeepAliveHelper {
     }
 
     fun openAccessibilitySettings(context: Context): Boolean {
+        val compKey = ComponentName(context.packageName, KukuAccessibilityService::class.java.name).flattenToString()
+        val showArgs = Bundle().apply {
+            putString(":settings:fragment_args_key", compKey)
+        }
         val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            putExtra(":settings:fragment_args_key", compKey)
+            putExtra(":settings:show_fragment_args", showArgs)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        return runCatching { context.startActivity(intent) }.isSuccess
+        if (runCatching { context.startActivity(intent) }.isSuccess) {
+            return true
+        }
+        val plain = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching { context.startActivity(plain) }.isSuccess
     }
 
     fun requestIgnoreBatteryOptimizations(context: Context): Boolean {

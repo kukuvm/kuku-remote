@@ -16,6 +16,7 @@ pub mod agent_host;
 pub mod commands;
 pub mod desktop_host;
 pub mod frame_ws;
+pub mod qr_login;
 
 use std::collections::HashMap;
 use std::fs;
@@ -57,14 +58,17 @@ fn init_android_agent_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 }
 
 #[cfg(all(target_os = "android", feature = "role-controller"))]
+pub struct KukuAndroidControllerHandle(pub tauri::plugin::PluginHandle<tauri::Wry>);
+
+#[cfg(all(target_os = "android", feature = "role-controller"))]
 fn init_android_controller_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
     tauri::plugin::Builder::<tauri::Wry, ()>::new("kuku-controller")
         .setup(|app, api| {
-            let _handle = api.register_android_plugin(
+            let handle = api.register_android_plugin(
                 "com.kukuvm.remote.controller",
                 "KukuControllerPlugin",
             )?;
-            let _ = app;
+            app.manage(KukuAndroidControllerHandle(handle));
             Ok(())
         })
         .build()
@@ -77,6 +81,14 @@ pub struct SavedHostBookmark {
     pub addr: String,
     #[serde(default)]
     pub security_pin: Option<String>,
+}
+
+fn default_trust_mode_str() -> String {
+    "trusted".into()
+}
+
+fn default_idle_timeout_mins() -> u32 {
+    30
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +111,10 @@ pub struct AccountSessionView {
     pub cloud_online: bool,
     #[serde(default)]
     pub cloud_error: Option<String>,
+    #[serde(default = "default_trust_mode_str")]
+    pub trust_mode: String,
+    #[serde(default = "default_idle_timeout_mins")]
+    pub temp_idle_timeout_mins: u32,
 }
 
 impl Default for AccountSessionView {
@@ -115,6 +131,8 @@ impl Default for AccountSessionView {
             policy: EntitlementPolicy::pioneer_free(),
             cloud_online: false,
             cloud_error: None,
+            trust_mode: "trusted".into(),
+            temp_idle_timeout_mins: 30,
         }
     }
 }
@@ -176,6 +194,16 @@ pub struct BuiltinKeymapSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingControlApprovalView {
+    pub request_id: String,
+    pub client_name: String,
+    pub client_platform: String,
+    pub peer_addr: String,
+    pub is_self_hosted: bool,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentHostStatusView {
     pub supported: bool,
     pub listening: bool,
@@ -183,6 +211,24 @@ pub struct AgentHostStatusView {
     pub krp_port: u16,
     #[serde(default)]
     pub requires_pin: bool,
+    #[serde(default)]
+    pub has_static_pin: bool,
+    #[serde(default)]
+    pub dynamic_token_enabled: bool,
+    #[serde(default)]
+    pub dynamic_token: Option<String>,
+    #[serde(default)]
+    pub dynamic_token_expires_at_ms: u64,
+    #[serde(default)]
+    pub manual_approval_enabled: bool,
+    #[serde(default)]
+    pub require_verify_for_same_account: bool,
+    #[serde(default)]
+    pub self_hosted_security_enforced: bool,
+    #[serde(default)]
+    pub pending_approval: Option<PendingControlApprovalView>,
+    #[serde(default)]
+    pub restricted_settings_likely: bool,
     #[serde(default)]
     pub screen_capture_granted: bool,
     #[serde(default)]
@@ -205,6 +251,7 @@ pub struct RemoteAppState {
     pub bookmarks: RwLock<Vec<SavedHostBookmark>>,
     pub account: RwLock<AccountSessionView>,
     pub cloud_handle: Mutex<Option<CloudMeshHandle>>,
+    pub qr_challenge: Arc<Mutex<Option<qr_login::ActiveDesktopQrChallenge>>>,
     pub standby_sh_config: RwLock<Option<kuku_remote::StandbySelfHostedConfig>>,
     pub standby_sh_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     pub pending_launch: Mutex<Option<RemoteAppLaunchUri>>,
@@ -302,7 +349,18 @@ impl RemoteAppState {
         ));
 
         let standby_sh_config = kuku_remote::load_standby_self_hosted(&data_dir);
+        let has_self_hosted = standby_sh_config.is_some()
+            || !kuku_remote::load_self_hosted_relays(&data_dir).is_empty();
+        #[cfg(feature = "role-agent")]
+        agent_backend.set_self_hosted_enforced(has_self_hosted);
         let standby_sh_shutdown = None;
+
+        // Temporary device sessions MUST never survive an app close / restart!
+        if account.trust_mode == "temporary" {
+            kuku_remote::clear_cloud_session(&data_dir);
+            account = AccountSessionView::default();
+            save_account(&data_dir, &account);
+        }
 
         if let Some(persisted) = load_cloud_session(&data_dir) {
             let refresh_opt = Some(persisted.refresh_token.clone()).filter(|s| !s.is_empty());
@@ -314,6 +372,18 @@ impl RemoteAppState {
                 account.access_token = Some(persisted.access_token.clone());
                 account.refresh_token = refresh_opt;
                 account.policy = persisted.lease.policy.clone();
+                if account.policy.plan_id == "pioneer_free" {
+                    let latest = EntitlementPolicy::pioneer_free();
+                    account.policy.max_wan_fps = account.policy.max_wan_fps.max(latest.max_wan_fps);
+                    account.policy.max_stream_bitrate_kbps = account
+                        .policy
+                        .max_stream_bitrate_kbps
+                        .max(latest.max_stream_bitrate_kbps);
+                    account.policy.relay_rate_limit_kbps = account
+                        .policy
+                        .relay_rate_limit_kbps
+                        .max(latest.relay_rate_limit_kbps);
+                }
                 account.lease = Some(persisted.lease.clone());
 
                 #[cfg(feature = "role-agent")]
@@ -348,7 +418,7 @@ impl RemoteAppState {
                     persisted.cloud_base_url,
                     persisted.access_token,
                     reg,
-                    persisted.lease.policy,
+                    account.policy.clone(),
                     None,
                 ));
             } else if refresh_opt.is_some() {
@@ -381,6 +451,7 @@ impl RemoteAppState {
             bookmarks: RwLock::new(bookmarks),
             account: RwLock::new(account),
             cloud_handle: Mutex::new(cloud_handle),
+            qr_challenge: Arc::new(Mutex::new(None)),
             standby_sh_config: RwLock::new(standby_sh_config),
             standby_sh_shutdown: Mutex::new(standby_sh_shutdown),
             pending_launch: Mutex::new(None),
@@ -716,12 +787,40 @@ pub fn run() {
                 }
             }
             app.manage(state);
+            let watcher_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let expired = watcher_app
+                        .try_state::<RemoteAppState>()
+                        .and_then(|st| {
+                            st.cloud_handle
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|h| h.is_auth_expired()))
+                        })
+                        .unwrap_or(false);
+                    if expired {
+                        if let Some(st) = watcher_app.try_state::<RemoteAppState>() {
+                            commands::force_sign_out_state(&st, "cloud_remote_signout");
+                        }
+                        #[cfg(any(mobile, target_os = "macos", target_os = "ios"))]
+                        let _ = watcher_app.emit("account-remotely-signed-out", serde_json::json!({ "by": "cloud" }));
+                    }
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_build_flavor_info,
             commands::get_account_session,
             commands::sign_in_pioneer_account,
+            commands::start_desktop_qr_login,
+            commands::poll_desktop_qr_login,
+            commands::scan_qr_login_uri,
+            commands::confirm_qr_login_uri,
+            commands::expire_temporary_session,
+            commands::remote_sign_out_desktop_device,
             commands::refresh_cloud_session,
             commands::change_cloud_password,
             commands::delete_cloud_account,
@@ -740,6 +839,7 @@ pub fn run() {
             commands::list_private_cloud_peers,
             commands::connect_private_cloud_peer_id,
             commands::smart_connect_mesh_node,
+            commands::reset_remote_network_stack,
             commands::list_saved_bookmarks,
             commands::scan_lan_hosts,
             commands::connect_remote_host,
@@ -748,6 +848,8 @@ pub fn run() {
             commands::refresh_host_targets,
             commands::control_remote_target,
             commands::subscribe_remote_stream,
+            commands::unsubscribe_remote_stream,
+            commands::reconnect_host_via_relay,
             commands::request_remote_keyframe,
             commands::get_remote_frame_ws_port,
             commands::poll_remote_frame,
@@ -792,8 +894,17 @@ pub fn run() {
             commands::stop_all_agent_sessions,
             commands::resume_agent_hosting,
             commands::set_agent_security_pin,
+            commands::set_agent_security_options,
+            commands::rotate_agent_dynamic_token,
+            commands::resolve_incoming_control_approval,
             commands::get_desktop_permissions,
             commands::request_desktop_permission,
+            commands::request_mobile_screen_capture,
+            commands::open_mobile_permission_wizard,
+            commands::set_mobile_system_bar_theme,
+            commands::check_mobile_biometric,
+            commands::authenticate_mobile_biometric,
+            commands::ensure_mobile_camera_permission,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");

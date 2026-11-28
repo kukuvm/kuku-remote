@@ -497,8 +497,8 @@ select {
   display: none !important;
 }
 
-/* Mobile Layout (matching Phone Prototype right side) */
-@media (max-width: 900px) {
+/* Mobile Layout (matching Phone Prototype in both Portrait & Wide Landscape up to 1024px) */
+@media (max-width: 900px), (hover: none) and (pointer: coarse), (max-height: 560px) {
   .kr-hide-mobile,
   .kr-nav-rail,
   .kr-filter-col {
@@ -563,6 +563,28 @@ select {
   .kr-phone-grid {
     grid-template-columns: 1fr;
   }
+  .kr-mobile-direct-card {
+    cursor: pointer;
+    padding: 12px 14px;
+    border-radius: 13px;
+    transition: transform 0.1s ease, border-color 0.14s ease, background 0.14s ease;
+  }
+  .kr-mobile-direct-card:active {
+    transform: scale(0.985);
+    border-color: var(--accent-border);
+    background: var(--bg-hover);
+  }
+  .kr-mobile-device-badge {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-subbox);
+    color: var(--accent-text);
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
   .kr-btn {
     min-height: 36px;
     padding: 0 12px;
@@ -575,7 +597,14 @@ select {
     border-radius: 10px;
   }
   .kr-modal-backdrop {
-    align-items: flex-start;
+    align-items: safe center;
+  }
+  .kr-modal-backdrop > .kr-card {
+    max-height: calc(
+      100dvh - max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)) -
+        max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)) - 24px
+    );
+    overflow-y: auto;
   }
   .kr-mobile-tabs {
     display: grid;
@@ -660,15 +689,15 @@ select {
   background: var(--bg-surface);
 }
 
-/* UU-Remote Immersive Full-Screen Mobile Stage (zero rounded corners, full-bleed pinch zoom,
+/* KuKu-Remote Immersive Full-Screen Mobile Stage (zero rounded corners, full-bleed pinch zoom,
    translucent floating mouse buttons/scroll strip, and sleek 4-item bottom bar) */
-.kr-uu-bottom-bar,
-.kr-uu-floating-layer,
-.kr-uu-top-hud {
+.kr-kuku-bottom-bar,
+.kr-kuku-floating-layer,
+.kr-kuku-top-hud {
   display: none;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 900px), (hover: none) and (pointer: coarse), (max-height: 560px) {
   .kr-shell.kr-mobile-immersive-stage .kr-mobile-header,
   .kr-shell.kr-mobile-immersive-stage .kr-mobile-tabs,
   .kr-shell.kr-mobile-immersive-stage .kr-stage-desktop-topbar,
@@ -701,7 +730,7 @@ select {
     background: transparent !important;
   }
 
-  .kr-uu-top-hud {
+  .kr-kuku-top-hud {
     position: absolute;
     top: calc(max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)) + 8px);
     left: calc(max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)) + 10px);
@@ -713,7 +742,7 @@ select {
     pointer-events: none;
   }
 
-  .kr-uu-hud-pill {
+  .kr-kuku-hud-pill {
     pointer-events: auto;
     height: 26px;
     padding: 0 10px;
@@ -730,7 +759,7 @@ select {
     gap: 6px;
   }
 
-  .kr-uu-floating-layer {
+  .kr-kuku-floating-layer {
     position: absolute;
     inset: 0;
     z-index: 14;
@@ -738,7 +767,7 @@ select {
     display: block;
   }
 
-  .kr-uu-mouse-circle {
+  .kr-kuku-mouse-circle {
     pointer-events: auto;
     width: 48px;
     height: 48px;
@@ -756,13 +785,19 @@ select {
     transition: transform 0.08s ease, background 0.1s ease, border-color 0.1s ease;
   }
 
-  .kr-uu-mouse-circle.pressed {
+  .kr-kuku-mouse-circle.pressed {
     transform: scale(0.93);
     background: rgba(99, 102, 241, 0.38);
     border-color: rgba(168, 85, 247, 0.76);
   }
 
-  .kr-uu-wheel-strip {
+  .kr-kuku-mouse-circle.dragging-pos {
+    border: 2px solid #22d3ee !important;
+    box-shadow: 0 0 0 5px rgba(34, 211, 238, 0.25), 0 8px 20px rgba(0, 0, 0, 0.55);
+    background: rgba(14, 116, 144, 0.52) !important;
+  }
+
+  .kr-kuku-wheel-strip {
     pointer-events: auto;
     width: 34px;
     height: 112px;
@@ -778,7 +813,7 @@ select {
     touch-action: none;
   }
 
-  .kr-uu-wheel-thumb {
+  .kr-kuku-wheel-thumb {
     width: 26px;
     height: 42px;
     border-radius: 9px;
@@ -793,64 +828,764 @@ select {
     transition: transform 0.05s linear;
   }
 
-  .kr-uu-bottom-bar {
+  .kr-kuku-bottom-bar {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
     display: grid;
     grid-template-columns: repeat(4, 1fr);
     align-items: center;
-    min-height: 52px;
-    padding: 4px calc(8px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))
+    min-height: 50px;
+    padding: 2px calc(8px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))
       calc(4px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))
       calc(8px + max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)));
-    background: #070709;
-    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    /* 100% pure transparent 4-button bar so zero background box blocks the remote screen */
+    background: transparent !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    border: none !important;
+    box-shadow: none !important;
+    pointer-events: none;
     flex-shrink: 0;
-    z-index: 20;
+    z-index: 22;
+    transition: opacity 0.2s ease, transform 0.2s ease;
   }
 
-  .kr-uu-bar-btn {
-    height: 46px;
+  .kr-kuku-bottom-bar.auto-hidden {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(100%);
+  }
+
+  /* Landscape layout (OS landscape OR forced 90° rotation): dock 100% transparent 4-button bar as right vertical rail */
+  .kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar {
+    left: auto;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 58px;
+    min-height: 0;
+    grid-template-columns: 1fr;
+    grid-template-rows: repeat(4, 1fr);
+    padding: calc(10px + max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)))
+      calc(4px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))
+      calc(10px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))
+      4px;
+    border: none !important;
+    background: transparent !important;
+  }
+
+  .kr-stage-main.kr-landscape-mode .kr-kuku-top-hud {
+    right: calc(64px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
+  }
+
+  /* CSS 90° Stage Rotation Fallback when OS Portrait Orientation Lock is enabled */
+  .kr-stage-main.kr-css-rotated-90 {
+    position: fixed !important;
+    top: 50% !important;
+    left: 50% !important;
+    width: 100dvh !important;
+    height: 100dvw !important;
+    transform: translate(-50%, -50%) rotate(90deg);
+    transform-origin: center center;
+    z-index: 55;
+  }
+
+  .kr-kuku-bar-btn {
+    pointer-events: auto;
+    height: 44px;
     border: none;
     background: transparent;
-    color: #d4d4d8;
-    font-size: 11px;
-    font-weight: 500;
+    color: rgba(250, 250, 252, 0.96);
+    font-size: 10.5px;
+    font-weight: 600;
     display: flex;
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 4px;
+    gap: 3px;
     padding: 0 4px;
     cursor: pointer;
     white-space: nowrap;
+    filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.92)) drop-shadow(0 0 1px rgba(0, 0, 0, 0.96));
+    text-shadow: 0 1px 3px rgba(0, 0, 0, 0.95);
   }
 
-  .kr-uu-bar-btn.active {
-    color: #22d3ee;
+  .kr-kuku-bar-btn.active {
+    color: #38bdf8;
   }
 
-  .kr-uu-sheet-backdrop {
+  /* Frosted-Glass Translucent Control Center Sheet (界面样式 4–图 11) */
+  .kr-kuku-sheet-backdrop {
     position: fixed;
     inset: 0;
     z-index: 70;
-    background: rgba(0, 0, 0, 0.62);
+    background: rgba(4, 6, 12, 0.34);
     display: flex;
     align-items: flex-end;
     justify-content: center;
   }
 
-  .kr-uu-sheet {
-    width: 100%;
-    max-height: 82dvh;
-    border-radius: 18px 18px 0 0;
-    background: #14151a;
-    border-top: 1px solid rgba(255, 255, 255, 0.14);
-    padding: 14px 16px calc(16px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+  .kr-kuku-sheet {
+    width: min(520px, 100%);
+    max-height: 78dvh;
+    border-radius: 20px 20px 0 0;
+    background: rgba(20, 22, 30, 0.66);
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border-top: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 -12px 36px rgba(0, 0, 0, 0.45);
+    padding: 14px 16px calc(18px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
     overflow-y: auto;
     color: #f4f4f5;
   }
+
+  .kr-kuku-quick-strip {
+    display: flex;
+    align-items: stretch;
+    gap: 9px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+  }
+  .kr-kuku-quick-strip::-webkit-scrollbar {
+    display: none;
+  }
+
+  .kr-kuku-quick-tile {
+    width: 74px;
+    height: 68px;
+    flex-shrink: 0;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(63, 66, 78, 0.48);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: #f4f4f5;
+    font-size: 11.5px;
+    font-weight: 500;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    cursor: pointer;
+    transition: background 0.14s ease, border-color 0.14s ease, transform 0.08s ease;
+  }
+  .kr-kuku-quick-tile:active {
+    transform: scale(0.95);
+  }
+  .kr-kuku-quick-tile.active {
+    background: linear-gradient(135deg, rgba(99, 102, 241, 0.68), rgba(6, 182, 212, 0.56));
+    border-color: rgba(103, 232, 249, 0.65);
+    color: #ffffff;
+  }
+  .kr-kuku-quick-tile.danger {
+    background: rgba(239, 68, 68, 0.28);
+    border-color: rgba(248, 113, 113, 0.45);
+    color: #fecaca;
+  }
+
+  .kr-kuku-card-group {
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(48, 51, 62, 0.46);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .kr-kuku-row-item {
+    min-height: 48px;
+    padding: 10px 14px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 13.5px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  }
+  .kr-kuku-row-item:last-child {
+    border-bottom: none;
+  }
+
+  .kr-kuku-nav-row {
+    width: 100%;
+    min-height: 48px;
+    padding: 10px 14px;
+    background: transparent;
+    border: none;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+    color: #f4f4f5;
+    font-size: 14px;
+    font-weight: 500;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .kr-kuku-nav-row:last-child {
+    border-bottom: none;
+  }
+  .kr-kuku-nav-row:active {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .kr-kuku-nav-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .kr-kuku-nav-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    color: rgba(212, 212, 216, 0.72);
+  }
+
+  .kr-kuku-segmented {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: 1fr;
+    gap: 4px;
+    padding: 3px;
+    border-radius: 11px;
+    background: rgba(15, 17, 24, 0.52);
+  }
+
+  .kr-kuku-seg-btn {
+    height: 36px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: rgba(228, 228, 231, 0.85);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    white-space: nowrap;
+    padding: 0 6px;
+  }
+  .kr-kuku-seg-btn.active {
+    background: linear-gradient(135deg, rgba(99, 102, 241, 0.92), rgba(59, 130, 246, 0.92));
+    color: #ffffff;
+    box-shadow: 0 2px 10px rgba(99, 102, 241, 0.35);
+  }
+
+  .kr-kuku-switch {
+    width: 44px;
+    height: 25px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(24, 26, 34, 0.65);
+    padding: 2px;
+    cursor: pointer;
+    position: relative;
+    transition: background 0.16s ease, border-color 0.16s ease;
+    flex-shrink: 0;
+  }
+  .kr-kuku-switch.on {
+    background: linear-gradient(135deg, #6366f1, #06b6d4);
+    border-color: rgba(103, 232, 249, 0.6);
+  }
+  .kr-kuku-switch-knob {
+    display: block;
+    width: 19px;
+    height: 19px;
+    border-radius: 999px;
+    background: #ffffff;
+    transition: transform 0.16s ease;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+  }
+  .kr-kuku-switch.on .kr-kuku-switch-knob {
+    transform: translateX(19px);
+  }
+
+  .kr-kuku-keycap-badge {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    border: 1.5px solid rgba(255, 255, 255, 0.8);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 700;
+  }
+
+  .kr-kuku-subhead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 4px;
+  }
+  .kr-kuku-subhead-title {
+    font-size: 15px;
+    font-weight: 700;
+    color: #ffffff;
+  }
+  .kr-kuku-back-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(63, 66, 78, 0.45);
+    color: #ffffff;
+    font-size: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+
+  /* Frosted-Glass Direct IME & 2-Page Swipable PC Keyboard Dock (界面样式 1, 图 2, 图 3) */
+  .kr-kuku-kbd-dock {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 32;
+    background: rgba(18, 20, 28, 0.58);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border-top: 1px solid rgba(255, 255, 255, 0.14);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .kr-kuku-kbd-header {
+    height: 40px;
+    padding: 0 12px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .kr-kuku-kbd-tabs {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 28px;
+    flex: 1;
+    padding-left: 26px;
+  }
+
+  .kr-kuku-kbd-tab {
+    height: 40px;
+    border: none;
+    background: transparent;
+    color: rgba(228, 228, 231, 0.78);
+    font-size: 14px;
+    font-weight: 600;
+    position: relative;
+    cursor: pointer;
+    padding: 0 6px;
+  }
+  .kr-kuku-kbd-tab.active {
+    color: #60a5fa;
+  }
+  .kr-kuku-kbd-tab.active::after {
+    content: "";
+    position: absolute;
+    left: 4px;
+    right: 4px;
+    bottom: 0;
+    height: 2.5px;
+    border-radius: 999px;
+    background: linear-gradient(90deg, #6366f1, #22d3ee);
+  }
+
+  .kr-kuku-kbd-close {
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: none;
+    background: rgba(228, 228, 231, 0.85);
+    color: #18181b;
+    font-size: 12px;
+    font-weight: 700;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .kr-kuku-ime-reopen {
+    margin: 8px 12px;
+    height: 36px;
+    border-radius: 10px;
+    border: 1px dashed rgba(103, 232, 249, 0.45);
+    background: rgba(30, 34, 48, 0.45);
+    color: rgba(228, 228, 231, 0.9);
+    font-size: 12.5px;
+    cursor: pointer;
+  }
+
+  .kr-kuku-pc-deck {
+    padding: 8px 6px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    user-select: none;
+  }
+
+  .kr-kuku-mod-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .kr-kuku-combo-toggle {
+    height: 34px;
+    padding: 0 8px;
+    border: none;
+    background: transparent;
+    color: rgba(244, 244, 245, 0.92);
+    font-size: 12px;
+    font-weight: 500;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .kr-kuku-checkbox {
+    width: 16px;
+    height: 16px;
+    border-radius: 4px;
+    border: 1.5px solid rgba(228, 228, 231, 0.72);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 11px;
+    color: #fff;
+  }
+  .kr-kuku-combo-toggle.checked .kr-kuku-checkbox {
+    background: #6366f1;
+    border-color: #818cf8;
+  }
+
+  .kr-kuku-mod-btn {
+    flex: 1;
+    height: 34px;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(52, 55, 68, 0.56);
+    color: #f4f4f5;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    padding: 0 4px;
+  }
+  .kr-kuku-mod-btn.active {
+    background: linear-gradient(135deg, rgba(99, 102, 241, 0.85), rgba(6, 182, 212, 0.75));
+    border-color: rgba(103, 232, 249, 0.75);
+    color: #ffffff;
+  }
+
+  .kr-kuku-pc-page {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .kr-kuku-row-10 {
+    display: grid;
+    grid-template-columns: repeat(10, minmax(0, 1fr));
+    gap: 4px;
+  }
+
+  .kr-kuku-row-6 {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 5px;
+  }
+
+  .kr-kuku-row-bottom {
+    display: flex;
+    gap: 4px;
+  }
+
+  .kr-kuku-pckey {
+    height: 40px;
+    border-radius: 7px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(45, 48, 60, 0.58);
+    color: #ffffff;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 0 2px;
+    line-height: 1.05;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  .kr-kuku-pckey:active {
+    background: rgba(99, 102, 241, 0.72);
+    border-color: rgba(165, 180, 252, 0.8);
+    transform: scale(0.95);
+  }
+  .kr-kuku-pckey-top {
+    font-size: 9.5px;
+    color: rgba(212, 212, 216, 0.72);
+  }
+  .kr-kuku-pckey-main {
+    font-size: 13.5px;
+    font-weight: 500;
+  }
+
+  .kr-kuku-page-dots {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding-top: 3px;
+  }
+  .kr-kuku-page-dot {
+    width: 20px;
+    height: 4px;
+    border-radius: 999px;
+    border: none;
+    background: rgba(255, 255, 255, 0.26);
+    padding: 0;
+    cursor: pointer;
+  }
+  .kr-kuku-page-dot.active {
+    background: #ffffff;
+  }
+
+  /* Interactive 3-Step Gesture Guide & Landscape Left-Edge Trigger Zones (界面样式 12–14) */
+  .kr-kuku-guide-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 80;
+    background: rgba(6, 8, 15, 0.55);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 18px;
+  }
+
+  .kr-kuku-guide-card {
+    width: min(440px, 100%);
+    max-height: calc(100dvh - 24px);
+    overflow-y: auto;
+    border-radius: 18px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(20, 23, 34, 0.82);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    color: #f4f4f5;
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+  }
+
+  .kr-kuku-guide-step-badge {
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #67e8f9;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: rgba(6, 182, 212, 0.16);
+    border: 1px solid rgba(103, 232, 249, 0.35);
+  }
+
+  .kr-kuku-guide-grid {
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .kr-kuku-guide-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+  }
+
+  .kr-kuku-guide-icon {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: rgba(99, 102, 241, 0.25);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 17px;
+    flex-shrink: 0;
+  }
+
+  .kr-kuku-edge-zones {
+    position: absolute;
+    left: calc(max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)) + 8px);
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 17;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .kr-kuku-edge-pill {
+    min-width: 54px;
+    height: 38px;
+    padding: 0 10px;
+    border-radius: 11px;
+    border: 1px dashed rgba(255, 255, 255, 0.24);
+    background: rgba(18, 20, 28, 0.38);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    color: rgba(244, 244, 245, 0.85);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    touch-action: none;
+  }
+  .kr-kuku-edge-pill.pressed {
+    background: rgba(99, 102, 241, 0.62);
+    border-style: solid;
+    border-color: rgba(103, 232, 249, 0.8);
+    color: #ffffff;
+  }
+
+  /* Compact Landscape Adaptation so ZERO controls clip on 360–430px short mobile viewports */
+  .kr-stage-main.kr-landscape-mode .kr-kuku-edge-zones {
+    top: 56%;
+    gap: 6px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-edge-pill {
+    height: 32px;
+    min-width: 50px;
+    font-size: 10.5px;
+    padding: 0 8px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-wheel-strip {
+    height: 92px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-kbd-dock {
+    padding-left: max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px));
+    padding-right: max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px));
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-kbd-header {
+    height: 32px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-kbd-tab {
+    height: 32px;
+    font-size: 13px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-pc-deck {
+    padding: 4px 8px 4px;
+    gap: 4px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-pc-page {
+    gap: 3px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-mod-btn,
+  .kr-stage-main.kr-landscape-mode .kr-kuku-combo-toggle {
+    height: 28px;
+    font-size: 11.5px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-pckey {
+    height: 29px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-pckey-top {
+    font-size: 8.5px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-pckey-main {
+    font-size: 12px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-sheet-backdrop {
+    padding: 8px calc(12px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))
+      8px calc(12px + max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)));
+    align-items: center;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-sheet {
+    width: min(560px, 100%);
+    max-height: calc(100dvh - 16px);
+    border-radius: 16px;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    padding: 10px 14px 12px;
+    gap: 8px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-quick-tile {
+    width: 68px;
+    height: 56px;
+    font-size: 11px;
+    gap: 3px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-row-item,
+  .kr-stage-main.kr-landscape-mode .kr-kuku-nav-row {
+    min-height: 40px;
+    padding: 7px 12px;
+    font-size: 13px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-guide-card {
+    width: min(540px, 100%);
+    padding: 12px 16px;
+    gap: 8px;
+  }
+  .kr-stage-main.kr-landscape-mode .kr-kuku-guide-item {
+    padding: 7px 10px;
+  }
+}
+
+@media (orientation: landscape) and (max-height: 520px) {
+  .kr-mobile-header {
+    padding-top: calc(max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)) + 4px);
+    padding-bottom: 5px;
+  }
+  .kr-mobile-tabs {
+    padding-top: 2px;
+    padding-bottom: calc(2px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+  }
+  .kr-mobile-tab-btn {
+    height: 38px;
+    flex-direction: row;
+    gap: 5px;
+    font-size: 11.5px;
+  }
+  .kr-fab-circle {
+    width: 36px;
+    height: 36px;
+    margin-top: -8px;
+  }
+}
+
+/* Floating In-App Mini-Window (小窗模式 PiP) */
+.kr-mini-pip {
+  position: fixed;
+  right: 14px;
+  bottom: calc(76px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+  width: 196px;
+  aspect-ratio: 16 / 10;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1.5px solid rgba(103, 232, 249, 0.65);
+  background: #000000;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  z-index: 65;
+  display: flex;
+  flex-direction: column;
 }
 
 .kr-stage-placeholder {
