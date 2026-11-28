@@ -12,7 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define KUKU_H264_RING_CAP 32
+#include <time.h>
+
+#define KUKU_H264_RING_CAP 96
 
 typedef struct {
     uint8_t *data;
@@ -38,6 +40,7 @@ typedef struct {
     uint32_t _srcDisplayH;
     uint32_t _maxShortEdge;
     uint32_t _targetFps;
+    BOOL _fpsExplicitlySet;
     SCStream *_stream;
     dispatch_queue_t _sampleQueue;
 
@@ -50,6 +53,7 @@ typedef struct {
     uint32_t _vtBitrateBps;
     uint32_t _desiredBitrateBps;
     int64_t _vtFrameIndex;
+    uint64_t _lastVtEncodeNs;
     BOOL _preferH264;
     BOOL _preferHevc;
     BOOL _vtIsHevc;
@@ -304,6 +308,7 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         _srcDisplayH = 0;
         _maxShortEdge = 0;
         _targetFps = 60;
+        _fpsExplicitlySet = NO;
         _sampleQueue = dispatch_queue_create("com.kukuvm.remote.scstream", DISPATCH_QUEUE_SERIAL);
         _vtSession = NULL;
         _vtWidth = 0;
@@ -312,6 +317,7 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         _vtBitrateBps = 2200000;
         _desiredBitrateBps = 2200000;
         _vtFrameIndex = 0;
+        _lastVtEncodeNs = 0;
         _preferH264 = YES;
         _preferHevc = NO;
         _vtIsHevc = NO;
@@ -575,8 +581,15 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     BOOL h264Encoded = NO;
     if (wantH264) {
+        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        uint32_t effCapFps = targetFps >= 10 ? targetFps : 30;
+        uint64_t minIntervalNs = 1000000000ULL / (uint64_t)(effCapFps + 2);
         os_unfair_lock_lock(&_vtLock);
-        if ([self ensureVtSessionForWidth:(uint32_t)w height:(uint32_t)h fps:targetFps bitrate:desiredBps preferHevc:wantHevc]) {
+        BOOL paceSkip = (!forceKey && _vtFrameIndex > 0 && _lastVtEncodeNs > 0 && (nowNs - _lastVtEncodeNs) < minIntervalNs);
+        if (paceSkip) {
+            h264Encoded = YES;
+        } else if ([self ensureVtSessionForWidth:(uint32_t)w height:(uint32_t)h fps:targetFps bitrate:desiredBps preferHevc:wantHevc]) {
+            _lastVtEncodeNs = nowNs;
             CMTime pts = CMTimeMake(_vtFrameIndex, (int32_t)_vtFps);
             _vtFrameIndex += 1;
             CFDictionaryRef frameProps = NULL;
@@ -858,6 +871,7 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
 
         os_unfair_lock_lock(&cap->_lock);
         uint32_t activeShortCap = cap->_maxShortEdge;
+        uint32_t preconfiguredFps = cap->_fpsExplicitlySet ? cap->_targetFps : 0;
         os_unfair_lock_unlock(&cap->_lock);
 
         uint32_t outW = srcW;
@@ -881,7 +895,7 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
             if (outH < 240) outH = 240;
         }
 
-        uint32_t clampedFps = fps;
+        uint32_t clampedFps = preconfiguredFps >= 10 ? preconfiguredFps : fps;
         if (clampedFps < 10) clampedFps = 10;
         if (clampedFps > 144) clampedFps = 144;
 
@@ -915,7 +929,9 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
                 cap->_displayId = target.displayID;
                 cap->_srcDisplayW = srcW;
                 cap->_srcDisplayH = srcH;
-                cap->_targetFps = clampedFps;
+                if (!cap->_fpsExplicitlySet) {
+                    cap->_targetFps = clampedFps;
+                }
                 cap->_active = YES;
                 cap->_forceKeyframe = YES;
                 cap->_idleSettleLeft = 1;
@@ -1020,6 +1036,7 @@ void kuku_macos_capture_set_fps(uint32_t fps) {
     uint32_t curW = 0;
     uint32_t curH = 0;
     os_unfair_lock_lock(&cap->_lock);
+    cap->_fpsExplicitlySet = YES;
     if (cap->_targetFps != fps) {
         cap->_targetFps = fps;
         if (cap->_active && cap->_stream != nil) {
@@ -1066,7 +1083,29 @@ int kuku_macos_capture_take_video(
 ) {
     KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
     os_unfair_lock_lock(&cap->_lock);
+    if (after_seq > 0) {
+        // Evict already-transmitted frames (`seq <= after_seq`) from the front of the ring so
+        // `_h264Count` stays near 0..2 instead of wrapping every KUKU_H264_RING_CAP frames and
+        // triggering periodic IDR keyframe storms across a 12-second GOP!
+        while (cap->_h264Count > 0) {
+            KukuH264Slot *front = &cap->_h264Ring[cap->_h264Head];
+            if ((int32_t)(after_seq - front->seq) >= 0) {
+                if (front->data) {
+                    free(front->data);
+                    front->data = NULL;
+                    front->len = 0;
+                }
+                cap->_h264Head = (cap->_h264Head + 1) % KUKU_H264_RING_CAP;
+                cap->_h264Count -= 1;
+            } else {
+                break;
+            }
+        }
+    }
     if (cap->_h264Count == 0) {
+        if (after_seq == 0) {
+            cap->_forceKeyframe = YES;
+        }
         os_unfair_lock_unlock(&cap->_lock);
         return 0;
     }

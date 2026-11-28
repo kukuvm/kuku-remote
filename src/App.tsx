@@ -1870,7 +1870,7 @@ export default function App() {
               setActiveCodecLabel(pktIsHevc ? "HEVC / H.265 (Zero-B)" : "H.264 High (Zero-B)");
             }
             ackCounter = (ackCounter + 1) % 2;
-            if (ackCounter === 0) {
+            if (ackCounter === 0 || delivered <= 32) {
               remoteApi.sendRemoteVideoAck(
                 activeHostId,
                 seq,

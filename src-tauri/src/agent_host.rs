@@ -591,8 +591,10 @@ impl LocalAgentHostBackend {
         if let Ok(mut hq) = self.h264_queue.lock() {
             if keyframe {
                 hq.clear();
-            } else if hq.len() >= 60 {
-                hq.pop_front();
+            } else if hq.len() >= 96 {
+                hq.clear();
+                self.request_h264_keyframe("");
+                return;
             }
             hq.push_back(QueuedH264Unit {
                 width,
@@ -1753,7 +1755,22 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return None;
         }
         let _ = target_id;
-        let hq = self.h264_queue.lock().ok()?;
+        let mut hq = self.h264_queue.lock().ok()?;
+        if after_seq > 0 {
+            while hq
+                .front()
+                .is_some_and(|f| (after_seq.wrapping_sub(f.seq) as i32) >= 0)
+            {
+                hq.pop_front();
+            }
+        }
+        if hq.is_empty() {
+            if after_seq == 0 {
+                drop(hq);
+                self.request_h264_keyframe("");
+            }
+            return None;
+        }
         let chosen = if after_seq == 0 {
             hq.iter().rev().find(|f| f.keyframe)
         } else {
