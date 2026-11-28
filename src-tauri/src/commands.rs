@@ -1953,6 +1953,7 @@ pub struct RemoteSessionLiveMeta {
     pub decode_ms: f32,
     pub fec_active: bool,
     pub fec_recovered: u64,
+    pub quality_tier: u8,
     pub session_state: String,
 }
 
@@ -1986,6 +1987,7 @@ pub fn poll_remote_live_meta(
         decode_ms: telem.decode_ms,
         fec_active: telem.fec_active,
         fec_recovered: telem.fec_recovered,
+        quality_tier: telem.quality_tier,
         session_state: session_state.to_owned(),
     })
 }
