@@ -6,6 +6,7 @@ interface MobileKeyboardDockProps {
   isMacTarget: boolean;
   cssRotated90?: boolean;
   keyboardInsetPx: number;
+  softKeyboardVisible?: boolean;
   stickyModifiers: number;
   onSetModifiers: (mask: number) => void;
   onTapHidKey: (usage: number, modifiersOverride?: number) => void;
@@ -139,6 +140,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     isMacTarget,
     cssRotated90 = false,
     keyboardInsetPx,
+    softKeyboardVisible = false,
     stickyModifiers,
     onSetModifiers,
     onTapHidKey,
@@ -296,6 +298,8 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     </button>
   );
 
+  const imeActive = Boolean(softKeyboardVisible || keyboardInsetPx > 0);
+
   return (
     <div
       ref={dockRootRef}
@@ -310,7 +314,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
             ? `${keyboardInsetPx}px`
             : 0,
         paddingBottom:
-          tab === "ime" && keyboardInsetPx > 0
+          tab === "ime" && imeActive
             ? 0
             : "max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px))",
       }}
@@ -439,7 +443,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       </div>
 
       {/* Mode 1: Direct IME Hint Strip when OS Soft Keyboard is Collapsed */}
-      {tab === "ime" && keyboardInsetPx === 0 && (
+      {tab === "ime" && !imeActive && (
         <button
           type="button"
           className="kr-kuku-ime-reopen"

@@ -31,6 +31,7 @@ object KukuWindowInsetsBridge {
         val leftDp = (bars.left / density).roundToInt().coerceAtLeast(0)
         val rightDp = (bars.right / density).roundToInt().coerceAtLeast(0)
         val imeBottomDp = (ime.bottom / density).roundToInt().coerceAtLeast(0)
+        val winHeightDp = (webView.height / density).roundToInt().coerceAtLeast(0)
         val js = buildString {
             append("window.__KUKU_SAFE_INSETS__={top:")
             append(topDp)
@@ -41,6 +42,7 @@ object KukuWindowInsetsBridge {
             append(",right:")
             append(rightDp)
             append("};")
+            append("window.__KUKU_WIN_HEIGHT__=").append(winHeightDp).append(";")
             append("window.__KUKU_IME_BOTTOM__=").append(imeBottomDp).append(";")
             append("if(document&&document.documentElement){")
             append("var s=document.documentElement.style;")

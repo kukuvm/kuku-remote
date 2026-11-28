@@ -449,6 +449,7 @@ export default function App() {
   } | null>(null);
   const [pinPromptInput, setPinPromptInput] = useState("");
   const [keyboardInsetPx, setKeyboardInsetPx] = useState(0);
+  const [softKeyboardVisible, setSoftKeyboardVisible] = useState(false);
   const [streamStats, setStreamStats] = useState<{ fps: number; w: number; h: number }>({
     fps: 0,
     w: 0,
@@ -568,13 +569,34 @@ export default function App() {
       } else if (nativeIme <= 0 && window.innerHeight > fullHeight) {
         fullHeight = window.innerHeight;
       }
-      const layoutShrink = Math.max(0, fullHeight - window.innerHeight);
-      const vvShrink = vv
-        ? Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop))
-        : 0;
-      const uncompensatedNative = Math.max(0, Math.round(nativeIme - layoutShrink));
-      const effective = Math.max(vvShrink, uncompensatedNative);
-      setKeyboardInsetPx(effective > 48 ? effective : 0);
+      const nativeWinH =
+        Number((window as Window & { __KUKU_WIN_HEIGHT__?: number }).__KUKU_WIN_HEIGHT__ ?? 0) ||
+        fullHeight;
+      const vvBottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
+      const vvImeRaw = vv ? Math.max(0, Math.round(Math.max(fullHeight, window.innerHeight) - vvBottom)) : 0;
+      const rawImePx = Math.max(nativeIme, vvImeRaw);
+      const imeOpen = rawImePx > 48;
+      setSoftKeyboardVisible(imeOpen);
+
+      if (!imeOpen) {
+        setKeyboardInsetPx(0);
+        return;
+      }
+      // Measure TRUE uncompensated overlap against the rendered `.kr-shell` / `#root` container:
+      // On Android Chromium WebViews where `height: 100dvh` ALREADY shrinks `.kr-shell` to sit flush
+      // above the soft keyboard (`shellBottom <= visibleBottomY + 6`), `uncompensated` is `0px`,
+      // preventing the 2x keyboard-height double-offset black gap! On iOS / non-shrinking viewports,
+      // `shellBottom - visibleBottomY` equals the exact 1x keyboard overlap.
+      const visibleBottomY =
+        nativeIme > 48 && nativeWinH > 0
+          ? Math.min(vvBottom, nativeWinH - nativeIme)
+          : vvBottom;
+      const shellEl =
+        (document.querySelector(".kr-shell") as HTMLElement | null) ??
+        document.getElementById("root");
+      const shellBottom = shellEl ? shellEl.getBoundingClientRect().bottom : window.innerHeight;
+      const uncompensated = Math.max(0, Math.round(shellBottom - visibleBottomY));
+      setKeyboardInsetPx(uncompensated > 8 ? uncompensated : 0);
     };
 
     const onNativeIme = (ev: Event) => {
@@ -584,11 +606,19 @@ export default function App() {
     };
 
     recomputeInset();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(recomputeInset);
+      const rootEl = document.getElementById("root");
+      if (rootEl) ro.observe(rootEl);
+      ro.observe(document.documentElement);
+    }
     window.addEventListener("kuku-ime-inset", onNativeIme);
     window.addEventListener("resize", recomputeInset, { passive: true });
     vv?.addEventListener("resize", recomputeInset);
     vv?.addEventListener("scroll", recomputeInset);
     return () => {
+      ro?.disconnect();
       window.removeEventListener("kuku-ime-inset", onNativeIme);
       window.removeEventListener("resize", recomputeInset);
       vv?.removeEventListener("resize", recomputeInset);
@@ -2043,8 +2073,8 @@ export default function App() {
 
     const ensureH264Decoder = (support: H264CodecSupport): HardwareH264StreamDecoder => {
       if (!h264Decoder) {
-        let ackCounter = 0;
         let lastReportedHevc: boolean | null = null;
+        let slowHevcStreak = 0;
         h264Decoder = new HardwareH264StreamDecoder(
           support.codec,
           (frame, w, h, seq, decodeMs, pktIsHevc) => {
@@ -2058,23 +2088,49 @@ export default function App() {
               lastReportedHevc = pktIsHevc;
               setActiveCodecLabel(pktIsHevc ? "HEVC / H.265 (Zero-B)" : "H.264 High (Zero-B)");
             }
-            ackCounter = (ackCounter + 1) % 2;
-            if (ackCounter === 0 || delivered <= 32) {
-              remoteApi.sendRemoteVideoAck(
-                activeHostId,
-                seq,
-                decodeMs,
-                tel.rxKbps,
-                tel.jitterEmaMs
-              );
+            // If a platform's HEVC hardware MediaCodec/driver buffers frames in DPB (>34ms decode hold),
+            // switch seamlessly to Zero-Reorder VUI-restricted H.264 High (<3ms immediate output).
+            if (pktIsHevc && !hevcRuntimeFailedRef.current) {
+              if (decodeMs >= 34) {
+                slowHevcStreak++;
+                if (slowHevcStreak >= 6) {
+                  hevcRuntimeFailedRef.current = true;
+                  setActiveCodecLabel("H.264 High (Zero-B)");
+                  void remoteApi
+                    .subscribeRemoteStream(
+                      activeHostId,
+                      activeTargetId,
+                      Math.max(15, targetStreamFps || activeTargetRefresh || 60),
+                      true,
+                      false
+                    )
+                    .catch(() => {});
+                }
+              } else {
+                slowHevcStreak = 0;
+              }
             }
+            // Send lightweight 12B ACK on EVERY decoded frame so host BBR/QoS unblocks in-flight slots immediately
+            remoteApi.sendRemoteVideoAck(
+              activeHostId,
+              seq,
+              decodeMs,
+              tel.rxKbps,
+              tel.jitterEmaMs
+            );
             if (pendingVideoFrame) {
               pendingVideoFrame.frame.close();
             }
             pendingVideoFrame = { frame, w, h, seq };
+            // Zero-RAF fast path: present immediately to `desynchronized` WebGL canvas whenever >=7ms elapsed
+            // since previous draw, shaving 8–16.6ms of display-latch latency on interactive cursor/typing updates!
             if (!drawScheduled) {
-              drawScheduled = true;
-              rafId = requestAnimationFrame(drawLatest);
+              if (performance.now() - lastFrameAt >= 7.0) {
+                drawLatest();
+              } else {
+                drawScheduled = true;
+                rafId = requestAnimationFrame(drawLatest);
+              }
             }
           },
           () => {
@@ -2120,9 +2176,13 @@ export default function App() {
     void probeWebCodecsH264().then((support) => {
       if (cancelled) return;
       h264CodecRef.current = support;
+      const isAndroidClient =
+        typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
       const preferH264 = Boolean(support && !h264RuntimeFailedRef.current);
+      // On Android WebView, Qualcomm/MediaTek HEVC decoders allocate multi-frame DPBs even without B-frames,
+      // whereas H.264 High + SPS VUI `max_num_reorder_frames=0` unlocks <3ms zero-frame-delay output!
       const preferHevc = Boolean(
-        preferH264 && support?.hevcCodec && !hevcRuntimeFailedRef.current
+        !isAndroidClient && preferH264 && support?.hevcCodec && !hevcRuntimeFailedRef.current
       );
       if (preferH264 && support) {
         ensureH264Decoder(support);
@@ -3608,6 +3668,7 @@ export default function App() {
           .catch((e) => showToast(String(e)));
       }}
       keyboardInsetPx={keyboardInsetPx}
+      softKeyboardVisible={softKeyboardVisible}
       quickTextInput={quickTextInput}
       setQuickTextInput={setQuickTextInput}
       canvasRef={canvasRef}

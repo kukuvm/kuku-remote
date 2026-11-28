@@ -188,7 +188,300 @@ function parseAnnexBToAvc(annexB: Uint8Array): ParsedAnnexBFrame {
   return { sps, pps, avccPayload: out, hasIdr };
 }
 
-function buildAvcCDecoderConfig(sps: Uint8Array, pps: Uint8Array): { avcC: Uint8Array; codec: string } {
+const H264_HIGH_PROFILE_IDCS = new Set([
+  100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135,
+]);
+
+class SpsBitReader {
+  private data: Uint8Array;
+  private bitPos = 0;
+  private maxBits: number;
+
+  constructor(rbsp: Uint8Array, maxBits: number) {
+    this.data = rbsp;
+    this.maxBits = maxBits;
+  }
+
+  readBit(): number {
+    if (this.bitPos >= this.maxBits) {
+      throw new Error("SPS RBSP EOF");
+    }
+    const byteIdx = this.bitPos >>> 3;
+    const shift = 7 - (this.bitPos & 7);
+    this.bitPos++;
+    return (this.data[byteIdx] >>> shift) & 1;
+  }
+
+  readBits(n: number): number {
+    let val = 0;
+    for (let i = 0; i < n; i++) {
+      val = (val << 1) | this.readBit();
+    }
+    return val >>> 0;
+  }
+
+  readUe(): number {
+    let zeros = 0;
+    while (this.readBit() === 0) {
+      zeros++;
+      if (zeros > 31) throw new Error("Invalid Exp-Golomb in SPS");
+    }
+    if (zeros === 0) return 0;
+    return ((1 << zeros) - 1 + this.readBits(zeros)) >>> 0;
+  }
+}
+
+class SpsBitWriter {
+  private bytes: number[] = [];
+  private curByte = 0;
+  private bitOffset = 0;
+
+  writeBit(bit: number) {
+    this.curByte = (this.curByte << 1) | (bit & 1);
+    this.bitOffset++;
+    if (this.bitOffset === 8) {
+      this.bytes.push(this.curByte & 0xff);
+      this.curByte = 0;
+      this.bitOffset = 0;
+    }
+  }
+
+  writeBits(val: number, n: number) {
+    for (let i = n - 1; i >= 0; i--) {
+      this.writeBit((val >>> i) & 1);
+    }
+  }
+
+  writeUe(val: number) {
+    const codeNum = (val >>> 0) + 1;
+    const bitLen = 32 - Math.clz32(codeNum);
+    const leadingZeros = bitLen - 1;
+    for (let i = 0; i < leadingZeros; i++) {
+      this.writeBit(0);
+    }
+    this.writeBits(codeNum, bitLen);
+  }
+
+  finishRbsp(): Uint8Array {
+    // rbsp_stop_one_bit = 1, followed by alignment zero bits
+    this.writeBit(1);
+    while (this.bitOffset !== 0) {
+      this.writeBit(0);
+    }
+    return new Uint8Array(this.bytes);
+  }
+}
+
+/**
+ * WebRTC-style H.264 SPS VUI zero-reorder rewriter (ISO/IEC 14496-10 §7.3.2.1.1 & Annex E.1.1).
+ * Injects `bitstream_restriction_flag = 1`, `max_num_reorder_frames = 0`, and
+ * `max_dec_frame_buffering = max(1, max_num_ref_frames)` so Android Qualcomm/MediaTek/Exynos
+ * hardware `MediaCodec` decoders emit every frame immediately (`0` DPB reorder queue hold!).
+ */
+function rewriteH264SpsForZeroLatency(sps: Uint8Array): Uint8Array {
+  if (sps.byteLength < 4 || (sps[0] & 0x1f) !== 7) return sps;
+  try {
+    // 1. Strip 00 00 03 emulation prevention bytes from SPS RBSP payload
+    const rbsp = new Uint8Array(sps.byteLength - 1);
+    let rbspLen = 0;
+    let zeroRun = 0;
+    for (let i = 1; i < sps.byteLength; i++) {
+      const b = sps[i];
+      if (zeroRun >= 2 && b === 0x03) {
+        zeroRun = 0;
+        continue;
+      }
+      rbsp[rbspLen++] = b;
+      zeroRun = b === 0 ? zeroRun + 1 : 0;
+    }
+    while (rbspLen > 0 && rbsp[rbspLen - 1] === 0) {
+      rbspLen--;
+    }
+    if (rbspLen < 3) return sps;
+    const lastByte = rbsp[rbspLen - 1];
+    let stopBitFromLsb = 0;
+    while (stopBitFromLsb < 8 && ((lastByte >>> stopBitFromLsb) & 1) === 0) {
+      stopBitFromLsb++;
+    }
+    const maxBits = rbspLen * 8 - (stopBitFromLsb + 1);
+    if (maxBits < 24) return sps;
+
+    const r = new SpsBitReader(rbsp, maxBits);
+    const w = new SpsBitWriter();
+    const copyBit = (): number => {
+      const b = r.readBit();
+      w.writeBit(b);
+      return b;
+    };
+    const copyBits = (n: number): number => {
+      const v = r.readBits(n);
+      w.writeBits(v, n);
+      return v;
+    };
+    const copyExpGolomb = (): number => {
+      const v = r.readUe();
+      w.writeUe(v);
+      return v;
+    };
+
+    const profileIdc = copyBits(8);
+    copyBits(8); // constraint_set0..5_flag + reserved_zero_2bits
+    copyBits(8); // level_idc
+    copyExpGolomb(); // seq_parameter_set_id
+
+    if (H264_HIGH_PROFILE_IDCS.has(profileIdc)) {
+      const chromaFormatIdc = copyExpGolomb();
+      if (chromaFormatIdc === 3) {
+        copyBit(); // separate_colour_plane_flag
+      }
+      copyExpGolomb(); // bit_depth_luma_minus8
+      copyExpGolomb(); // bit_depth_chroma_minus8
+      copyBit(); // qpprime_y_zero_transform_bypass_flag
+      const scalingMatrixPresent = copyBit();
+      if (scalingMatrixPresent === 1) {
+        const listCount = chromaFormatIdc !== 3 ? 8 : 12;
+        for (let i = 0; i < listCount; i++) {
+          if (copyBit() === 1) {
+            const size = i < 6 ? 16 : 64;
+            let lastScale = 8;
+            let nextScale = 8;
+            for (let j = 0; j < size; j++) {
+              if (nextScale !== 0) {
+                const codeNum = copyExpGolomb();
+                const deltaScale = (codeNum & 1) !== 0 ? (codeNum + 1) >> 1 : -(codeNum >>> 1);
+                nextScale = (lastScale + deltaScale + 256) & 0xff;
+              }
+              lastScale = nextScale === 0 ? lastScale : nextScale;
+            }
+          }
+        }
+      }
+    }
+
+    copyExpGolomb(); // log2_max_frame_num_minus4
+    const pocType = copyExpGolomb();
+    if (pocType === 0) {
+      copyExpGolomb(); // log2_max_pic_order_cnt_lsb_minus4
+    } else if (pocType === 1) {
+      copyBit(); // delta_pic_order_always_zero_flag
+      copyExpGolomb(); // offset_for_non_ref_pic (se)
+      copyExpGolomb(); // offset_for_top_to_bottom_field (se)
+      const numCycle = copyExpGolomb();
+      if (numCycle > 255) return sps;
+      for (let i = 0; i < numCycle; i++) {
+        copyExpGolomb(); // offset_for_ref_frame[i] (se)
+      }
+    }
+
+    const maxNumRefFrames = copyExpGolomb();
+    if (maxNumRefFrames > 16) return sps;
+    copyBit(); // gaps_in_frame_num_value_allowed_flag
+    copyExpGolomb(); // pic_width_in_mbs_minus1
+    copyExpGolomb(); // pic_height_in_map_units_minus1
+    const frameMbsOnly = copyBit();
+    if (frameMbsOnly === 0) {
+      copyBit(); // mb_adaptive_frame_field_flag
+    }
+    copyBit(); // direct_8x8_inference_flag
+    if (copyBit() === 1) {
+      copyExpGolomb();
+      copyExpGolomb();
+      copyExpGolomb();
+      copyExpGolomb();
+    }
+
+    const vuiPresent = r.readBit();
+    w.writeBit(1); // Force vui_parameters_present_flag = 1
+    if (vuiPresent === 0) {
+      // aspect_ratio=0, overscan=0, video_signal=0, chroma_loc=0, timing=0, nal_hrd=0, vcl_hrd=0, pic_struct=0
+      w.writeBits(0, 8);
+    } else {
+      if (copyBit() === 1) {
+        const arIdc = copyBits(8);
+        if (arIdc === 255) {
+          copyBits(16);
+          copyBits(16);
+        }
+      }
+      if (copyBit() === 1) {
+        copyBit(); // overscan_appropriate_flag
+      }
+      if (copyBit() === 1) {
+        copyBits(3); // video_format
+        copyBit(); // video_full_range_flag
+        if (copyBit() === 1) {
+          copyBits(8);
+          copyBits(8);
+          copyBits(8);
+        }
+      }
+      if (copyBit() === 1) {
+        copyExpGolomb();
+        copyExpGolomb();
+      }
+      if (copyBit() === 1) {
+        copyBits(16);
+        copyBits(16); // num_units_in_tick (32b)
+        copyBits(16);
+        copyBits(16); // time_scale (32b)
+        copyBit(); // fixed_frame_rate_flag
+      }
+      const copyHrd = () => {
+        const cpbCntMinus1 = copyExpGolomb();
+        if (cpbCntMinus1 > 31) throw new Error("Invalid HRD cpb_cnt");
+        copyBits(4);
+        copyBits(4);
+        for (let i = 0; i <= cpbCntMinus1; i++) {
+          copyExpGolomb();
+          copyExpGolomb();
+          copyBit();
+        }
+        copyBits(5);
+        copyBits(5);
+        copyBits(5);
+        copyBits(5);
+      };
+      const nalHrd = copyBit();
+      if (nalHrd === 1) copyHrd();
+      const vclHrd = copyBit();
+      if (vclHrd === 1) copyHrd();
+      if (nalHrd === 1 || vclHrd === 1) {
+        copyBit(); // low_delay_hrd_flag
+      }
+      copyBit(); // pic_struct_present_flag
+      r.readBit(); // Discard original bitstream_restriction_flag
+    }
+
+    // Write strict zero-reorder VUI bitstream_restriction
+    w.writeBit(1); // bitstream_restriction_flag = 1
+    w.writeBit(1); // motion_vectors_over_pic_boundaries_flag = 1
+    w.writeUe(0); // max_bytes_per_pic_denom = 0
+    w.writeUe(0); // max_bits_per_mb_denom = 0
+    w.writeUe(16); // log2_max_mv_length_horizontal = 16
+    w.writeUe(16); // log2_max_mv_length_vertical = 16
+    w.writeUe(0); // max_num_reorder_frames = 0 (ZERO decode reorder queue!)
+    w.writeUe(Math.max(1, maxNumRefFrames)); // max_dec_frame_buffering = exact ref count
+
+    const newRbsp = w.finishRbsp();
+    const escaped: number[] = [sps[0]];
+    let outZeros = 0;
+    for (let i = 0; i < newRbsp.byteLength; i++) {
+      const b = newRbsp[i];
+      if (outZeros >= 2 && b <= 0x03) {
+        escaped.push(0x03);
+        outZeros = 0;
+      }
+      escaped.push(b);
+      outZeros = b === 0 ? outZeros + 1 : 0;
+    }
+    return new Uint8Array(escaped);
+  } catch {
+    return sps;
+  }
+}
+
+function buildAvcCDecoderConfig(rawSps: Uint8Array, pps: Uint8Array): { avcC: Uint8Array; codec: string } {
+  const sps = rewriteH264SpsForZeroLatency(rawSps);
   const profileIdc = sps.length > 1 ? sps[1] : 0x42;
   const profileCompat = sps.length > 2 ? sps[2] : 0xe0;
   const levelIdc = sps.length > 3 ? sps[3] : 0x28;
@@ -738,12 +1031,12 @@ export class HardwareH264StreamDecoder {
 
     if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc) || !this.decoder) return true;
 
-    if (isKey && this.decoder.decodeQueueSize > 4) {
+    if (isKey && this.decoder.decodeQueueSize > 2) {
       this.closeDecoder();
       if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc) || !this.decoder) return true;
     }
 
-    if (this.decoder.decodeQueueSize > 8 && !isKey) {
+    if (this.decoder.decodeQueueSize > 4 && !isKey) {
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;
