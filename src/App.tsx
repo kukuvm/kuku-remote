@@ -286,6 +286,24 @@ export default function App() {
   const [targetStreamFps, setTargetStreamFps] = useState<number>(60);
   const [customBitrateMbps, setCustomBitrateMbps] = useState<number | null>(null);
   const [sessionTrafficBytes, setSessionTrafficBytes] = useState<number>(0);
+  const [liveRttMs, setLiveRttMs] = useState<number>(0);
+  const [udpFastActive, setUdpFastActive] = useState<boolean>(false);
+  const [activeCodecLabel, setActiveCodecLabel] = useState<string>("HEVC / H.264");
+  const [liveSpeedKbps, setLiveSpeedKbps] = useState<number>(0);
+  const [autoEquilibriumTier, setAutoEquilibriumTier] = useState<number>(1);
+  const liveTelemetryRef = useRef<{
+    decodeEmaMs: number;
+    jitterEmaMs: number;
+    rxKbps: number;
+    rttMs: number;
+    udpActive: boolean;
+  }>({
+    decodeEmaMs: 6,
+    jitterEmaMs: 4,
+    rxKbps: 0,
+    rttMs: 0,
+    udpActive: false,
+  });
   const [pointerSpeed, setPointerSpeed] = useState<number>(1.3);
   const [autoHideCursor, setAutoHideCursor] = useState<boolean>(true);
   const autoHideCursorRef = useRef<boolean>(true);
@@ -378,6 +396,7 @@ export default function App() {
   const lastSeqRef = useRef<number>(0);
   const h264CodecRef = useRef<H264CodecSupport | null>(null);
   const h264RuntimeFailedRef = useRef<boolean>(false);
+  const hevcRuntimeFailedRef = useRef<boolean>(false);
   const activePointersRef = useRef<
     Map<number, { slot: number; trackingId: number; x: number; y: number }>
   >(new Map());
@@ -1705,7 +1724,9 @@ export default function App() {
   // Reset per-session decoder failure guard & hide virtual cursor by default whenever switching target
   useEffect(() => {
     h264RuntimeFailedRef.current = false;
+    hevcRuntimeFailedRef.current = false;
     setForceSafeRelay(false);
+    setLiveSpeedKbps(0);
     virtualCursorRef.current = { x: 0.5, y: 0.5, visible: false, dragging: false };
     setVirtualCursor(virtualCursorRef.current);
     if (activeHostId) {
@@ -1834,16 +1855,29 @@ export default function App() {
     const ensureH264Decoder = (support: H264CodecSupport): HardwareH264StreamDecoder => {
       if (!h264Decoder) {
         let ackCounter = 0;
+        let lastReportedHevc: boolean | null = null;
         h264Decoder = new HardwareH264StreamDecoder(
           support.codec,
-          (frame, w, h, seq, decodeMs) => {
+          (frame, w, h, seq, decodeMs, pktIsHevc) => {
             if (cancelled) {
               frame.close();
               return;
             }
-            ackCounter = (ackCounter + 1) % 10;
+            const tel = liveTelemetryRef.current;
+            tel.decodeEmaMs = Math.round(tel.decodeEmaMs * 0.7 + decodeMs * 0.3);
+            if (lastReportedHevc !== pktIsHevc) {
+              lastReportedHevc = pktIsHevc;
+              setActiveCodecLabel(pktIsHevc ? "HEVC / H.265 (Zero-B)" : "H.264 High (Zero-B)");
+            }
+            ackCounter = (ackCounter + 1) % 2;
             if (ackCounter === 0) {
-              remoteApi.sendRemoteVideoAck(activeHostId, seq, decodeMs);
+              remoteApi.sendRemoteVideoAck(
+                activeHostId,
+                seq,
+                decodeMs,
+                tel.rxKbps,
+                tel.jitterEmaMs
+              );
             }
             if (pendingVideoFrame) {
               pendingVideoFrame.frame.close();
@@ -1862,11 +1896,33 @@ export default function App() {
           () => {
             if (cancelled || h264RuntimeFailedRef.current) return;
             h264RuntimeFailedRef.current = true;
+            setActiveCodecLabel("RGB565-Fast");
             void remoteApi
-              .subscribeRemoteStream(activeHostId, activeTargetId, targetStreamFps || activeTargetRefresh || 60, false)
+              .subscribeRemoteStream(
+                activeHostId,
+                activeTargetId,
+                Math.max(15, targetStreamFps || activeTargetRefresh || 60),
+                false,
+                false
+              )
               .catch(() => {});
           },
-          support.hardwareAcceleration
+          support.hardwareAcceleration,
+          !hevcRuntimeFailedRef.current ? support.hevcCodec ?? null : null,
+          () => {
+            if (cancelled || hevcRuntimeFailedRef.current) return;
+            hevcRuntimeFailedRef.current = true;
+            setActiveCodecLabel("H.264 High (Zero-B)");
+            void remoteApi
+              .subscribeRemoteStream(
+                activeHostId,
+                activeTargetId,
+                Math.max(15, targetStreamFps || activeTargetRefresh || 60),
+                true,
+                false
+              )
+              .catch(() => {});
+          }
         );
       }
       return h264Decoder;
@@ -1876,16 +1932,22 @@ export default function App() {
       if (cancelled) return;
       h264CodecRef.current = support;
       const preferH264 = Boolean(support && !h264RuntimeFailedRef.current);
+      const preferHevc = Boolean(
+        preferH264 && support?.hevcCodec && !hevcRuntimeFailedRef.current
+      );
       if (preferH264 && support) {
         ensureH264Decoder(support);
+      } else {
+        setActiveCodecLabel("RGB565-Fast");
       }
-      const reqFps = Math.max(30, targetStreamFps || activeTargetRefresh || 60);
+      const reqFps = Math.max(15, targetStreamFps || activeTargetRefresh || 60);
       void remoteApi
         .subscribeRemoteStream(
           activeHostId,
           activeTargetId,
           reqFps,
-          preferH264
+          preferH264,
+          preferHevc
         )
         .then(() => {
           if (!cancelled && (customBitrateMbps != null || qualityPreset !== "auto")) {
@@ -1896,7 +1958,7 @@ export default function App() {
                 qualityPreset,
                 reqFps,
                 null,
-                customBitrateMbps != null ? customBitrateMbps * 1000 : null
+                customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null
               )
               .catch(() => {});
           }
@@ -1905,10 +1967,36 @@ export default function App() {
     });
 
     let lastTrafficUiSyncAt = 0;
+    let bwWindowStart = performance.now();
+    let bwWindowBytes = 0;
+    let lastPktArriveAt = 0;
+    let expectedGapMs = 16.7;
     const enqueueBuffer = (buf: ArrayBuffer) => {
       if (cancelled) return;
       remoteApi.recordSessionTraffic(activeHostId, buf.byteLength);
       const nowPerf = performance.now();
+      bwWindowBytes += buf.byteLength;
+      if (lastPktArriveAt > 0 && buf.byteLength > 20) {
+        const gap = nowPerf - lastPktArriveAt;
+        if (gap >= 1 && gap <= 450) {
+          const jitterSample = Math.abs(gap - expectedGapMs);
+          expectedGapMs = expectedGapMs * 0.85 + gap * 0.15;
+          liveTelemetryRef.current.jitterEmaMs = Math.round(
+            liveTelemetryRef.current.jitterEmaMs * 0.78 + jitterSample * 0.22
+          );
+        }
+      }
+      if (buf.byteLength > 20) {
+        lastPktArriveAt = nowPerf;
+      }
+      const bwElapsed = nowPerf - bwWindowStart;
+      if (bwElapsed >= 950) {
+        const curKbps = Math.round((bwWindowBytes * 8) / bwElapsed);
+        liveTelemetryRef.current.rxKbps = curKbps;
+        setLiveSpeedKbps(curKbps);
+        bwWindowBytes = 0;
+        bwWindowStart = nowPerf;
+      }
       if (nowPerf - lastTrafficUiSyncAt >= 650) {
         lastTrafficUiSyncAt = nowPerf;
         setSessionTrafficBytes(remoteApi.getSessionTrafficBytes(activeHostId));
@@ -2051,10 +2139,12 @@ export default function App() {
         setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
         return;
       }
-      // Static screen that already rendered frame 1 stays sharp & ready; clear stale FPS counter quietly.
+      // Static screen that already rendered frame 1 stays sharp & ready; clear stale FPS & KB/s counters quietly.
       if (lastSeqRef.current > 0) {
-        if (now - lastFrameAt > 1500) {
+        if (now - lastFrameAt > 1300) {
           setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
+          liveTelemetryRef.current.rxKbps = 0;
+          setLiveSpeedKbps((prev) => (prev === 0 ? prev : 0));
         }
       } else if (now - startedAt > 4500) {
         setStreamStale(true);
@@ -2674,17 +2764,26 @@ export default function App() {
     return () => document.removeEventListener("pointerlockchange", onLockChange);
   }, []);
 
-  // Poll pushed auto-clipboard updates when enabled (cursor shape now arrives in <1ms over `frame_ws`!).
+  // Poll live KRP-UDP / RTT telemetry + pushed auto-clipboard updates while viewing a stream.
   useEffect(() => {
-    if (!streamShouldRun || !activeHostId || !activeHostConnected || !autoClipboard) return;
+    if (!streamShouldRun || !activeHostId || !activeHostConnected) return;
     let cancelled = false;
-    const timer = window.setInterval(() => {
+    const pollMeta = () => {
       if (cancelled) return;
       void remoteApi
         .pollRemoteLiveMeta(activeHostId, lastPushedClipSeqRef.current)
         .then((meta) => {
           if (cancelled) return;
+          if (typeof meta.live_rtt_ms === "number" && meta.live_rtt_ms > 0) {
+            liveTelemetryRef.current.rttMs = meta.live_rtt_ms;
+            setLiveRttMs(meta.live_rtt_ms);
+          }
+          if (typeof meta.udp_active === "boolean") {
+            liveTelemetryRef.current.udpActive = meta.udp_active;
+            setUdpFastActive(meta.udp_active);
+          }
           if (
+            autoClipboard &&
             meta.clipboard_text &&
             meta.clipboard_seq > lastPushedClipSeqRef.current
           ) {
@@ -2695,12 +2794,132 @@ export default function App() {
           }
         })
         .catch(() => {});
-    }, 650);
+    };
+    pollMeta();
+    const timer = window.setInterval(pollMeta, 850);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
   }, [streamShouldRun, activeHostId, activeHostConnected, autoClipboard, showToast, t]);
+
+  // Client-Side Intelligent Speed / Quality Equilibrium Engine (`客户端根据传输速度智能寻找平衡点`):
+  // Continuously balances frame latency, arrival jitter, RTT, and throughput across 6 tiers (`360p`..`1080p`)
+  // with a 15s congestion-ceiling memory so weak networks stay buttery-smooth without oscillation!
+  useEffect(() => {
+    if (
+      !streamShouldRun ||
+      !activeHostId ||
+      !activeTargetId ||
+      !activeHostConnected ||
+      qualityPreset !== "auto" ||
+      customBitrateMbps != null
+    ) {
+      return;
+    }
+    const EQUILIBRIUM_TIERS: ReadonlyArray<{
+      fps: number;
+      height: number;
+      kbps: number;
+    }> = [
+      { fps: 60, height: 1080, kbps: 4800 }, // Tier 0: LAN / High-speed KRP-UDP
+      { fps: 60, height: 1080, kbps: 2400 }, // Tier 1: Fast Wi-Fi / 5G
+      { fps: 45, height: 720, kbps: 1150 },  // Tier 2: Standard WAN / Relay equilibrium
+      { fps: 30, height: 540, kbps: 650 },   // Tier 3: Constrained cellular / busy NAT
+      { fps: 24, height: 480, kbps: 360 },   // Tier 4: Low-speed 4G / cross-border relay
+      { fps: 16, height: 360, kbps: 185 },   // Tier 5: Ultra-low survival (~1.4 MB/min)
+    ];
+
+    const isRelay = activeHost?.transport_kind !== "direct_p2p";
+    const initRtt = activeHost?.rtt_ms ?? 30;
+    let curTier = isRelay ? (initRtt > 95 ? 3 : 2) : initRtt > 50 ? 2 : 1;
+    let cleanTicks = 0;
+    let ceilingTier = 0;
+    let ceilingUntil = 0;
+    let lastSentTier = -1;
+
+    const pushTier = (tierIdx: number) => {
+      if (tierIdx === lastSentTier) return;
+      lastSentTier = tierIdx;
+      setAutoEquilibriumTier(tierIdx);
+      const spec = EQUILIBRIUM_TIERS[tierIdx];
+      const cappedFps = Math.min(spec.fps, Math.max(15, targetStreamFps || 60));
+      void remoteApi
+        .setRemoteStreamQuality(
+          activeHostId,
+          activeTargetId,
+          "auto",
+          cappedFps,
+          spec.height,
+          spec.kbps
+        )
+        .catch(() => {});
+    };
+
+    pushTier(curTier);
+
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const tel = liveTelemetryRef.current;
+      const rtt = tel.rttMs || activeHost?.rtt_ms || 25;
+      const jitter = tel.jitterEmaMs;
+      const decode = tel.decodeEmaMs;
+
+      const severeCongestion = rtt > 240 || jitter > 48 || decode > 34;
+      const mildCongestion = rtt > 135 || jitter > 28 || decode > 22;
+
+      if (severeCongestion && curTier < EQUILIBRIUM_TIERS.length - 1) {
+        const nextTier = Math.min(EQUILIBRIUM_TIERS.length - 1, curTier + 2);
+        ceilingTier = Math.max(ceilingTier, curTier + 1);
+        ceilingUntil = now + 15_000;
+        curTier = nextTier;
+        cleanTicks = 0;
+        pushTier(curTier);
+        return;
+      }
+
+      if (mildCongestion && curTier < EQUILIBRIUM_TIERS.length - 1) {
+        const nextTier = curTier + 1;
+        ceilingTier = now < ceilingUntil ? Math.max(ceilingTier, nextTier) : nextTier;
+        ceilingUntil = now + 15_000;
+        curTier = nextTier;
+        cleanTicks = 0;
+        pushTier(curTier);
+        return;
+      }
+
+      if (jitter <= 16 && decode <= 15 && rtt <= 105) {
+        cleanTicks += 1;
+        const minAllowedTier =
+          now < ceilingUntil
+            ? ceilingTier
+            : isRelay && !tel.udpActive
+            ? 1
+            : 0;
+        if (cleanTicks >= 4 && curTier > minAllowedTier) {
+          curTier -= 1;
+          cleanTicks = 0;
+          pushTier(curTier);
+        }
+      } else {
+        cleanTicks = 0;
+      }
+    }, 1300);
+
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [
+    streamShouldRun,
+    activeHostId,
+    activeTargetId,
+    activeHostConnected,
+    activeHost?.transport_kind,
+    activeHost?.rtt_ms,
+    qualityPreset,
+    customBitrateMbps,
+    targetStreamFps,
+  ]);
 
   // Native HTML5 Gamepad -> KRP `OP_INPUT_GAMEPAD` (0% CPU when no physical controller is attached).
   useEffect(() => {
@@ -2844,7 +3063,7 @@ export default function App() {
           preset,
           fpsVal,
           null,
-          customMbps != null ? customMbps * 1000 : null
+          customMbps != null ? Math.round(customMbps * 1000) : null
         )
         .catch((err) => showToast(String(err)));
     },
@@ -3296,7 +3515,11 @@ export default function App() {
       customBitrateMbps={customBitrateMbps}
       onApplyStreamQuality={(preset, mbps) => handleApplyStreamQuality(preset, mbps)}
       sessionTrafficBytes={sessionTrafficBytes}
-      liveRttMs={activeHost?.rtt_ms ?? 0}
+      liveRttMs={liveRttMs || activeHost?.rtt_ms || 0}
+      udpFastActive={udpFastActive}
+      activeCodecLabel={activeCodecLabel}
+      liveSpeedKbps={liveSpeedKbps}
+      autoEquilibriumTier={autoEquilibriumTier}
       relativeMouseLocked={relativeMouseLocked}
       onToggleRelativeMouse={handleToggleRelativeMouse}
       remoteCursorCss={remoteCursorCss}

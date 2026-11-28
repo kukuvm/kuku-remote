@@ -21,6 +21,7 @@ typedef struct {
     uint32_t height;
     uint32_t seq;
     uint8_t isKey;
+    uint8_t isHevc;
 } KukuH264Slot;
 
 @interface KukuMacCaptureOutput : NSObject <SCStreamOutput, SCStreamDelegate> {
@@ -33,11 +34,14 @@ typedef struct {
     uint32_t _seq;
     BOOL _active;
     uint32_t _displayId;
+    uint32_t _srcDisplayW;
+    uint32_t _srcDisplayH;
+    uint32_t _maxShortEdge;
     uint32_t _targetFps;
     SCStream *_stream;
     dispatch_queue_t _sampleQueue;
 
-    // Zero-copy SCStream CVImageBuffer -> VideoToolbox H.264 hardware pipeline
+    // Zero-copy SCStream CVImageBuffer -> VideoToolbox HEVC/H.264 hardware pipeline
     os_unfair_lock _vtLock;
     VTCompressionSessionRef _vtSession;
     uint32_t _vtWidth;
@@ -47,7 +51,10 @@ typedef struct {
     uint32_t _desiredBitrateBps;
     int64_t _vtFrameIndex;
     BOOL _preferH264;
+    BOOL _preferHevc;
+    BOOL _vtIsHevc;
     BOOL _forceKeyframe;
+    uint8_t _idleSettleLeft;
     uint64_t _lastRgbaCopyTick;
     KukuH264Slot _h264Ring[KUKU_H264_RING_CAP];
     size_t _h264Head;
@@ -55,9 +62,41 @@ typedef struct {
     uint32_t _h264Seq;
 }
 - (void)clearH264RingLocked;
-- (void)pushH264AnnexB:(uint8_t *)bytes len:(size_t)len width:(uint32_t)w height:(uint32_t)h isKey:(uint8_t)isKey;
+- (void)pushVideoAnnexB:(uint8_t *)bytes len:(size_t)len width:(uint32_t)w height:(uint32_t)h isKey:(uint8_t)isKey isHevc:(uint8_t)isHevc;
 - (void)teardownVtSession;
 @end
+
+static void kuku_compute_scstream_dims(
+    uint32_t srcW,
+    uint32_t srcH,
+    uint32_t maxShortEdge,
+    uint32_t *outW,
+    uint32_t *outH
+) {
+    uint32_t w = srcW > 0 ? srcW : 1280;
+    uint32_t h = srcH > 0 ? srcH : 720;
+    // Default max long-edge cap 1920 for crisp 1080p/1200p without wasting 4K/5K Retina bandwidth
+    uint32_t longEdge = w > h ? w : h;
+    if (longEdge > 1920) {
+        double scale = 1920.0 / (double)longEdge;
+        w = (uint32_t)((double)w * scale);
+        h = (uint32_t)((double)h * scale);
+    }
+    if (maxShortEdge > 0) {
+        uint32_t shortEdge = w < h ? w : h;
+        if (shortEdge > maxShortEdge) {
+            double scale = (double)maxShortEdge / (double)shortEdge;
+            w = (uint32_t)((double)w * scale);
+            h = (uint32_t)((double)h * scale);
+        }
+    }
+    w = (w & ~1u);
+    h = (h & ~1u);
+    if (w < 240) w = 240;
+    if (h < 240) h = 240;
+    *outW = w;
+    *outH = h;
+}
 
 static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps) {
     if (!session) return;
@@ -67,9 +106,10 @@ static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps)
         VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, avgNum);
         CFRelease(avgNum);
     }
-    // Allow up to 2.8x burst so window drags / scrolling stay razor-sharp without QP=51 mosaic
-    int32_t burstBytes = (int32_t)(((uint64_t)bps * 7ULL) / 20ULL);
-    if (burstBytes < 131072) burstBytes = 131072;
+    // Tight 1.36x 1-second burst cap (`17 / 100` bytes/sec, floor 18 KB/s = 144 Kbps) so cellular/relay
+    // links never suffer bufferbloat spikes while window drags remain responsive.
+    int32_t burstBytes = (int32_t)(((uint64_t)bps * 17ULL) / 100ULL);
+    if (burstBytes < 18432) burstBytes = 18432;
     double periodSecs = 1.0;
     CFNumberRef bytesNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &burstBytes);
     CFNumberRef secsNum = CFNumberCreate(NULL, kCFNumberFloat64Type, &periodSecs);
@@ -122,11 +162,14 @@ static void kuku_vt_output_callback(
     uint32_t outW = (uint32_t)(dims.width > 0 ? dims.width : 0);
     uint32_t outH = (uint32_t)(dims.height > 0 ? dims.height : 0);
 
+    FourCharCode subType = CMFormatDescriptionGetMediaSubType(fmt);
+    uint8_t isHevc = (subType == kCMVideoCodecType_HEVC) ? 1 : 0;
+
     size_t paramCount = 0;
     int nalHdrLen = 4;
-    OSStatus psStatus = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-        fmt, 0, NULL, NULL, &paramCount, &nalHdrLen
-    );
+    OSStatus psStatus = isHevc
+        ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, NULL, NULL, &paramCount, &nalHdrLen)
+        : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &paramCount, &nalHdrLen);
     size_t naluLenBytes = (psStatus == noErr && nalHdrLen >= 1 && nalHdrLen <= 4) ? (size_t)nalHdrLen : 4;
 
     CMBlockBufferRef blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer);
@@ -154,7 +197,7 @@ static void kuku_vt_output_callback(
         avcc = ownedAvcc;
     }
 
-    size_t estCap = totalLen + 256;
+    size_t estCap = totalLen + 320;
     uint8_t *annexB = (uint8_t *)malloc(estCap);
     if (!annexB) {
         if (ownedAvcc) free(ownedAvcc);
@@ -168,8 +211,10 @@ static void kuku_vt_output_callback(
         for (size_t i = 0; i < paramCount; i++) {
             const uint8_t *pPtr = NULL;
             size_t pLen = 0;
-            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &pPtr, &pLen, NULL, NULL) == noErr
-                && pPtr && pLen > 0) {
+            OSStatus itemSt = isHevc
+                ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &pPtr, &pLen, NULL, NULL)
+                : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &pPtr, &pLen, NULL, NULL);
+            if (itemSt == noErr && pPtr && pLen > 0) {
                 if (pos + 4 + pLen > estCap) {
                     size_t nextCap = (pos + 4 + pLen) * 2;
                     uint8_t *grown = (uint8_t *)realloc(annexB, nextCap);
@@ -225,7 +270,7 @@ static void kuku_vt_output_callback(
         return;
     }
 
-    [cap pushH264AnnexB:annexB len:pos width:outW height:outH isKey:isKey];
+    [cap pushVideoAnnexB:annexB len:pos width:outW height:outH isKey:isKey isHevc:isHevc];
 }
 
 static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dstRow, size_t width) {
@@ -255,17 +300,23 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         _seq = 0;
         _active = NO;
         _displayId = 0;
+        _srcDisplayW = 0;
+        _srcDisplayH = 0;
+        _maxShortEdge = 0;
         _targetFps = 60;
         _sampleQueue = dispatch_queue_create("com.kukuvm.remote.scstream", DISPATCH_QUEUE_SERIAL);
         _vtSession = NULL;
         _vtWidth = 0;
         _vtHeight = 0;
         _vtFps = 60;
-        _vtBitrateBps = 5000000;
-        _desiredBitrateBps = 5000000;
+        _vtBitrateBps = 2200000;
+        _desiredBitrateBps = 2200000;
         _vtFrameIndex = 0;
         _preferH264 = YES;
+        _preferHevc = NO;
+        _vtIsHevc = NO;
         _forceKeyframe = YES;
+        _idleSettleLeft = 1;
         _lastRgbaCopyTick = 0;
         memset(_h264Ring, 0, sizeof(_h264Ring));
         _h264Head = 0;
@@ -287,7 +338,7 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
     _h264Count = 0;
 }
 
-- (void)pushH264AnnexB:(uint8_t *)bytes len:(size_t)len width:(uint32_t)w height:(uint32_t)h isKey:(uint8_t)isKey {
+- (void)pushVideoAnnexB:(uint8_t *)bytes len:(size_t)len width:(uint32_t)w height:(uint32_t)h isKey:(uint8_t)isKey isHevc:(uint8_t)isHevc {
     os_unfair_lock_lock(&_lock);
     if (isKey) {
         // Fresh IDR supersedes stale GOPs so viewers never decode outdated frames
@@ -312,6 +363,7 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
     _h264Ring[idx].height = h;
     _h264Ring[idx].seq = _h264Seq;
     _h264Ring[idx].isKey = isKey;
+    _h264Ring[idx].isHevc = isHevc;
     _h264Count += 1;
     os_unfair_lock_unlock(&_lock);
 }
@@ -330,20 +382,20 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
     }
 }
 
-- (BOOL)ensureVtSessionForWidth:(uint32_t)w height:(uint32_t)h fps:(uint32_t)fps bitrate:(uint32_t)bps {
+- (BOOL)ensureVtSessionForWidth:(uint32_t)w height:(uint32_t)h fps:(uint32_t)fps bitrate:(uint32_t)bps preferHevc:(BOOL)preferHevc {
     uint32_t evenW = (w & ~1u);
     uint32_t evenH = (h & ~1u);
     if (evenW < 16) evenW = 16;
     if (evenH < 16) evenH = 16;
     if (fps < 10) fps = 10;
     if (fps > 144) fps = 144;
-    if (bps < 250000) bps = 250000;
+    if (bps < 100000) bps = 100000;
     if (bps > 40000000) bps = 40000000;
 
-    if (_vtSession && _vtWidth == evenW && _vtHeight == evenH) {
+    if (_vtSession && _vtWidth == evenW && _vtHeight == evenH && _vtIsHevc == preferHevc) {
         int64_t diff = (int64_t)bps - (int64_t)_vtBitrateBps;
         if (diff < 0) diff = -diff;
-        if (diff >= 50000) {
+        if (diff >= 24000) {
             _vtBitrateBps = bps;
             kuku_vt_apply_bitrate(_vtSession, bps);
         }
@@ -366,29 +418,54 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
     }
 
     VTCompressionSessionRef session = NULL;
-    OSStatus st = VTCompressionSessionCreate(
-        NULL,
-        (int32_t)evenW,
-        (int32_t)evenH,
-        kCMVideoCodecType_H264,
-        NULL,
-        NULL,
-        NULL,
-        kuku_vt_output_callback,
-        (__bridge void *)self,
-        &session
-    );
-    if (st != noErr || !session) {
-        return NO;
+    BOOL actualHevc = NO;
+    if (preferHevc) {
+        OSStatus hevcSt = VTCompressionSessionCreate(
+            NULL,
+            (int32_t)evenW,
+            (int32_t)evenH,
+            kCMVideoCodecType_HEVC,
+            NULL,
+            NULL,
+            NULL,
+            kuku_vt_output_callback,
+            (__bridge void *)self,
+            &session
+        );
+        if (hevcSt == noErr && session != NULL) {
+            actualHevc = YES;
+        } else {
+            session = NULL;
+        }
+    }
+    if (!session) {
+        OSStatus st = VTCompressionSessionCreate(
+            NULL,
+            (int32_t)evenW,
+            (int32_t)evenH,
+            kCMVideoCodecType_H264,
+            NULL,
+            NULL,
+            NULL,
+            kuku_vt_output_callback,
+            (__bridge void *)self,
+            &session
+        );
+        if (st != noErr || !session) {
+            return NO;
+        }
     }
 
     VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-    // Strict zero B-frames (`AllowFrameReordering = NO`) for 0ms decode reorder delay while using
-    // CABAC High Profile (`8x8` transform) for ~40% sharper desktop UI text at equal bitrate.
+    // Strict zero B-frames (`AllowFrameReordering = NO`) for 0ms decode reorder delay.
     VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-    if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel) != noErr) {
-        if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel) != noErr) {
-            VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
+    if (actualHevc) {
+        VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
+    } else {
+        if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel) != noErr) {
+            if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel) != noErr) {
+                VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
+            }
         }
     }
 
@@ -398,9 +475,10 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         VTSessionSetProperty(session, kVTCompressionPropertyKey_ExpectedFrameRate, fpsNum);
         CFRelease(fpsNum);
     }
-    int32_t gop = (int32_t)(fps * 2);
-    if (gop < 30) gop = 30;
-    if (gop > 240) gop = 240;
+    // 12s GOP eliminates 83% of periodic IDR bandwidth spikes; instant recovery uses PLI/FIR ForceKeyFrame!
+    int32_t gop = (int32_t)(fps * 12);
+    if (gop < 90) gop = 90;
+    if (gop > 720) gop = 720;
     CFNumberRef gopNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &gop);
     if (gopNum) {
         VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopNum);
@@ -419,6 +497,7 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
     _vtHeight = evenH;
     _vtFps = fps;
     _vtBitrateBps = bps;
+    _vtIsHevc = actualHevc;
     _vtFrameIndex = 0;
     return YES;
 }
@@ -442,6 +521,27 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (type != SCStreamOutputTypeScreen || !sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
         return;
     }
+
+    // Zero-Bandwidth Static Screen Skip (RustDesk-style dirty-region inspection):
+    // When ScreenCaptureKit reports `SCFrameStatusIdle` or empty `SCStreamFrameInfoDirtyRects`,
+    // emit at most 1 trailing settle P-frame and then drop to TRUE 0 KB/s network & 0% encoder load!
+    BOOL hasDirtyPixels = YES;
+    CFArrayRef sampleAttachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (sampleAttachments && CFArrayGetCount(sampleAttachments) > 0) {
+        NSDictionary *att = (__bridge NSDictionary *)CFArrayGetValueAtIndex(sampleAttachments, 0);
+        if ([att isKindOfClass:[NSDictionary class]]) {
+            NSNumber *statusNum = att[SCStreamFrameInfoStatus];
+            if (statusNum != nil && [statusNum integerValue] != SCFrameStatusComplete) {
+                hasDirtyPixels = NO;
+            } else {
+                NSArray *dirtyRects = att[SCStreamFrameInfoDirtyRects];
+                if ([dirtyRects isKindOfClass:[NSArray class]] && dirtyRects.count == 0) {
+                    hasDirtyPixels = NO;
+                }
+            }
+        }
+    }
+
     CVImageBufferRef imageBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!imageBuf) {
         return;
@@ -454,19 +554,29 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 
     os_unfair_lock_lock(&_lock);
     BOOL wantH264 = _preferH264;
+    BOOL wantHevc = _preferHevc;
     BOOL forceKey = _forceKeyframe;
+    BOOL haveRgbaYet = (_seq > 0);
+    if (!hasDirtyPixels && !forceKey && haveRgbaYet) {
+        if (_idleSettleLeft == 0) {
+            os_unfair_lock_unlock(&_lock);
+            return;
+        }
+        _idleSettleLeft -= 1;
+    } else if (hasDirtyPixels) {
+        _idleSettleLeft = 1;
+    }
     if (forceKey) {
         _forceKeyframe = NO;
     }
     uint32_t desiredBps = _desiredBitrateBps;
     uint32_t targetFps = _targetFps;
-    BOOL haveRgbaYet = (_seq > 0);
     os_unfair_lock_unlock(&_lock);
 
     BOOL h264Encoded = NO;
     if (wantH264) {
         os_unfair_lock_lock(&_vtLock);
-        if ([self ensureVtSessionForWidth:(uint32_t)w height:(uint32_t)h fps:targetFps bitrate:desiredBps]) {
+        if ([self ensureVtSessionForWidth:(uint32_t)w height:(uint32_t)h fps:targetFps bitrate:desiredBps preferHevc:wantHevc]) {
             CMTime pts = CMTimeMake(_vtFrameIndex, (int32_t)_vtFps);
             _vtFrameIndex += 1;
             CFDictionaryRef frameProps = NULL;
@@ -746,22 +856,30 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
         if (srcW == 0) srcW = 1280;
         if (srcH == 0) srcH = 720;
 
+        os_unfair_lock_lock(&cap->_lock);
+        uint32_t activeShortCap = cap->_maxShortEdge;
+        os_unfair_lock_unlock(&cap->_lock);
+
         uint32_t outW = srcW;
         uint32_t outH = srcH;
-        if (max_w > 0 && outW > max_w) {
-            double scale = (double)max_w / (double)outW;
-            outW = max_w;
-            outH = (uint32_t)((double)outH * scale);
+        if (activeShortCap > 0) {
+            kuku_compute_scstream_dims(srcW, srcH, activeShortCap, &outW, &outH);
+        } else {
+            if (max_w > 0 && outW > max_w) {
+                double scale = (double)max_w / (double)outW;
+                outW = max_w;
+                outH = (uint32_t)((double)outH * scale);
+            }
+            if (max_h > 0 && outH > max_h) {
+                double scale = (double)max_h / (double)outH;
+                outH = max_h;
+                outW = (uint32_t)((double)outW * scale);
+            }
+            outW = (outW & ~1u);
+            outH = (outH & ~1u);
+            if (outW < 240) outW = 240;
+            if (outH < 240) outH = 240;
         }
-        if (max_h > 0 && outH > max_h) {
-            double scale = (double)max_h / (double)outH;
-            outH = max_h;
-            outW = (uint32_t)((double)outW * scale);
-        }
-        outW = (outW & ~1u);
-        outH = (outH & ~1u);
-        if (outW < 320) outW = 320;
-        if (outH < 240) outH = 240;
 
         uint32_t clampedFps = fps;
         if (clampedFps < 10) clampedFps = 10;
@@ -795,9 +913,12 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
                 os_unfair_lock_lock(&cap->_lock);
                 cap->_stream = stream;
                 cap->_displayId = target.displayID;
+                cap->_srcDisplayW = srcW;
+                cap->_srcDisplayH = srcH;
                 cap->_targetFps = clampedFps;
                 cap->_active = YES;
                 cap->_forceKeyframe = YES;
+                cap->_idleSettleLeft = 1;
                 os_unfair_lock_unlock(&cap->_lock);
                 resultCode = 0;
             }
@@ -838,13 +959,57 @@ void kuku_macos_capture_set_h264_mode(int enabled) {
     os_unfair_lock_unlock(&cap->_lock);
 }
 
+void kuku_macos_capture_set_hevc_mode(int enabled) {
+    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
+    os_unfair_lock_lock(&cap->_lock);
+    BOOL next = (enabled != 0);
+    if (cap->_preferHevc != next) {
+        cap->_preferHevc = next;
+        cap->_forceKeyframe = YES;
+        [cap clearH264RingLocked];
+    }
+    os_unfair_lock_unlock(&cap->_lock);
+}
+
 void kuku_macos_capture_set_h264_bitrate(uint32_t bitrate_bps) {
     KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
-    if (bitrate_bps < 250000) bitrate_bps = 250000;
+    if (bitrate_bps < 100000) bitrate_bps = 100000;
     if (bitrate_bps > 40000000) bitrate_bps = 40000000;
     os_unfair_lock_lock(&cap->_lock);
     cap->_desiredBitrateBps = bitrate_bps;
     os_unfair_lock_unlock(&cap->_lock);
+}
+
+void kuku_macos_capture_set_max_height(uint32_t max_h) {
+    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
+    if (max_h > 0 && max_h < 240) max_h = 240;
+    SCStream *activeStream = nil;
+    uint32_t targetW = 0;
+    uint32_t targetH = 0;
+    uint32_t curFps = 60;
+    os_unfair_lock_lock(&cap->_lock);
+    if (cap->_maxShortEdge != max_h) {
+        cap->_maxShortEdge = max_h;
+        cap->_forceKeyframe = YES;
+        cap->_idleSettleLeft = 1;
+        if (cap->_active && cap->_stream != nil && cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
+            activeStream = cap->_stream;
+            curFps = cap->_targetFps >= 10 ? cap->_targetFps : 60;
+            kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, max_h, &targetW, &targetH);
+        }
+    }
+    os_unfair_lock_unlock(&cap->_lock);
+    if (activeStream && targetW >= 240 && targetH >= 240) {
+        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+        cfg.width = targetW;
+        cfg.height = targetH;
+        cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+        cfg.showsCursor = NO;
+        cfg.capturesAudio = NO;
+        cfg.queueDepth = 3;
+        cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)curFps);
+        [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
+    }
 }
 
 void kuku_macos_capture_set_fps(uint32_t fps) {
@@ -859,12 +1024,16 @@ void kuku_macos_capture_set_fps(uint32_t fps) {
         cap->_targetFps = fps;
         if (cap->_active && cap->_stream != nil) {
             activeStream = cap->_stream;
-            curW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
-            curH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
+            if (cap->_srcDisplayW > 0 && cap->_srcDisplayH > 0) {
+                kuku_compute_scstream_dims(cap->_srcDisplayW, cap->_srcDisplayH, cap->_maxShortEdge, &curW, &curH);
+            } else {
+                curW = cap->_vtWidth > 0 ? cap->_vtWidth : cap->_width;
+                curH = cap->_vtHeight > 0 ? cap->_vtHeight : cap->_height;
+            }
         }
     }
     os_unfair_lock_unlock(&cap->_lock);
-    if (activeStream && curW >= 320 && curH >= 240) {
+    if (activeStream && curW >= 240 && curH >= 240) {
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
         cfg.width = curW;
         cfg.height = curH;
@@ -881,15 +1050,17 @@ void kuku_macos_capture_request_h264_keyframe(void) {
     KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
     os_unfair_lock_lock(&cap->_lock);
     cap->_forceKeyframe = YES;
+    cap->_idleSettleLeft = 1;
     os_unfair_lock_unlock(&cap->_lock);
 }
 
-int kuku_macos_capture_take_h264(
+int kuku_macos_capture_take_video(
     uint32_t after_seq,
     uint32_t *out_w,
     uint32_t *out_h,
     uint32_t *out_seq,
     uint8_t *out_is_key,
+    uint8_t *out_is_hevc,
     uint8_t **out_ptr,
     size_t *out_len
 ) {
@@ -952,10 +1123,26 @@ int kuku_macos_capture_take_h264(
     *out_h = chosen->height;
     *out_seq = chosen->seq;
     *out_is_key = chosen->isKey;
+    if (out_is_hevc) {
+        *out_is_hevc = chosen->isHevc;
+    }
     *out_ptr = copy;
     *out_len = chosen->len;
     os_unfair_lock_unlock(&cap->_lock);
     return 1;
+}
+
+int kuku_macos_capture_take_h264(
+    uint32_t after_seq,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint32_t *out_seq,
+    uint8_t *out_is_key,
+    uint8_t **out_ptr,
+    size_t *out_len
+) {
+    uint8_t is_hevc = 0;
+    return kuku_macos_capture_take_video(after_seq, out_w, out_h, out_seq, out_is_key, &is_hevc, out_ptr, out_len);
 }
 
 int kuku_macos_capture_is_active(void) {

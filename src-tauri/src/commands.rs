@@ -1657,10 +1657,19 @@ pub async fn subscribe_remote_stream(
     target_id: String,
     max_fps: Option<u32>,
     prefer_h264: Option<bool>,
+    prefer_hevc: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
     let client = get_client(&state, &host_id)?;
-    let codecs = if prefer_h264.unwrap_or(false) {
+    let codecs = if prefer_hevc.unwrap_or(false) {
+        vec![
+            kuku_proto::VideoFrameCodec::HevcAnnexB,
+            kuku_proto::VideoFrameCodec::H264AnnexB,
+            kuku_proto::VideoFrameCodec::ZlibRgb565,
+            kuku_proto::VideoFrameCodec::ZlibRgba,
+            kuku_proto::VideoFrameCodec::RawRgba,
+        ]
+    } else if prefer_h264.unwrap_or(false) {
         vec![
             kuku_proto::VideoFrameCodec::H264AnnexB,
             kuku_proto::VideoFrameCodec::ZlibRgb565,
@@ -1899,6 +1908,8 @@ pub async fn set_remote_stream_quality(
         "ultra" => kuku_proto::StreamQualityPreset::Ultra,
         "balanced" => kuku_proto::StreamQualityPreset::Balanced,
         "smooth" => kuku_proto::StreamQualityPreset::Smooth,
+        "low" => kuku_proto::StreamQualityPreset::Low,
+        "ultra_low" => kuku_proto::StreamQualityPreset::UltraLow,
         _ => kuku_proto::StreamQualityPreset::Auto,
     };
     client
@@ -1933,6 +1944,8 @@ pub struct RemoteSessionLiveMeta {
     pub cursor_visible: bool,
     pub clipboard_seq: u64,
     pub clipboard_text: Option<String>,
+    pub live_rtt_ms: u32,
+    pub udp_active: bool,
 }
 
 #[tauri::command]
@@ -1949,6 +1962,8 @@ pub fn poll_remote_live_meta(
         cursor_visible: cur.visible,
         clipboard_seq: clip.as_ref().map(|(s, _)| *s).unwrap_or(since_clipboard_seq),
         clipboard_text: clip.map(|(_, t)| t),
+        live_rtt_ms: client.live_rtt_ms(),
+        udp_active: client.is_udp_active(),
     })
 }
 

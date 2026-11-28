@@ -80,6 +80,59 @@ pub fn bgra_to_rgba_u32(src: &[u8], dst: &mut [u8]) {
     }
 }
 
+/// Fast 2x2-averaged RGBA downscaler when `max_short_edge > 0` and the source exceeds it.
+#[allow(dead_code)]
+pub fn downscale_rgba_short_edge(
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    max_short_edge: u32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if max_short_edge == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let short_edge = w.min(h);
+    if short_edge <= max_short_edge {
+        return None;
+    }
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if rgba.len() < expected {
+        return None;
+    }
+    let scale = f64::from(max_short_edge) / f64::from(short_edge);
+    let dst_w = (((f64::from(w) * scale).round() as u32) & !1).max(160);
+    let dst_h = (((f64::from(h) * scale).round() as u32) & !1).max(160);
+    if dst_w >= w && dst_h >= h {
+        return None;
+    }
+    let mut out = vec![255u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let src_stride = (w as usize) * 4;
+    let dst_stride = (dst_w as usize) * 4;
+    for dy in 0..dst_h {
+        let sy0 = ((u64::from(dy) * u64::from(h)) / u64::from(dst_h)).min(u64::from(h - 1)) as usize;
+        let sy1 = (sy0 + 1).min((h - 1) as usize);
+        let row0 = &rgba[sy0 * src_stride..(sy0 + 1) * src_stride];
+        let row1 = &rgba[sy1 * src_stride..(sy1 + 1) * src_stride];
+        let dst_row = &mut out[(dy as usize) * dst_stride..(dy as usize + 1) * dst_stride];
+        for dx in 0..dst_w {
+            let sx0 = ((u64::from(dx) * u64::from(w)) / u64::from(dst_w)).min(u64::from(w - 1)) as usize;
+            let sx1 = (sx0 + 1).min((w - 1) as usize);
+            let o00 = sx0 * 4;
+            let o10 = sx1 * 4;
+            let d = (dx as usize) * 4;
+            for c in 0..3 {
+                let sum = u16::from(row0[o00 + c])
+                    + u16::from(row0[o10 + c])
+                    + u16::from(row1[o00 + c])
+                    + u16::from(row1[o10 + c]);
+                dst_row[d + c] = ((sum + 2) >> 2) as u8;
+            }
+            dst_row[d + 3] = 255;
+        }
+    }
+    Some((dst_w, dst_h, out))
+}
+
 /// Maps normalized `0..=65535` (or raw pixel) desktop pointer coords onto a monitor's global bounds.
 pub fn map_pointer_to_monitor(
     monitor: &DesktopMonitorInfo,
@@ -309,9 +362,21 @@ mod platform {
         fn kuku_macos_capture_start(display_id: u32, max_w: u32, max_h: u32, fps: u32) -> i32;
         fn kuku_macos_capture_stop();
         fn kuku_macos_capture_set_h264_mode(enabled: i32);
+        fn kuku_macos_capture_set_hevc_mode(enabled: i32);
         fn kuku_macos_capture_set_h264_bitrate(bitrate_bps: u32);
+        fn kuku_macos_capture_set_max_height(max_h: u32);
         fn kuku_macos_capture_set_fps(fps: u32);
         fn kuku_macos_capture_request_h264_keyframe();
+        fn kuku_macos_capture_take_video(
+            after_seq: u32,
+            out_w: *mut u32,
+            out_h: *mut u32,
+            out_seq: *mut u32,
+            out_is_key: *mut u8,
+            out_is_hevc: *mut u8,
+            out_ptr: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> i32;
         fn kuku_macos_capture_take_h264(
             after_seq: u32,
             out_w: *mut u32,
@@ -486,8 +551,16 @@ mod platform {
         unsafe { kuku_macos_capture_set_h264_mode(i32::from(enabled)) };
     }
 
+    pub fn set_hevc_mode(enabled: bool) {
+        unsafe { kuku_macos_capture_set_hevc_mode(i32::from(enabled)) };
+    }
+
     pub fn set_h264_bitrate(bitrate_bps: u32) {
         unsafe { kuku_macos_capture_set_h264_bitrate(bitrate_bps) };
+    }
+
+    pub fn set_max_height(max_h: u32) {
+        unsafe { kuku_macos_capture_set_max_height(max_h) };
     }
 
     pub fn set_capture_fps(fps: u32) {
@@ -496,6 +569,34 @@ mod platform {
 
     pub fn request_h264_keyframe() {
         unsafe { kuku_macos_capture_request_h264_keyframe() };
+    }
+
+    pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
+        let mut w = 0u32;
+        let mut h = 0u32;
+        let mut seq = 0u32;
+        let mut is_key = 0u8;
+        let mut is_hevc = 0u8;
+        let mut ptr_out: *mut u8 = ptr::null_mut();
+        let mut len_out: usize = 0;
+        let ok = unsafe {
+            kuku_macos_capture_take_video(
+                after_seq,
+                &mut w,
+                &mut h,
+                &mut seq,
+                &mut is_key,
+                &mut is_hevc,
+                &mut ptr_out,
+                &mut len_out,
+            )
+        };
+        if ok != 1 || ptr_out.is_null() || len_out == 0 {
+            return None;
+        }
+        let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
+        unsafe { kuku_macos_free_buffer(ptr_out) };
+        Some((is_hevc != 0, w, h, seq, is_key != 0, data))
     }
 
     pub fn take_captured_h264(after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
@@ -1663,9 +1764,14 @@ mod platform {
     }
 
     pub fn set_h264_mode(_enabled: bool) {}
+    pub fn set_hevc_mode(_enabled: bool) {}
     pub fn set_h264_bitrate(_bitrate_bps: u32) {}
+    pub fn set_max_height(_max_h: u32) {}
     pub fn set_capture_fps(_fps: u32) {}
     pub fn request_h264_keyframe() {}
+    pub fn take_captured_video(_after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
+        None
+    }
     pub fn take_captured_h264(_after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
         None
     }
@@ -2313,9 +2419,14 @@ mod platform {
     pub fn stop_capture() {}
 
     pub fn set_h264_mode(_enabled: bool) {}
+    pub fn set_hevc_mode(_enabled: bool) {}
     pub fn set_h264_bitrate(_bitrate_bps: u32) {}
+    pub fn set_max_height(_max_h: u32) {}
     pub fn set_capture_fps(_fps: u32) {}
     pub fn request_h264_keyframe() {}
+    pub fn take_captured_video(_after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
+        None
+    }
     pub fn take_captured_h264(_after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
         None
     }
@@ -2361,7 +2472,8 @@ pub use platform::{
     current_cursor_shape, dispatch_input, ensure_capture_started, get_clipboard,
     latest_capture_seq, latest_h264_seq, list_monitors, permission_status, request_h264_keyframe,
     request_permission, send_key_combo, set_capture_fps, set_clipboard, set_h264_bitrate,
-    set_h264_mode, stop_capture, take_captured_h264, take_captured_rgba,
+    set_h264_mode, set_hevc_mode, set_max_height, stop_capture, take_captured_h264,
+    take_captured_rgba, take_captured_video,
 };
 
 #[cfg(target_os = "windows")]

@@ -274,9 +274,16 @@ export const remoteApi = {
     hostId: string,
     targetId: string,
     maxFps = 144,
-    preferH264 = false
+    preferH264 = false,
+    preferHevc = false
   ): Promise<void> {
-    return invoke<void>("subscribe_remote_stream", { hostId, targetId, maxFps, preferH264 });
+    return invoke<void>("subscribe_remote_stream", {
+      hostId,
+      targetId,
+      maxFps,
+      preferH264,
+      preferHevc,
+    });
   },
 
   unsubscribeRemoteStream(hostId: string): Promise<void> {
@@ -306,15 +313,26 @@ export const remoteApi = {
     return invoke<void>("request_remote_keyframe", { hostId });
   },
 
-  sendRemoteVideoAck(hostId: string, ackedSeq: number, renderDelayMs: number): void {
+  sendRemoteVideoAck(
+    hostId: string,
+    ackedSeq: number,
+    renderDelayMs: number,
+    rxKbps = 0,
+    jitterMs = 0
+  ): void {
     const ws = getOpenFrameSocket(hostId);
     if (!ws) return;
-    const buf = new ArrayBuffer(8);
+    const hasTelemetry = rxKbps > 0 || jitterMs > 0;
+    const buf = new ArrayBuffer(hasTelemetry ? 12 : 8);
     const dv = new DataView(buf);
     dv.setUint8(0, 0x11); // OP_VIDEO_ACK
     dv.setUint32(1, ackedSeq >>> 0, true);
     dv.setUint8(5, 0x00);
     dv.setUint16(6, Math.min(65535, Math.max(0, renderDelayMs | 0)), true);
+    if (hasTelemetry) {
+      dv.setUint16(8, Math.min(65535, Math.max(0, Math.round(rxKbps / 8))), true);
+      dv.setUint16(10, Math.min(65535, Math.max(0, Math.round(jitterMs))), true);
+    }
     ws.send(new Uint8Array(buf));
   },
 

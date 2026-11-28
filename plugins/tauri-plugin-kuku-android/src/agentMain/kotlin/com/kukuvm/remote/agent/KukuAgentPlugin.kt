@@ -68,7 +68,14 @@ class AgentFrameArgs {
 
 @InvokeArg
 class AgentBitrateArgs {
-    var bitrateBps: Int = 2_000_000
+    var bitrateBps: Int = 1_500_000
+}
+
+@InvokeArg
+class AgentStreamShapeArgs {
+    var maxShortEdge: Int? = null
+    var fps: Int? = null
+    var hevc: Boolean? = null
 }
 
 @InvokeArg
@@ -407,6 +414,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             ret.put("width", unit.width)
             ret.put("height", unit.height)
             ret.put("keyframe", unit.keyframe)
+            ret.put("hevc", unit.isHevc)
             ret.put("annexBBase64", Base64.encodeToString(unit.annexB, Base64.NO_WRAP))
         } else {
             ret.put("seq", KukuMediaProjectionService.latestH264Seq())
@@ -424,6 +432,13 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     fun setH264Bitrate(invoke: Invoke) {
         val bps = invoke.parseArgs(AgentBitrateArgs::class.java).bitrateBps
         KukuMediaProjectionService.setBitrate(bps)
+        invoke.resolve()
+    }
+
+    @Command
+    fun setStreamShape(invoke: Invoke) {
+        val args = invoke.parseArgs(AgentStreamShapeArgs::class.java)
+        KukuMediaProjectionService.setStreamShape(args.maxShortEdge, args.fps, args.hevc)
         invoke.resolve()
     }
 
