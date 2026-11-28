@@ -412,6 +412,7 @@ export class HardwareH264StreamDecoder {
   private errorCount = 0;
   private hevcErrorCount = 0;
   private hevcDisabled = false;
+  private hasDecodedAnyFrame = false;
   private disposed = false;
   private metaByTs = new Map<
     number,
@@ -504,6 +505,7 @@ export class HardwareH264StreamDecoder {
           const fseq = meta?.seq || Math.max(1, Math.round(vf.timestamp / 16667));
           const decodeMs = meta ? Math.max(0, Math.round(performance.now() - meta.fedAt)) : 4;
           const pktIsHevc = meta?.isHevc ?? isHevc;
+          this.hasDecodedAnyFrame = true;
           this.errorCount = 0;
           if (pktIsHevc) {
             this.hevcErrorCount = 0;
@@ -527,13 +529,19 @@ export class HardwareH264StreamDecoder {
           this.errorCount++;
           this.closeDecoder();
           this.waitingForKey = true;
-          if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
-            this.hardwareAcceleration = "no-preference";
-          } else if (!this.useAnnexBFallback && this.errorCount === 4) {
-            this.useAnnexBFallback = true;
-          } else if (this.errorCount >= 10) {
-            this.onFatalFallback();
-            return;
+          if (!this.hasDecodedAnyFrame) {
+            if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
+              this.hardwareAcceleration = "no-preference";
+            } else if (!this.useAnnexBFallback && this.errorCount === 4) {
+              this.useAnnexBFallback = true;
+            } else if (this.errorCount >= 10) {
+              this.onFatalFallback();
+              return;
+            }
+          } else if (this.errorCount > 6) {
+            // Once hardware H.264 has decoded frames on this device, NEVER downgrade mid-session
+            // to software RGB565 on poor networks — hold the last crisp frame and wait for next IDR!
+            this.errorCount = 6;
           }
           this.requestKeyframeThrottled();
         },
@@ -604,13 +612,17 @@ export class HardwareH264StreamDecoder {
       }
       this.errorCount++;
       this.waitingForKey = true;
-      if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
-        this.hardwareAcceleration = "no-preference";
-      } else if (!this.useAnnexBFallback && this.errorCount === 4) {
-        this.useAnnexBFallback = true;
-      } else if (this.errorCount >= 10) {
-        this.onFatalFallback();
-        return false;
+      if (!this.hasDecodedAnyFrame) {
+        if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
+          this.hardwareAcceleration = "no-preference";
+        } else if (!this.useAnnexBFallback && this.errorCount === 4) {
+          this.useAnnexBFallback = true;
+        } else if (this.errorCount >= 10) {
+          this.onFatalFallback();
+          return false;
+        }
+      } else if (this.errorCount > 6) {
+        this.errorCount = 6;
       }
       this.requestKeyframeThrottled();
       return false;
@@ -763,13 +775,17 @@ export class HardwareH264StreamDecoder {
       this.errorCount++;
       this.closeDecoder();
       this.waitingForKey = true;
-      if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
-        this.hardwareAcceleration = "no-preference";
-      } else if (!this.useAnnexBFallback && this.errorCount === 4) {
-        this.useAnnexBFallback = true;
-      } else if (this.errorCount >= 10) {
-        this.onFatalFallback();
-        return true;
+      if (!this.hasDecodedAnyFrame) {
+        if (this.hardwareAcceleration === "prefer-hardware" && this.errorCount === 2) {
+          this.hardwareAcceleration = "no-preference";
+        } else if (!this.useAnnexBFallback && this.errorCount === 4) {
+          this.useAnnexBFallback = true;
+        } else if (this.errorCount >= 10) {
+          this.onFatalFallback();
+          return true;
+        }
+      } else if (this.errorCount > 6) {
+        this.errorCount = 6;
       }
       this.requestKeyframeThrottled();
     }

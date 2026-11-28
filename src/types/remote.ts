@@ -363,11 +363,31 @@ export interface KeymapProfile {
   bindings: KeyBindingEntry[];
 }
 
+export interface ActiveControllerSessionView {
+  session_id: string;
+  client_name: string;
+  client_platform: string;
+  peer_addr: string;
+  is_relay: boolean;
+  connected_at_ms: number;
+  last_activity_kind: string;
+  last_activity_detail?: string | null;
+  last_activity_at_ms: number;
+}
+
 export interface AgentHostStatusView {
   supported: boolean;
+  host_id?: string;
+  host_name?: string;
   listening: boolean;
   shield_paused: boolean;
   krp_port: number;
+  hosting_remembered?: boolean;
+  remember_hosting_state?: boolean;
+  launch_at_login?: boolean;
+  close_to_tray?: boolean;
+  silent_autostart?: boolean;
+  active_controllers?: ActiveControllerSessionView[];
   requires_pin?: boolean;
   has_static_pin?: boolean;
   dynamic_token_enabled?: boolean;

@@ -11,7 +11,7 @@ name = "kuku_remote_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
-default = ["flavor-agent"]
+default = ["flavor-full"]
 role-controller = []
 role-agent = []
 # 1. App-Store Controller flavor (`com.kukuvm.remote`, 0 sensitive permissions)

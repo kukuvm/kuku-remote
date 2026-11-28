@@ -130,10 +130,12 @@ interface RemoteStageViewProps {
   onPullClipboard: () => void;
   onBackToDevices: () => void;
   onOpenAuthModal: () => void;
+  stageBackHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
 }
 
 const GUIDE_SEEN_KEY = "kuku-remote-guide-v2-seen";
 const MOUSE_BTN_POS_KEY = "kuku.remote.mouseBtnPos.v1";
+const SHOW_HUD_STATS_KEY = "kuku.remote.showHudStats.v1";
 
 interface MouseBtnCoord {
   xPct: number;
@@ -386,6 +388,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onPushClipboard,
     onPullClipboard,
     onBackToDevices,
+    stageBackHandlerRef,
   } = props;
 
   const [toolbarCollapsed, setToolbarCollapsed] = useState(false);
@@ -403,6 +406,63 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [toolbarAutoHidden, setToolbarAutoHidden] = useState(false);
   const [edgeShortcutsVisible, setEdgeShortcutsVisible] = useState(true);
   const [gestureGuideOpen, setGestureGuideOpen] = useState(false);
+  const [signalPopupOpen, setSignalPopupOpen] = useState(false);
+  const [lagPopupOpen, setLagPopupOpen] = useState(false);
+  const [showHudStats, setShowHudStats] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.localStorage.getItem(SHOW_HUD_STATS_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  const handleToggleShowHudStats = () => {
+    setShowHudStats((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(SHOW_HUD_STATS_KEY, next ? "1" : "0");
+      } catch {
+        // ignore storage quota
+      }
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (!stageBackHandlerRef) return;
+    stageBackHandlerRef.current = () => {
+      if (signalPopupOpen || lagPopupOpen) {
+        setSignalPopupOpen(false);
+        setLagPopupOpen(false);
+        return true;
+      }
+      if (gestureGuideOpen) {
+        setGestureGuideOpen(false);
+        return true;
+      }
+      if (mobileActionsOpen) {
+        setMobileActionsOpen(false);
+        return true;
+      }
+      if (mobileKeyboardOpen) {
+        setMobileKeyboardOpen(false);
+        setKeyboardObstaclePx(0);
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      stageBackHandlerRef.current = null;
+    };
+  }, [
+    stageBackHandlerRef,
+    signalPopupOpen,
+    lagPopupOpen,
+    gestureGuideOpen,
+    mobileActionsOpen,
+    mobileKeyboardOpen,
+  ]);
   const [isNativeLandscape, setIsNativeLandscape] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth > window.innerHeight : false
   );
@@ -683,7 +743,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   <option value="25">25 Mbps</option>
                 </select>
               )}
-              {hasFirstFrame && activeHost?.connected && (
+              {showHudStats && hasFirstFrame && activeHost?.connected && (
                 <span
                   className="kr-status-pill"
                   title={
@@ -739,22 +799,40 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     {t("hosts.stopTarget")}
                   </button>
                 )}
-              <span className={`kr-status-pill ${isTargetRunning ? "online" : "offline"}`}>
-                {streamStats.fps > 0
-                  ? t("stage.fpsBadge", {
-                      fps: streamStats.fps,
-                      w: streamStats.w || activeTarget.resolution[0],
-                      h: streamStats.h || activeTarget.resolution[1],
-                    })
-                  : hasFirstFrame && activeHost?.connected
-                  ? t("stage.idleReadyBadge", {
-                      w: streamStats.w || activeTarget.resolution[0],
-                      h: streamStats.h || activeTarget.resolution[1],
-                    })
-                  : isTargetRunning
-                  ? t("hosts.onlineLabel")
-                  : t("hosts.nodeOffline")}
-              </span>
+              <button
+                type="button"
+                className="kr-btn"
+                title={t("kuku.showHudStatsTitle")}
+                style={{
+                  height: 26,
+                  minHeight: 26,
+                  fontSize: 11.5,
+                  padding: "0 8px",
+                  borderColor: showHudStats ? "rgba(56, 189, 248, 0.45)" : undefined,
+                  color: showHudStats ? "#38bdf8" : undefined,
+                }}
+                onClick={handleToggleShowHudStats}
+              >
+                {showHudStats ? "FPS: ON" : "FPS"}
+              </button>
+              {showHudStats && (
+                <span className={`kr-status-pill ${isTargetRunning ? "online" : "offline"}`}>
+                  {streamStats.fps > 0
+                    ? t("stage.fpsBadge", {
+                        fps: streamStats.fps,
+                        w: streamStats.w || activeTarget.resolution[0],
+                        h: streamStats.h || activeTarget.resolution[1],
+                      })
+                    : hasFirstFrame && activeHost?.connected
+                    ? t("stage.idleReadyBadge", {
+                        w: streamStats.w || activeTarget.resolution[0],
+                        h: streamStats.h || activeTarget.resolution[1],
+                      })
+                    : isTargetRunning
+                    ? t("hosts.onlineLabel")
+                    : t("hosts.nodeOffline")}
+                </span>
+              )}
             </div>
           )}
         </div>
@@ -816,72 +894,370 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   if (isDesktopTarget) e.preventDefault();
                 }}
               >
-                {/* Mobile Minimal Translucent Top HUD (Back Keep-Alive + Zoom Reset + View-Only Badge) */}
-                <div className="kr-kuku-top-hud">
-                  <button
-                    type="button"
-                    className="kr-kuku-hud-pill kr-kuku-floating-ctl"
-                    onClick={onBackToDevices}
-                  >
-                    <span style={{ fontSize: 13, lineHeight: 1 }}>‹</span>
-                    <span
-                      style={{
-                        maxWidth: 118,
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {activeHost.host_name}
-                    </span>
-                    <span
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 999,
-                        background: activeHost.connected ? "#22d3ee" : "#f59e0b",
-                      }}
-                    />
-                    {streamStats.fps > 0 && (
-                      <span style={{ color: "#67e8f9", fontVariantNumeric: "tabular-nums" }}>
-                        {streamStats.fps}fps
-                        {liveSpeedKbps > 0
-                          ? ` · ${
-                              liveSpeedKbps >= 1024
-                                ? `${(liveSpeedKbps / 1024).toFixed(1)}M`
-                                : `${Math.max(1, Math.round(liveSpeedKbps / 8))}KB/s`
-                            }`
-                          : ""}
-                      </span>
-                    )}
-                  </button>
+                {/* Mobile Minimal Translucent Top HUD: Row 1 = Back Pill ONLY; Row 2 (shifted down) = Signal Button + Conditional Lag Warning Button */}
+                {(() => {
+                  const effRtt = liveRttMs > 0 ? Math.round(liveRttMs) : activeHost.rtt_ms || 0;
+                  const isNetworkLagging = Boolean(
+                    activeHost.connected &&
+                      hasFirstFrame &&
+                      (streamStale ||
+                        effRtt >= 180 ||
+                        autoEquilibriumTier >= 3 ||
+                        pipelineDiag?.sessionState === "degraded")
+                  );
+                  const signalBars: 1 | 2 | 3 =
+                    !activeHost.connected || streamStale || effRtt >= 220 || autoEquilibriumTier >= 4
+                      ? 1
+                      : isNetworkLagging || effRtt >= 95 || autoEquilibriumTier >= 2
+                      ? 2
+                      : 3;
+                  const signalColor =
+                    signalBars === 1 ? "#ef4444" : signalBars === 2 ? "#f59e0b" : "#22c55e";
+                  const liveSpeedText =
+                    liveSpeedKbps <= 1
+                      ? t("kuku.netIdleZeroSpeed")
+                      : liveSpeedKbps >= 1024
+                      ? `${(liveSpeedKbps / 1000).toFixed(1)} Mbps`
+                      : `${Math.max(1, Math.round(liveSpeedKbps / 8))} KB/s`;
+                  const transportText = udpFastActive
+                    ? t("kuku.signalDualChannelUdp")
+                    : activeHost.transport_kind === "direct_p2p"
+                    ? t("stage.transportDirect")
+                    : t("kuku.signalDualChannelRelay");
 
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    {viewOnlyMode && (
-                      <button
-                        type="button"
-                        className="kr-kuku-hud-pill kr-kuku-floating-ctl"
-                        onClick={onToggleViewOnlyMode}
+                  return (
+                    <div className="kr-kuku-top-hud" style={{ alignItems: "flex-start" }}>
+                      <div
+                        style={{
+                          display: "flex",
+                          flexDirection: "column",
+                          alignItems: "flex-start",
+                          gap: 8,
+                          position: "relative",
+                          minWidth: 0,
+                        }}
                       >
-                        <span style={{ color: "#fbbf24" }}>{t("kuku.viewOnlyHud")}</span>
-                      </button>
-                    )}
-                    {isDesktopTarget &&
-                      (viewport.zoom > 1.02 ||
-                        Math.abs(viewport.panX) > 0.02 ||
-                        Math.abs(viewport.panY) > 0.02) &&
-                      onResetViewport && (
-                      <button
-                        type="button"
-                        className="kr-kuku-hud-pill kr-kuku-floating-ctl"
-                        onClick={onResetViewport}
-                      >
-                        <span>{Math.round(viewport.zoom * 100)}%</span>
-                        <span style={{ color: "#22d3ee" }}>↺</span>
-                      </button>
-                    )}
-                  </div>
-                </div>
+                        {/* Row 1: Dedicated Back Pill (never squeezed by signal or lag icons) */}
+                        <button
+                          type="button"
+                          className="kr-kuku-hud-pill kr-kuku-floating-ctl"
+                          style={{ flexShrink: 0 }}
+                          onClick={onBackToDevices}
+                        >
+                          <span style={{ fontSize: 13, lineHeight: 1 }}>‹</span>
+                          <span
+                            style={{
+                              maxWidth: 126,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {activeHost.host_name}
+                          </span>
+                          {showHudStats && (
+                            <>
+                              <span
+                                style={{
+                                  width: 5,
+                                  height: 5,
+                                  borderRadius: 999,
+                                  background: signalColor,
+                                }}
+                              />
+                              <span style={{ color: "#67e8f9", fontVariantNumeric: "tabular-nums" }}>
+                                {streamStats.fps}fps
+                                {liveSpeedKbps > 0
+                                  ? ` · ${
+                                      liveSpeedKbps >= 1024
+                                        ? `${(liveSpeedKbps / 1024).toFixed(1)}M`
+                                        : `${Math.max(1, Math.round(liveSpeedKbps / 8))}KB/s`
+                                    }`
+                                  : ""}
+                                {effRtt > 0 ? ` · ${effRtt}ms` : ""}
+                              </span>
+                            </>
+                          )}
+                        </button>
+
+                        {/* Row 2 (shifted down below Back): Signal Button (click -> RTT & FPS) + Lag Button (shown ONLY when lagging; click -> Lag Notice) */}
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <button
+                            type="button"
+                            aria-label="Network Signal"
+                            className="kr-kuku-floating-ctl"
+                            onClick={() => {
+                              setLagPopupOpen(false);
+                              setSignalPopupOpen((v) => !v);
+                            }}
+                            style={{
+                              pointerEvents: "auto",
+                              width: 28,
+                              height: 28,
+                              padding: 0,
+                              borderRadius: 7,
+                              border: signalPopupOpen
+                                ? "1px solid rgba(103, 232, 249, 0.55)"
+                                : "1px solid rgba(255, 255, 255, 0.14)",
+                              background: "rgba(24, 26, 34, 0.8)",
+                              backdropFilter: "blur(10px)",
+                              WebkitBackdropFilter: "blur(10px)",
+                              display: "inline-flex",
+                              alignItems: "flex-end",
+                              justifyContent: "center",
+                              gap: 2.5,
+                              paddingBottom: 6,
+                              cursor: "pointer",
+                              flexShrink: 0,
+                            }}
+                          >
+                            <span
+                              style={{
+                                width: 3.5,
+                                height: 6,
+                                borderRadius: 1.5,
+                                background: signalBars >= 1 ? signalColor : "rgba(255,255,255,0.22)",
+                              }}
+                            />
+                            <span
+                              style={{
+                                width: 3.5,
+                                height: 10,
+                                borderRadius: 1.5,
+                                background: signalBars >= 2 ? signalColor : "rgba(255,255,255,0.22)",
+                              }}
+                            />
+                            <span
+                              style={{
+                                width: 3.5,
+                                height: 14,
+                                borderRadius: 1.5,
+                                background: signalBars >= 3 ? signalColor : "rgba(255,255,255,0.22)",
+                              }}
+                            />
+                          </button>
+
+                          {isNetworkLagging && (
+                            <button
+                              type="button"
+                              aria-label="Network Latency Notice"
+                              className="kr-kuku-floating-ctl"
+                              onClick={() => {
+                                setSignalPopupOpen(false);
+                                setLagPopupOpen((v) => !v);
+                              }}
+                              style={{
+                                pointerEvents: "auto",
+                                width: 28,
+                                height: 28,
+                                padding: 0,
+                                borderRadius: 999,
+                                border: "1.5px solid rgba(255, 255, 255, 0.28)",
+                                background: "linear-gradient(135deg, #f59e0b 0%, #ea580c 100%)",
+                                boxShadow: "0 4px 12px rgba(234, 88, 12, 0.42)",
+                                display: "inline-flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                position: "relative",
+                                cursor: "pointer",
+                                flexShrink: 0,
+                              }}
+                            >
+                              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#ffffff" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                                <circle cx="12" cy="12" r="9" />
+                                <line x1="3.6" y1="9" x2="20.4" y2="9" />
+                                <line x1="3.6" y1="15" x2="20.4" y2="15" />
+                                <path d="M11.5 3a15 15 0 0 0 0 18" />
+                                <path d="M12.5 3a15 15 0 0 1 0 18" />
+                              </svg>
+                              <span
+                                style={{
+                                  position: "absolute",
+                                  right: -3,
+                                  bottom: -3,
+                                  width: 13,
+                                  height: 13,
+                                  borderRadius: 999,
+                                  background: "#ea580c",
+                                  border: "1.5px solid #ffffff",
+                                  color: "#ffffff",
+                                  fontSize: 9,
+                                  fontWeight: 800,
+                                  lineHeight: "10px",
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  justifyContent: "center",
+                                }}
+                              >
+                                !
+                              </span>
+                            </button>
+                          )}
+                        </div>
+
+                        {/* Popover A: Signal Button Details (Live Latency RTT + FPS + Speed + Dual-Channel Info) */}
+                        {signalPopupOpen && (
+                          <div
+                            className="kr-kuku-floating-ctl"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            style={{
+                              pointerEvents: "auto",
+                              position: "absolute",
+                              top: 68,
+                              left: 0,
+                              width: 248,
+                              maxWidth: "calc(100vw - 40px)",
+                              padding: "13px 15px 11px",
+                              borderRadius: 14,
+                              background: "rgba(28, 30, 40, 0.95)",
+                              backdropFilter: "blur(16px)",
+                              WebkitBackdropFilter: "blur(16px)",
+                              border: "1px solid rgba(255, 255, 255, 0.14)",
+                              boxShadow: "0 16px 38px rgba(0, 0, 0, 0.62)",
+                              color: "#f4f4f5",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 8,
+                              zIndex: 32,
+                            }}
+                          >
+                            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                              <span style={{ fontSize: 13, fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                <span style={{ width: 8, height: 8, borderRadius: 999, background: signalColor }} />
+                                {t("kuku.signalPopupTitle")}
+                              </span>
+                              <span style={{ fontSize: 11.5, color: "rgba(161, 161, 170, 0.9)", fontVariantNumeric: "tabular-nums" }}>
+                                {frameW}×{frameH}
+                              </span>
+                            </div>
+                            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 7, fontVariantNumeric: "tabular-nums" }}>
+                              <div style={{ padding: "6px 8px", borderRadius: 9, background: "rgba(255,255,255,0.06)" }}>
+                                <div style={{ fontSize: 10.5, color: "rgba(161, 161, 170, 0.9)" }}>
+                                  {t("kuku.signalLatencyLabel")}
+                                </div>
+                                <div style={{ fontSize: 14, fontWeight: 700, color: signalColor, marginTop: 2 }}>
+                                  {effRtt > 0 ? `${effRtt} ms` : "< 1 ms"}
+                                </div>
+                              </div>
+                              <div style={{ padding: "6px 8px", borderRadius: 9, background: "rgba(255,255,255,0.06)" }}>
+                                <div style={{ fontSize: 10.5, color: "rgba(161, 161, 170, 0.9)" }}>
+                                  {t("kuku.signalFpsLabel")}
+                                </div>
+                                <div style={{ fontSize: 14, fontWeight: 700, color: "#67e8f9", marginTop: 2 }}>
+                                  {streamStats.fps > 0 ? `${streamStats.fps} FPS` : "0 FPS"}
+                                </div>
+                              </div>
+                            </div>
+                            <div style={{ fontSize: 11.5, color: "rgba(212, 212, 216, 0.9)", display: "flex", justifyContent: "space-between", fontVariantNumeric: "tabular-nums" }}>
+                              <span>{t("kuku.signalSpeedLabel")}</span>
+                              <strong>{liveSpeedText}</strong>
+                            </div>
+                            <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between" }}>
+                              <span>{t("kuku.signalChannelLabel")}</span>
+                              <span>{transportText}</span>
+                            </div>
+                            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 2 }}>
+                              <button
+                                type="button"
+                                onClick={() => setSignalPopupOpen(false)}
+                                style={{
+                                  height: 30,
+                                  padding: "0 20px",
+                                  borderRadius: 999,
+                                  border: "none",
+                                  background: "rgba(255, 255, 255, 0.16)",
+                                  color: "#ffffff",
+                                  fontSize: 12.5,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                {t("kuku.gotItBtn")}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Popover B: Network Lag Button Notice (Only when lagging & clicked) */}
+                        {lagPopupOpen && isNetworkLagging && (
+                          <div
+                            className="kr-kuku-floating-ctl"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            style={{
+                              pointerEvents: "auto",
+                              position: "absolute",
+                              top: 68,
+                              left: 0,
+                              width: 268,
+                              maxWidth: "calc(100vw - 40px)",
+                              padding: "14px 16px 12px",
+                              borderRadius: 14,
+                              background: "rgba(34, 36, 46, 0.95)",
+                              backdropFilter: "blur(16px)",
+                              WebkitBackdropFilter: "blur(16px)",
+                              border: "1px solid rgba(255, 255, 255, 0.12)",
+                              boxShadow: "0 16px 38px rgba(0, 0, 0, 0.62)",
+                              color: "#f4f4f5",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 10,
+                              zIndex: 32,
+                            }}
+                          >
+                            <div style={{ fontSize: 13.5, fontWeight: 500, lineHeight: 1.52 }}>
+                              {t("kuku.netHighLatencyTip")}
+                            </div>
+                            <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                              <button
+                                type="button"
+                                onClick={() => setLagPopupOpen(false)}
+                                style={{
+                                  height: 32,
+                                  padding: "0 24px",
+                                  borderRadius: 999,
+                                  border: "none",
+                                  background: "rgba(255, 255, 255, 0.16)",
+                                  color: "#ffffff",
+                                  fontSize: 13,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                {t("kuku.gotItBtn")}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        {viewOnlyMode && (
+                          <button
+                            type="button"
+                            className="kr-kuku-hud-pill kr-kuku-floating-ctl"
+                            onClick={onToggleViewOnlyMode}
+                          >
+                            <span style={{ color: "#fbbf24" }}>{t("kuku.viewOnlyHud")}</span>
+                          </button>
+                        )}
+                        {isDesktopTarget &&
+                          (viewport.zoom > 1.02 ||
+                            Math.abs(viewport.panX) > 0.02 ||
+                            Math.abs(viewport.panY) > 0.02) &&
+                          onResetViewport && (
+                            <button
+                              type="button"
+                              className="kr-kuku-hud-pill kr-kuku-floating-ctl"
+                              onClick={onResetViewport}
+                            >
+                              <span>{Math.round(viewport.zoom * 100)}%</span>
+                              <span style={{ color: "#22d3ee" }}>↺</span>
+                            </button>
+                          )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Landscape Left-Edge Hold Trigger Pills (`右键模式` / `Shift` / `⌘/Ctrl`, 界面样式 13) */}
                 {isDesktopTarget &&
@@ -1691,6 +2067,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 onToggleShowMicInQuickBar={() => setShowMicInQuickBar((v) => !v)}
                 autoHideToolbar={autoHideToolbar}
                 onToggleAutoHideToolbar={() => setAutoHideToolbar((v) => !v)}
+                showHudStats={showHudStats}
+                onToggleShowHudStats={handleToggleShowHudStats}
                 edgeShortcutsVisible={edgeShortcutsVisible}
                 onToggleEdgeShortcuts={() => setEdgeShortcutsVisible((v) => !v)}
                 forceSafeRelay={forceSafeRelay}

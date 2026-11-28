@@ -63,7 +63,6 @@ interface DeviceDashboardProps {
   ) => void;
   onRefreshHostTargets: (hostId: string) => void;
   onDisconnectHost: (hostId: string) => void;
-  onRemoteSignOutDesktop: (deviceId: string, lanAddrs: string[], displayName: string) => void;
 }
 
 function isDesktopHostNode(
@@ -159,11 +158,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onControlTarget,
     onRefreshHostTargets,
     onDisconnectHost,
-    onRemoteSignOutDesktop,
   } = props;
 
+  const selfDeviceId =
+    agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || "";
   const q = searchQuery.trim().toLowerCase();
-  const liveHosts = hosts.filter((h) => h.connected);
+  const liveHosts = hosts.filter(
+    (h) => h.connected && (!selfDeviceId || h.host_id !== selfDeviceId)
+  );
   const connectedIds = new Set(liveHosts.map((h) => h.host_id));
   const cloudNodeIds = new Set(
     cloudNodes.map((n) => n.device_id)
@@ -198,6 +200,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
       .filter(
         (n) =>
           !connectedIds.has(n.device_id) &&
+          (!selfDeviceId || n.device_id !== selfDeviceId) &&
           n.device_id !== account?.device_id &&
           (n.krp_port > 0 ||
             isDesktopHostNode(n.targets, n.node_kind) ||
@@ -215,9 +218,14 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const phoneHostEntries = allHostEntries.filter((e) => e.bucket === "phone");
 
   const unconnectedDiscovered = discovered.filter(
-    (p) => !connectedIds.has(p.beacon.host_id) && !cloudNodeIds.has(p.beacon.host_id)
+    (p) =>
+      (!selfDeviceId || p.beacon.host_id !== selfDeviceId) &&
+      !connectedIds.has(p.beacon.host_id) &&
+      !cloudNodeIds.has(p.beacon.host_id)
   );
-  const unconnectedBookmarks = bookmarks.filter((bm) => !connectedIds.has(bm.host_id));
+  const unconnectedBookmarks = bookmarks.filter(
+    (bm) => (!selfDeviceId || bm.host_id !== selfDeviceId) && !connectedIds.has(bm.host_id)
+  );
 
   const totalVms = vmHostEntries.reduce(
     (acc, e) => acc + (e.kind === "connected" ? e.host.targets.length : e.node.targets.length),
@@ -751,26 +759,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             >
                               {t("hosts.disconnectBtn")}
                             </button>
-                            {isMobile && account?.signed_in && (
-                              <button
-                                type="button"
-                                className="kr-btn danger kr-show-mobile"
-                                style={{ height: 26, minHeight: 26, padding: "0 7px", fontSize: 11, whiteSpace: "nowrap" }}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  const meshMatch = cloudNodes.find(
-                                    (cn) => cn.device_id === entry.host.host_id
-                                  );
-                                  onRemoteSignOutDesktop(
-                                    entry.host.host_id,
-                                    meshMatch?.lan_addrs ?? [entry.host.addr],
-                                    entry.host.host_name
-                                  );
-                                }}
-                              >
-                                {t("kuku.signOutDesktopShortBtn")}
-                              </button>
-                            )}
                           </div>
                         </div>
                         <div className="kr-show-mobile" style={{ fontSize: 11.5, color: "var(--text-secondary)", alignItems: "center", justifyContent: "space-between" }}>
@@ -845,19 +833,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
                             {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
                           </span>
-                          {isMobile && account?.signed_in && (
-                            <button
-                              type="button"
-                              className="kr-btn danger kr-show-mobile"
-                              style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11 }}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                onRemoteSignOutDesktop(n.device_id, n.lan_addrs, n.display_name);
-                              }}
-                            >
-                              {t("kuku.signOutDesktopBtn")}
-                            </button>
-                          )}
                           {canStreamDesktop && (
                             <span className="kr-show-mobile" style={{ fontSize: 14, color: "var(--text-muted)" }}>
                               ›

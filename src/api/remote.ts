@@ -755,14 +755,46 @@ export const remoteApi = {
     return invoke<AgentHostStatusView>("get_agent_host_status");
   },
 
+  setLocalDeviceName(deviceName: string | null): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("set_local_device_name", {
+      deviceName: deviceName && deviceName.trim() ? deviceName.trim() : null,
+    });
+  },
+
   stopAllAgentSessions(reason?: string): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("stop_all_agent_sessions", {
       reason: reason ?? null,
     });
   },
 
+  disconnectActiveAgentSessions(reason?: string): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("disconnect_active_agent_sessions", {
+      reason: reason ?? null,
+    });
+  },
+
   resumeAgentHosting(): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("resume_agent_hosting");
+  },
+
+  setAgentHostPreferences(opts: {
+    rememberHostingState?: boolean;
+    launchAtLogin?: boolean;
+    closeToTray?: boolean;
+    silentAutostart?: boolean;
+  }): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("set_agent_host_preferences", {
+      rememberHostingState: opts.rememberHostingState ?? null,
+      launchAtLogin: opts.launchAtLogin ?? null,
+      closeToTray: opts.closeToTray ?? null,
+      silentAutostart: opts.silentAutostart ?? null,
+    });
+  },
+
+  showMainAppWindow(section?: string | null): Promise<void> {
+    return invoke<void>("show_main_app_window", {
+      section: section ?? null,
+    });
   },
 
   setAgentSecurityPin(pin: string | null): Promise<AgentHostStatusView> {

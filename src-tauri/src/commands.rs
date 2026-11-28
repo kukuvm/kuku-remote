@@ -129,7 +129,7 @@ pub async fn sign_in_pioneer_account(
         }
 
         let cli = CloudClient::new(url);
-        let device_name = format!("KuKu Remote ({})", current_os_label());
+        let device_name = crate::resolve_local_device_name(&state.data_dir);
         let pk_hex = state.device_pubkey_hex.clone();
         let res = if clean_mode == "register" {
             cli.register(&CloudRegisterRequest {
@@ -210,7 +210,7 @@ pub async fn sign_in_pioneer_account(
 
         let reg = MeshDeviceRegistration {
             device_id: state.device_id.clone(),
-            display_name: crate::detect_local_device_name(),
+            display_name: crate::resolve_local_device_name(&state.data_dir),
             os_platform: current_os_label().to_owned(),
             node_kind,
             apk_flavor: Some(active_apk_flavor()),
@@ -369,7 +369,7 @@ pub(crate) fn activate_logged_in_session(
         if !res.access_token.is_empty() {
             let reg = MeshDeviceRegistration {
                 device_id: state.device_id.clone(),
-                display_name: crate::detect_local_device_name(),
+                display_name: crate::resolve_local_device_name(&state.data_dir),
                 os_platform: current_os_label().to_owned(),
                 node_kind,
                 apk_flavor: Some(active_apk_flavor()),
@@ -542,10 +542,15 @@ pub async fn remote_sign_out_desktop_device(
     lan_addrs: Option<Vec<String>>,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
-    let caller_os = current_os_label();
-    if !matches!(caller_os, "android" | "ios") {
-        return Err("仅手机端可在设备列表中退出电脑端账号，电脑端不能退出任何账号".into());
+    if target_device_id.trim() == state.device_id {
+        return Err("本机请直接使用账号卡片中的退出按钮".into());
     }
+    let caller_os = current_os_label();
+    let cloud_caller_os = if matches!(caller_os, "android" | "ios") {
+        caller_os
+    } else {
+        "android"
+    };
     let mut succeeded = false;
     let mut last_err = String::new();
 
@@ -615,7 +620,7 @@ pub async fn remote_sign_out_desktop_device(
     // 3. Revoke on KuKu Cloud & push `RemoteAccountSignOut` over `/v1/signal`
     if let (Some(url), Some(tok)) = (acc_url, acc_tok) {
         match CloudClient::new(&url)
-            .sign_out_remote_device(&tok, caller_os, &target_device_id)
+            .sign_out_remote_device(&tok, cloud_caller_os, &target_device_id)
             .await
         {
             Ok(()) => succeeded = true,
@@ -738,6 +743,8 @@ pub async fn refresh_cloud_session(
         *g = view.clone();
     }
     save_account(&state.data_dir, &view);
+    try_auto_restore_agent_hosting(&state);
+    sync_cloud_mesh_registration_inner(&state);
     Ok(view)
 }
 
@@ -787,6 +794,9 @@ pub async fn connect_cloud_relay_node(
     preferred_official_node_id: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<ConnectedHostView, String> {
+    if target_device_id.trim() == state.device_id {
+        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
     let (url_opt, token_opt, uid_opt) = state
         .account
         .read()
@@ -941,6 +951,10 @@ pub async fn connect_self_hosted_room_node(
         security_pin.filter(|s| !s.trim().is_empty()),
     )
     .await?;
+    if client.host_id == state.device_id {
+        client.disconnect();
+        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
 
     let view = ConnectedHostView {
         host_id: client.host_id.clone(),
@@ -1127,6 +1141,11 @@ pub async fn connect_private_cloud_peer_id(
     if clean_code.is_empty() {
         return Err("请输入远端设备识别码".into());
     }
+    if clean_code == kuku_proto::derive_peer_code(&state.device_id)
+        || clean_code == state.device_id
+    {
+        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
     let cfg = state
         .standby_sh_config
         .read()
@@ -1224,6 +1243,7 @@ pub async fn connect_private_cloud_peer_id(
     let p2p_code = clean_code.clone();
     let p2p_scope = scope_uid.clone();
     let p2p_pin = pin_opt.clone();
+    let p2p_self_id = state.device_id.clone();
     let p2p_fut = async move {
         let peers = list_private_node_peers(&p2p_ws_url, p2p_tok.as_deref()).await?;
         let matched = peers
@@ -1236,7 +1256,7 @@ pub async fn connect_private_cloud_peer_id(
             None,
             None,
             Some(&p2p_scope),
-            "p2p-race",
+            &p2p_self_id,
             "KuKu-Remote-Client",
             current_os_label(),
             &matched,
@@ -1268,6 +1288,11 @@ pub async fn connect_private_cloud_peer_id(
         }
     };
 
+    if client.host_id == state.device_id {
+        client.disconnect();
+        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+
     let view = ConnectedHostView {
         host_id: client.host_id.clone(),
         host_name: client.host_name.clone(),
@@ -1296,6 +1321,9 @@ pub async fn smart_connect_mesh_node(
     force_reconnect: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<ConnectedHostView, String> {
+    if node.device_id.trim() == state.device_id {
+        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
     let conn_lock = state.connect_lock_for(&node.device_id);
     let _conn_guard = conn_lock.lock().await;
     if force_reconnect.unwrap_or(false) {
@@ -1457,9 +1485,10 @@ pub async fn scan_lan_hosts(
                 })
         });
     let peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, timeout_ms.unwrap_or(600)).await;
-    // Strict same-account / same-private-key filter on LAN discovery; zero-auth hosts are never exposed.
+    // Never return this device itself, and enforce same-account / same-private-key filter on LAN discovery.
     Ok(peers
         .into_iter()
+        .filter(|p| p.beacon.host_id != state.device_id)
         .filter(|p| match (&my_hint, &p.beacon.account_id_hint) {
             (Some(mine), Some(peer_hint)) => mine == peer_hint,
             _ => p.beacon.requires_pin,
@@ -1543,6 +1572,10 @@ pub async fn connect_remote_host(
         uid_opt,
     )
     .await?;
+    if client.host_id == state.device_id {
+        client.disconnect();
+        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
 
     let view = ConnectedHostView {
         host_id: client.host_id.clone(),
@@ -2664,12 +2697,19 @@ pub fn get_agent_host_status(state: State<'_, RemoteAppState>) -> AgentHostStatu
     }
     #[cfg(not(feature = "role-agent"))]
     {
-        let _ = state;
         AgentHostStatusView {
             supported: false,
+            host_id: state.device_id.clone(),
+            host_name: crate::resolve_local_device_name(&state.data_dir),
             listening: false,
             shield_paused: true,
             krp_port: 0,
+            hosting_remembered: false,
+            remember_hosting_state: true,
+            launch_at_login: false,
+            close_to_tray: true,
+            silent_autostart: true,
+            active_controllers: Vec::new(),
             bound_account_user_id: None,
             blackout_enabled: false,
             emergency_revoked_count: 0,
@@ -2789,14 +2829,104 @@ pub fn resolve_incoming_control_approval(
     }
 }
 
-/// Immediately cuts off all active KRP host listeners, Cloud relay tunnels, and AMOLED blackout
-/// (`docs/08` anti-spy kill switch). If signed into KuKu Cloud, keeps the session online in
-/// controller-only mode (`targets = []`, `host_backend = None`) so remote hosting is revoked while
-/// outbound device browsing remains functional.
-#[tauri::command]
-pub fn stop_all_agent_sessions(
-    reason: Option<String>,
-    state: State<'_, RemoteAppState>,
+pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
+    let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
+    let (Some(url), Some(tok), Some(lease)) = (acc.cloud_url, acc.access_token, acc.lease) else {
+        return;
+    };
+    #[cfg(feature = "role-agent")]
+    state
+        .agent_backend
+        .set_bound_user_id(Some(lease.user_id.clone()));
+
+    #[cfg(all(
+        feature = "role-agent",
+        any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+    ))]
+    let (krp_port, lan_addrs, targets, host_backend): (
+        u16,
+        Vec<String>,
+        Vec<RemoteTargetSummary>,
+        Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
+    ) = if !state.agent_backend.is_shield_paused() && state.agent_backend.krp_port() > 0 {
+        (
+            state.agent_backend.krp_port(),
+            state.agent_backend.lan_addrs_if_listening(),
+            state.agent_backend.list_targets(),
+            Some(Arc::clone(&state.agent_backend) as Arc<dyn RemoteHostBackend>),
+        )
+    } else {
+        (0, Vec::new(), Vec::new(), None)
+    };
+    #[cfg(not(all(
+        feature = "role-agent",
+        any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+    )))]
+    let (krp_port, lan_addrs, targets, host_backend): (
+        u16,
+        Vec<String>,
+        Vec<RemoteTargetSummary>,
+        Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
+    ) = (0, Vec::new(), Vec::new(), None);
+
+    let reg = MeshDeviceRegistration {
+        device_id: state.device_id.clone(),
+        display_name: crate::detect_local_device_name(),
+        os_platform: current_os_label().to_owned(),
+        node_kind: current_node_kind(),
+        apk_flavor: Some(active_apk_flavor()),
+        public_key_hex: lease.public_key_hex.clone(),
+        krp_port,
+        lan_addrs,
+        wan_addrs: Vec::new(),
+        requires_pin: {
+            #[cfg(feature = "role-agent")]
+            {
+                state.agent_backend.requires_pin()
+            }
+            #[cfg(not(feature = "role-agent"))]
+            {
+                false
+            }
+        },
+        targets,
+    };
+    let handle = spawn_cloud_mesh_agent(url, tok, reg, lease.policy, host_backend);
+    if let Ok(mut ch) = state.cloud_handle.lock() {
+        if let Some(prev) = ch.take() {
+            prev.shutdown();
+        }
+        *ch = Some(handle);
+    }
+}
+
+/// Automatically restores local controlled hosting on startup / session refresh when the user had
+/// previously enabled hosting (`hosting_remembered && remember_hosting_state`) and OS permissions
+/// are granted.
+pub(crate) fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
+    #[cfg(all(
+        feature = "role-agent",
+        any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+    ))]
+    {
+        if !state.agent_backend.should_auto_restore_hosting() {
+            return;
+        }
+        if !state.agent_backend.is_shield_paused() && state.agent_backend.krp_port() > 0 {
+            return;
+        }
+        let _ = resume_agent_hosting_inner(state);
+    }
+    #[cfg(not(all(
+        feature = "role-agent",
+        any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+    )))]
+    let _ = state;
+}
+
+pub(crate) fn stop_all_agent_sessions_inner(
+    state: &RemoteAppState,
+    reason: &str,
 ) -> AgentHostStatusView {
     if let Ok(mut ch) = state.cloud_handle.lock() {
         if let Some(prev) = ch.take() {
@@ -2810,51 +2940,89 @@ pub fn stop_all_agent_sessions(
     }
     #[cfg(feature = "role-agent")]
     {
-        let why = reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("manual_emergency_stop");
-        state.agent_backend.emergency_stop(why);
-
-        // Re-register with KuKu Cloud in controller-only mode so other devices immediately see
-        // this host as no longer accepting remote control while this app can still control others.
-        let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
-        if let (Some(url), Some(tok), Some(lease)) = (acc.cloud_url, acc.access_token, acc.lease) {
-            let reg = MeshDeviceRegistration {
-                device_id: state.device_id.clone(),
-                display_name: crate::detect_local_device_name(),
-                os_platform: current_os_label().to_owned(),
-                node_kind: current_node_kind(),
-                apk_flavor: Some(active_apk_flavor()),
-                public_key_hex: lease.public_key_hex.clone(),
-                krp_port: 0,
-                lan_addrs: Vec::new(),
-                wan_addrs: Vec::new(),
-                requires_pin: state.agent_backend.requires_pin(),
-                targets: Vec::new(),
-            };
-            let handle = spawn_cloud_mesh_agent(url, tok, reg, lease.policy, None);
-            if let Ok(mut ch) = state.cloud_handle.lock() {
-                if let Some(prev) = ch.take() {
-                    prev.shutdown();
-                }
-                *ch = Some(handle);
-            }
-        }
+        state.agent_backend.mark_hosting_remembered(false);
+        state.agent_backend.emergency_stop(reason);
+        sync_cloud_mesh_registration_inner(state);
         return state.agent_backend.status_view();
     }
     #[cfg(not(feature = "role-agent"))]
     {
         let _ = reason;
-        get_agent_host_status(state)
+        AgentHostStatusView {
+            supported: false,
+            host_id: state.device_id.clone(),
+            host_name: crate::resolve_local_device_name(&state.data_dir),
+            listening: false,
+            shield_paused: true,
+            krp_port: 0,
+            hosting_remembered: false,
+            remember_hosting_state: true,
+            launch_at_login: false,
+            close_to_tray: true,
+            silent_autostart: true,
+            active_controllers: Vec::new(),
+            bound_account_user_id: None,
+            blackout_enabled: false,
+            emergency_revoked_count: 0,
+            requires_pin: false,
+            has_static_pin: false,
+            dynamic_token_enabled: false,
+            dynamic_token: None,
+            dynamic_token_expires_at_ms: 0,
+            manual_approval_enabled: false,
+            require_verify_for_same_account: false,
+            self_hosted_security_enforced: false,
+            pending_approval: None,
+            restricted_settings_likely: false,
+            screen_capture_granted: false,
+            input_control_granted: false,
+            last_disconnect_reason: None,
+            input_events_received: 0,
+            launched_packages: Vec::new(),
+        }
     }
 }
 
-/// Enables (or re-arms) the local Agent KRP listener and re-syncs Cloud / Private Cloud presence
-/// ONLY after verifying that all required OS permissions are granted.
-#[tauri::command]
-pub fn resume_agent_hosting(state: State<'_, RemoteAppState>) -> Result<AgentHostStatusView, String> {
+/// Disconnects all currently active remote controllers immediately (with a 10s anti-reconnect
+/// cooldown) while keeping standby hosting enabled if it was previously armed.
+pub(crate) fn disconnect_active_agent_sessions_inner(
+    state: &RemoteAppState,
+    reason: &str,
+) -> AgentHostStatusView {
+    if let Ok(mut ch) = state.cloud_handle.lock() {
+        if let Some(prev) = ch.take() {
+            prev.shutdown();
+        }
+    }
+    if let Ok(mut sh) = state.standby_sh_shutdown.lock() {
+        if let Some(prev) = sh.take() {
+            let _ = prev.send(true);
+        }
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        let was_listening = !state.agent_backend.is_shield_paused();
+        state.agent_backend.disconnect_active_controllers(reason);
+        if was_listening {
+            let _ = state
+                .agent_backend
+                .start_lan_listener(kuku_proto::DEFAULT_KRP_PORT);
+            reconfigure_private_cloud_standby(state);
+        }
+        sync_cloud_mesh_registration_inner(state);
+        state.agent_backend.notify_guard_ui_changed();
+        return state.agent_backend.status_view();
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = reason;
+        stop_all_agent_sessions_inner(state, "unsupported")
+    }
+}
+
+pub(crate) fn resume_agent_hosting_inner(
+    state: &RemoteAppState,
+) -> Result<AgentHostStatusView, String> {
     #[cfg(not(feature = "role-agent"))]
     {
         let _ = state;
@@ -2875,48 +3043,30 @@ pub fn resume_agent_hosting(state: State<'_, RemoteAppState>) -> Result<AgentHos
             .and_then(|g| g.clone())
             .or_else(|| load_standby_self_hosted(&state.data_dir))
             .is_some();
+        let has_account_uid = state
+            .account
+            .read()
+            .ok()
+            .and_then(|a| a.lease.as_ref().map(|l| l.user_id.clone()));
+        if let Some(uid) = has_account_uid {
+            state.agent_backend.set_bound_user_id(Some(uid));
+        }
         if state.agent_backend.bound_account_user_id().is_none()
             && !state.agent_backend.has_any_active_verification()
             && !has_standby_cfg
         {
             return Err("请先登录账号，或开启安全码 / 5分钟安全令牌 / 手动接收申请".into());
         }
-        let port = state
+        let _port = state
             .agent_backend
             .start_lan_listener(kuku_proto::DEFAULT_KRP_PORT);
-        reconfigure_private_cloud_standby(&state);
-        let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
-        if let (Some(url), Some(tok), Some(lease)) = (acc.cloud_url, acc.access_token, acc.lease) {
-            state
-                .agent_backend
-                .set_bound_user_id(Some(lease.user_id.clone()));
-            let reg = MeshDeviceRegistration {
-                device_id: state.device_id.clone(),
-                display_name: crate::detect_local_device_name(),
-                os_platform: current_os_label().to_owned(),
-                node_kind: current_node_kind(),
-                apk_flavor: Some(active_apk_flavor()),
-                public_key_hex: lease.public_key_hex.clone(),
-                krp_port: port,
-                lan_addrs: state.agent_backend.lan_addrs_if_listening(),
-                wan_addrs: Vec::new(),
-                requires_pin: state.agent_backend.requires_pin(),
-                targets: state.agent_backend.list_targets(),
-            };
-            let handle = spawn_cloud_mesh_agent(
-                url,
-                tok,
-                reg,
-                lease.policy,
-                Some(Arc::clone(&state.agent_backend) as Arc<dyn RemoteHostBackend>),
-            );
-            if let Ok(mut ch) = state.cloud_handle.lock() {
-                if let Some(prev) = ch.take() {
-                    prev.shutdown();
-                }
-                *ch = Some(handle);
-            }
+        if state.agent_backend.status_view().remember_hosting_state {
+            state.agent_backend.mark_hosting_remembered(true);
+        } else {
+            state.agent_backend.notify_guard_ui_changed();
         }
+        reconfigure_private_cloud_standby(state);
+        sync_cloud_mesh_registration_inner(state);
         Ok(state.agent_backend.status_view())
     }
     #[cfg(all(
@@ -2927,6 +3077,103 @@ pub fn resume_agent_hosting(state: State<'_, RemoteAppState>) -> Result<AgentHos
         let _ = state;
         Err("agent host role is only active on Android, iOS, macOS, and Windows devices".into())
     }
+}
+
+/// Immediately cuts off all active KRP host listeners, Cloud relay tunnels, and AMOLED blackout
+/// (`docs/08` anti-spy kill switch). If signed into KuKu Cloud, keeps the session online in
+/// controller-only mode (`targets = []`, `host_backend = None`) so remote hosting is revoked while
+/// outbound device browsing remains functional.
+#[tauri::command]
+pub fn stop_all_agent_sessions(
+    reason: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> AgentHostStatusView {
+    let why = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("manual_emergency_stop");
+    stop_all_agent_sessions_inner(&state, why)
+}
+
+#[tauri::command]
+pub fn disconnect_active_agent_sessions(
+    reason: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> AgentHostStatusView {
+    let why = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("host_user_disconnect_session");
+    disconnect_active_agent_sessions_inner(&state, why)
+}
+
+/// Enables (or re-arms) the local Agent KRP listener and re-syncs Cloud / Private Cloud presence
+/// ONLY after verifying that all required OS permissions are granted.
+#[tauri::command]
+pub fn resume_agent_hosting(state: State<'_, RemoteAppState>) -> Result<AgentHostStatusView, String> {
+    resume_agent_hosting_inner(&state)
+}
+
+#[tauri::command]
+pub fn set_local_device_name(
+    device_name: Option<String>,
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+) -> Result<AgentHostStatusView, String> {
+    let custom_clean = crate::sanitize_custom_device_name(device_name.as_deref());
+    let resolved = crate::persist_local_device_name(&state.data_dir, custom_clean.as_deref());
+    #[cfg(feature = "role-agent")]
+    {
+        state
+            .agent_backend
+            .set_host_name(resolved, custom_clean.is_some());
+    }
+    #[cfg(not(feature = "role-agent"))]
+    let _ = resolved;
+
+    reconfigure_private_cloud_standby(&state);
+    sync_cloud_mesh_registration_inner(&state);
+    #[cfg(not(mobile))]
+    crate::desktop_tray::refresh_desktop_tray_and_guard(&app);
+    #[cfg(mobile)]
+    let _ = app;
+    Ok(get_agent_host_status(state))
+}
+
+#[tauri::command]
+pub fn set_agent_host_preferences(
+    remember_hosting_state: Option<bool>,
+    launch_at_login: Option<bool>,
+    close_to_tray: Option<bool>,
+    silent_autostart: Option<bool>,
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+) -> Result<AgentHostStatusView, String> {
+    if let Some(autostart) = launch_at_login {
+        let _ = crate::autostart::set_autostart_enabled(autostart)?;
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.set_host_preferences(
+            remember_hosting_state,
+            close_to_tray,
+            silent_autostart,
+        );
+        crate::desktop_tray::refresh_desktop_tray_and_guard(&app);
+        return Ok(state.agent_backend.status_view());
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (remember_hosting_state, close_to_tray, silent_autostart, app);
+        Ok(get_agent_host_status(state))
+    }
+}
+
+#[tauri::command]
+pub fn show_main_app_window(section: Option<String>, app: AppHandle) {
+    crate::desktop_tray::show_main_window(&app, section.as_deref());
 }
 
 #[tauri::command]

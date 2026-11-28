@@ -110,10 +110,10 @@ static void kuku_vt_apply_bitrate(VTCompressionSessionRef session, uint32_t bps)
         VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, avgNum);
         CFRelease(avgNum);
     }
-    // 2.56x 1-second peak burst allowance (`32 / 100` bytes/sec, floor 64 KB/s) so IDR keyframes and
-    // cursor-triggered UI popups/menus never starve subsequent motion P-frames into high-QP blur.
-    int32_t burstBytes = (int32_t)(((uint64_t)bps * 32ULL) / 100ULL);
-    if (burstBytes < 65536) burstBytes = 65536;
+    // 3.6x 1-second peak burst allowance (`45 / 100` bytes/sec, floor 192 KB/s) so IDR keyframes and
+    // window/cursor motion never hit a hard rate cliff or blur trailing P-frames into high-QP blocks.
+    int32_t burstBytes = (int32_t)(((uint64_t)bps * 45ULL) / 100ULL);
+    if (burstBytes < 196608) burstBytes = 196608;
     double periodSecs = 1.0;
     CFNumberRef bytesNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &burstBytes);
     CFNumberRef secsNum = CFNumberCreate(NULL, kCFNumberFloat64Type, &periodSecs);
@@ -314,8 +314,8 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         _vtWidth = 0;
         _vtHeight = 0;
         _vtFps = 60;
-        _vtBitrateBps = 3200000;
-        _desiredBitrateBps = 3200000;
+        _vtBitrateBps = 4500000;
+        _desiredBitrateBps = 4500000;
         _vtFrameIndex = 0;
         _lastVtEncodeNs = 0;
         _preferH264 = YES;
@@ -393,9 +393,9 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
     uint32_t evenH = (h & ~1u);
     if (evenW < 16) evenW = 16;
     if (evenH < 16) evenH = 16;
-    if (fps < 10) fps = 10;
+    if (fps < 8) fps = 8;
     if (fps > 144) fps = 144;
-    if (bps < 100000) bps = 100000;
+    if (bps < 2000000) bps = 2000000;
     if (bps > 40000000) bps = 40000000;
 
     if (_vtSession && _vtWidth == evenW && _vtHeight == evenH && _vtIsHevc == preferHevc) {
@@ -490,7 +490,7 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, gopNum);
         CFRelease(gopNum);
     }
-    float spatialQuality = 0.76f;
+    float spatialQuality = 0.86f;
     CFNumberRef qualNum = CFNumberCreate(NULL, kCFNumberFloat32Type, &spatialQuality);
     if (qualNum) {
         VTSessionSetProperty(session, kVTCompressionPropertyKey_Quality, qualNum);
