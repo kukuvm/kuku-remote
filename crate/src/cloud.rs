@@ -2070,6 +2070,26 @@ pub async fn smart_connect_mesh_node(
         }
     }
 
+    let net_prof = crate::net_profile::active_network_profile();
+    let has_cloud_token = cloud.is_some()
+        && access_token.is_some_and(|s| !s.trim().is_empty());
+    let has_relay = preferred_self_hosted.is_some() || has_cloud_token;
+    if net_prof.force_relay_only && has_relay {
+        return connect_via_relay_paths(
+            cloud,
+            access_token,
+            self_user_id,
+            self_device_id,
+            self_device_name,
+            self_os,
+            &node.device_id,
+            security_pin,
+            preferred_self_hosted,
+            preferred_official_node_id,
+        )
+        .await;
+    }
+
     let my_local_addrs = crate::discovery::detect_local_lan_ips(0);
     let my_lan_prefixes: HashSet<[u8; 3]> = my_local_addrs
         .iter()
@@ -2081,13 +2101,27 @@ pub async fn smart_connect_mesh_node(
             std::net::IpAddr::V6(_) => None,
         })
         .collect();
-    let local_has_ipv6 = my_local_addrs.iter().any(|s| s.starts_with('['));
+    let local_has_ipv6 = net_prof.enable_ipv6_direct
+        && my_local_addrs.iter().any(|s| s.starts_with('['));
 
     let mut initial_direct: Vec<String> = Vec::new();
     for a in node.lan_addrs.iter().chain(node.wan_addrs.iter()) {
-        if !a.is_empty() && !a.ends_with(":0") && !initial_direct.contains(a) {
-            initial_direct.push(a.clone());
+        if a.is_empty() || a.ends_with(":0") || initial_direct.contains(a) {
+            continue;
         }
+        if let Ok(sa) = a.parse::<std::net::SocketAddr>() {
+            match sa.ip() {
+                std::net::IpAddr::V6(_) if !net_prof.enable_ipv6_direct => continue,
+                std::net::IpAddr::V4(v4)
+                    if crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                        && !net_prof.enable_cgnat_direct =>
+                {
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        initial_direct.push(a.clone());
     }
     // Order candidates: same-subnet LAN IPv4 -> Global/ULA IPv6 & CGNAT -> public WAN IPv4
     initial_direct.sort_by_key(|a| {
@@ -2121,21 +2155,20 @@ pub async fn smart_connect_mesh_node(
                 _ => false,
             })
     });
-    let has_routable_p2p_candidate = initial_direct.iter().any(|a| {
+    let has_ipv6_or_cgnat_candidate = initial_direct.iter().any(|a| {
         a.parse::<std::net::SocketAddr>()
             .ok()
             .is_some_and(|sa| match sa.ip() {
                 std::net::IpAddr::V6(v6) => local_has_ipv6 && crate::discovery::is_usable_direct_ipv6(v6),
-                std::net::IpAddr::V4(v4) => {
-                    crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
-                        || !crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
-                }
+                std::net::IpAddr::V4(v4) => crate::discovery::is_cgnat_or_sdwan_ipv4(v4),
             })
     });
-    let has_cloud_token = cloud.is_some()
-        && access_token.is_some_and(|s| !s.trim().is_empty());
-    let has_relay = preferred_self_hosted.is_some() || has_cloud_token;
-    let udp_punch_ok = crate::preflight::execute_udp_preflight().allows_wan_punch();
+    let udp_punch_ok = (net_prof.enable_udp_hole_punch || net_prof.enable_tcp_simul_open)
+        && crate::preflight::execute_udp_preflight().allows_wan_punch();
+    let lan_probe_timeout = Duration::from_millis(net_prof.lan_probe_timeout_ms as u64);
+    let wan_probe_timeout = Duration::from_millis(net_prof.wan_probe_timeout_ms as u64);
+    let stun_timeout_dur = Duration::from_millis(net_prof.stun_timeout_ms as u64);
+    let allow_ipv6_ctrl = net_prof.enable_ipv6_direct;
 
     let cloud_for_p2p = cloud.cloned();
     let tok_for_p2p = access_token.map(str::to_owned);
@@ -2166,9 +2199,9 @@ pub async fn smart_connect_mesh_node(
                     std::net::IpAddr::V6(_) => false,
                 });
             let probe_timeout = if is_private_v4 {
-                Duration::from_millis(550)
+                lan_probe_timeout
             } else {
-                Duration::from_millis(950)
+                wan_probe_timeout
             };
             set.spawn(async move {
                 tokio::time::timeout(
@@ -2210,7 +2243,7 @@ pub async fn smart_connect_mesh_node(
                     .unwrap_or(0);
                 let mut controller_addrs: Vec<String> = Vec::new();
                 if let Some(stun_addr) =
-                    crate::preflight::discover_stun_mapped_addr(0, Duration::from_millis(160)).await
+                    crate::preflight::discover_stun_mapped_addr(0, stun_timeout_dur).await
                 {
                     controller_addrs.push(stun_addr.to_string());
                     if ctrl_punch_port > 0 {
@@ -2222,9 +2255,11 @@ pub async fn smart_connect_mesh_node(
                     }
                 }
                 if ctrl_punch_port > 0 {
-                    for local_a in crate::discovery::detect_local_lan_ips(ctrl_punch_port) {
-                        if local_a.starts_with('[') && !controller_addrs.contains(&local_a) {
-                            controller_addrs.push(local_a);
+                    if allow_ipv6_ctrl {
+                        for local_a in crate::discovery::detect_local_lan_ips(ctrl_punch_port) {
+                            if local_a.starts_with('[') && !controller_addrs.contains(&local_a) {
+                                controller_addrs.push(local_a);
+                            }
                         }
                     }
                     if let Some(ip_str) = c.cached_whoami_nonblocking() {
@@ -2321,16 +2356,20 @@ pub async fn smart_connect_mesh_node(
         return direct_p2p_fut.await;
     }
 
-    // Give Direct P2P (LAN, native Global IPv6, Tailscale/CGNAT, or STUN NAT punch) a bounded
-    // head-start before launching Relay so direct links win cleanly without Relay stealing the race.
-    // Note: `select!` below exits in 0ms as soon as P2P succeeds OR fails early!
+    // Dynamic head-start driven by `DynamicNetworkProfile`:
+    // - Same-subnet LAN (`120ms` default) & Global IPv6 / Tailscale CGNAT (`140ms` default) get a short
+    //   head-start so Direct P2P wins without Relay stealing the race.
+    // - Pure IPv4 WAN (`wan_ipv4_head_start_ms = 0` default) races Direct P2P + STUN Punch + Relay
+    //   concurrently at `t=0ms` with `relay_p2p_tiebreak_ms` (`120ms` default) so Symmetric-NAT WAN
+    //   connects 380ms faster while Cone-NAT P2P still wins cleanly!
     let head_start = if same_lan_subnet {
-        Duration::from_millis(160)
-    } else if has_routable_p2p_candidate || (has_cloud_token && udp_punch_ok) {
-        Duration::from_millis(380)
+        Duration::from_millis(net_prof.lan_head_start_ms as u64)
+    } else if has_ipv6_or_cgnat_candidate {
+        Duration::from_millis(net_prof.ipv6_head_start_ms as u64)
     } else {
-        Duration::ZERO
+        Duration::from_millis(net_prof.wan_ipv4_head_start_ms as u64)
     };
+    let relay_tiebreak = Duration::from_millis(net_prof.relay_p2p_tiebreak_ms as u64);
 
     tokio::pin!(direct_p2p_fut);
     if !head_start.is_zero() {
@@ -2388,16 +2427,17 @@ pub async fn smart_connect_mesh_node(
             match res {
                 Ok((relay_client, relay_kind)) => {
                     // Dual-negotiate tie-breaker: when WAN Relay finishes just ahead of an in-flight
-                    // direct P2P / hole-punch handshake, give P2P a bounded 75ms grace window to win
-                    // zero-relay bandwidth & lower RTT cleanly, disconnecting the losing tunnel.
-                    if let Ok(Ok((p2p_client, p2p_kind))) =
-                        tokio::time::timeout(Duration::from_millis(75), &mut direct_p2p_fut).await
-                    {
-                        relay_client.disconnect();
-                        Ok((p2p_client, p2p_kind))
-                    } else {
-                        Ok((relay_client, relay_kind))
+                    // direct P2P / hole-punch handshake, give P2P a bounded grace window (`relay_tiebreak`,
+                    // 120ms default) to win zero-relay bandwidth & lower RTT cleanly.
+                    if !relay_tiebreak.is_zero() {
+                        if let Ok(Ok((p2p_client, p2p_kind))) =
+                            tokio::time::timeout(relay_tiebreak, &mut direct_p2p_fut).await
+                        {
+                            relay_client.disconnect();
+                            return Ok((p2p_client, p2p_kind));
+                        }
                     }
+                    Ok((relay_client, relay_kind))
                 }
                 Err(relay_err) => match direct_p2p_fut.await {
                     Ok(ok) => Ok(ok),
@@ -2575,8 +2615,16 @@ pub fn spawn_cloud_mesh_agent(
                             WsFrame::Text(txt) => {
                                 if let Ok(env) = serde_json::from_str::<SignalEnvelope>(&txt) {
                                     match env {
-                                        SignalEnvelope::Registered { policy: p, nodes: n, .. } => {
+                                        SignalEnvelope::Registered {
+                                            policy: p,
+                                            nodes: n,
+                                            network_profile,
+                                            ..
+                                        } => {
                                             connected_task.store(true, std::sync::atomic::Ordering::SeqCst);
+                                            if let Some(np) = network_profile {
+                                                let _ = crate::net_profile::apply_network_profile(np, true);
+                                            }
                                             let warm_cloud = CloudClient::new(&cloud_base_url);
                                             let warm_tok = access_token.clone();
                                             let _ = peek_or_warm_official_relay_rtts(&warm_cloud, &warm_tok);
@@ -2605,6 +2653,9 @@ pub fn spawn_cloud_mesh_agent(
                                             if let Ok(mut pg) = policy_task.write() {
                                                 *pg = p;
                                             }
+                                        }
+                                        SignalEnvelope::NetworkProfileUpdated { network_profile } => {
+                                            let _ = crate::net_profile::apply_network_profile(network_profile, true);
                                         }
                                         SignalEnvelope::RemoteAccountSignOut {
                                             target_device_id,
@@ -2668,12 +2719,17 @@ pub fn spawn_cloud_mesh_agent(
                                             // RustDesk `hbbs`-style multi-round NAT pinhole probe:
                                             // 3 staggered UDP bursts + reusable-port TCP simultaneous-open
                                             // bound to `reg_now.krp_port` (covering IPv4 & IPv6).
-                                            let allow_udp_punch =
-                                                crate::preflight::execute_udp_preflight().allows_wan_punch();
+                                            let offer_prof = crate::net_profile::active_network_profile();
+                                            let allow_udp_punch = offer_prof.enable_udp_hole_punch
+                                                && crate::preflight::execute_udp_preflight().allows_wan_punch();
+                                            let allow_tcp_simul = offer_prof.enable_tcp_simul_open;
                                             let host_krp_port = reg_now.krp_port;
                                             for addr_str in peer_addrs.into_iter().take(8) {
                                                 if let Ok(sock_addr) = addr_str.parse::<std::net::SocketAddr>() {
                                                     if sock_addr.port() == 0 || sock_addr.ip().is_loopback() {
+                                                        continue;
+                                                    }
+                                                    if sock_addr.is_ipv6() && !offer_prof.enable_ipv6_direct {
                                                         continue;
                                                     }
                                                     if allow_udp_punch {
@@ -2693,45 +2749,47 @@ pub fn spawn_cloud_mesh_agent(
                                                             }
                                                         });
                                                     }
-                                                    tokio::spawn(async move {
-                                                        let make_sock = || {
-                                                            if sock_addr.is_ipv4() {
-                                                                tokio::net::TcpSocket::new_v4()
-                                                            } else {
-                                                                tokio::net::TcpSocket::new_v6()
-                                                            }
-                                                        };
-                                                        if let Ok(s) = make_sock() {
-                                                            let _ = s.set_reuseaddr(true);
-                                                            #[cfg(unix)]
-                                                            let _ = s.set_reuseport(true);
-                                                            let bound_ok = if host_krp_port > 0 {
-                                                                let bind_local: std::net::SocketAddr =
-                                                                    if sock_addr.is_ipv4() {
-                                                                        ([0, 0, 0, 0], host_krp_port).into()
-                                                                    } else {
-                                                                        ([0u16; 8], host_krp_port).into()
-                                                                    };
-                                                                s.bind(bind_local).is_ok()
-                                                            } else {
-                                                                false
+                                                    if allow_tcp_simul {
+                                                        tokio::spawn(async move {
+                                                            let make_sock = || {
+                                                                if sock_addr.is_ipv4() {
+                                                                    tokio::net::TcpSocket::new_v4()
+                                                                } else {
+                                                                    tokio::net::TcpSocket::new_v6()
+                                                                }
                                                             };
-                                                            if bound_ok {
-                                                                let _ = tokio::time::timeout(
-                                                                    Duration::from_millis(1150),
-                                                                    s.connect(sock_addr),
-                                                                )
-                                                                .await;
-                                                            } else if let Ok(fallback) = make_sock() {
-                                                                let _ = fallback.set_reuseaddr(true);
-                                                                let _ = tokio::time::timeout(
-                                                                    Duration::from_millis(1150),
-                                                                    fallback.connect(sock_addr),
-                                                                )
-                                                                .await;
+                                                            if let Ok(s) = make_sock() {
+                                                                let _ = s.set_reuseaddr(true);
+                                                                #[cfg(unix)]
+                                                                let _ = s.set_reuseport(true);
+                                                                let bound_ok = if host_krp_port > 0 {
+                                                                    let bind_local: std::net::SocketAddr =
+                                                                        if sock_addr.is_ipv4() {
+                                                                            ([0, 0, 0, 0], host_krp_port).into()
+                                                                        } else {
+                                                                            ([0u16; 8], host_krp_port).into()
+                                                                        };
+                                                                    s.bind(bind_local).is_ok()
+                                                                } else {
+                                                                    false
+                                                                };
+                                                                if bound_ok {
+                                                                    let _ = tokio::time::timeout(
+                                                                        Duration::from_millis(1150),
+                                                                        s.connect(sock_addr),
+                                                                    )
+                                                                    .await;
+                                                                } else if let Ok(fallback) = make_sock() {
+                                                                    let _ = fallback.set_reuseaddr(true);
+                                                                    let _ = tokio::time::timeout(
+                                                                        Duration::from_millis(1150),
+                                                                        fallback.connect(sock_addr),
+                                                                    )
+                                                                    .await;
+                                                                }
                                                             }
-                                                        }
-                                                    });
+                                                        });
+                                                    }
                                                 }
                                             }
                                         }

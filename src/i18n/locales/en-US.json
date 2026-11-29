@@ -775,7 +775,12 @@
     "winAdminTitle": "Administrator Privilege (Task Manager & Elevated Windows)",
     "winAdminReady": "Elevated",
     "winAdminBtn": "Relaunch as Admin",
-    "winAdminDesc": "Required by Windows UIPI to control Task Manager or elevated installer windows"
+    "winAdminDesc": "Required by Windows UIPI to control Task Manager or elevated installer windows",
+    "dynNetTitle": "Dynamic Cloud Transport Engine (Hot-Reload)",
+    "dynNetDescActive": "Active Profile v{rev} ({label}) · LAN {lanMbps}Mbps / WAN P2P {wanMbps}Mbps · Hot-loaded",
+    "dynNetDescFallback": "Built-in low-latency P2P & pacing profile active; supports instant cloud hot-updates",
+    "dynNetSyncBtn": "Sync Network Profile",
+    "dynNetSyncingBtn": "Syncing..."
   },
   "proHome": {
     "toolbarBack": "Back",

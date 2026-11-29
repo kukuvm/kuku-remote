@@ -336,10 +336,11 @@ pub fn parse_stun_binding_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Opti
 
 static STUN_CACHE: OnceLock<RwLock<Option<(SocketAddr, Instant)>>> = OnceLock::new();
 
-/// Discovers the real direct ISP public `ip:port` via RFC 5389 UDP STUN (`stun.qq.com:3478`,
-/// `stun.miwifi.com:3478`, `stun.cloudflare.com:3478`), bypassing HTTPS split-tunnel proxies.
+/// Discovers the real direct ISP public `ip:port` via RFC 5389 UDP STUN,
+/// driven dynamically by `DynamicNetworkProfile` (`stun_servers` + `enable_stun_discovery`).
 pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Option<SocketAddr> {
-    if !execute_udp_preflight().allows_wan_punch() {
+    let prof = crate::net_profile::active_network_profile();
+    if !prof.enable_stun_discovery || !execute_udp_preflight().allows_wan_punch() {
         return None;
     }
     if local_port == 0 {
@@ -379,13 +380,9 @@ pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Op
     let txid: [u8; 12] = rand::random();
     let req = build_stun_binding_request(&txid);
     let mut sent_any = false;
-    for host in [
-        "stun.qq.com:3478",
-        "stun.miwifi.com:3478",
-        "stun.cloudflare.com:3478",
-    ] {
+    for host in prof.stun_servers.iter().take(4) {
         if let Ok(Ok(addrs)) =
-            tokio::time::timeout(Duration::from_millis(90), tokio::net::lookup_host(host)).await
+            tokio::time::timeout(Duration::from_millis(90), tokio::net::lookup_host(host.as_str())).await
         {
             for addr in addrs.filter(|a| a.is_ipv4()).take(1) {
                 if sock.send_to(&req, addr).await.is_ok() {
@@ -398,7 +395,13 @@ pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Op
         return None;
     }
 
-    let deadline = tokio::time::Instant::now() + timeout;
+    let prof_timeout = Duration::from_millis(prof.stun_timeout_ms.clamp(60, 1500) as u64);
+    let eff_timeout = if timeout.is_zero() {
+        prof_timeout
+    } else {
+        timeout.min(prof_timeout.max(Duration::from_millis(120)))
+    };
+    let deadline = tokio::time::Instant::now() + eff_timeout;
     let mut buf = [0u8; 256];
     loop {
         let step = tokio::select! {

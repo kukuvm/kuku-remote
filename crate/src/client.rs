@@ -618,6 +618,7 @@ impl KrpRemoteClient {
             welcome_udp_port,
             welcome_udp_key,
             welcome_reconn_ticket,
+            welcome_net_profile,
         ) = match welcome_msg {
             KrpRpcMessage::Welcome {
                 host_id,
@@ -628,6 +629,7 @@ impl KrpRemoteClient {
                 udp_port,
                 udp_key_hex,
                 reconnect_ticket,
+                network_profile,
                 ..
             } => (
                 host_id,
@@ -638,10 +640,14 @@ impl KrpRemoteClient {
                 udp_port,
                 udp_key_hex,
                 reconnect_ticket,
+                network_profile,
             ),
             KrpRpcMessage::Error { message, .. } => return Err(message),
             other => return Err(format!("unexpected handshake message: {other:?}")),
         };
+        if let Some(prof) = welcome_net_profile {
+            let _ = crate::net_profile::apply_network_profile(prof, false);
+        }
         if let Some(ref rtok) = welcome_reconn_ticket {
             store_cached_reconnect_ticket(endpoint, &host_id, rtok);
         }

@@ -363,6 +363,7 @@ impl Default for RemoteAppState {
 impl RemoteAppState {
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&data_dir);
+        kuku_remote::init_network_profile_cache(&data_dir);
         let device_id = load_or_init_device_id(&data_dir);
         let device_pubkey_hex = load_or_init_device_pubkey_hex(&data_dir);
         let bookmarks = load_bookmarks(&data_dir);
@@ -1142,6 +1143,16 @@ pub fn run() {
             let data_dir = resolve_remote_data_dir();
 
             let state = RemoteAppState::with_data_dir(data_dir);
+            let boot_cloud_url = state
+                .account
+                .read()
+                .ok()
+                .and_then(|a| a.cloud_url.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+            tauri::async_runtime::spawn(async move {
+                let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+            });
             let ws_port = frame_ws::spawn_frame_ws_server(Arc::clone(&state.clients));
             state
                 .frame_ws_port
@@ -1262,6 +1273,8 @@ pub fn run() {
             commands::connect_private_cloud_peer_id,
             commands::smart_connect_mesh_node,
             commands::reset_remote_network_stack,
+            commands::get_dynamic_network_profile,
+            commands::sync_dynamic_network_profile,
             commands::list_saved_bookmarks,
             commands::scan_lan_hosts,
             commands::connect_remote_host,

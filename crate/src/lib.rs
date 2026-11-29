@@ -11,6 +11,7 @@ pub mod cloud;
 pub mod discovery;
 pub mod e2ee;
 pub mod h264_vt;
+pub mod net_profile;
 pub mod preflight;
 pub mod server;
 pub mod shortcut;
@@ -40,6 +41,10 @@ pub use e2ee::{
     KrpE2eeHalfCipher, accept_client_e2ee_init, compute_pin_channel_binding,
     is_client_e2ee_init_frame, transcript_sas_code, verify_dynamic_token_channel_binding,
     verify_exact_pin_channel_binding,
+};
+pub use net_profile::{
+    active_network_profile, apply_network_profile, init_network_profile_cache,
+    refresh_network_profile_from_cloud,
 };
 pub use preflight::{
     LocalNatKind, UdpPreflightReport, UdpPreflightState, classify_nat_from_observed_endpoints,
