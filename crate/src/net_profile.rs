@@ -127,11 +127,11 @@ mod tests {
         raw.revision = 5;
         raw.stun_servers = vec!["".into(), "stun.qq.com:3478".into()];
         raw.lan_probe_timeout_ms = 10; // clamped -> 150
-        raw.wan_max_inflight_kb = 99_999; // clamped -> 4096
+        raw.wan_max_inflight_kb = 99_999; // clamped -> 8192
         let applied = apply_network_profile(raw, true);
         assert_eq!(applied.revision, 5);
         assert_eq!(applied.lan_probe_timeout_ms, 150);
-        assert_eq!(applied.wan_max_inflight_kb, 4096);
+        assert_eq!(applied.wan_max_inflight_kb, 8192);
         assert_eq!(applied.stun_servers, vec!["stun.qq.com:3478".to_owned()]);
 
         // Stale lower revision from peer handshake must NOT downgrade active profile
@@ -140,6 +140,6 @@ mod tests {
         stale.lan_default_fps = 30;
         let after = apply_network_profile(stale, false);
         assert_eq!(after.revision, 5);
-        assert_eq!(after.lan_default_fps, 60);
+        assert_eq!(after.lan_default_fps, 144);
     }
 }

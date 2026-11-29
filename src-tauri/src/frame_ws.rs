@@ -224,7 +224,7 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
                 }
             }
             Ok(()) = frame_rx.changed() => {}
-            _ = tokio::time::sleep(Duration::from_millis(80)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(24)) => {}
         }
     }
     let _ = WS_MAGIC_GUID;

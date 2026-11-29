@@ -1902,55 +1902,29 @@ pub async fn reconnect_host_via_relay(
                 .and_then(|bms| bms.iter().find(|b| b.host_id == host_id).and_then(|b| b.security_pin.clone()))
         });
 
-    // 1. Try Official KuKu Cloud Relay if signed in
-    let (url_opt, token_opt, uid_opt) = state
-        .account
-        .read()
-        .map(|a| {
-            (
-                a.cloud_url.clone(),
-                a.access_token.clone(),
-                a.lease.as_ref().map(|l| l.user_id.clone()),
-            )
-        })
-        .unwrap_or((None, None, None));
-    let local_client_name = crate::resolve_local_device_name(&state.data_dir);
-    if let (Some(url), Some(tok)) = (url_opt, token_opt) {
-        if let Ok(ticket) = CloudClient::new(&url)
-            .open_relay_session_with_node(&tok, &host_id, None)
-            .await
-        {
-            let client = KrpRemoteClient::connect_via_relay_with_account(
-                &ticket.controller_ws_url(),
-                TransportPathKind::OfficialRelay,
-                &local_client_name,
-                current_os_label(),
-                pin_opt,
-                Some(tok),
-                uid_opt,
-            )
-            .await?;
-            let view = ConnectedHostView {
-                host_id: client.host_id.clone(),
-                host_name: client.host_name.clone(),
-                host_platform: client.host_platform.clone(),
-                addr: format!("relay://{}", host_id),
-                connected: client.is_connected(),
-                transport_kind: client.transport_kind,
-                rtt_ms: client.handshake_rtt_ms,
-                policy: ticket.policy,
-                targets: client.cached_targets(),
-            };
-            if let Ok(mut map) = state.clients.lock() {
-                if let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
-                    prev.disconnect();
+    // Strict Direct-P2P Cost Protection Policy:
+    // Whenever Direct P2P (physical NIC or virtual NIC) is active, manually switching to paid
+    // Official Relay is strictly forbidden! Only a user-owned Private Self-Hosted Relay is allowed.
+    if let Ok(map) = state.clients.lock() {
+        if let Some(existing) = map.get(&host_id) {
+            if existing.is_connected() && existing.transport_kind == TransportPathKind::DirectP2p {
+                let has_private_sh = state
+                    .standby_sh_config
+                    .read()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| load_standby_self_hosted(&state.data_dir))
+                    .is_some();
+                if !has_private_sh {
+                    return Err("当前已建立 P2P 高速直连通道，系统禁止手动切换至官方中继".into());
                 }
             }
-            return Ok(view);
         }
     }
 
-    // 2. Try Private Self-Hosted Relay room
+    let local_client_name = crate::resolve_local_device_name(&state.data_dir);
+
+    // Only allow manual switching to Customer's own Private Self-Hosted Relay (never force paid Official Relay)
     let cfg_opt = state
         .standby_sh_config
         .read()
@@ -1987,7 +1961,7 @@ pub async fn reconnect_host_via_relay(
         return Ok(view);
     }
 
-    Err("未登录官方云或未配置私有中继节点，无法切换安全中转连接".into())
+    Err("系统优先使用 P2P 直连通道，不支持手动强制切换至官方中继".into())
 }
 
 #[tauri::command]
@@ -3776,4 +3750,207 @@ pub async fn sync_dynamic_network_profile(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
     kuku_remote::refresh_network_profile_from_cloud(&base_url).await
+}
+
+fn current_update_platform_slot() -> &'static str {
+    #[cfg(target_os = "windows")]
+    {
+        return "win-x64";
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return "darwin-arm64";
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return "linux-x64";
+    }
+    #[cfg(target_os = "ios")]
+    {
+        return "ios";
+    }
+    #[cfg(target_os = "android")]
+    {
+        return match crate::active_apk_flavor() {
+            kuku_proto::AndroidApkFlavor::Controller => "android-controller",
+            kuku_proto::AndroidApkFlavor::Agent => "android-agent",
+            kuku_proto::AndroidApkFlavor::Full => "android-full",
+        };
+    }
+    #[cfg(not(any(
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "linux",
+        target_os = "ios",
+        target_os = "android"
+    )))]
+    {
+        "darwin-arm64"
+    }
+}
+
+fn active_cloud_base_url(state: &RemoteAppState) -> String {
+    state
+        .account
+        .read()
+        .ok()
+        .and_then(|a| a.cloud_url.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_OFFICIAL_CLOUD_URL.to_owned())
+}
+
+#[tauri::command]
+pub async fn check_app_update(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::AppUpdateCheckView, String> {
+    let base = active_cloud_base_url(&state);
+    let slot = current_update_platform_slot();
+    CloudClient::new(&base)
+        .check_latest_release("kuku-remote", slot, kuku_proto::KUKU_APP_DISPLAY_VERSION)
+        .await
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    let clean = url.trim();
+    if !clean.starts_with("https://") && !clean.starts_with("http://") {
+        return Err("仅支持打开 http/https 链接".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(clean)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", clean])
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(clean)
+            .spawn()
+            .map_err(|e| format!("无法打开浏览器: {e}"))?;
+        return Ok(());
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = clean;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn download_and_install_app_update(
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    let base = active_cloud_base_url(&state);
+    let slot = current_update_platform_slot();
+    let info = CloudClient::new(&base)
+        .check_latest_release("kuku-remote", slot, kuku_proto::KUKU_APP_DISPLAY_VERSION)
+        .await?;
+    if info.download_url.trim().is_empty() {
+        return Err("暂无当前平台的更新包下载地址".into());
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        return Ok(format!("external:{}", info.download_url));
+    }
+
+    #[cfg(all(target_os = "android", not(feature = "role-agent")))]
+    {
+        let _ = app;
+        return Ok(format!("external:{}", info.download_url));
+    }
+
+    #[cfg(not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    )))]
+    {
+        let safe_name: String = if info.file_name.trim().is_empty() {
+            format!("kuku-remote-update-{}", info.latest_version)
+        } else {
+            std::path::Path::new(info.file_name.trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("kuku-remote-update.pkg")
+                .to_owned()
+        };
+        let dest = state.data_dir.join("updates").join(&safe_name);
+        let saved =
+            CloudClient::download_verified_release_package(&info.download_url, &info.sha256, &dest)
+                .await?;
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = &app;
+            std::process::Command::new("/usr/bin/open")
+                .arg(&saved)
+                .spawn()
+                .map_err(|e| format!("无法打开更新镜像: {e}"))?;
+            return Ok(saved.to_string_lossy().into_owned());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = &app;
+            std::process::Command::new("cmd")
+                .args(["/C", "start", "", &saved.to_string_lossy()])
+                .spawn()
+                .map_err(|e| format!("无法启动安装向导: {e}"))?;
+            return Ok(saved.to_string_lossy().into_owned());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = &app;
+            #[cfg(unix)]
+            if safe_name.to_ascii_lowercase().ends_with(".appimage") {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&saved) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    let _ = std::fs::set_permissions(&saved, perms);
+                }
+            }
+            let _ = std::process::Command::new("xdg-open").arg(&saved).spawn();
+            return Ok(saved.to_string_lossy().into_owned());
+        }
+        #[cfg(all(target_os = "android", feature = "role-agent"))]
+        {
+            use tauri::Manager;
+            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                if handle
+                    .0
+                    .run_mobile_plugin::<serde_json::Value>(
+                        "installApk",
+                        serde_json::json!({ "apkPath": saved.to_string_lossy() }),
+                    )
+                    .is_ok()
+                {
+                    return Ok(saved.to_string_lossy().into_owned());
+                }
+            }
+            return Ok(format!("external:{}", info.download_url));
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn fetch_official_announcements(
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<kuku_remote::ClientAnnouncementItem>, String> {
+    let base = active_cloud_base_url(&state);
+    CloudClient::new(&base)
+        .fetch_public_announcements("kuku-remote")
+        .await
 }

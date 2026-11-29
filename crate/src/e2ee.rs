@@ -340,6 +340,16 @@ pub fn verify_dynamic_token_channel_binding(
 /// a primary control relay WebSocket URL so video frames and mouse/keyboard input traverse
 /// physically separate TCP sockets with zero head-of-line blocking.
 pub fn derive_media_relay_ws_url(relay_ws_url: &str) -> Option<String> {
+    derive_media_relay_lane_ws_url(relay_ws_url, 0)
+}
+
+/// Derives lane `lane_idx` (`0..16`) of the parallel striped video WebSocket pool:
+/// - `lane_idx == 0` -> `/v1/relay/{sid}__media?...` (100% compatible with v0.1.8 relays & peers)
+/// - `lane_idx >= 1` -> `/v1/relay/{sid}__media_{lane_idx}?...` (v0.1.9+ striped multi-lane)
+pub fn derive_media_relay_lane_ws_url(relay_ws_url: &str, lane_idx: u8) -> Option<String> {
+    if lane_idx >= 16 {
+        return None;
+    }
     let trimmed = relay_ws_url.trim();
     let (path_part, query_opt) = match trimmed.split_once('?') {
         Some((p, q)) => (p, Some(q)),
@@ -347,12 +357,18 @@ pub fn derive_media_relay_ws_url(relay_ws_url: &str) -> Option<String> {
     };
     let clean_path = path_part.trim_end_matches('/');
     let (_, sid) = clean_path.rsplit_once("/v1/relay/")?;
-    if sid.is_empty() || sid.ends_with("__media") || sid.contains('/') {
+    let (_, existing_sub) = kuku_proto::split_relay_substream_sid(sid);
+    if sid.is_empty() || existing_sub.is_some() || sid.contains('/') {
         return None;
     }
+    let suffix = if lane_idx == 0 {
+        "__media".to_owned()
+    } else {
+        format!("__media_{lane_idx}")
+    };
     match query_opt {
-        Some(q) if !q.is_empty() => Some(format!("{clean_path}__media?{q}")),
-        _ => Some(format!("{clean_path}__media")),
+        Some(q) if !q.is_empty() => Some(format!("{clean_path}{suffix}?{q}")),
+        _ => Some(format!("{clean_path}{suffix}")),
     }
 }
 
@@ -382,6 +398,23 @@ pub fn derive_media_channel_ciphers(
     ),
     String,
 > {
+    derive_media_lane_ciphers(transcript_id, 0)
+}
+
+/// Derives independent HKDF-SHA256 E2EE keys & mutual bind proofs for striped media lane `lane_idx` (`0..16`).
+/// Lane `0` uses the exact v1 labels so cross-version interoperability is preserved seamlessly.
+pub fn derive_media_lane_ciphers(
+    transcript_id: &[u8; 32],
+    lane_idx: u8,
+) -> Result<
+    (
+        [u8; E2EE_HANDSHAKE_LEN],
+        [u8; E2EE_HANDSHAKE_LEN],
+        KrpE2eeHalfCipher,
+        KrpE2eeHalfCipher,
+    ),
+    String,
+> {
     let prk = Salt::new(HKDF_SHA256, b"kuku-krp-e2ee-v1-media-salt").extract(transcript_id);
     let expand_32 = |label: &[u8]| -> Result<[u8; 32], String> {
         let info = [label];
@@ -393,9 +426,19 @@ pub fn derive_media_channel_ciphers(
             .map_err(|_| "HKDF media fill failed".to_owned())?;
         Ok(out)
     };
-    let media_h2c_key = expand_32(b"kuku-krp-e2ee-v1-media-h2c")?;
-    let c_mac = expand_32(b"kuku-krp-e2ee-v1-media-cbind")?;
-    let h_mac = expand_32(b"kuku-krp-e2ee-v1-media-hbind")?;
+    let (media_h2c_key, c_mac, h_mac) = if lane_idx == 0 {
+        (
+            expand_32(b"kuku-krp-e2ee-v1-media-h2c")?,
+            expand_32(b"kuku-krp-e2ee-v1-media-cbind")?,
+            expand_32(b"kuku-krp-e2ee-v1-media-hbind")?,
+        )
+    } else {
+        (
+            expand_32(format!("kuku-krp-e2ee-v2-media-h2c-{lane_idx}").as_bytes())?,
+            expand_32(format!("kuku-krp-e2ee-v2-media-cbind-{lane_idx}").as_bytes())?,
+            expand_32(format!("kuku-krp-e2ee-v2-media-hbind-{lane_idx}").as_bytes())?,
+        )
+    };
 
     let mut client_bind = [0u8; E2EE_HANDSHAKE_LEN];
     client_bind[0] = E2EE_HANDSHAKE_MAGIC;

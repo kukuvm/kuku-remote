@@ -996,6 +996,39 @@ export const remoteApi = {
     return invoke<import("../types/remote").DynamicNetworkProfile>("sync_dynamic_network_profile");
   },
 
+  checkAppUpdate(): Promise<import("../types/remote").AppUpdateCheckView> {
+    return invoke<import("../types/remote").AppUpdateCheckView>("check_app_update");
+  },
+
+  async downloadAndInstallAppUpdate(): Promise<string> {
+    const res = await invoke<string>("download_and_install_app_update");
+    if (res.startsWith("external:")) {
+      const extUrl = res.slice("external:".length);
+      if (extUrl && typeof window !== "undefined") {
+        window.open(extUrl, "_blank", "noopener,noreferrer");
+      }
+    }
+    return res;
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    try {
+      await invoke<void>("open_external_url", { url });
+    } catch {
+      if (typeof window !== "undefined") {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+      return;
+    }
+    if (typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  },
+
+  fetchOfficialAnnouncements(): Promise<import("../types/remote").ClientAnnouncementItem[]> {
+    return invoke<import("../types/remote").ClientAnnouncementItem[]>("fetch_official_announcements");
+  },
+
   async stageLocalPackageFile(file: File): Promise<string> {
     const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const buf = new Uint8Array(await file.arrayBuffer());

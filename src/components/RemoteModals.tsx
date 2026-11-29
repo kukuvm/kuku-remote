@@ -85,9 +85,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     setPinInput,
     connecting,
     scanning,
-    officialNodes,
-    selectedOfficialNodeId,
-    setSelectedOfficialNodeId,
+    officialNodes: _officialNodes,
+    selectedOfficialNodeId: _selectedOfficialNodeId,
+    setSelectedOfficialNodeId: _setSelectedOfficialNodeId,
     selfHostedNodes,
     selectedSelfHostedId,
     setSelectedSelfHostedId,
@@ -394,20 +394,6 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 <span>▾</span>
               </summary>
               <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
-                {officialNodes.length > 0 && (
-                  <select
-                    className="kr-input"
-                    value={selectedOfficialNodeId}
-                    onChange={(e) => setSelectedOfficialNodeId(e.target.value)}
-                  >
-                    <option value="">{t("hosts.officialNodeAuto")}</option>
-                    {officialNodes.map((on) => (
-                      <option key={on.node_id} value={on.node_id}>
-                        {on.display_name} ({on.region}) ✓
-                      </option>
-                    ))}
-                  </select>
-                )}
                 <select
                   className="kr-input"
                   value={selectedSelfHostedId}

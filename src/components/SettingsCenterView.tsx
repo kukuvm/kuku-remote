@@ -14,9 +14,15 @@ import type {
   SelfHostedRelayNode,
 } from "../types/remote";
 import type { AppLockConfig } from "./MobileAppLockOverlay";
+import {
+  AppUpdateCard,
+  OfficialAnnouncementsPanel,
+  useOfficialAnnouncementsState,
+} from "./UpdateAndAnnouncementCenter";
 
 export type SettingsMenuSection =
   | "account"
+  | "announcements"
   | "private_net"
   | "security"
   | "general"
@@ -142,9 +148,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     locales,
     theme,
     setTheme,
-    officialNodes,
-    selectedOfficialNodeId,
-    setSelectedOfficialNodeId,
+    officialNodes: _officialNodes,
+    selectedOfficialNodeId: _selectedOfficialNodeId,
+    setSelectedOfficialNodeId: _setSelectedOfficialNodeId,
     selfHostedNodes,
     selectedSelfHostedId,
     setSelectedSelfHostedId,
@@ -246,15 +252,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRefreshAgentStatus,
   ]);
 
+  const { unreadCount: unreadAnnouncementCount } = useOfficialAnnouncementsState();
+
   const menuItems: Array<{
     key: SettingsMenuSection;
     label: string;
     badge?: boolean;
+    unreadBadge?: number;
   }> = [
     {
       key: "account",
       label: t("mobile.settingsMenuAccount"),
       badge: Boolean(account?.signed_in && account?.cloud_online),
+    },
+    {
+      key: "announcements",
+      label: t("proHome.menuAnnouncements"),
+      unreadBadge: unreadAnnouncementCount,
     },
     {
       key: "private_net",
@@ -343,15 +357,34 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               onClick={() => setActiveMenu(item.key)}
             >
               <span>{item.label}</span>
-              {item.badge && (
+              {(item.unreadBadge ?? 0) > 0 ? (
                 <span
                   style={{
-                    width: 6,
-                    height: 6,
+                    minWidth: 16,
+                    height: 16,
+                    padding: "0 5px",
                     borderRadius: 999,
-                    background: activeMenu === item.key ? "#ffffff" : "var(--online)",
+                    background: "#ef4444",
+                    color: "#ffffff",
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    lineHeight: "16px",
+                    textAlign: "center",
                   }}
-                />
+                >
+                  {item.unreadBadge}
+                </span>
+              ) : (
+                item.badge && (
+                  <span
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 999,
+                      background: activeMenu === item.key ? "#ffffff" : "var(--online)",
+                    }}
+                  />
+                )
               )}
             </button>
           ))}
@@ -392,16 +425,36 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {item.label}
                 </span>
-                {item.badge && (
+                {(item.unreadBadge ?? 0) > 0 ? (
                   <span
                     style={{
-                      width: 7,
-                      height: 7,
+                      minWidth: 18,
+                      height: 18,
+                      padding: "0 5px",
                       borderRadius: 999,
-                      background: activeMenu === item.key ? "#ffffff" : "var(--online)",
+                      background: "#ef4444",
+                      color: "#ffffff",
+                      fontSize: 11,
+                      fontWeight: 700,
+                      lineHeight: "18px",
+                      textAlign: "center",
                       flexShrink: 0,
                     }}
-                  />
+                  >
+                    {item.unreadBadge}
+                  </span>
+                ) : (
+                  item.badge && (
+                    <span
+                      style={{
+                        width: 7,
+                        height: 7,
+                        borderRadius: 999,
+                        background: activeMenu === item.key ? "#ffffff" : "var(--online)",
+                        flexShrink: 0,
+                      }}
+                    />
+                  )
                 )}
               </button>
             ))}
@@ -921,20 +974,6 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     + {t("hosts.addSelfHostedBtn")}
                   </button>
                 </div>
-                {officialNodes.length > 0 && (
-                  <select
-                    className="kr-input"
-                    value={selectedOfficialNodeId}
-                    onChange={(e) => setSelectedOfficialNodeId(e.target.value)}
-                  >
-                    <option value="">{t("hosts.officialNodeAuto")}</option>
-                    {officialNodes.map((on) => (
-                      <option key={on.node_id} value={on.node_id}>
-                        {on.display_name} ({on.region}) ✓
-                      </option>
-                    ))}
-                  </select>
-                )}
                 <select
                   className="kr-input"
                   value={selectedSelfHostedId}
@@ -1743,9 +1782,19 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             </div>
           )}
 
+          {/* ================= 1B. OFFICIAL ANNOUNCEMENTS CENTER ================= */}
+          {activeMenu === "announcements" && (
+            <OfficialAnnouncementsPanel language={language} t={t} />
+          )}
+
           {/* ================= 5. ABOUT, CHANGELOG & USER FEEDBACK ================= */}
           {activeMenu === "about" && (
             <>
+              <AppUpdateCard
+                currentVersion={flavorInfo?.app_version ?? "0.1.8.0015"}
+                t={t}
+              />
+
               <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <div
                   style={{

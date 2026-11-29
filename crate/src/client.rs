@@ -28,8 +28,8 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::ws::{
-    WsFrame, base64_decode, base64_encode, client_ws_connect, try_pop_ws_frame_stateful,
-    write_ws_frame,
+    WsFrame, base64_decode, base64_encode, client_ws_connect_with_caps,
+    try_pop_ws_frame_stateful, write_ws_frame,
 };
 
 /// Little-Endian magic `"H264"` (`0x34363248`) prefixed to localhost `frame_ws` hardware-decoded
@@ -56,13 +56,20 @@ pub struct EncodedH264Frame {
     pub annex_b: Arc<Vec<u8>>,
 }
 
+/// Grace window (`160ms`, ~3× typical WAN RTT) allowing an earlier P-frame (`expected_seq`)
+/// traveling on a sibling striped TCP media lane to finish arriving (even across TCP retransmits)
+/// before declaring a genuine sequence gap / requesting an IDR keyframe.
+const STRIPED_REORDER_GRACE: Duration = Duration::from_millis(160);
+
 /// Shared lock-free-seq latest frame buffer consumed by UI canvas or `RemotePhoneVmControl`.
 ///
 /// Supports both decoded RGBA frames (single latest slot) and ordered H.264 Annex-B access units
-/// (bounded ring queue preserving P-frame dependencies for WebCodecs hardware decoding).
+/// (bounded sorted reorder queue preserving P-frame dependencies across striped parallel TCP lanes).
 pub struct LatestRemoteFrameStore {
     inner: RwLock<Option<DecodedRemoteFrame>>,
-    h264_queue: Mutex<VecDeque<EncodedH264Frame>>,
+    h264_queue: Mutex<VecDeque<(EncodedH264Frame, Instant)>>,
+    last_delivered_h264_seq: AtomicU32,
+    last_pli_gap_seq: AtomicU32,
     seq_tx: tokio::sync::watch::Sender<u32>,
 }
 
@@ -71,7 +78,9 @@ impl Default for LatestRemoteFrameStore {
         let (seq_tx, _) = tokio::sync::watch::channel(0u32);
         Self {
             inner: RwLock::new(None),
-            h264_queue: Mutex::new(VecDeque::with_capacity(32)),
+            h264_queue: Mutex::new(VecDeque::with_capacity(64)),
+            last_delivered_h264_seq: AtomicU32::new(0),
+            last_pli_gap_seq: AtomicU32::new(0),
             seq_tx,
         }
     }
@@ -83,32 +92,49 @@ impl LatestRemoteFrameStore {
     }
 
     pub fn store(&self, frame: DecodedRemoteFrame) {
-        let seq = frame.seq;
         if let Ok(mut hq) = self.h264_queue.lock() {
             hq.clear();
         }
+        self.last_delivered_h264_seq.store(0, Ordering::Relaxed);
+        self.last_pli_gap_seq.store(0, Ordering::Relaxed);
         if let Ok(mut g) = self.inner.write() {
             *g = Some(frame);
         }
-        let _ = self.seq_tx.send(seq);
+        self.seq_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub fn store_h264(&self, frame: EncodedH264Frame) {
-        let seq = frame.seq;
+        let delivered = self.last_delivered_h264_seq.load(Ordering::Relaxed);
+        if delivered > 0 && frame.seq <= delivered && !frame.keyframe {
+            return;
+        }
+        let now = Instant::now();
         if let Ok(mut hq) = self.h264_queue.lock() {
             if frame.keyframe {
-                // Keep only from the newest IDR keyframe onward so consumers never decode stale GOPs.
-                hq.clear();
-            } else if hq.len() >= 18 {
-                // Low-latency safety cap: never queue >300ms of stale P-frames on the client side.
+                // Drop stale frames strictly older than this IDR keyframe while preserving any
+                // follow-up P-frames (`seq > frame.seq`) that arrived 1–3ms earlier on a parallel lane!
+                let kf_seq = frame.seq;
+                hq.retain(|(existing, _)| existing.seq >= kf_seq);
+            }
+            if hq.iter().any(|(existing, _)| existing.seq == frame.seq) {
+                return;
+            }
+            if hq.len() >= 96 {
                 hq.pop_front();
             }
-            hq.push_back(frame);
+            let insert_pos = hq
+                .iter()
+                .position(|(existing, _)| existing.seq > frame.seq)
+                .unwrap_or(hq.len());
+            hq.insert(insert_pos, (frame, now));
         }
-        let _ = self.seq_tx.send(seq);
+        self.seq_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub fn has_h264_frames(&self) -> bool {
+        if self.last_delivered_h264_seq.load(Ordering::Relaxed) > 0 {
+            return true;
+        }
         self.h264_queue.lock().map(|g| !g.is_empty()).unwrap_or(false)
     }
 
@@ -116,52 +142,64 @@ impl LatestRemoteFrameStore {
         if let Ok(mut hq) = self.h264_queue.lock() {
             hq.clear();
         }
+        self.last_delivered_h264_seq.store(0, Ordering::Relaxed);
+        self.last_pli_gap_seq.store(0, Ordering::Relaxed);
     }
 
     /// Returns the next queued H.264 Annex-B packet strictly after `last_seq` (or starting at the
-    /// latest IDR keyframe when `last_seq == 0`), encoded with [`LIVE_H264_PACKET_MAGIC`].
-    /// Strictly enforces P-frame sequence continuity (`f.seq == last_seq + 1`) so broken delta chains
-    /// NEVER reach WebCodecs and NEVER cause macroblock mosaic!
-    /// Returns `(packet, seq, needs_keyframe)`.
+    /// latest IDR keyframe when `last_seq == 0`), encoded with [`LIVE_H264_PACKET_MAGIC`], and pops
+    /// consumed frames so the reorder buffer only holds future unrendered frames.
     pub fn encode_next_h264_packet(&self, last_seq: u32) -> (Vec<u8>, u32, bool) {
-        let Ok(hq) = self.h264_queue.lock() else {
+        let Ok(mut hq) = self.h264_queue.lock() else {
             return (Vec::new(), last_seq, false);
         };
+        if last_seq > 0 {
+            hq.retain(|(existing, _)| existing.seq > last_seq);
+        }
         if hq.is_empty() {
             return (Vec::new(), last_seq, false);
         }
-        let chosen = if last_seq == 0 {
-            hq.iter().rev().find(|f| f.keyframe)
+        let chosen_idx = if last_seq == 0 {
+            hq.iter().rposition(|(f, _)| f.keyframe)
         } else {
-            // Instant catch-up: if a newer IDR keyframe exists after `last_seq`, jump straight to it!
             hq.iter()
-                .rev()
-                .find(|f| f.seq > last_seq && f.keyframe)
+                .rposition(|(f, _)| f.seq > last_seq && f.keyframe)
                 .or_else(|| {
                     let expected = last_seq.wrapping_add(1);
-                    hq.iter().find(|f| f.seq == expected)
+                    hq.iter().position(|(f, _)| f.seq == expected)
                 })
         };
-        let Some(f) = chosen else {
-            // Either `last_seq == 0` with only P-frames, or `hq` only has non-consecutive P-frames (`seq > last_seq + 1`):
-            // request an immediate IDR keyframe if any newer frame exists that we had to skip!
-            let has_gap = last_seq == 0 || hq.iter().any(|f| f.seq > last_seq);
-            return (Vec::new(), last_seq, has_gap);
+        let Some(idx) = chosen_idx else {
+            let expired = hq
+                .front()
+                .is_some_and(|(_, arrived_at)| arrived_at.elapsed() >= STRIPED_REORDER_GRACE);
+            let gap_marker = last_seq.max(1);
+            let should_pli = expired
+                && self.last_pli_gap_seq.swap(gap_marker, Ordering::Relaxed) != gap_marker;
+            return (Vec::new(), last_seq, should_pli);
         };
-        let mut out = Vec::with_capacity(20 + f.annex_b.len());
-        let pkt_flags = u32::from(f.keyframe) | (u32::from(f.is_hevc) << 1);
-        out.extend_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
-        out.extend_from_slice(&f.width.to_le_bytes());
-        out.extend_from_slice(&f.height.to_le_bytes());
-        out.extend_from_slice(&f.seq.to_le_bytes());
-        out.extend_from_slice(&pkt_flags.to_le_bytes());
-        out.extend_from_slice(&f.annex_b);
-        (out, f.seq, false)
+        let (out, delivered_seq) = {
+            let f = &hq[idx].0;
+            let mut buf = Vec::with_capacity(20 + f.annex_b.len());
+            let pkt_flags = u32::from(f.keyframe) | (u32::from(f.is_hevc) << 1);
+            buf.extend_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
+            buf.extend_from_slice(&f.width.to_le_bytes());
+            buf.extend_from_slice(&f.height.to_le_bytes());
+            buf.extend_from_slice(&f.seq.to_le_bytes());
+            buf.extend_from_slice(&pkt_flags.to_le_bytes());
+            buf.extend_from_slice(&f.annex_b);
+            (buf, f.seq)
+        };
+        hq.drain(0..=idx);
+        self.last_delivered_h264_seq
+            .store(delivered_seq, Ordering::Relaxed);
+        self.last_pli_gap_seq.store(0, Ordering::Relaxed);
+        (out, delivered_seq, false)
     }
 
     pub fn latest_seq(&self) -> Option<u32> {
         if let Ok(hq) = self.h264_queue.lock() {
-            if let Some(last) = hq.back() {
+            if let Some((last, _)) = hq.back() {
                 return Some(last.seq);
             }
         }
@@ -468,7 +506,7 @@ impl KrpRemoteClient {
         account_token: Option<String>,
         account_user_id: Option<String>,
     ) -> Result<Arc<Self>, String> {
-        let (stream, leftover) = client_ws_connect(endpoint, "/krp")
+        let (stream, leftover, relay_caps) = client_ws_connect_with_caps(endpoint, "/krp")
             .await
             .map_err(|err| format!("failed to connect to {endpoint}: {err}"))?;
         let (mut reader, mut writer) = tokio::io::split(stream);
@@ -774,12 +812,16 @@ impl KrpRemoteClient {
         } else {
             None
         };
+        let mut udp_used_physical_bind = false;
         if let (Some(uport), Some(ukey_hex)) = (welcome_udp_port.filter(|&p| p > 0), welcome_udp_key.as_deref()) {
             if let Some((ukey, _)) = crate::udp_fast::parse_udp_session_key(ukey_hex) {
                 if let Ok(ucipher) = crate::udp_fast::KrpUdpCipher::new(&ukey) {
                     if let Some(peer_sock) = crate::udp_fast::resolve_udp_endpoint_addr(endpoint, uport) {
                         if crate::preflight::execute_udp_preflight().allows_peer(peer_sock) {
-                            if let Some(tok_udp) = bind_connected_client_udp_socket(peer_sock) {
+                            if let Some((tok_udp, used_phys)) =
+                                bind_connected_client_udp_socket_with_mode(peer_sock, !via_relay)
+                            {
+                                udp_used_physical_bind = used_phys;
                                 let (rebind_tx, _) = watch::channel(0u64);
                                 udp_fast_tx = Some(Arc::new(UdpFastEndpoint {
                                     sock: RwLock::new(Arc::new(tok_udp)),
@@ -862,6 +904,22 @@ impl KrpRemoteClient {
                     let now_ms = session_started_at.elapsed().as_millis() as u64;
                     if let Ok(probe) = crate::udp_fast::seal_client_probe(&ep_probe.cipher, now_ms) {
                         let _ = sock_probe.send(&probe).await;
+                    }
+                }
+                // Automatic Virtual-NIC Fallback: if initial physical-NIC KRP-UDP probe did not
+                // activate within 220ms after the 3-burst handshake, seamlessly fall back to the
+                // virtual NIC / OS routing table so SD-WAN/VPN routes also achieve KRP-UDP P2P!
+                if udp_used_physical_bind && !cli_probe.udp_active.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(220)).await;
+                    if cli_probe.is_connected() && !cli_probe.udp_active.load(Ordering::Relaxed) {
+                        if let Some((fb_sock, _)) =
+                            bind_connected_client_udp_socket_with_mode(ep_probe.peer_addr, false)
+                        {
+                            if let Ok(mut g) = ep_probe.sock.write() {
+                                *g = Arc::new(fb_sock);
+                                ep_probe.rebind_tx.send_modify(|v| *v = v.wrapping_add(1));
+                            }
+                        }
                     }
                 }
                 let mut ticker = tokio::time::interval(Duration::from_millis(1600));
@@ -1034,120 +1092,136 @@ impl KrpRemoteClient {
         let mut dead_rx_r = dead_rx_r;
         let last_rx_r = Arc::clone(&last_rx_ms);
 
-        // Dual-channel relay media stream: pair `/v1/relay/{sid}__media` in parallel so downstream
-        // video frames arrive on a dedicated 2 MiB-buffered TCP socket while the primary WebSocket
-        // carries 100% mouse/keyboard/touch/RPC control traffic with zero head-of-line delay!
-        if via_relay {
-            if let (Some(media_url), Some(tid)) =
-                (crate::e2ee::derive_media_relay_ws_url(endpoint), e2ee_tid)
-            {
-                if let Ok((cbind, expected_hbind, _, mut media_rx_cipher)) =
-                    crate::e2ee::derive_media_channel_ciphers(&tid)
-                {
-                    let cli_media = Arc::clone(&client);
-                    let mut dead_rx_media = dead_tx.subscribe();
-                    let last_rx_media = Arc::clone(&last_rx_ms);
-                    tokio::spawn(async move {
-                        let Ok(Ok((m_stream, mut m_rx_buf))) = tokio::time::timeout(
-                            Duration::from_secs(6),
-                            client_ws_connect(&media_url, "/krp"),
-                        )
+        // Adaptive Multi-Lane Striped Relay Media Pool:
+        // - `v0.1.9+` relays advertise `X-KuKu-Relay-Caps` (`protocol_version >= 2`, `max_parallel_lanes`):
+        //   pairs `N` concurrent `4 MiB`-buffered TCP WebSockets (`/v1/relay/{sid}__media`, `__media_1`..)
+        //   so cross-ISP / BGP video frames stripe across independent TCP congestion windows & CPU cores
+        //   with zero single-flow head-of-line blocking!
+        // - Legacy `v0.1.8` relays (`relay_caps.is_none()`) gracefully open lane `0` (`__media`) only.
+        if via_relay
+            && let Some(tid) = e2ee_tid
+        {
+            let desired_lanes = crate::net_profile::active_network_profile()
+                .relay_parallel_lanes
+                .clamp(1, 8);
+            let effective_lanes = match relay_caps.as_ref() {
+                Some(caps) if caps.protocol_version >= 2 => {
+                    desired_lanes.min(caps.max_parallel_lanes.clamp(1, 8))
+                }
+                _ => 1,
+            };
+            for lane_idx in 0..effective_lanes {
+                let Some(media_url) =
+                    crate::e2ee::derive_media_relay_lane_ws_url(endpoint, lane_idx)
+                else {
+                    continue;
+                };
+                let Ok((cbind, expected_hbind, _, mut media_rx_cipher)) =
+                    crate::e2ee::derive_media_lane_ciphers(&tid, lane_idx)
+                else {
+                    continue;
+                };
+                let cli_media = Arc::clone(&client);
+                let mut dead_rx_media = dead_tx.subscribe();
+                let last_rx_media = Arc::clone(&last_rx_ms);
+                tokio::spawn(async move {
+                    let Ok(Ok((m_stream, mut m_rx_buf, _))) = tokio::time::timeout(
+                        Duration::from_secs(6),
+                        client_ws_connect_with_caps(&media_url, "/krp"),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let (mut m_reader, mut m_writer) = tokio::io::split(m_stream);
+                    if write_ws_frame(&mut m_writer, 0x2, &cbind, true)
                         .await
-                        else {
-                            return;
-                        };
-                        let (mut m_reader, mut m_writer) = tokio::io::split(m_stream);
-                        if write_ws_frame(&mut m_writer, 0x2, &cbind, true)
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        let mut m_frag: Option<(u8, Vec<u8>)> = None;
-                        let mut m_chunk = vec![0u8; 65_536];
-                        let verified = tokio::time::timeout(Duration::from_secs(8), async {
-                            loop {
-                                while let Ok(Some(f)) =
-                                    try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag)
-                                {
-                                    match f {
-                                        WsFrame::Binary(b) => {
-                                            return crate::e2ee::constant_time_eq_34(
-                                                &b,
-                                                &expected_hbind,
-                                            );
-                                        }
-                                        WsFrame::Ping(p) => {
-                                            let _ =
-                                                write_ws_frame(&mut m_writer, 0xA, &p, true).await;
-                                        }
-                                        WsFrame::Close => return false,
-                                        _ => {}
-                                    }
-                                }
-                                let Ok(n) = m_reader.read(&mut m_chunk).await else {
-                                    return false;
-                                };
-                                if n == 0 {
-                                    return false;
-                                }
-                                m_rx_buf.extend_from_slice(&m_chunk[..n]);
-                            }
-                        })
-                        .await
-                        .unwrap_or(false);
-                        if !verified {
-                            return;
-                        }
-
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut m_frag: Option<(u8, Vec<u8>)> = None;
+                    let mut m_chunk = vec![0u8; 65_536];
+                    let verified = tokio::time::timeout(Duration::from_secs(8), async {
                         loop {
-                            while let Ok(Some(raw_f)) =
+                            while let Ok(Some(f)) =
                                 try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag)
                             {
-                                last_rx_media.store(
-                                    session_started_at.elapsed().as_millis() as u64,
-                                    Ordering::Relaxed,
-                                );
-                                match raw_f {
-                                    WsFrame::Close => return,
+                                match f {
+                                    WsFrame::Binary(b) => {
+                                        return crate::e2ee::constant_time_eq_34(
+                                            &b,
+                                            &expected_hbind,
+                                        );
+                                    }
                                     WsFrame::Ping(p) => {
-                                        let _ =
-                                            write_ws_frame(&mut m_writer, 0xA, &p, true).await;
+                                        let _ = write_ws_frame(&mut m_writer, 0xA, &p, true).await;
                                     }
-                                    WsFrame::Binary(sealed) => {
-                                        let Ok((inner_op, plain)) = media_rx_cipher.open(&sealed)
-                                        else {
-                                            return;
-                                        };
-                                        if inner_op == crate::e2ee::E2EE_INNER_BINARY
-                                            && plain.first() == Some(&OP_VIDEO_FRAME)
-                                        {
-                                            ingest_inbound_video_packet(&cli_media, &plain);
-                                        }
-                                    }
+                                    WsFrame::Close => return false,
                                     _ => {}
                                 }
                             }
-                            tokio::select! {
-                                biased;
-                                _ = dead_rx_media.changed() => {
-                                    if *dead_rx_media.borrow() {
-                                        let _ = write_ws_frame(&mut m_writer, 0x8, &[], true).await;
-                                        break;
+                            let Ok(n) = m_reader.read(&mut m_chunk).await else {
+                                return false;
+                            };
+                            if n == 0 {
+                                return false;
+                            }
+                            m_rx_buf.extend_from_slice(&m_chunk[..n]);
+                        }
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if !verified {
+                        return;
+                    }
+
+                    loop {
+                        while let Ok(Some(raw_f)) =
+                            try_pop_ws_frame_stateful(&mut m_rx_buf, &mut m_frag)
+                        {
+                            last_rx_media.store(
+                                session_started_at.elapsed().as_millis() as u64,
+                                Ordering::Relaxed,
+                            );
+                            match raw_f {
+                                WsFrame::Close => return,
+                                WsFrame::Ping(p) => {
+                                    let _ = write_ws_frame(&mut m_writer, 0xA, &p, true).await;
+                                }
+                                WsFrame::Binary(sealed) => {
+                                    let Ok((inner_op, plain)) = media_rx_cipher.open(&sealed)
+                                    else {
+                                        return;
+                                    };
+                                    if inner_op == crate::e2ee::E2EE_INNER_BINARY
+                                        && plain.first() == Some(&OP_VIDEO_FRAME)
+                                    {
+                                        ingest_inbound_video_packet(&cli_media, &plain);
                                     }
                                 }
-                                r = m_reader.read(&mut m_chunk) => {
-                                    match r {
-                                        Ok(n) if n > 0 => {
-                                            m_rx_buf.extend_from_slice(&m_chunk[..n]);
-                                        }
-                                        _ => break,
+                                _ => {}
+                            }
+                        }
+                        tokio::select! {
+                            biased;
+                            _ = dead_rx_media.changed() => {
+                                if *dead_rx_media.borrow() {
+                                    let _ = write_ws_frame(&mut m_writer, 0x8, &[], true).await;
+                                    break;
+                                }
+                            }
+                            r = m_reader.read(&mut m_chunk) => {
+                                match r {
+                                    Ok(n) if n > 0 => {
+                                        m_rx_buf.extend_from_slice(&m_chunk[..n]);
                                     }
+                                    _ => break,
                                 }
                             }
                         }
-                    });
-                }
+                    }
+                });
             }
         }
         tokio::spawn(async move {
@@ -2233,21 +2307,77 @@ impl KrpRemoteClient {
 fn bind_connected_client_udp_socket(
     peer_sock: std::net::SocketAddr,
 ) -> Option<tokio::net::UdpSocket> {
-    let bind_any: std::net::SocketAddr = if peer_sock.is_ipv6() {
-        ([0u16; 8], 0).into()
-    } else {
-        ([0, 0, 0, 0], 0).into()
+    bind_connected_client_udp_socket_with_mode(peer_sock, true).map(|(s, _)| s)
+}
+
+fn bind_connected_client_udp_socket_with_mode(
+    peer_sock: std::net::SocketAddr,
+    prefer_physical_nic: bool,
+) -> Option<(tokio::net::UdpSocket, bool)> {
+    let try_build = |nic_bind: Option<(std::net::Ipv4Addr, Option<u32>)>| -> Option<std::net::UdpSocket> {
+        let domain = if peer_sock.is_ipv6() {
+            socket2::Domain::IPV6
+        } else {
+            socket2::Domain::IPV4
+        };
+        let raw_sock = socket2::Socket::new(
+            domain,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .ok()?;
+        let sref = socket2::SockRef::from(&raw_sock);
+        let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
+        let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+        if let Some((local_v4, if_idx)) = nic_bind {
+            crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+            let bind_sa = std::net::SocketAddr::from((local_v4, 0));
+            raw_sock.bind(&bind_sa.into()).ok()?;
+        } else {
+            let bind_any: std::net::SocketAddr = if peer_sock.is_ipv6() {
+                ([0u16; 8], 0).into()
+            } else {
+                ([0, 0, 0, 0], 0).into()
+            };
+            raw_sock.bind(&bind_any.into()).ok()?;
+        }
+        let std_udp: std::net::UdpSocket = raw_sock.into();
+        let _ = std_udp.set_nonblocking(true);
+        std_udp.connect(peer_sock).ok()?;
+        Some(std_udp)
     };
-    let std_udp = std::net::UdpSocket::bind(bind_any).ok()?;
-    crate::udp_fast::tune_udp_socket_buffers(&std_udp);
-    let _ = std_udp.set_nonblocking(true);
-    std_udp.connect(peer_sock).ok()?;
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+
+    let (std_udp, used_phys) = match peer_sock.ip() {
+        std::net::IpAddr::V4(v4) if prefer_physical_nic => {
+            if let Some(phys_bind) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
+                if let Some(u) = try_build(Some(phys_bind)) {
+                    (u, true)
+                } else {
+                    let virt = crate::discovery::find_local_virtual_nic_bind_v4(v4);
+                    let u = virt.and_then(|vb| try_build(Some(vb))).or_else(|| try_build(None))?;
+                    (u, false)
+                }
+            } else {
+                let virt = crate::discovery::find_local_virtual_nic_bind_v4(v4);
+                let u = virt.and_then(|vb| try_build(Some(vb))).or_else(|| try_build(None))?;
+                (u, false)
+            }
+        }
+        std::net::IpAddr::V4(v4) => {
+            let virt = crate::discovery::find_local_virtual_nic_bind_v4(v4);
+            let u = virt.and_then(|vb| try_build(Some(vb))).or_else(|| try_build(None))?;
+            (u, false)
+        }
+        std::net::IpAddr::V6(_) => (try_build(None)?, false),
+    };
+
+    let tok_sock = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let _enter = handle.enter();
-        tokio::net::UdpSocket::from_std(std_udp).ok()
+        tokio::net::UdpSocket::from_std(std_udp).ok()?
     } else {
-        tokio::net::UdpSocket::from_std(std_udp).ok()
-    }
+        tokio::net::UdpSocket::from_std(std_udp).ok()?
+    };
+    Some((tok_sock, used_phys))
 }
 
 #[allow(dead_code)]

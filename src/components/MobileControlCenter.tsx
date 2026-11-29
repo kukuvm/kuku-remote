@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { remoteApi } from "../api/remote";
 import type {
   BuiltinKeymapSummary,
@@ -117,6 +117,168 @@ function ToggleSwitch({ checked, onChange }: { checked: boolean; onChange: () =>
   );
 }
 
+function InteractiveRangeSlider({
+  value,
+  min,
+  max,
+  step,
+  onCommit,
+}: {
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onCommit: (next: number) => void;
+}) {
+  const [draft, setDraft] = useState<number>(value);
+  const draggingRef = useRef(false);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const lastEmitAtRef = useRef(0);
+
+  useEffect(() => {
+    if (!draggingRef.current) {
+      setDraft(value);
+    }
+  }, [value]);
+
+  const snapValue = (raw: number) => {
+    const clamped = Math.min(max, Math.max(min, raw));
+    const snapped = Math.round((clamped - min) / step) * step + min;
+    const inv = Math.round(1 / step) || 20;
+    return Math.min(max, Math.max(min, Math.round(snapped * inv) / inv));
+  };
+
+  const computeFromClient = (clientX: number, clientY: number) => {
+    const el = trackRef.current;
+    if (!el) return draft;
+    const rect = el.getBoundingClientRect();
+    const isRotatedVertical = rect.height > rect.width * 1.4;
+    const ratio = isRotatedVertical
+      ? (clientY - rect.top) / Math.max(1, rect.height)
+      : (clientX - rect.left) / Math.max(1, rect.width);
+    return snapValue(min + Math.min(1, Math.max(0, ratio)) * (max - min));
+  };
+
+  const pct = Math.min(100, Math.max(0, ((draft - min) / Math.max(0.0001, max - min)) * 100));
+
+  const stepBy = (delta: number) => {
+    const next = snapValue(draft + delta);
+    setDraft(next);
+    onCommit(next);
+  };
+
+  return (
+    <div
+      className="kr-kuku-floating-ctl"
+      style={{ display: "flex", alignItems: "center", gap: 8, width: "100%", userSelect: "none" }}
+      onPointerDown={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        className="kr-btn"
+        style={{ width: 28, minWidth: 28, height: 28, minHeight: 28, padding: 0, fontSize: 15, fontWeight: 700 }}
+        onClick={() => stepBy(-step * 2)}
+      >
+        −
+      </button>
+      <div
+        ref={trackRef}
+        role="slider"
+        aria-valuemin={min}
+        aria-valuemax={max}
+        aria-valuenow={draft}
+        style={{
+          flex: 1,
+          height: 32,
+          display: "flex",
+          alignItems: "center",
+          position: "relative",
+          cursor: "pointer",
+          touchAction: "none",
+        }}
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          e.preventDefault();
+          draggingRef.current = true;
+          e.currentTarget.setPointerCapture?.(e.pointerId);
+          const next = computeFromClient(e.clientX, e.clientY);
+          setDraft(next);
+          lastEmitAtRef.current = Date.now();
+          onCommit(next);
+        }}
+        onPointerMove={(e) => {
+          if (!draggingRef.current) return;
+          e.stopPropagation();
+          const next = computeFromClient(e.clientX, e.clientY);
+          setDraft(next);
+          const now = Date.now();
+          if (now - lastEmitAtRef.current >= 90) {
+            lastEmitAtRef.current = now;
+            onCommit(next);
+          }
+        }}
+        onPointerUp={(e) => {
+          if (!draggingRef.current) return;
+          e.stopPropagation();
+          draggingRef.current = false;
+          const next = computeFromClient(e.clientX, e.clientY);
+          setDraft(next);
+          onCommit(next);
+        }}
+        onPointerCancel={(e) => {
+          if (!draggingRef.current) return;
+          e.stopPropagation();
+          draggingRef.current = false;
+          onCommit(draft);
+        }}
+      >
+        <div
+          style={{
+            width: "100%",
+            height: 6,
+            borderRadius: 999,
+            background: "rgba(255, 255, 255, 0.16)",
+            position: "relative",
+            overflow: "hidden",
+          }}
+        >
+          <div
+            style={{
+              width: `${pct}%`,
+              height: "100%",
+              borderRadius: 999,
+              background: "linear-gradient(90deg, #6366f1 0%, #22d3ee 100%)",
+            }}
+          />
+        </div>
+        <div
+          style={{
+            position: "absolute",
+            left: `${pct}%`,
+            top: "50%",
+            width: 18,
+            height: 18,
+            borderRadius: 999,
+            background: "#ffffff",
+            border: "2.5px solid #6366f1",
+            boxShadow: "0 2px 8px rgba(0,0,0,0.45)",
+            transform: "translate(-50%, -50%)",
+            pointerEvents: "none",
+          }}
+        />
+      </div>
+      <button
+        type="button"
+        className="kr-btn"
+        style={{ width: 28, minWidth: 28, height: 28, minHeight: 28, padding: 0, fontSize: 15, fontWeight: 700 }}
+        onClick={() => stepBy(step * 2)}
+      >
+        +
+      </button>
+    </div>
+  );
+}
+
 export function MobileControlCenter(props: MobileControlCenterProps) {
   const {
     t,
@@ -178,8 +340,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onToggleShowHudStats,
     edgeShortcutsVisible,
     onToggleEdgeShortcuts,
-    forceSafeRelay,
-    onToggleForceSafeRelay,
+    forceSafeRelay: _forceSafeRelay,
+    onToggleForceSafeRelay: _onToggleForceSafeRelay,
     presets,
     activeKeymap,
     onToggleKeymapMaster,
@@ -280,7 +442,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
 
   return (
     <div
-      className="kr-kuku-sheet-backdrop"
+      className="kr-kuku-sheet-backdrop kr-kuku-floating-ctl"
+      onPointerDown={(e) => e.stopPropagation()}
+      onWheel={(e) => e.stopPropagation()}
       onClick={() => {
         setPage("main");
         onClose();
@@ -288,6 +452,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     >
       <div
         className="kr-kuku-sheet kr-kuku-floating-ctl"
+        onPointerDown={(e) => e.stopPropagation()}
+        onWheel={(e) => e.stopPropagation()}
         onClick={(e) => e.stopPropagation()}
       >
         {page === "main" && (
@@ -695,14 +861,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         : `${customBitrateMbps ?? 1} Mbps`}
                     </strong>
                   </div>
-                  <input
-                    type="range"
+                  <InteractiveRangeSlider
                     min={0.15}
-                    max={25}
+                    max={50}
                     step={0.05}
                     value={customBitrateMbps ?? 1}
-                    onChange={(e) => {
-                      const val = Math.round(Number(e.target.value) * 20) / 20;
+                    onCommit={(val) => {
                       const basePreset: StreamQualityPreset =
                         val <= 0.3
                           ? "ultra_low"
@@ -715,10 +879,9 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           : "ultra";
                       onApplyStreamQuality(basePreset, val);
                     }}
-                    style={{ width: "100%", accentColor: "#6366f1" }}
                   />
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                    {[0.2, 0.5, 1, 2, 6, 15].map((mb) => (
+                    {[0.2, 0.5, 1, 2, 6, 15, 30, 50].map((mb) => (
                       <button
                         key={mb}
                         type="button"
@@ -879,14 +1042,12 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                       <span>{t("kuku.periphPtrSpeed")}</span>
                       <strong style={{ color: "#67e8f9" }}>{pointerSpeed.toFixed(1)}x</strong>
                     </div>
-                    <input
-                      type="range"
+                    <InteractiveRangeSlider
                       min={0.6}
                       max={2.2}
                       step={0.1}
                       value={pointerSpeed}
-                      onChange={(e) => onChangePointerSpeed(Number(e.target.value))}
-                      style={{ width: "100%", accentColor: "#6366f1" }}
+                      onCommit={(val) => onChangePointerSpeed(val)}
                     />
                   </div>
 
@@ -967,16 +1128,6 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <span>›</span>
                 </span>
               </button>
-
-              <div className="kr-kuku-row-item">
-                <div>
-                  <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.moreSafeRelayTitle")}</div>
-                  <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
-                    {t("kuku.moreSafeRelayDesc")}
-                  </div>
-                </div>
-                <ToggleSwitch checked={forceSafeRelay} onChange={onToggleForceSafeRelay} />
-              </div>
 
               <button
                 type="button"
@@ -1134,10 +1285,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netLiveSpeed")}</span>
                 <strong style={{ color: "#67e8f9" }}>
-                  {liveSpeedKbps <= 0
+                  {liveSpeedKbps / 8 < 0.5
                     ? t("kuku.netIdleZeroSpeed")
-                    : liveSpeedKbps >= 1024
-                    ? `${(liveSpeedKbps / 1024).toFixed(2)} Mbps (${Math.round(liveSpeedKbps / 8)} KB/s)`
+                    : liveSpeedKbps / 8 >= 1024
+                    ? `${(liveSpeedKbps / 8 / 1024).toFixed(2)} MB/s`
                     : `${Math.max(1, Math.round(liveSpeedKbps / 8))} KB/s`}
                 </strong>
               </div>

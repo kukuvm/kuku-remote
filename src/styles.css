@@ -710,7 +710,6 @@ select {
   position: relative;
   overflow: hidden;
   container-type: size;
-  touch-action: none;
 }
 
 .kr-stage-frame-box {
@@ -721,6 +720,7 @@ select {
   border: 1px solid var(--border-strong);
   box-shadow: var(--shadow-sm);
   background: var(--bg-surface);
+  touch-action: none;
 }
 
 /* KuKu-Remote Immersive Full-Screen Mobile Stage (zero rounded corners, full-bleed pinch zoom,
@@ -791,6 +791,8 @@ select {
     display: inline-flex;
     align-items: center;
     gap: 6px;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .kr-kuku-floating-layer {
@@ -892,18 +894,18 @@ select {
     transform: translateY(100%);
   }
 
-  /* Landscape layout (OS landscape OR forced 90° rotation): dock 100% transparent 4-button bar as right vertical rail */
+  /* Landscape layout (OS landscape OR forced 90° rotation): dock 100% transparent 4-button bar inward on right rail */
   .kr-stage-main.kr-landscape-mode .kr-kuku-bottom-bar {
     left: auto;
     top: 0;
-    right: 0;
+    right: calc(14px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
     bottom: 0;
-    width: 58px;
+    width: 74px;
     min-height: 0;
     grid-template-columns: 1fr;
     grid-template-rows: repeat(4, 1fr);
     padding: calc(10px + max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)))
-      calc(4px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))
+      4px
       calc(10px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))
       4px;
     border: none !important;
@@ -911,7 +913,7 @@ select {
   }
 
   .kr-stage-main.kr-landscape-mode .kr-kuku-top-hud {
-    right: calc(64px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
+    right: calc(92px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)));
   }
 
   /* CSS 90° Stage Rotation Fallback when OS Portrait Orientation Lock is enabled */
@@ -969,7 +971,7 @@ select {
     width: min(520px, 100%);
     max-height: 78dvh;
     border-radius: 20px 20px 0 0;
-    background: rgba(20, 22, 30, 0.66);
+    background: rgba(20, 22, 30, 0.78);
     backdrop-filter: blur(24px);
     -webkit-backdrop-filter: blur(24px);
     border-top: 1px solid rgba(255, 255, 255, 0.16);
@@ -979,7 +981,14 @@ select {
     flex-direction: column;
     gap: 12px;
     overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior: contain;
+    touch-action: pan-y;
     color: #f4f4f5;
+  }
+
+  .kr-kuku-sheet > * {
+    flex-shrink: 0;
   }
 
   .kr-kuku-quick-strip {
@@ -989,6 +998,8 @@ select {
     overflow-x: auto;
     padding-bottom: 2px;
     scrollbar-width: none;
+    flex-shrink: 0;
+    touch-action: pan-x pan-y;
   }
   .kr-kuku-quick-strip::-webkit-scrollbar {
     display: none;
@@ -1037,6 +1048,7 @@ select {
     display: flex;
     flex-direction: column;
     overflow: hidden;
+    flex-shrink: 0;
   }
 
   .kr-kuku-row-item {
@@ -1553,17 +1565,22 @@ select {
     font-size: 12px;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-sheet-backdrop {
-    padding: 8px calc(12px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))
-      8px calc(12px + max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)));
+    padding: calc(10px + max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)))
+      calc(16px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))
+      calc(10px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))
+      calc(16px + max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)));
     align-items: center;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-sheet {
     width: min(560px, 100%);
-    max-height: calc(100dvh - 16px);
+    max-height: calc(
+      100dvh - 20px - max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)) -
+        max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px))
+    );
     border-radius: 16px;
     border: 1px solid rgba(255, 255, 255, 0.16);
-    padding: 10px 14px 12px;
-    gap: 8px;
+    padding: 12px 14px 16px;
+    gap: 10px;
   }
   .kr-stage-main.kr-landscape-mode .kr-kuku-quick-tile {
     width: 68px;

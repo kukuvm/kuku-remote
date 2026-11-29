@@ -427,6 +427,7 @@ mod platform {
         fn kuku_macos_free_buffer(ptr: *mut u8);
         fn kuku_macos_current_cursor_shape() -> u8;
         fn kuku_macos_trigger_dock_action(kind: i32) -> i32;
+        fn kuku_macos_set_privacy_blackout(enabled: i32);
 
         // From CoreGraphics & CoreFoundation
         fn CGGetActiveDisplayList(
@@ -1423,6 +1424,15 @@ mod platform {
             other => Err(format!("unsupported macOS key combo '{other}'")),
         }
     }
+
+    pub fn set_privacy_blackout(enabled: bool) {
+        if cfg!(test) {
+            return;
+        }
+        unsafe {
+            kuku_macos_set_privacy_blackout(if enabled { 1 } else { 0 });
+        }
+    }
 }
 
 // ============================================================================
@@ -1611,6 +1621,54 @@ mod platform {
             dwflags: u32,
             lparam: *mut c_void,
         ) -> i32;
+        fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DefWindowProcW(
+            hwnd: *mut c_void,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        fn SetLayeredWindowAttributes(
+            hwnd: *mut c_void,
+            cr_key: u32,
+            b_alpha: u8,
+            dw_flags: u32,
+        ) -> i32;
+        fn SetWindowDisplayAffinity(hwnd: *mut c_void, dw_affinity: u32) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_insert_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn PeekMessageW(
+            lp_msg: *mut WINMSG,
+            hwnd: *mut c_void,
+            w_msg_filter_min: u32,
+            w_msg_filter_max: u32,
+            w_remove_msg: u32,
+        ) -> i32;
+        fn TranslateMessage(lp_msg: *const WINMSG) -> i32;
+        fn DispatchMessageW(lp_msg: *const WINMSG) -> isize;
+        fn GetAsyncKeyState(v_key: i32) -> i16;
     }
 
     #[link(name = "winmm")]
@@ -1632,6 +1690,7 @@ mod platform {
         ) -> *mut c_void;
         fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
         fn DeleteObject(ho: *mut c_void) -> i32;
+        fn CreateSolidBrush(color: u32) -> *mut c_void;
         fn BitBlt(
             hdc: *mut c_void,
             x: i32,
@@ -3490,6 +3549,32 @@ mod platform {
         }
     }
 
+    #[repr(C)]
+    struct WNDCLASSEXW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: *mut c_void,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct WINMSG {
+        hwnd: *mut c_void,
+        message: u32,
+        w_param: usize,
+        l_param: isize,
+        time: u32,
+        pt: POINT,
+    }
+
     pub fn set_clipboard(text: &str) -> Result<(), String> {
         let mut utf16: Vec<u16> = text.encode_utf16().collect();
         utf16.push(0);
@@ -3511,6 +3596,178 @@ mod platform {
             CloseClipboard();
         }
         Ok(())
+    }
+
+    static WIN_BLACKOUT_WANTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static WIN_BLACKOUT_THREAD_RUNNING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    extern "system" fn blackout_wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// Windows 10 (2004+) / Windows 11 Privacy Screen Blackout:
+    /// Spawns a topmost click-through (`WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT |
+    /// WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`) solid `#000000` curtain across the entire virtual
+    /// desktop (`SM_XVIRTUALSCREEN..SM_CYVIRTUALSCREEN`) with `WDA_EXCLUDEFROMCAPTURE (0x11)` so
+    /// physical monitors turn pitch-black while DXGI/BitBlt screen capture and `SendInput`
+    /// continue operating on the real desktop windows underneath!
+    pub fn set_privacy_blackout(enabled: bool) {
+        if cfg!(test) {
+            return;
+        }
+        WIN_BLACKOUT_WANTED.store(enabled, Ordering::SeqCst);
+        if !enabled {
+            return;
+        }
+        if WIN_BLACKOUT_THREAD_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        std::thread::spawn(|| {
+            unsafe {
+                let h_inst = GetModuleHandleW(ptr::null());
+                let class_name: Vec<u16> = "KuKuPrivacyCurtainWnd\0".encode_utf16().collect();
+                let title: Vec<u16> = "KuKuPrivacyCurtain\0".encode_utf16().collect();
+                let black_brush = CreateSolidBrush(0x0000_0000);
+                let wc = WNDCLASSEXW {
+                    cb_size: size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfn_wnd_proc: blackout_wnd_proc,
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: h_inst,
+                    h_icon: ptr::null_mut(),
+                    h_cursor: ptr::null_mut(),
+                    hbr_background: black_brush,
+                    lpsz_menu_name: ptr::null(),
+                    lpsz_class_name: class_name.as_ptr(),
+                    h_icon_sm: ptr::null_mut(),
+                };
+                let _ = RegisterClassExW(&wc);
+
+                let mut vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                let mut vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                let mut vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
+                let mut vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
+
+                const WS_POPUP: u32 = 0x8000_0000;
+                const WS_VISIBLE: u32 = 0x1000_0000;
+                const WS_EX_TOPMOST: u32 = 0x0000_0008;
+                const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+                const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+                const WS_EX_LAYERED: u32 = 0x0008_0000;
+                const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+                const LWA_ALPHA: u32 = 0x0000_0002;
+                const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+                const PM_REMOVE: u32 = 0x0001;
+                const SWP_NOACTIVATE: u32 = 0x0010;
+                const SWP_SHOWWINDOW: u32 = 0x0040;
+                let hwnd_topmost = (-1isize) as *mut c_void;
+
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST
+                        | WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE,
+                    class_name.as_ptr(),
+                    title.as_ptr(),
+                    WS_POPUP | WS_VISIBLE,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    h_inst,
+                    ptr::null_mut(),
+                );
+                if hwnd.is_null() {
+                    if !black_brush.is_null() {
+                        let _ = DeleteObject(black_brush);
+                    }
+                    WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
+                    return;
+                }
+                let _ = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
+                    // Older pre-2004 build cannot exclude curtain from DXGI/BitBlt capture;
+                    // tear down cleanly rather than blinding the remote controller's stream.
+                    let _ = DestroyWindow(hwnd);
+                    if !black_brush.is_null() {
+                        let _ = DeleteObject(black_brush);
+                    }
+                    WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
+                    WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
+                    return;
+                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    hwnd_topmost,
+                    vx,
+                    vy,
+                    vw,
+                    vh,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+
+                let mut msg: WINMSG = zeroed();
+                let mut tick: u32 = 0;
+                while WIN_BLACKOUT_WANTED.load(Ordering::SeqCst) {
+                    while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        let _ = TranslateMessage(&msg);
+                        let _ = DispatchMessageW(&msg);
+                    }
+                    // Local physical emergency failsafe: Ctrl + Alt + Shift + B
+                    let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0;
+                    let alt = (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0;
+                    let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0;
+                    let key_b = (GetAsyncKeyState(0x42) as u16 & 0x8000) != 0;
+                    if ctrl && alt && shift && key_b {
+                        WIN_BLACKOUT_WANTED.store(false, Ordering::SeqCst);
+                        break;
+                    }
+                    tick = tick.wrapping_add(1);
+                    if tick % 20 == 0 {
+                        let nx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                        let ny = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                        let nw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
+                        let nh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(480);
+                        if nx != vx || ny != vy || nw != vw || nh != vh {
+                            vx = nx;
+                            vy = ny;
+                            vw = nw;
+                            vh = nh;
+                        }
+                        let _ = SetWindowPos(
+                            hwnd,
+                            hwnd_topmost,
+                            vx,
+                            vy,
+                            vw,
+                            vh,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+
+                let _ = DestroyWindow(hwnd);
+                if !black_brush.is_null() {
+                    let _ = DeleteObject(black_brush);
+                }
+            }
+            WIN_BLACKOUT_THREAD_RUNNING.store(false, Ordering::SeqCst);
+        });
     }
 }
 
@@ -3627,6 +3884,69 @@ mod platform {
     }
 
     pub fn restore_all_display_resolutions() {}
+
+    static LINUX_DIMMED_OUTPUTS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+        std::sync::OnceLock::new();
+
+    /// Linux X11 Privacy Screen Blackout via hardware CRTC LUT brightness (`xrandr --brightness 0.0`):
+    /// Dims physical connected outputs to pure black while keeping the X11/PipeWire framebuffer
+    /// 100% visible to remote capture and mouse/keyboard input completely unaffected.
+    pub fn set_privacy_blackout(enabled: bool) {
+        if cfg!(test) {
+            return;
+        }
+        let store = LINUX_DIMMED_OUTPUTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        if enabled {
+            let mut dimmed = Vec::new();
+            if let Ok(out) = std::process::Command::new("xrandr").arg("--query").output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    for line in txt.lines() {
+                        if line.contains(" connected") {
+                            if let Some(name) = line.split_whitespace().next() {
+                                if std::process::Command::new("xrandr")
+                                    .args(["--output", name, "--brightness", "0.0"])
+                                    .status()
+                                    .is_ok_and(|s| s.success())
+                                {
+                                    dimmed.push(name.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(mut g) = store.lock() {
+                *g = dimmed;
+            }
+        } else {
+            let prev = store
+                .lock()
+                .ok()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if !prev.is_empty() {
+                for name in prev {
+                    let _ = std::process::Command::new("xrandr")
+                        .args(["--output", &name, "--brightness", "1.0"])
+                        .status();
+                }
+            } else if let Ok(out) = std::process::Command::new("xrandr").arg("--query").output() {
+                if out.status.success() {
+                    let txt = String::from_utf8_lossy(&out.stdout);
+                    for line in txt.lines() {
+                        if line.contains(" connected") {
+                            if let Some(name) = line.split_whitespace().next() {
+                                let _ = std::process::Command::new("xrandr")
+                                    .args(["--output", name, "--brightness", "1.0"])
+                                    .status();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub use platform::{
@@ -3635,9 +3955,9 @@ pub use platform::{
     list_monitors, permission_status, release_single_instance_mutex, request_h264_keyframe,
     request_permission, restore_all_display_resolutions, send_key_combo, set_capture_fps,
     set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode, set_max_height,
-    set_monitor_display_resolution, stop_capture, sync_host_power_keepawake, take_captured_h264,
-    take_captured_rgba, take_captured_video, try_acquire_single_instance_or_signal_existing,
-    wake_capture,
+    set_monitor_display_resolution, set_privacy_blackout, stop_capture, sync_host_power_keepawake,
+    take_captured_h264, take_captured_rgba, take_captured_video,
+    try_acquire_single_instance_or_signal_existing, wake_capture,
 };
 
 #[cfg(target_os = "windows")]

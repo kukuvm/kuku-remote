@@ -735,6 +735,12 @@ static volatile int gLegacyDefaultsCleaned = 0;
 static CFAbsoluteTime gLastA11yPromptAt = 0.0;
 static CFAbsoluteTime gLastSckStartAttemptAt = 0.0;
 
+static os_unfair_lock gBlackoutLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableArray<NSWindow *> *gBlackoutWindows = nil;
+static NSMutableSet<NSNumber *> *gBlackoutWindowIds = nil;
+static id gBlackoutGlobalMonitor = nil;
+static id gBlackoutLocalMonitor = nil;
+
 static KukuMacCaptureOutput *kuku_get_capture_singleton(void) {
     os_unfair_lock_lock(&gInitLock);
     if (!gCapture) {
@@ -743,6 +749,28 @@ static KukuMacCaptureOutput *kuku_get_capture_singleton(void) {
     KukuMacCaptureOutput *inst = gCapture;
     os_unfair_lock_unlock(&gInitLock);
     return inst;
+}
+
+static NSArray<SCWindow *> *kuku_macos_excluded_scwindows(SCShareableContent *content) {
+    if (!content || content.windows.count == 0) {
+        return @[];
+    }
+    pid_t myPid = getpid();
+    os_unfair_lock_lock(&gBlackoutLock);
+    NSSet<NSNumber *> *curtainIds = gBlackoutWindowIds ? [gBlackoutWindowIds copy] : [NSSet set];
+    os_unfair_lock_unlock(&gBlackoutLock);
+
+    NSMutableArray<SCWindow *> *excluded = [NSMutableArray array];
+    for (SCWindow *w in content.windows) {
+        BOOL isCurtainId = [curtainIds containsObject:@(w.windowID)];
+        BOOL isOwnCurtainTitle = (w.owningApplication != nil
+            && w.owningApplication.processID == myPid
+            && [w.title isEqualToString:@"KuKuPrivacyCurtain"]);
+        if (isCurtainId || isOwnCurtainTitle) {
+            [excluded addObject:w];
+        }
+    }
+    return excluded;
 }
 
 // 100% passive, zero-popup Screen Recording grant check via WindowServer metadata.
@@ -944,7 +972,8 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
         if (clampedFps < 10) clampedFps = 10;
         if (clampedFps > 144) clampedFps = 144;
 
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+        NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content);
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
         cfg.width = outW;
         cfg.height = outH;
@@ -1450,5 +1479,171 @@ uint8_t kuku_macos_current_cursor_shape(void) {
         sLastKind = detected;
         os_unfair_lock_unlock(&sCursorLock);
         return detected;
+    }
+}
+
+static void kuku_macos_refresh_stream_filter_for_blackout(void) {
+    if (!kuku_macos_preflight_screen_capture()) {
+        return;
+    }
+    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
+    os_unfair_lock_lock(&cap->_lock);
+    SCStream *activeStream = cap->_stream;
+    uint32_t activeDisplayId = cap->_displayId;
+    BOOL isActive = cap->_active && activeStream != nil;
+    os_unfair_lock_unlock(&cap->_lock);
+    if (!isActive || !activeStream) {
+        return;
+    }
+
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                               onScreenWindowsOnly:NO
+                                                 completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+        if (error || !content || content.displays.count == 0) {
+            return;
+        }
+        SCDisplay *target = nil;
+        for (SCDisplay *d in content.displays) {
+            if (d.displayID == activeDisplayId) {
+                target = d;
+                break;
+            }
+        }
+        if (!target) {
+            target = content.displays.firstObject;
+        }
+        if (!target) {
+            return;
+        }
+        NSArray<SCWindow *> *excludedWins = kuku_macos_excluded_scwindows(content);
+        SCContentFilter *newFilter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWins];
+        [activeStream updateContentFilter:newFilter completionHandler:^(NSError * _Nullable updErr) {
+            (void)updErr;
+            os_unfair_lock_lock(&cap->_lock);
+            cap->_forceKeyframe = YES;
+            cap->_idleSettleLeft = 2;
+            os_unfair_lock_unlock(&cap->_lock);
+        }];
+    }];
+}
+
+void kuku_macos_set_privacy_blackout(int enabled);
+
+static void kuku_macos_apply_blackout_on_main(BOOL enable) {
+    @autoreleasepool {
+        os_unfair_lock_lock(&gBlackoutLock);
+        if (!gBlackoutWindows) {
+            gBlackoutWindows = [[NSMutableArray alloc] init];
+        }
+        if (!gBlackoutWindowIds) {
+            gBlackoutWindowIds = [[NSMutableSet alloc] init];
+        }
+        NSArray<NSWindow *> *existing = [gBlackoutWindows copy];
+        [gBlackoutWindows removeAllObjects];
+        [gBlackoutWindowIds removeAllObjects];
+        id oldGlobalMon = gBlackoutGlobalMonitor;
+        id oldLocalMon = gBlackoutLocalMonitor;
+        gBlackoutGlobalMonitor = nil;
+        gBlackoutLocalMonitor = nil;
+        os_unfair_lock_unlock(&gBlackoutLock);
+
+        if (oldGlobalMon) {
+            [NSEvent removeMonitor:oldGlobalMon];
+        }
+        if (oldLocalMon) {
+            [NSEvent removeMonitor:oldLocalMon];
+        }
+        for (NSWindow *w in existing) {
+            [w orderOut:nil];
+            [w close];
+        }
+
+        if (!enable) {
+            kuku_macos_refresh_stream_filter_for_blackout();
+            return;
+        }
+
+        NSArray<NSScreen *> *screens = [NSScreen screens];
+        NSMutableArray<NSWindow *> *created = [NSMutableArray arrayWithCapacity:screens.count];
+        NSMutableSet<NSNumber *> *createdIds = [NSMutableSet setWithCapacity:screens.count];
+
+        for (NSScreen *scr in screens) {
+            NSRect frame = scr.frame;
+            NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
+                                                        styleMask:NSWindowStyleMaskBorderless
+                                                          backing:NSBackingStoreBuffered
+                                                            defer:NO
+                                                           screen:scr];
+            win.releasedWhenClosed = NO;
+            win.title = @"KuKuPrivacyCurtain";
+            win.backgroundColor = [NSColor blackColor];
+            win.opaque = YES;
+            win.hasShadow = NO;
+            win.ignoresMouseEvents = YES;
+            win.sharingType = NSWindowSharingNone;
+            win.level = NSScreenSaverWindowLevel + 1;
+            win.collectionBehavior = (NSWindowCollectionBehaviorCanJoinAllSpaces
+                | NSWindowCollectionBehaviorStationary
+                | NSWindowCollectionBehaviorFullScreenAuxiliary
+                | NSWindowCollectionBehaviorIgnoresCycle);
+
+            NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];
+            root.wantsLayer = YES;
+            root.layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+
+            NSTextField *hint = [NSTextField labelWithString:@"KuKu 远程防窥黑屏保护中  ·  按 Ctrl+Option+Cmd+B 或断开远控立即恢复屏幕"];
+            hint.textColor = [NSColor colorWithWhite:1.0 alpha:0.22];
+            hint.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+            hint.alignment = NSTextAlignmentCenter;
+            [hint sizeToFit];
+            CGFloat hx = (frame.size.width - hint.frame.size.width) * 0.5;
+            if (hx < 16.0) hx = 16.0;
+            hint.frame = NSMakeRect(hx, 36.0, hint.frame.size.width, hint.frame.size.height);
+            [root addSubview:hint];
+
+            win.contentView = root;
+            [win setFrame:frame display:YES];
+            [win orderFrontRegardless];
+
+            NSInteger num = win.windowNumber;
+            if (num > 0) {
+                [createdIds addObject:@((uint32_t)num)];
+            }
+            [created addObject:win];
+        }
+
+        NSEventModifierFlags reqMods = (NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand);
+        id gMon = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent * _Nonnull ev) {
+            if (((ev.modifierFlags & reqMods) == reqMods) && ev.keyCode == 11) {
+                kuku_macos_set_privacy_blackout(0);
+            }
+        }];
+        id lMon = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent * _Nullable(NSEvent * _Nonnull ev) {
+            if (((ev.modifierFlags & reqMods) == reqMods) && ev.keyCode == 11) {
+                kuku_macos_set_privacy_blackout(0);
+                return nil;
+            }
+            return ev;
+        }];
+
+        os_unfair_lock_lock(&gBlackoutLock);
+        [gBlackoutWindows setArray:created];
+        [gBlackoutWindowIds setSet:createdIds];
+        gBlackoutGlobalMonitor = gMon;
+        gBlackoutLocalMonitor = lMon;
+        os_unfair_lock_unlock(&gBlackoutLock);
+
+        kuku_macos_refresh_stream_filter_for_blackout();
+    }
+}
+
+void kuku_macos_set_privacy_blackout(int enabled) {
+    BOOL flag = (enabled != 0);
+    if ([NSThread isMainThread]) {
+        kuku_macos_apply_blackout_on_main(flag);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            kuku_macos_apply_blackout_on_main(flag);
+        });
     }
 }
