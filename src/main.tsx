@@ -5,6 +5,10 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { I18nProvider } from "./i18n";
 import "./styles.css";
 
+if (typeof window !== "undefined" && window.location.search.includes("view=host-guard")) {
+  document.documentElement.dataset.guardView = "1";
+}
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <ErrorBoundary>

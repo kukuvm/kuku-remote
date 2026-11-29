@@ -49,6 +49,10 @@ pub struct DesktopPermissionStatus {
     pub platform: String,
     pub screen_capture_granted: bool,
     pub input_control_granted: bool,
+    #[serde(default)]
+    pub is_elevated: bool,
+    #[serde(default)]
+    pub firewall_ready: bool,
 }
 
 /// Fast 64-bit word hash over a raw BGRA/RGBA frame buffer for zero-waste static-screen detection.
@@ -255,7 +259,7 @@ pub fn hid_usage_to_windows_vk(usage: u16) -> Option<u16> {
         0x2E => 0xBB,                         // VK_OEM_PLUS
         0x2F => 0xDB,                         // VK_OEM_4 '['
         0x30 => 0xDD,                         // VK_OEM_6 ']'
-        0x31 => 0xDC,                         // VK_OEM_5 '\'
+        0x31 | 0x32 => 0xDC,                  // VK_OEM_5 '\' / Non-US '#'
         0x33 => 0xBA,                         // VK_OEM_1 ';'
         0x34 => 0xDE,                         // VK_OEM_7 '\''
         0x35 => 0xC0,                         // VK_OEM_3 '`'
@@ -277,6 +281,17 @@ pub fn hid_usage_to_windows_vk(usage: u16) -> Option<u16> {
         0x50 => 0x25,                         // VK_LEFT
         0x51 => 0x28,                         // VK_DOWN
         0x52 => 0x26,                         // VK_UP
+        0x53 => 0x90,                         // VK_NUMLOCK
+        0x54 => 0x6F,                         // VK_DIVIDE
+        0x55 => 0x6A,                         // VK_MULTIPLY
+        0x56 => 0x6D,                         // VK_SUBTRACT
+        0x57 => 0x6B,                         // VK_ADD
+        0x58 => 0x0D,                         // Numpad Enter (VK_RETURN + extended)
+        0x59..=0x61 => 0x61 + (usage - 0x59), // VK_NUMPAD1..=VK_NUMPAD9
+        0x62 => 0x60,                         // VK_NUMPAD0
+        0x63 => 0x6E,                         // VK_DECIMAL
+        0x64 => 0xE2,                         // VK_OEM_102
+        0x65 => 0x5D,                         // VK_APPS (Context Menu)
         0xE0 => 0xA2,                         // VK_LCONTROL
         0xE1 => 0xA0,                         // VK_LSHIFT
         0xE2 => 0xA4,                         // VK_LMENU
@@ -288,6 +303,18 @@ pub fn hid_usage_to_windows_vk(usage: u16) -> Option<u16> {
         _ => return None,
     };
     Some(vk)
+}
+
+/// Returns whether a Win32 Virtual-Key requires `KEYEVENTF_EXTENDEDKEY` (`0x0001`) so games,
+/// DirectX/Unreal/Unity titles, terminals, and RDP distinguish navigation/right-hand keys from Numpad.
+pub fn is_windows_extended_vk(vk: u16, hid_usage: u16) -> bool {
+    if hid_usage == 0x58 || hid_usage == 0x54 {
+        return true;
+    }
+    matches!(
+        vk,
+        0x21..=0x28 | 0x2C | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0x90 | 0xA3 | 0xA5
+    )
 }
 
 // ============================================================================
@@ -498,12 +525,24 @@ mod platform {
         out
     }
 
+    pub fn init_process_dpi_awareness() {}
+    pub fn sync_host_power_keepawake(_listening: bool, _active_controllers: usize) {}
+    pub fn try_acquire_single_instance_or_signal_existing(
+        _data_dir: &std::path::Path,
+        _allow_multi: bool,
+    ) -> bool {
+        true
+    }
+    pub fn release_single_instance_mutex() {}
+
     pub fn permission_status() -> DesktopPermissionStatus {
         DesktopPermissionStatus {
             supported: true,
             platform: "macos".into(),
             screen_capture_granted: unsafe { kuku_macos_preflight_screen_capture() != 0 },
             input_control_granted: unsafe { kuku_macos_is_accessibility_trusted() != 0 },
+            is_elevated: true,
+            firewall_ready: true,
         }
     }
 
@@ -1264,8 +1303,33 @@ mod platform {
     const MOUSEEVENTF_HWHEEL: u32 = 0x01000;
     const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
     const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
+    const KEYEVENTF_EXTENDEDKEY: u32 = 0x0001;
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const KEYEVENTF_UNICODE: u32 = 0x0004;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    struct CURSORINFO {
+        cb_size: u32,
+        flags: u32,
+        h_cursor: *mut c_void,
+        pt_screen_pos: POINT,
+    }
+
+    #[repr(C)]
+    struct ICONINFO {
+        f_icon: i32,
+        x_hotspot: u32,
+        y_hotspot: u32,
+        hbm_mask: *mut c_void,
+        hbm_color: *mut c_void,
+    }
 
     const SM_XVIRTUALSCREEN: i32 = 76;
     const SM_YVIRTUALSCREEN: i32 = 77;
@@ -1273,6 +1337,7 @@ mod platform {
     const SM_CYVIRTUALSCREEN: i32 = 79;
     const SRCCOPY: u32 = 0x00CC_0020;
     const CAPTUREBLT: u32 = 0x4000_0000;
+    const DI_NORMAL: u32 = 0x0003;
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
 
@@ -1292,12 +1357,33 @@ mod platform {
         fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn SendInput(c_inputs: u32, p_inputs: *const INPUT, cb_size: i32) -> u32;
+        fn MapVirtualKeyW(u_code: u32, u_map_type: u32) -> u32;
         fn LockWorkStation() -> i32;
         fn OpenClipboard(hwnd: *mut c_void) -> i32;
         fn CloseClipboard() -> i32;
         fn EmptyClipboard() -> i32;
         fn GetClipboardData(u_format: u32) -> *mut c_void;
         fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+        fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
+        fn CloseDesktop(h_desktop: *mut c_void) -> i32;
+        fn SetProcessDPIAware() -> i32;
+        fn GetCursorInfo(pci: *mut CURSORINFO) -> i32;
+        fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: usize) -> *mut c_void;
+        fn GetIconInfo(h_icon: *mut c_void, p_icon_info: *mut ICONINFO) -> i32;
+        fn DrawIconEx(
+            hdc: *mut c_void,
+            x_left: i32,
+            y_top: i32,
+            h_icon: *mut c_void,
+            cx_width: i32,
+            cy_width: i32,
+            istep_if_ani_cur: u32,
+            hbr_flicker_free_draw: *mut c_void,
+            di_flags: u32,
+        ) -> i32;
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
     }
 
     #[link(name = "gdi32")]
@@ -1332,6 +1418,63 @@ mod platform {
         fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
         fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn GetLastError() -> u32;
+        fn SetThreadExecutionState(es_flags: u32) -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn RegOpenKeyExW(
+            hkey: *mut c_void,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            phk_result: *mut *mut c_void,
+        ) -> i32;
+        fn RegEnumValueW(
+            hkey: *mut c_void,
+            dw_index: u32,
+            lp_value_name: *mut u16,
+            lpcch_value_name: *mut u32,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: *mut c_void) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
     }
 
     static WIN_CAPTURE_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -1688,8 +1831,32 @@ mod platform {
         let mut info: MONITORINFOEXW = unsafe { zeroed() };
         info.cb_size = size_of::<MONITORINFOEXW>() as u32;
         if unsafe { GetMonitorInfoW(hmonitor, &mut info) } != 0 {
-            let w = (info.rc_monitor.right - info.rc_monitor.left).max(320) as u32;
-            let h = (info.rc_monitor.bottom - info.rc_monitor.top).max(240) as u32;
+            let mut w = (info.rc_monitor.right - info.rc_monitor.left).max(320) as u32;
+            let mut h = (info.rc_monitor.bottom - info.rc_monitor.top).max(240) as u32;
+            let mut ox = info.rc_monitor.left;
+            let mut oy = info.rc_monitor.top;
+            let mut hz = 60u32;
+            unsafe {
+                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
+                dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+                if windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+                    windows::core::PCWSTR(info.sz_device.as_ptr()),
+                    windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS,
+                    &mut dm,
+                )
+                .as_bool()
+                {
+                    if (24..=500).contains(&dm.dmDisplayFrequency) {
+                        hz = dm.dmDisplayFrequency;
+                    }
+                    if dm.dmPelsWidth >= 320 && dm.dmPelsHeight >= 240 {
+                        w = dm.dmPelsWidth;
+                        h = dm.dmPelsHeight;
+                        ox = dm.Anonymous1.Anonymous2.dmPosition.x;
+                        oy = dm.Anonymous1.Anonymous2.dmPosition.y;
+                    }
+                }
+            }
             let idx = list.len();
             let is_primary = (info.dw_flags & 1) != 0;
             list.push(DesktopMonitorInfo {
@@ -1701,9 +1868,9 @@ mod platform {
                 },
                 width: w,
                 height: h,
-                origin_x: info.rc_monitor.left,
-                origin_y: info.rc_monitor.top,
-                refresh_rate: 60,
+                origin_x: ox,
+                origin_y: oy,
+                refresh_rate: hz,
                 is_primary,
                 native_id: hmonitor as usize as u64,
             });
@@ -1737,17 +1904,435 @@ mod platform {
         list
     }
 
-    pub fn permission_status() -> DesktopPermissionStatus {
-        DesktopPermissionStatus {
-            supported: true,
-            platform: "windows".into(),
-            screen_capture_granted: true,
-            input_control_granted: true,
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn init_process_dpi_awareness() {
+        unsafe {
+            let user32 = wide_z("user32.dll");
+            let hmod = GetModuleHandleW(user32.as_ptr());
+            if !hmod.is_null() {
+                let proc = GetProcAddress(hmod, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                if !proc.is_null() {
+                    let set_ctx: unsafe extern "system" fn(isize) -> i32 =
+                        std::mem::transmute(proc);
+                    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4, V1 = -3
+                    if set_ctx(-4) != 0 || set_ctx(-3) != 0 {
+                        return;
+                    }
+                }
+            }
+            let _ = SetProcessDPIAware();
         }
     }
 
-    pub fn request_permission(_kind: &str) -> bool {
-        true
+    static WIN_POWER_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static WIN_SINGLE_INSTANCE_MUTEX: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
+        const ES_CONTINUOUS: u32 = 0x8000_0000;
+        const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+        const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+
+        let desired = if active_controllers > 0 {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+        } else if listening {
+            ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+        } else {
+            ES_CONTINUOUS
+        };
+        if WIN_POWER_MASK.swap(desired, std::sync::atomic::Ordering::Relaxed) != desired {
+            unsafe {
+                let _ = SetThreadExecutionState(desired);
+            }
+        }
+    }
+
+    pub fn try_acquire_single_instance_or_signal_existing(
+        data_dir: &std::path::Path,
+        allow_multi: bool,
+    ) -> bool {
+        if allow_multi {
+            return true;
+        }
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        const SW_RESTORE: i32 = 9;
+        let name = wide_z(r"Local\KuKuRemoteSingleInstanceMutex");
+        unsafe {
+            let h = CreateMutexW(ptr::null_mut(), 0, name.as_ptr());
+            if h.is_null() {
+                return true;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(h);
+                let _ = std::fs::write(data_dir.join("wake.signal"), b"wake");
+                let win_title = wide_z("KuKu Remote");
+                let hwnd = FindWindowW(ptr::null(), win_title.as_ptr());
+                if !hwnd.is_null() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                return false;
+            }
+            WIN_SINGLE_INSTANCE_MUTEX
+                .store(h as usize, std::sync::atomic::Ordering::SeqCst);
+            true
+        }
+    }
+
+    pub fn release_single_instance_mutex() {
+        let prev =
+            WIN_SINGLE_INSTANCE_MUTEX.swap(0, std::sync::atomic::Ordering::SeqCst);
+        if prev != 0 {
+            unsafe {
+                let _ = CloseHandle(prev as *mut c_void);
+            }
+        }
+    }
+
+    fn cursor_hotspot_win32(h_cursor: *mut c_void) -> (i32, i32) {
+        if h_cursor.is_null() {
+            return (0, 0);
+        }
+        unsafe {
+            let mut ii: ICONINFO = zeroed();
+            if GetIconInfo(h_cursor, &mut ii) == 0 {
+                return (0, 0);
+            }
+            if !ii.hbm_mask.is_null() {
+                let _ = DeleteObject(ii.hbm_mask);
+            }
+            if !ii.hbm_color.is_null() {
+                let _ = DeleteObject(ii.hbm_color);
+            }
+            (ii.x_hotspot as i32, ii.y_hotspot as i32)
+        }
+    }
+
+    fn current_windows_exe_clean() -> Option<String> {
+        let exe = std::env::current_exe().ok()?;
+        let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+        let raw = resolved.to_string_lossy().into_owned();
+        Some(raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned())
+    }
+
+    fn is_process_elevated_win32() -> bool {
+        const TOKEN_QUERY: u32 = 0x0008;
+        const TOKEN_ELEVATION_CLASS: u32 = 20;
+        unsafe {
+            let mut token: *mut c_void = ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                || token.is_null()
+            {
+                return false;
+            }
+            let mut elevation: u32 = 0;
+            let mut ret_len: u32 = 0;
+            let ok = GetTokenInformation(
+                token,
+                TOKEN_ELEVATION_CLASS,
+                (&mut elevation as *mut u32) as *mut c_void,
+                size_of::<u32>() as u32,
+                &mut ret_len,
+            );
+            let _ = CloseHandle(token);
+            ok != 0 && elevation != 0
+        }
+    }
+
+    fn probe_screen_capture_raw() -> bool {
+        unsafe {
+            let screen_dc = GetDC(ptr::null_mut());
+            if screen_dc.is_null() {
+                return false;
+            }
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_null() {
+                let _ = ReleaseDC(ptr::null_mut(), screen_dc);
+                return false;
+            }
+            let bmi = BITMAPINFO {
+                bmi_header: BITMAPINFOHEADER {
+                    bi_size: size_of::<BITMAPINFOHEADER>() as u32,
+                    bi_width: 1,
+                    bi_height: -1,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+            let mut bits: *mut c_void = ptr::null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, 0, &mut bits, ptr::null_mut(), 0);
+            if dib.is_null() || bits.is_null() {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(ptr::null_mut(), screen_dc);
+                return false;
+            }
+            let old_obj = SelectObject(mem_dc, dib);
+            let ok = BitBlt(mem_dc, 0, 0, 1, 1, screen_dc, 0, 0, SRCCOPY);
+            let _ = SelectObject(mem_dc, old_obj);
+            let _ = DeleteObject(dib);
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(ptr::null_mut(), screen_dc);
+            ok != 0
+        }
+    }
+
+    static WIN_SCREEN_PROBE_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(bool, std::time::Instant)>>,
+    > = std::sync::OnceLock::new();
+
+    fn probe_screen_capture_win32(force: bool) -> bool {
+        let lock = WIN_SCREEN_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if !force {
+            if let Ok(g) = lock.lock() {
+                if let Some((val, ts)) = *g {
+                    if ts.elapsed() < std::time::Duration::from_millis(1500) {
+                        return val;
+                    }
+                }
+            }
+        }
+        let val = probe_screen_capture_raw();
+        if let Ok(mut g) = lock.lock() {
+            *g = Some((val, std::time::Instant::now()));
+        }
+        val
+    }
+
+    fn probe_input_desktop_win32() -> bool {
+        // DESKTOP_READOBJECTS (0x0001) | DESKTOP_WRITEOBJECTS (0x0080):
+        // Granted on interactive WinSta0\Default, denied on locked/Winlogon secure desktop.
+        const DESKTOP_INTERACTIVE_ACCESS: u32 = 0x0081;
+        unsafe {
+            let hdesk = OpenInputDesktop(0, 0, DESKTOP_INTERACTIVE_ACCESS);
+            if hdesk.is_null() {
+                return false;
+            }
+            let _ = CloseDesktop(hdesk);
+            true
+        }
+    }
+
+    fn query_firewall_rule_in_registry() -> bool {
+        const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
+        const KEY_QUERY_VALUE: u32 = 0x0001;
+        const ERROR_SUCCESS: i32 = 0;
+        const ERROR_NO_MORE_ITEMS: i32 = 259;
+        const REG_SZ: u32 = 1;
+
+        let subkey = wide_z(
+            r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules",
+        );
+        unsafe {
+            let mut hkey: *mut c_void = ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            ) != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let mut name_buf = vec![0u16; 260];
+            let mut data_buf = vec![0u16; 2048];
+            let mut found = false;
+            for idx in 0..16_384u32 {
+                let mut name_len = name_buf.len() as u32;
+                let mut reg_type: u32 = 0;
+                let mut cb_data = (data_buf.len() * 2) as u32;
+                let st = RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    ptr::null_mut(),
+                    &mut reg_type,
+                    data_buf.as_mut_ptr() as *mut u8,
+                    &mut cb_data,
+                );
+                if st == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                if st == ERROR_SUCCESS && reg_type == REG_SZ && cb_data > 4 {
+                    let u16_len = (cb_data as usize / 2).min(data_buf.len());
+                    let s = String::from_utf16_lossy(&data_buf[..u16_len]);
+                    if s.contains("Name=KuKuRemote-In-TCP")
+                        && s.contains("Action=Allow")
+                        && s.contains("Active=TRUE")
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            let _ = RegCloseKey(hkey);
+            found
+        }
+    }
+
+    static WIN_FIREWALL_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(bool, std::time::Instant)>>,
+    > = std::sync::OnceLock::new();
+    static WIN_FIREWALL_AUTO_APPLIED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn check_firewall_ready(force: bool) -> bool {
+        let lock = WIN_FIREWALL_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if !force {
+            if let Ok(g) = lock.lock() {
+                if let Some((val, ts)) = *g {
+                    if ts.elapsed() < std::time::Duration::from_secs(12) {
+                        return val;
+                    }
+                }
+            }
+        }
+        let val = query_firewall_rule_in_registry();
+        if let Ok(mut g) = lock.lock() {
+            *g = Some((val, std::time::Instant::now()));
+        }
+        val
+    }
+
+    fn apply_firewall_rules_elevated_direct(exe: &str) {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for (name, proto) in [("KuKuRemote-In-TCP", "TCP"), ("KuKuRemote-In-UDP", "UDP")] {
+            let _ = std::process::Command::new("netsh")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "delete",
+                    "rule",
+                    &format!("name={name}"),
+                ])
+                .output();
+            let _ = std::process::Command::new("netsh")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    &format!("name={name}"),
+                    "dir=in",
+                    "action=allow",
+                    &format!("program={exe}"),
+                    "enable=yes",
+                    "profile=any",
+                    &format!("protocol={proto}"),
+                ])
+                .output();
+        }
+        let _ = check_firewall_ready(true);
+    }
+
+    fn shell_execute_w(
+        verb: Option<&str>,
+        file: &str,
+        params: Option<&str>,
+        show_cmd: i32,
+    ) -> isize {
+        let verb_w = verb.map(wide_z);
+        let file_w = wide_z(file);
+        let params_w = params.map(wide_z);
+        unsafe {
+            ShellExecuteW(
+                ptr::null_mut(),
+                verb_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                file_w.as_ptr(),
+                params_w.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+                ptr::null(),
+                show_cmd,
+            )
+        }
+    }
+
+    pub fn permission_status() -> DesktopPermissionStatus {
+        let elevated = is_process_elevated_win32();
+        let fw_ready = check_firewall_ready(false);
+        if elevated
+            && !fw_ready
+            && !WIN_FIREWALL_AUTO_APPLIED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            if let Some(exe) = current_windows_exe_clean() {
+                std::thread::spawn(move || {
+                    apply_firewall_rules_elevated_direct(&exe);
+                });
+            }
+        }
+        DesktopPermissionStatus {
+            supported: true,
+            platform: "windows".into(),
+            screen_capture_granted: probe_screen_capture_win32(false),
+            input_control_granted: probe_input_desktop_win32(),
+            is_elevated: elevated,
+            firewall_ready: fw_ready,
+        }
+    }
+
+    pub fn request_permission(kind: &str) -> bool {
+        match kind {
+            "screen" | "capture" => {
+                if probe_screen_capture_win32(true) {
+                    return true;
+                }
+                let _ = shell_execute_w(Some("open"), "ms-settings:display", None, 1);
+                probe_screen_capture_win32(true)
+            }
+            "accessibility" | "input" => {
+                if probe_input_desktop_win32() {
+                    return true;
+                }
+                let _ = shell_execute_w(Some("open"), "ms-settings:easeofaccess", None, 1);
+                probe_input_desktop_win32()
+            }
+            "firewall" => {
+                let Some(exe) = current_windows_exe_clean() else {
+                    return false;
+                };
+                if is_process_elevated_win32() {
+                    apply_firewall_rules_elevated_direct(&exe);
+                    return check_firewall_ready(true);
+                }
+                let cmd_line = format!(
+                    "/c netsh advfirewall firewall delete rule name=\"KuKuRemote-In-TCP\" >nul 2>&1 & netsh advfirewall firewall delete rule name=\"KuKuRemote-In-UDP\" >nul 2>&1 & netsh advfirewall firewall add rule name=\"KuKuRemote-In-TCP\" dir=in action=allow program=\"{exe}\" enable=yes profile=any protocol=TCP & netsh advfirewall firewall add rule name=\"KuKuRemote-In-UDP\" dir=in action=allow program=\"{exe}\" enable=yes profile=any protocol=UDP"
+                );
+                let ret = shell_execute_w(Some("runas"), "cmd.exe", Some(&cmd_line), 0);
+                if ret <= 32 {
+                    return false;
+                }
+                for _ in 0..6 {
+                    std::thread::sleep(std::time::Duration::from_millis(320));
+                    if check_firewall_ready(true) {
+                        return true;
+                    }
+                }
+                check_firewall_ready(true)
+            }
+            "admin" => {
+                if is_process_elevated_win32() {
+                    return false;
+                }
+                let Some(exe) = current_windows_exe_clean() else {
+                    return false;
+                };
+                shell_execute_w(Some("runas"), &exe, Some("--relaunch-elevated"), 1) > 32
+            }
+            _ => false,
+        }
     }
 
     pub fn ensure_capture_started(_monitor: &DesktopMonitorInfo, _fps: u32) -> bool {
@@ -1878,6 +2463,33 @@ mod platform {
             ReleaseDC(ptr::null_mut(), screen_dc);
             if blt_ok == 0 {
                 return None;
+            }
+            let mut ci = CURSORINFO {
+                cb_size: size_of::<CURSORINFO>() as u32,
+                flags: 0,
+                h_cursor: ptr::null_mut(),
+                pt_screen_pos: POINT { x: 0, y: 0 },
+            };
+            if GetCursorInfo(&mut ci) != 0
+                && (ci.flags & 0x0000_0001) != 0
+                && !ci.h_cursor.is_null()
+            {
+                let (hot_x, hot_y) = cursor_hotspot_win32(ci.h_cursor);
+                let cx = ci.pt_screen_pos.x - monitor.origin_x - hot_x;
+                let cy = ci.pt_screen_pos.y - monitor.origin_y - hot_y;
+                if cx > -64 && cy > -64 && cx < w + 64 && cy < h + 64 {
+                    let _ = DrawIconEx(
+                        cache.mem_dc,
+                        cx,
+                        cy,
+                        ci.h_cursor,
+                        0,
+                        0,
+                        0,
+                        ptr::null_mut(),
+                        DI_NORMAL,
+                    );
+                }
             }
             let total = (w as usize) * (h as usize) * 4;
             let src = std::slice::from_raw_parts(cache.bits as *const u8, total);
@@ -2079,18 +2691,7 @@ mod platform {
                 ..
             } => {
                 if let Some(vk) = hid_usage_to_windows_vk(*usb_hid_usage) {
-                    send_inputs(&[INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        u: INPUT_UNION {
-                            ki: KEYBDINPUT {
-                                w_vk: vk,
-                                w_scan: 0,
-                                dw_flags: if *pressed { 0 } else { KEYEVENTF_KEYUP },
-                                time: 0,
-                                dw_extra_info: 0,
-                            },
-                        },
-                    }]);
+                    send_inputs(&[make_vk_input(vk, *usb_hid_usage, *pressed)]);
                 }
             }
             KrpInputPacket::TextCommit(text) => {
@@ -2136,86 +2737,42 @@ mod platform {
         Ok(())
     }
 
+    fn make_vk_input(vk: u16, hid_usage: u16, pressed: bool) -> INPUT {
+        let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) } as u16;
+        let mut flags = if pressed { 0 } else { KEYEVENTF_KEYUP };
+        if super::is_windows_extended_vk(vk, hid_usage) {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            u: INPUT_UNION {
+                ki: KEYBDINPUT {
+                    w_vk: vk,
+                    w_scan: scan,
+                    dw_flags: flags,
+                    time: 0,
+                    dw_extra_info: 0,
+                },
+            },
+        }
+    }
+
     fn send_vk_tap(vk: u16) {
-        send_inputs(&[
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                u: INPUT_UNION {
-                    ki: KEYBDINPUT {
-                        w_vk: vk,
-                        w_scan: 0,
-                        dw_flags: 0,
-                        time: 0,
-                        dw_extra_info: 0,
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                u: INPUT_UNION {
-                    ki: KEYBDINPUT {
-                        w_vk: vk,
-                        w_scan: 0,
-                        dw_flags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dw_extra_info: 0,
-                    },
-                },
-            },
-        ]);
+        send_inputs(&[make_vk_input(vk, 0, true), make_vk_input(vk, 0, false)]);
     }
 
     fn send_vk_chord(vks: &[u16]) {
         let mut batch = Vec::with_capacity(vks.len() * 2);
         for &vk in vks {
-            batch.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                u: INPUT_UNION {
-                    ki: KEYBDINPUT {
-                        w_vk: vk,
-                        w_scan: 0,
-                        dw_flags: 0,
-                        time: 0,
-                        dw_extra_info: 0,
-                    },
-                },
-            });
+            batch.push(make_vk_input(vk, 0, true));
         }
         for &vk in vks.iter().rev() {
-            batch.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                u: INPUT_UNION {
-                    ki: KEYBDINPUT {
-                        w_vk: vk,
-                        w_scan: 0,
-                        dw_flags: KEYEVENTF_KEYUP,
-                        time: 0,
-                        dw_extra_info: 0,
-                    },
-                },
-            });
+            batch.push(make_vk_input(vk, 0, false));
         }
         send_inputs(&batch);
     }
 
     pub fn current_cursor_shape() -> CursorShapeSync {
-        #[repr(C)]
-        struct POINT {
-            x: i32,
-            y: i32,
-        }
-        #[repr(C)]
-        struct CURSORINFO {
-            cb_size: u32,
-            flags: u32,
-            h_cursor: *mut c_void,
-            pt_screen_pos: POINT,
-        }
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn GetCursorInfo(pci: *mut CURSORINFO) -> i32;
-            fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: usize) -> *mut c_void;
-        }
         unsafe {
             let mut ci = CURSORINFO {
                 cb_size: size_of::<CURSORINFO>() as u32,
@@ -2235,6 +2792,7 @@ mod platform {
                 };
             }
             let hc = ci.h_cursor;
+            let (hx, hy) = cursor_hotspot_win32(hc);
             let shape = if hc == LoadCursorW(ptr::null_mut(), 32649) {
                 CursorShapeKind::Pointer // IDC_HAND
             } else if hc == LoadCursorW(ptr::null_mut(), 32513) {
@@ -2259,8 +2817,8 @@ mod platform {
             CursorShapeSync {
                 shape,
                 visible: true,
-                hot_x: 0,
-                hot_y: 0,
+                hot_x: hx.clamp(0, 255) as u16,
+                hot_y: hy.clamp(0, 255) as u16,
             }
         }
     }
@@ -2405,12 +2963,24 @@ mod platform {
         Vec::new()
     }
 
+    pub fn init_process_dpi_awareness() {}
+    pub fn sync_host_power_keepawake(_listening: bool, _active_controllers: usize) {}
+    pub fn try_acquire_single_instance_or_signal_existing(
+        _data_dir: &std::path::Path,
+        _allow_multi: bool,
+    ) -> bool {
+        true
+    }
+    pub fn release_single_instance_mutex() {}
+
     pub fn permission_status() -> DesktopPermissionStatus {
         DesktopPermissionStatus {
             supported: false,
             platform: std::env::consts::OS.to_owned(),
             screen_capture_granted: false,
             input_control_granted: false,
+            is_elevated: false,
+            firewall_ready: false,
         }
     }
 
@@ -2477,10 +3047,12 @@ mod platform {
 
 pub use platform::{
     current_cursor_shape, dispatch_input, ensure_capture_started, get_clipboard,
-    latest_capture_seq, latest_h264_seq, list_monitors, permission_status, request_h264_keyframe,
-    request_permission, send_key_combo, set_capture_fps, set_clipboard, set_h264_bitrate,
-    set_h264_mode, set_hevc_mode, set_max_height, stop_capture, take_captured_h264,
-    take_captured_rgba, take_captured_video, wake_capture,
+    init_process_dpi_awareness, latest_capture_seq, latest_h264_seq, list_monitors,
+    permission_status, release_single_instance_mutex, request_h264_keyframe, request_permission,
+    send_key_combo, set_capture_fps, set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode,
+    set_max_height, stop_capture, sync_host_power_keepawake, take_captured_h264,
+    take_captured_rgba, take_captured_video, try_acquire_single_instance_or_signal_existing,
+    wake_capture,
 };
 
 #[cfg(target_os = "windows")]
@@ -2518,6 +3090,13 @@ mod tests {
         assert_eq!(hid_usage_to_windows_vk(0x04), Some(0x41)); // VK_A
         assert_eq!(hid_usage_to_windows_vk(0x28), Some(0x0D)); // VK_RETURN
         assert_eq!(hid_usage_to_windows_vk(0xE3), Some(0x5B)); // VK_LWIN
+        assert_eq!(hid_usage_to_windows_vk(0x58), Some(0x0D)); // Numpad Enter
+        assert_eq!(hid_usage_to_windows_vk(0x59), Some(0x61)); // VK_NUMPAD1
+        assert_eq!(hid_usage_to_windows_vk(0x65), Some(0x5D)); // VK_APPS
+        assert!(is_windows_extended_vk(0x25, 0x50)); // VK_LEFT
+        assert!(is_windows_extended_vk(0x2E, 0x4C)); // VK_DELETE
+        assert!(is_windows_extended_vk(0x0D, 0x58)); // Numpad Enter is extended
+        assert!(!is_windows_extended_vk(0x0D, 0x28)); // Main Enter is NOT extended
     }
 
     #[test]

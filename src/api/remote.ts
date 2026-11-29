@@ -4,6 +4,10 @@ import type {
   AgentHostStatusView,
   BuildFlavorInfo,
   BuiltinKeymapSummary,
+  CloudFeedbackLookupTicket,
+  CloudFeedbackStatusItem,
+  CloudFeedbackSubmitRequest,
+  CloudFeedbackSubmitResponse,
   ConnectedHostView,
   CreatedShortcutArtifact,
   DesktopPermissionStatus,
@@ -14,6 +18,7 @@ import type {
   MeshNodeSummary,
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
+  PublicChangelogEntry,
   RemoteAppEntry,
   RemoteAppLaunchUri,
   RemoteFilesListing,
@@ -102,6 +107,48 @@ export const remoteApi = {
 
   changeCloudPassword(currentPassword: string, newPassword: string): Promise<void> {
     return invoke<void>("change_cloud_password", { currentPassword, newPassword });
+  },
+
+  requestCloudPasswordReset(
+    email: string,
+    locale?: string | null,
+    cloudUrl?: string | null
+  ): Promise<number> {
+    return invoke<number>("request_cloud_password_reset", {
+      email,
+      locale: locale ?? null,
+      cloudUrl: cloudUrl && cloudUrl.trim() ? cloudUrl.trim() : null,
+    });
+  },
+
+  confirmCloudPasswordReset(
+    email: string,
+    code: string,
+    newPassword: string,
+    cloudUrl?: string | null
+  ): Promise<void> {
+    return invoke<void>("confirm_cloud_password_reset", {
+      email,
+      code,
+      newPassword,
+      cloudUrl: cloudUrl && cloudUrl.trim() ? cloudUrl.trim() : null,
+    });
+  },
+
+  fetchAppChangelogs(): Promise<PublicChangelogEntry[]> {
+    return invoke<PublicChangelogEntry[]>("fetch_app_changelogs");
+  },
+
+  submitAppFeedback(
+    payload: CloudFeedbackSubmitRequest
+  ): Promise<CloudFeedbackSubmitResponse> {
+    return invoke<CloudFeedbackSubmitResponse>("submit_app_feedback", { payload });
+  },
+
+  lookupAppFeedbackTickets(
+    tickets: CloudFeedbackLookupTicket[]
+  ): Promise<CloudFeedbackStatusItem[]> {
+    return invoke<CloudFeedbackStatusItem[]>("lookup_app_feedback_tickets", { tickets });
   },
 
   deleteCloudAccount(password: string): Promise<AccountSessionView> {
@@ -560,7 +607,7 @@ export const remoteApi = {
   },
 
   requestDesktopPermission(
-    kind: "screen" | "accessibility"
+    kind: "screen" | "accessibility" | "firewall" | "admin"
   ): Promise<DesktopPermissionStatus> {
     return invoke<DesktopPermissionStatus>("request_desktop_permission", { kind });
   },
@@ -711,6 +758,10 @@ export const remoteApi = {
     return invoke<void>("open_settings_window", { title: title ?? null });
   },
 
+  setHostGuardCollapsed(collapsed: boolean): Promise<void> {
+    return invoke<void>("set_host_guard_collapsed", { collapsed });
+  },
+
   openVmRemoteWindow(
     hostId: string,
     targetId: string,
@@ -724,6 +775,13 @@ export const remoteApi = {
       title: title ?? null,
       width: width ?? null,
       height: height ?? null,
+    });
+  },
+
+  closeCurrentRemoteWindow(hostId?: string | null, disconnectHost = true): Promise<void> {
+    return invoke<void>("close_current_remote_window", {
+      hostId: hostId ?? null,
+      disconnectHost,
     });
   },
 

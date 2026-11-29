@@ -920,12 +920,12 @@ impl LocalAgentHostBackend {
         self.krp_port.store(0, Ordering::SeqCst);
     }
 
-    /// Evicts all currently connected remote controllers immediately (with a 10-second anti-reconnect
+    /// Evicts all currently connected remote controllers immediately (with a sliding anti-reconnect
     /// shield + rotated reconnect secret) while preserving remembered standby configuration.
     pub fn disconnect_active_controllers(&self, reason: &str) {
         kuku_remote::rotate_host_reconnect_secret_epoch();
         self.kick_cooldown_until_ms
-            .store(now_epoch_ms().saturating_add(10_000), Ordering::SeqCst);
+            .store(now_epoch_ms().saturating_add(12_000), Ordering::SeqCst);
         self.blackout_enabled.store(false, Ordering::SeqCst);
         self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut g) = self.last_disconnect_reason.write() {
@@ -1026,8 +1026,60 @@ impl LocalAgentHostBackend {
         &self,
         raw_path: Option<&str>,
     ) -> Result<(PathBuf, String, Option<String>), String> {
-        let root = self.shared_storage_root();
         let trimmed = raw_path.unwrap_or("").trim();
+        #[cfg(target_os = "windows")]
+        if self.is_desktop_host() {
+            let mut segs: Vec<String> = Vec::new();
+            for seg in trimmed.split(['/', '\\']) {
+                if seg.is_empty() || seg == "." {
+                    continue;
+                }
+                if seg == ".." {
+                    return Err("path traversal ('..') is forbidden".into());
+                }
+                segs.push(seg.to_owned());
+            }
+            if segs.is_empty() {
+                let home = self.shared_storage_root();
+                let clean = home.to_string_lossy();
+                let clean = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
+                let mut home_segs: Vec<String> = clean
+                    .split(['/', '\\'])
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if home_segs.is_empty() {
+                    home_segs.push("C:".into());
+                }
+                segs = home_segs;
+            }
+            if segs.first().is_some_and(|first| {
+                first.len() == 2
+                    && first.as_bytes()[0].is_ascii_alphabetic()
+                    && first.as_bytes()[1] == b':'
+            }) {
+                let drive = segs[0].to_ascii_uppercase();
+                let mut fs_path = PathBuf::from(format!("{drive}\\"));
+                for seg in &segs[1..] {
+                    fs_path.push(seg);
+                }
+                let display = if segs.len() == 1 {
+                    format!("/{drive}")
+                } else {
+                    format!("/{}/{}", drive, segs[1..].join("/"))
+                };
+                let parent = if segs.len() == 1 {
+                    Some("/@drives".to_owned())
+                } else if segs.len() == 2 {
+                    Some(format!("/{drive}"))
+                } else {
+                    Some(format!("/{}/{}", drive, segs[1..segs.len() - 1].join("/")))
+                };
+                return Ok((fs_path, display, parent));
+            }
+        }
+
+        let root = self.shared_storage_root();
         let rel_str = trimmed
             .strip_prefix("/storage/emulated/0")
             .or_else(|| trimmed.strip_prefix("/sdcard"))
@@ -1392,6 +1444,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let until = self.kick_cooldown_until_ms.load(Ordering::SeqCst);
         let now = now_epoch_ms();
         if until > now {
+            // Sliding 9s shield extension blocks older un-updated clients that background-poll every 4.5s–5s,
+            // while updated clients stop polling immediately on `kicked_by_host_user` so manual reconnect clears in ~12s.
+            self.kick_cooldown_until_ms
+                .store(until.max(now.saturating_add(9_000)), Ordering::SeqCst);
             return Err((
                 "kicked_by_host_user".into(),
                 "kicked_by_host_user: 被控端用户已主动断开本次远控连接".into(),
@@ -1741,6 +1797,26 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     ) -> Result<(String, Option<String>, Vec<RemoteFileEntry>), String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
+        }
+        #[cfg(target_os = "windows")]
+        if self.is_desktop_host()
+            && path.is_some_and(|p| matches!(p.trim(), "@drives" | "/@drives"))
+        {
+            let mut entries = Vec::new();
+            for letter in b'A'..=b'Z' {
+                let drive_fs = format!("{}:\\", letter as char);
+                if PathBuf::from(&drive_fs).is_dir() {
+                    let label = format!("{}:", letter as char);
+                    entries.push(RemoteFileEntry {
+                        name: label.clone(),
+                        path: format!("/{label}"),
+                        is_dir: true,
+                        size_bytes: 0,
+                        modified_ms: 0,
+                    });
+                }
+            }
+            return Ok(("/@drives".into(), None, entries));
         }
         let (fs_dir, display_dir, parent) = self.resolve_agent_file_path(path)?;
         let rd = fs::read_dir(&fs_dir)

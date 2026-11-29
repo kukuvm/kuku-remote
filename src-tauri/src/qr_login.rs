@@ -229,7 +229,7 @@ pub async fn start_desktop_qr_challenge(
         public_key_hex: state.device_pubkey_hex.clone(),
     };
     let cloud_created = tokio::time::timeout(
-        Duration::from_millis(1600),
+        Duration::from_millis(4500),
         CloudClient::new(&resolved_cloud).qr_create(&create_req),
     )
     .await

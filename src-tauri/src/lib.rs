@@ -35,9 +35,7 @@ use kuku_remote::{
     CloudMeshHandle, KrpRemoteClient, load_cloud_session, now_epoch_ms, spawn_cloud_mesh_agent,
 };
 use serde::{Deserialize, Serialize};
-#[cfg(any(mobile, target_os = "macos", target_os = "ios"))]
-use tauri::Emitter;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 #[cfg(not(mobile))]
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
@@ -663,6 +661,125 @@ pub(crate) fn get_client(
     Ok(client)
 }
 
+#[cfg(not(mobile))]
+#[derive(Clone, Debug)]
+struct RemoteVmWindowEntry {
+    slot_key: String,
+    host_id: String,
+    target_id: String,
+    building: bool,
+}
+
+#[cfg(not(mobile))]
+static NEXT_DESKTOP_WIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(not(mobile))]
+static SETTINGS_WIN_LABEL: std::sync::LazyLock<Mutex<(Option<String>, bool)>> =
+    std::sync::LazyLock::new(|| Mutex::new((None, false)));
+
+#[cfg(not(mobile))]
+static STANDALONE_WIN_LABELS: std::sync::LazyLock<Mutex<HashMap<String, (String, bool)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(not(mobile))]
+static REMOTE_VM_WINDOWS: std::sync::LazyLock<Mutex<HashMap<String, RemoteVmWindowEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(not(mobile))]
+pub(crate) fn safely_close_webview_window(win: tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    if win.is_fullscreen().unwrap_or(false) {
+        let _ = win.set_fullscreen(false);
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(380)).await;
+            let _ = win.hide();
+            let _ = win.close();
+        });
+        return;
+    }
+    let _ = win.hide();
+    let _ = win.close();
+}
+
+pub(crate) fn close_remote_windows_for_host(app: &AppHandle, host_id: &str) {
+    #[cfg(mobile)]
+    {
+        let _ = (app, host_id);
+    }
+    #[cfg(not(mobile))]
+    {
+        let mut labels_to_close = Vec::new();
+        if let Ok(mut map) = REMOTE_VM_WINDOWS.lock() {
+            map.retain(|lbl, entry| {
+                if entry.host_id == host_id {
+                    labels_to_close.push(lbl.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for lbl in labels_to_close {
+            if let Some(win) = app.get_webview_window(&lbl) {
+                safely_close_webview_window(win);
+            }
+        }
+    }
+}
+
+pub(crate) fn untrack_remote_vm_window(label: &str) -> Option<(String, String, bool)> {
+    #[cfg(mobile)]
+    {
+        let _ = label;
+        None
+    }
+    #[cfg(not(mobile))]
+    {
+        let mut map = REMOTE_VM_WINDOWS.lock().ok()?;
+        let removed = map.remove(label)?;
+        let other_open_for_host = map.values().any(|e| e.host_id == removed.host_id);
+        Some((removed.host_id, removed.target_id, other_open_for_host))
+    }
+}
+
+#[cfg(not(mobile))]
+fn on_remote_vm_window_user_closed(app: &AppHandle, label: &str) {
+    let Some((host_id, _target_id, other_open_for_host)) = untrack_remote_vm_window(label) else {
+        return;
+    };
+    if let Some(st) = app.try_state::<RemoteAppState>() {
+        if other_open_for_host {
+            return;
+        }
+        let mut disconnected_host = false;
+        if let Ok(mut map) = st.clients.lock() {
+            let is_vm_host = map.get(&host_id).is_some_and(|c| {
+                let tgs = c.cached_targets();
+                !tgs.is_empty()
+                    && tgs.iter().all(|t| {
+                        t.capabilities.node_kind == kuku_proto::RemoteNodeKind::KukuVmInstance
+                    })
+            });
+            if is_vm_host {
+                if let Some(c) = map.get(&host_id).cloned() {
+                    tauri::async_runtime::spawn(async move {
+                        let _ = c.unsubscribe_stream().await;
+                    });
+                }
+            } else if let Some(c) = map.remove(&host_id) {
+                c.disconnect();
+                disconnected_host = true;
+            }
+        }
+        if disconnected_host {
+            let _ = app.emit(
+                "remote-host-manually-disconnected",
+                serde_json::json!({ "host_id": host_id }),
+            );
+        }
+    }
+}
+
 pub(crate) fn spawn_standalone_remote_window(
     app: &AppHandle,
     launch: &RemoteAppLaunchUri,
@@ -679,13 +796,29 @@ pub(crate) fn spawn_standalone_remote_window(
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let label = format!("remote-standalone-{}-{}", launch.target, clean_pkg);
-        if let Some(win) = app.get_webview_window(&label) {
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-            return Ok(());
-        }
+        let slot_key = format!("{}::{}", launch.target, clean_pkg);
+        let label = {
+            let mut map = STANDALONE_WIN_LABELS
+                .lock()
+                .map_err(|_| "standalone window lock poisoned".to_owned())?;
+            if let Some((existing_lbl, building)) = map.get(&slot_key).cloned() {
+                if building {
+                    return Ok(());
+                }
+                if let Some(win) = app.get_webview_window(&existing_lbl) {
+                    drop(map);
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                    return Ok(());
+                }
+                map.remove(&slot_key);
+            }
+            let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let next_label = format!("remote-standalone-{}-{}-{seq}", launch.target, clean_pkg);
+            map.insert(slot_key.clone(), (next_label.clone(), true));
+            next_label
+        };
 
         let ori = launch.orientation.as_deref().unwrap_or("portrait");
         let (w, h) = if ori == "landscape" {
@@ -702,14 +835,22 @@ pub(crate) fn spawn_standalone_remote_window(
             percent_encode(&launch.to_scheme_url())
         );
 
-        WebviewWindowBuilder::new(app, label, WebviewUrl::App(query.into()))
+        let res = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
             .title(title)
             .inner_size(w, h)
             .min_inner_size(320.0, 480.0)
             .resizable(true)
             .build()
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+        if let Ok(mut map) = STANDALONE_WIN_LABELS.lock() {
+            if res.is_ok() {
+                map.insert(slot_key, (label, false));
+            } else {
+                map.remove(&slot_key);
+            }
+        }
+        res
     }
 }
 
@@ -721,21 +862,49 @@ pub(crate) fn spawn_settings_window(app: &AppHandle, title: &str) -> Result<(), 
     }
     #[cfg(not(mobile))]
     {
-        if let Some(win) = app.get_webview_window("settings") {
-            let _ = win.set_title(title);
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-            return Ok(());
+        let label = {
+            let mut guard = SETTINGS_WIN_LABEL
+                .lock()
+                .map_err(|_| "settings window lock poisoned".to_owned())?;
+            if guard.1 {
+                return Ok(());
+            }
+            if let Some(existing_lbl) = guard.0.clone() {
+                if let Some(win) = app.get_webview_window(&existing_lbl) {
+                    drop(guard);
+                    let _ = win.set_title(title);
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                    return Ok(());
+                }
+            }
+            let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let next_lbl = format!("settings-{seq}");
+            *guard = (Some(next_lbl.clone()), true);
+            next_lbl
+        };
+
+        let res = WebviewWindowBuilder::new(
+            app,
+            label.clone(),
+            WebviewUrl::App("index.html?view=settings".into()),
+        )
+        .title(title)
+        .inner_size(840.0, 620.0)
+        .min_inner_size(640.0, 480.0)
+        .resizable(true)
+        .build()
+        .map(|_| ())
+        .map_err(|e| e.to_string());
+        if let Ok(mut guard) = SETTINGS_WIN_LABEL.lock() {
+            if res.is_ok() {
+                *guard = (Some(label), false);
+            } else {
+                *guard = (None, false);
+            }
         }
-        WebviewWindowBuilder::new(app, "settings", WebviewUrl::App("index.html?view=settings".into()))
-            .title(title)
-            .inner_size(760.0, 600.0)
-            .min_inner_size(460.0, 460.0)
-            .resizable(true)
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        res
     }
 }
 
@@ -762,46 +931,92 @@ pub(crate) fn spawn_vm_remote_window(
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let label = format!("remote-vm-{clean_host}-{clean_target}");
-        if let Some(win) = app.get_webview_window(&label) {
-            let _ = win.set_title(title);
-            let _ = win.show();
-            let _ = win.unminimize();
-            let _ = win.set_focus();
-            return Ok(());
-        }
+        let slot_key = format!("{host_id}::{target_id}");
+        let label = {
+            let mut map = REMOTE_VM_WINDOWS
+                .lock()
+                .map_err(|_| "remote window lock poisoned".to_owned())?;
+            map.retain(|lbl, e| e.building || app.get_webview_window(lbl).is_some());
+            if let Some((existing_lbl, existing_entry)) = map
+                .iter()
+                .find(|(_, e)| e.slot_key == slot_key)
+                .map(|(k, v)| (k.clone(), v.clone()))
+            {
+                if existing_entry.building {
+                    return Ok(());
+                }
+                if let Some(win) = app.get_webview_window(&existing_lbl) {
+                    drop(map);
+                    let _ = win.set_title(title);
+                    let _ = win.show();
+                    let _ = win.unminimize();
+                    let _ = win.set_focus();
+                    return Ok(());
+                }
+                map.remove(&existing_lbl);
+            }
+            let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let next_lbl = format!("remote-vm-{clean_host}-{clean_target}-{seq}");
+            map.insert(
+                next_lbl.clone(),
+                RemoteVmWindowEntry {
+                    slot_key,
+                    host_id: host_id.to_owned(),
+                    target_id: target_id.to_owned(),
+                    building: true,
+                },
+            );
+            next_lbl
+        };
+
         let is_landscape = width >= height;
         let (w, h) = if is_landscape {
-            (1040.0, 660.0)
+            (1200.0, 713.0)
         } else {
-            (460.0, 840.0)
+            (432.0, 820.0)
         };
         let query = format!(
             "index.html?view=vm&hostId={}&targetId={}",
             percent_encode(host_id),
             percent_encode(target_id),
         );
-        WebviewWindowBuilder::new(app, label, WebviewUrl::App(query.into()))
+        let builder = WebviewWindowBuilder::new(app, label.clone(), WebviewUrl::App(query.into()))
             .title(title)
             .inner_size(w, h)
-            .min_inner_size(360.0, 440.0)
-            .resizable(true)
-            .build()
-            .map_err(|e| e.to_string())?;
-        Ok(())
+            .min_inner_size(420.0, 360.0)
+            .resizable(true);
+        #[cfg(target_os = "macos")]
+        let builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+        let res = builder.build().map(|_| ()).map_err(|e| e.to_string());
+        if let Ok(mut map) = REMOTE_VM_WINDOWS.lock() {
+            if res.is_ok() {
+                if let Some(entry) = map.get_mut(&label) {
+                    entry.building = false;
+                }
+            } else {
+                map.remove(&label);
+            }
+        }
+        res
     }
 }
 
-fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool) {
+fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool, bool) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pkgs = Vec::new();
     let mut launch = None;
     let mut autostart = false;
+    let mut relaunch_elevated = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if a == "--autostart" || a == "--minimized" {
             autostart = true;
+            i += 1;
+        } else if a == "--relaunch-elevated" {
+            relaunch_elevated = true;
             i += 1;
         } else if a == "--launch-uri" && i + 1 < args.len() {
             launch = RemoteAppLaunchUri::parse(&args[i + 1]);
@@ -819,12 +1034,28 @@ fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool) {
             i += 1;
         }
     }
-    (pkgs, launch, autostart)
+    (pkgs, launch, autostart, relaunch_elevated)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let (cli_pkgs, cli_launch, cli_autostart) = parse_startup_cli();
+    desktop_host::init_process_dpi_awareness();
+    let (cli_pkgs, cli_launch, cli_autostart, cli_relaunch_elevated) = parse_startup_cli();
+    if cli_relaunch_elevated {
+        // Give the non-elevated instance time to release its KRP socket and WebView2 profile lock.
+        std::thread::sleep(std::time::Duration::from_millis(650));
+    }
+    #[cfg(not(mobile))]
+    {
+        let boot_data_dir = resolve_remote_data_dir();
+        let allow_multi = cli_launch.as_ref().is_some_and(|l| l.standalone);
+        if !desktop_host::try_acquire_single_instance_or_signal_existing(
+            &boot_data_dir,
+            allow_multi,
+        ) {
+            return;
+        }
+    }
     let builder = tauri::Builder::default();
     #[cfg(all(target_os = "android", feature = "role-agent"))]
     let builder = builder.plugin(init_android_agent_plugin());
@@ -834,35 +1065,60 @@ pub fn run() {
     let app = builder
         .on_window_event(|window, event| {
             #[cfg(not(mobile))]
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if !desktop_tray::is_quitting() {
-                    if window.label() == desktop_tray::HOST_GUARD_WINDOW_LABEL {
-                        api.prevent_close();
-                        let _ = window.hide();
-                        return;
-                    }
-                    if window.label() == "main" {
-                        let should_hide_to_tray = window
-                            .app_handle()
-                            .try_state::<RemoteAppState>()
-                            .map(|st| {
-                                #[cfg(feature = "role-agent")]
-                                {
-                                    st.agent_backend.close_to_tray()
-                                }
-                                #[cfg(not(feature = "role-agent"))]
-                                {
-                                    let _ = st;
-                                    true
-                                }
-                            })
-                            .unwrap_or(true);
-                        if should_hide_to_tray {
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if !desktop_tray::is_quitting() {
+                        if window.label() == desktop_tray::HOST_GUARD_WINDOW_LABEL {
                             api.prevent_close();
                             let _ = window.hide();
+                            return;
+                        }
+                        if window.label() == "main" {
+                            let should_hide_to_tray = window
+                                .app_handle()
+                                .try_state::<RemoteAppState>()
+                                .map(|st| {
+                                    #[cfg(feature = "role-agent")]
+                                    {
+                                        st.agent_backend.close_to_tray()
+                                    }
+                                    #[cfg(not(feature = "role-agent"))]
+                                    {
+                                        let _ = st;
+                                        true
+                                    }
+                                })
+                                .unwrap_or(true);
+                            if should_hide_to_tray {
+                                api.prevent_close();
+                                let _ = window.hide();
+                            }
+                            return;
+                        }
+                        if window.label().starts_with("remote-vm-") {
+                            #[cfg(target_os = "macos")]
+                            if let Some(wv) = window.app_handle().get_webview_window(window.label())
+                            {
+                                if wv.is_fullscreen().unwrap_or(false) {
+                                    api.prevent_close();
+                                    on_remote_vm_window_user_closed(
+                                        window.app_handle(),
+                                        window.label(),
+                                    );
+                                    safely_close_webview_window(wv);
+                                    return;
+                                }
+                            }
+                            on_remote_vm_window_user_closed(window.app_handle(), window.label());
                         }
                     }
                 }
+                tauri::WindowEvent::Destroyed => {
+                    if window.label().starts_with("remote-vm-") {
+                        on_remote_vm_window_user_closed(window.app_handle(), window.label());
+                    }
+                }
+                _ => {}
             }
             #[cfg(mobile)]
             let _ = (window, event);
@@ -895,7 +1151,10 @@ pub fn run() {
                     if let Some(main_win) = app.get_webview_window("main") {
                         let _ = main_win.hide();
                     }
-                    let _ = spawn_standalone_remote_window(app.handle(), &req);
+                    let h = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = spawn_standalone_remote_window(&h, &req);
+                    });
                 } else if let Ok(mut slot) = state.pending_launch.lock() {
                     *slot = Some(req);
                 }
@@ -923,23 +1182,36 @@ pub fn run() {
             desktop_tray::refresh_desktop_tray_and_guard(app.handle());
             let watcher_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                let mut tick: u32 = 0;
                 loop {
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    let expired = watcher_app
-                        .try_state::<RemoteAppState>()
-                        .and_then(|st| {
-                            st.cloud_handle
-                                .lock()
-                                .ok()
-                                .and_then(|g| g.as_ref().map(|h| h.is_auth_expired()))
-                        })
-                        .unwrap_or(false);
-                    if expired {
-                        if let Some(st) = watcher_app.try_state::<RemoteAppState>() {
-                            commands::force_sign_out_state(&st, "cloud_remote_signout");
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    tick = tick.wrapping_add(1);
+                    if let Some(st) = watcher_app.try_state::<RemoteAppState>() {
+                        let wake_file = st.data_dir.join("wake.signal");
+                        if wake_file.exists() {
+                            let _ = fs::remove_file(&wake_file);
+                            desktop_tray::show_main_window(&watcher_app, None);
                         }
-                        #[cfg(any(mobile, target_os = "macos", target_os = "ios"))]
-                        let _ = watcher_app.emit("account-remotely-signed-out", serde_json::json!({ "by": "cloud" }));
+                    }
+                    if tick % 4 == 0 {
+                        let expired = watcher_app
+                            .try_state::<RemoteAppState>()
+                            .and_then(|st| {
+                                st.cloud_handle
+                                    .lock()
+                                    .ok()
+                                    .and_then(|g| g.as_ref().map(|h| h.is_auth_expired()))
+                            })
+                            .unwrap_or(false);
+                        if expired {
+                            if let Some(st) = watcher_app.try_state::<RemoteAppState>() {
+                                commands::force_sign_out_state(&st, "cloud_remote_signout");
+                            }
+                            let _ = watcher_app.emit(
+                                "account-remotely-signed-out",
+                                serde_json::json!({ "by": "cloud" }),
+                            );
+                        }
                     }
                 }
             });
@@ -958,6 +1230,11 @@ pub fn run() {
             commands::remote_sign_out_desktop_device,
             commands::refresh_cloud_session,
             commands::change_cloud_password,
+            commands::request_cloud_password_reset,
+            commands::confirm_cloud_password_reset,
+            commands::fetch_app_changelogs,
+            commands::submit_app_feedback,
+            commands::lookup_app_feedback_tickets,
             commands::delete_cloud_account,
             commands::sign_out_account,
             commands::list_cloud_mesh_nodes,
@@ -1021,6 +1298,7 @@ pub fn run() {
             commands::open_standalone_remote_window,
             commands::open_settings_window,
             commands::open_vm_remote_window,
+            commands::close_current_remote_window,
             commands::list_builtin_keymap_presets,
             commands::get_builtin_keymap_profile,
             commands::take_pending_launch_uri,
@@ -1031,6 +1309,7 @@ pub fn run() {
             commands::resume_agent_hosting,
             commands::set_agent_host_preferences,
             commands::show_main_app_window,
+            commands::set_host_guard_collapsed,
             commands::set_agent_security_pin,
             commands::set_agent_security_options,
             commands::rotate_agent_dynamic_token,

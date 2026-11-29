@@ -175,6 +175,8 @@ export interface DesktopPermissionStatus {
   platform: string;
   screen_capture_granted: boolean;
   input_control_granted: boolean;
+  is_elevated?: boolean;
+  firewall_ready?: boolean;
 }
 
 export interface TargetCapabilities {
@@ -406,4 +408,70 @@ export interface AgentHostStatusView {
   last_disconnect_reason: string | null;
   input_events_received: number;
   launched_packages: string[];
+}
+
+export interface PublicChangelogEntry {
+  version: string;
+  date: string;
+  product: string;
+  title_zh: string;
+  title_en: string;
+  items_zh: string[];
+  items_en: string[];
+}
+
+export interface FeedbackScreenshotUpload {
+  file_name: string;
+  content_type: string;
+  data_base64: string;
+}
+
+export interface FeedbackSystemDiagnostics {
+  os_platform: string;
+  os_version: string;
+  cpu_arch: string;
+  memory_gb?: number | null;
+  screen_info?: string | null;
+  extra_summary?: string | null;
+}
+
+export interface CloudFeedbackSubmitRequest {
+  product: string;
+  category: string;
+  title: string;
+  description: string;
+  app_version?: string | null;
+  system_info?: FeedbackSystemDiagnostics | null;
+  contact_email?: string | null;
+  screenshots: FeedbackScreenshotUpload[];
+  consented_fields: string[];
+}
+
+export interface CloudFeedbackSubmitResponse {
+  feedback_id: string;
+  lookup_token: string;
+  created_at_ms: number;
+}
+
+export interface CloudFeedbackLookupTicket {
+  feedback_id: string;
+  lookup_token: string;
+}
+
+export interface CloudFeedbackReplyPublic {
+  reply_id: string;
+  responder_name: string;
+  body_text: string;
+  created_at_ms: number;
+}
+
+export interface CloudFeedbackStatusItem {
+  feedback_id: string;
+  product: string;
+  category: string;
+  description_excerpt: string;
+  status: string;
+  screenshot_count: number;
+  created_at_ms: number;
+  replies: CloudFeedbackReplyPublic[];
 }
