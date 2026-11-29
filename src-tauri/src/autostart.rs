@@ -7,7 +7,9 @@
 //! - **Linux**: XDG Autostart entry at `~/.config/autostart/com.kukuvm.remote.desktop`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::path::PathBuf;
 
 pub const MACOS_LAUNCH_AGENT_LABEL: &str = "com.kukuvm.remote.autostart";
 
@@ -46,11 +48,23 @@ pub fn format_linux_autostart_desktop(exe_path: &str) -> String {
     )
 }
 
+pub fn normalize_windows_exe_path(raw: &str) -> String {
+    raw.strip_prefix(r"\\?\").unwrap_or(raw).to_owned()
+}
+
 #[allow(dead_code)]
 fn current_executable_string() -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("unable to locate executable: {e}"))?;
     let resolved = fs::canonicalize(&exe).unwrap_or(exe);
-    Ok(resolved.to_string_lossy().into_owned())
+    let raw = resolved.to_string_lossy().into_owned();
+    #[cfg(target_os = "windows")]
+    {
+        return Ok(normalize_windows_exe_path(&raw));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(raw)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -78,6 +92,143 @@ fn remove_file_if_exists(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+mod win_reg {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    const HKEY_CURRENT_USER: *mut c_void = 0x8000_0001usize as *mut c_void;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    const KEY_SET_VALUE: u32 = 0x0002;
+    const REG_SZ: u32 = 1;
+    const ERROR_SUCCESS: i32 = 0;
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: *mut c_void,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            phk_result: *mut *mut c_void,
+        ) -> i32;
+        fn RegCreateKeyExW(
+            hkey: *mut c_void,
+            sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            options: u32,
+            sam_desired: u32,
+            security_attributes: *const c_void,
+            phk_result: *mut *mut c_void,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: *mut c_void,
+            value_name: *const u16,
+            reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: *mut c_void,
+            value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteValueW(hkey: *mut c_void, value_name: *const u16) -> i32;
+        fn RegCloseKey(hkey: *mut c_void) -> i32;
+    }
+
+    fn wide_null(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn query_run_entry_exists() -> bool {
+        let subkey = wide_null(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let val_name = wide_null("KuKuRemote");
+        unsafe {
+            let mut hkey: *mut c_void = ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            ) != ERROR_SUCCESS
+            {
+                return false;
+            }
+            let mut reg_type: u32 = 0;
+            let mut cb_data: u32 = 0;
+            let st = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                ptr::null_mut(),
+                &mut reg_type,
+                ptr::null_mut(),
+                &mut cb_data,
+            );
+            let _ = RegCloseKey(hkey);
+            st == ERROR_SUCCESS && cb_data > 2
+        }
+    }
+
+    pub fn set_run_entry(cmd_val: Option<&str>) -> Result<bool, String> {
+        let subkey = wide_null(r"Software\Microsoft\Windows\CurrentVersion\Run");
+        let val_name = wide_null("KuKuRemote");
+        unsafe {
+            let mut hkey: *mut c_void = ptr::null_mut();
+            let open_st = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                ptr::null(),
+                0,
+                KEY_SET_VALUE | KEY_QUERY_VALUE,
+                ptr::null(),
+                &mut hkey,
+                ptr::null_mut(),
+            );
+            if open_st != ERROR_SUCCESS {
+                return Err(format!("failed to open HKCU Run registry key (code {open_st})"));
+            }
+            let res = match cmd_val {
+                Some(cmd) => {
+                    let wide = wide_null(cmd);
+                    let st = RegSetValueExW(
+                        hkey,
+                        val_name.as_ptr(),
+                        0,
+                        REG_SZ,
+                        wide.as_ptr() as *const u8,
+                        (wide.len() * 2) as u32,
+                    );
+                    if st == ERROR_SUCCESS {
+                        Ok(true)
+                    } else {
+                        Err(format!("failed to register Windows autostart (code {st})"))
+                    }
+                }
+                None => {
+                    let st = RegDeleteValueW(hkey, val_name.as_ptr());
+                    if st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND {
+                        Ok(false)
+                    } else {
+                        Err(format!("failed to remove Windows autostart (code {st})"))
+                    }
+                }
+            };
+            let _ = RegCloseKey(hkey);
+            res
+        }
+    }
+}
+
 pub fn is_autostart_enabled() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -93,19 +244,7 @@ pub fn is_autostart_enabled() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        return std::process::Command::new("reg")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "KuKuRemote",
-            ])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        return win_reg::query_run_entry_exists();
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -152,45 +291,12 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if enabled {
             let exe = current_executable_string()?;
             let cmd_val = format!("\"{exe}\" --autostart");
-            let out = std::process::Command::new("reg")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "add",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "KuKuRemote",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &cmd_val,
-                    "/f",
-                ])
-                .output()
-                .map_err(|e| format!("failed to invoke reg.exe: {e}"))?;
-            if !out.status.success() {
-                return Err(format!(
-                    "failed to register Windows autostart: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
-            }
-            Ok(true)
+            win_reg::set_run_entry(Some(&cmd_val))
         } else {
-            let _ = std::process::Command::new("reg")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "KuKuRemote",
-                    "/f",
-                ])
-                .output();
-            Ok(false)
+            win_reg::set_run_entry(None)
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -216,5 +322,10 @@ mod tests {
         let desktop = format_linux_autostart_desktop("/usr/bin/kuku-remote-app");
         assert!(desktop.contains("Exec=\"/usr/bin/kuku-remote-app\" --autostart"));
         assert!(desktop.contains("X-GNOME-Autostart-enabled=true"));
+
+        assert_eq!(
+            normalize_windows_exe_path(r"\\?\C:\Program Files\KuKu Remote\kuku-remote-app.exe"),
+            r"C:\Program Files\KuKu Remote\kuku-remote-app.exe"
+        );
     }
 }

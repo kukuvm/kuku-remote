@@ -8,11 +8,15 @@ use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kuku_proto::{
-    AndroidApkFlavor, CloudChangePasswordRequest, CloudDeleteAccountRequest, CloudLoginRequest,
-    CloudLoginResponse, CloudPolicyRefreshResponse, CloudQrConfirmRequest, CloudQrCreateRequest,
-    CloudQrCreateResponse, CloudQrStatusResponse, CloudRefreshRequest, CloudRegisterRequest,
-    CloudRemoteDeviceSignOutRequest, DeviceMeshLease, EntitlementPolicy, MeshDeviceRegistration,
-    MeshNodeSummary, OfficialRelayNodeCert, RelayNodeRttProbe, RelaySessionRequest,
+    AndroidApkFlavor, CloudChangePasswordRequest, CloudDeleteAccountRequest,
+    CloudFeedbackLookupRequest, CloudFeedbackLookupTicket, CloudFeedbackStatusItem,
+    CloudFeedbackSubmitRequest, CloudFeedbackSubmitResponse, CloudForgotPasswordRequest,
+    CloudForgotPasswordResponse, CloudLoginRequest, CloudLoginResponse, CloudPolicyRefreshResponse,
+    CloudQrConfirmRequest, CloudQrCreateRequest, CloudQrCreateResponse, CloudQrStatusResponse,
+    CloudRefreshRequest, CloudRegisterRequest, CloudRemoteDeviceSignOutRequest,
+    CloudResetPasswordRequest, DeviceMeshLease, EntitlementPolicy, MeshDeviceRegistration,
+    MeshNodeSummary, OfficialRelayNodeCert, PublicChangelogEntry, RelayNodeRttProbe,
+    RelaySessionRequest,
     RelaySessionTicket, RemoteNodeKind, SelfHostedPeerAnnounce, SelfHostedPeersResponse,
     SelfHostedRelayNode, SignalEnvelope, TransportPathKind, derive_peer_code, percent_encode,
     private_node_scope_id, ws_to_http_base,
@@ -529,6 +533,8 @@ pub fn http_base_to_ws_signal(base_url: &str) -> String {
 }
 
 static SHARED_HTTP_CLIENT: OnceLock<RwLock<reqwest::Client>> = OnceLock::new();
+static DIRECT_HTTP_CLIENT: OnceLock<RwLock<reqwest::Client>> = OnceLock::new();
+static PREFER_DIRECT_HTTP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WHOAMI_CACHE: OnceLock<RwLock<Option<(String, String, Instant)>>> = OnceLock::new();
 static NEAREST_RELAY_CACHE: OnceLock<
     RwLock<Option<(String, OfficialRelayNodeCert, u32, Instant)>>,
@@ -536,18 +542,29 @@ static NEAREST_RELAY_CACHE: OnceLock<
 static SELF_HOSTED_PUBKEY_CACHE: OnceLock<RwLock<Option<(String, String, Instant)>>> =
     OnceLock::new();
 
-fn make_fresh_http_client() -> reqwest::Client {
+fn make_http_client_inner(bypass_proxy: bool) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(8))
-        .connect_timeout(Duration::from_millis(3200))
+        .connect_timeout(Duration::from_millis(2600))
         .pool_max_idle_per_host(4)
         .pool_idle_timeout(Duration::from_secs(6))
         .tcp_nodelay(true)
-        .user_agent("KuKuRemote/0.1.0");
+        .user_agent("KuKuRemote/0.1.8");
+    if bypass_proxy {
+        builder = builder.no_proxy();
+    }
     if let Ok(tls) = crate::ws::rustls_http_client_config() {
         builder = builder.tls_backend_preconfigured(tls);
     }
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+fn make_fresh_http_client() -> reqwest::Client {
+    make_http_client_inner(false)
+}
+
+fn make_fresh_direct_http_client() -> reqwest::Client {
+    make_http_client_inner(true)
 }
 
 fn shared_http_client() -> reqwest::Client {
@@ -557,17 +574,34 @@ fn shared_http_client() -> reqwest::Client {
         .unwrap_or_else(|_| make_fresh_http_client())
 }
 
+fn direct_http_client() -> reqwest::Client {
+    let lock = DIRECT_HTTP_CLIENT.get_or_init(|| RwLock::new(make_fresh_direct_http_client()));
+    lock.read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| make_fresh_direct_http_client())
+}
+
 fn build_cloud_http_client(_timeout: Duration) -> reqwest::Client {
-    shared_http_client()
+    if PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed) {
+        direct_http_client()
+    } else {
+        shared_http_client()
+    }
 }
 
 /// Flushes pooled HTTP/TLS keep-alive sockets, stale `/v1/signal` brokers, and WAN IP / Relay RTT
 /// caches immediately after an OS network switch (e.g. Android 5G <-> Wi-Fi roaming) so reconnect
 /// attempts dial over the newly active interface without hanging on blackholed sockets.
 pub fn reset_network_transports() {
+    PREFER_DIRECT_HTTP.store(false, std::sync::atomic::Ordering::Relaxed);
     if let Some(lock) = SHARED_HTTP_CLIENT.get() {
         if let Ok(mut g) = lock.write() {
             *g = make_fresh_http_client();
+        }
+    }
+    if let Some(lock) = DIRECT_HTTP_CLIENT.get() {
+        if let Ok(mut g) = lock.write() {
+            *g = make_fresh_direct_http_client();
         }
     }
     if let Some(w) = WHOAMI_CACHE.get() {
@@ -603,18 +637,58 @@ pub fn reset_network_transports() {
 pub struct CloudClient {
     base_url: String,
     http: reqwest::Client,
+    direct_http: reqwest::Client,
 }
 
 impl CloudClient {
     pub fn new(base_url: &str) -> Self {
         Self {
             base_url: base_url.trim().trim_end_matches('/').to_owned(),
-            http: build_cloud_http_client(Duration::from_secs(10)),
+            http: shared_http_client(),
+            direct_http: direct_http_client(),
         }
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    /// Executes `build_req` with automatic Windows/OS broken-proxy fallback:
+    /// if the system-proxy client fails to connect or times out (e.g. closed Clash / v2rayN port
+    /// left in Windows `Internet Settings`), immediately retries over `direct_http` (`no_proxy()`)
+    /// and caches `PREFER_DIRECT_HTTP` so subsequent calls succeed in 0ms without proxy stalls.
+    async fn send_resilient<F>(&self, build_req: F) -> Result<reqwest::Response, reqwest::Error>
+    where
+        F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+    {
+        if PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed) {
+            return match build_req(&self.direct_http).send().await {
+                Ok(resp) => Ok(resp),
+                Err(e) if e.is_connect() || e.is_timeout() => {
+                    match build_req(&self.http).send().await {
+                        Ok(resp) => {
+                            PREFER_DIRECT_HTTP.store(false, std::sync::atomic::Ordering::Relaxed);
+                            Ok(resp)
+                        }
+                        Err(_) => Err(e),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+        }
+        match build_req(&self.http).send().await {
+            Ok(resp) => Ok(resp),
+            Err(e) if e.is_connect() || e.is_timeout() => {
+                match build_req(&self.direct_http).send().await {
+                    Ok(resp) => {
+                        PREFER_DIRECT_HTTP.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Ok(resp)
+                    }
+                    Err(_) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn extract_err_message(status: reqwest::StatusCode, text: &str) -> String {
@@ -633,11 +707,9 @@ impl CloudClient {
     }
 
     pub async fn register(&self, req: &CloudRegisterRequest) -> Result<CloudLoginResponse, String> {
+        let url = format!("{}/v1/auth/register", self.base_url);
         let resp = self
-            .http
-            .post(format!("{}/v1/auth/register", self.base_url))
-            .json(req)
-            .send()
+            .send_resilient(|c| c.post(&url).json(req))
             .await
             .map_err(|e| format!("cloud register request failed: {e}"))?;
         if !resp.status().is_success() {
@@ -651,11 +723,9 @@ impl CloudClient {
     }
 
     pub async fn login(&self, req: &CloudLoginRequest) -> Result<CloudLoginResponse, String> {
+        let url = format!("{}/v1/auth/login", self.base_url);
         let resp = self
-            .http
-            .post(format!("{}/v1/auth/login", self.base_url))
-            .json(req)
-            .send()
+            .send_resilient(|c| c.post(&url).json(req))
             .await
             .map_err(|e| format!("cloud login request failed: {e}"))?;
         if !resp.status().is_success() {
@@ -673,14 +743,13 @@ impl CloudClient {
         refresh_token: &str,
         device_id: &str,
     ) -> Result<CloudLoginResponse, String> {
+        let url = format!("{}/v1/auth/refresh", self.base_url);
+        let body = CloudRefreshRequest {
+            refresh_token: refresh_token.to_owned(),
+            device_id: device_id.to_owned(),
+        };
         let resp = self
-            .http
-            .post(format!("{}/v1/auth/refresh", self.base_url))
-            .json(&CloudRefreshRequest {
-                refresh_token: refresh_token.to_owned(),
-                device_id: device_id.to_owned(),
-            })
-            .send()
+            .send_resilient(|c| c.post(&url).json(&body))
             .await
             .map_err(|e| format!("cloud session refresh failed: {e}"))?;
         if !resp.status().is_success() {
@@ -735,6 +804,141 @@ impl CloudClient {
         Ok(())
     }
 
+    pub async fn request_password_reset(
+        &self,
+        email: &str,
+        locale: &str,
+    ) -> Result<CloudForgotPasswordResponse, String> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/auth/password/forgot", self.base_url))
+            .json(&CloudForgotPasswordRequest {
+                email: email.trim().to_owned(),
+                locale: locale.trim().to_owned(),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("password reset request failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudForgotPasswordResponse>()
+            .await
+            .map_err(|e| format!("invalid password reset response: {e}"))
+    }
+
+    pub async fn confirm_password_reset(
+        &self,
+        email: &str,
+        code: &str,
+        new_password: &str,
+    ) -> Result<(), String> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/auth/password/reset", self.base_url))
+            .json(&CloudResetPasswordRequest {
+                email: email.trim().to_owned(),
+                code: code.trim().to_owned(),
+                new_password: new_password.to_owned(),
+            })
+            .send()
+            .await
+            .map_err(|e| format!("password reset confirmation failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        Ok(())
+    }
+
+    pub async fn fetch_public_changelogs(
+        &self,
+        product: &str,
+    ) -> Result<Vec<PublicChangelogEntry>, String> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/v1/public/changelogs?product={}",
+                self.base_url,
+                percent_encode(product.trim())
+            ))
+            .send()
+            .await
+            .map_err(|e| format!("fetch changelogs failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            items: Vec<PublicChangelogEntry>,
+        }
+        let w: Wrap = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid changelogs json: {e}"))?;
+        Ok(w.items)
+    }
+
+    pub async fn submit_feedback(
+        &self,
+        access_token: Option<&str>,
+        payload: &CloudFeedbackSubmitRequest,
+    ) -> Result<CloudFeedbackSubmitResponse, String> {
+        let mut req = self
+            .http
+            .post(format!("{}/v1/feedback/submit", self.base_url))
+            .json(payload);
+        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("submit feedback failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudFeedbackSubmitResponse>()
+            .await
+            .map_err(|e| format!("invalid feedback submit response: {e}"))
+    }
+
+    pub async fn lookup_feedback_tickets(
+        &self,
+        tickets: Vec<CloudFeedbackLookupTicket>,
+    ) -> Result<Vec<CloudFeedbackStatusItem>, String> {
+        let resp = self
+            .http
+            .post(format!("{}/v1/feedback/lookup", self.base_url))
+            .json(&CloudFeedbackLookupRequest { tickets })
+            .send()
+            .await
+            .map_err(|e| format!("lookup feedback failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            items: Vec<CloudFeedbackStatusItem>,
+        }
+        let w: Wrap = resp
+            .json()
+            .await
+            .map_err(|e| format!("invalid feedback lookup json: {e}"))?;
+        Ok(w.items)
+    }
+
     pub async fn delete_account(&self, access_token: &str, password: &str) -> Result<(), String> {
         let resp = self
             .http
@@ -781,12 +985,9 @@ impl CloudClient {
         access_token: &str,
         reg: &MeshDeviceRegistration,
     ) -> Result<MeshNodeSummary, String> {
+        let url = format!("{}/v1/mesh/devices/register", self.base_url);
         let resp = self
-            .http
-            .post(format!("{}/v1/mesh/devices/register", self.base_url))
-            .bearer_auth(access_token)
-            .json(reg)
-            .send()
+            .send_resilient(|c| c.post(&url).bearer_auth(access_token).json(reg))
             .await
             .map_err(|e| format!("device register failed: {e}"))?;
         if !resp.status().is_success() {
@@ -800,11 +1001,9 @@ impl CloudClient {
     }
 
     pub async fn list_nodes(&self, access_token: &str) -> Result<Vec<MeshNodeSummary>, String> {
+        let url = format!("{}/v1/mesh/nodes", self.base_url);
         let resp = self
-            .http
-            .get(format!("{}/v1/mesh/nodes", self.base_url))
-            .bearer_auth(access_token)
-            .send()
+            .send_resilient(|c| c.get(&url).bearer_auth(access_token))
             .await
             .map_err(|e| format!("list mesh nodes failed: {e}"))?;
         if !resp.status().is_success() {
@@ -945,11 +1144,9 @@ impl CloudClient {
     }
 
     pub async fn qr_create(&self, req: &CloudQrCreateRequest) -> Result<CloudQrCreateResponse, String> {
+        let url = format!("{}/v1/auth/qr/create", self.base_url);
         let resp = self
-            .http
-            .post(format!("{}/v1/auth/qr/create", self.base_url))
-            .json(req)
-            .send()
+            .send_resilient(|c| c.post(&url).json(req))
             .await
             .map_err(|e| format!("QR create failed: {e}"))?;
         if !resp.status().is_success() {
@@ -963,15 +1160,14 @@ impl CloudClient {
     }
 
     pub async fn qr_status(&self, qr_id: &str, secret: &str) -> Result<CloudQrStatusResponse, String> {
+        let url = format!(
+            "{}/v1/auth/qr/{}/status?secret={}",
+            self.base_url,
+            percent_encode(qr_id),
+            percent_encode(secret)
+        );
         let resp = self
-            .http
-            .get(format!(
-                "{}/v1/auth/qr/{}/status?secret={}",
-                self.base_url,
-                percent_encode(qr_id),
-                percent_encode(secret)
-            ))
-            .send()
+            .send_resilient(|c| c.get(&url))
             .await
             .map_err(|e| format!("QR status failed: {e}"))?;
         if !resp.status().is_success() {

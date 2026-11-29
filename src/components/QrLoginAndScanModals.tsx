@@ -23,17 +23,23 @@ export function DesktopQrLoginPanel({
 }: DesktopQrLoginPanelProps) {
   const [challenge, setChallenge] = useState<DesktopQrLoginChallengeView | null>(null);
   const [loading, setLoading] = useState(true);
+  const [qrError, setQrError] = useState<string | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(180);
 
   const loadNewQr = () => {
     setLoading(true);
+    setQrError(null);
     void remoteApi
       .startDesktopQrLogin()
       .then((ch) => {
         setChallenge(ch);
         setSecondsLeft(Math.max(0, Math.ceil((ch.expires_at_ms - Date.now()) / 1000)));
       })
-      .catch((e) => onShowToast(String(e)))
+      .catch((e) => {
+        const msg = String(e);
+        setQrError(msg);
+        onShowToast(msg);
+      })
       .finally(() => setLoading(false));
   };
 
@@ -98,8 +104,26 @@ export function DesktopQrLoginPanel({
           overflow: "hidden",
         }}
       >
-        {loading || !qrSvg ? (
+        {loading ? (
           <div style={{ fontSize: 12.5, color: "#52525b" }}>{t("kuku.qrGenerating")}</div>
+        ) : qrError || !qrSvg ? (
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 8,
+              padding: 10,
+              textAlign: "center",
+            }}
+          >
+            <div style={{ fontSize: 11.5, color: "#dc2626", lineHeight: 1.4, wordBreak: "break-word" }}>
+              {qrError || t("kuku.qrExpiredTitle")}
+            </div>
+            <button type="button" className="kr-btn primary" onClick={loadNewQr}>
+              {t("kuku.qrRefreshBtn")}
+            </button>
+          </div>
         ) : (
           <svg
             viewBox={`0 0 ${qrSvg.viewBoxSize} ${qrSvg.viewBoxSize}`}

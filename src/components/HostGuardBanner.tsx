@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { remoteApi } from "../api/remote";
 import type { ActiveControllerSessionView, AgentHostStatusView } from "../types/remote";
 
@@ -104,10 +104,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
 
   const toggleCollapsed = (next: boolean) => {
     setCollapsed(next);
-    const win = getCurrentWindow();
-    void win
-      .setSize(next ? new LogicalSize(164, 42) : new LogicalSize(448, 56))
-      .catch(() => {});
+    void remoteApi.setHostGuardCollapsed(next).catch(() => {});
   };
 
   const startDrag = (e: React.PointerEvent) => {

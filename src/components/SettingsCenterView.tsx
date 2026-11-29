@@ -13,9 +13,17 @@ import type {
 } from "../types/remote";
 import type { AppLockConfig } from "./MobileAppLockOverlay";
 
+export type SettingsMenuSection =
+  | "account"
+  | "private_net"
+  | "security"
+  | "general"
+  | "about";
+
 interface SettingsCenterViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile: boolean;
+  initialMenuSection?: SettingsMenuSection;
   account: AccountSessionView | null;
   policy: EntitlementPolicy | undefined;
   flavorInfo: BuildFlavorInfo | null;
@@ -27,6 +35,8 @@ interface SettingsCenterViewProps {
   privateBusy: boolean;
   onSavePrivateCloud: () => void;
   onClearPrivateCloud: () => void;
+  onCopyPeerId?: (code: string) => void;
+  onOpenAddPeerModal?: () => void;
   agentHostStatus: AgentHostStatusView | null;
   desktopPermissions?: DesktopPermissionStatus | null;
   cloudNodes?: MeshNodeSummary[];
@@ -67,6 +77,8 @@ interface SettingsCenterViewProps {
   onRequestCapturePerm: () => void;
   onOpenA11yWizard: () => void;
   onOpenRestrictedSettings: () => void;
+  onRequestWindowsFirewall?: () => void;
+  onRequestWindowsAdmin?: () => void;
   onSaveAgentPin: (pin: string | null) => void;
   onUpdateSecurityOptions: (opts: {
     dynamicTokenEnabled?: boolean;
@@ -78,6 +90,7 @@ interface SettingsCenterViewProps {
   onRefreshAgentStatus: () => void;
   onRemoveSelfHostedRelay: (id: string) => void;
   onOpenAddModal: () => void;
+  onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
 }
 
 function formatTokenCountdown(expiresAtMs?: number): string {
@@ -100,6 +113,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const {
     t,
     isMobile,
+    initialMenuSection = "account",
     account,
     flavorInfo,
     privateCloud,
@@ -110,6 +124,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     privateBusy,
     onSavePrivateCloud,
     onClearPrivateCloud,
+    onCopyPeerId,
+    onOpenAddPeerModal,
     agentHostStatus,
     desktopPermissions,
     cloudNodes = [],
@@ -145,6 +161,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRequestCapturePerm,
     onOpenA11yWizard,
     onOpenRestrictedSettings,
+    onRequestWindowsFirewall,
+    onRequestWindowsAdmin,
     onSaveAgentPin,
     onUpdateSecurityOptions,
     onRotateDynamicToken,
@@ -152,7 +170,14 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRefreshAgentStatus,
     onRemoveSelfHostedRelay,
     onOpenAddModal,
+    onOpenAboutFeedback,
   } = props;
+
+  const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(initialMenuSection);
+
+  useEffect(() => {
+    setActiveMenu(initialMenuSection);
+  }, [initialMenuSection]);
 
   const selfDeviceId =
     agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || "";
@@ -194,650 +219,551 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRefreshAgentStatus,
   ]);
 
+  const menuItems: Array<{
+    key: SettingsMenuSection;
+    label: string;
+    badge?: boolean;
+  }> = [
+    {
+      key: "account",
+      label: t("mobile.settingsMenuAccount"),
+      badge: Boolean(account?.signed_in && account?.cloud_online),
+    },
+    {
+      key: "private_net",
+      label: t("mobile.settingsMenuPrivateNet"),
+      badge: Boolean(privateCloud?.enabled),
+    },
+    {
+      key: "security",
+      label: t("mobile.settingsMenuSecurity"),
+      badge: Boolean(agentHostStatus?.listening),
+    },
+    {
+      key: "general",
+      label: t("mobile.settingsMenuGeneral"),
+    },
+    {
+      key: "about",
+      label: t("mobile.settingsMenuAbout"),
+    },
+  ];
+
+  const handleCopyLocalPeer = (code: string) => {
+    if (onCopyPeerId) {
+      onCopyPeerId(code);
+      return;
+    }
+    void navigator.clipboard?.writeText(code).catch(() => {});
+  };
+
+  const changelogPreview = [
+    {
+      version: "0.1.8",
+      date: "2026-11-29",
+      title: t("app.cl018Title"),
+      items: [
+        t("app.cl018Item1"),
+        t("app.cl018Item2"),
+        t("app.cl018Item3"),
+        t("app.cl018Item4"),
+      ],
+    },
+    {
+      version: "0.1.7",
+      date: "2026-11-22",
+      title: t("app.cl017Title"),
+      items: [t("app.cl017Item1"), t("app.cl017Item2")],
+    },
+  ];
+
   return (
     <div
-      className="kr-scroll"
       style={{
         flex: 1,
-        padding: "16px 20px",
-        display: "grid",
-        gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
-        gap: 14,
-        alignContent: "start",
+        minHeight: 0,
+        display: "flex",
+        flexDirection: isMobile ? "column" : "row",
+        overflow: "hidden",
       }}
     >
-      {/* Account */}
-      <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <span style={{ fontSize: 14, fontWeight: 700 }}>{t("mobile.meAccountSection")}</span>
-          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-            v{flavorInfo?.app_version ?? "0.1.0.0000"}
-          </span>
-        </div>
-        {account?.signed_in ? (
-          <>
-            <div style={{ fontSize: 14, fontWeight: 600 }}>{account.display_name ?? account.email}</div>
-            {account.email && <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{account.email}</div>}
-            {account.cloud_url && (
-              <div
-                style={{
-                  fontSize: 12,
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 6,
-                  color: account.cloud_online ? "var(--online-text)" : account.cloud_error ? "var(--danger-text)" : "var(--text-secondary)",
-                }}
-              >
+      {/* Left Sidebar Menu on Desktop / Top Pill Bar on Mobile */}
+      {isMobile ? (
+        <div
+          style={{
+            display: "flex",
+            gap: 6,
+            overflowX: "auto",
+            padding: "10px 14px",
+            borderBottom: "1px solid var(--border-subtle)",
+            background: "var(--bg-chrome)",
+            flexShrink: 0,
+          }}
+        >
+          {menuItems.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              className={`kr-btn ${activeMenu === item.key ? "primary" : ""}`}
+              style={{
+                height: 32,
+                minHeight: 32,
+                padding: "0 12px",
+                borderRadius: 999,
+                fontSize: 12.5,
+                flexShrink: 0,
+              }}
+              onClick={() => setActiveMenu(item.key)}
+            >
+              <span>{item.label}</span>
+              {item.badge && (
                 <span
                   style={{
-                    width: 7,
-                    height: 7,
+                    width: 6,
+                    height: 6,
                     borderRadius: 999,
-                    background: account.cloud_online ? "var(--online)" : account.cloud_error ? "var(--danger)" : "#f59e0b",
+                    background: activeMenu === item.key ? "#ffffff" : "var(--online)",
                   }}
                 />
-                <span>
-                  {account.cloud_online
-                    ? t("app.cloudSignalOnline")
-                    : account.cloud_error
-                      ? t("app.cloudSignalError", { error: account.cloud_error })
-                      : t("app.cloudSignalConnecting")}
+              )}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <aside
+          style={{
+            width: 200,
+            flexShrink: 0,
+            background: "var(--bg-chrome)",
+            borderRight: "1px solid var(--border-subtle)",
+            padding: "16px 12px",
+            display: "flex",
+            flexDirection: "column",
+            justifyContent: "space-between",
+            gap: 12,
+          }}
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <div
+              style={{
+                padding: "2px 10px 8px",
+                fontSize: 13,
+                fontWeight: 700,
+                color: "var(--text-muted)",
+              }}
+            >
+              {t("mobile.aboutAndSecurity")}
+            </div>
+            {menuItems.map((item) => (
+              <button
+                key={item.key}
+                type="button"
+                className={`kr-nav-item ${activeMenu === item.key ? "active" : ""}`}
+                style={{ height: 38, fontSize: 13, justifyContent: "space-between" }}
+                onClick={() => setActiveMenu(item.key)}
+              >
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {item.label}
                 </span>
-              </div>
-            )}
-            {!isMobile && (
-              <div
-                style={{
-                  fontSize: 11.5,
-                  padding: "7px 10px",
-                  borderRadius: 8,
-                  background:
-                    account.trust_mode === "temporary"
-                      ? "rgba(245, 158, 11, 0.12)"
-                      : "var(--bg-elevated)",
-                  border: `1px solid ${
-                    account.trust_mode === "temporary"
-                      ? "rgba(245, 158, 11, 0.4)"
-                      : "var(--border-subtle)"
-                  }`,
-                  color: "var(--text-secondary)",
-                  lineHeight: 1.45,
-                }}
-              >
-                {account.trust_mode === "temporary"
-                  ? t("kuku.trustBadgeTemp", { mins: account.temp_idle_timeout_mins ?? 30 })
-                  : t("kuku.trustBadgeTrusted")}
-              </div>
-            )}
-            {isMobile ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 2 }}>
-                <button className="kr-btn primary" onClick={onOpenQrScanner}>
-                  {t("kuku.qrScanDesktopBtn")}
-                </button>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  {account.cloud_url && (
-                    <button className="kr-btn" style={{ flex: 1 }} onClick={onOpenAccountManage}>
-                      {t("app.accountManageBtn")}
-                    </button>
-                  )}
-                  <button className="kr-btn danger" style={{ flex: 1 }} onClick={onSignOut}>
-                    {t("app.signOutBtn")}
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <>
-                {account.cloud_url && (
-                  <button className="kr-btn" onClick={onOpenAccountManage}>
-                    {t("app.accountManageBtn")}
-                  </button>
-                )}
-                <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                  {t("kuku.desktopNoSignOutHint")}
-                </div>
-              </>
-            )}
-          </>
-        ) : (
-          <>
-            <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              {t("hosts.signInPromptDesc")}
-            </div>
-            <div style={{ display: "flex", gap: 8 }}>
-              {isMobile ? (
-                <>
-                  <button className="kr-btn primary" style={{ flex: 1 }} onClick={() => onOpenAuthModal("login")}>
-                    {t("app.modeLogin")}
-                  </button>
-                  <button className="kr-btn" style={{ flex: 1 }} onClick={() => onOpenAuthModal("register")}>
-                    {t("app.modeRegister")}
-                  </button>
-                </>
-              ) : (
-                <>
-                  <button className="kr-btn primary" style={{ flex: 1 }} onClick={() => onOpenAuthModal("qr")}>
-                    {t("kuku.modeQrTab")}
-                  </button>
-                  <button className="kr-btn" style={{ flex: 1 }} onClick={() => onOpenAuthModal("login")}>
-                    {t("app.modeLogin")}
-                  </button>
-                </>
-              )}
-            </div>
-          </>
-        )}
-      </div>
-
-      {/* My Devices (Account Device Management & Anti-Mistouch Remote Sign-Out) */}
-      {account?.signed_in && (() => {
-        const otherDevices = cloudNodes.filter(
-          (n) => !selfDeviceId || n.device_id !== selfDeviceId
-        );
-        const selfMeshEntry = cloudNodes.find(
-          (n) => Boolean(selfDeviceId) && n.device_id === selfDeviceId
-        );
-        const selfName =
-          agentHostStatus?.host_name ||
-          selfMeshEntry?.display_name ||
-          account.display_name ||
-          flavorInfo?.os_platform ||
-          "KuKu Device";
-
-        return (
-          <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ fontSize: 14, fontWeight: 700 }}>{t("kuku.myDevicesCardTitle")}</span>
-              {onRefreshMyDevices && (
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
-                  onClick={onRefreshMyDevices}
-                >
-                  {t("kuku.myDevicesRefreshBtn")}
-                </button>
-              )}
-            </div>
-            <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-              {t("kuku.myDevicesSubtitle")}
-            </div>
-
-            <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
-              {/* Current Device Row */}
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  padding: "8px 10px",
-                  borderRadius: 9,
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--accent-border)",
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                    <span style={{ fontSize: 13, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {selfName}
-                    </span>
-                    <span className="kr-status-pill online" style={{ padding: "0 6px", fontSize: 10.5 }}>
-                      {t("kuku.myDevicesSelfTag")}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-                    {flavorInfo?.os_platform ?? "local"}
-                  </div>
-                </div>
-                {isMobile && (
-                  <button
-                    type="button"
-                    className="kr-btn danger"
-                    style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5, flexShrink: 0 }}
-                    onClick={onSignOut}
-                  >
-                    {t("app.signOutBtn")}
-                  </button>
-                )}
-              </div>
-
-              {/* Other Devices Bound to Current Account */}
-              {otherDevices.map((dev) => {
-                const isConfirming = confirmSignOutDeviceId === dev.device_id;
-                const liveConn = hosts.find((h) => h.host_id === dev.device_id && h.connected);
-                const isOnline = Boolean(dev.online || liveConn);
-                const addrs =
-                  dev.lan_addrs && dev.lan_addrs.length > 0
-                    ? dev.lan_addrs
-                    : liveConn
-                    ? [liveConn.addr]
-                    : [];
-
-                return (
-                  <div
-                    key={dev.device_id}
+                {item.badge && (
+                  <span
                     style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      padding: "8px 10px",
-                      borderRadius: 9,
-                      background: "var(--bg-elevated)",
-                      border: "1px solid var(--border-subtle)",
+                      width: 7,
+                      height: 7,
+                      borderRadius: 999,
+                      background: activeMenu === item.key ? "#ffffff" : "var(--online)",
+                      flexShrink: 0,
                     }}
-                  >
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        <span style={{ fontSize: 13, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {dev.display_name}
-                        </span>
-                        <span className={`kr-status-pill ${isOnline ? "online" : "offline"}`} style={{ padding: "0 6px", fontSize: 10.5 }}>
-                          {isOnline ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
-                        {dev.os_platform}
-                      </div>
-                    </div>
+                  />
+                )}
+              </button>
+            ))}
+          </div>
 
-                    {isMobile && onRemoteSignOutDevice ? (
-                      isConfirming ? (
-                        <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-                          <button
-                            type="button"
-                            className="kr-btn danger"
-                            style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
-                            onClick={() => {
-                              setConfirmSignOutDeviceId(null);
-                              onRemoteSignOutDevice(dev.device_id, addrs, dev.display_name);
-                            }}
-                          >
-                            {t("kuku.myDevicesConfirmSignOutBtn")}
+          <div
+            style={{
+              borderTop: "1px solid var(--border-subtle)",
+              paddingTop: 10,
+              paddingLeft: 6,
+              paddingRight: 6,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 6,
+            }}
+          >
+            <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+              v{flavorInfo?.app_version ?? "0.1.8.0010"}
+            </span>
+            <button
+              type="button"
+              className="kr-btn primary"
+              style={{ height: 26, minHeight: 26, padding: "0 9px", fontSize: 11.5 }}
+              onClick={() => onOpenAboutFeedback?.("feedback")}
+            >
+              {t("app.feedbackShortMini")}
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {/* Right Focused Content Panel */}
+      <div
+        className="kr-scroll"
+        style={{
+          flex: 1,
+          minHeight: 0,
+          padding: isMobile ? "14px 16px" : "20px 24px",
+        }}
+      >
+        <div
+          style={{
+            maxWidth: 680,
+            display: "flex",
+            flexDirection: "column",
+            gap: 14,
+          }}
+        >
+          {/* ================= 1. ACCOUNT & MY DEVICES ================= */}
+          {activeMenu === "account" && (
+            <>
+              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meAccountSection")}</span>
+                  <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                    v{flavorInfo?.app_version ?? "0.1.8.0010"}
+                  </span>
+                </div>
+                {account?.signed_in ? (
+                  <>
+                    <div style={{ fontSize: 14.5, fontWeight: 600 }}>
+                      {account.display_name ?? account.email}
+                    </div>
+                    {account.email && (
+                      <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{account.email}</div>
+                    )}
+                    {account.cloud_url && (
+                      <div
+                        style={{
+                          fontSize: 12,
+                          display: "flex",
+                          alignItems: "center",
+                          gap: 6,
+                          color: account.cloud_online
+                            ? "var(--online-text)"
+                            : account.cloud_error
+                              ? "var(--danger-text)"
+                              : "var(--text-secondary)",
+                        }}
+                      >
+                        <span
+                          style={{
+                            width: 7,
+                            height: 7,
+                            borderRadius: 999,
+                            background: account.cloud_online
+                              ? "var(--online)"
+                              : account.cloud_error
+                                ? "var(--danger)"
+                                : "#f59e0b",
+                          }}
+                        />
+                        <span>
+                          {account.cloud_online
+                            ? t("app.cloudSignalOnline")
+                            : account.cloud_error
+                              ? t("app.cloudSignalError", { error: account.cloud_error })
+                              : t("app.cloudSignalConnecting")}
+                        </span>
+                      </div>
+                    )}
+                    {!isMobile && (
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          padding: "7px 10px",
+                          borderRadius: 8,
+                          background:
+                            account.trust_mode === "temporary"
+                              ? "rgba(245, 158, 11, 0.12)"
+                              : "var(--bg-elevated)",
+                          border: `1px solid ${
+                            account.trust_mode === "temporary"
+                              ? "rgba(245, 158, 11, 0.4)"
+                              : "var(--border-subtle)"
+                          }`,
+                          color: "var(--text-secondary)",
+                          lineHeight: 1.45,
+                        }}
+                      >
+                        {account.trust_mode === "temporary"
+                          ? t("kuku.trustBadgeTemp", { mins: account.temp_idle_timeout_mins ?? 30 })
+                          : t("kuku.trustBadgeTrusted")}
+                      </div>
+                    )}
+                    {isMobile ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 2 }}>
+                        <button className="kr-btn primary" onClick={onOpenQrScanner}>
+                          {t("kuku.qrScanDesktopBtn")}
+                        </button>
+                        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                          {account.cloud_url && (
+                            <button className="kr-btn" style={{ flex: 1 }} onClick={onOpenAccountManage}>
+                              {t("app.accountManageBtn")}
+                            </button>
+                          )}
+                          <button className="kr-btn danger" style={{ flex: 1 }} onClick={onSignOut}>
+                            {t("app.signOutBtn")}
                           </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {account.cloud_url && (
+                          <div style={{ display: "flex", gap: 8 }}>
+                            <button className="kr-btn" onClick={onOpenAccountManage}>
+                              {t("app.accountManageBtn")}
+                            </button>
+                          </div>
+                        )}
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                          {t("kuku.desktopNoSignOutHint")}
+                        </div>
+                      </>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                      {t("hosts.signInPromptDesc")}
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      {isMobile ? (
+                        <>
+                          <button
+                            className="kr-btn primary"
+                            style={{ flex: 1 }}
+                            onClick={() => onOpenAuthModal("login")}
+                          >
+                            {t("app.modeLogin")}
+                          </button>
+                          <button
+                            className="kr-btn"
+                            style={{ flex: 1 }}
+                            onClick={() => onOpenAuthModal("register")}
+                          >
+                            {t("app.modeRegister")}
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            className="kr-btn primary"
+                            style={{ flex: 1 }}
+                            onClick={() => onOpenAuthModal("qr")}
+                          >
+                            {t("kuku.modeQrTab")}
+                          </button>
+                          <button
+                            className="kr-btn"
+                            style={{ flex: 1 }}
+                            onClick={() => onOpenAuthModal("login")}
+                          >
+                            {t("app.modeLogin")}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {account?.signed_in &&
+                (() => {
+                  const otherDevices = cloudNodes.filter(
+                    (n) => !selfDeviceId || n.device_id !== selfDeviceId
+                  );
+                  const selfMeshEntry = cloudNodes.find(
+                    (n) => Boolean(selfDeviceId) && n.device_id === selfDeviceId
+                  );
+                  const selfName =
+                    agentHostStatus?.host_name ||
+                    selfMeshEntry?.display_name ||
+                    account.display_name ||
+                    flavorInfo?.os_platform ||
+                    "KuKu Device";
+
+                  return (
+                    <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("kuku.myDevicesCardTitle")}</span>
+                        {onRefreshMyDevices && (
                           <button
                             type="button"
                             className="kr-btn"
-                            style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
-                            onClick={() => setConfirmSignOutDeviceId(null)}
+                            style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                            onClick={onRefreshMyDevices}
                           >
-                            {t("app.cancel")}
+                            {t("kuku.myDevicesRefreshBtn")}
                           </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          className="kr-btn danger"
-                          style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5, flexShrink: 0 }}
-                          onClick={() => setConfirmSignOutDeviceId(dev.device_id)}
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                        {t("kuku.myDevicesSubtitle")}
+                      </div>
+
+                      <div style={{ display: "flex", flexDirection: "column", gap: 7 }}>
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            padding: "8px 10px",
+                            borderRadius: 9,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--accent-border)",
+                          }}
                         >
-                          {t("kuku.myDevicesSignOutBtn")}
-                        </button>
-                      )
-                    ) : null}
-                  </div>
-                );
-              })}
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                              <span
+                                style={{
+                                  fontSize: 13,
+                                  fontWeight: 700,
+                                  overflow: "hidden",
+                                  textOverflow: "ellipsis",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
+                                {selfName}
+                              </span>
+                              <span className="kr-status-pill online" style={{ padding: "0 6px", fontSize: 10.5 }}>
+                                {t("kuku.myDevicesSelfTag")}
+                              </span>
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                              {flavorInfo?.os_platform ?? "local"}
+                            </div>
+                          </div>
+                          {isMobile && (
+                            <button
+                              type="button"
+                              className="kr-btn danger"
+                              style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5, flexShrink: 0 }}
+                              onClick={onSignOut}
+                            >
+                              {t("app.signOutBtn")}
+                            </button>
+                          )}
+                        </div>
 
-              {otherDevices.length === 0 && (
-                <div style={{ fontSize: 11.5, color: "var(--text-muted)", padding: "2px 2px" }}>
-                  {t("kuku.myDevicesEmptyHint")}
-                </div>
-              )}
-            </div>
-          </div>
-        );
-      })()}
+                        {otherDevices.map((dev) => {
+                          const isConfirming = confirmSignOutDeviceId === dev.device_id;
+                          const liveConn = hosts.find((h) => h.host_id === dev.device_id && h.connected);
+                          const isOnline = Boolean(dev.online || liveConn);
+                          const addrs =
+                            dev.lan_addrs && dev.lan_addrs.length > 0
+                              ? dev.lan_addrs
+                              : liveConn
+                                ? [liveConn.addr]
+                                : [];
 
-      {/* Mobile App Security Lock (PIN / Gesture + Biometric) */}
-      {isMobile && (
-        <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ fontSize: 14, fontWeight: 700 }}>{t("kuku.appLockCardTitle")}</span>
-            {appLockConfig.enabled && (
-              <span className="kr-status-pill online">ON</span>
-            )}
-          </div>
-          <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-            {!appLockConfig.enabled
-              ? t("kuku.appLockStatusOff")
-              : `${
-                  appLockConfig.mode === "gesture"
-                    ? t("kuku.appLockStatusGesture")
-                    : t("kuku.appLockStatusPin")
-                }${appLockConfig.biometricEnabled ? t("kuku.appLockBioSuffix") : ""}`}
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button
-              type="button"
-              className={`kr-btn ${appLockConfig.enabled ? "" : "primary"}`}
-              style={{ flex: 1 }}
-              onClick={onOpenAppLockSetup}
-            >
-              {appLockConfig.enabled ? t("kuku.appLockManageBtn") : t("kuku.appLockSetupBtn")}
-            </button>
-            {appLockConfig.enabled && (
-              <button type="button" className="kr-btn" style={{ flex: 1 }} onClick={onLockNow}>
-                {t("kuku.appLockNowBtn")}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
+                          return (
+                            <div
+                              key={dev.device_id}
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                padding: "8px 10px",
+                                borderRadius: 9,
+                                background: "var(--bg-elevated)",
+                                border: "1px solid var(--border-subtle)",
+                              }}
+                            >
+                              <div style={{ minWidth: 0, flex: 1 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <span
+                                    style={{
+                                      fontSize: 13,
+                                      fontWeight: 600,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {dev.display_name}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${isOnline ? "online" : "offline"}`}
+                                    style={{ padding: "0 6px", fontSize: 10.5 }}
+                                  >
+                                    {isOnline ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                                  </span>
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                                  {dev.os_platform}
+                                </div>
+                              </div>
 
-      {/* RustDesk-Style Zero-Login Private Cloud Card */}
-      <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <span style={{ fontSize: 14, fontWeight: 700 }}>{t("hosts.privateCloudTitle")}</span>
-          {privateCloud?.peer_code && (
-            <span
-              style={{
-                fontSize: 11.5,
-                fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                color: "var(--text-secondary)",
-              }}
-            >
-              ID {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
-            </span>
+                              {isMobile && onRemoteSignOutDevice ? (
+                                isConfirming ? (
+                                  <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+                                    <button
+                                      type="button"
+                                      className="kr-btn danger"
+                                      style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
+                                      onClick={() => {
+                                        setConfirmSignOutDeviceId(null);
+                                        onRemoteSignOutDevice(dev.device_id, addrs, dev.display_name);
+                                      }}
+                                    >
+                                      {t("kuku.myDevicesConfirmSignOutBtn")}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="kr-btn"
+                                      style={{ height: 28, minHeight: 28, padding: "0 8px", fontSize: 11.5 }}
+                                      onClick={() => setConfirmSignOutDeviceId(null)}
+                                    >
+                                      {t("app.cancel")}
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="kr-btn danger"
+                                    style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5, flexShrink: 0 }}
+                                    onClick={() => setConfirmSignOutDeviceId(dev.device_id)}
+                                  >
+                                    {t("kuku.myDevicesSignOutBtn")}
+                                  </button>
+                                )
+                              ) : null}
+                            </div>
+                          );
+                        })}
+
+                        {otherDevices.length === 0 && (
+                          <div style={{ fontSize: 11.5, color: "var(--text-muted)", padding: "2px 2px" }}>
+                            {t("kuku.myDevicesEmptyHint")}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+            </>
           )}
-        </div>
-        {privateCloud?.enabled ? (
-          <>
-            <div style={{ fontSize: 12, display: "flex", alignItems: "center", gap: 6, color: "var(--online-text)" }}>
-              <span style={{ width: 7, height: 7, borderRadius: 999, background: "var(--online)" }} />
-              <span>{t("hosts.privateCloudOnline")}</span>
-            </div>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", wordBreak: "break-all" }}>
-              {privateCloud.ws_url}
-            </div>
-            <button
-              className="kr-btn danger"
-              disabled={privateBusy}
-              onClick={onClearPrivateCloud}
-            >
-              {t("hosts.privateCloudDisableBtn")}
-            </button>
-          </>
-        ) : (
-          <>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              {t("hosts.privateCloudDesc")}
-            </div>
-            <input
-              className="kr-input"
-              value={privateNodeInput}
-              onChange={(e) => setPrivateNodeInput(e.target.value)}
-              placeholder={t("hosts.privateNodePlaceholder")}
-            />
-            <input
-              className="kr-input"
-              type="password"
-              value={privateKeyInput}
-              onChange={(e) => setPrivateKeyInput(e.target.value)}
-              placeholder={t("hosts.privateKeyPlaceholder")}
-            />
-            <button
-              className="kr-btn primary"
-              disabled={privateBusy || !privateNodeInput.trim()}
-              onClick={onSavePrivateCloud}
-            >
-              {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
-            </button>
-          </>
-        )}
-      </div>
 
-      {/* Local Host / Agent Safety Center (OFF by default; requires OS permissions before enabling) */}
-      {agentHostStatus?.supported && (() => {
-        const isDesktopPerms = Boolean(desktopPermissions?.supported);
-        const screenGranted = isDesktopPerms
-          ? Boolean(desktopPermissions?.screen_capture_granted || agentHostStatus.screen_capture_granted)
-          : Boolean(agentHostStatus.screen_capture_granted);
-        const inputGranted = isDesktopPerms
-          ? Boolean(desktopPermissions?.input_control_granted || agentHostStatus.input_control_granted)
-          : Boolean(agentHostStatus.input_control_granted);
-        const screenPermLabel = isDesktopPerms
-          ? t("agentShield.desktopScreenPermBtn")
-          : t("agentShield.capturePermBtn");
-        const inputPermLabel = isDesktopPerms
-          ? t("agentShield.desktopInputPermBtn")
-          : t("agentShield.a11yPermBtn");
-        const missingPerms: string[] = [];
-        if (!screenGranted) missingPerms.push(screenPermLabel);
-        if (!inputGranted) missingPerms.push(inputPermLabel);
-        const permissionsReady = missingPerms.length === 0;
-        const missingSeparator = language.startsWith("zh") ? "、" : ", ";
-
-        return (
-          <div
-            className="kr-card"
-            style={{
-              display: "flex",
-              flexDirection: "column",
-              gap: 9,
-              borderColor: agentHostStatus.listening ? "rgba(239, 68, 68, 0.4)" : "var(--border-subtle)",
-            }}
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <span style={{ fontSize: 14, fontWeight: 700 }}>{t("mobile.meShieldSection")}</span>
-              {agentHostStatus.blackout_enabled && (
-                <span className="kr-status-pill online">{t("agentShield.blackoutActive")}</span>
-              )}
-            </div>
-            <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
-              {agentHostStatus.listening
-                ? t("agentShield.listeningBadge", { port: agentHostStatus.krp_port })
-                : t("agentShield.pausedBadge")}
-            </div>
-            <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
-              {agentHostStatus.bound_account_user_id
-                ? t("agentShield.boundAccountLine", { id: agentHostStatus.bound_account_user_id })
-                : t("agentShield.unboundWarning")}
-            </div>
-
-            {/* Custom Controlled Host Device Name */}
-            {onSaveDeviceName && (
-              <div
-                style={{
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 5,
-                  padding: "8px 10px",
-                  borderRadius: 9,
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                }}
-              >
-                <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-                  {t("kuku.deviceNameLabel")}
-                </div>
-                <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                  <input
-                    className="kr-input"
-                    style={{ flex: 1, minWidth: 0 }}
-                    value={deviceNameDraft}
-                    onChange={(e) => setDeviceNameDraft(e.target.value)}
-                    placeholder={agentHostStatus.host_name || t("kuku.deviceNamePlaceholder")}
-                  />
-                  <button
-                    type="button"
-                    className="kr-btn primary"
-                    style={{ flexShrink: 0 }}
-                    onClick={() => onSaveDeviceName(deviceNameDraft.trim() || null)}
-                  >
-                    {t("kuku.deviceNameSaveBtn")}
-                  </button>
-                </div>
-              </div>
-            )}
-            {!agentHostStatus.listening && !permissionsReady && (
-              <div style={{ fontSize: 11.5, color: "#d97706", lineHeight: 1.45 }}>
-                {t("agentShield.permGateHint", { missing: missingPerms.join(missingSeparator) })}
-              </div>
-            )}
-            {agentHostStatus.listening ? (
-              <button className="kr-btn danger" onClick={onEmergencyStopAgent}>
-                {t("agentShield.emergencyStopBtn")}
-              </button>
-            ) : (
-              <button
-                className="kr-btn primary"
-                disabled={!permissionsReady}
-                onClick={onResumeAgentHost}
-              >
-                {t("agentShield.resumeHostBtn")}
-              </button>
-            )}
-            <div style={{ display: "flex", gap: 8 }}>
-              <button
-                className="kr-btn"
-                disabled={screenGranted}
-                style={{
-                  flex: 1,
-                  borderColor: screenGranted ? "var(--online-border)" : undefined,
-                  color: screenGranted ? "var(--online-text)" : undefined,
-                  opacity: screenGranted ? 0.92 : undefined,
-                  cursor: screenGranted ? "default" : "pointer",
-                }}
-                onClick={() => {
-                  if (!screenGranted) onRequestCapturePerm();
-                }}
-              >
-                {`${screenPermLabel} · ${t(
-                  screenGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
-                )}`}
-              </button>
-              <button
-                className="kr-btn"
-                disabled={inputGranted}
-                style={{
-                  flex: 1,
-                  borderColor: inputGranted ? "var(--online-border)" : undefined,
-                  color: inputGranted ? "var(--online-text)" : undefined,
-                  opacity: inputGranted ? 0.92 : undefined,
-                  cursor: inputGranted ? "default" : "pointer",
-                }}
-                onClick={() => {
-                  if (!inputGranted) onOpenA11yWizard();
-                }}
-              >
-                {`${inputPermLabel} · ${t(
-                  inputGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
-                )}`}
-              </button>
-            </div>
-
-            {!isDesktopPerms && !inputGranted && (
-              <div
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 9,
-                  background: "rgba(245, 158, 11, 0.11)",
-                  border: "1px solid rgba(245, 158, 11, 0.35)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 6,
-                }}
-              >
-                <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                  {t("kuku.restrictedSettingsHint")}
-                </div>
-                <button type="button" className="kr-btn" onClick={onOpenRestrictedSettings}>
-                  {t("kuku.restrictedSettingsBtn")}
-                </button>
-              </div>
-            )}
-
-            {agentHostStatus.self_hosted_security_enforced && (
-              <div
-                style={{
-                  padding: "8px 10px",
-                  borderRadius: 9,
-                  background: "rgba(16, 185, 129, 0.12)",
-                  border: "1px solid rgba(16, 185, 129, 0.42)",
-                  fontSize: 11.5,
-                  color: "var(--online-text)",
-                  lineHeight: 1.45,
-                }}
-              >
-                {t("kuku.selfHostedEnforcedBanner")}
-              </div>
-            )}
-
-            {/* 1. Unified Static Security Code */}
-            <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 2 }}>
-              <input
-                className="kr-input"
-                type="password"
-                style={{ flex: 1, minWidth: 0 }}
-                value={agentPinDraft}
-                onChange={(e) => setAgentPinDraft(e.target.value)}
-                placeholder={
-                  agentHostStatus.has_static_pin
-                    ? t("agentShield.pinSetPlaceholderActive")
-                    : t("agentShield.pinSectionLabel")
-                }
-              />
-              <button
-                className="kr-btn"
-                disabled={agentPinDraft.trim().length < 4}
-                onClick={() => onSaveAgentPin(agentPinDraft.trim())}
-              >
-                {t("agentShield.pinSetBtn")}
-              </button>
-              {agentHostStatus.has_static_pin && (
-                <button className="kr-btn" onClick={() => onSaveAgentPin(null)}>
-                  {t("agentShield.pinClearBtn")}
-                </button>
-              )}
-            </div>
-
-            {/* 2. 5-Minute Auto-Rotating Dynamic Security Token */}
-            <div
-              style={{
-                borderTop: "1px solid var(--border-subtle)",
-                paddingTop: 9,
-                display: "flex",
-                flexDirection: "column",
-                gap: 7,
-              }}
-            >
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  cursor: "pointer",
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t("kuku.secDynamicTokenTitle")}</div>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {t("kuku.secDynamicTokenDesc")}
-                  </div>
-                </div>
-                <input
-                  type="checkbox"
-                  checked={Boolean(agentHostStatus.dynamic_token_enabled)}
-                  disabled={Boolean(
-                    agentHostStatus.self_hosted_security_enforced &&
-                      !agentHostStatus.has_static_pin &&
-                      !agentHostStatus.manual_approval_enabled
-                  )}
-                  onChange={(e) =>
-                    onUpdateSecurityOptions({ dynamicTokenEnabled: e.target.checked })
-                  }
-                />
-              </label>
-
-              {agentHostStatus.dynamic_token_enabled && agentHostStatus.dynamic_token && (
+          {/* ================= 2. PRIVATE CLOUD & NETWORK RELAY ================= */}
+          {activeMenu === "private_net" && (
+            <>
+              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div
                   style={{
-                    padding: "8px 10px",
-                    borderRadius: 9,
-                    background: "var(--bg-elevated)",
-                    border: "1px solid var(--accent-border)",
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "space-between",
@@ -845,378 +771,993 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     flexWrap: "wrap",
                   }}
                 >
-                  <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                    <span
+                  <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("hosts.privateCloudTitle")}</span>
+                  {privateCloud?.peer_code && (
+                    <div
                       style={{
-                        fontSize: 15,
-                        fontWeight: 700,
-                        letterSpacing: "0.08em",
-                        fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                        color: "var(--accent-text)",
+                        display: "inline-flex",
+                        alignItems: "center",
+                        gap: 6,
+                        padding: "4px 8px",
+                        borderRadius: 8,
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--accent-border)",
                       }}
                     >
-                      {formatDynamicTokenDisplay(agentHostStatus.dynamic_token)}
-                    </span>
-                    <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                      {t("kuku.secDynamicTokenTtl", { time: tokenCountdown })}
-                    </span>
-                  </div>
-                  <div style={{ display: "flex", gap: 6 }}>
-                    <button
-                      type="button"
-                      className="kr-btn"
-                      style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
-                      onClick={() => onCopyDynamicToken(agentHostStatus.dynamic_token!)}
+                      <span
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: 700,
+                          fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                          color: "var(--text-strong)",
+                        }}
+                      >
+                        ID {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
+                      </span>
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                        onClick={() => handleCopyLocalPeer(privateCloud.peer_code)}
+                      >
+                        {t("hosts.copyPeerIdBtn")}
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {privateCloud?.enabled ? (
+                  <>
+                    <div
+                      style={{
+                        fontSize: 12,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        color: "var(--online-text)",
+                      }}
                     >
-                      {t("kuku.secDynamicTokenCopy")}
+                      <span style={{ width: 7, height: 7, borderRadius: 999, background: "var(--online)" }} />
+                      <span>{t("hosts.privateCloudOnline")}</span>
+                    </div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", wordBreak: "break-all" }}>
+                      {privateCloud.ws_url}
+                    </div>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {onOpenAddPeerModal && (
+                        <button
+                          type="button"
+                          className="kr-btn primary"
+                          style={{ flex: 1 }}
+                          onClick={onOpenAddPeerModal}
+                        >
+                          {t("hosts.openAddPeerBtn")}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="kr-btn danger"
+                        style={{ flex: onOpenAddPeerModal ? undefined : 1 }}
+                        disabled={privateBusy}
+                        onClick={onClearPrivateCloud}
+                      >
+                        {t("hosts.privateCloudDisableBtn")}
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                      {t("hosts.privateCloudDesc")}
+                    </div>
+                    <input
+                      className="kr-input"
+                      value={privateNodeInput}
+                      onChange={(e) => setPrivateNodeInput(e.target.value)}
+                      placeholder={t("hosts.privateNodePlaceholder")}
+                    />
+                    <input
+                      className="kr-input"
+                      type="password"
+                      value={privateKeyInput}
+                      onChange={(e) => setPrivateKeyInput(e.target.value)}
+                      placeholder={t("hosts.privateKeyPlaceholder")}
+                    />
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="kr-btn primary"
+                        style={{ flex: 1 }}
+                        disabled={privateBusy || !privateNodeInput.trim()}
+                        onClick={onSavePrivateCloud}
+                      >
+                        {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
+                      </button>
+                      {onOpenAddPeerModal && (
+                        <button
+                          type="button"
+                          className="kr-btn"
+                          onClick={onOpenAddPeerModal}
+                        >
+                          {t("hosts.openAddPeerBtn")}
+                        </button>
+                      )}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                  <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meRelaySection")}</span>
+                  <button className="kr-btn" onClick={onOpenAddModal}>
+                    + {t("hosts.addSelfHostedBtn")}
+                  </button>
+                </div>
+                {officialNodes.length > 0 && (
+                  <select
+                    className="kr-input"
+                    value={selectedOfficialNodeId}
+                    onChange={(e) => setSelectedOfficialNodeId(e.target.value)}
+                  >
+                    <option value="">{t("hosts.officialNodeAuto")}</option>
+                    {officialNodes.map((on) => (
+                      <option key={on.node_id} value={on.node_id}>
+                        {on.display_name} ({on.region}) ✓
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <select
+                  className="kr-input"
+                  value={selectedSelfHostedId}
+                  onChange={(e) => setSelectedSelfHostedId(e.target.value)}
+                >
+                  <option value="">{t("hosts.selfHostedDisabledOpt")}</option>
+                  {selfHostedNodes.map((sh) => (
+                    <option key={sh.id} value={sh.id}>
+                      {sh.name}
+                    </option>
+                  ))}
+                </select>
+                {selfHostedNodes.map((sh) => (
+                  <div
+                    key={sh.id}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                      fontSize: 12,
+                      color: "var(--text-secondary)",
+                    }}
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{sh.name}</span>
+                    <button
+                      className="kr-btn danger"
+                      style={{ height: 24, padding: "0 8px" }}
+                      onClick={() => onRemoveSelfHostedRelay(sh.id)}
+                    >
+                      ×
                     </button>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          {/* ================= 3. HOST & SECURITY PROTECTION ================= */}
+          {activeMenu === "security" && (
+            <>
+              {isMobile && (
+                <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("kuku.appLockCardTitle")}</span>
+                    {appLockConfig.enabled && <span className="kr-status-pill online">ON</span>}
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    {!appLockConfig.enabled
+                      ? t("kuku.appLockStatusOff")
+                      : `${
+                          appLockConfig.mode === "gesture"
+                            ? t("kuku.appLockStatusGesture")
+                            : t("kuku.appLockStatusPin")
+                        }${appLockConfig.biometricEnabled ? t("kuku.appLockBioSuffix") : ""}`}
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
                     <button
                       type="button"
-                      className="kr-btn"
-                      style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
-                      onClick={onRotateDynamicToken}
+                      className={`kr-btn ${appLockConfig.enabled ? "" : "primary"}`}
+                      style={{ flex: 1 }}
+                      onClick={onOpenAppLockSetup}
                     >
-                      {t("kuku.secDynamicTokenRotate")}
+                      {appLockConfig.enabled ? t("kuku.appLockManageBtn") : t("kuku.appLockSetupBtn")}
+                    </button>
+                    {appLockConfig.enabled && (
+                      <button type="button" className="kr-btn" style={{ flex: 1 }} onClick={onLockNow}>
+                        {t("kuku.appLockNowBtn")}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {agentHostStatus?.supported &&
+                (() => {
+                  const isDesktopPerms = Boolean(desktopPermissions?.supported);
+                  const screenGranted = isDesktopPerms
+                    ? Boolean(
+                        desktopPermissions?.screen_capture_granted ||
+                          agentHostStatus.screen_capture_granted
+                      )
+                    : Boolean(agentHostStatus.screen_capture_granted);
+                  const inputGranted = isDesktopPerms
+                    ? Boolean(
+                        desktopPermissions?.input_control_granted ||
+                          agentHostStatus.input_control_granted
+                      )
+                    : Boolean(agentHostStatus.input_control_granted);
+                  const screenPermLabel = isDesktopPerms
+                    ? t("agentShield.desktopScreenPermBtn")
+                    : t("agentShield.capturePermBtn");
+                  const inputPermLabel = isDesktopPerms
+                    ? t("agentShield.desktopInputPermBtn")
+                    : t("agentShield.a11yPermBtn");
+                  const missingPerms: string[] = [];
+                  if (!screenGranted) missingPerms.push(screenPermLabel);
+                  if (!inputGranted) missingPerms.push(inputPermLabel);
+                  const permissionsReady = missingPerms.length === 0;
+                  const missingSeparator = language.startsWith("zh") ? "\u3001" : ", ";
+
+                  return (
+                    <div
+                      className="kr-card"
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 10,
+                        borderColor: agentHostStatus.listening
+                          ? "rgba(239, 68, 68, 0.4)"
+                          : "var(--border-subtle)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                        <span style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.meShieldSection")}</span>
+                        {agentHostStatus.blackout_enabled && (
+                          <span className="kr-status-pill online">{t("agentShield.blackoutActive")}</span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                        {agentHostStatus.listening
+                          ? t("agentShield.listeningBadge", { port: agentHostStatus.krp_port })
+                          : t("agentShield.pausedBadge")}
+                      </div>
+                      <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                        {agentHostStatus.bound_account_user_id
+                          ? t("agentShield.boundAccountLine", { id: agentHostStatus.bound_account_user_id })
+                          : t("agentShield.unboundWarning")}
+                      </div>
+
+                      {onSaveDeviceName && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 5,
+                            padding: "8px 10px",
+                            borderRadius: 9,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                            {t("kuku.deviceNameLabel")}
+                          </div>
+                          <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                            <input
+                              className="kr-input"
+                              style={{ flex: 1, minWidth: 0 }}
+                              value={deviceNameDraft}
+                              onChange={(e) => setDeviceNameDraft(e.target.value)}
+                              placeholder={agentHostStatus.host_name || t("kuku.deviceNamePlaceholder")}
+                            />
+                            <button
+                              type="button"
+                              className="kr-btn primary"
+                              style={{ flexShrink: 0 }}
+                              onClick={() => onSaveDeviceName(deviceNameDraft.trim() || null)}
+                            >
+                              {t("kuku.deviceNameSaveBtn")}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {!agentHostStatus.listening && !permissionsReady && (
+                        <div style={{ fontSize: 11.5, color: "#d97706", lineHeight: 1.45 }}>
+                          {t("agentShield.permGateHint", {
+                            missing: missingPerms.join(missingSeparator),
+                          })}
+                        </div>
+                      )}
+
+                      {agentHostStatus.listening ? (
+                        <button className="kr-btn danger" onClick={onEmergencyStopAgent}>
+                          {t("agentShield.emergencyStopBtn")}
+                        </button>
+                      ) : (
+                        <button
+                          className="kr-btn primary"
+                          disabled={!permissionsReady}
+                          onClick={onResumeAgentHost}
+                        >
+                          {t("agentShield.resumeHostBtn")}
+                        </button>
+                      )}
+
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button
+                          className="kr-btn"
+                          disabled={screenGranted}
+                          style={{
+                            flex: 1,
+                            borderColor: screenGranted ? "var(--online-border)" : undefined,
+                            color: screenGranted ? "var(--online-text)" : undefined,
+                            opacity: screenGranted ? 0.92 : undefined,
+                            cursor: screenGranted ? "default" : "pointer",
+                          }}
+                          onClick={() => {
+                            if (!screenGranted) onRequestCapturePerm();
+                          }}
+                        >
+                          {`${screenPermLabel} · ${t(
+                            screenGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
+                          )}`}
+                        </button>
+                        <button
+                          className="kr-btn"
+                          disabled={inputGranted}
+                          style={{
+                            flex: 1,
+                            borderColor: inputGranted ? "var(--online-border)" : undefined,
+                            color: inputGranted ? "var(--online-text)" : undefined,
+                            opacity: inputGranted ? 0.92 : undefined,
+                            cursor: inputGranted ? "default" : "pointer",
+                          }}
+                          onClick={() => {
+                            if (!inputGranted) onOpenA11yWizard();
+                          }}
+                        >
+                          {`${inputPermLabel} · ${t(
+                            inputGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
+                          )}`}
+                        </button>
+                      </div>
+
+                      {desktopPermissions?.platform === "windows" && (
+                        <div
+                          style={{
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                            padding: "10px 12px",
+                            borderRadius: 9,
+                            background: "var(--bg-elevated)",
+                            border: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                {t("kuku.winFirewallTitle")}
+                              </div>
+                              <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.4 }}>
+                                {t("kuku.winFirewallDesc")}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              disabled={Boolean(desktopPermissions.firewall_ready)}
+                              style={{
+                                flexShrink: 0,
+                                borderColor: desktopPermissions.firewall_ready
+                                  ? "var(--online-border)"
+                                  : undefined,
+                                color: desktopPermissions.firewall_ready
+                                  ? "var(--online-text)"
+                                  : undefined,
+                                cursor: desktopPermissions.firewall_ready ? "default" : "pointer",
+                              }}
+                              onClick={() => {
+                                if (!desktopPermissions.firewall_ready) {
+                                  onRequestWindowsFirewall?.();
+                                }
+                              }}
+                            >
+                              {desktopPermissions.firewall_ready
+                                ? t("kuku.winFirewallReady")
+                                : t("kuku.winFirewallBtn")}
+                            </button>
+                          </div>
+
+                          <div
+                            style={{
+                              borderTop: "1px solid var(--border-subtle)",
+                              paddingTop: 8,
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 10,
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                {t("kuku.winAdminTitle")}
+                              </div>
+                              <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.4 }}>
+                                {t("kuku.winAdminDesc")}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className={desktopPermissions.is_elevated ? "kr-btn" : "kr-btn primary"}
+                              disabled={Boolean(desktopPermissions.is_elevated)}
+                              style={{
+                                flexShrink: 0,
+                                borderColor: desktopPermissions.is_elevated
+                                  ? "var(--online-border)"
+                                  : undefined,
+                                color: desktopPermissions.is_elevated
+                                  ? "var(--online-text)"
+                                  : undefined,
+                                cursor: desktopPermissions.is_elevated ? "default" : "pointer",
+                              }}
+                              onClick={() => {
+                                if (!desktopPermissions.is_elevated) {
+                                  onRequestWindowsAdmin?.();
+                                }
+                              }}
+                            >
+                              {desktopPermissions.is_elevated
+                                ? t("kuku.winAdminReady")
+                                : t("kuku.winAdminBtn")}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {!isDesktopPerms && !inputGranted && (
+                        <div
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: 9,
+                            background: "rgba(245, 158, 11, 0.11)",
+                            border: "1px solid rgba(245, 158, 11, 0.35)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                            {t("kuku.restrictedSettingsHint")}
+                          </div>
+                          <button type="button" className="kr-btn" onClick={onOpenRestrictedSettings}>
+                            {t("kuku.restrictedSettingsBtn")}
+                          </button>
+                        </div>
+                      )}
+
+                      {agentHostStatus.self_hosted_security_enforced && (
+                        <div
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: 9,
+                            background: "rgba(16, 185, 129, 0.12)",
+                            border: "1px solid rgba(16, 185, 129, 0.42)",
+                            fontSize: 11.5,
+                            color: "var(--online-text)",
+                            lineHeight: 1.45,
+                          }}
+                        >
+                          {t("kuku.selfHostedEnforcedBanner")}
+                        </div>
+                      )}
+
+                      <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 2 }}>
+                        <input
+                          className="kr-input"
+                          type="password"
+                          style={{ flex: 1, minWidth: 0 }}
+                          value={agentPinDraft}
+                          onChange={(e) => setAgentPinDraft(e.target.value)}
+                          placeholder={
+                            agentHostStatus.has_static_pin
+                              ? t("agentShield.pinSetPlaceholderActive")
+                              : t("agentShield.pinSectionLabel")
+                          }
+                        />
+                        <button
+                          className="kr-btn"
+                          disabled={agentPinDraft.trim().length < 4}
+                          onClick={() => onSaveAgentPin(agentPinDraft.trim())}
+                        >
+                          {t("agentShield.pinSetBtn")}
+                        </button>
+                        {agentHostStatus.has_static_pin && (
+                          <button className="kr-btn" onClick={() => onSaveAgentPin(null)}>
+                            {t("agentShield.pinClearBtn")}
+                          </button>
+                        )}
+                      </div>
+
+                      <div
+                        style={{
+                          borderTop: "1px solid var(--border-subtle)",
+                          paddingTop: 9,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 7,
+                        }}
+                      >
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("kuku.secDynamicTokenTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("kuku.secDynamicTokenDesc")}
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(agentHostStatus.dynamic_token_enabled)}
+                            disabled={Boolean(
+                              agentHostStatus.self_hosted_security_enforced &&
+                                !agentHostStatus.has_static_pin &&
+                                !agentHostStatus.manual_approval_enabled
+                            )}
+                            onChange={(e) =>
+                              onUpdateSecurityOptions({ dynamicTokenEnabled: e.target.checked })
+                            }
+                          />
+                        </label>
+
+                        {agentHostStatus.dynamic_token_enabled && agentHostStatus.dynamic_token && (
+                          <div
+                            style={{
+                              padding: "8px 10px",
+                              borderRadius: 9,
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--accent-border)",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                              <span
+                                style={{
+                                  fontSize: 15,
+                                  fontWeight: 700,
+                                  letterSpacing: "0.08em",
+                                  fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                                  color: "var(--accent-text)",
+                                }}
+                              >
+                                {formatDynamicTokenDisplay(agentHostStatus.dynamic_token)}
+                              </span>
+                              <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                                {t("kuku.secDynamicTokenTtl", { time: tokenCountdown })}
+                              </span>
+                            </div>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              <button
+                                type="button"
+                                className="kr-btn"
+                                style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
+                                onClick={() => onCopyDynamicToken(agentHostStatus.dynamic_token!)}
+                              >
+                                {t("kuku.secDynamicTokenCopy")}
+                              </button>
+                              <button
+                                type="button"
+                                className="kr-btn"
+                                style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
+                                onClick={onRotateDynamicToken}
+                              >
+                                {t("kuku.secDynamicTokenRotate")}
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <label
+                        style={{
+                          borderTop: "1px solid var(--border-subtle)",
+                          paddingTop: 8,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          cursor: "pointer",
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.secManualApprovalTitle")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("kuku.secManualApprovalDesc")}
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(agentHostStatus.manual_approval_enabled)}
+                          onChange={(e) =>
+                            onUpdateSecurityOptions({ manualApprovalEnabled: e.target.checked })
+                          }
+                        />
+                      </label>
+
+                      <label
+                        style={{
+                          borderTop: "1px solid var(--border-subtle)",
+                          paddingTop: 8,
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 8,
+                          cursor: agentHostStatus.self_hosted_security_enforced ? "default" : "pointer",
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                            {t("kuku.secSameAccountVerifyTitle")}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("kuku.secSameAccountVerifyDesc")}
+                          </div>
+                        </div>
+                        <input
+                          type="checkbox"
+                          checked={Boolean(
+                            agentHostStatus.self_hosted_security_enforced ||
+                              agentHostStatus.require_verify_for_same_account
+                          )}
+                          disabled={Boolean(agentHostStatus.self_hosted_security_enforced)}
+                          onChange={(e) =>
+                            onUpdateSecurityOptions({
+                              requireVerifyForSameAccount: e.target.checked,
+                            })
+                          }
+                        />
+                      </label>
+
+                      <div
+                        style={{
+                          borderTop: "1px solid var(--border-subtle)",
+                          paddingTop: 9,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                        }}
+                      >
+                        <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-secondary)" }}>
+                          {t("kuku.hostPersistenceSection")}
+                        </div>
+
+                        {(agentHostStatus.active_controllers?.length ?? 0) > 0 &&
+                          onDisconnectActiveAgent && (
+                            <div
+                              style={{
+                                padding: "8px 10px",
+                                borderRadius: 9,
+                                background: "rgba(16, 185, 129, 0.12)",
+                                border: "1px solid rgba(16, 185, 129, 0.42)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                              }}
+                            >
+                              <span style={{ fontSize: 11.5, color: "var(--online-text)", fontWeight: 600 }}>
+                                {t("kuku.guardTitleMulti", {
+                                  count: agentHostStatus.active_controllers!.length,
+                                  name: agentHostStatus.active_controllers![0].client_name,
+                                })}
+                              </span>
+                              <button
+                                type="button"
+                                className="kr-btn danger"
+                                style={{ height: 26, minHeight: 26, padding: "0 9px", fontSize: 11 }}
+                                onClick={onDisconnectActiveAgent}
+                              >
+                                {t("kuku.guardDisconnectBtn")}
+                              </button>
+                            </div>
+                          )}
+
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("kuku.rememberHostStateTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("kuku.rememberHostStateDesc")}
+                            </div>
+                          </div>
+                          <input
+                            type="checkbox"
+                            checked={agentHostStatus.remember_hosting_state ?? true}
+                            onChange={(e) =>
+                              onUpdateHostPreferences?.({ rememberHostingState: e.target.checked })
+                            }
+                          />
+                        </label>
+
+                        {!isMobile ? (
+                          <>
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.launchAtLoginTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.launchAtLoginDesc")}
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={Boolean(agentHostStatus.launch_at_login)}
+                                onChange={(e) =>
+                                  onUpdateHostPreferences?.({ launchAtLogin: e.target.checked })
+                                }
+                              />
+                            </label>
+
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.closeToTrayTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.closeToTrayDesc")}
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={agentHostStatus.close_to_tray ?? true}
+                                onChange={(e) =>
+                                  onUpdateHostPreferences?.({ closeToTray: e.target.checked })
+                                }
+                              />
+                            </label>
+
+                            <label
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                cursor: "pointer",
+                              }}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                  {t("kuku.silentAutostartTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                  {t("kuku.silentAutostartDesc")}
+                                </div>
+                              </div>
+                              <input
+                                type="checkbox"
+                                checked={agentHostStatus.silent_autostart ?? true}
+                                onChange={(e) =>
+                                  onUpdateHostPreferences?.({ silentAutostart: e.target.checked })
+                                }
+                              />
+                            </label>
+                          </>
+                        ) : (
+                          !isDesktopPerms &&
+                          onOpenMobileAutostartWizard && (
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              onClick={onOpenMobileAutostartWizard}
+                            >
+                              {t("kuku.mobileAutostartBtn")}
+                            </button>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+            </>
+          )}
+
+          {/* ================= 4. GENERAL & APPEARANCE ================= */}
+          {activeMenu === "general" && (
+            <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.mePrefsSection")}</div>
+              {!agentHostStatus?.supported && onSaveDeviceName && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                  <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                    {t("kuku.deviceNameLabel")}
+                  </span>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="kr-input"
+                      style={{ flex: 1, minWidth: 0 }}
+                      value={deviceNameDraft}
+                      onChange={(e) => setDeviceNameDraft(e.target.value)}
+                      placeholder={t("kuku.deviceNamePlaceholder")}
+                    />
+                    <button
+                      type="button"
+                      className="kr-btn primary"
+                      onClick={() => onSaveDeviceName(deviceNameDraft.trim() || null)}
+                    >
+                      {t("kuku.deviceNameSaveBtn")}
                     </button>
                   </div>
                 </div>
               )}
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                  {t("mobile.meLanguageLabel")}
+                </span>
+                <select
+                  className="kr-input"
+                  value={language}
+                  onChange={(e) => setLanguage(e.target.value)}
+                  style={{ width: 170 }}
+                >
+                  {locales.map((loc) => (
+                    <option key={loc.code} value={loc.code}>
+                      {loc.nativeName}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                  {t("mobile.meThemeLabel")}
+                </span>
+                <button
+                  className="kr-btn"
+                  style={{ minWidth: 110 }}
+                  onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+                >
+                  {theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
+                </button>
+              </div>
             </div>
+          )}
 
-            {/* 3. Manual Approval for Incoming Control Requests */}
-            <label
-              style={{
-                borderTop: "1px solid var(--border-subtle)",
-                paddingTop: 8,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                cursor: "pointer",
-              }}
-            >
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 12.5, fontWeight: 600 }}>{t("kuku.secManualApprovalTitle")}</div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  {t("kuku.secManualApprovalDesc")}
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={Boolean(agentHostStatus.manual_approval_enabled)}
-                onChange={(e) =>
-                  onUpdateSecurityOptions({ manualApprovalEnabled: e.target.checked })
-                }
-              />
-            </label>
-
-            {/* 4. Require Security Verification Even for Same Account (optional on Official, mandatory on Self-Hosted) */}
-            <label
-              style={{
-                borderTop: "1px solid var(--border-subtle)",
-                paddingTop: 8,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                cursor: agentHostStatus.self_hosted_security_enforced ? "default" : "pointer",
-              }}
-            >
-              <div style={{ minWidth: 0 }}>
-                <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                  {t("kuku.secSameAccountVerifyTitle")}
-                </div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                  {t("kuku.secSameAccountVerifyDesc")}
-                </div>
-              </div>
-              <input
-                type="checkbox"
-                checked={Boolean(
-                  agentHostStatus.self_hosted_security_enforced ||
-                    agentHostStatus.require_verify_for_same_account
-                )}
-                disabled={Boolean(agentHostStatus.self_hosted_security_enforced)}
-                onChange={(e) =>
-                  onUpdateSecurityOptions({ requireVerifyForSameAccount: e.target.checked })
-                }
-              />
-            </label>
-
-            {/* 5. Background Resident, Host State Memory & Launch at Login */}
-            <div
-              style={{
-                borderTop: "1px solid var(--border-subtle)",
-                paddingTop: 9,
-                display: "flex",
-                flexDirection: "column",
-                gap: 8,
-              }}
-            >
-              <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-secondary)" }}>
-                {t("kuku.hostPersistenceSection")}
-              </div>
-
-              {(agentHostStatus.active_controllers?.length ?? 0) > 0 && onDisconnectActiveAgent && (
+          {/* ================= 5. ABOUT, CHANGELOG & USER FEEDBACK ================= */}
+          {activeMenu === "about" && (
+            <>
+              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 <div
                   style={{
-                    padding: "8px 10px",
-                    borderRadius: 9,
-                    background: "rgba(16, 185, 129, 0.12)",
-                    border: "1px solid rgba(16, 185, 129, 0.42)",
                     display: "flex",
                     alignItems: "center",
                     justifyContent: "space-between",
-                    gap: 8,
+                    gap: 10,
+                    flexWrap: "wrap",
                   }}
                 >
-                  <span style={{ fontSize: 11.5, color: "var(--online-text)", fontWeight: 600 }}>
-                    {t("kuku.guardTitleMulti", {
-                      count: agentHostStatus.active_controllers!.length,
-                      name: agentHostStatus.active_controllers![0].client_name,
-                    })}
-                  </span>
-                  <button
-                    type="button"
-                    className="kr-btn danger"
-                    style={{ height: 26, minHeight: 26, padding: "0 9px", fontSize: 11 }}
-                    onClick={onDisconnectActiveAgent}
-                  >
-                    {t("kuku.guardDisconnectBtn")}
-                  </button>
-                </div>
-              )}
-
-              <label
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  cursor: "pointer",
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                    {t("kuku.rememberHostStateTitle")}
+                  <div>
+                    <div style={{ fontSize: 16, fontWeight: 700 }}>{t("app.brand")}</div>
+                    <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 4 }}>
+                      {t("app.aboutCurrentVersion", {
+                        version: flavorInfo?.app_version ?? "0.1.8.0010",
+                      })}{" "}
+                      · {t("app.aboutPlatformBadge", { platform: flavorInfo?.os_platform ?? "native" })}
+                    </div>
                   </div>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {t("kuku.rememberHostStateDesc")}
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="kr-btn primary"
+                      onClick={() => onOpenAboutFeedback?.("feedback")}
+                    >
+                      {t("app.aboutFeedbackEntryBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      onClick={() => onOpenAboutFeedback?.("history")}
+                    >
+                      {t("app.aboutTabHistory", { count: "..." }).replace(" (...)", "")}
+                    </button>
                   </div>
                 </div>
-                <input
-                  type="checkbox"
-                  checked={agentHostStatus.remember_hosting_state ?? true}
-                  onChange={(e) =>
-                    onUpdateHostPreferences?.({ rememberHostingState: e.target.checked })
-                  }
-                />
-              </label>
+              </div>
 
-              {!isMobile ? (
-                <>
-                  <label
+              <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ fontSize: 14, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
+                {changelogPreview.map((cl) => (
+                  <div
+                    key={cl.version}
                     style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      cursor: "pointer",
+                      padding: "10px 12px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
                     }}
                   >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("kuku.launchAtLoginTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("kuku.launchAtLoginDesc")}
-                      </div>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <span style={{ fontSize: 13, fontWeight: 700 }}>
+                        v{cl.version} · {cl.title}
+                      </span>
+                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{cl.date}</span>
                     </div>
-                    <input
-                      type="checkbox"
-                      checked={Boolean(agentHostStatus.launch_at_login)}
-                      onChange={(e) =>
-                        onUpdateHostPreferences?.({ launchAtLogin: e.target.checked })
-                      }
-                    />
-                  </label>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("kuku.closeToTrayTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("kuku.closeToTrayDesc")}
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={agentHostStatus.close_to_tray ?? true}
-                      onChange={(e) =>
-                        onUpdateHostPreferences?.({ closeToTray: e.target.checked })
-                      }
-                    />
-                  </label>
-
-                  <label
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 8,
-                      cursor: "pointer",
-                    }}
-                  >
-                    <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                        {t("kuku.silentAutostartTitle")}
-                      </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {t("kuku.silentAutostartDesc")}
-                      </div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      checked={agentHostStatus.silent_autostart ?? true}
-                      onChange={(e) =>
-                        onUpdateHostPreferences?.({ silentAutostart: e.target.checked })
-                      }
-                    />
-                  </label>
-                </>
-              ) : (
-                !isDesktopPerms &&
-                onOpenMobileAutostartWizard && (
-                  <button
-                    type="button"
-                    className="kr-btn"
-                    onClick={onOpenMobileAutostartWizard}
-                  >
-                    {t("kuku.mobileAutostartBtn")}
-                  </button>
-                )
-              )}
-            </div>
-          </div>
-        );
-      })()}
-
-      {/* Appearance & Language */}
-      <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-        <div style={{ fontSize: 14, fontWeight: 700 }}>{t("mobile.mePrefsSection")}</div>
-        {!agentHostStatus?.supported && onSaveDeviceName && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-            <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              {t("kuku.deviceNameLabel")}
-            </span>
-            <div style={{ display: "flex", gap: 6 }}>
-              <input
-                className="kr-input"
-                style={{ flex: 1, minWidth: 0 }}
-                value={deviceNameDraft}
-                onChange={(e) => setDeviceNameDraft(e.target.value)}
-                placeholder={t("kuku.deviceNamePlaceholder")}
-              />
-              <button
-                type="button"
-                className="kr-btn primary"
-                onClick={() => onSaveDeviceName(deviceNameDraft.trim() || null)}
-              >
-                {t("kuku.deviceNameSaveBtn")}
-              </button>
-            </div>
-          </div>
-        )}
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-          <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>{t("mobile.meLanguageLabel")}</span>
-          <select
-            className="kr-input"
-            value={language}
-            onChange={(e) => setLanguage(e.target.value)}
-            style={{ width: 170 }}
-          >
-            {locales.map((loc) => (
-              <option key={loc.code} value={loc.code}>
-                {loc.nativeName}
-              </option>
-            ))}
-          </select>
+                    <ul
+                      style={{
+                        margin: "6px 0 0",
+                        paddingLeft: 18,
+                        fontSize: 12,
+                        color: "var(--text-secondary)",
+                        lineHeight: 1.6,
+                      }}
+                    >
+                      {cl.items.map((line, idx) => (
+                        <li key={idx}>{line}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
         </div>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-          <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>{t("mobile.meThemeLabel")}</span>
-          <button
-            className="kr-btn"
-            style={{ minWidth: 110 }}
-            onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-          >
-            {theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
-          </button>
-        </div>
-      </div>
-
-      {/* Relay Routing */}
-      <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-          <span style={{ fontSize: 14, fontWeight: 700 }}>{t("mobile.meRelaySection")}</span>
-          <button className="kr-btn" onClick={onOpenAddModal}>
-            + {t("hosts.addSelfHostedBtn")}
-          </button>
-        </div>
-        {officialNodes.length > 0 && (
-          <select
-            className="kr-input"
-            value={selectedOfficialNodeId}
-            onChange={(e) => setSelectedOfficialNodeId(e.target.value)}
-          >
-            <option value="">{t("hosts.officialNodeAuto")}</option>
-            {officialNodes.map((on) => (
-              <option key={on.node_id} value={on.node_id}>
-                {on.display_name} ({on.region}) ✓
-              </option>
-            ))}
-          </select>
-        )}
-        <select
-          className="kr-input"
-          value={selectedSelfHostedId}
-          onChange={(e) => setSelectedSelfHostedId(e.target.value)}
-        >
-          <option value="">{t("hosts.selfHostedDisabledOpt")}</option>
-          {selfHostedNodes.map((sh) => (
-            <option key={sh.id} value={sh.id}>
-              {sh.name}
-            </option>
-          ))}
-        </select>
-        {selfHostedNodes.map((sh) => (
-          <div
-            key={sh.id}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 6,
-              fontSize: 12,
-              color: "var(--text-secondary)",
-            }}
-          >
-            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-              {sh.name}
-            </span>
-            <button className="kr-btn danger" style={{ height: 24, padding: "0 8px" }} onClick={() => onRemoveSelfHostedRelay(sh.id)}>
-              ×
-            </button>
-          </div>
-        ))}
       </div>
     </div>
   );

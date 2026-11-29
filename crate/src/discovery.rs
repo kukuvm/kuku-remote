@@ -216,9 +216,45 @@ pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
     #[cfg(unix)]
     let mut addrs = collect_unix_lan_ipv4(krp_port);
     #[cfg(not(unix))]
-    let mut addrs = Vec::new();
+    let mut addrs = {
+        use std::net::ToSocketAddrs;
+        let mut win_candidates: Vec<(u8, String)> = Vec::new();
+        if let Ok(host) = std::env::var("COMPUTERNAME") {
+            let clean = host.trim();
+            if !clean.is_empty() {
+                if let Ok(resolved) = (clean, krp_port).to_socket_addrs() {
+                    for sa in resolved {
+                        if let std::net::IpAddr::V4(v4) = sa.ip() {
+                            if is_usable_lan_ipv4(v4) {
+                                let o = v4.octets();
+                                // Deprioritize WSL2 / Hyper-V Default Switch / Docker 172.16-31.x.1 virtual bridges
+                                let is_virtual_bridge =
+                                    o[0] == 172 && (16..=31).contains(&o[1]) && o[3] == 1;
+                                let prio = match (o[0], is_virtual_bridge) {
+                                    (192, false) => 0,
+                                    (10, false) => 1,
+                                    (172, false) => 2,
+                                    (_, true) => 4,
+                                    _ => 3,
+                                };
+                                win_candidates.push((prio, format!("{v4}:{krp_port}")));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        win_candidates.sort_by_key(|(p, _)| *p);
+        let mut list = Vec::new();
+        for (_, a) in win_candidates {
+            if !list.contains(&a) {
+                list.push(a);
+            }
+        }
+        list
+    };
 
-    for probe in ["192.168.255.254:1", "10.255.255.254:1", "8.8.8.8:80"] {
+    for probe in ["192.168.255.254:1", "10.255.255.254:1", "223.5.5.5:80", "8.8.8.8:80"] {
         if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
             if sock.connect(probe).is_ok() {
                 if let Ok(local) = sock.local_addr() {

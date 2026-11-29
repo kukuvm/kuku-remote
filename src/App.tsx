@@ -40,10 +40,12 @@ import {
   UserAvatarIcon,
 } from "./components/Icons";
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
+import { DesktopSplitHome } from "./components/DesktopSplitHome";
 import { HostGuardFloatingWindow, InAppHostGuardStrip } from "./components/HostGuardBanner";
 import { RemoteStageView } from "./components/RemoteStageView";
 import { TransferToolsView } from "./components/TransferToolsView";
 import { SettingsCenterView } from "./components/SettingsCenterView";
+import { AboutAndFeedbackModal } from "./components/AboutAndFeedbackModal";
 import {
   AddDeviceModal,
   PinPromptModal,
@@ -169,6 +171,7 @@ export default function App() {
     if (typeof window !== "undefined") {
       const saved = window.localStorage.getItem("kuku-remote-theme");
       if (saved === "light" || saved === "dark") return saved;
+      if (!isMobileClient()) return "light";
     }
     return "dark";
   });
@@ -199,7 +202,15 @@ export default function App() {
   const [peerIdInput, setPeerIdInput] = useState("");
   const [currentPwdInput, setCurrentPwdInput] = useState("");
   const [newPwdInput, setNewPwdInput] = useState("");
-  const [deletePwdInput, setDeletePwdInput] = useState("");
+  const [forgotPasswordOpen, setForgotPasswordOpen] = useState(false);
+  const [resetCodeInput, setResetCodeInput] = useState("");
+  const [resetNewPwdInput, setResetNewPwdInput] = useState("");
+  const [resetCooldownSecs, setResetCooldownSecs] = useState(0);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [aboutModalOpen, setAboutModalOpen] = useState(false);
+  const [aboutInitialTab, setAboutInitialTab] = useState<"about" | "feedback" | "history">("about");
+  const [aboutInitialCategory, setAboutInitialCategory] = useState<string | undefined>(undefined);
+  const [addDeviceInitialTab, setAddDeviceInitialTab] = useState<"peer_id" | "lan" | "account">("peer_id");
   const [agentPinDraft, setAgentPinDraft] = useState("");
   const apkFileInputRef = useRef<HTMLInputElement | null>(null);
   const genericFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -331,7 +342,19 @@ export default function App() {
   const [autoHideCursor, setAutoHideCursor] = useState<boolean>(true);
   const autoHideCursorRef = useRef<boolean>(true);
   const cursorHideTimerRef = useRef<number>(0);
-  const [viewOnlyMode, setViewOnlyMode] = useState<boolean>(false);
+  const [viewOnlyMode, setViewOnlyMode] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      const ts = Number(window.localStorage.getItem("kuku-remote-next-viewonly") || "0");
+      if (ts > 0 && Date.now() - ts < 8000) {
+        window.localStorage.removeItem("kuku-remote-next-viewonly");
+        return true;
+      }
+    } catch {
+      // ignore
+    }
+    return false;
+  });
   const viewOnlyModeRef = useRef<boolean>(false);
   const [cssRotated90, setCssRotated90] = useState<boolean>(false);
   const cssRotated90Ref = useRef<boolean>(false);
@@ -471,6 +494,14 @@ export default function App() {
       void remoteApi
         .getAgentHostStatus()
         .then(setAgentHostStatus)
+        .catch(() => {});
+      void remoteApi
+        .getAccountSession()
+        .then(setAccount)
+        .catch(() => {});
+      void remoteApi
+        .getPrivateCloudConfig()
+        .then(setPrivateCloud)
         .catch(() => {});
     };
     const onVisibility = () => {
@@ -895,7 +926,14 @@ export default function App() {
           continue;
         }
         knownConnectedRef.current.delete(hostId);
-        if (meta.isDirect && meta.addr && !meta.addr.startsWith("ws://") && !meta.addr.startsWith("wss://")) {
+        if (
+          stageContextActiveRef.current &&
+          selectedHostId === hostId &&
+          meta.isDirect &&
+          meta.addr &&
+          !meta.addr.startsWith("ws://") &&
+          !meta.addr.startsWith("wss://")
+        ) {
           pendingReconnectRef.current.set(hostId, {
             hostId,
             addr: meta.addr,
@@ -921,6 +959,30 @@ export default function App() {
       // ignore in pure web preview
     }
   }, [selectedHostId, windowView.kind]);
+
+  useEffect(() => {
+    let unlistenManualDisc: (() => void) | undefined;
+    void listen<{ host_id?: string }>("remote-host-manually-disconnected", (ev) => {
+      const hid = ev.payload?.host_id;
+      if (!hid) return;
+      manualDisconnectIdsRef.current.add(hid);
+      knownConnectedRef.current.delete(hid);
+      pendingReconnectRef.current.delete(hid);
+      setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+      setHosts((prev) => prev.filter((h) => h.host_id !== hid));
+      setRetainedStage((prev) => (prev?.host.host_id === hid ? null : prev));
+      setStageReconnectStatus(null);
+      void refreshHosts();
+      if (windowView.kind === "vm" && windowView.hostId === hid) {
+        void remoteApi.closeCurrentRemoteWindow(hid, false).catch(() => {});
+      }
+    }).then((fn) => {
+      unlistenManualDisc = fn;
+    });
+    return () => {
+      unlistenManualDisc?.();
+    };
+  }, [refreshHosts, windowView]);
 
   useEffect(() => {
     if (typeof window === "undefined" || windowView.kind !== "main") return;
@@ -1027,7 +1089,13 @@ export default function App() {
             setActiveSection("stage");
           } else {
             await remoteApi
-              .openVmRemoteWindow(view.host_id, chosen.id, chosen.name)
+              .openVmRemoteWindow(
+                view.host_id,
+                chosen.id,
+                chosen.name,
+                chosen.resolution[0],
+                chosen.resolution[1]
+              )
               .catch(() => {
                 addWallTarget(view.host_id, chosen.id);
                 setActiveSection("stage");
@@ -1057,7 +1125,7 @@ export default function App() {
         manualDisconnectIdsRef.current.delete(view.host_id);
         pendingReconnectRef.current.delete(view.host_id);
         setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-        await activateConnectedHost(view);
+        await activateConnectedHost(view, undefined, "window");
         const bms = await remoteApi.listSavedBookmarks();
         setBookmarks(bms);
       } catch (err) {
@@ -1094,7 +1162,7 @@ export default function App() {
 
   // Silently auto-reconnect dropped direct/LAN peers once the VM host comes back online (up to ~2 min).
   useEffect(() => {
-    if (!hasPendingReconnect) return;
+    if (windowView.kind !== "main" || !hasPendingReconnect) return;
     const tryReconnectPending = () => {
       const now = Date.now();
       for (const [hostId, entry] of pendingReconnectRef.current.entries()) {
@@ -1121,7 +1189,17 @@ export default function App() {
             setHasPendingReconnect(pendingReconnectRef.current.size > 0);
             return refreshHosts();
           })
-          .catch(() => {
+          .catch((err) => {
+            if (/kicked_by_host_user|agent_shield_paused|manual_rejected/i.test(String(err))) {
+              manualDisconnectIdsRef.current.add(hostId);
+              pendingReconnectRef.current.delete(hostId);
+              setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+              setRetainedStage(null);
+              setStageReconnectStatus(null);
+              setActiveSection("devices");
+              showToast(t("kuku.kickedByHostToast"));
+              return;
+            }
             if (entry.attempts % 2 === 0) {
               void remoteApi.scanLanHosts(450).then(setDiscovered).catch(() => {});
             }
@@ -1153,11 +1231,27 @@ export default function App() {
       return;
     }
     if (windowView.kind === "settings") {
+      void remoteApi.getDesktopPermissions().then(setDesktopPermissions).catch(() => {});
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-      void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
+      void remoteApi
+        .getPrivateCloudConfig()
+        .then((pc) => {
+          setPrivateCloud(pc);
+          if (pc.enabled) {
+            void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+          }
+        })
+        .catch(() => {});
       void remoteApi
         .getAccountSession()
-        .then((acc) => {
+        .then(async (acc) => {
+          if (!acc.signed_in && acc.cloud_url) {
+            try {
+              acc = await remoteApi.refreshCloudSession();
+            } catch {
+              // refresh token expired; keep signed-out prompt
+            }
+          }
           setAccount(acc);
           if (acc.signed_in && acc.cloud_url) {
             void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
@@ -1246,20 +1340,34 @@ export default function App() {
     };
   }, [handleScanLan, refreshHosts, windowView.kind]);
 
-  // Periodically sync Cloud Device Mesh OR zero-login Private Cloud peers so newly online Macs & phones appear automatically.
+  // Periodically sync Cloud Device Mesh AND zero-login Private Cloud peers so newly online Macs & phones appear automatically.
   useEffect(() => {
     if (windowView.kind !== "main") return;
     const useOfficialCloud = Boolean(account?.signed_in && account?.cloud_url);
-    const usePrivateCloud = !useOfficialCloud && Boolean(privateCloud?.enabled);
+    const usePrivateCloud = Boolean(privateCloud?.enabled);
     if (!useOfficialCloud && !usePrivateCloud) return;
     const syncCloud = () => {
       if (useOfficialCloud) {
         void remoteApi.getAccountSession().then(setAccount).catch(() => {});
-        void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
-      } else {
-        void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
-        void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
       }
+      if (usePrivateCloud) {
+        void remoteApi.getPrivateCloudConfig().then(setPrivateCloud).catch(() => {});
+      }
+      void Promise.all([
+        useOfficialCloud
+          ? remoteApi.listCloudMeshNodes().catch(() => [] as MeshNodeSummary[])
+          : Promise.resolve([] as MeshNodeSummary[]),
+        usePrivateCloud
+          ? remoteApi.listPrivateCloudPeers().catch(() => [] as MeshNodeSummary[])
+          : Promise.resolve([] as MeshNodeSummary[]),
+      ]).then(([officialPeers, privatePeers]) => {
+        const merged = new Map<string, MeshNodeSummary>();
+        for (const n of officialPeers) merged.set(n.device_id, n);
+        for (const n of privatePeers) {
+          if (!merged.has(n.device_id)) merged.set(n.device_id, n);
+        }
+        setCloudNodes(Array.from(merged.values()));
+      });
     };
     const warmup = window.setTimeout(syncCloud, 120);
     const timer = window.setInterval(syncCloud, 5000);
@@ -1267,14 +1375,17 @@ export default function App() {
       window.clearTimeout(warmup);
       window.clearInterval(timer);
     };
-  }, [account?.signed_in, account?.cloud_url, privateCloud?.enabled]);
+  }, [account?.signed_in, account?.cloud_url, privateCloud?.enabled, windowView.kind]);
 
-  // Silently auto-connect online PIN-free Cloud or Private Cloud nodes so dashboard cards can display live 5s screen previews.
+  // Silently auto-connect online PIN-free KuKuVM hosts only (NEVER physical Desktop/Phone hosts,
+  // which must only open a live KRP remote session when the user explicitly clicks to control).
   useEffect(() => {
+    if (windowView.kind !== "main") return;
     if (!account?.signed_in && !privateCloud?.enabled) return;
     const connectedIds = new Set(hosts.map((h) => h.host_id));
     for (const node of cloudNodes) {
       if (
+        node.node_kind !== "kuku_vm_instance" ||
         (selfDeviceId && node.device_id === selfDeviceId) ||
         (account?.device_id && node.device_id === account.device_id) ||
         (privateCloud?.device_id && node.device_id === privateCloud.device_id) ||
@@ -1296,8 +1407,10 @@ export default function App() {
           selectedOfficialNodeId || null
         )
         .then(() => refreshHosts())
-        .catch(() => {
-          // keep cloud node connectable manually if relay/direct attempt transiently fails
+        .catch((err) => {
+          if (/kicked_by_host_user|agent_shield_paused|manual_rejected/i.test(String(err))) {
+            manualDisconnectIdsRef.current.add(node.device_id);
+          }
         })
         .finally(() => {
           autoConnectingIdsRef.current.delete(node.device_id);
@@ -1330,7 +1443,7 @@ export default function App() {
 
   // Refresh live screen thumbnails on Device Dashboard cards at least every 5 seconds.
   useEffect(() => {
-    if (activeSection !== "devices" || !liveTargetSignature) return;
+    if (windowView.kind !== "main" || activeSection !== "devices" || !liveTargetSignature) return;
     let cancelled = false;
     const pairs = liveTargetSignature.split("|").map((pair) => {
       const idx = pair.indexOf("::");
@@ -1662,8 +1775,13 @@ export default function App() {
               setHasPendingReconnect(pendingReconnectRef.current.size > 0);
               setRetainedStage(null);
               setStageReconnectStatus(null);
-              setActiveSection("devices");
-              showToast(t("kuku.kickedByHostToast"));
+              if (windowView.kind === "vm") {
+                void remoteApi.showMainAppWindow("devices").catch(() => {});
+                void remoteApi.closeCurrentRemoteWindow(hostId, true).catch(() => {});
+              } else {
+                setActiveSection("devices");
+                showToast(t("kuku.kickedByHostToast"));
+              }
             }
             return;
           }
@@ -3461,6 +3579,53 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    if (resetCooldownSecs <= 0) return;
+    const timer = window.setInterval(() => {
+      setResetCooldownSecs((prev) => (prev > 1 ? prev - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resetCooldownSecs]);
+
+  const handleSendPasswordResetCode = async () => {
+    if (!emailInput.trim() || resetBusy || resetCooldownSecs > 0) return;
+    setResetBusy(true);
+    try {
+      const cd = await remoteApi.requestCloudPasswordReset(emailInput.trim(), language, null);
+      setResetCooldownSecs(cd || 60);
+      showToast(t("app.resetCodeSentToast"));
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
+  const handleConfirmPasswordReset = async () => {
+    if (!emailInput.trim() || resetCodeInput.trim().length !== 6 || resetNewPwdInput.trim().length < 6 || resetBusy) {
+      return;
+    }
+    setResetBusy(true);
+    try {
+      await remoteApi.confirmCloudPasswordReset(
+        emailInput.trim(),
+        resetCodeInput.trim(),
+        resetNewPwdInput.trim(),
+        null
+      );
+      setForgotPasswordOpen(false);
+      setResetCodeInput("");
+      setResetNewPwdInput("");
+      setPasswordInput("");
+      setAuthMode("login");
+      showToast(t("app.passwordResetSuccessToast"));
+    } catch (e) {
+      showToast(String(e));
+    } finally {
+      setResetBusy(false);
+    }
+  };
+
   const handleSavePrivateCloud = async () => {
     if (!privateNodeInput.trim()) return;
     setPrivateBusy(true);
@@ -3510,7 +3675,7 @@ export default function App() {
       setActiveSection("settings");
       return;
     }
-    void remoteApi.openSettingsWindow(t("mobile.navSettings")).catch(() => {
+    void remoteApi.openSettingsWindow(t("mobile.aboutAndSecurity")).catch(() => {
       setActiveSection("settings");
     });
   };
@@ -3526,19 +3691,41 @@ export default function App() {
     }
   };
 
-  const handleEnterVmControl = (hostId: string, target: RemoteTargetSummary) => {
+  const handleEnterVmControl = (
+    hostId: string,
+    target: RemoteTargetSummary,
+    viewOnly = false
+  ) => {
     setSelectedHostId(hostId);
     setSelectedTargetId(target.id);
     setMiniPipOpen(false);
+    setViewOnlyMode(viewOnly);
+    try {
+      if (viewOnly) {
+        window.localStorage.setItem("kuku-remote-next-viewonly", String(Date.now()));
+      } else {
+        window.localStorage.removeItem("kuku-remote-next-viewonly");
+      }
+    } catch {
+      // ignore
+    }
     if (isMobileClient()) {
       addWallTarget(hostId, target.id);
       setActiveSection("stage");
       return;
     }
-    void remoteApi.openVmRemoteWindow(hostId, target.id, target.name).catch(() => {
-      addWallTarget(hostId, target.id);
-      setActiveSection("stage");
-    });
+    void remoteApi
+      .openVmRemoteWindow(
+        hostId,
+        target.id,
+        target.name,
+        target.resolution[0],
+        target.resolution[1]
+      )
+      .catch(() => {
+        addWallTarget(hostId, target.id);
+        setActiveSection("stage");
+      });
   };
 
   const disconnectHostCleanly = useCallback(
@@ -3574,11 +3761,13 @@ export default function App() {
   const handleSelectConnectedTarget = (
     host: ConnectedHostView,
     target: RemoteTargetSummary,
-    dest: "stage" | "transfer"
+    dest: "stage" | "transfer",
+    viewOnly = false
   ) => {
     setSelectedHostId(host.host_id);
     setSelectedTargetId(target.id);
     if (dest === "stage") {
+      setViewOnlyMode(viewOnly);
       addWallTarget(host.host_id, target.id);
     }
     setActiveSection(dest);
@@ -3587,8 +3776,19 @@ export default function App() {
   const handleConnectCloudMesh = (
     node: MeshNodeSummary,
     targetId?: string,
-    dest: "window" | "wall" | "transfer" | "none" = "window"
+    dest: "window" | "wall" | "transfer" | "none" = "window",
+    viewOnly = false
   ) => {
+    setViewOnlyMode(viewOnly);
+    try {
+      if (viewOnly) {
+        window.localStorage.setItem("kuku-remote-next-viewonly", String(Date.now()));
+      } else {
+        window.localStorage.removeItem("kuku-remote-next-viewonly");
+      }
+    } catch {
+      // ignore
+    }
     manualDisconnectIdsRef.current.delete(node.device_id);
     if (node.requires_pin && !pinInput.trim()) {
       setPinPromptInput("");
@@ -3624,9 +3824,12 @@ export default function App() {
       .finally(() => setConnecting(false));
   };
 
+  const isMobileUi = isMobileClient();
+
   const renderStageView = (singleWindow: boolean) => (
     <RemoteStageView
       t={t}
+      isMobile={isMobileUi}
       account={account}
       wallEntries={
         singleWindow
@@ -3825,11 +4028,25 @@ export default function App() {
       }}
       onOpenFileTransfer={() => {
         setCssRotated90(false);
+        if (singleWindow) {
+          void remoteApi.showMainAppWindow("transfer").catch(() => {});
+          return;
+        }
         setActiveSection("transfer");
       }}
       onDisconnectSession={() => {
-        if (activeHost) {
-          disconnectHostCleanly(activeHost.host_id);
+        const targetHid =
+          activeHost?.host_id ?? (windowView.kind === "vm" ? windowView.hostId : null);
+        if (targetHid) {
+          disconnectHostCleanly(targetHid);
+        }
+        if (singleWindow) {
+          void remoteApi.closeCurrentRemoteWindow(targetHid, true).catch(() => {
+            void import("@tauri-apps/api/window")
+              .then((m) => m.getCurrentWindow().close())
+              .catch(() => {});
+          });
+          return;
         }
         setActiveSection("devices");
       }}
@@ -3929,9 +4146,17 @@ export default function App() {
       }}
       onBackToDevices={() => {
         setCssRotated90(false);
-        if (stageReconnectStatus?.exhausted) {
+        const exhausted = Boolean(stageReconnectStatus?.exhausted);
+        if (exhausted) {
           setStageReconnectStatus(null);
           setRetainedStage(null);
+        }
+        if (singleWindow) {
+          void remoteApi.showMainAppWindow("devices").catch(() => {});
+          if (!activeHost || !activeHost.connected || exhausted) {
+            void remoteApi.closeCurrentRemoteWindow(null, false).catch(() => {});
+          }
+          return;
         }
         setActiveSection("devices");
       }}
@@ -3941,8 +4166,6 @@ export default function App() {
       }}
     />
   );
-
-  const isMobileUi = isMobileClient();
 
   const renderSettingsView = () => (
     <SettingsCenterView
@@ -3959,6 +4182,16 @@ export default function App() {
       privateBusy={privateBusy}
       onSavePrivateCloud={() => void handleSavePrivateCloud()}
       onClearPrivateCloud={() => void handleClearPrivateCloud()}
+      onCopyPeerId={(code) => {
+        void navigator.clipboard
+          ?.writeText(code)
+          .then(() => showToast(t("hosts.peerIdCopiedToast", { code })))
+          .catch(() => {});
+      }}
+      onOpenAddPeerModal={() => {
+        setAddDeviceInitialTab("peer_id");
+        setAddDeviceModalOpen(true);
+      }}
       agentHostStatus={agentHostStatus}
       desktopPermissions={desktopPermissions}
       cloudNodes={cloudNodes}
@@ -4029,7 +4262,6 @@ export default function App() {
       onOpenAccountManage={() => {
         setCurrentPwdInput("");
         setNewPwdInput("");
-        setDeletePwdInput("");
         setAccountManageOpen(true);
       }}
       onSignOut={() => {
@@ -4148,6 +4380,23 @@ export default function App() {
           .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
           .catch((e) => showToast(String(e)));
       }}
+      onRequestWindowsFirewall={() => {
+        void remoteApi
+          .requestDesktopPermission("firewall")
+          .then((perms) => {
+            setDesktopPermissions(perms);
+            if (perms.firewall_ready) {
+              showToast(t("kuku.winFirewallSuccessToast"));
+            }
+          })
+          .catch((e) => showToast(String(e)));
+      }}
+      onRequestWindowsAdmin={() => {
+        void remoteApi
+          .requestDesktopPermission("admin")
+          .then(setDesktopPermissions)
+          .catch((e) => showToast(String(e)));
+      }}
       onSaveAgentPin={(pin) =>
         void remoteApi
           .setAgentSecurityPin(pin)
@@ -4189,7 +4438,15 @@ export default function App() {
           })
           .catch((e) => showToast(String(e)));
       }}
-      onOpenAddModal={() => setAddDeviceModalOpen(true)}
+      onOpenAddModal={() => {
+        setAddDeviceInitialTab("lan");
+        setAddDeviceModalOpen(true);
+      }}
+      onOpenAboutFeedback={(tab) => {
+        setAboutInitialCategory(undefined);
+        setAboutInitialTab(tab);
+        setAboutModalOpen(true);
+      }}
     />
   );
 
@@ -4197,11 +4454,31 @@ export default function App() {
     <>
       <AddDeviceModal
         open={addDeviceModalOpen}
+        initialTab={addDeviceInitialTab}
         onClose={() => setAddDeviceModalOpen(false)}
         t={t}
         isMobile={isMobileUi}
         account={account}
         privateCloud={privateCloud}
+        privateNodeInput={privateNodeInput}
+        setPrivateNodeInput={setPrivateNodeInput}
+        privateKeyInput={privateKeyInput}
+        setPrivateKeyInput={setPrivateKeyInput}
+        privateBusy={privateBusy}
+        onSavePrivateCloud={() => void handleSavePrivateCloud()}
+        onCopyPeerId={(code) => {
+          void navigator.clipboard
+            ?.writeText(code)
+            .then(() => showToast(t("hosts.peerIdCopiedToast", { code })))
+            .catch(() => {});
+        }}
+        onSyncAccountDevices={() => {
+          void handleScanLan();
+          void refreshHosts();
+          if (account?.signed_in && account.cloud_url) {
+            void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch((e) => showToast(String(e)));
+          }
+        }}
         peerIdInput={peerIdInput}
         setPeerIdInput={setPeerIdInput}
         manualAddr={manualAddr}
@@ -4240,24 +4517,34 @@ export default function App() {
           const targetPeer = peerIdInput.trim();
           if (!targetPeer) return;
           setAddDeviceModalOpen(false);
-          const attemptPeer = (pinVal: string) => {
+          const attemptPeer = async (pinVal: string) => {
             setConnecting(true);
-            void remoteApi
-              .connectPrivateCloudPeerId(targetPeer, pinVal)
-              .then((view) => activateConnectedHost(view, undefined, "wall"))
-              .catch((e) => {
-                if (isPinAuthError(e)) {
-                  setPinPromptInput("");
-                  setPinPrompt({
-                    label: `ID ${targetPeer}`,
-                    retryWithPin: attemptPeer,
-                  });
-                }
-                showToast(String(e));
-              })
-              .finally(() => setConnecting(false));
+            try {
+              if (!privateCloud?.enabled && privateNodeInput.trim()) {
+                const pc = await remoteApi.setPrivateCloudConfig(
+                  privateNodeInput.trim(),
+                  privateKeyInput
+                );
+                setPrivateCloud(pc);
+              }
+              const view = await remoteApi.connectPrivateCloudPeerId(targetPeer, pinVal);
+              void activateConnectedHost(view, undefined, "window");
+            } catch (e) {
+              if (isPinAuthError(e)) {
+                setPinPromptInput("");
+                setPinPrompt({
+                  label: `ID ${targetPeer}`,
+                  retryWithPin: (nextPin) => {
+                    void attemptPeer(nextPin);
+                  },
+                });
+              }
+              showToast(String(e));
+            } finally {
+              setConnecting(false);
+            }
           };
-          attemptPeer(pinInput);
+          void attemptPeer(pinInput);
         }}
         onAddSelfHosted={() => {
           if (!shUrlInput.trim()) return;
@@ -4313,6 +4600,10 @@ export default function App() {
               if (authMode === "qr") return;
               if (authMode === "private") {
                 if (!privateBusy && privateNodeInput.trim()) void handleSavePrivateCloud();
+                return;
+              }
+              if (forgotPasswordOpen) {
+                void handleConfirmPasswordReset();
                 return;
               }
               if (selfAccountAck && !authBusy) {
@@ -4376,9 +4667,12 @@ export default function App() {
                   )}
                   <button
                     type="button"
-                    className={`kr-btn ${authMode === "login" ? "primary" : ""}`}
+                    className={`kr-btn ${authMode === "login" && !forgotPasswordOpen ? "primary" : ""}`}
                     style={{ padding: "0 6px", fontSize: 12 }}
-                    onClick={() => setAuthMode("login")}
+                    onClick={() => {
+                      setForgotPasswordOpen(false);
+                      setAuthMode("login");
+                    }}
                   >
                     {t("app.modeLogin")}
                   </button>
@@ -4386,7 +4680,10 @@ export default function App() {
                     type="button"
                     className={`kr-btn ${authMode === "register" ? "primary" : ""}`}
                     style={{ padding: "0 6px", fontSize: 12 }}
-                    onClick={() => setAuthMode("register")}
+                    onClick={() => {
+                      setForgotPasswordOpen(false);
+                      setAuthMode("register");
+                    }}
                   >
                     {t("app.modeRegister")}
                   </button>
@@ -4394,7 +4691,10 @@ export default function App() {
                     type="button"
                     className={`kr-btn ${authMode === "private" ? "primary" : ""}`}
                     style={{ padding: "0 6px", fontSize: 12 }}
-                    onClick={() => setAuthMode("private")}
+                    onClick={() => {
+                      setForgotPasswordOpen(false);
+                      setAuthMode("private");
+                    }}
                   >
                     {t("app.modePrivate")}
                   </button>
@@ -4419,9 +4719,28 @@ export default function App() {
                         <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
                           {t("hosts.localPeerCodeLabel")}
                         </span>
-                        <strong style={{ fontSize: 13.5, fontFamily: "ui-monospace, SFMono-Regular, monospace" }}>
-                          {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
-                        </strong>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <strong style={{ fontSize: 13.5, fontFamily: "ui-monospace, SFMono-Regular, monospace" }}>
+                            {privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}
+                          </strong>
+                          <button
+                            type="button"
+                            className="kr-btn"
+                            style={{ height: 22, minHeight: 22, padding: "0 7px", fontSize: 11 }}
+                            onClick={() => {
+                              void navigator.clipboard
+                                ?.writeText(privateCloud.peer_code)
+                                .then(() =>
+                                  showToast(
+                                    t("hosts.peerIdCopiedToast", { code: privateCloud.peer_code })
+                                  )
+                                )
+                                .catch(() => {});
+                            }}
+                          >
+                            {t("hosts.copyPeerIdBtn")}
+                          </button>
+                        </div>
                       </div>
                     )}
                     <input
@@ -4454,6 +4773,80 @@ export default function App() {
                       </button>
                     </div>
                   </>
+                ) : forgotPasswordOpen ? (
+                  <>
+                    <div style={{ fontSize: 13, fontWeight: 700 }}>{t("app.forgotPasswordTitle")}</div>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+                      {t("app.forgotPasswordDesc")}
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <input
+                        className="kr-input"
+                        style={{ flex: 1 }}
+                        type="email"
+                        required
+                        value={emailInput}
+                        onChange={(e) => setEmailInput(e.target.value)}
+                        placeholder={t("app.emailPlaceholder")}
+                      />
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        style={{ whiteSpace: "nowrap" }}
+                        disabled={resetBusy || resetCooldownSecs > 0 || !emailInput.trim()}
+                        onClick={() => void handleSendPasswordResetCode()}
+                      >
+                        {resetCooldownSecs > 0
+                          ? t("app.resendCodeCountdown", { secs: resetCooldownSecs })
+                          : t("app.sendResetCodeBtn")}
+                      </button>
+                    </div>
+                    <input
+                      className="kr-input"
+                      inputMode="numeric"
+                      maxLength={6}
+                      required
+                      value={resetCodeInput}
+                      onChange={(e) => setResetCodeInput(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                      placeholder={t("app.resetCodePlaceholder")}
+                    />
+                    <input
+                      className="kr-input"
+                      type="password"
+                      required
+                      value={resetNewPwdInput}
+                      onChange={(e) => setResetNewPwdInput(e.target.value)}
+                      placeholder={t("app.resetNewPasswordPlaceholder")}
+                    />
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 4 }}>
+                      <button
+                        type="button"
+                        style={{
+                          background: "none",
+                          border: "none",
+                          padding: 0,
+                          color: "var(--accent-text)",
+                          fontSize: 12,
+                          cursor: "pointer",
+                        }}
+                        onClick={() => setForgotPasswordOpen(false)}
+                      >
+                        {t("app.backToLoginLink")}
+                      </button>
+                      <button
+                        type="submit"
+                        className="kr-btn primary"
+                        disabled={
+                          resetBusy ||
+                          !emailInput.trim() ||
+                          resetCodeInput.trim().length !== 6 ||
+                          resetNewPwdInput.trim().length < 6
+                        }
+                      >
+                        {t("app.confirmResetPasswordBtn")}
+                      </button>
+                    </div>
+                  </>
                 ) : (
                   <>
                     <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
@@ -4475,6 +4868,24 @@ export default function App() {
                       onChange={(e) => setPasswordInput(e.target.value)}
                       placeholder={t("app.passwordPlaceholder")}
                     />
+                    {authMode === "login" && (
+                      <div style={{ display: "flex", justifyContent: "flex-end", marginTop: -4 }}>
+                        <button
+                          type="button"
+                          style={{
+                            background: "none",
+                            border: "none",
+                            padding: 0,
+                            color: "var(--accent-text)",
+                            fontSize: 11.5,
+                            cursor: "pointer",
+                          }}
+                          onClick={() => setForgotPasswordOpen(true)}
+                        >
+                          {t("app.forgotPasswordLink")}
+                        </button>
+                      </div>
+                    )}
                     {authMode === "register" && (
                       <input
                         className="kr-input"
@@ -4581,46 +4992,39 @@ export default function App() {
                 {t("app.changePasswordBtn")}
               </button>
             </form>
-            {isMobileUi ? (
-              <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--danger-text)" }}>
-                  {t("app.deleteAccountTitle")}
+            <div
+              style={{
+                borderTop: "1px solid var(--border-subtle)",
+                paddingTop: 10,
+                display: "flex",
+                flexDirection: "column",
+                gap: 8,
+              }}
+            >
+              {!isMobileUi && (
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                  {t("kuku.desktopNoSignOutHint")}
                 </div>
-                <input
-                  className="kr-input"
-                  type="password"
-                  value={deletePwdInput}
-                  onChange={(e) => setDeletePwdInput(e.target.value)}
-                  placeholder={t("app.deletePasswordPlaceholder")}
-                />
-                <button
-                  type="button"
-                  className="kr-btn danger"
-                  disabled={!deletePwdInput || authBusy}
-                  onClick={() => {
-                    setAuthBusy(true);
-                    void remoteApi
-                      .deleteCloudAccount(deletePwdInput)
-                      .then((fresh) => {
-                        setAccount(fresh);
-                        setCloudNodes([]);
-                        setOfficialNodes([]);
-                        setHosts([]);
-                        setAccountManageOpen(false);
-                        showToast(t("app.accountDeletedToast"));
-                      })
-                      .catch((err) => showToast(String(err)))
-                      .finally(() => setAuthBusy(false));
-                  }}
-                >
-                  {t("app.deleteAccountBtn")}
-                </button>
+              )}
+              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                {t("app.deleteAccountViaFeedbackTitle")}
               </div>
-            ) : (
-              <div style={{ fontSize: 11.5, color: "var(--text-muted)", borderTop: "1px solid var(--border-subtle)", paddingTop: 10 }}>
-                {t("kuku.desktopNoSignOutHint")}
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                {t("app.deleteAccountViaFeedbackDesc")}
               </div>
-            )}
+              <button
+                type="button"
+                className="kr-btn"
+                onClick={() => {
+                  setAccountManageOpen(false);
+                  setAboutInitialTab("feedback");
+                  setAboutInitialCategory("account");
+                  setAboutModalOpen(true);
+                }}
+              >
+                {t("app.deleteAccountViaFeedbackBtn")}
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -4639,6 +5043,18 @@ export default function App() {
             void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
           }
         }}
+        onShowToast={showToast}
+      />
+
+      <AboutAndFeedbackModal
+        open={aboutModalOpen}
+        initialTab={aboutInitialTab}
+        initialCategory={aboutInitialCategory}
+        onClose={() => setAboutModalOpen(false)}
+        t={t}
+        language={language}
+        flavorInfo={flavorInfo}
+        accountEmail={account?.email}
         onShowToast={showToast}
       />
 
@@ -4868,13 +5284,317 @@ export default function App() {
     activeSection === "stage" && activeHost != null && activeTarget != null
   );
 
+  const renderTransferTools = () => (
+    <TransferToolsView
+      t={t}
+      mode={
+        activeSection === "apps"
+          ? "apps-only"
+          : isMobileClient()
+          ? "files-only"
+          : "all"
+      }
+      hosts={hosts}
+      cloudNodes={cloudNodes}
+      activeHost={activeHost}
+      activeTarget={activeTarget}
+      onSelectTransferTarget={(hostId, targetId) => {
+        setSelectedHostId(hostId);
+        setSelectedTargetId(targetId);
+      }}
+      onConnectCloudHostForTransfer={(node, targetId) =>
+        handleConnectCloudMesh(node, targetId, "transfer")
+      }
+      onReconnectHost={async (hostId) => {
+        const matchedNode = cloudNodes.find((n) => n.device_id === hostId);
+        if (matchedNode) {
+          try {
+            await remoteApi.smartConnectMeshNode(
+              matchedNode,
+              pinInput,
+              selectedSelfHostedId || null,
+              selectedOfficialNodeId || null
+            );
+            await refreshHosts();
+            return true;
+          } catch {
+            return false;
+          }
+        }
+        const existing = hosts.find((h) => h.host_id === hostId);
+        if (existing?.addr && !existing.addr.startsWith("ws")) {
+          try {
+            await remoteApi.connectRemoteHost(existing.addr, pinInput || null);
+            await refreshHosts();
+            return true;
+          } catch {
+            return false;
+          }
+        }
+        return false;
+      }}
+      apps={apps}
+      loadingApps={loadingApps}
+      apkPathInput={apkPathInput}
+      setApkPathInput={setApkPathInput}
+      apkPreview={apkPreview}
+      installingApk={installingApk}
+      apkFileInputRef={apkFileInputRef}
+      genericFileInputRef={genericFileInputRef}
+      genericFilePath={genericFilePath}
+      setGenericFilePath={setGenericFilePath}
+      sendingFile={sendingFile}
+      presets={presets}
+      activeKeymap={activeKeymap}
+      onGoDevices={() => setActiveSection("devices")}
+      onLoadApps={() => void handleLoadApps()}
+      onLaunchApp={(app) => {
+        if (!activeHost || !activeTarget) return;
+        void remoteApi.launchRemoteApp(
+          activeHost.host_id,
+          activeTarget.id,
+          app.package_name,
+          true,
+          app.recommended_orientation
+        );
+        handleEnterVmControl(activeHost.host_id, activeTarget);
+      }}
+      onPinShortcut={(app) => void handlePinShortcut(app)}
+      onDownloadWebClip={(app) => void handleDownloadIosWebClip(app)}
+      onPickApkFile={(file) => {
+        void remoteApi
+          .stageLocalPackageFile(file)
+          .then(async (staged) => {
+            setApkPathInput(staged);
+            setApkPreview(await remoteApi.inspectLocalPackage(staged));
+          })
+          .catch((err) => showToast(String(err)));
+      }}
+      onPickGenericFile={(file) => {
+        void remoteApi
+          .stageLocalPackageFile(file)
+          .then((staged) => setGenericFilePath(staged))
+          .catch((err) => showToast(String(err)));
+      }}
+      onInspectApk={() => void handleInspectApk()}
+      onInstallApk={() => void handleInstallApk()}
+      onSendGenericFile={() => void handleSendGenericFile()}
+      onTogglePreset={(p) => {
+        const isOn = activeKeymap?.package_name === `com.kukuvm.preset.${p.id}`;
+        if (isOn) {
+          setActiveKeymap(null);
+          return;
+        }
+        void remoteApi
+          .getBuiltinKeymapProfile(p.id, `com.kukuvm.preset.${p.id}`)
+          .then((prof) => {
+            setActiveKeymap(prof);
+            showToast(t("drawer.keymapActivated", { name: p.name }));
+          })
+          .catch((e) => showToast(String(e)));
+      }}
+      onDisableKeymap={() => setActiveKeymap(null)}
+      onShowToast={showToast}
+    />
+  );
+
+  if (!isMobileUi) {
+    if (activeSection === "stage") {
+      return (
+        <div
+          className="kr-shell"
+          style={{ display: "flex", flexDirection: "column" }}
+        >
+          {renderStageView(false)}
+          {sharedModals}
+        </div>
+      );
+    }
+
+    return (
+      <div className="kr-shell" style={{ display: "flex", flexDirection: "column" }}>
+        <DesktopSplitHome
+          t={t}
+          theme={theme}
+          onToggleTheme={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
+          displayVersion={displayVersion}
+          activeSection={activeSection}
+          onChangeSection={(sec) => setActiveSection(sec)}
+          transferSubView={
+            activeSection === "transfer" || activeSection === "apps"
+              ? renderTransferTools()
+              : activeSection === "settings"
+              ? renderSettingsView()
+              : undefined
+          }
+          account={account}
+          privateCloud={privateCloud}
+          hosts={hosts}
+          cloudNodes={cloudNodes}
+          discovered={discovered}
+          bookmarks={bookmarks}
+          thumbnails={thumbnails}
+          agentHostStatus={agentHostStatus}
+          wallCount={wallEntries.length}
+          wallTargetKeys={wallTargetKeySet}
+          searchQuery={searchQuery}
+          setSearchQuery={setSearchQuery}
+          scanning={scanning}
+          connecting={connecting}
+          onScanLan={() => void handleScanLan()}
+          onRefreshSync={() => {
+            void handleScanLan();
+            void refreshHosts();
+            if (account?.signed_in && account.cloud_url) {
+              void remoteApi
+                .listCloudMeshNodes()
+                .then(setCloudNodes)
+                .catch((e) => showToast(String(e)));
+            } else if (privateCloud?.enabled) {
+              void remoteApi
+                .listPrivateCloudPeers()
+                .then(setCloudNodes)
+                .catch((e) => showToast(String(e)));
+            }
+          }}
+          onOpenAddModal={() => {
+            setAddDeviceInitialTab("peer_id");
+            setAddDeviceModalOpen(true);
+          }}
+          onOpenAuthModal={(mode) => {
+            setAuthMode(mode);
+            setAccountModalOpen(true);
+          }}
+          onOpenSettings={openSettings}
+          onOpenFeedback={() => {
+            setAboutInitialCategory(undefined);
+            setAboutInitialTab("feedback");
+            setAboutModalOpen(true);
+          }}
+          onEnterVmControl={(hostId, target, viewOnly) =>
+            handleEnterVmControl(hostId, target, viewOnly)
+          }
+          onEnterCloudTarget={(node, targetId, dest, viewOnly) =>
+            handleConnectCloudMesh(node, targetId, dest, viewOnly)
+          }
+          onToggleWallTarget={handleToggleWallTarget}
+          onOpenTransferForTarget={(hostId, targetId) => {
+            setSelectedHostId(hostId);
+            setSelectedTargetId(targetId);
+            setActiveSection("transfer");
+          }}
+          onConnectCloudNode={(node, targetId, viewOnly) =>
+            handleConnectCloudMesh(node, targetId, "window", viewOnly)
+          }
+          onConnectAddr={(label, addr, requiresPin, savedPin) => {
+            if (requiresPin && !pinInput.trim() && !savedPin) {
+              setPinPromptInput("");
+              setPinPrompt({ label, addr });
+              return;
+            }
+            void handleConnect(addr, savedPin ?? pinInput);
+          }}
+          onConnectAssistInput={(partnerIdOrAddr, verifyCode) => {
+            const cleaned = partnerIdOrAddr.trim();
+            const digitsOnly = cleaned.replace(/\s+/g, "");
+            if (/^\d{6,12}$/.test(digitsOnly) && !cleaned.includes(".") && !cleaned.includes(":")) {
+              setConnecting(true);
+              void remoteApi
+                .connectPrivateCloudPeerId(digitsOnly, verifyCode || null)
+                .then((view) => activateConnectedHost(view, undefined, "window"))
+                .catch((e) => {
+                  if (isPinAuthError(e)) {
+                    setPinPromptInput("");
+                    setPinPrompt({
+                      label: `ID ${digitsOnly}`,
+                      retryWithPin: (nextPin) => {
+                        void remoteApi
+                          .connectPrivateCloudPeerId(digitsOnly, nextPin)
+                          .then((v) => activateConnectedHost(v, undefined, "window"))
+                          .catch((err) => showToast(String(err)));
+                      },
+                    });
+                  }
+                  showToast(String(e));
+                })
+                .finally(() => setConnecting(false));
+              return;
+            }
+            void handleConnect(cleaned, verifyCode || null);
+          }}
+          onControlTarget={(hostId, targetId, action) => {
+            if (action === "start") {
+              const foundHost = hosts.find((h) => h.host_id === hostId);
+              const found = foundHost?.targets.find((tg) => tg.id === targetId);
+              if (foundHost && found) {
+                startTargetIfNeeded(foundHost, found);
+                return;
+              }
+            }
+            void remoteApi
+              .controlRemoteTarget(hostId, targetId, action)
+              .then(refreshHosts)
+              .catch((e) => {
+                showToast(String(e));
+                void refreshHosts();
+              });
+          }}
+          onRefreshHostTargets={(hostId) => {
+            void remoteApi
+              .refreshHostTargets(hostId)
+              .then(refreshHosts)
+              .catch((e) => {
+                showToast(String(e));
+                void refreshHosts();
+              });
+          }}
+          onDisconnectHost={(hostId) => disconnectHostCleanly(hostId)}
+          onToggleLocalHosting={(enable) => {
+            if (enable) {
+              void remoteApi
+                .resumeAgentHosting()
+                .then((st) => {
+                  setAgentHostStatus(st);
+                  showToast(t("agentShield.resumedToast"));
+                })
+                .catch((e) => {
+                  showToast(String(e));
+                  openSettings();
+                });
+            } else {
+              void remoteApi
+                .stopAllAgentSessions("assist_stop_hosting")
+                .then((st) => {
+                  setAgentHostStatus(st);
+                  showToast(t("agentShield.stoppedToast"));
+                })
+                .catch((e) => showToast(String(e)));
+            }
+          }}
+          onDisconnectAllControllers={() => {
+            void remoteApi
+              .disconnectActiveAgentSessions("now_device_disconnect_all")
+              .then((st) => {
+                setAgentHostStatus(st);
+                showToast(t("kuku.guardDisconnectedToast"));
+              })
+              .catch((e) => showToast(String(e)));
+          }}
+          onShowToast={showToast}
+        />
+        {sharedModals}
+      </div>
+    );
+  }
+
   return (
     <div
       className={`kr-shell${isMobileUi ? " kr-is-mobile" : ""}${
         isImmersiveMobileStage ? " kr-mobile-immersive-stage" : ""
       }`}
     >
-      {/* Desktop Left Primary Navigation Rail (matches Desktop prototype) */}
+      {/* Desktop Left Primary Navigation Rail (auto-hidden when active KuKu Pro remote stage is open) */}
+      {!(activeSection === "stage" && activeHost != null && activeTarget != null && !isMobileUi) && (
       <aside className="kr-nav-rail">
         <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "2px 4px" }}>
@@ -4916,14 +5636,6 @@ export default function App() {
             >
               <FolderTransferIcon size={18} />
               <span>{t("mobile.navTransfer")}</span>
-            </button>
-            <button
-              type="button"
-              className={`kr-nav-item ${activeSection === "settings" ? "active" : ""}`}
-              onClick={openSettings}
-            >
-              <SettingsGearIcon size={18} />
-              <span>{t("mobile.navSettings")}</span>
             </button>
           </nav>
         </div>
@@ -4988,10 +5700,25 @@ export default function App() {
             <button
               type="button"
               className="kr-btn"
-              style={{ flex: 1, height: 32 }}
+              style={{ flex: 1, height: 32, padding: "0 7px", fontSize: 11.5, gap: 5 }}
               onClick={openSettings}
             >
-              {t("mobile.aboutAndSecurity")}
+              <SettingsGearIcon size={13} />
+              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {t("mobile.aboutAndSecurity")}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="kr-btn primary"
+              style={{ height: 32, padding: "0 8px", fontSize: 11.5, flexShrink: 0 }}
+              onClick={() => {
+                setAboutInitialCategory(undefined);
+                setAboutInitialTab("feedback");
+                setAboutModalOpen(true);
+              }}
+            >
+              {t("app.feedbackShortMini")}
             </button>
             <button
               type="button"
@@ -5006,6 +5733,7 @@ export default function App() {
           </div>
         </div>
       </aside>
+      )}
 
       {/* Main Content Column */}
       <div className="kr-main-col">
@@ -5121,21 +5849,28 @@ export default function App() {
                 void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch((e) => showToast(String(e)));
               }
             }}
-            onOpenAddModal={() => setAddDeviceModalOpen(true)}
+            onOpenAddModal={() => {
+              setAddDeviceInitialTab("peer_id");
+              setAddDeviceModalOpen(true);
+            }}
             onOpenAuthModal={(mode) => {
               setAuthMode(mode);
               setAccountModalOpen(true);
             }}
             onOpenAgentSettings={openSettings}
-            onEnterVmControl={handleEnterVmControl}
-            onEnterCloudTarget={(node, targetId, dest) =>
-              handleConnectCloudMesh(node, targetId, dest)
+            onEnterVmControl={(hostId, target, viewOnly) =>
+              handleEnterVmControl(hostId, target, viewOnly)
+            }
+            onEnterCloudTarget={(node, targetId, dest, viewOnly) =>
+              handleConnectCloudMesh(node, targetId, dest, viewOnly)
             }
             onToggleWallTarget={handleToggleWallTarget}
-            onSelectConnectedTarget={(h, tg, dest) =>
-              handleSelectConnectedTarget(h, tg, dest)
+            onSelectConnectedTarget={(h, tg, dest, viewOnly) =>
+              handleSelectConnectedTarget(h, tg, dest, viewOnly)
             }
-            onConnectCloudNode={(node, targetId) => handleConnectCloudMesh(node, targetId, "window")}
+            onConnectCloudNode={(node, targetId, viewOnly) =>
+              handleConnectCloudMesh(node, targetId, "window", viewOnly)
+            }
             onConnectAddr={(label, addr, requiresPin, savedPin) => {
               if (requiresPin && !pinInput.trim() && !savedPin) {
                 setPinPromptInput("");
@@ -5176,119 +5911,7 @@ export default function App() {
 
         {activeSection === "stage" && renderStageView(false)}
 
-        {(activeSection === "transfer" || activeSection === "apps") && (
-          <TransferToolsView
-            t={t}
-            mode={
-              activeSection === "apps"
-                ? "apps-only"
-                : isMobileClient()
-                ? "files-only"
-                : "all"
-            }
-            hosts={hosts}
-            cloudNodes={cloudNodes}
-            activeHost={activeHost}
-            activeTarget={activeTarget}
-            onSelectTransferTarget={(hostId, targetId) => {
-              setSelectedHostId(hostId);
-              setSelectedTargetId(targetId);
-            }}
-            onConnectCloudHostForTransfer={(node, targetId) =>
-              handleConnectCloudMesh(node, targetId, "transfer")
-            }
-            onReconnectHost={async (hostId) => {
-              const matchedNode = cloudNodes.find((n) => n.device_id === hostId);
-              if (matchedNode) {
-                try {
-                  await remoteApi.smartConnectMeshNode(
-                    matchedNode,
-                    pinInput,
-                    selectedSelfHostedId || null,
-                    selectedOfficialNodeId || null
-                  );
-                  await refreshHosts();
-                  return true;
-                } catch {
-                  return false;
-                }
-              }
-              const existing = hosts.find((h) => h.host_id === hostId);
-              if (existing?.addr && !existing.addr.startsWith("ws")) {
-                try {
-                  await remoteApi.connectRemoteHost(existing.addr, pinInput || null);
-                  await refreshHosts();
-                  return true;
-                } catch {
-                  return false;
-                }
-              }
-              return false;
-            }}
-            apps={apps}
-            loadingApps={loadingApps}
-            apkPathInput={apkPathInput}
-            setApkPathInput={setApkPathInput}
-            apkPreview={apkPreview}
-            installingApk={installingApk}
-            apkFileInputRef={apkFileInputRef}
-            genericFileInputRef={genericFileInputRef}
-            genericFilePath={genericFilePath}
-            setGenericFilePath={setGenericFilePath}
-            sendingFile={sendingFile}
-            presets={presets}
-            activeKeymap={activeKeymap}
-            onGoDevices={() => setActiveSection("devices")}
-            onLoadApps={() => void handleLoadApps()}
-            onLaunchApp={(app) => {
-              if (!activeHost || !activeTarget) return;
-              void remoteApi.launchRemoteApp(
-                activeHost.host_id,
-                activeTarget.id,
-                app.package_name,
-                true,
-                app.recommended_orientation
-              );
-              handleEnterVmControl(activeHost.host_id, activeTarget);
-            }}
-            onPinShortcut={(app) => void handlePinShortcut(app)}
-            onDownloadWebClip={(app) => void handleDownloadIosWebClip(app)}
-            onPickApkFile={(file) => {
-              void remoteApi
-                .stageLocalPackageFile(file)
-                .then(async (staged) => {
-                  setApkPathInput(staged);
-                  setApkPreview(await remoteApi.inspectLocalPackage(staged));
-                })
-                .catch((err) => showToast(String(err)));
-            }}
-            onPickGenericFile={(file) => {
-              void remoteApi
-                .stageLocalPackageFile(file)
-                .then((staged) => setGenericFilePath(staged))
-                .catch((err) => showToast(String(err)));
-            }}
-            onInspectApk={() => void handleInspectApk()}
-            onInstallApk={() => void handleInstallApk()}
-            onSendGenericFile={() => void handleSendGenericFile()}
-            onTogglePreset={(p) => {
-              const isOn = activeKeymap?.package_name === `com.kukuvm.preset.${p.id}`;
-              if (isOn) {
-                setActiveKeymap(null);
-                return;
-              }
-              void remoteApi
-                .getBuiltinKeymapProfile(p.id, `com.kukuvm.preset.${p.id}`)
-                .then((prof) => {
-                  setActiveKeymap(prof);
-                  showToast(t("drawer.keymapActivated", { name: p.name }));
-                })
-                .catch((e) => showToast(String(e)));
-            }}
-            onDisableKeymap={() => setActiveKeymap(null)}
-            onShowToast={showToast}
-          />
-        )}
+        {(activeSection === "transfer" || activeSection === "apps") && renderTransferTools()}
 
         {activeSection === "settings" && renderSettingsView()}
 

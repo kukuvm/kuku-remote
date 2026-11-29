@@ -16,12 +16,14 @@ import type {
 } from "../types/remote";
 import type { DesktopTouchMode, ViewportTransform } from "../utils/kukuDesktopInput";
 import { KukuLogo, OfflineScreenArt } from "./Icons";
+import { DesktopStageBar } from "./DesktopStageBar";
 import { MobileKeyboardDock } from "./MobileKeyboardDock";
 import { MobileControlCenter } from "./MobileControlCenter";
 import { LandscapeEdgeTriggers, MobileGestureGuide } from "./MobileGestureGuide";
 
 interface RemoteStageViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
+  isMobile?: boolean;
   account: AccountSessionView | null;
   wallEntries: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }>;
   singleWindowMode?: boolean;
@@ -293,6 +295,8 @@ function VirtualCursorGraphic({ cssCursor }: { cssCursor: string }) {
 export function RemoteStageView(props: RemoteStageViewProps) {
   const {
     t,
+    isMobile = false,
+    account,
     wallEntries,
     singleWindowMode = false,
     activeHost,
@@ -314,7 +318,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     stageWrapRef,
     onCanvasPointer,
     onCanvasWheel,
-    onDesktopRightClick,
     onFloatingMouseButton,
     onFloatingWheelDelta,
     qualityPreset = "auto",
@@ -393,9 +396,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     stageBackHandlerRef,
   } = props;
 
-  const [toolbarCollapsed, setToolbarCollapsed] = useState(false);
-  const [keybarOpen, setKeybarOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement));
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    return () => document.removeEventListener("fullscreenchange", onFsChange);
+  }, []);
 
   // Mobile KuKu states
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
@@ -577,267 +587,107 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 
   return (
     <main
-      className={`kr-stage-main${isLandscapeStage ? " kr-landscape-mode" : ""}${
-        cssRotated90 ? " kr-css-rotated-90" : ""
-      }`}
+      className={`kr-stage-main${!isMobile ? " kr-desktop-pro-stage" : ""}${
+        isLandscapeStage ? " kr-landscape-mode" : ""
+      }${cssRotated90 ? " kr-css-rotated-90" : ""}`}
       style={{
         flex: 1,
         minWidth: 0,
         minHeight: 0,
-        background: "var(--bg-stage-grad)",
+        background: !isMobile && activeHost && activeTarget ? "#000000" : "var(--bg-stage-grad)",
         display: "flex",
         flexDirection: "column",
         position: "relative",
       }}
     >
-      {/* Desktop Top Switcher Bar (hidden on mobile immersive session via .kr-stage-desktop-topbar) */}
-      {(singleWindowMode ? activeTarget != null : wallEntries.length > 0) && (
-        <div
-          className="kr-stage-desktop-topbar"
-          style={{
-            minHeight: 42,
-            padding: "6px 12px",
-            borderBottom: "1px solid var(--border-subtle)",
-            background: "var(--bg-chrome)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-            overflowX: "auto",
+      {/* KuKu Pro Clean Integrated Desktop Tab Bar & Control Center */}
+      {!isMobile && (singleWindowMode ? activeTarget != null : wallEntries.length > 0 || activeTarget != null) && (
+        <DesktopStageBar
+          t={t}
+          account={account}
+          singleWindowMode={singleWindowMode}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={toggleFullscreen}
+          activeHost={activeHost}
+          activeTarget={activeTarget}
+          isDesktopTarget={isDesktopTarget}
+          isMacTarget={isMacTarget}
+          isTargetRunning={isTargetRunning}
+          wallEntries={wallEntries}
+          switchableTargets={switchableTargets}
+          onSelectTarget={onSelectTarget}
+          onCloseTab={(host, target) => {
+            if (!singleWindowMode && wallEntries.length > 1) {
+              const remaining = wallEntries.filter(
+                (item) => !(item.host.host_id === host.host_id && item.target.id === target.id)
+              );
+              onRemoveFromWall(host.host_id, target.id);
+              if (
+                remaining.length > 0 &&
+                activeHost?.host_id === host.host_id &&
+                activeTarget?.id === target.id
+              ) {
+                onSelectTarget(remaining[0].host, remaining[0].target);
+              }
+            } else {
+              onDisconnectSession?.();
+            }
           }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 6, overflowX: "auto" }}>
-            {singleWindowMode && activeHost && activeTarget ? (
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                  {activeTarget.name}
-                </span>
-                <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                  {activeHost.host_name}
-                </span>
-              </div>
-            ) : (
-              wallEntries.map(({ host: h, target: tg }) => {
-                const selected = activeHost?.host_id === h.host_id && activeTarget?.id === tg.id;
-                return (
-                  <div
-                    key={`${h.host_id}:${tg.id}`}
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      borderRadius: 9,
-                      background: selected ? "var(--accent-btn-grad)" : "var(--bg-elevated)",
-                      color: selected ? "#fff" : "var(--text-primary)",
-                      border: `1px solid ${selected ? "transparent" : "var(--border-subtle)"}`,
-                    }}
-                  >
-                    <button
-                      type="button"
-                      style={{
-                        height: 28,
-                        padding: "0 8px 0 10px",
-                        fontSize: 12,
-                        fontWeight: 600,
-                        background: "transparent",
-                        border: "none",
-                        color: "inherit",
-                        cursor: "pointer",
-                      }}
-                      onClick={() => onSelectTarget(h, tg)}
-                    >
-                      {tg.name}
-                    </button>
-                    <button
-                      type="button"
-                      title={t("stage.removeFromWall")}
-                      aria-label={t("stage.removeFromWall")}
-                      style={{
-                        height: 28,
-                        padding: "0 8px 0 2px",
-                        fontSize: 12,
-                        background: "transparent",
-                        border: "none",
-                        color: "inherit",
-                        opacity: 0.78,
-                        cursor: "pointer",
-                      }}
-                      onClick={() => onRemoveFromWall(h.host_id, tg.id)}
-                    >
-                      ×
-                    </button>
-                  </div>
-                );
-              })
-            )}
-          </div>
-          {activeHost && activeTarget && (
-            <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0, fontSize: 11.5, color: "var(--text-secondary)" }}>
-              {gamepadConnected && (
-                <span className="kr-status-pill online">{t("stage.gamepadActiveBadge")}</span>
-              )}
-              {isDesktopTarget && viewport.zoom > 1.01 && onResetViewport && (
-                <button
-                  type="button"
-                  className="kr-btn"
-                  title={t("stage.zoomResetTitle")}
-                  style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 8px" }}
-                  onClick={onResetViewport}
-                >
-                  {Math.round(viewport.zoom * 100)}% ↺
-                </button>
-              )}
-              {isTargetRunning && (onApplyStreamQuality || onChangeQualityPreset) && (
-                <select
-                  aria-label="quality"
-                  className="kr-input"
-                  value={qualityPreset}
-                  onChange={(e) => {
-                    const next = e.target.value as StreamQualityPreset;
-                    if (onApplyStreamQuality) {
-                      onApplyStreamQuality(next, null);
-                    } else if (onChangeQualityPreset) {
-                      onChangeQualityPreset(next);
-                    }
-                  }}
-                  style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11.5, width: "auto" }}
-                >
-                  <option value="auto">{t("stage.qualityAuto")}</option>
-                  <option value="ultra">{t("stage.qualityUltra")}</option>
-                  <option value="balanced">{t("stage.qualityBalanced")}</option>
-                  <option value="smooth">{t("stage.qualitySmooth")}</option>
-                  <option value="low">{t("stage.qualityLow")}</option>
-                  <option value="ultra_low">{t("stage.qualityUltraLow")}</option>
-                </select>
-              )}
-              {isTargetRunning && onChangeTargetFps && (
-                <select
-                  aria-label="fps-cap"
-                  className="kr-input"
-                  value={String(targetFps)}
-                  onChange={(e) => onChangeTargetFps(Number(e.target.value))}
-                  style={{ height: 26, minHeight: 26, padding: "0 6px", fontSize: 11.5, width: "auto" }}
-                >
-                  {[15, 30, 60, 90, 144].map((fpsVal) => (
-                    <option key={fpsVal} value={String(fpsVal)}>
-                      {t("stage.fpsCapOption", { fps: fpsVal })}
-                    </option>
-                  ))}
-                </select>
-              )}
-              {isTargetRunning && onApplyStreamQuality && (
-                <select
-                  aria-label="custom-bitrate"
-                  className="kr-input"
-                  value={customBitrateMbps != null ? String(customBitrateMbps) : ""}
-                  onChange={(e) => {
-                    const raw = e.target.value;
-                    onApplyStreamQuality(qualityPreset, raw === "" ? null : Number(raw));
-                  }}
-                  style={{ height: 26, minHeight: 26, padding: "0 6px", fontSize: 11.5, width: "auto" }}
-                >
-                  <option value="">{t("stage.bitrateAuto")}</option>
-                  <option value="0.2">200 Kbps</option>
-                  <option value="0.5">500 Kbps</option>
-                  <option value="1">1 Mbps</option>
-                  <option value="2">2 Mbps</option>
-                  <option value="6">6 Mbps</option>
-                  <option value="15">15 Mbps</option>
-                  <option value="25">25 Mbps</option>
-                </select>
-              )}
-              {showHudStats && hasFirstFrame && activeHost?.connected && (
-                <span
-                  className="kr-status-pill"
-                  title={
-                    pipelineDiag
-                      ? `${t("kuku.netPipelineStages")}: ${pipelineDiag.captureMs.toFixed(1)} / ${pipelineDiag.encodeMs.toFixed(1)} / ${pipelineDiag.pacerMs.toFixed(1)} / ${pipelineDiag.decodeMs.toFixed(1)} ms · ${
-                          pipelineDiag.fecActive
-                            ? t("kuku.netFecActive", { count: pipelineDiag.fecRecovered })
-                            : pipelineDiag.fecRecovered > 0
-                            ? t("kuku.netFecStandbyRecovered", { count: pipelineDiag.fecRecovered })
-                            : t("kuku.netFecSuppressed")
-                        }`
-                      : undefined
-                  }
-                  style={{
-                    background: udpFastActive ? "rgba(16, 185, 129, 0.14)" : "rgba(148, 163, 184, 0.14)",
-                    color: udpFastActive ? "#34d399" : "var(--text-secondary)",
-                    borderColor: udpFastActive ? "rgba(52, 211, 153, 0.35)" : "var(--border-subtle)",
-                    fontVariantNumeric: "tabular-nums",
-                  }}
-                >
-                  {udpFastActive ? t("stage.udpFastBadge") : t("stage.tcpRelayBadge")}
-                  {" · "}
-                  {activeCodecLabel}
-                  {" · "}
-                  {liveSpeedKbps <= 1
-                    ? t("stage.idleZeroSpeed")
-                    : liveSpeedKbps >= 1024
-                    ? `${(liveSpeedKbps / 1000).toFixed(1)} Mbps`
-                    : `${Math.max(1, Math.round(liveSpeedKbps / 8))} KB/s`}
-                  {liveRttMs > 0 ? ` · ${Math.round(liveRttMs)}ms` : ""}
-                </span>
-              )}
-              {isDesktopTarget && (
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 8px" }}
-                  onClick={toggleFullscreen}
-                >
-                  {isFullscreen ? t("stage.exitFullscreenBtn") : t("stage.fullscreenBtn")}
-                </button>
-              )}
-              {singleWindowMode &&
-                onStopTarget &&
-                isTargetRunning &&
-                activeTarget.capabilities.android?.supports_vm_lifecycle && (
-                  <button
-                    type="button"
-                    className="kr-btn"
-                    style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 10px" }}
-                    onClick={() => onStopTarget(activeHost.host_id, activeTarget.id)}
-                  >
-                    {t("hosts.stopTarget")}
-                  </button>
-                )}
-              <button
-                type="button"
-                className="kr-btn"
-                title={t("kuku.showHudStatsTitle")}
-                style={{
-                  height: 26,
-                  minHeight: 26,
-                  fontSize: 11.5,
-                  padding: "0 8px",
-                  borderColor: showHudStats ? "rgba(56, 189, 248, 0.45)" : undefined,
-                  color: showHudStats ? "#38bdf8" : undefined,
-                }}
-                onClick={handleToggleShowHudStats}
-              >
-                {showHudStats ? "FPS: ON" : "FPS"}
-              </button>
-              {showHudStats && (
-                <span className={`kr-status-pill ${isTargetRunning ? "online" : "offline"}`}>
-                  {streamStats.fps > 0
-                    ? t("stage.fpsBadge", {
-                        fps: streamStats.fps,
-                        w: streamStats.w || activeTarget.resolution[0],
-                        h: streamStats.h || activeTarget.resolution[1],
-                      })
-                    : hasFirstFrame && activeHost?.connected
-                    ? t("stage.idleReadyBadge", {
-                        w: streamStats.w || activeTarget.resolution[0],
-                        h: streamStats.h || activeTarget.resolution[1],
-                      })
-                    : isTargetRunning
-                    ? t("hosts.onlineLabel")
-                    : t("hosts.nodeOffline")}
-                </span>
-              )}
-            </div>
-          )}
-        </div>
+          onBackToDevices={onBackToDevices}
+          streamStats={streamStats}
+          hasFirstFrame={hasFirstFrame}
+          streamStale={streamStale}
+          sessionTrafficBytes={sessionTrafficBytes}
+          liveRttMs={liveRttMs}
+          udpFastActive={udpFastActive}
+          activeCodecLabel={activeCodecLabel}
+          liveSpeedKbps={liveSpeedKbps}
+          autoEquilibriumTier={autoEquilibriumTier}
+          pipelineDiag={pipelineDiag}
+          showHudStats={showHudStats}
+          onToggleShowHudStats={handleToggleShowHudStats}
+          qualityPreset={qualityPreset}
+          targetFps={targetFps}
+          customBitrateMbps={customBitrateMbps}
+          onChangeQualityPreset={onChangeQualityPreset}
+          onChangeTargetFps={onChangeTargetFps}
+          onApplyStreamQuality={onApplyStreamQuality}
+          relativeMouseLocked={relativeMouseLocked}
+          onToggleRelativeMouse={onToggleRelativeMouse}
+          viewOnlyMode={viewOnlyMode}
+          onToggleViewOnlyMode={onToggleViewOnlyMode}
+          smartMacWinMap={smartMacWinMap}
+          onToggleSmartMacWinMap={onToggleSmartMacWinMap}
+          cssRotated90={cssRotated90}
+          onToggleRotateScreen={onToggleRotateScreen}
+          viewport={viewport}
+          onResetViewport={onResetViewport}
+          gamepadConnected={gamepadConnected}
+          activeKeymap={activeKeymap}
+          presets={presets}
+          onToggleKeymapMaster={onToggleKeymapMaster}
+          stickyModifiers={stickyModifiers}
+          onToggleStickyModifier={onToggleStickyModifier}
+          onTapVirtualHidKey={(u) => onTapVirtualHidKey?.(u)}
+          onSendKeyCombo={onSendKeyCombo}
+          onSendNav={onSendNav}
+          onStopTarget={onStopTarget}
+          quickTextInput={quickTextInput}
+          setQuickTextInput={setQuickTextInput}
+          onSendText={onSendText}
+          autoClipboard={autoClipboard}
+          onToggleAutoClipboard={onToggleAutoClipboard}
+          onPushClipboard={onPushClipboard}
+          onPullClipboard={onPullClipboard}
+          onOpenFileTransfer={onOpenFileTransfer}
+          hostMuted={hostMuted}
+          onToggleHostMuted={onToggleHostMuted}
+          blackoutEnabled={blackoutEnabled}
+          onToggleBlackout={onToggleBlackout}
+          lockHostOnExit={lockHostOnExit}
+          onToggleLockHostOnExit={onToggleLockHostOnExit}
+          onDisconnectSession={onDisconnectSession}
+        />
       )}
 
       {activeHost && activeTarget ? (
@@ -897,7 +747,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 }}
               >
                 {/* Mobile Minimal Translucent Top HUD: Row 1 = Back Pill ONLY; Row 2 (shifted down) = Signal Button + Conditional Lag Warning Button */}
-                {(() => {
+                {isMobile && (() => {
                   const effRtt = liveRttMs > 0 ? Math.round(liveRttMs) : activeHost.rtt_ms || 0;
                   const isNetworkLagging = Boolean(
                     activeHost.connected &&
@@ -1095,9 +945,24 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               </span>
                             </button>
                           )}
+
+                          {viewOnlyMode && onToggleViewOnlyMode && (
+                            <button
+                              type="button"
+                              className="kr-kuku-hud-pill kr-kuku-floating-ctl"
+                              style={{
+                                borderColor: "rgba(129, 140, 248, 0.55)",
+                                background: "rgba(30, 27, 75, 0.82)",
+                              }}
+                              onClick={onToggleViewOnlyMode}
+                            >
+                              <span>{t("proHome.viewModeBarLabel")}</span>
+                              <span style={{ color: "#67e8f9" }}>{t("proHome.viewModeResumeCtrl")}</span>
+                            </button>
+                          )}
                         </div>
 
-                        {/* Popover A: Signal Button Details (Live Latency RTT + FPS + Speed + Dual-Channel Info) */}
+                        {/* Popover A: Signal Button Details (Live Latency RTT + FPS + Speed + Codec + Encryption + Copy All) */}
                         {signalPopupOpen && (
                           <div
                             className="kr-kuku-floating-ctl"
@@ -1107,11 +972,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               position: "absolute",
                               top: 68,
                               left: 0,
-                              width: 248,
-                              maxWidth: "calc(100vw - 40px)",
+                              width: 268,
+                              maxWidth: "calc(100vw - 36px)",
                               padding: "13px 15px 11px",
                               borderRadius: 14,
-                              background: "rgba(28, 30, 40, 0.95)",
+                              background: "rgba(22, 24, 34, 0.96)",
                               backdropFilter: "blur(16px)",
                               WebkitBackdropFilter: "blur(16px)",
                               border: "1px solid rgba(255, 255, 255, 0.14)",
@@ -1119,14 +984,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               color: "#f4f4f5",
                               display: "flex",
                               flexDirection: "column",
-                              gap: 8,
+                              gap: 7,
                               zIndex: 32,
                             }}
                           >
                             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                               <span style={{ fontSize: 13, fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
                                 <span style={{ width: 8, height: 8, borderRadius: 999, background: signalColor }} />
-                                {t("kuku.signalPopupTitle")}
+                                {t("proHome.telemTitle")}
                               </span>
                               <span style={{ fontSize: 11.5, color: "rgba(161, 161, 170, 0.9)", fontVariantNumeric: "tabular-nums" }}>
                                 {frameW}×{frameH}
@@ -1155,21 +1020,55 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               <strong>{liveSpeedText}</strong>
                             </div>
                             <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between" }}>
+                              <span>{t("proHome.telemCodec")}</span>
+                              <span>{activeCodecLabel}</span>
+                            </div>
+                            <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between" }}>
+                              <span>{t("proHome.telemEncryption")}</span>
+                              <span>{t("proHome.telemEncryptionVal")}</span>
+                            </div>
+                            <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between" }}>
                               <span>{t("kuku.signalChannelLabel")}</span>
                               <span>{transportText}</span>
                             </div>
-                            <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 2 }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 4 }}>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const txt = [
+                                    `${activeHost.host_name} (${frameW}x${frameH})`,
+                                    `RTT: ${effRtt}ms | FPS: ${streamStats.fps}`,
+                                    `Codec: ${activeCodecLabel} | Speed: ${liveSpeedText}`,
+                                    `Channel: ${transportText}`,
+                                  ].join("\n");
+                                  void navigator.clipboard?.writeText(txt).catch(() => {});
+                                  setSignalPopupOpen(false);
+                                }}
+                                style={{
+                                  height: 30,
+                                  padding: "0 12px",
+                                  borderRadius: 999,
+                                  border: "1px solid rgba(255,255,255,0.16)",
+                                  background: "rgba(255, 255, 255, 0.08)",
+                                  color: "#e4e4e7",
+                                  fontSize: 11.5,
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                }}
+                              >
+                                {t("proHome.telemCopyAll")}
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => setSignalPopupOpen(false)}
                                 style={{
                                   height: 30,
-                                  padding: "0 20px",
+                                  padding: "0 18px",
                                   borderRadius: 999,
                                   border: "none",
-                                  background: "rgba(255, 255, 255, 0.16)",
+                                  background: "var(--accent-btn-grad)",
                                   color: "#ffffff",
-                                  fontSize: 12.5,
+                                  fontSize: 12,
                                   fontWeight: 600,
                                   cursor: "pointer",
                                 }}
@@ -1262,7 +1161,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 })()}
 
                 {/* Landscape Left-Edge Hold Trigger Pills (`右键模式` / `Shift` / `⌘/Ctrl`, 界面样式 13) */}
-                {isDesktopTarget &&
+                {isMobile &&
+                  isDesktopTarget &&
                   hasFirstFrame &&
                   !isStopped &&
                   !viewOnlyMode &&
@@ -1373,6 +1273,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       {!isStopped && (
                         <div className="kr-stage-progress-track" role="progressbar" aria-label="loading">
                           <div className="kr-stage-progress-fill" />
+                        </div>
+                      )}
+
+                      {!isStopped && !isStarting && !streamStale && !isMobile && (
+                        <div className="kr-pro-conn-steps">
+                          <span className="done">✓ {t("proHome.connStep1")}</span>
+                          <span className="done">✓ {t("proHome.connStep2")}</span>
+                          <span className={activeHost.connected ? "done" : "active"}>
+                            {activeHost.connected ? "✓" : "●"} {t("proHome.connStep3")}
+                          </span>
+                          <span className="active">● {t("proHome.connStep4")}</span>
                         </div>
                       )}
 
@@ -1602,7 +1513,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 </div>
 
                 {/* KuKu-Remote Translucent Floating Mouse Buttons & Vertical Wheel Strip */}
-                {isDesktopTarget &&
+                {isMobile &&
+                  isDesktopTarget &&
                   hasFirstFrame &&
                   !isStopped &&
                   !viewOnlyMode &&
@@ -1869,465 +1781,220 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     );
                   })()}
 
-                {/* Desktop Collapsed Toolbar Restore Pill (desktop only) */}
-                {isDesktopTarget && toolbarCollapsed && (
-                  <button
-                    type="button"
-                    className="kr-btn primary kr-hide-mobile"
-                    style={{
-                      position: "absolute",
-                      right: 14,
-                      bottom: 14,
-                      zIndex: 10,
-                      borderRadius: 999,
-                      padding: "0 14px",
-                      height: 34,
-                      opacity: 0.88,
-                      boxShadow: "0 6px 20px rgba(0, 0, 0, 0.35)",
-                    }}
-                    onClick={() => setToolbarCollapsed(false)}
-                  >
-                    {t("stage.toolbarExpand")}
-                  </button>
-                )}
               </div>
 
-              {/* Translucent KuKu Direct IME + 2-Page Swipable PC Keyboard Dock (图 1–图 3) */}
-              <MobileKeyboardDock
-                t={t}
-                open={mobileKeyboardOpen}
-                isMacTarget={isMacTarget}
-                cssRotated90={cssRotated90}
-                keyboardInsetPx={keyboardInsetPx}
-                softKeyboardVisible={softKeyboardVisible}
-                stickyModifiers={stickyModifiers}
-                onSetModifiers={(mask) => onSetStickyModifiers?.(mask)}
-                onTapHidKey={(usage, mods) => onTapVirtualHidKey?.(usage, mods)}
-                onDirectText={(txt) => onDirectText?.(txt)}
-                onObstaclePxChange={setKeyboardObstaclePx}
-                onClose={() => {
-                  setMobileKeyboardOpen(false);
-                  setKeyboardObstaclePx(0);
-                }}
-              />
-
-              {/* KuKu-Remote Frosted-Glass 4-Slot Bar (Bottom in Portrait, Right Rail in Landscape!) */}
-              {!mobileKeyboardOpen && (
-                <div
-                  className={`kr-kuku-bottom-bar kr-kuku-floating-ctl ${
-                    toolbarAutoHidden ? "auto-hidden" : ""
-                  }`}
-                >
-                  {isDesktopTarget ? (
-                    <>
-                      <button
-                        type="button"
-                        className="kr-kuku-bar-btn"
-                        onClick={() => onSendKeyCombo?.("mission_control")}
-                      >
-                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                          <rect x="3" y="4" width="8" height="7" rx="1.5" />
-                          <rect x="13" y="4" width="8" height="7" rx="1.5" />
-                          <rect x="3" y="13" width="8" height="7" rx="1.5" />
-                          <rect x="13" y="13" width="8" height="7" rx="1.5" />
-                        </svg>
-                        <span>{t("stage.mobileShowWindows")}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="kr-kuku-bar-btn"
-                        onClick={() => onSendKeyCombo?.("show_desktop")}
-                      >
-                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                          <rect x="3" y="4" width="18" height="14" rx="2" />
-                          <line x1="8" y1="21" x2="16" y2="21" />
-                          <line x1="12" y1="18" x2="12" y2="21" />
-                        </svg>
-                        <span>{t("stage.mobileShowDesktop")}</span>
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      <button
-                        type="button"
-                        className="kr-kuku-bar-btn"
-                        onClick={() => onSendNav("back")}
-                      >
-                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                          <polyline points="15 18 9 12 15 6" />
-                        </svg>
-                        <span>{t("stage.navBack")}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className="kr-kuku-bar-btn"
-                        onClick={() => onSendNav("home")}
-                      >
-                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                          <circle cx="12" cy="12" r="8" />
-                        </svg>
-                        <span>{t("stage.navHome")}</span>
-                      </button>
-                    </>
-                  )}
-
-                  <button
-                    type="button"
-                    className={`kr-kuku-bar-btn ${mobileKeyboardOpen ? "active" : ""}`}
-                    onClick={() => {
-                      setMobileActionsOpen(false);
-                      setMobileKeyboardOpen((v) => !v);
-                    }}
-                  >
-                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                      <rect x="2" y="5" width="20" height="14" rx="2" />
-                      <line x1="6" y1="9" x2="6.01" y2="9" />
-                      <line x1="10" y1="9" x2="10.01" y2="9" />
-                      <line x1="14" y1="9" x2="14.01" y2="9" />
-                      <line x1="18" y1="9" x2="18.01" y2="9" />
-                      <line x1="8" y1="15" x2="16" y2="15" />
-                    </svg>
-                    <span>{t("stage.mobileKeyboard")}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`kr-kuku-bar-btn ${mobileActionsOpen ? "active" : ""}`}
-                    onClick={() => {
+              {isMobile && (
+                <>
+                  {/* Translucent KuKu Direct IME + 2-Page Swipable PC Keyboard Dock */}
+                  <MobileKeyboardDock
+                    t={t}
+                    open={mobileKeyboardOpen}
+                    isMacTarget={isMacTarget}
+                    cssRotated90={cssRotated90}
+                    keyboardInsetPx={keyboardInsetPx}
+                    softKeyboardVisible={softKeyboardVisible}
+                    stickyModifiers={stickyModifiers}
+                    onSetModifiers={(mask) => onSetStickyModifiers?.(mask)}
+                    onTapHidKey={(usage, mods) => onTapVirtualHidKey?.(usage, mods)}
+                    onDirectText={(txt) => onDirectText?.(txt)}
+                    onObstaclePxChange={setKeyboardObstaclePx}
+                    onClose={() => {
                       setMobileKeyboardOpen(false);
-                      setMobileActionsOpen(true);
+                      setKeyboardObstaclePx(0);
                     }}
-                  >
-                    <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                      <rect x="3" y="5" width="18" height="5" rx="2.5" />
-                      <circle cx="8" cy="7.5" r="1" fill="currentColor" />
-                      <rect x="3" y="14" width="18" height="5" rx="2.5" />
-                      <circle cx="16" cy="16.5" r="1" fill="currentColor" />
-                    </svg>
-                    <span>{t("stage.mobileActions")}</span>
-                  </button>
-                </div>
-              )}
+                  />
 
-              {/* Complete KuKu-Remote Frosted Control Center (`操作` 图 4–图 11) */}
-              <MobileControlCenter
-                t={t}
-                open={mobileActionsOpen}
-                onClose={() => setMobileActionsOpen(false)}
-                activeHost={activeHost}
-                activeTarget={activeTarget}
-                isDesktopTarget={isDesktopTarget}
-                isMacTarget={isMacTarget}
-                switchableTargets={switchableTargets}
-                onSelectTarget={onSelectTarget}
-                streamStats={streamStats}
-                sessionTrafficBytes={sessionTrafficBytes}
-                liveRttMs={liveRttMs}
-                udpFastActive={udpFastActive}
-                activeCodecLabel={activeCodecLabel}
-                liveSpeedKbps={liveSpeedKbps}
-                autoEquilibriumTier={autoEquilibriumTier}
-                pipelineDiag={pipelineDiag}
-                targetFps={targetFps}
-                onChangeTargetFps={(fps) => onChangeTargetFps?.(fps)}
-                qualityPreset={qualityPreset}
-                customBitrateMbps={customBitrateMbps}
-                onApplyStreamQuality={(preset, mbps) =>
-                  onApplyStreamQuality?.(preset, mbps) ?? onChangeQualityPreset?.(preset)
-                }
-                desktopTouchMode={desktopTouchMode}
-                onChangeDesktopTouchMode={(m) => onChangeDesktopTouchMode?.(m)}
-                floatingMouseVisible={floatingMouseVisible}
-                onToggleFloatingMouse={() => setFloatingMouseVisible((v) => !v)}
-                pointerSpeed={pointerSpeed}
-                onChangePointerSpeed={(s) => onChangePointerSpeed?.(s)}
-                autoHideCursor={autoHideCursor}
-                onToggleAutoHideCursor={() => onToggleAutoHideCursor?.()}
-                smartMacWinMap={smartMacWinMap}
-                onToggleSmartMacWinMap={() => onToggleSmartMacWinMap?.()}
-                gamepadConnected={gamepadConnected}
-                viewOnlyMode={viewOnlyMode}
-                onToggleViewOnlyMode={() => onToggleViewOnlyMode?.()}
-                landscapeRotated={isLandscapeStage}
-                onToggleRotateScreen={() => onToggleRotateScreen?.()}
-                hostMuted={hostMuted}
-                onToggleHostMuted={() => onToggleHostMuted?.()}
-                restoreSoundOnExit={restoreSoundOnExit}
-                onToggleRestoreSoundOnExit={() => onToggleRestoreSoundOnExit?.()}
-                blackoutEnabled={blackoutEnabled}
-                onToggleBlackout={() => onToggleBlackout?.()}
-                lockHostOnExit={lockHostOnExit}
-                onToggleLockHostOnExit={() => onToggleLockHostOnExit?.()}
-                autoUnlockEnabled={autoUnlockEnabled}
-                autoUnlockPassword={autoUnlockPassword}
-                onChangeAutoUnlock={(en, pwd) => onChangeAutoUnlock?.(en, pwd)}
-                onTriggerAutoUnlockNow={() => onTriggerAutoUnlockNow?.()}
-                micEnabled={micEnabled}
-                onToggleMic={() => setMicEnabled((v) => !v)}
-                showMicInQuickBar={showMicInQuickBar}
-                onToggleShowMicInQuickBar={() => setShowMicInQuickBar((v) => !v)}
-                autoHideToolbar={autoHideToolbar}
-                onToggleAutoHideToolbar={() => setAutoHideToolbar((v) => !v)}
-                showHudStats={showHudStats}
-                onToggleShowHudStats={handleToggleShowHudStats}
-                edgeShortcutsVisible={edgeShortcutsVisible}
-                onToggleEdgeShortcuts={() => setEdgeShortcutsVisible((v) => !v)}
-                forceSafeRelay={forceSafeRelay}
-                onToggleForceSafeRelay={() => onToggleForceSafeRelay?.()}
-                presets={presets}
-                activeKeymap={activeKeymap}
-                onToggleKeymapMaster={() => onToggleKeymapMaster?.()}
-                onSelectPreset={(p) => onSelectPreset?.(p)}
-                autoClipboard={autoClipboard}
-                onToggleAutoClipboard={onToggleAutoClipboard}
-                onPushClipboard={onPushClipboard}
-                onPullClipboard={onPullClipboard}
-                onSendKeyCombo={onSendKeyCombo}
-                onSendNav={onSendNav}
-                onResetViewport={onResetViewport}
-                onToggleFullscreen={toggleFullscreen}
-                onEnterMiniWindow={() => onEnterMiniWindow?.()}
-                onOpenFileTransfer={() => onOpenFileTransfer?.()}
-                onOpenGestureGuide={() => setGestureGuideOpen(true)}
-                onExitKeepBackground={onBackToDevices}
-                onDisconnectSession={() => onDisconnectSession?.()}
-              />
-
-              {/* 3-Step Interactive Control Guide (`操控指南` 图 12–图 14) */}
-              <MobileGestureGuide
-                t={t}
-                open={gestureGuideOpen}
-                onClose={() => setGestureGuideOpen(false)}
-              />
-
-              {/* Desktop Keybar & Bottom Toolbar (hidden on mobile via .kr-stage-desktop-*) */}
-              {isDesktopTarget && keybarOpen && !toolbarCollapsed && (
-                <div
-                  className="kr-stage-desktop-keybar"
-                  style={{
-                    padding: "6px 12px",
-                    borderTop: "1px solid var(--border-subtle)",
-                    background: "var(--bg-elevated)",
-                    display: "flex",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 5,
-                  }}
-                >
-                  {onToggleStickyModifier && (
-                    <>
-                      {[
-                        { bit: 0x01, label: "Ctrl" },
-                        { bit: 0x02, label: "Shift" },
-                        { bit: 0x04, label: "Alt" },
-                        { bit: 0x08, label: isMacTarget ? "Cmd" : "Win" },
-                      ].map((m) => (
-                        <button
-                          key={m.bit}
-                          type="button"
-                          className={`kr-btn ${(stickyModifiers & m.bit) !== 0 ? "primary" : ""}`}
-                          style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
-                          onClick={() => onToggleStickyModifier(m.bit)}
-                        >
-                          {m.label}
-                        </button>
-                      ))}
-                    </>
-                  )}
-                  {onTapVirtualHidKey && (
-                    <>
-                      {[
-                        { u: 0x29, l: "Esc" },
-                        { u: 0x2b, l: "Tab" },
-                        { u: 0x4c, l: "Del" },
-                        { u: 0x50, l: "←" },
-                        { u: 0x52, l: "↑" },
-                        { u: 0x51, l: "↓" },
-                        { u: 0x4f, l: "→" },
-                      ].map((k) => (
-                        <button
-                          key={k.u}
-                          type="button"
-                          className="kr-btn"
-                          style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
-                          onClick={() => onTapVirtualHidKey(k.u)}
-                        >
-                          {k.l}
-                        </button>
-                      ))}
-                    </>
-                  )}
-                  {onSendKeyCombo && (
-                    <>
-                      <button
-                        type="button"
-                        className="kr-btn"
-                        style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
-                        onClick={() => onSendKeyCombo("alt_tab")}
-                      >
-                        {t("stage.desktopSwitchApp")}
-                      </button>
-                      <button
-                        type="button"
-                        className="kr-btn"
-                        style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
-                        onClick={() => onSendKeyCombo("win_d")}
-                      >
-                        {t("stage.desktopShowDesktop")}
-                      </button>
-                      <button
-                        type="button"
-                        className="kr-btn"
-                        style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
-                        onClick={() => onSendKeyCombo(isMacTarget ? "cmd_space" : "task_manager")}
-                      >
-                        {isMacTarget ? t("stage.desktopSpotlight") : t("stage.desktopTaskMgr")}
-                      </button>
-                      <button
-                        type="button"
-                        className="kr-btn"
-                        style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
-                        onClick={() => onSendKeyCombo("lock_screen")}
-                      >
-                        {t("stage.desktopLockScreen")}
-                      </button>
-                    </>
-                  )}
-                </div>
-              )}
-
-              {(!isDesktopTarget || !toolbarCollapsed) && (
-                <div
-                  className="kr-stage-desktop-toolbar"
-                  style={{
-                    minHeight: 46,
-                    padding: `6px 12px ${keyboardInsetPx > 0 ? keyboardInsetPx + 6 : 8}px`,
-                    borderTop: "1px solid var(--border-subtle)",
-                    background: "var(--bg-chrome)",
-                    display: "flex",
-                    flexWrap: "wrap",
-                    alignItems: "center",
-                    justifyContent: "center",
-                    gap: 6,
-                  }}
-                >
-                  {isDesktopTarget ? (
-                    <>
-                      {onChangeDesktopTouchMode && (
-                        <button
-                          type="button"
-                          className={`kr-btn ${desktopTouchMode === "trackpad" ? "primary" : ""}`}
-                          onClick={() =>
-                            onChangeDesktopTouchMode(
-                              desktopTouchMode === "trackpad" ? "touch" : "trackpad"
-                            )
-                          }
-                        >
-                          {desktopTouchMode === "trackpad"
-                            ? t("stage.touchModeTrackpad")
-                            : t("stage.touchModeDirect")}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        className={`kr-btn ${keybarOpen ? "active" : ""}`}
-                        onClick={() => setKeybarOpen((v) => !v)}
-                      >
-                        {t("stage.keybarBtn")}
-                      </button>
-                      {onDesktopRightClick && (
-                        <button className="kr-btn" onClick={onDesktopRightClick}>
-                          {t("stage.desktopRightClick")}
-                        </button>
-                      )}
-                      {onToggleRelativeMouse && (
-                        <button
-                          className={`kr-btn ${relativeMouseLocked ? "active" : ""}`}
-                          onClick={onToggleRelativeMouse}
-                        >
-                          {relativeMouseLocked
-                            ? t("stage.relativeMouseLocked")
-                            : t("stage.relativeMouseBtn")}
-                        </button>
-                      )}
-                      {onToggleSmartMacWinMap && (
-                        <button
-                          type="button"
-                          className={`kr-btn ${smartMacWinMap ? "active" : ""}`}
-                          onClick={onToggleSmartMacWinMap}
-                        >
-                          {t("stage.smartKeymapBtn")}
-                        </button>
-                      )}
-                    </>
-                  ) : (
-                    <>
-                      <button className="kr-btn" onClick={() => onSendNav("back")}>
-                        {t("stage.navBack")}
-                      </button>
-                      <button className="kr-btn" onClick={() => onSendNav("home")}>
-                        {t("stage.navHome")}
-                      </button>
-                      <button className="kr-btn" onClick={() => onSendNav("recents")}>
-                        {t("stage.navRecents")}
-                      </button>
-                      <button className="kr-btn" onClick={() => onSendNav("vol_up")}>
-                        {t("stage.navVolUp")}
-                      </button>
-                      <button className="kr-btn" onClick={() => onSendNav("vol_down")}>
-                        {t("stage.navVolDown")}
-                      </button>
-                      <button className="kr-btn" onClick={() => onSendNav("rotate")}>
-                        {t("stage.navRotate")}
-                      </button>
-                    </>
-                  )}
-                  {onToggleAutoClipboard && (
-                    <button
-                      className={`kr-btn ${autoClipboard ? "active" : ""}`}
-                      onClick={onToggleAutoClipboard}
+                  {/* KuKu-Remote Frosted-Glass 4-Slot Bar (Bottom in Portrait, Right Rail in Landscape) */}
+                  {!mobileKeyboardOpen && (
+                    <div
+                      className={`kr-kuku-bottom-bar kr-kuku-floating-ctl ${
+                        toolbarAutoHidden ? "auto-hidden" : ""
+                      }`}
                     >
-                      {t("stage.autoClipBtn")}
-                    </button>
-                  )}
-                  <div style={{ display: "flex", alignItems: "center", gap: 4, flex: "1 1 180px", maxWidth: 300 }}>
-                    <input
-                      className="kr-input"
-                      style={{ width: "100%", minWidth: 0, height: 32 }}
-                      value={quickTextInput}
-                      onChange={(e) => setQuickTextInput(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" && quickTextInput) onSendText();
-                      }}
-                      placeholder={t("stage.textInputPlaceholder")}
-                    />
-                    <button className="kr-btn primary" disabled={!quickTextInput} onClick={onSendText}>
-                      {t("stage.sendTextBtn")}
-                    </button>
-                    <button className="kr-btn" onClick={onPushClipboard}>
-                      {t("stage.pushClipBtn")}
-                    </button>
-                    <button className="kr-btn" onClick={onPullClipboard}>
-                      {t("stage.pullClipBtn")}
-                    </button>
-                    {isDesktopTarget && (
+                      {isDesktopTarget ? (
+                        <>
+                          <button
+                            type="button"
+                            className="kr-kuku-bar-btn"
+                            onClick={() => onSendKeyCombo?.("mission_control")}
+                          >
+                            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                              <rect x="3" y="4" width="8" height="7" rx="1.5" />
+                              <rect x="13" y="4" width="8" height="7" rx="1.5" />
+                              <rect x="3" y="13" width="8" height="7" rx="1.5" />
+                              <rect x="13" y="13" width="8" height="7" rx="1.5" />
+                            </svg>
+                            <span>{t("stage.mobileShowWindows")}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="kr-kuku-bar-btn"
+                            onClick={() => onSendKeyCombo?.("show_desktop")}
+                          >
+                            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                              <rect x="3" y="4" width="18" height="14" rx="2" />
+                              <line x1="8" y1="21" x2="16" y2="21" />
+                              <line x1="12" y1="18" x2="12" y2="21" />
+                            </svg>
+                            <span>{t("stage.mobileShowDesktop")}</span>
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="kr-kuku-bar-btn"
+                            onClick={() => onSendNav("back")}
+                          >
+                            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                              <polyline points="15 18 9 12 15 6" />
+                            </svg>
+                            <span>{t("stage.navBack")}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="kr-kuku-bar-btn"
+                            onClick={() => onSendNav("home")}
+                          >
+                            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                              <circle cx="12" cy="12" r="8" />
+                            </svg>
+                            <span>{t("stage.navHome")}</span>
+                          </button>
+                        </>
+                      )}
+
                       <button
                         type="button"
-                        className="kr-btn"
-                        title={t("stage.toolbarCollapse")}
+                        className={`kr-kuku-bar-btn ${mobileKeyboardOpen ? "active" : ""}`}
                         onClick={() => {
-                          setKeybarOpen(false);
-                          setToolbarCollapsed(true);
+                          setMobileActionsOpen(false);
+                          setMobileKeyboardOpen((v) => !v);
                         }}
                       >
-                        ▾
+                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <rect x="2" y="5" width="20" height="14" rx="2" />
+                          <line x1="6" y1="9" x2="6.01" y2="9" />
+                          <line x1="10" y1="9" x2="10.01" y2="9" />
+                          <line x1="14" y1="9" x2="14.01" y2="9" />
+                          <line x1="18" y1="9" x2="18.01" y2="9" />
+                          <line x1="8" y1="15" x2="16" y2="15" />
+                        </svg>
+                        <span>{t("stage.mobileKeyboard")}</span>
                       </button>
-                    )}
-                  </div>
-                </div>
+
+                      <button
+                        type="button"
+                        className={`kr-kuku-bar-btn ${mobileActionsOpen ? "active" : ""}`}
+                        onClick={() => {
+                          setMobileKeyboardOpen(false);
+                          setMobileActionsOpen(true);
+                        }}
+                      >
+                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                          <rect x="3" y="5" width="18" height="5" rx="2.5" />
+                          <circle cx="8" cy="7.5" r="1" fill="currentColor" />
+                          <rect x="3" y="14" width="18" height="5" rx="2.5" />
+                          <circle cx="16" cy="16.5" r="1" fill="currentColor" />
+                        </svg>
+                        <span>{t("stage.mobileActions")}</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Complete KuKu-Remote Frosted Control Center */}
+                  <MobileControlCenter
+                    t={t}
+                    open={mobileActionsOpen}
+                    onClose={() => setMobileActionsOpen(false)}
+                    activeHost={activeHost}
+                    activeTarget={activeTarget}
+                    isDesktopTarget={isDesktopTarget}
+                    isMacTarget={isMacTarget}
+                    switchableTargets={switchableTargets}
+                    onSelectTarget={onSelectTarget}
+                    streamStats={streamStats}
+                    sessionTrafficBytes={sessionTrafficBytes}
+                    liveRttMs={liveRttMs}
+                    udpFastActive={udpFastActive}
+                    activeCodecLabel={activeCodecLabel}
+                    liveSpeedKbps={liveSpeedKbps}
+                    autoEquilibriumTier={autoEquilibriumTier}
+                    pipelineDiag={pipelineDiag}
+                    targetFps={targetFps}
+                    onChangeTargetFps={(fps) => onChangeTargetFps?.(fps)}
+                    qualityPreset={qualityPreset}
+                    customBitrateMbps={customBitrateMbps}
+                    onApplyStreamQuality={(preset, mbps) =>
+                      onApplyStreamQuality?.(preset, mbps) ?? onChangeQualityPreset?.(preset)
+                    }
+                    desktopTouchMode={desktopTouchMode}
+                    onChangeDesktopTouchMode={(m) => onChangeDesktopTouchMode?.(m)}
+                    floatingMouseVisible={floatingMouseVisible}
+                    onToggleFloatingMouse={() => setFloatingMouseVisible((v) => !v)}
+                    pointerSpeed={pointerSpeed}
+                    onChangePointerSpeed={(s) => onChangePointerSpeed?.(s)}
+                    autoHideCursor={autoHideCursor}
+                    onToggleAutoHideCursor={() => onToggleAutoHideCursor?.()}
+                    smartMacWinMap={smartMacWinMap}
+                    onToggleSmartMacWinMap={() => onToggleSmartMacWinMap?.()}
+                    gamepadConnected={gamepadConnected}
+                    viewOnlyMode={viewOnlyMode}
+                    onToggleViewOnlyMode={() => onToggleViewOnlyMode?.()}
+                    landscapeRotated={isLandscapeStage}
+                    onToggleRotateScreen={() => onToggleRotateScreen?.()}
+                    hostMuted={hostMuted}
+                    onToggleHostMuted={() => onToggleHostMuted?.()}
+                    restoreSoundOnExit={restoreSoundOnExit}
+                    onToggleRestoreSoundOnExit={() => onToggleRestoreSoundOnExit?.()}
+                    blackoutEnabled={blackoutEnabled}
+                    onToggleBlackout={() => onToggleBlackout?.()}
+                    lockHostOnExit={lockHostOnExit}
+                    onToggleLockHostOnExit={() => onToggleLockHostOnExit?.()}
+                    autoUnlockEnabled={autoUnlockEnabled}
+                    autoUnlockPassword={autoUnlockPassword}
+                    onChangeAutoUnlock={(en, pwd) => onChangeAutoUnlock?.(en, pwd)}
+                    onTriggerAutoUnlockNow={() => onTriggerAutoUnlockNow?.()}
+                    micEnabled={micEnabled}
+                    onToggleMic={() => setMicEnabled((v) => !v)}
+                    showMicInQuickBar={showMicInQuickBar}
+                    onToggleShowMicInQuickBar={() => setShowMicInQuickBar((v) => !v)}
+                    autoHideToolbar={autoHideToolbar}
+                    onToggleAutoHideToolbar={() => setAutoHideToolbar((v) => !v)}
+                    showHudStats={showHudStats}
+                    onToggleShowHudStats={handleToggleShowHudStats}
+                    edgeShortcutsVisible={edgeShortcutsVisible}
+                    onToggleEdgeShortcuts={() => setEdgeShortcutsVisible((v) => !v)}
+                    forceSafeRelay={forceSafeRelay}
+                    onToggleForceSafeRelay={() => onToggleForceSafeRelay?.()}
+                    presets={presets}
+                    activeKeymap={activeKeymap}
+                    onToggleKeymapMaster={() => onToggleKeymapMaster?.()}
+                    onSelectPreset={(p) => onSelectPreset?.(p)}
+                    autoClipboard={autoClipboard}
+                    onToggleAutoClipboard={onToggleAutoClipboard}
+                    onPushClipboard={onPushClipboard}
+                    onPullClipboard={onPullClipboard}
+                    onSendKeyCombo={onSendKeyCombo}
+                    onSendNav={onSendNav}
+                    onResetViewport={onResetViewport}
+                    onToggleFullscreen={toggleFullscreen}
+                    onEnterMiniWindow={() => onEnterMiniWindow?.()}
+                    onOpenFileTransfer={() => onOpenFileTransfer?.()}
+                    onOpenGestureGuide={() => setGestureGuideOpen(true)}
+                    onExitKeepBackground={onBackToDevices}
+                    onDisconnectSession={() => onDisconnectSession?.()}
+                  />
+
+                  {/* 3-Step Interactive Control Guide */}
+                  <MobileGestureGuide
+                    t={t}
+                    open={gestureGuideOpen}
+                    onClose={() => setGestureGuideOpen(false)}
+                  />
+                </>
               )}
             </>
           );

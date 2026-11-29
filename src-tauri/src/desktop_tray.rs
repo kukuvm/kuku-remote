@@ -7,12 +7,18 @@
 //!    (`host-guard-banner`) whenever ≥1 remote controller is connected, showing live controller
 //!    identity, elapsed time, real-time behavior, and a 1-click Disconnect button.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tauri::AppHandle;
 #[cfg(not(mobile))]
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
+#[cfg(not(mobile))]
+static WAS_GUARD_VISIBLE: AtomicBool = AtomicBool::new(false);
+#[cfg(not(mobile))]
+static GUARD_SPAWNING: AtomicBool = AtomicBool::new(false);
+#[cfg(not(mobile))]
+static LAST_GUARD_WORK_HASH: AtomicU64 = AtomicU64::new(0);
 
 pub const MAIN_TRAY_ID: &str = "kuku-main-tray";
 pub const HOST_GUARD_WINDOW_LABEL: &str = "host-guard-banner";
@@ -162,7 +168,10 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                     show_main_window(app_handle, None);
                 }
                 "tray_settings" => {
-                    show_main_window(app_handle, Some("settings"));
+                    let h = app_handle.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = crate::spawn_settings_window(&h, "设置与安全");
+                    });
                 }
                 "tray_disconnect" => {
                     if let Some(st) = app_handle.try_state::<crate::RemoteAppState>() {
@@ -191,7 +200,10 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                     }
                     refresh_desktop_tray_and_guard(app_handle);
                     if need_open_settings {
-                        show_main_window(app_handle, Some("settings"));
+                        let h = app_handle.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = crate::spawn_settings_window(&h, "设置与安全");
+                        });
                     }
                 }
                 "tray_autostart" => {
@@ -252,63 +264,188 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 }
             }
 
-            let active_count = app_clone
+            let (listening, active_count) = app_clone
                 .try_state::<crate::RemoteAppState>()
                 .map(|st| {
                     #[cfg(feature = "role-agent")]
                     {
-                        st.agent_backend.active_controller_count()
+                        (
+                            !st.agent_backend.is_shield_paused()
+                                && st.agent_backend.krp_port() > 0,
+                            st.agent_backend.active_controller_count(),
+                        )
                     }
                     #[cfg(not(feature = "role-agent"))]
                     {
                         let _ = st;
-                        0usize
+                        (false, 0usize)
                     }
                 })
-                .unwrap_or(0);
+                .unwrap_or((false, 0));
 
+            crate::desktop_host::sync_host_power_keepawake(listening, active_count);
             let _ = app_clone.emit("agent-host-guard-updated", ());
 
             if active_count > 0 {
+                let cur_work_hash = current_primary_work_hash(&app_clone);
+                let session_just_started = !WAS_GUARD_VISIBLE.swap(true, Ordering::SeqCst);
+                let display_changed =
+                    LAST_GUARD_WORK_HASH.swap(cur_work_hash, Ordering::SeqCst) != cur_work_hash;
+
                 if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
+                    if session_just_started || display_changed {
+                        anchor_guard_window_top_right(&app_clone, &win, 448.0);
+                    }
                     let _ = win.set_always_on_top(true);
                     let _ = win.show();
-                } else {
-                    let monitors = crate::desktop_host::list_monitors();
-                    let primary = monitors
-                        .iter()
-                        .find(|m| m.is_primary)
-                        .or_else(|| monitors.first());
-                    let (pos_x, pos_y) = match primary {
-                        Some(m) => (
-                            f64::from(m.origin_x) + (f64::from(m.width) - 468.0).max(20.0),
-                            f64::from(m.origin_y) + 38.0,
-                        ),
-                        None => (820.0, 38.0),
-                    };
-                    if let Ok(win) = WebviewWindowBuilder::new(
-                        &app_clone,
-                        HOST_GUARD_WINDOW_LABEL,
-                        WebviewUrl::App("index.html?view=host-guard".into()),
-                    )
-                    .title("KuKu 远程安全提示")
-                    .inner_size(448.0, 56.0)
-                    .position(pos_x, pos_y)
-                    .decorations(false)
-                    .transparent(true)
-                    .always_on_top(true)
-                    .resizable(false)
-                    .skip_taskbar(true)
-                    .focused(false)
-                    .visible_on_all_workspaces(true)
-                    .build()
-                    {
-                        let _ = win.set_always_on_top(true);
-                        let _ = win.show();
-                    }
+                } else if !GUARD_SPAWNING.swap(true, Ordering::SeqCst) {
+                    // CRITICAL: Never call `WebviewWindowBuilder::build()` synchronously on the
+                    // Windows STA main thread — Tauri's `create_webview` sends to the main event
+                    // loop and blocks on `rx.recv()`, which deadlocks WebView2 on Windows!
+                    let spawn_app = app_clone.clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(existing) = spawn_app.get_webview_window(HOST_GUARD_WINDOW_LABEL)
+                        {
+                            GUARD_SPAWNING.store(false, Ordering::SeqCst);
+                            anchor_guard_window_top_right(&spawn_app, &existing, 448.0);
+                            let _ = existing.set_always_on_top(true);
+                            let _ = existing.show();
+                            return;
+                        }
+                        let built = WebviewWindowBuilder::new(
+                            &spawn_app,
+                            HOST_GUARD_WINDOW_LABEL,
+                            WebviewUrl::App("index.html?view=host-guard".into()),
+                        )
+                        .title("KuKu 远程安全提示")
+                        .inner_size(448.0, 56.0)
+                        .decorations(false)
+                        .shadow(false)
+                        .transparent(cfg!(target_os = "macos"))
+                        .background_color(tauri::window::Color(0, 0, 0, 0))
+                        .always_on_top(true)
+                        .resizable(false)
+                        .skip_taskbar(true)
+                        .focused(false)
+                        .visible_on_all_workspaces(true)
+                        .build();
+                        GUARD_SPAWNING.store(false, Ordering::SeqCst);
+                        if let Ok(win) = built {
+                            anchor_guard_window_top_right(&spawn_app, &win, 448.0);
+                            let _ = win.set_always_on_top(true);
+                            let _ = win.show();
+                        }
+                    });
                 }
-            } else if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
-                let _ = win.hide();
+            } else {
+                WAS_GUARD_VISIBLE.store(false, Ordering::SeqCst);
+                if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
+                    let _ = win.hide();
+                }
+            }
+        });
+    }
+}
+
+#[cfg(not(mobile))]
+fn resolve_target_monitor(app: &AppHandle) -> Option<tauri::Monitor> {
+    app.primary_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| app.available_monitors().ok().and_then(|v| v.into_iter().next()))
+}
+
+#[cfg(not(mobile))]
+fn current_primary_work_hash(app: &AppHandle) -> u64 {
+    let Some(m) = resolve_target_monitor(app) else {
+        return 0;
+    };
+    let w = m.work_area();
+    ((w.size.width as u64) << 32)
+        ^ ((w.size.height as u64) << 16)
+        ^ ((w.position.x as i64 as u64) & 0xFFFF)
+}
+
+#[cfg(not(mobile))]
+pub fn anchor_guard_window_top_right(
+    app: &AppHandle,
+    win: &tauri::WebviewWindow,
+    fallback_logical_w: f64,
+) {
+    let Some(m) = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| resolve_target_monitor(app))
+    else {
+        return;
+    };
+    let work = m.work_area();
+    let scale = m.scale_factor();
+    let win_w = win
+        .outer_size()
+        .ok()
+        .filter(|s| s.width >= 80)
+        .map(|s| s.width as i32)
+        .unwrap_or_else(|| (fallback_logical_w * scale).round() as i32);
+    let margin_right = (16.0 * scale).round() as i32;
+    let margin_top = (8.0 * scale).round() as i32;
+    let target_x = (work.position.x + (work.size.width as i32) - win_w - margin_right)
+        .max(work.position.x + 8);
+    let target_y = work.position.y + margin_top;
+    let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+        target_x, target_y,
+    )));
+}
+
+pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
+    #[cfg(mobile)]
+    {
+        let _ = (app, collapsed);
+    }
+    #[cfg(not(mobile))]
+    {
+        let app_clone = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) else {
+                return;
+            };
+            let (next_w, next_h) = if collapsed {
+                (164.0, 42.0)
+            } else {
+                (448.0, 56.0)
+            };
+            let monitor = win
+                .current_monitor()
+                .ok()
+                .flatten()
+                .or_else(|| resolve_target_monitor(&app_clone));
+            let scale = monitor.as_ref().map_or(1.0, |m| m.scale_factor());
+            let prev_right_edge = win
+                .outer_position()
+                .ok()
+                .zip(win.outer_size().ok())
+                .map(|(pos, sz)| (pos.x + (sz.width as i32), pos.y));
+
+            let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                next_w, next_h,
+            )));
+
+            let next_phys_w = (next_w * scale).round() as i32;
+            if let Some((right_x, cur_y)) = prev_right_edge {
+                let mut next_x = right_x - next_phys_w;
+                if let Some(m) = monitor {
+                    let work = m.work_area();
+                    let min_x = work.position.x + 8;
+                    let max_x =
+                        (work.position.x + (work.size.width as i32) - next_phys_w - 8).max(min_x);
+                    next_x = next_x.clamp(min_x, max_x);
+                }
+                let _ = win.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(next_x, cur_y),
+                ));
+            } else {
+                anchor_guard_window_top_right(&app_clone, &win, next_w);
             }
         });
     }

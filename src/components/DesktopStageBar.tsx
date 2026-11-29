@@ -1,0 +1,1498 @@
+import { useEffect, useRef, useState } from "react";
+import type {
+  AccountSessionView,
+  BuiltinKeymapSummary,
+  ConnectedHostView,
+  KeymapProfile,
+  PipelineDiagnostics,
+  RemoteTargetSummary,
+  StreamQualityPreset,
+} from "../types/remote";
+import type { ViewportTransform } from "../utils/kukuDesktopInput";
+
+export interface DesktopStageBarProps {
+  t: (key: string, params?: Record<string, string | number>) => string;
+  account: AccountSessionView | null;
+  singleWindowMode: boolean;
+  isFullscreen: boolean;
+  onToggleFullscreen: () => void;
+  activeHost: ConnectedHostView | null;
+  activeTarget: RemoteTargetSummary | null;
+  isDesktopTarget: boolean;
+  isMacTarget: boolean;
+  isTargetRunning: boolean;
+  wallEntries: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }>;
+  switchableTargets: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }>;
+  onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onCloseTab: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onBackToDevices: () => void;
+  streamStats: { fps: number; w: number; h: number };
+  hasFirstFrame: boolean;
+  streamStale: boolean;
+  sessionTrafficBytes: number;
+  liveRttMs: number;
+  udpFastActive: boolean;
+  activeCodecLabel: string;
+  liveSpeedKbps: number;
+  autoEquilibriumTier: number;
+  pipelineDiag?: PipelineDiagnostics;
+  showHudStats: boolean;
+  onToggleShowHudStats: () => void;
+  qualityPreset: StreamQualityPreset;
+  targetFps: number;
+  customBitrateMbps: number | null;
+  onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
+  onChangeTargetFps?: (fps: number) => void;
+  onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
+  relativeMouseLocked: boolean;
+  onToggleRelativeMouse?: () => void;
+  viewOnlyMode: boolean;
+  onToggleViewOnlyMode?: () => void;
+  smartMacWinMap: boolean;
+  onToggleSmartMacWinMap?: () => void;
+  cssRotated90: boolean;
+  onToggleRotateScreen?: () => void;
+  viewport: ViewportTransform;
+  onResetViewport?: () => void;
+  gamepadConnected: boolean;
+  activeKeymap: KeymapProfile | null;
+  presets: BuiltinKeymapSummary[];
+  onToggleKeymapMaster?: () => void;
+  stickyModifiers: number;
+  onToggleStickyModifier?: (bit: number) => void;
+  onTapVirtualHidKey?: (usage: number) => void;
+  onSendKeyCombo?: (combo: string) => void;
+  onSendNav: (
+    nav: "back" | "home" | "recents" | "vol_up" | "vol_down" | "rotate" | "wake" | "lock"
+  ) => void;
+  onStopTarget?: (hostId: string, targetId: string) => void;
+  quickTextInput: string;
+  setQuickTextInput: (v: string) => void;
+  onSendText: () => void;
+  autoClipboard: boolean;
+  onToggleAutoClipboard?: () => void;
+  onPushClipboard: () => void;
+  onPullClipboard: () => void;
+  onOpenFileTransfer?: () => void;
+  hostMuted: boolean;
+  onToggleHostMuted?: () => void;
+  blackoutEnabled: boolean;
+  onToggleBlackout?: () => void;
+  lockHostOnExit: boolean;
+  onToggleLockHostOnExit?: () => void;
+  onDisconnectSession?: () => void;
+}
+
+function formatHms(totalSeconds: number): string {
+  const s = Math.max(0, Math.floor(totalSeconds));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+function formatBytesCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
+  if (bytes >= 1024 * 1024 * 1024) {
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+}
+
+function formatTabTitle(
+  t: (key: string, params?: Record<string, string | number>) => string,
+  host: ConnectedHostView,
+  target: RemoteTargetSummary
+): string {
+  const displayMatch = /^display-(\d+)$/i.exec(target.id.trim());
+  if (displayMatch) {
+    const idx = Number(displayMatch[1]) + 1;
+    return t("stage.proDisplayTabLabel", { index: idx, host: host.host_name });
+  }
+  const nameDisplayMatch = /display\s*(\d+)/i.exec(target.name);
+  if (nameDisplayMatch) {
+    return t("stage.proDisplayTabLabel", {
+      index: Number(nameDisplayMatch[1]),
+      host: host.host_name,
+    });
+  }
+  if (target.name.trim() === host.host_name.trim()) {
+    return host.host_name;
+  }
+  return t("stage.proTargetTabLabel", {
+    target: target.name,
+    host: host.host_name,
+  });
+}
+
+export function DesktopStageBar(props: DesktopStageBarProps) {
+  const {
+    t,
+    account,
+    singleWindowMode,
+    isFullscreen,
+    onToggleFullscreen,
+    activeHost,
+    activeTarget,
+    isDesktopTarget,
+    isMacTarget,
+    isTargetRunning,
+    wallEntries,
+    switchableTargets,
+    onSelectTarget,
+    onCloseTab,
+    onBackToDevices,
+    streamStats,
+    hasFirstFrame,
+    streamStale,
+    sessionTrafficBytes,
+    liveRttMs,
+    udpFastActive,
+    activeCodecLabel,
+    liveSpeedKbps,
+    autoEquilibriumTier,
+    pipelineDiag,
+    showHudStats,
+    onToggleShowHudStats,
+    qualityPreset,
+    targetFps,
+    customBitrateMbps,
+    onChangeQualityPreset,
+    onChangeTargetFps,
+    onApplyStreamQuality,
+    relativeMouseLocked,
+    onToggleRelativeMouse,
+    viewOnlyMode,
+    onToggleViewOnlyMode,
+    smartMacWinMap,
+    onToggleSmartMacWinMap,
+    cssRotated90,
+    onToggleRotateScreen,
+    viewport,
+    onResetViewport,
+    gamepadConnected,
+    activeKeymap,
+    onToggleKeymapMaster,
+    stickyModifiers,
+    onToggleStickyModifier,
+    onTapVirtualHidKey,
+    onSendKeyCombo,
+    onSendNav,
+    onStopTarget,
+    quickTextInput,
+    setQuickTextInput,
+    onSendText,
+    autoClipboard,
+    onToggleAutoClipboard,
+    onPushClipboard,
+    onPullClipboard,
+    onOpenFileTransfer,
+    hostMuted,
+    onToggleHostMuted,
+    blackoutEnabled,
+    onToggleBlackout,
+    lockHostOnExit,
+    onToggleLockHostOnExit,
+    onDisconnectSession,
+  } = props;
+
+  const [openMenu, setOpenMenu] = useState<"none" | "switcher" | "signal" | "control">("none");
+  const [virtualKeysOpen, setVirtualKeysOpen] = useState(false);
+  const [hoverTopFullscreen, setHoverTopFullscreen] = useState(false);
+  const [elapsedSecs, setElapsedSecs] = useState(0);
+  const [rttHistory, setRttHistory] = useState<{ sum: number; count: number; max: number }>({
+    sum: 0,
+    count: 0,
+    max: 0,
+  });
+  const [copiedTelem, setCopiedTelem] = useState(false);
+  const [viewBarHidden, setViewBarHidden] = useState(false);
+  const [floatingBallEnabled, setFloatingBallEnabled] = useState(false);
+  const [floatingBallExpanded, setFloatingBallExpanded] = useState(false);
+  const [fbPos, setFbPos] = useState<{ right: number; top: number }>({ right: 18, top: 88 });
+  const fbDragRef = useRef<{
+    active: boolean;
+    moved: boolean;
+    startX: number;
+    startY: number;
+    startRight: number;
+    startTop: number;
+  }>({ active: false, moved: false, startX: 0, startY: 0, startRight: 18, startTop: 88 });
+  const sessionStartRef = useRef<number>(Date.now());
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  const isMacClient =
+    typeof navigator !== "undefined" && /macintosh|mac os x/i.test(navigator.userAgent);
+  const macTrafficLightInset = singleWindowMode && isMacClient && !isFullscreen ? 76 : 10;
+
+  const activeSessionKey =
+    activeHost && activeTarget && activeHost.connected
+      ? `${activeHost.host_id}::${activeTarget.id}`
+      : "";
+
+  useEffect(() => {
+    if (!activeSessionKey) {
+      setElapsedSecs(0);
+      setRttHistory({ sum: 0, count: 0, max: 0 });
+      return;
+    }
+    sessionStartRef.current = Date.now();
+    setElapsedSecs(0);
+    setRttHistory({ sum: 0, count: 0, max: 0 });
+    const id = window.setInterval(() => {
+      setElapsedSecs(Math.floor((Date.now() - sessionStartRef.current) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [activeSessionKey]);
+
+  useEffect(() => {
+    const r = liveRttMs > 0 ? Math.round(liveRttMs) : activeHost?.rtt_ms || 0;
+    if (r <= 0 || !activeHost?.connected) return;
+    setRttHistory((prev) => ({
+      sum: prev.sum + r,
+      count: prev.count + 1,
+      max: Math.max(prev.max, r),
+    }));
+  }, [liveRttMs, activeHost?.rtt_ms, activeHost?.connected]);
+
+  useEffect(() => {
+    if (!viewOnlyMode) {
+      setViewBarHidden(false);
+    }
+  }, [viewOnlyMode]);
+
+  useEffect(() => {
+    if (openMenu === "none") return;
+    const onPointerDown = (ev: PointerEvent) => {
+      const target = ev.target as Node | null;
+      if (rootRef.current && target && !rootRef.current.contains(target)) {
+        setOpenMenu("none");
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape" && !relativeMouseLocked) {
+        setOpenMenu("none");
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenu, relativeMouseLocked]);
+
+  const tabs: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }> = (() => {
+    if (wallEntries.length > 0) return wallEntries;
+    if (activeHost && activeTarget) return [{ host: activeHost, target: activeTarget }];
+    return [];
+  })();
+
+  const controllerLabel = account?.signed_in
+    ? account.display_name || account.email?.split("@")[0] || "KuKu"
+    : "KuKu";
+
+  const effRtt = liveRttMs > 0 ? Math.round(liveRttMs) : activeHost?.rtt_ms || 0;
+  const avgRtt = rttHistory.count > 0 ? Math.round(rttHistory.sum / rttHistory.count) : effRtt;
+  const maxRtt = Math.max(effRtt, rttHistory.max);
+  const isNetworkLagging = Boolean(
+    activeHost?.connected &&
+      hasFirstFrame &&
+      (streamStale ||
+        effRtt > 120 ||
+        autoEquilibriumTier >= 3 ||
+        pipelineDiag?.sessionState === "degraded")
+  );
+  // KuKu Pro 3-tier network state (`color-connect-state-high/mid/low`: <50ms #33DD36, 50-120ms #D1D100, >120ms #E63E2A)
+  const signalBars: 1 | 2 | 3 =
+    !activeHost?.connected || streamStale || effRtt > 120 || autoEquilibriumTier >= 4
+      ? 1
+      : isNetworkLagging || effRtt >= 50 || autoEquilibriumTier >= 2
+      ? 2
+      : 3;
+  const signalColor =
+    signalBars === 1 ? "#E63E2A" : signalBars === 2 ? "#D97706" : "#33DD36";
+
+  const liveSpeedText =
+    liveSpeedKbps <= 1
+      ? t("stage.idleZeroSpeed")
+      : liveSpeedKbps >= 1024
+      ? `${(liveSpeedKbps / 1000).toFixed(1)} Mbps`
+      : `${Math.max(1, Math.round(liveSpeedKbps / 8))} KB/s`;
+
+  const barVisibleInFullscreen = !isFullscreen || hoverTopFullscreen || openMenu !== "none";
+
+  const applyPreset = (preset: StreamQualityPreset) => {
+    if (onApplyStreamQuality) {
+      onApplyStreamQuality(preset, customBitrateMbps);
+    } else {
+      onChangeQualityPreset?.(preset);
+    }
+  };
+
+  return (
+    <>
+      {isFullscreen && !barVisibleInFullscreen && (
+        <div
+          onMouseEnter={() => setHoverTopFullscreen(true)}
+          style={{
+            position: "fixed",
+            top: 0,
+            left: 0,
+            right: 0,
+            height: 7,
+            zIndex: 74,
+            background: "transparent",
+          }}
+        />
+      )}
+
+      <div
+        ref={rootRef}
+        className={`kr-pro-stage-bar-wrap${isFullscreen ? " is-fullscreen" : ""}${
+          barVisibleInFullscreen ? " is-visible" : ""
+        }`}
+        onMouseEnter={() => {
+          if (isFullscreen) setHoverTopFullscreen(true);
+        }}
+        onMouseLeave={() => {
+          if (isFullscreen && openMenu === "none") {
+            setHoverTopFullscreen(false);
+          }
+        }}
+      >
+        <header
+          className="kr-pro-topbar"
+          style={{ paddingLeft: macTrafficLightInset }}
+          data-tauri-drag-region
+        >
+          {/* Left: Controller / Back badge + Browser-style Display Tabs + `+` + Signal & Timer */}
+          <div className="kr-pro-topbar-left">
+            <button
+              type="button"
+              className="kr-pro-user-chip"
+              title={t("stage.proBackToDevicesTitle")}
+              onClick={onBackToDevices}
+            >
+              {!singleWindowMode && (
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <polyline points="15 18 9 12 15 6" />
+                </svg>
+              )}
+              <span className="kr-pro-user-chip-text">{controllerLabel}</span>
+              <span className="kr-pro-brand-dot" aria-hidden="true">
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor">
+                  <path d="M13 2L4 14h6l-1 8 9-12h-6l1-8z" />
+                </svg>
+              </span>
+            </button>
+
+            {/* Browser-style Tabs */}
+            <div className="kr-pro-tabs-track" role="tablist">
+              {tabs.map(({ host, target }) => {
+                const isSelected =
+                  activeHost?.host_id === host.host_id && activeTarget?.id === target.id;
+                const tabDesktop = Boolean(
+                  target.capabilities.desktop ||
+                    target.capabilities.node_kind === "windows_desktop" ||
+                    target.capabilities.node_kind === "mac_os_desktop" ||
+                    target.capabilities.node_kind === "linux_desktop"
+                );
+                return (
+                  <div
+                    key={`${host.host_id}:${target.id}`}
+                    role="tab"
+                    aria-selected={isSelected}
+                    className={`kr-pro-tab${isSelected ? " active" : ""}`}
+                  >
+                    <button
+                      type="button"
+                      className="kr-pro-tab-main"
+                      onClick={() => onSelectTarget(host, target)}
+                    >
+                      {tabDesktop ? (
+                        <svg
+                          width="13"
+                          height="13"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          style={{ flexShrink: 0, opacity: 0.78 }}
+                        >
+                          <rect x="2.5" y="4" width="19" height="13" rx="2" />
+                          <line x1="8" y1="20" x2="16" y2="20" />
+                          <line x1="12" y1="17" x2="12" y2="20" />
+                        </svg>
+                      ) : (
+                        <svg
+                          width="13"
+                          height="13"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="1.8"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          style={{ flexShrink: 0, opacity: 0.78 }}
+                        >
+                          <rect x="6" y="2.5" width="12" height="19" rx="2.2" />
+                          <line x1="10" y1="18.5" x2="14" y2="18.5" />
+                        </svg>
+                      )}
+                      <span className="kr-pro-tab-title">
+                        {formatTabTitle(t, host, target)}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="kr-pro-tab-close"
+                      title={t("stage.proCloseTabTitle")}
+                      aria-label={t("stage.proCloseTabTitle")}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onCloseTab(host, target);
+                      }}
+                    >
+                      <svg
+                        width="11"
+                        height="11"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.2"
+                        strokeLinecap="round"
+                      >
+                        <line x1="6" y1="6" x2="18" y2="18" />
+                        <line x1="18" y1="6" x2="6" y2="18" />
+                      </svg>
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* `+` Switch Display / Device Button */}
+            <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+              <button
+                type="button"
+                className={`kr-pro-icon-btn${openMenu === "switcher" ? " active" : ""}`}
+                title={t("stage.proSwitchTargetTitle")}
+                aria-label={t("stage.proSwitchTargetTitle")}
+                onClick={() =>
+                  setOpenMenu((prev) => (prev === "switcher" ? "none" : "switcher"))
+                }
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                >
+                  <line x1="12" y1="5" x2="12" y2="19" />
+                  <line x1="5" y1="12" x2="19" y2="12" />
+                </svg>
+              </button>
+
+              {openMenu === "switcher" && (
+                <div className="kr-pro-popover" style={{ left: 0, top: 34, minWidth: 236 }}>
+                  <div className="kr-pro-popover-section-title">
+                    {t("stage.proSwitchTargetTitle")}
+                  </div>
+                  <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                    {switchableTargets.map(({ host, target }) => {
+                      const active =
+                        activeHost?.host_id === host.host_id && activeTarget?.id === target.id;
+                      return (
+                        <button
+                          key={`${host.host_id}:${target.id}`}
+                          type="button"
+                          className={`kr-pro-menu-item${active ? " active" : ""}`}
+                          onClick={() => {
+                            onSelectTarget(host, target);
+                            setOpenMenu("none");
+                          }}
+                        >
+                          <span
+                            style={{
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            }}
+                          >
+                            {formatTabTitle(t, host, target)}
+                          </span>
+                          <span style={{ fontSize: 11, opacity: 0.72, flexShrink: 0 }}>
+                            {active
+                              ? "✓"
+                              : `${target.resolution[0]}×${target.resolution[1]}`}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    <div className="kr-pro-divider" />
+                    <button
+                      type="button"
+                      className="kr-pro-menu-item"
+                      onClick={() => {
+                        setOpenMenu("none");
+                        onBackToDevices();
+                      }}
+                    >
+                      <span>{t("stage.proOpenDeviceManager")}</span>
+                      <span style={{ opacity: 0.6 }}>↗</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Live Signal Bars + Elapsed Timer (`▂▄▆ 00:01:40`) */}
+            {activeHost && activeTarget && (
+              <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
+                <button
+                  type="button"
+                  className={`kr-pro-signal-btn${openMenu === "signal" ? " active" : ""}`}
+                  title={t("kuku.signalPopupTitle")}
+                  onClick={() =>
+                    setOpenMenu((prev) => (prev === "signal" ? "none" : "signal"))
+                  }
+                >
+                  <svg width="13" height="12" viewBox="0 0 15 13" aria-hidden="true">
+                    <rect
+                      x="1"
+                      y="8"
+                      width="2.8"
+                      height="4"
+                      rx="0.9"
+                      fill={signalColor}
+                    />
+                    <rect
+                      x="5.8"
+                      y="4.8"
+                      width="2.8"
+                      height="7.2"
+                      rx="0.9"
+                      fill={signalBars >= 2 ? signalColor : "rgba(148,163,184,0.38)"}
+                    />
+                    <rect
+                      x="10.6"
+                      y="1.5"
+                      width="2.8"
+                      height="10.5"
+                      rx="0.9"
+                      fill={signalBars >= 3 ? signalColor : "rgba(148,163,184,0.38)"}
+                    />
+                  </svg>
+                  <span className="kr-pro-timer-text">{formatHms(elapsedSecs)}</span>
+                  {showHudStats && hasFirstFrame && activeHost.connected && (
+                    <span className="kr-pro-hud-inline">
+                      · {streamStats.fps > 0 ? `${streamStats.fps} FPS` : "LIVE"}
+                      {effRtt > 0 ? ` · ${effRtt}ms` : ""}
+                      {liveSpeedKbps > 1 ? ` · ${liveSpeedText}` : ""}
+                    </span>
+                  )}
+                </button>
+
+                {openMenu === "signal" && (
+                  <div className="kr-pro-popover" style={{ left: 0, top: 34, width: 320 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        marginBottom: 8,
+                      }}
+                    >
+                      <span style={{ fontSize: 13, fontWeight: 700, color: "var(--text-strong)" }}>
+                        {t("proHome.telemTitle")}
+                      </span>
+                      <span
+                        style={{
+                          fontSize: 11,
+                          fontWeight: 600,
+                          color: signalColor,
+                          padding: "2px 8px",
+                          borderRadius: 999,
+                          background: "var(--bg-subbox)",
+                        }}
+                      >
+                        {udpFastActive
+                          ? t("stage.udpFastBadge")
+                          : activeHost.transport_kind === "direct_p2p"
+                          ? t("stage.transportDirect")
+                          : t("stage.transportRelay")}
+                      </span>
+                    </div>
+
+                    <div className="kr-pro-state-table">
+                      <div className="kr-pro-state-row">
+                        <span>{t("proHome.telemLatency")}</span>
+                        <strong style={{ color: signalColor }}>
+                          {t("proHome.telemLatencyDetail", {
+                            cur: effRtt || 1,
+                            avg: avgRtt || 1,
+                            max: maxRtt || 1,
+                          })}
+                        </strong>
+                      </div>
+                      <div className="kr-pro-state-row">
+                        <span>{t("proHome.telemFps")}</span>
+                        <strong>
+                          {streamStats.fps > 0 ? `${streamStats.fps} fps` : `${targetFps} fps`}
+                        </strong>
+                      </div>
+                      {pipelineDiag && (
+                        <div className="kr-pro-state-row">
+                          <span>{t("proHome.telemFrameLatency")}</span>
+                          <strong>
+                            {pipelineDiag.captureMs.toFixed(1)}/{pipelineDiag.encodeMs.toFixed(1)}/
+                            {pipelineDiag.pacerMs.toFixed(1)}/{pipelineDiag.decodeMs.toFixed(1)} ms
+                          </strong>
+                        </div>
+                      )}
+                      <div className="kr-pro-state-row">
+                        <span>{t("proHome.telemBandwidth")}</span>
+                        <strong>
+                          {liveSpeedText} ({formatBytesCompact(sessionTrafficBytes)})
+                        </strong>
+                      </div>
+                      <div className="kr-pro-state-row">
+                        <span>{t("stage.proResolutionLabel")}</span>
+                        <strong>
+                          {streamStats.w || activeTarget.resolution[0]}×
+                          {streamStats.h || activeTarget.resolution[1]} ({qualityPreset.toUpperCase()})
+                        </strong>
+                      </div>
+                      <div className="kr-pro-state-row">
+                        <span>{t("proHome.telemCodec")}</span>
+                        <strong>{activeCodecLabel}</strong>
+                      </div>
+                      <div className="kr-pro-state-row">
+                        <span>{t("proHome.telemEncryption")}</span>
+                        <strong>{t("proHome.telemEncryptionVal")}</strong>
+                      </div>
+                      <div className="kr-pro-state-row">
+                        <span>{t("proHome.telemConnType")}</span>
+                        <strong>
+                          {udpFastActive
+                            ? t("kuku.signalDualChannelUdp")
+                            : activeHost.transport_kind === "direct_p2p"
+                            ? t("stage.transportDirect")
+                            : t("kuku.signalDualChannelRelay")}
+                        </strong>
+                      </div>
+                      <div className="kr-pro-state-row">
+                        <span>{t("proHome.telemPeerAddr")}</span>
+                        <strong>{activeHost.addr}</strong>
+                      </div>
+                      <div className="kr-pro-state-row">
+                        <span>{t("proHome.telemConnTime")}</span>
+                        <strong>{formatHms(elapsedSecs)}</strong>
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ width: "100%", height: 30, fontSize: 12, marginTop: 10 }}
+                      onClick={() => {
+                        const report = [
+                          `${t("proHome.telemTitle")} — ${activeHost.host_name}`,
+                          `${t("proHome.telemLatency")}: ${effRtt}ms (avg ${avgRtt}ms / max ${maxRtt}ms)`,
+                          `${t("proHome.telemFps")}: ${streamStats.fps || targetFps} fps`,
+                          `${t("proHome.telemBandwidth")}: ${liveSpeedText} (${formatBytesCompact(sessionTrafficBytes)})`,
+                          `${t("stage.proResolutionLabel")}: ${streamStats.w || activeTarget.resolution[0]}x${streamStats.h || activeTarget.resolution[1]}`,
+                          `${t("proHome.telemCodec")}: ${activeCodecLabel}`,
+                          `${t("proHome.telemEncryption")}: ${t("proHome.telemEncryptionVal")}`,
+                          `${t("proHome.telemPeerAddr")}: ${activeHost.addr}`,
+                          `${t("proHome.telemConnTime")}: ${formatHms(elapsedSecs)}`,
+                        ].join("\n");
+                        void navigator.clipboard?.writeText(report).catch(() => {});
+                        setCopiedTelem(true);
+                        window.setTimeout(() => setCopiedTelem(false), 1800);
+                      }}
+                    >
+                      {copiedTelem ? t("proHome.telemCopiedToast") : t("proHome.telemCopyAll")}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Native Window Drag Spacer */}
+          <div className="kr-pro-drag-spacer" data-tauri-drag-region />
+
+          {/* Right: Contextual Status Pills + Fullscreen + `[ 控制中心 ]` */}
+          {activeHost && activeTarget && (
+            <div className="kr-pro-topbar-right">
+              {relativeMouseLocked && (
+                <button
+                  type="button"
+                  className="kr-pro-badge-pill accent"
+                  onClick={onToggleRelativeMouse}
+                >
+                  {t("stage.proEscUnlockHint")}
+                </button>
+              )}
+
+              {viewOnlyMode && (
+                <button
+                  type="button"
+                  className="kr-pro-badge-pill"
+                  onClick={onToggleViewOnlyMode}
+                >
+                  {t("stage.proViewOnly")}
+                </button>
+              )}
+
+              {viewport.zoom > 1.01 && onResetViewport && (
+                <button
+                  type="button"
+                  className="kr-pro-badge-pill"
+                  title={t("stage.zoomResetTitle")}
+                  onClick={onResetViewport}
+                >
+                  {Math.round(viewport.zoom * 100)}% ↺
+                </button>
+              )}
+
+              {gamepadConnected && (
+                <span className="kr-pro-badge-pill online" title={t("stage.gamepadActiveBadge")}>
+                  <svg
+                    width="13"
+                    height="13"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="1.9"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <rect x="2" y="6" width="20" height="12" rx="6" />
+                    <line x1="6" y1="12" x2="10" y2="12" />
+                    <line x1="8" y1="10" x2="8" y2="14" />
+                    <circle cx="15.5" cy="10.5" r="1" fill="currentColor" />
+                    <circle cx="17.5" cy="13.5" r="1" fill="currentColor" />
+                  </svg>
+                </span>
+              )}
+
+              <button
+                type="button"
+                className="kr-pro-icon-btn"
+                title={isFullscreen ? t("stage.exitFullscreenBtn") : t("stage.fullscreenBtn")}
+                aria-label={isFullscreen ? t("stage.exitFullscreenBtn") : t("stage.fullscreenBtn")}
+                onClick={onToggleFullscreen}
+              >
+                {isFullscreen ? (
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3" />
+                  </svg>
+                ) : (
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  >
+                    <path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3" />
+                  </svg>
+                )}
+              </button>
+
+              <button
+                type="button"
+                className={`kr-pro-control-btn${openMenu === "control" ? " active" : ""}`}
+                onClick={() =>
+                  setOpenMenu((prev) => (prev === "control" ? "none" : "control"))
+                }
+              >
+                <svg
+                  width="14"
+                  height="14"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <rect x="3" y="4" width="18" height="6" rx="3" />
+                  <circle cx="8" cy="7" r="1.3" fill="currentColor" />
+                  <rect x="3" y="14" width="18" height="6" rx="3" />
+                  <circle cx="16" cy="17" r="1.3" fill="currentColor" />
+                </svg>
+                <span>{t("stage.proControlCenterBtn")}</span>
+              </button>
+
+              {/* KuKu Pro Desktop Control Center Popover */}
+              {openMenu === "control" && (
+                <div className="kr-pro-popover kr-pro-control-popover">
+                  {/* 1. Stream Quality & FPS */}
+                  <section className="kr-pro-cc-section">
+                    <div className="kr-pro-cc-head">
+                      <span>{t("stage.proSectionStream")}</span>
+                      <button
+                        type="button"
+                        className={`kr-pro-mini-toggle${showHudStats ? " active" : ""}`}
+                        onClick={onToggleShowHudStats}
+                      >
+                        {t("stage.proHudStatsToggle")}
+                      </button>
+                    </div>
+
+                    <div className="kr-pro-seg-row">
+                      {(
+                        [
+                          { id: "auto", label: t("stage.proQualityAutoShort") },
+                          { id: "ultra", label: t("stage.proQualityUltraShort") },
+                          { id: "balanced", label: t("stage.proQualityBalancedShort") },
+                          { id: "smooth", label: t("stage.proQualitySmoothShort") },
+                        ] as const
+                      ).map((q) => (
+                        <button
+                          key={q.id}
+                          type="button"
+                          disabled={!isTargetRunning}
+                          className={`kr-pro-seg-btn${qualityPreset === q.id ? " active" : ""}`}
+                          onClick={() => applyPreset(q.id)}
+                        >
+                          {q.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="kr-pro-seg-row">
+                      {[30, 60, 90, 144].map((fpsVal) => (
+                        <button
+                          key={fpsVal}
+                          type="button"
+                          disabled={!isTargetRunning}
+                          className={`kr-pro-seg-btn${targetFps === fpsVal ? " active" : ""}`}
+                          onClick={() => onChangeTargetFps?.(fpsVal)}
+                        >
+                          {fpsVal} FPS
+                        </button>
+                      ))}
+                    </div>
+
+                    {onApplyStreamQuality && (
+                      <div className="kr-pro-inline-row">
+                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                          {t("stage.proBitrateCapLabel")}
+                        </span>
+                        <select
+                          aria-label="custom-bitrate"
+                          className="kr-input"
+                          disabled={!isTargetRunning}
+                          value={customBitrateMbps != null ? String(customBitrateMbps) : ""}
+                          onChange={(e) => {
+                            const raw = e.target.value;
+                            onApplyStreamQuality(
+                              qualityPreset,
+                              raw === "" ? null : Number(raw)
+                            );
+                          }}
+                          style={{
+                            height: 26,
+                            minHeight: 26,
+                            padding: "0 8px",
+                            fontSize: 11.5,
+                            width: 124,
+                          }}
+                        >
+                          <option value="">{t("stage.bitrateAuto")}</option>
+                          <option value="1">1 Mbps</option>
+                          <option value="2">2 Mbps</option>
+                          <option value="6">6 Mbps</option>
+                          <option value="15">15 Mbps</option>
+                          <option value="25">25 Mbps</option>
+                        </select>
+                      </div>
+                    )}
+                  </section>
+
+                  <div className="kr-pro-divider" />
+
+                  {/* 2. Pointer & Input Mode */}
+                  <section className="kr-pro-cc-section">
+                    <div className="kr-pro-cc-head">
+                      <span>{t("stage.proSectionInput")}</span>
+                      <button
+                        type="button"
+                        className={`kr-pro-mini-toggle${floatingBallEnabled ? " active" : ""}`}
+                        onClick={() => setFloatingBallEnabled((v) => !v)}
+                      >
+                        {t("proHome.floatingBallToggle")}
+                      </button>
+                    </div>
+                    <div className="kr-pro-tile-grid-2">
+                      {isDesktopTarget && onToggleRelativeMouse && (
+                        <button
+                          type="button"
+                          className={`kr-pro-tile-btn${relativeMouseLocked ? " active" : ""}`}
+                          onClick={() => {
+                            onToggleRelativeMouse();
+                            setOpenMenu("none");
+                          }}
+                        >
+                          {t("stage.proGameMouseLock")}
+                        </button>
+                      )}
+
+                      {onToggleViewOnlyMode && (
+                        <button
+                          type="button"
+                          className={`kr-pro-tile-btn${viewOnlyMode ? " active" : ""}`}
+                          onClick={onToggleViewOnlyMode}
+                        >
+                          {t("stage.proViewOnly")}
+                        </button>
+                      )}
+
+                      {isDesktopTarget && onToggleSmartMacWinMap ? (
+                        <button
+                          type="button"
+                          className={`kr-pro-tile-btn${smartMacWinMap ? " active" : ""}`}
+                          onClick={onToggleSmartMacWinMap}
+                        >
+                          {t("stage.proSmartKeymap")}
+                        </button>
+                      ) : (
+                        onToggleKeymapMaster && (
+                          <button
+                            type="button"
+                            className={`kr-pro-tile-btn${activeKeymap ? " active" : ""}`}
+                            onClick={onToggleKeymapMaster}
+                          >
+                            {activeKeymap
+                              ? t("drawer.activeKeymapBtn")
+                              : t("drawer.activateKeymapBtn")}
+                          </button>
+                        )
+                      )}
+
+                      <button
+                        type="button"
+                        className={`kr-pro-tile-btn${cssRotated90 ? " active" : ""}`}
+                        onClick={() => {
+                          if (isDesktopTarget && onToggleRotateScreen) {
+                            onToggleRotateScreen();
+                          } else {
+                            onSendNav("rotate");
+                          }
+                        }}
+                      >
+                        {t("stage.proRotate90")}
+                      </button>
+                    </div>
+                  </section>
+
+                  <div className="kr-pro-divider" />
+
+                  {/* 3. Quick System Shortcuts */}
+                  <section className="kr-pro-cc-section">
+                    <div className="kr-pro-cc-head">
+                      <span>{t("stage.proSectionShortcuts")}</span>
+                      {isDesktopTarget && (onToggleStickyModifier || onTapVirtualHidKey) && (
+                        <button
+                          type="button"
+                          className={`kr-pro-mini-toggle${virtualKeysOpen ? " active" : ""}`}
+                          onClick={() => setVirtualKeysOpen((v) => !v)}
+                        >
+                          {t("stage.proVirtualKeysToggle")}
+                        </button>
+                      )}
+                    </div>
+
+                    {isDesktopTarget ? (
+                      <>
+                        <div className="kr-pro-tile-grid-3">
+                          <button
+                            type="button"
+                            className="kr-pro-chip-btn"
+                            onClick={() => {
+                              onSendKeyCombo?.(isMacTarget ? "cmd_space" : "task_manager");
+                              setOpenMenu("none");
+                            }}
+                          >
+                            {isMacTarget
+                              ? t("stage.desktopSpotlight")
+                              : t("stage.desktopTaskMgr")}
+                          </button>
+                          <button
+                            type="button"
+                            className="kr-pro-chip-btn"
+                            onClick={() => {
+                              onSendKeyCombo?.("alt_tab");
+                              setOpenMenu("none");
+                            }}
+                          >
+                            {t("stage.desktopSwitchApp")}
+                          </button>
+                          <button
+                            type="button"
+                            className="kr-pro-chip-btn"
+                            onClick={() => {
+                              onSendKeyCombo?.("win_d");
+                              setOpenMenu("none");
+                            }}
+                          >
+                            {t("stage.desktopShowDesktop")}
+                          </button>
+                          <button
+                            type="button"
+                            className="kr-pro-chip-btn"
+                            onClick={() => {
+                              onSendKeyCombo?.("lock_screen");
+                              setOpenMenu("none");
+                            }}
+                          >
+                            {t("stage.desktopLockScreen")}
+                          </button>
+                          <button
+                            type="button"
+                            className="kr-pro-chip-btn"
+                            onClick={() => {
+                              onSendKeyCombo?.("ctrl_alt_del");
+                              setOpenMenu("none");
+                            }}
+                          >
+                            {t("stage.proCtrlAltDel")}
+                          </button>
+                          <button
+                            type="button"
+                            className="kr-pro-chip-btn"
+                            onClick={() => {
+                              onSendKeyCombo?.("wake_screen");
+                              setOpenMenu("none");
+                            }}
+                          >
+                            {t("stage.proWakeScreen")}
+                          </button>
+                        </div>
+
+                        {virtualKeysOpen && (
+                          <div className="kr-pro-vkeys-wrap">
+                            {onToggleStickyModifier &&
+                              [
+                                { bit: 0x01, label: "Ctrl" },
+                                { bit: 0x02, label: "Shift" },
+                                { bit: 0x04, label: "Alt" },
+                                { bit: 0x08, label: isMacTarget ? "Cmd" : "Win" },
+                              ].map((m) => (
+                                <button
+                                  key={m.bit}
+                                  type="button"
+                                  className={`kr-pro-vkey-btn${
+                                    (stickyModifiers & m.bit) !== 0 ? " active" : ""
+                                  }`}
+                                  onClick={() => onToggleStickyModifier(m.bit)}
+                                >
+                                  {m.label}
+                                </button>
+                              ))}
+                            {onTapVirtualHidKey &&
+                              [
+                                { u: 0x29, l: "Esc" },
+                                { u: 0x2b, l: "Tab" },
+                                { u: 0x4c, l: "Del" },
+                                { u: 0x50, l: "←" },
+                                { u: 0x52, l: "↑" },
+                                { u: 0x51, l: "↓" },
+                                { u: 0x4f, l: "→" },
+                              ].map((k) => (
+                                <button
+                                  key={k.u}
+                                  type="button"
+                                  className="kr-pro-vkey-btn"
+                                  onClick={() => onTapVirtualHidKey(k.u)}
+                                >
+                                  {k.l}
+                                </button>
+                              ))}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <div className="kr-pro-tile-grid-3">
+                        <button
+                          type="button"
+                          className="kr-pro-chip-btn"
+                          onClick={() => onSendNav("back")}
+                        >
+                          {t("stage.navBack")}
+                        </button>
+                        <button
+                          type="button"
+                          className="kr-pro-chip-btn"
+                          onClick={() => onSendNav("home")}
+                        >
+                          {t("stage.navHome")}
+                        </button>
+                        <button
+                          type="button"
+                          className="kr-pro-chip-btn"
+                          onClick={() => onSendNav("recents")}
+                        >
+                          {t("stage.navRecents")}
+                        </button>
+                        <button
+                          type="button"
+                          className="kr-pro-chip-btn"
+                          onClick={() => onSendNav("vol_up")}
+                        >
+                          {t("stage.navVolUp")}
+                        </button>
+                        <button
+                          type="button"
+                          className="kr-pro-chip-btn"
+                          onClick={() => onSendNav("vol_down")}
+                        >
+                          {t("stage.navVolDown")}
+                        </button>
+                        <button
+                          type="button"
+                          className="kr-pro-chip-btn"
+                          onClick={() => onSendNav("wake")}
+                        >
+                          {t("stage.proWakeScreen")}
+                        </button>
+                        {onStopTarget &&
+                          isTargetRunning &&
+                          activeTarget.capabilities.android?.supports_vm_lifecycle && (
+                            <button
+                              type="button"
+                              className="kr-pro-chip-btn"
+                              onClick={() => {
+                                onStopTarget(activeHost.host_id, activeTarget.id);
+                                setOpenMenu("none");
+                              }}
+                            >
+                              {t("hosts.stopTarget")}
+                            </button>
+                          )}
+                      </div>
+                    )}
+                  </section>
+
+                  <div className="kr-pro-divider" />
+
+                  {/* 4. Collaboration & Privacy Tools */}
+                  <section className="kr-pro-cc-section">
+                    <div className="kr-pro-cc-head">
+                      <span>{t("stage.proSectionTools")}</span>
+                      {onToggleAutoClipboard && (
+                        <button
+                          type="button"
+                          className={`kr-pro-mini-toggle${autoClipboard ? " active" : ""}`}
+                          onClick={onToggleAutoClipboard}
+                        >
+                          {t("stage.autoClipBtn")}
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="kr-pro-tile-grid-3">
+                      {onOpenFileTransfer && (
+                        <button
+                          type="button"
+                          className="kr-pro-chip-btn"
+                          onClick={() => {
+                            setOpenMenu("none");
+                            onOpenFileTransfer();
+                          }}
+                        >
+                          {t("stage.proFileTransferBtn")}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="kr-pro-chip-btn"
+                        onClick={onPushClipboard}
+                      >
+                        {t("stage.pushClipBtn")}
+                      </button>
+                      <button
+                        type="button"
+                        className="kr-pro-chip-btn"
+                        onClick={onPullClipboard}
+                      >
+                        {t("stage.pullClipBtn")}
+                      </button>
+                    </div>
+
+                    <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                      <input
+                        className="kr-input"
+                        style={{ flex: 1, minWidth: 0, height: 29, fontSize: 12 }}
+                        value={quickTextInput}
+                        onChange={(e) => setQuickTextInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && quickTextInput) {
+                            onSendText();
+                          }
+                        }}
+                        placeholder={t("stage.textInputPlaceholder")}
+                      />
+                      <button
+                        type="button"
+                        className="kr-btn primary"
+                        style={{ height: 29, minHeight: 29, padding: "0 10px", fontSize: 12 }}
+                        disabled={!quickTextInput}
+                        onClick={onSendText}
+                      >
+                        {t("stage.sendTextBtn")}
+                      </button>
+                    </div>
+
+                    {isDesktopTarget && (
+                      <div className="kr-pro-tile-grid-3">
+                        {onToggleHostMuted && (
+                          <button
+                            type="button"
+                            className={`kr-pro-chip-btn${hostMuted ? " active" : ""}`}
+                            onClick={onToggleHostMuted}
+                          >
+                            {t("stage.proHostMute")}
+                          </button>
+                        )}
+                        {onToggleBlackout && (
+                          <button
+                            type="button"
+                            className={`kr-pro-chip-btn${blackoutEnabled ? " active" : ""}`}
+                            onClick={onToggleBlackout}
+                          >
+                            {t("stage.proPrivacyBlackout")}
+                          </button>
+                        )}
+                        {onToggleLockHostOnExit && (
+                          <button
+                            type="button"
+                            className={`kr-pro-chip-btn${lockHostOnExit ? " active" : ""}`}
+                            onClick={onToggleLockHostOnExit}
+                          >
+                            {t("stage.proLockOnExit")}
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {onDisconnectSession && (
+                      <button
+                        type="button"
+                        className="kr-pro-disconnect-btn"
+                        onClick={() => {
+                          setOpenMenu("none");
+                          onDisconnectSession();
+                        }}
+                      >
+                        {t("stage.proDisconnectBtn")}
+                      </button>
+                    )}
+                  </section>
+                </div>
+              )}
+            </div>
+          )}
+        </header>
+      </div>
+
+      {/* KuKu Pro ViewMode Floating Top Bar (`ViewModeToolbarView`, §5.4) */}
+      {viewOnlyMode && !viewBarHidden && activeHost && activeTarget && (
+        <div className="kr-pro-viewmode-bar">
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+              <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
+              <circle cx="12" cy="12" r="3" />
+            </svg>
+            {t("proHome.viewModeBarLabel")}
+          </span>
+          <span className="kr-pro-vm-sep" />
+          <button
+            type="button"
+            className="kr-pro-vm-btn primary"
+            onClick={() => onToggleViewOnlyMode?.()}
+          >
+            {t("proHome.viewModeResumeCtrl")}
+          </button>
+          {viewport.zoom > 1.01 && onResetViewport && (
+            <button type="button" className="kr-pro-vm-btn" onClick={onResetViewport}>
+              {t("proHome.viewModeReset")}
+            </button>
+          )}
+          <button
+            type="button"
+            className="kr-pro-vm-btn"
+            onClick={() => setViewBarHidden(true)}
+          >
+            × {t("proHome.viewModeHide")}
+          </button>
+        </div>
+      )}
+
+      {/* KuKu Pro Draggable Edge-Snapping FloatingBall + Horizontal Bar (`FloatingBallView`, §5.2) */}
+      {floatingBallEnabled && activeHost && activeTarget && (
+        <div
+          className="kr-pro-fb-anchor"
+          style={{ right: fbPos.right, top: fbPos.top }}
+        >
+          {floatingBallExpanded && (
+            <div className="kr-pro-fb-bar">
+              <button
+                type="button"
+                className="kr-pro-fb-item"
+                onClick={onToggleFullscreen}
+              >
+                <span>{t("proHome.fbScreens")}</span>
+              </button>
+              {isDesktopTarget && onToggleHostMuted && (
+                <button
+                  type="button"
+                  className={`kr-pro-fb-item${hostMuted ? " active" : ""}`}
+                  onClick={onToggleHostMuted}
+                >
+                  <span>{t("proHome.fbMute")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="kr-pro-fb-item"
+                onClick={() =>
+                  applyPreset(qualityPreset === "ultra" ? "auto" : "ultra")
+                }
+              >
+                <span>{t("proHome.fbQuality")}</span>
+              </button>
+              {isDesktopTarget && onToggleRelativeMouse && (
+                <button
+                  type="button"
+                  className={`kr-pro-fb-item${relativeMouseLocked ? " active" : ""}`}
+                  onClick={onToggleRelativeMouse}
+                >
+                  <span>{t("proHome.fbMouse")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className={`kr-pro-fb-item${viewOnlyMode ? " active" : ""}`}
+                onClick={() => onToggleViewOnlyMode?.()}
+              >
+                <span>{t("proHome.fbViewOnly")}</span>
+              </button>
+              {onOpenFileTransfer && (
+                <button
+                  type="button"
+                  className="kr-pro-fb-item"
+                  onClick={onOpenFileTransfer}
+                >
+                  <span>{t("proHome.fbFiles")}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                className="kr-pro-fb-item"
+                onClick={() => {
+                  setFloatingBallExpanded(false);
+                  if (isFullscreen) setHoverTopFullscreen(true);
+                  setOpenMenu("control");
+                }}
+              >
+                <span>⋯ {t("proHome.fbMore")}</span>
+              </button>
+            </div>
+          )}
+
+          <button
+            type="button"
+            className={`kr-pro-floating-ball${floatingBallExpanded ? " open" : ""}`}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              e.currentTarget.setPointerCapture?.(e.pointerId);
+              fbDragRef.current = {
+                active: true,
+                moved: false,
+                startX: e.clientX,
+                startY: e.clientY,
+                startRight: fbPos.right,
+                startTop: fbPos.top,
+              };
+            }}
+            onPointerMove={(e) => {
+              const g = fbDragRef.current;
+              if (!g.active) return;
+              const dx = e.clientX - g.startX;
+              const dy = e.clientY - g.startY;
+              if (Math.hypot(dx, dy) > 5) g.moved = true;
+              if (!g.moved) return;
+              const maxR = Math.max(12, window.innerWidth - 60);
+              const maxT = Math.max(48, window.innerHeight - 60);
+              setFbPos({
+                right: Math.min(maxR, Math.max(10, g.startRight - dx)),
+                top: Math.min(maxT, Math.max(46, g.startTop + dy)),
+              });
+            }}
+            onPointerUp={() => {
+              const g = fbDragRef.current;
+              g.active = false;
+              if (!g.moved) {
+                setFloatingBallExpanded((v) => !v);
+              } else {
+                // Edge-snap horizontally to nearest side (KuKu Pro FloatingBall behavior)
+                setFbPos((prev) => ({
+                  right:
+                    prev.right > window.innerWidth / 2
+                      ? Math.max(12, window.innerWidth - 58)
+                      : 14,
+                  top: prev.top,
+                }));
+              }
+            }}
+          >
+            <span
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: 999,
+                background: signalColor,
+                boxShadow: `0 0 8px ${signalColor}`,
+              }}
+            />
+          </button>
+        </div>
+      )}
+    </>
+  );
+}

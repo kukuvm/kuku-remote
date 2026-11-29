@@ -1,3 +1,4 @@
+import { useState } from "react";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -46,15 +47,21 @@ interface DeviceDashboardProps {
   onOpenAddModal: () => void;
   onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
   onOpenAgentSettings: () => void;
-  onEnterVmControl: (hostId: string, target: RemoteTargetSummary) => void;
-  onEnterCloudTarget: (node: MeshNodeSummary, targetId: string, dest: "window" | "wall") => void;
+  onEnterVmControl: (hostId: string, target: RemoteTargetSummary, viewOnly?: boolean) => void;
+  onEnterCloudTarget: (
+    node: MeshNodeSummary,
+    targetId: string,
+    dest: "window" | "wall",
+    viewOnly?: boolean
+  ) => void;
   onToggleWallTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
   onSelectConnectedTarget: (
     host: ConnectedHostView,
     target: RemoteTargetSummary,
-    dest: "stage" | "transfer"
+    dest: "stage" | "transfer",
+    viewOnly?: boolean
   ) => void;
-  onConnectCloudNode: (node: MeshNodeSummary, targetId?: string) => void;
+  onConnectCloudNode: (node: MeshNodeSummary, targetId?: string, viewOnly?: boolean) => void;
   onConnectAddr: (label: string, addr: string, requiresPin: boolean, savedPin?: string | null) => void;
   onControlTarget: (
     hostId: string,
@@ -159,6 +166,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onRefreshHostTargets,
     onDisconnectHost,
   } = props;
+
+  const [mobileDetail, setMobileDetail] = useState<
+    | { kind: "connected"; host: ConnectedHostView; target: RemoteTargetSummary; isDesktop: boolean }
+    | { kind: "cloud"; node: MeshNodeSummary; isDesktop: boolean }
+    | null
+  >(null);
 
   const selfDeviceId =
     agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || "";
@@ -751,13 +764,20 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             <button
                               type="button"
                               className="kr-btn kr-show-mobile"
-                              style={{ height: 26, minHeight: 26, padding: "0 7px", fontSize: 11, whiteSpace: "nowrap" }}
+                              style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                onDisconnectHost(entry.host.host_id);
+                                if (primaryTarget) {
+                                  setMobileDetail({
+                                    kind: "connected",
+                                    host: entry.host,
+                                    target: primaryTarget,
+                                    isDesktop: true,
+                                  });
+                                }
                               }}
                             >
-                              {t("hosts.disconnectBtn")}
+                              ⋯
                             </button>
                           </div>
                         </div>
@@ -834,9 +854,21 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
                           </span>
                           {canStreamDesktop && (
-                            <span className="kr-show-mobile" style={{ fontSize: 14, color: "var(--text-muted)" }}>
-                              ›
-                            </span>
+                            <button
+                              type="button"
+                              className="kr-btn kr-show-mobile"
+                              style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setMobileDetail({
+                                  kind: "cloud",
+                                  node: n,
+                                  isDesktop: true,
+                                });
+                              }}
+                            >
+                              ⋯
+                            </button>
                           )}
                         </div>
                       </div>
@@ -912,14 +944,21 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               </span>
                               <button
                                 type="button"
-                                className="kr-btn danger kr-show-mobile"
-                                style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11 }}
+                                className="kr-btn kr-show-mobile"
+                                style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  onDisconnectHost(entry.host.host_id);
+                                  if (tg) {
+                                    setMobileDetail({
+                                      kind: "connected",
+                                      host: entry.host,
+                                      target: tg,
+                                      isDesktop: false,
+                                    });
+                                  }
                                 }}
                               >
-                                {t("hosts.disconnectBtn")}
+                                ⋯
                               </button>
                             </div>
                           </div>
@@ -988,9 +1027,21 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
                             </span>
                             {n.online && (
-                              <span className="kr-show-mobile" style={{ fontSize: 14, color: "var(--text-muted)" }}>
-                                ›
-                              </span>
+                              <button
+                                type="button"
+                                className="kr-btn kr-show-mobile"
+                                style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setMobileDetail({
+                                    kind: "cloud",
+                                    node: n,
+                                    isDesktop: false,
+                                  });
+                                }}
+                              >
+                                ⋯
+                              </button>
                             )}
                           </div>
                         </div>
@@ -1104,6 +1155,135 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         {totalDevices === 0 && account?.signed_in && (
           <div className="kr-card" style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.6 }}>
             {t("hosts.cloudEmptyOnline")}
+          </div>
+        )}
+
+        {/* Mobile Device Detail Quick Sheet (iOS / Android) */}
+        {mobileDetail && (
+          <div
+            className="kr-kuku-sheet-backdrop"
+            onClick={() => setMobileDetail(null)}
+          >
+            <div
+              className="kr-kuku-sheet"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                  {mobileDetail.isDesktop ? <MacHostIcon size={26} /> : <PhoneDeviceIcon size={24} />}
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 15, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {mobileDetail.kind === "connected"
+                        ? mobileDetail.host.host_name
+                        : mobileDetail.node.display_name}
+                    </div>
+                    <div style={{ fontSize: 11.5, opacity: 0.72 }}>
+                      {mobileDetail.kind === "connected"
+                        ? `${mobileDetail.target.resolution[0]}×${mobileDetail.target.resolution[1]} · ${mobileDetail.target.refresh_rate}Hz`
+                        : mobileDetail.node.os_platform}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 12 }}
+                  onClick={() => setMobileDetail(null)}
+                >
+                  {t("stage.mobileCloseSheet")}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className="kr-btn primary"
+                style={{ width: "100%", height: 40, fontSize: 14 }}
+                onClick={() => {
+                  const d = mobileDetail;
+                  setMobileDetail(null);
+                  if (d.kind === "connected") {
+                    if (d.isDesktop) {
+                      onEnterVmControl(d.host.host_id, d.target, false);
+                    } else {
+                      onSelectConnectedTarget(d.host, d.target, "stage", false);
+                    }
+                  } else {
+                    onConnectCloudNode(d.node, d.node.targets[0]?.id, false);
+                  }
+                }}
+              >
+                {mobileDetail.isDesktop
+                  ? t("proHome.enterDesktopBtn")
+                  : t("proHome.enterPhoneBtn")}
+              </button>
+
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ height: 38 }}
+                  onClick={() => {
+                    const d = mobileDetail;
+                    setMobileDetail(null);
+                    if (d.kind === "connected") {
+                      if (d.isDesktop) {
+                        onEnterVmControl(d.host.host_id, d.target, true);
+                      } else {
+                        onSelectConnectedTarget(d.host, d.target, "stage", true);
+                      }
+                    } else {
+                      onConnectCloudNode(d.node, d.node.targets[0]?.id, true);
+                    }
+                  }}
+                >
+                  {t("proHome.toolViewMode")}
+                </button>
+
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ height: 38 }}
+                  onClick={() => {
+                    const d = mobileDetail;
+                    setMobileDetail(null);
+                    if (d.kind === "connected") {
+                      onSelectConnectedTarget(d.host, d.target, "transfer");
+                    } else {
+                      onConnectCloudNode(d.node, d.node.targets[0]?.id, false);
+                    }
+                  }}
+                >
+                  {t("proHome.toolFileTransfer")}
+                </button>
+              </div>
+
+              {mobileDetail.kind === "connected" && (
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{ flex: 1, height: 36 }}
+                    onClick={() => {
+                      onRefreshHostTargets(mobileDetail.host.host_id);
+                      setMobileDetail(null);
+                    }}
+                  >
+                    {t("proHome.toolRefresh")}
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-btn danger"
+                    style={{ flex: 1, height: 36 }}
+                    onClick={() => {
+                      onDisconnectHost(mobileDetail.host.host_id);
+                      setMobileDetail(null);
+                    }}
+                  >
+                    {t("hosts.disconnectBtn")}
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         )}
       </section>
