@@ -1048,6 +1048,15 @@ pub fn run() {
     #[cfg(not(mobile))]
     {
         let boot_data_dir = resolve_remote_data_dir();
+        #[cfg(target_os = "windows")]
+        if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+            let wv2_dir = boot_data_dir.join("webview2-elevated");
+            let _ = fs::create_dir_all(&wv2_dir);
+            // SAFETY: Executed single-threaded before Tauri/Tokio runtime threads spawn.
+            unsafe {
+                std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &wv2_dir);
+            }
+        }
         let allow_multi = cli_launch.as_ref().is_some_and(|l| l.standalone);
         if !desktop_host::try_acquire_single_instance_or_signal_existing(
             &boot_data_dir,
@@ -1187,6 +1196,7 @@ pub fn run() {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     tick = tick.wrapping_add(1);
                     if let Some(st) = watcher_app.try_state::<RemoteAppState>() {
+                        commands::evict_kicked_remote_hosts(&st, &watcher_app);
                         let wake_file = st.data_dir.join("wake.signal");
                         if wake_file.exists() {
                             let _ = fs::remove_file(&wake_file);
@@ -1270,6 +1280,8 @@ pub fn run() {
             commands::send_remote_wheel,
             commands::send_remote_gamepad,
             commands::set_remote_stream_quality,
+            commands::list_remote_display_modes,
+            commands::set_remote_display_resolution,
             commands::send_remote_key_combo,
             commands::set_remote_auto_clipboard,
             commands::poll_remote_live_meta,

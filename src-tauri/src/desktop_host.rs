@@ -437,8 +437,25 @@ mod platform {
         fn CGMainDisplayID() -> u32;
         fn CGDisplayBounds(display: u32) -> CGRect;
         fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+        fn CGDisplayCopyAllDisplayModes(display: u32, options: *const c_void) -> *const c_void;
+        fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetHeight(mode: *const c_void) -> usize;
+        fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
         fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
+        fn CGDisplayModeIsUsableForDesktopGUI(mode: *const c_void) -> bool;
+        fn CGDisplayModeRetain(mode: *const c_void) -> *const c_void;
         fn CGDisplayModeRelease(mode: *const c_void);
+        fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
+        fn CGConfigureDisplayWithDisplayMode(
+            config: *mut c_void,
+            display: u32,
+            mode: *const c_void,
+            options: *const c_void,
+        ) -> i32;
+        fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
+        fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
+        fn CFArrayGetCount(the_array: *const c_void) -> isize;
+        fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
         fn CGEventCreateMouseEvent(
             source: *const c_void,
             mouse_type: u32,
@@ -523,6 +540,209 @@ mod platform {
             });
         }
         out
+    }
+
+    struct MacSavedDisplayMode {
+        mode_ref: usize,
+        width: u32,
+        height: u32,
+    }
+
+    static MAC_SAVED_MODES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<u32, MacSavedDisplayMode>>,
+    > = std::sync::OnceLock::new();
+
+    pub fn list_monitor_display_modes(
+        monitor: &DesktopMonitorInfo,
+    ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+        let did = monitor.native_id as u32;
+        let cur_bounds = unsafe { CGDisplayBounds(did) };
+        let cur = (
+            (cur_bounds.size.width.round().max(320.0)) as u32,
+            (cur_bounds.size.height.round().max(240.0)) as u32,
+        );
+        let orig = MAC_SAVED_MODES
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&did).map(|m| (m.width, m.height)))
+            .unwrap_or(cur);
+
+        let mut unique: Vec<(u32, u32)> = Vec::new();
+        unsafe {
+            let arr = CGDisplayCopyAllDisplayModes(did, ptr::null());
+            if !arr.is_null() {
+                let n = CFArrayGetCount(arr);
+                for i in 0..n {
+                    let m = CFArrayGetValueAtIndex(arr, i);
+                    if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                        continue;
+                    }
+                    let w = CGDisplayModeGetWidth(m) as u32;
+                    let h = CGDisplayModeGetHeight(m) as u32;
+                    if w >= 1024 && h >= 640 && !unique.contains(&(w, h)) {
+                        unique.push((w, h));
+                    }
+                }
+                CFRelease(arr);
+            }
+        }
+        if !unique.contains(&orig) {
+            unique.push(orig);
+        }
+        if !unique.contains(&cur) {
+            unique.push(cur);
+        }
+        unique.sort_by(|a, b| (b.0 as u64 * b.1 as u64).cmp(&(a.0 as u64 * a.1 as u64)));
+        let modes = unique
+            .into_iter()
+            .take(16)
+            .map(|(w, h)| kuku_proto::DisplayResolutionOption {
+                width: w,
+                height: h,
+                is_native: (w, h) == orig,
+            })
+            .collect();
+        Ok((cur, orig, modes))
+    }
+
+    pub fn set_monitor_display_resolution(
+        monitor: &DesktopMonitorInfo,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32), String> {
+        let did = monitor.native_id as u32;
+        let saved_lock =
+            MAC_SAVED_MODES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+        if width == 0 || height == 0 {
+            let saved_opt = saved_lock.lock().ok().and_then(|mut g| g.remove(&did));
+            if let Some(saved) = saved_opt {
+                unsafe {
+                    let mode_ptr = saved.mode_ref as *const c_void;
+                    let mut cfg: *mut c_void = ptr::null_mut();
+                    if CGBeginDisplayConfiguration(&mut cfg) == 0 && !cfg.is_null() {
+                        if CGConfigureDisplayWithDisplayMode(cfg, did, mode_ptr, ptr::null()) == 0 {
+                            let _ = CGCompleteDisplayConfiguration(cfg, 1); // kCGConfigureForSession
+                        } else {
+                            let _ = CGCancelDisplayConfiguration(cfg);
+                        }
+                    }
+                    CGDisplayModeRelease(mode_ptr);
+                }
+                return Ok((saved.width, saved.height));
+            }
+            let b = unsafe { CGDisplayBounds(did) };
+            return Ok((b.size.width.round() as u32, b.size.height.round() as u32));
+        }
+
+        // Save original mode before first switch
+        if let Ok(mut guard) = saved_lock.lock() {
+            if !guard.contains_key(&did) {
+                unsafe {
+                    let cur_mode = CGDisplayCopyDisplayMode(did);
+                    if !cur_mode.is_null() {
+                        let cw = CGDisplayModeGetWidth(cur_mode) as u32;
+                        let ch = CGDisplayModeGetHeight(cur_mode) as u32;
+                        guard.insert(
+                            did,
+                            MacSavedDisplayMode {
+                                mode_ref: cur_mode as usize,
+                                width: cw,
+                                height: ch,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            let arr = CGDisplayCopyAllDisplayModes(did, ptr::null());
+            if arr.is_null() {
+                return Err("无法枚举 macOS 显示器分辨率列表".into());
+            }
+            let n = CFArrayGetCount(arr);
+            let mut best_mode: *const c_void = ptr::null();
+            let mut best_score: u64 = 0;
+            for i in 0..n {
+                let m = CFArrayGetValueAtIndex(arr, i);
+                if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                    continue;
+                }
+                let w = CGDisplayModeGetWidth(m) as u32;
+                let h = CGDisplayModeGetHeight(m) as u32;
+                if w == width && h == height {
+                    let px_w = CGDisplayModeGetPixelWidth(m) as u64;
+                    let hz = (CGDisplayModeGetRefreshRate(m).round().max(60.0)) as u64;
+                    // Prefer HiDPI Retina backing + highest refresh rate
+                    let hidpi_bonus = if px_w > (w as u64) { 1_000_000 } else { 0 };
+                    let score = hidpi_bonus + hz;
+                    if best_mode.is_null() || score > best_score {
+                        best_mode = m;
+                        best_score = score;
+                    }
+                }
+            }
+            if best_mode.is_null() {
+                CFRelease(arr);
+                return Err(format!("当前显示器不支持 {width}×{height} 分辨率"));
+            }
+            let retained = CGDisplayModeRetain(best_mode);
+            CFRelease(arr);
+
+            let mut cfg: *mut c_void = ptr::null_mut();
+            if CGBeginDisplayConfiguration(&mut cfg) != 0 || cfg.is_null() {
+                CGDisplayModeRelease(retained);
+                return Err("无法开始 macOS 显示器配置事务".into());
+            }
+            let rc = CGConfigureDisplayWithDisplayMode(cfg, did, retained, ptr::null());
+            if rc != 0 {
+                let _ = CGCancelDisplayConfiguration(cfg);
+                CGDisplayModeRelease(retained);
+                return Err(format!("切换分辨率失败 (CGError {rc})"));
+            }
+            let done = CGCompleteDisplayConfiguration(cfg, 1); // kCGConfigureForSession
+            CGDisplayModeRelease(retained);
+            if done != 0 {
+                return Err(format!("提交分辨率变更失败 (CGError {done})"));
+            }
+        }
+        Ok((width, height))
+    }
+
+    pub fn restore_all_display_resolutions() {
+        let Some(lock) = MAC_SAVED_MODES.get() else {
+            return;
+        };
+        let drained: Vec<(u32, MacSavedDisplayMode)> = match lock.lock() {
+            Ok(mut g) => g.drain().collect(),
+            Err(_) => return,
+        };
+        if drained.is_empty() {
+            return;
+        }
+        unsafe {
+            let mut cfg: *mut c_void = ptr::null_mut();
+            let has_tx = CGBeginDisplayConfiguration(&mut cfg) == 0 && !cfg.is_null();
+            let mut any_ok = false;
+            for (did, saved) in &drained {
+                let mode_ptr = saved.mode_ref as *const c_void;
+                if has_tx && CGConfigureDisplayWithDisplayMode(cfg, *did, mode_ptr, ptr::null()) == 0 {
+                    any_ok = true;
+                }
+            }
+            if has_tx {
+                if any_ok {
+                    let _ = CGCompleteDisplayConfiguration(cfg, 1);
+                } else {
+                    let _ = CGCancelDisplayConfiguration(cfg);
+                }
+            }
+            for (_, saved) in drained {
+                CGDisplayModeRelease(saved.mode_ref as *const c_void);
+            }
+        }
     }
 
     pub fn init_process_dpi_awareness() {}
@@ -1384,6 +1604,18 @@ mod platform {
         fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
         fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
+        fn ChangeDisplaySettingsExW(
+            lpsz_device_name: *const u16,
+            lp_dev_mode: *const windows::Win32::Graphics::Gdi::DEVMODEW,
+            hwnd: *mut c_void,
+            dwflags: u32,
+            lparam: *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(u_period: u32) -> u32;
     }
 
     #[link(name = "gdi32")]
@@ -1908,7 +2140,334 @@ mod platform {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    #[derive(Clone)]
+    struct WinSavedDisplayMode {
+        device_w: [u16; 32],
+        width: u32,
+        height: u32,
+        frequency: u32,
+    }
+
+    static WIN_SAVED_MODES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, WinSavedDisplayMode>>,
+    > = std::sync::OnceLock::new();
+
+    fn reset_win_capture_caches() {
+        if let Some(dxgi) = WIN_DXGI_CACHE.get() {
+            if let Ok(mut g) = dxgi.lock() {
+                g.duplicator = None;
+                g.last_init_fail = None;
+            }
+        }
+        if let Some(gdi) = WIN_GDI_CACHE.get() {
+            if let Ok(mut g) = gdi.lock() {
+                g.release_resources();
+            }
+        }
+    }
+
+    fn resolve_win_monitor_device(monitor: &DesktopMonitorInfo) -> Option<([u16; 32], String)> {
+        let mut info: MONITORINFOEXW = unsafe { zeroed() };
+        info.cb_size = size_of::<MONITORINFOEXW>() as u32;
+        let hmon = monitor.native_id as usize as *mut c_void;
+        if !hmon.is_null() && unsafe { GetMonitorInfoW(hmon, &mut info) } != 0 {
+            let end = info
+                .sz_device
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.sz_device.len());
+            let key = String::from_utf16_lossy(&info.sz_device[..end]);
+            if !key.is_empty() {
+                return Some((info.sz_device, key));
+            }
+        }
+        None
+    }
+
+    pub fn list_monitor_display_modes(
+        monitor: &DesktopMonitorInfo,
+    ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+        let Some((sz_dev, dev_key)) = resolve_win_monitor_device(monitor) else {
+            let cur = (monitor.width, monitor.height);
+            return Ok((
+                cur,
+                cur,
+                vec![kuku_proto::DisplayResolutionOption {
+                    width: cur.0,
+                    height: cur.1,
+                    is_native: true,
+                }],
+            ));
+        };
+
+        let mut cur = (monitor.width, monitor.height);
+        unsafe {
+            let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
+            dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+            if windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+                windows::core::PCWSTR(sz_dev.as_ptr()),
+                windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS,
+                &mut dm,
+            )
+            .as_bool()
+                && dm.dmPelsWidth >= 320
+                && dm.dmPelsHeight >= 240
+            {
+                cur = (dm.dmPelsWidth, dm.dmPelsHeight);
+            }
+        }
+
+        let orig = WIN_SAVED_MODES
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&dev_key).map(|m| (m.width, m.height)))
+            .unwrap_or(cur);
+
+        let mut unique: Vec<(u32, u32)> = Vec::new();
+        unsafe {
+            for idx in 0..2048u32 {
+                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
+                dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+                if !windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+                    windows::core::PCWSTR(sz_dev.as_ptr()),
+                    windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
+                    &mut dm,
+                )
+                .as_bool()
+                {
+                    break;
+                }
+                if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 1024 && dm.dmPelsHeight >= 720 {
+                    let pair = (dm.dmPelsWidth, dm.dmPelsHeight);
+                    if !unique.contains(&pair) {
+                        unique.push(pair);
+                    }
+                }
+            }
+        }
+        if !unique.contains(&orig) {
+            unique.push(orig);
+        }
+        if !unique.contains(&cur) {
+            unique.push(cur);
+        }
+        unique.sort_by(|a, b| (b.0 as u64 * b.1 as u64).cmp(&(a.0 as u64 * a.1 as u64)));
+        let modes = unique
+            .into_iter()
+            .take(16)
+            .map(|(w, h)| kuku_proto::DisplayResolutionOption {
+                width: w,
+                height: h,
+                is_native: (w, h) == orig,
+            })
+            .collect();
+        Ok((cur, orig, modes))
+    }
+
+    pub fn set_monitor_display_resolution(
+        monitor: &DesktopMonitorInfo,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32), String> {
+        const CDS_FULLSCREEN: u32 = 0x0000_0004;
+        const DM_PELSWIDTH: u32 = 0x0008_0000;
+        const DM_PELSHEIGHT: u32 = 0x0010_0000;
+        const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+
+        let (sz_dev, dev_key) = resolve_win_monitor_device(monitor)
+            .ok_or_else(|| "找不到指定的 Windows 显示器句柄".to_owned())?;
+        let saved_lock =
+            WIN_SAVED_MODES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+        if width == 0 || height == 0 {
+            let saved_opt = saved_lock.lock().ok().and_then(|mut g| g.remove(&dev_key));
+            unsafe {
+                if let Some(saved) = saved_opt {
+                    let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
+                    dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+                    dm.dmPelsWidth = saved.width;
+                    dm.dmPelsHeight = saved.height;
+                    dm.dmDisplayFrequency = saved.frequency;
+                    dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
+                        DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
+                    );
+                    let rc = ChangeDisplaySettingsExW(
+                        saved.device_w.as_ptr(),
+                        &dm,
+                        ptr::null_mut(),
+                        CDS_FULLSCREEN,
+                        ptr::null_mut(),
+                    );
+                    if rc != 0 {
+                        let _ = ChangeDisplaySettingsExW(
+                            saved.device_w.as_ptr(),
+                            ptr::null(),
+                            ptr::null_mut(),
+                            0,
+                            ptr::null_mut(),
+                        );
+                    }
+                    reset_win_capture_caches();
+                    return Ok((saved.width, saved.height));
+                }
+                let _ = ChangeDisplaySettingsExW(
+                    sz_dev.as_ptr(),
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0,
+                    ptr::null_mut(),
+                );
+            }
+            reset_win_capture_caches();
+            return Ok((monitor.width, monitor.height));
+        }
+
+        // Save current native mode before first resolution change
+        if let Ok(mut guard) = saved_lock.lock() {
+            if !guard.contains_key(&dev_key) {
+                unsafe {
+                    let mut cur_dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
+                    cur_dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+                    if windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+                        windows::core::PCWSTR(sz_dev.as_ptr()),
+                        windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS,
+                        &mut cur_dm,
+                    )
+                    .as_bool()
+                        && cur_dm.dmPelsWidth >= 320
+                        && cur_dm.dmPelsHeight >= 240
+                    {
+                        guard.insert(
+                            dev_key.clone(),
+                            WinSavedDisplayMode {
+                                device_w: sz_dev,
+                                width: cur_dm.dmPelsWidth,
+                                height: cur_dm.dmPelsHeight,
+                                frequency: cur_dm.dmDisplayFrequency.max(60),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // Pick best matching refresh rate (up to 144Hz+) for target `(width, height)`
+        unsafe {
+            let mut best_hz: u32 = 0;
+            for idx in 0..2048u32 {
+                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
+                dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+                if !windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+                    windows::core::PCWSTR(sz_dev.as_ptr()),
+                    windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
+                    &mut dm,
+                )
+                .as_bool()
+                {
+                    break;
+                }
+                if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth == width && dm.dmPelsHeight == height {
+                    best_hz = best_hz.max(dm.dmDisplayFrequency);
+                }
+            }
+
+            let mut target_dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
+            target_dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+            target_dm.dmPelsWidth = width;
+            target_dm.dmPelsHeight = height;
+            let mut fields = DM_PELSWIDTH | DM_PELSHEIGHT;
+            if best_hz >= 50 {
+                target_dm.dmDisplayFrequency = best_hz;
+                fields |= DM_DISPLAYFREQUENCY;
+            }
+            target_dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(fields);
+
+            let mut rc = ChangeDisplaySettingsExW(
+                sz_dev.as_ptr(),
+                &target_dm,
+                ptr::null_mut(),
+                CDS_FULLSCREEN,
+                ptr::null_mut(),
+            );
+            if rc != 0 && best_hz >= 50 {
+                // Retry without forcing refresh rate if monitor prefers 60Hz at this resolution
+                target_dm.dmFields =
+                    windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(DM_PELSWIDTH | DM_PELSHEIGHT);
+                rc = ChangeDisplaySettingsExW(
+                    sz_dev.as_ptr(),
+                    &target_dm,
+                    ptr::null_mut(),
+                    CDS_FULLSCREEN,
+                    ptr::null_mut(),
+                );
+            }
+            if rc != 0 {
+                return Err(format!(
+                    "Windows 显示器不支持切换至 {width}×{height} (代码 {rc})"
+                ));
+            }
+        }
+        reset_win_capture_caches();
+        Ok((width, height))
+    }
+
+    pub fn restore_all_display_resolutions() {
+        const CDS_FULLSCREEN: u32 = 0x0000_0004;
+        const DM_PELSWIDTH: u32 = 0x0008_0000;
+        const DM_PELSHEIGHT: u32 = 0x0010_0000;
+        const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+
+        let Some(lock) = WIN_SAVED_MODES.get() else {
+            return;
+        };
+        let drained: Vec<(String, WinSavedDisplayMode)> = match lock.lock() {
+            Ok(mut g) => g.drain().collect(),
+            Err(_) => return,
+        };
+        if drained.is_empty() {
+            return;
+        }
+        unsafe {
+            for (_, saved) in drained {
+                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
+                dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+                dm.dmPelsWidth = saved.width;
+                dm.dmPelsHeight = saved.height;
+                dm.dmDisplayFrequency = saved.frequency;
+                dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
+                    DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
+                );
+                let rc = ChangeDisplaySettingsExW(
+                    saved.device_w.as_ptr(),
+                    &dm,
+                    ptr::null_mut(),
+                    CDS_FULLSCREEN,
+                    ptr::null_mut(),
+                );
+                if rc != 0 {
+                    let _ = ChangeDisplaySettingsExW(
+                        saved.device_w.as_ptr(),
+                        ptr::null(),
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut(),
+                    );
+                }
+            }
+        }
+        reset_win_capture_caches();
+    }
+
     pub fn init_process_dpi_awareness() {
+        // Request 1ms high-resolution OS timer quantum so 120Hz/144Hz (`6.94ms`) frame pacing
+        // never stalls on Windows' default 15.625ms (`64 FPS`) timer tick!
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        // Proactively register Windows Defender Firewall inbound TCP & UDP rules when elevated
+        // so IPv4/IPv6 Direct P2P works immediately without waiting for Settings page open.
+        let _ = permission_status();
         unsafe {
             let user32 = wide_z("user32.dll");
             let hmod = GetModuleHandleW(user32.as_ptr());
@@ -3043,14 +3602,40 @@ mod platform {
     pub fn send_key_combo(_combo: &str) -> Result<String, String> {
         Err("desktop_key_combo_unsupported".into())
     }
+
+    pub fn list_monitor_display_modes(
+        monitor: &DesktopMonitorInfo,
+    ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+        let cur = (monitor.width, monitor.height);
+        Ok((
+            cur,
+            cur,
+            vec![kuku_proto::DisplayResolutionOption {
+                width: cur.0,
+                height: cur.1,
+                is_native: true,
+            }],
+        ))
+    }
+
+    pub fn set_monitor_display_resolution(
+        _monitor: &DesktopMonitorInfo,
+        _width: u32,
+        _height: u32,
+    ) -> Result<(u32, u32), String> {
+        Err("当前系统暂不支持远程切换物理屏幕分辨率".into())
+    }
+
+    pub fn restore_all_display_resolutions() {}
 }
 
 pub use platform::{
     current_cursor_shape, dispatch_input, ensure_capture_started, get_clipboard,
-    init_process_dpi_awareness, latest_capture_seq, latest_h264_seq, list_monitors,
-    permission_status, release_single_instance_mutex, request_h264_keyframe, request_permission,
-    send_key_combo, set_capture_fps, set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode,
-    set_max_height, stop_capture, sync_host_power_keepawake, take_captured_h264,
+    init_process_dpi_awareness, latest_capture_seq, latest_h264_seq, list_monitor_display_modes,
+    list_monitors, permission_status, release_single_instance_mutex, request_h264_keyframe,
+    request_permission, restore_all_display_resolutions, send_key_combo, set_capture_fps,
+    set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode, set_max_height,
+    set_monitor_display_resolution, stop_capture, sync_host_power_keepawake, take_captured_h264,
     take_captured_rgba, take_captured_video, try_acquire_single_instance_or_signal_existing,
     wake_capture,
 };

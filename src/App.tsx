@@ -300,7 +300,9 @@ export default function App() {
     directDownActive: false,
   });
   const [qualityPreset, setQualityPreset] = useState<StreamQualityPreset>("auto");
-  const [targetStreamFps, setTargetStreamFps] = useState<number>(60);
+  const [targetStreamFps, setTargetStreamFps] = useState<number>(() =>
+    isMobileClient() ? 60 : 144
+  );
   const [customBitrateMbps, setCustomBitrateMbps] = useState<number | null>(null);
   const [sessionTrafficBytes, setSessionTrafficBytes] = useState<number>(0);
   const [liveRttMs, setLiveRttMs] = useState<number>(0);
@@ -801,7 +803,7 @@ export default function App() {
     }).then((fn) => {
       unlistenNavSection = fn;
     });
-    void listen("account-remotely-signed-out", () => {
+    void listen<{ by?: string }>("account-remotely-signed-out", (ev) => {
       void remoteApi.getAccountSession().then(setAccount).catch(() => {});
       setCloudNodes([]);
       setOfficialNodes([]);
@@ -811,7 +813,11 @@ export default function App() {
       setSelectedHostId(null);
       setSelectedTargetId(null);
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
-      showToast(t("kuku.remoteSignedOutToast"));
+      showToast(
+        ev.payload?.by === "local_user"
+          ? t("proHome.signedOutToast")
+          : t("kuku.remoteSignedOutToast")
+      );
     }).then((fn) => {
       unlistenSignOut = fn;
     });
@@ -962,6 +968,7 @@ export default function App() {
 
   useEffect(() => {
     let unlistenManualDisc: (() => void) | undefined;
+    let unlistenKicked: (() => void) | undefined;
     void listen<{ host_id?: string }>("remote-host-manually-disconnected", (ev) => {
       const hid = ev.payload?.host_id;
       if (!hid) return;
@@ -979,10 +986,31 @@ export default function App() {
     }).then((fn) => {
       unlistenManualDisc = fn;
     });
+    void listen<{ host_id?: string; reason?: string }>("remote-host-kicked-by-peer", (ev) => {
+      const hid = ev.payload?.host_id;
+      if (!hid) return;
+      manualDisconnectIdsRef.current.add(hid);
+      knownConnectedRef.current.delete(hid);
+      pendingReconnectRef.current.delete(hid);
+      setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+      setHosts((prev) => prev.filter((h) => h.host_id !== hid));
+      setRetainedStage((prev) => (prev?.host.host_id === hid ? null : prev));
+      setStageReconnectStatus(null);
+      void refreshHosts();
+      if (windowView.kind === "vm" && windowView.hostId === hid) {
+        void remoteApi.closeCurrentRemoteWindow(hid, false).catch(() => {});
+      } else if (windowView.kind === "main") {
+        setActiveSection("devices");
+        showToast(t("kuku.kickedByHostToast"));
+      }
+    }).then((fn) => {
+      unlistenKicked = fn;
+    });
     return () => {
       unlistenManualDisc?.();
+      unlistenKicked?.();
     };
-  }, [refreshHosts, windowView]);
+  }, [refreshHosts, showToast, t, windowView]);
 
   useEffect(() => {
     if (typeof window === "undefined" || windowView.kind !== "main") return;
@@ -1067,12 +1095,26 @@ export default function App() {
     setWallTargetKeys((prev) => prev.filter((k) => k !== key));
   }, []);
 
+  const formatConnectError = useCallback(
+    (err: unknown): string => {
+      const raw = String(err ?? "");
+      if (/kicked_by_host_user/i.test(raw)) {
+        return t("kuku.kickedByHostToast");
+      }
+      return raw.replace(/^[a-z0-9_]+:\s*/i, "").trim() || raw;
+    },
+    [t]
+  );
+
   const activateConnectedHost = useCallback(
     async (
       view: ConnectedHostView,
       preferredTargetId?: string,
       dest: "window" | "wall" | "transfer" | "none" = "none"
     ) => {
+      manualDisconnectIdsRef.current.delete(view.host_id);
+      pendingReconnectRef.current.delete(view.host_id);
+      setHasPendingReconnect(pendingReconnectRef.current.size > 0);
       await refreshHosts();
       setSelectedHostId(view.host_id);
       if (view.targets.length > 0) {
@@ -1133,12 +1175,12 @@ export default function App() {
           setPinPromptInput("");
           setPinPrompt({ label: cleanAddr, addr: cleanAddr });
         }
-        showToast(String(err));
+        showToast(formatConnectError(err));
       } finally {
         setConnecting(false);
       }
     },
-    [activateConnectedHost, isPinAuthError, showToast]
+    [activateConnectedHost, formatConnectError, isPinAuthError, showToast]
   );
 
   const hasTransitioningTarget = useMemo(
@@ -3819,7 +3861,7 @@ export default function App() {
             meshDest: dest,
           });
         }
-        showToast(String(e));
+        showToast(formatConnectError(e));
       })
       .finally(() => setConnecting(false));
   };
@@ -4265,7 +4307,6 @@ export default function App() {
         setAccountManageOpen(true);
       }}
       onSignOut={() => {
-        if (!isMobileUi) return;
         void remoteApi
           .signOutAccount()
           .then((s) => {
@@ -5120,7 +5161,7 @@ export default function App() {
                 selectedOfficialNodeId || null
               )
               .then((view) => activateConnectedHost(view, target.meshTargetId, target.meshDest ?? "window"))
-              .catch((err) => showToast(String(err)))
+              .catch((err) => showToast(formatConnectError(err)))
               .finally(() => setConnecting(false));
           }
         }}
@@ -5470,6 +5511,20 @@ export default function App() {
             setAboutInitialCategory(undefined);
             setAboutInitialTab("feedback");
             setAboutModalOpen(true);
+          }}
+          onSignOut={() => {
+            void remoteApi
+              .signOutAccount()
+              .then((s) => {
+                setAccount(s);
+                setCloudNodes([]);
+                setOfficialNodes([]);
+                setHosts([]);
+                setSelectedHostId(null);
+                setSelectedTargetId(null);
+                void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+              })
+              .catch((e) => showToast(String(e)));
           }}
           onEnterVmControl={(hostId, target, viewOnly) =>
             handleEnterVmControl(hostId, target, viewOnly)

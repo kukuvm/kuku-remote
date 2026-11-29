@@ -577,6 +577,30 @@ export const remoteApi = {
     });
   },
 
+  listRemoteDisplayModes(
+    hostId: string,
+    targetId: string
+  ): Promise<import("../types/remote").RemoteDisplayModesView> {
+    return invoke<import("../types/remote").RemoteDisplayModesView>("list_remote_display_modes", {
+      hostId,
+      targetId,
+    });
+  },
+
+  setRemoteDisplayResolution(
+    hostId: string,
+    targetId: string,
+    width: number,
+    height: number
+  ): Promise<string> {
+    return invoke<string>("set_remote_display_resolution", {
+      hostId,
+      targetId,
+      width: Math.max(0, Math.round(width)),
+      height: Math.max(0, Math.round(height)),
+    });
+  },
+
   sendRemoteKeyCombo(hostId: string, targetId: string, combo: string): Promise<string> {
     return invoke<string>("send_remote_key_combo", {
       hostId,

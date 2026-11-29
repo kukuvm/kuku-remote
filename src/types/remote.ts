@@ -246,6 +246,19 @@ export interface SavedHostBookmark {
   security_pin?: string | null;
 }
 
+export interface DisplayResolutionOption {
+  width: number;
+  height: number;
+  is_native?: boolean;
+}
+
+export interface RemoteDisplayModesView {
+  target_id: string;
+  current: [number, number];
+  original: [number, number];
+  modes: DisplayResolutionOption[];
+}
+
 export interface TouchSlotCommand {
   slot: number;
   tracking_id: number;

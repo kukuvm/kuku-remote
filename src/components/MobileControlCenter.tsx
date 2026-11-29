@@ -1,9 +1,11 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { remoteApi } from "../api/remote";
 import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
   KeymapProfile,
   PipelineDiagnostics,
+  RemoteDisplayModesView,
   RemoteTargetSummary,
   StreamQualityPreset,
 } from "../types/remote";
@@ -201,6 +203,24 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const [qualityTab, setQualityTab] = useState<"preset" | "custom">(
     customBitrateMbps != null ? "custom" : "preset"
   );
+  const [displayModesInfo, setDisplayModesInfo] = useState<RemoteDisplayModesView | null>(null);
+  const [switchingDisplayRes, setSwitchingDisplayRes] = useState(false);
+
+  useEffect(() => {
+    if (!open || page !== "display" || !isDesktopTarget || !activeHost?.connected || !activeTarget) {
+      return;
+    }
+    let cancelled = false;
+    void remoteApi
+      .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
+      .then((info) => {
+        if (!cancelled) setDisplayModesInfo(info);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [open, page, isDesktopTarget, activeHost?.host_id, activeHost?.connected, activeTarget?.id]);
 
   if (!open) return null;
 
@@ -514,6 +534,80 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
         {page === "display" && (
           <>
             {renderBackHeader(t("kuku.menuDisplay"))}
+
+            {isDesktopTarget && activeTarget && (
+              <>
+                <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>
+                  {t("stage.proHostDisplayResLabel")}
+                </div>
+                <div className="kr-kuku-card-group" style={{ padding: "8px 10px" }}>
+                  <select
+                    aria-label="mobile-host-display-resolution"
+                    className="kr-input"
+                    disabled={switchingDisplayRes}
+                    value={(() => {
+                      const cur = displayModesInfo?.current ?? activeTarget.resolution;
+                      const orig = displayModesInfo?.original ?? activeTarget.resolution;
+                      if (cur[0] === orig[0] && cur[1] === orig[1]) return "restore";
+                      return `${cur[0]}x${cur[1]}`;
+                    })()}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      let w = 0;
+                      let h = 0;
+                      if (raw !== "restore") {
+                        const parts = raw.split("x").map(Number);
+                        if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
+                          w = parts[0];
+                          h = parts[1];
+                        } else {
+                          return;
+                        }
+                      }
+                      setSwitchingDisplayRes(true);
+                      void remoteApi
+                        .setRemoteDisplayResolution(activeHost.host_id, activeTarget.id, w, h)
+                        .then(() =>
+                          remoteApi
+                            .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
+                            .catch(() => null)
+                        )
+                        .then((fresh) => {
+                          if (fresh) setDisplayModesInfo(fresh);
+                          void remoteApi.refreshHostTargets(activeHost.host_id).catch(() => {});
+                        })
+                        .catch(() => {})
+                        .finally(() => setSwitchingDisplayRes(false));
+                    }}
+                    style={{ width: "100%", height: 34, fontSize: 12.5 }}
+                  >
+                    {(() => {
+                      const orig = displayModesInfo?.original ?? activeTarget.resolution;
+                      const modes = displayModesInfo?.modes ?? [
+                        { width: orig[0], height: orig[1], is_native: true },
+                      ];
+                      return (
+                        <>
+                          <option value="restore">
+                            {t("stage.proHostDisplayResRestore", { w: orig[0], h: orig[1] })}
+                          </option>
+                          {modes
+                            .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
+                            .map((m) => (
+                              <option
+                                key={`${m.width}x${m.height}`}
+                                value={`${m.width}x${m.height}`}
+                              >
+                                {m.width}×{m.height}
+                              </option>
+                            ))}
+                        </>
+                      );
+                    })()}
+                  </select>
+                </div>
+              </>
+            )}
 
             <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>{t("kuku.lblFps")}</div>
             <div className="kr-kuku-card-group" style={{ padding: 6 }}>

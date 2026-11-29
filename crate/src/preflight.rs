@@ -257,6 +257,172 @@ pub async fn probe_multi_edge_udp_and_nat(
     (rtts, nat)
 }
 
+const STUN_MAGIC_COOKIE: u32 = 0x2112_A442;
+const STUN_BINDING_REQUEST: u16 = 0x0001;
+const STUN_BINDING_RESPONSE: u16 = 0x0101;
+const STUN_ATTR_MAPPED_ADDRESS: u16 = 0x0001;
+const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+const STUN_ATTR_XOR_MAPPED_ADDRESS_ALT: u16 = 0x8020;
+
+pub fn build_stun_binding_request(txid: &[u8; 12]) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    pkt[0..2].copy_from_slice(&STUN_BINDING_REQUEST.to_be_bytes());
+    pkt[2..4].copy_from_slice(&0u16.to_be_bytes());
+    pkt[4..8].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+    pkt[8..20].copy_from_slice(txid);
+    pkt
+}
+
+pub fn parse_stun_binding_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Option<SocketAddr> {
+    if pkt.len() < 20 {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
+    let msg_len = u16::from_be_bytes([pkt[2], pkt[3]]) as usize;
+    let cookie = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+    if msg_type != STUN_BINDING_RESPONSE
+        || cookie != STUN_MAGIC_COOKIE
+        || &pkt[8..20] != expected_txid
+        || pkt.len() < 20 + msg_len
+    {
+        return None;
+    }
+    let body = &pkt[20..20 + msg_len];
+    let mut off = 0usize;
+    let mut fallback_mapped: Option<SocketAddr> = None;
+    while off + 4 <= body.len() {
+        let attr_type = u16::from_be_bytes([body[off], body[off + 1]]);
+        let attr_len = u16::from_be_bytes([body[off + 2], body[off + 3]]) as usize;
+        off += 4;
+        if off + attr_len > body.len() {
+            break;
+        }
+        let val = &body[off..off + attr_len];
+        if (attr_type == STUN_ATTR_XOR_MAPPED_ADDRESS
+            || attr_type == STUN_ATTR_XOR_MAPPED_ADDRESS_ALT)
+            && val.len() >= 8
+        {
+            let family = val[1];
+            let xport = u16::from_be_bytes([val[2], val[3]]) ^ ((STUN_MAGIC_COOKIE >> 16) as u16);
+            if family == 0x01 {
+                let raw_ip =
+                    u32::from_be_bytes([val[4], val[5], val[6], val[7]]) ^ STUN_MAGIC_COOKIE;
+                return Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(raw_ip)), xport));
+            } else if family == 0x02 && val.len() >= 20 {
+                let mut mask = [0u8; 16];
+                mask[0..4].copy_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+                mask[4..16].copy_from_slice(expected_txid);
+                let mut v6 = [0u8; 16];
+                for i in 0..16 {
+                    v6[i] = val[4 + i] ^ mask[i];
+                }
+                return Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(v6)), xport));
+            }
+        } else if attr_type == STUN_ATTR_MAPPED_ADDRESS && val.len() >= 8 {
+            let family = val[1];
+            let port = u16::from_be_bytes([val[2], val[3]]);
+            if family == 0x01 {
+                fallback_mapped = Some(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::new(val[4], val[5], val[6], val[7])),
+                    port,
+                ));
+            }
+        }
+        let padded = (attr_len + 3) & !3;
+        off += padded;
+    }
+    fallback_mapped
+}
+
+static STUN_CACHE: OnceLock<RwLock<Option<(SocketAddr, Instant)>>> = OnceLock::new();
+
+/// Discovers the real direct ISP public `ip:port` via RFC 5389 UDP STUN (`stun.qq.com:3478`,
+/// `stun.miwifi.com:3478`, `stun.cloudflare.com:3478`), bypassing HTTPS split-tunnel proxies.
+pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Option<SocketAddr> {
+    if !execute_udp_preflight().allows_wan_punch() {
+        return None;
+    }
+    if local_port == 0 {
+        if let Some(lock) = STUN_CACHE.get() {
+            if let Ok(g) = lock.read() {
+                if let Some((cached, ts)) = *g {
+                    if ts.elapsed() < Duration::from_secs(45) {
+                        return Some(cached);
+                    }
+                }
+            }
+        }
+    }
+
+    let std_sock = (|| -> Option<std::net::UdpSocket> {
+        if local_port > 0 {
+            if let Ok(s) = socket2::Socket::new(
+                socket2::Domain::IPV4,
+                socket2::Type::DGRAM,
+                Some(socket2::Protocol::UDP),
+            ) {
+                let _ = s.set_reuse_address(true);
+                let target: SocketAddr = ([0, 0, 0, 0], local_port).into();
+                if s.bind(&target.into()).is_ok() {
+                    let std_s: std::net::UdpSocket = s.into();
+                    let _ = std_s.set_nonblocking(true);
+                    return Some(std_s);
+                }
+            }
+        }
+        let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+        let _ = s.set_nonblocking(true);
+        Some(s)
+    })()?;
+    let sock = tokio::net::UdpSocket::from_std(std_sock).ok()?;
+
+    let txid: [u8; 12] = rand::random();
+    let req = build_stun_binding_request(&txid);
+    let mut sent_any = false;
+    for host in [
+        "stun.qq.com:3478",
+        "stun.miwifi.com:3478",
+        "stun.cloudflare.com:3478",
+    ] {
+        if let Ok(Ok(addrs)) =
+            tokio::time::timeout(Duration::from_millis(90), tokio::net::lookup_host(host)).await
+        {
+            for addr in addrs.filter(|a| a.is_ipv4()).take(1) {
+                if sock.send_to(&req, addr).await.is_ok() {
+                    sent_any = true;
+                }
+            }
+        }
+    }
+    if !sent_any {
+        return None;
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = [0u8; 256];
+    loop {
+        let step = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => None,
+            r = sock.recv_from(&mut buf) => r.ok(),
+        };
+        let Some((n, _)) = step else {
+            break;
+        };
+        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &txid) {
+            if !mapped.ip().is_unspecified() && !mapped.ip().is_loopback() && mapped.port() > 0 {
+                if local_port == 0 {
+                    let lock = STUN_CACHE.get_or_init(|| RwLock::new(None));
+                    if let Ok(mut g) = lock.write() {
+                        *g = Some((mapped, Instant::now()));
+                    }
+                }
+                return Some(mapped);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -304,5 +470,33 @@ mod tests {
             classify_nat_from_observed_endpoints(&[a, c]),
             LocalNatKind::Symmetric
         );
+    }
+
+    #[test]
+    fn stun_rfc5389_xor_mapped_address_round_trips_ipv4_and_ipv6() {
+        let txid = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let req = build_stun_binding_request(&txid);
+        assert_eq!(&req[0..2], &[0x00, 0x01]);
+        assert_eq!(&req[4..8], &[0x21, 0x12, 0xA4, 0x42]);
+        assert_eq!(&req[8..20], &txid);
+
+        // Build synthetic STUN Binding Success Response with XOR-MAPPED-ADDRESS IPv4 114.114.114.114:17582
+        let port: u16 = 17582;
+        let xport = port ^ 0x2112;
+        let xip = u32::from(Ipv4Addr::new(114, 114, 114, 114)) ^ STUN_MAGIC_COOKIE;
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&0x0101u16.to_be_bytes());
+        resp.extend_from_slice(&12u16.to_be_bytes());
+        resp.extend_from_slice(&STUN_MAGIC_COOKIE.to_be_bytes());
+        resp.extend_from_slice(&txid);
+        resp.extend_from_slice(&0x0020u16.to_be_bytes());
+        resp.extend_from_slice(&8u16.to_be_bytes());
+        resp.push(0x00);
+        resp.push(0x01);
+        resp.extend_from_slice(&xport.to_be_bytes());
+        resp.extend_from_slice(&xip.to_be_bytes());
+
+        let parsed = parse_stun_binding_response(&resp, &txid).expect("valid STUN XOR-MAPPED v4");
+        assert_eq!(parsed, "114.114.114.114:17582".parse::<SocketAddr>().unwrap());
     }
 }

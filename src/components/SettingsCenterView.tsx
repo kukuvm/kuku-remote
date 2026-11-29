@@ -477,30 +477,32 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </span>
                       </div>
                     )}
-                    {!isMobile && (
-                      <div
-                        style={{
-                          fontSize: 11.5,
-                          padding: "7px 10px",
-                          borderRadius: 8,
-                          background:
-                            account.trust_mode === "temporary"
-                              ? "rgba(245, 158, 11, 0.12)"
-                              : "var(--bg-elevated)",
-                          border: `1px solid ${
-                            account.trust_mode === "temporary"
-                              ? "rgba(245, 158, 11, 0.4)"
-                              : "var(--border-subtle)"
-                          }`,
-                          color: "var(--text-secondary)",
-                          lineHeight: 1.45,
-                        }}
-                      >
-                        {account.trust_mode === "temporary"
-                          ? t("kuku.trustBadgeTemp", { mins: account.temp_idle_timeout_mins ?? 30 })
-                          : t("kuku.trustBadgeTrusted")}
-                      </div>
-                    )}
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        padding: "7px 10px",
+                        borderRadius: 8,
+                        background:
+                          account.trust_mode === "temporary"
+                            ? "rgba(245, 158, 11, 0.12)"
+                            : "var(--bg-elevated)",
+                        border: `1px solid ${
+                          account.trust_mode === "temporary"
+                            ? "rgba(245, 158, 11, 0.4)"
+                            : "var(--border-subtle)"
+                        }`,
+                        color:
+                          account.trust_mode === "temporary"
+                            ? "#d97706"
+                            : "var(--text-secondary)",
+                        fontWeight: account.trust_mode === "temporary" ? 600 : 400,
+                        lineHeight: 1.45,
+                      }}
+                    >
+                      {account.trust_mode === "temporary"
+                        ? t("kuku.trustBadgeTemp", { mins: account.temp_idle_timeout_mins ?? 30 })
+                        : t("kuku.trustBadgeTrusted")}
+                    </div>
                     {isMobile ? (
                       <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 2 }}>
                         <button className="kr-btn primary" onClick={onOpenQrScanner}>
@@ -518,18 +520,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </div>
                       </div>
                     ) : (
-                      <>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 2 }}>
                         {account.cloud_url && (
-                          <div style={{ display: "flex", gap: 8 }}>
-                            <button className="kr-btn" onClick={onOpenAccountManage}>
-                              {t("app.accountManageBtn")}
-                            </button>
-                          </div>
+                          <button className="kr-btn" onClick={onOpenAccountManage}>
+                            {t("app.accountManageBtn")}
+                          </button>
                         )}
-                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
-                          {t("kuku.desktopNoSignOutHint")}
-                        </div>
-                      </>
+                        <button className="kr-btn danger" onClick={onSignOut}>
+                          {t("app.signOutBtn")}
+                        </button>
+                      </div>
                     )}
                   </>
                 ) : (

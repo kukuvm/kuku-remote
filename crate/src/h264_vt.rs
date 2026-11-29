@@ -31,33 +31,21 @@ pub fn compute_scaled_even_dims(src_w: u32, src_h: u32, max_short_edge_px: u32) 
     (dw, dh)
 }
 
-/// Fast integer BT.601 studio-swing RGBA8888 -> NV12 (`Y` plane + interleaved `UV` plane) converter
-/// used by the Windows Media Foundation H.264 encoder.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-pub(crate) fn rgba_to_nv12(
+fn convert_rgba_band_to_nv12(
     rgba: &[u8],
-    src_w: u32,
-    even_w: u32,
-    even_h: u32,
-    out_nv12: &mut Vec<u8>,
-) -> Result<(), String> {
-    let ew = even_w as usize;
-    let eh = even_h as usize;
-    let src_stride = (src_w as usize).saturating_mul(4);
-    let needed = src_stride.saturating_mul(eh);
-    if ew < 2 || eh < 2 || (ew & 1) != 0 || (eh & 1) != 0 || rgba.len() < needed {
-        return Err("invalid dimensions or short RGBA buffer for NV12 conversion".into());
-    }
-    let y_size = ew * eh;
-    let uv_size = y_size / 2;
-    out_nv12.resize(y_size + uv_size, 0);
-    let (y_plane, uv_plane) = out_nv12.split_at_mut(y_size);
-
-    for py in (0..eh).step_by(2) {
+    src_stride: usize,
+    ew: usize,
+    y_start_row: usize,
+    y_band: &mut [u8],
+    uv_band: &mut [u8],
+) {
+    let band_rows = y_band.len() / ew;
+    for local_py in (0..band_rows).step_by(2) {
+        let py = y_start_row + local_py;
         let r0 = &rgba[py * src_stride..py * src_stride + ew * 4];
         let r1 = &rgba[(py + 1) * src_stride..(py + 1) * src_stride + ew * 4];
-        let (y_row0, y_row1) = y_plane[py * ew..(py + 2) * ew].split_at_mut(ew);
-        let uv_row = &mut uv_plane[(py / 2) * ew..(py / 2 + 1) * ew];
+        let (y_row0, y_row1) = y_band[local_py * ew..(local_py + 2) * ew].split_at_mut(ew);
+        let uv_row = &mut uv_band[(local_py / 2) * ew..(local_py / 2 + 1) * ew];
 
         for px in (0..ew).step_by(2) {
             let b00 = px * 4;
@@ -90,6 +78,51 @@ pub(crate) fn rgba_to_nv12(
             uv_row[px] = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
             uv_row[px + 1] = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
         }
+    }
+}
+
+/// Fast integer BT.601 studio-swing RGBA8888 -> NV12 (`Y` plane + interleaved `UV` plane) converter
+/// used by the Windows Media Foundation H.264 encoder. Parallelizes across 4 worker slices on >=720p.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn rgba_to_nv12(
+    rgba: &[u8],
+    src_w: u32,
+    even_w: u32,
+    even_h: u32,
+    out_nv12: &mut Vec<u8>,
+) -> Result<(), String> {
+    let ew = even_w as usize;
+    let eh = even_h as usize;
+    let src_stride = (src_w as usize).saturating_mul(4);
+    let needed = src_stride.saturating_mul(eh);
+    if ew < 2 || eh < 2 || (ew & 1) != 0 || (eh & 1) != 0 || rgba.len() < needed {
+        return Err("invalid dimensions or short RGBA buffer for NV12 conversion".into());
+    }
+    let y_size = ew * eh;
+    let uv_size = y_size / 2;
+    out_nv12.resize(y_size + uv_size, 0);
+    let (y_plane, uv_plane) = out_nv12.split_at_mut(y_size);
+
+    let row_pairs = eh / 2;
+    if ew * eh >= 1280 * 720 && row_pairs >= 8 {
+        let bands = 4usize;
+        let pairs_per_band = row_pairs.div_ceil(bands);
+        let y_chunk = pairs_per_band * 2 * ew;
+        let uv_chunk = pairs_per_band * ew;
+        std::thread::scope(|s| {
+            for (band_idx, (y_sub, uv_sub)) in y_plane
+                .chunks_mut(y_chunk)
+                .zip(uv_plane.chunks_mut(uv_chunk))
+                .enumerate()
+            {
+                let start_row = band_idx * pairs_per_band * 2;
+                s.spawn(move || {
+                    convert_rgba_band_to_nv12(rgba, src_stride, ew, start_row, y_sub, uv_sub);
+                });
+            }
+        });
+    } else {
+        convert_rgba_band_to_nv12(rgba, src_stride, ew, 0, y_plane, uv_plane);
     }
     Ok(())
 }
@@ -1072,6 +1105,14 @@ mod win_mf {
     /// Built-in Windows 10/11 synchronous H.264 encoder MFT (`mfh264enc.dll`).
     const CLSID_CMS_H264_ENCODER_MFT: GUID =
         GUID::from_u128(0x6ca50344_051a_4ded_9779_a43305165e35);
+    /// `CODECAPI_AVEncCommonQualityVsSpeed` (`0` = fastest 144Hz real-time encode, `100` = slowest).
+    const CODECAPI_QUALITY_VS_SPEED: GUID =
+        GUID::from_u128(0x9cbfa324_953a_49c3_b5be_6c2b0f8f25b6);
+    /// `CODECAPI_AVEncNumWorkerThreads` (multi-threaded slice encoding for high-FPS 1440p/4K).
+    const CODECAPI_NUM_WORKER_THREADS: GUID =
+        GUID::from_u128(0xb0c8bf60_16f7_4951_a30b_1a1609493b8d);
+    /// `eAVEncH264VProfile_Main` (`77`), supporting H.264 Level 5.2 (`2560x1440 @ 144fps`).
+    const H264_PROFILE_MAIN: u32 = 77;
 
     fn make_variant_bool_true() -> VARIANT {
         VARIANT {
@@ -1136,27 +1177,33 @@ mod win_mf {
         ) -> Result<Self, String> {
             let even_w = (width & !1).max(16);
             let even_h = (height & !1).max(16);
-            let fps_clamped = fps.clamp(8, 120);
-            let bps_clamped = bitrate_bps.clamp(100_000, 20_000_000);
+            let fps_clamped = fps.clamp(8, 144);
+            let bps_clamped = bitrate_bps.clamp(100_000, 35_000_000);
 
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 MFStartup(MF_VERSION, 0).map_err(|e| format!("MFStartup failed: {e}"))?;
 
-                let transform: IMFTransform = match CoCreateInstance(
-                    &CLSID_CMS_H264_ENCODER_MFT,
-                    None,
-                    CLSCTX_INPROC_SERVER,
-                ) {
+                // Prefer GPU hardware / vendor synchronous H.264 MFTs first, falling back to `mfh264enc.dll`.
+                let transform: IMFTransform = match Self::enum_sync_h264_mft() {
                     Ok(t) => t,
-                    Err(_) => Self::enum_sync_h264_mft()?,
+                    Err(_) => CoCreateInstance(
+                        &CLSID_CMS_H264_ENCODER_MFT,
+                        None,
+                        CLSCTX_INPROC_SERVER,
+                    )
+                    .map_err(|e| format!("CoCreateInstance H264 MFT failed: {e}"))?,
                 };
 
                 let codec_api: Option<ICodecAPI> = transform.cast().ok();
                 if let Some(ref api) = codec_api {
                     let v_true = make_variant_bool_true();
                     let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
-                    let v_gop = make_variant_u32((fps_clamped * 12).clamp(90, 720));
+                    let v_speed = make_variant_u32(0);
+                    let _ = api.SetValue(&CODECAPI_QUALITY_VS_SPEED, &v_speed);
+                    let v_threads = make_variant_u32(8);
+                    let _ = api.SetValue(&CODECAPI_NUM_WORKER_THREADS, &v_threads);
+                    let v_gop = make_variant_u32((fps_clamped * 12).clamp(90, 960));
                     let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
                     let v_bps = make_variant_u32(bps_clamped);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
@@ -1186,11 +1233,19 @@ mod win_mf {
                     .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                     .map_err(|e| e.to_string())?;
                 out_type
-                    .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)
+                    .SetUINT32(&MF_MT_MPEG2_PROFILE, H264_PROFILE_MAIN)
                     .map_err(|e| e.to_string())?;
-                transform
-                    .SetOutputType(0, &out_type, 0)
-                    .map_err(|e| format!("MFT SetOutputType(H264) failed: {e}"))?;
+                if transform.SetOutputType(0, &out_type, 0).is_err() {
+                    let _ = out_type
+                        .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32);
+                    if transform.SetOutputType(0, &out_type, 0).is_err() {
+                        // Retry at 60fps metadata if an older encoder caps header frame_rate at 60
+                        let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1u64);
+                        transform
+                            .SetOutputType(0, &out_type, 0)
+                            .map_err(|e| format!("MFT SetOutputType(H264) failed: {e}"))?;
+                    }
+                }
 
                 let in_type: IMFMediaType =
                     MFCreateMediaType().map_err(|e| format!("MFCreateMediaType in: {e}"))?;
@@ -1209,9 +1264,12 @@ mod win_mf {
                 in_type
                     .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                     .map_err(|e| e.to_string())?;
-                transform
-                    .SetInputType(0, &in_type, 0)
-                    .map_err(|e| format!("MFT SetInputType(NV12) failed: {e}"))?;
+                if transform.SetInputType(0, &in_type, 0).is_err() {
+                    let _ = in_type.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1u64);
+                    transform
+                        .SetInputType(0, &in_type, 0)
+                        .map_err(|e| format!("MFT SetInputType(NV12) failed: {e}"))?;
+                }
 
                 let out_info = transform
                     .GetOutputStreamInfo(0)
@@ -1242,6 +1300,9 @@ mod win_mf {
         }
 
         unsafe fn enum_sync_h264_mft() -> Result<IMFTransform, String> {
+            use windows::Win32::Media::MediaFoundation::{
+                MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+            };
             let out_reg = MFT_REGISTER_TYPE_INFO {
                 guidMajorType: MFMediaType_Video,
                 guidSubtype: MFVideoFormat_H264,
@@ -1249,11 +1310,16 @@ mod win_mf {
             let mut activates_ptr: *mut Option<IMFActivate> = ptr::null_mut();
             let mut count: u32 = 0;
             unsafe {
+                let flags = MFT_ENUM_FLAG(
+                    MFT_ENUM_FLAG_HARDWARE.0
+                        | MFT_ENUM_FLAG_SYNCMFT.0
+                        | MFT_ENUM_FLAG_SORTANDFILTER.0,
+                );
                 MFTEnumEx(
                     MFT_CATEGORY_VIDEO_ENCODER,
-                    MFT_ENUM_FLAG_SYNCMFT,
+                    flags,
                     None,
-                    Some(&out_reg),
+                    Some(&out_reg as *const MFT_REGISTER_TYPE_INFO),
                     &mut activates_ptr,
                     &mut count,
                 )
@@ -1270,7 +1336,7 @@ mod win_mf {
                         }
                     }
                 }
-                CoTaskMemFree(Some(activates_ptr.cast()));
+                CoTaskMemFree(Some(activates_ptr.cast_const().cast()));
                 found.ok_or_else(|| "ActivateObject::<IMFTransform> failed".into())
             }
         }
@@ -1288,7 +1354,7 @@ mod win_mf {
         }
 
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
-            let clamped = bitrate_bps.clamp(100_000, 20_000_000);
+            let clamped = bitrate_bps.clamp(100_000, 35_000_000);
             if clamped.abs_diff(self.bitrate_bps) < 40_000 {
                 return;
             }

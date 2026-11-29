@@ -154,8 +154,38 @@ fn is_usable_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
     true
 }
 
+pub fn is_cgnat_or_sdwan_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+/// Returns true when `ip` is a routable Global Unicast IPv6 (`2000::/3`, excluding documentation
+/// `2001:db8::/32` and legacy 6to4/Teredo tunnels) or Unique Local IPv6 (`fc00::/7`, e.g. Tailscale/WireGuard).
+pub fn is_usable_direct_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip.to_ipv4_mapped().is_some() {
+        return false;
+    }
+    let segs = ip.segments();
+    // Exclude link-local fe80::/10 (requires interface zone index, unroutable across peers)
+    if (segs[0] & 0xffc0) == 0xfe80 {
+        return false;
+    }
+    // Exclude documentation 2001:db8::/32, Teredo 2001:0000::/32, and legacy 6to4 2002::/16
+    if (segs[0] == 0x2001 && (segs[1] == 0x0db8 || segs[1] == 0x0000)) || segs[0] == 0x2002 {
+        return false;
+    }
+    // Exclude Clash / Sing-box Fake-IPv6 pool (fc00::/18, commonly fdfe:dcba:9876::/48 or fc00::/64)
+    // while keeping Tailscale ULA (fd7a:115c:a1e0::/48) and standard fd00::/8 LAN ULA.
+    if segs[0] == 0xfc00 || (segs[0] == 0xfdfe && segs[1] == 0xdcba) {
+        return false;
+    }
+    let is_global = (segs[0] & 0xe000) == 0x2000;
+    let is_ula = (segs[0] & 0xff00) == 0xfd00;
+    is_global || is_ula
+}
+
 #[cfg(unix)]
-fn collect_unix_lan_ipv4(krp_port: u16) -> Vec<String> {
+fn collect_unix_lan_addrs(krp_port: u16) -> Vec<String> {
     use std::ffi::CStr;
     let mut candidates: Vec<(u8, String)> = Vec::new();
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -170,29 +200,48 @@ fn collect_unix_lan_ipv4(krp_port: u16) -> Vec<String> {
             let is_up = (flags & libc::IFF_UP) != 0;
             let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
             let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
-            if is_up && !is_loopback && !is_p2p && !ifa.ifa_addr.is_null() {
+            if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
+                let name = if ifa.ifa_name.is_null() {
+                    String::new()
+                } else {
+                    CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
+                };
+                let is_physical_iface = name.starts_with("en")
+                    || name.starts_with("eth")
+                    || name.starts_with("wlan")
+                    || name.starts_with("wl");
+                let is_sdwan_iface = name.starts_with("tailscale")
+                    || name.starts_with("wg")
+                    || name.starts_with("zt")
+                    || name.starts_with("utun");
                 let sa_family = (*ifa.ifa_addr).sa_family as i32;
                 if sa_family == libc::AF_INET {
                     let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
                     let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    if is_usable_lan_ipv4(ip) {
-                        let name = if ifa.ifa_name.is_null() {
-                            String::new()
+                    if is_usable_lan_ipv4(ip) && (!is_p2p || (is_sdwan_iface && is_cgnat_or_sdwan_ipv4(ip))) {
+                        let prio = if is_p2p {
+                            2
                         } else {
-                            CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
-                        };
-                        let is_physical_iface = name.starts_with("en")
-                            || name.starts_with("eth")
-                            || name.starts_with("wlan")
-                            || name.starts_with("wl");
-                        let prio = match (ip.is_private(), is_physical_iface, name.starts_with("bridge")) {
-                            (true, true, false) => 0,
-                            (true, false, false) => 1,
-                            (true, _, true) => 3,
-                            (false, true, false) => 2,
-                            (false, _, _) => 4,
+                            match (ip.is_private(), is_physical_iface, name.starts_with("bridge")) {
+                                (true, true, false) => 0,
+                                (true, false, false) => 1,
+                                (true, _, true) => 3,
+                                (false, true, false) => 2,
+                                (false, _, _) => 4,
+                            }
                         };
                         candidates.push((prio, format!("{ip}:{krp_port}")));
+                    }
+                } else if sa_family == libc::AF_INET6 {
+                    let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
+                    let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    let is_tailscale_v6 = v6.segments()[0] == 0xfd7a && v6.segments()[1] == 0x115c;
+                    if sin6.sin6_scope_id == 0
+                        && is_usable_direct_ipv6(v6)
+                        && (!is_p2p || is_tailscale_v6)
+                    {
+                        let prio = if is_physical_iface { 2 } else { 3 };
+                        candidates.push((prio, format!("[{v6}]:{krp_port}")));
                     }
                 }
             }
@@ -210,11 +259,12 @@ fn collect_unix_lan_ipv4(krp_port: u16) -> Vec<String> {
     out
 }
 
-/// Detects the machine's active non-loopback, non-TUN LAN IPv4 addresses formatted as `"{ip}:{krp_port}"`,
-/// prioritizing physical Wi-Fi/Ethernet RFC 1918 interfaces (`en*`, `wlan*`, `eth*`).
+/// Detects the machine's active non-loopback, non-FakeIP LAN IPv4 (`"{ip}:{krp_port}"`) and
+/// routable Global/ULA IPv6 (`"[{ipv6}]:{krp_port}"`) addresses, prioritizing physical Wi-Fi/Ethernet
+/// interfaces followed by native ISP IPv6 and Tailscale/WireGuard P2P addresses.
 pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
     #[cfg(unix)]
-    let mut addrs = collect_unix_lan_ipv4(krp_port);
+    let mut addrs = collect_unix_lan_addrs(krp_port);
     #[cfg(not(unix))]
     let mut addrs = {
         use std::net::ToSocketAddrs;
@@ -224,8 +274,8 @@ pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
             if !clean.is_empty() {
                 if let Ok(resolved) = (clean, krp_port).to_socket_addrs() {
                     for sa in resolved {
-                        if let std::net::IpAddr::V4(v4) = sa.ip() {
-                            if is_usable_lan_ipv4(v4) {
+                        match sa.ip() {
+                            std::net::IpAddr::V4(v4) if is_usable_lan_ipv4(v4) => {
                                 let o = v4.octets();
                                 // Deprioritize WSL2 / Hyper-V Default Switch / Docker 172.16-31.x.1 virtual bridges
                                 let is_virtual_bridge =
@@ -234,11 +284,16 @@ pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
                                     (192, false) => 0,
                                     (10, false) => 1,
                                     (172, false) => 2,
+                                    (100, false) if is_cgnat_or_sdwan_ipv4(v4) => 2,
                                     (_, true) => 4,
                                     _ => 3,
                                 };
                                 win_candidates.push((prio, format!("{v4}:{krp_port}")));
                             }
+                            std::net::IpAddr::V6(v6) if is_usable_direct_ipv6(v6) => {
+                                win_candidates.push((2, format!("[{v6}]:{krp_port}")));
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -270,13 +325,30 @@ pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
             }
         }
     }
+
+    for v6_probe in ["[2400:3200::1]:53", "[2606:4700:4700::1111]:53"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
+            if sock.connect(v6_probe).is_ok() {
+                if let Ok(local) = sock.local_addr() {
+                    if let std::net::IpAddr::V6(v6) = local.ip() {
+                        if is_usable_direct_ipv6(v6) {
+                            let s = format!("[{v6}]:{krp_port}");
+                            if !addrs.contains(&s) {
+                                addrs.push(s);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     addrs
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
     fn filters_fake_ip_and_link_local_addresses() {
@@ -286,5 +358,17 @@ mod tests {
         assert!(!is_usable_lan_ipv4(Ipv4Addr::new(127, 0, 0, 1)));
         assert!(is_usable_lan_ipv4(Ipv4Addr::new(192, 168, 1, 7)));
         assert!(is_usable_lan_ipv4(Ipv4Addr::new(10, 0, 0, 12)));
+    }
+
+    #[test]
+    fn validates_direct_global_and_tailscale_ipv6_while_rejecting_link_local_and_fakeip() {
+        assert!(is_usable_direct_ipv6("240e:390:1234:5678::10".parse::<Ipv6Addr>().unwrap()));
+        assert!(is_usable_direct_ipv6("2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap()));
+        assert!(is_usable_direct_ipv6("fd7a:115c:a1e0::1234".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_usable_direct_ipv6("::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_usable_direct_ipv6("fe80::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_usable_direct_ipv6("2001:db8::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_usable_direct_ipv6("fc00::1".parse::<Ipv6Addr>().unwrap()));
+        assert!(!is_usable_direct_ipv6("fdfe:dcba:9876::1".parse::<Ipv6Addr>().unwrap()));
     }
 }
