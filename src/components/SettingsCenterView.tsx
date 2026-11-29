@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
+import { remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   AgentHostStatusView,
   BuildFlavorInfo,
   ConnectedHostView,
   DesktopPermissionStatus,
+  DynamicNetworkProfile,
   EntitlementPolicy,
   MeshNodeSummary,
   OfficialRelayNodeCert,
@@ -185,6 +187,31 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     agentHostStatus?.host_name ?? ""
   );
   const [confirmSignOutDeviceId, setConfirmSignOutDeviceId] = useState<string | null>(null);
+  const [dynNetProfile, setDynNetProfile] = useState<DynamicNetworkProfile | null>(null);
+  const [syncingNetProfile, setSyncingNetProfile] = useState(false);
+
+  useEffect(() => {
+    void remoteApi
+      .getDynamicNetworkProfile()
+      .then((prof) => setDynNetProfile(prof))
+      .catch(() => {});
+  }, [activeMenu]);
+
+  const handleSyncDynamicNetworkProfile = async () => {
+    if (syncingNetProfile) return;
+    setSyncingNetProfile(true);
+    try {
+      const updated = await remoteApi.syncDynamicNetworkProfile();
+      setDynNetProfile(updated);
+    } catch {
+      // Fall back to local runtime snapshot
+      try {
+        setDynNetProfile(await remoteApi.getDynamicNetworkProfile());
+      } catch {}
+    } finally {
+      setSyncingNetProfile(false);
+    }
+  };
 
   useEffect(() => {
     if (agentHostStatus?.host_name) {
@@ -1675,6 +1702,42 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
                 >
                   {theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
+                </button>
+              </div>
+              <div
+                style={{
+                  marginTop: 4,
+                  paddingTop: 12,
+                  borderTop: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  flexWrap: "wrap",
+                }}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 13, fontWeight: 700 }}>
+                    {t("kuku.dynNetTitle")}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3 }}>
+                    {dynNetProfile
+                      ? t("kuku.dynNetDescActive", {
+                          rev: dynNetProfile.revision,
+                          label: dynNetProfile.profile_label,
+                          lanMbps: Math.round(dynNetProfile.lan_auto_bitrate_kbps / 1000),
+                          wanMbps: (dynNetProfile.wan_p2p_auto_bitrate_kbps / 1000).toFixed(1),
+                        })
+                      : t("kuku.dynNetDescFallback")}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="kr-btn primary"
+                  disabled={syncingNetProfile}
+                  onClick={() => void handleSyncDynamicNetworkProfile()}
+                >
+                  {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
                 </button>
               </div>
             </div>

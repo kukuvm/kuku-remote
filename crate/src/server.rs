@@ -911,15 +911,18 @@ impl SharedStreamHub {
             .map(|s| s.eff_fps)
             .max()
             .unwrap_or(30);
-        // Cap shared capture/encode FPS at 60Hz when ≥2 controllers view simultaneously so
+        // Cap shared capture/encode FPS when ≥2 controllers view simultaneously so
         // dual-viewer sessions stay buttery smooth without overloading GPU/CPU queues.
+        let multi_cap = crate::net_profile::active_network_profile()
+            .multi_viewer_fps_cap
+            .clamp(15, 120);
         let agg_moving_fps = if sub_count >= 2 {
-            max_moving_fps.min(60)
+            max_moving_fps.min(multi_cap)
         } else {
             max_moving_fps
         };
         let agg_eff_fps = if sub_count >= 2 {
-            max_eff_fps.min(60)
+            max_eff_fps.min(multi_cap)
         } else {
             max_eff_fps
         };
@@ -981,6 +984,10 @@ impl SharedStreamHub {
             }
             let st = guard.entry(target_id.to_owned()).or_default();
             let is_new_sub = !st.subscribers.contains_key(session_id);
+            if is_new_sub && !st.worker_running {
+                // Clear any stale encoder failure flag when a new viewer joins so H.264 can recover cleanly.
+                st.sw_h264_failed = false;
+            }
             st.subscribers.insert(session_id.to_owned(), spec);
             if force_kf || is_new_sub {
                 st.force_keyframe = true;
@@ -1059,6 +1066,7 @@ impl SharedStreamHub {
             let mut encoder: Option<VideoToolboxH264Encoder> = None;
             let mut encoder_hevc = false;
             let mut last_encoded_seq: u32 = 0;
+            let mut consecutive_enc_errors: u8 = 0;
 
             loop {
                 let step_cfg = {
@@ -1157,15 +1165,22 @@ impl SharedStreamHub {
                         encoder = ret_enc;
                         encoder_hevc = encoder.as_ref().is_some_and(|e| e.is_hevc());
                         if fatal_err {
-                            let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(st) = guard.get_mut(&target_id) {
-                                st.sw_h264_failed = true;
-                                st.worker_running = false;
-                                st.shared_ring.clear();
+                            consecutive_enc_errors = consecutive_enc_errors.saturating_add(1);
+                            encoder = None;
+                            if consecutive_enc_errors >= 8 {
+                                let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(st) = guard.get_mut(&target_id) {
+                                    st.sw_h264_failed = true;
+                                    st.worker_running = false;
+                                    st.shared_ring.clear();
+                                }
+                                hub.frame_notify.notify_waiters();
+                                break;
                             }
-                            hub.frame_notify.notify_waiters();
-                            break;
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                            continue;
                         }
+                        consecutive_enc_errors = 0;
                         if let Some(unit) = unit_opt {
                             last_encoded_seq = unit.seq;
                             let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
@@ -1860,31 +1875,41 @@ async fn serve_krp_ws_stream(
                             mask_outbound,
                         );
                         if let Some(ref mux) = udp_mux {
-                            let (ukey, _sid, ukey_hex, advertised_port) = match mux.relay_info.as_ref() {
-                                Some((rsid, rport)) => {
-                                    let (k, s, h) =
-                                        crate::udp_fast::generate_relay_udp_session_key(rsid);
-                                    (k, s, h, *rport)
-                                }
-                                None => {
-                                    let (k, s, h) = crate::udp_fast::generate_udp_session_key();
-                                    (k, s, h, mux.local_port)
-                                }
+                            let net_prof = crate::net_profile::active_network_profile();
+                            let allow_udp_for_session = if mux.relay_info.is_some() {
+                                net_prof.enable_relay_udp
+                            } else if is_lan {
+                                net_prof.enable_krp_udp_lan
+                            } else {
+                                net_prof.enable_krp_udp_wan
                             };
-                            if let Ok((uhandle, urx)) = mux.register_session(&ukey) {
-                                udp_inbound_rx = Some(urx);
-                                let _ = ctrl_tx.send(ServerCtrlOutbound::AttachUdp {
-                                    handle: Arc::new(uhandle),
-                                });
-                                for msg in &mut resp_list {
-                                    if let KrpRpcMessage::Welcome {
-                                        udp_port,
-                                        udp_key_hex,
-                                        ..
-                                    } = msg
-                                    {
-                                        *udp_port = Some(advertised_port);
-                                        *udp_key_hex = Some(ukey_hex.clone());
+                            if allow_udp_for_session {
+                                let (ukey, _sid, ukey_hex, advertised_port) = match mux.relay_info.as_ref() {
+                                    Some((rsid, rport)) => {
+                                        let (k, s, h) =
+                                            crate::udp_fast::generate_relay_udp_session_key(rsid);
+                                        (k, s, h, *rport)
+                                    }
+                                    None => {
+                                        let (k, s, h) = crate::udp_fast::generate_udp_session_key();
+                                        (k, s, h, mux.local_port)
+                                    }
+                                };
+                                if let Ok((uhandle, urx)) = mux.register_session(&ukey) {
+                                    udp_inbound_rx = Some(urx);
+                                    let _ = ctrl_tx.send(ServerCtrlOutbound::AttachUdp {
+                                        handle: Arc::new(uhandle),
+                                    });
+                                    for msg in &mut resp_list {
+                                        if let KrpRpcMessage::Welcome {
+                                            udp_port,
+                                            udp_key_hex,
+                                            ..
+                                        } = msg
+                                        {
+                                            *udp_port = Some(advertised_port);
+                                            *udp_key_hex = Some(ukey_hex.clone());
+                                        }
                                     }
                                 }
                             }
@@ -2115,7 +2140,8 @@ async fn serve_krp_ws_stream(
                         is_wan_or_relay,
                         true,
                     );
-                    for _ in 0..4 {
+                    let max_drain = if is_lan_direct { 4 } else { 1 };
+                    for _ in 0..max_drain {
                         if video_tx.capacity() == 0 || !qos.can_send(Instant::now(), is_lan_direct) {
                             break;
                         }
@@ -2181,7 +2207,7 @@ async fn serve_krp_ws_stream(
                     );
 
                     if use_shared_sw_enc {
-                        for _ in 0..4 {
+                        for _ in 0..max_drain {
                             if video_tx.capacity() == 0 || !qos.can_send(Instant::now(), is_lan_direct) {
                                 break;
                             }
@@ -2831,6 +2857,7 @@ async fn handle_rpc_text(
                 udp_port: None,
                 udp_key_hex: None,
                 reconnect_ticket: Some(reconn),
+                network_profile: Some(crate::net_profile::active_network_profile()),
             }],
             false,
         );
@@ -4414,6 +4441,9 @@ impl VideoQosController {
     }
 
     pub fn fec_group_size(&self) -> u8 {
+        if !crate::net_profile::active_network_profile().fec_enabled {
+            return 0;
+        }
         self.fec.active_group_size()
     }
 
@@ -4494,13 +4524,16 @@ impl VideoQosController {
     }
 
     fn max_in_flight_wan_bytes(&self) -> usize {
+        let base_kb = crate::net_profile::active_network_profile()
+            .wan_max_inflight_kb
+            .clamp(160, 4096) as usize;
         match self.quality_tier {
-            0 => 288 * 1024,
-            1 => 224 * 1024,
-            2 => 176 * 1024,
-            3 => 144 * 1024,
-            4 => 112 * 1024,
-            _ => 96 * 1024,
+            0 => base_kb * 1024,
+            1 => (base_kb * 3 / 4).max(256) * 1024,
+            2 => (base_kb * 9 / 16).max(192) * 1024,
+            3 => (base_kb * 13 / 32).max(160) * 1024,
+            4 => (base_kb * 5 / 16).max(128) * 1024,
+            _ => (base_kb / 4).max(112) * 1024,
         }
     }
 
@@ -4704,6 +4737,11 @@ impl VideoQosController {
             return true;
         }
         if self.h264_active {
+            // Never stall immediately after a single large 1080p IDR keyframe: always allow at least
+            // 1 follow-up delta P-frame in flight before byte-window pacing engages.
+            if self.in_flight.len() < 2 {
+                return true;
+            }
             let active_bytes: usize = self
                 .in_flight
                 .iter()
@@ -4781,14 +4819,15 @@ impl VideoQosController {
         base_max_h: u32,
         _is_first: bool,
         is_wan_or_relay: bool,
-        is_h264: bool,
+        _is_h264: bool,
     ) -> u32 {
+        let wan_cap = crate::net_profile::active_network_profile().wan_max_height_px;
         let tier_cap = if !is_wan_or_relay {
             0
-        } else if is_h264 {
-            1080
+        } else if wan_cap == 0 {
+            0
         } else {
-            1080
+            wan_cap.clamp(720, 2160)
         };
 
         let preset_cap = match self.preset {
@@ -4804,7 +4843,7 @@ impl VideoQosController {
             | StreamQualityPreset::Low
             | StreamQualityPreset::UltraLow => {
                 if is_wan_or_relay {
-                    1080
+                    tier_cap.max(1080)
                 } else {
                     0
                 }
@@ -4827,10 +4866,13 @@ impl VideoQosController {
         // Always-Crisp Per-Frame Sharpness Floor: keep bitrate >= 2.2–6.0 Mbps while lower tiers
         // proportionally pace down `effective_stream_fps` (`60 -> 8 FPS`), ensuring high bits-per-frame
         // (`QP <= 24`) so text and UI edges NEVER blur even on slow/high-RTT links!
+        let prof = crate::net_profile::active_network_profile();
         let raw_bps: u32 = match self.preset {
             StreamQualityPreset::Ultra => {
                 if is_lan && !is_relay {
-                    16_000_000
+                    prof.lan_auto_bitrate_kbps
+                        .saturating_mul(1000)
+                        .clamp(12_000_000, 35_000_000)
                 } else {
                     9_000_000
                 }
@@ -4853,19 +4895,31 @@ impl VideoQosController {
             StreamQualityPreset::UltraLow => 2_200_000,
             StreamQualityPreset::Auto => {
                 if is_lan && !is_relay {
+                    let lan_top = prof.lan_auto_bitrate_kbps.saturating_mul(1000).clamp(4_000_000, 35_000_000);
                     match self.quality_tier {
-                        0 => 14_000_000,
-                        1 => 9_000_000,
-                        2 => 6_000_000,
+                        0 => lan_top,
+                        1 => (lan_top * 2 / 3).max(9_000_000),
+                        2 => (lan_top * 7 / 16).max(6_000_000),
                         3 => 4_200_000,
                         4 => 3_200_000,
                         _ => 2_600_000,
                     }
-                } else {
+                } else if !is_relay {
+                    let wan_base = prof.wan_p2p_auto_bitrate_kbps.saturating_mul(1000).clamp(2_400_000, 20_000_000);
                     match self.quality_tier {
-                        0 => 6_000_000,
-                        1 => 4_500_000,
-                        2 => 3_500_000,
+                        0 => (wan_base * 5 / 4).min(15_000_000),
+                        1 => wan_base,
+                        2 => (wan_base * 3 / 4).max(3_600_000),
+                        3 => 2_900_000,
+                        4 => 2_400_000,
+                        _ => 2_200_000,
+                    }
+                } else {
+                    let relay_base = prof.relay_auto_bitrate_kbps.saturating_mul(1000).clamp(2_200_000, 15_000_000);
+                    match self.quality_tier {
+                        0 => (relay_base * 4 / 3).min(12_000_000),
+                        1 => relay_base,
+                        2 => (relay_base * 7 / 9).max(3_200_000),
                         3 => 2_800_000,
                         4 => 2_400_000,
                         _ => 2_200_000,

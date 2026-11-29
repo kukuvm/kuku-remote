@@ -103,27 +103,9 @@ pub(crate) fn rgba_to_nv12(
     out_nv12.resize(y_size + uv_size, 0);
     let (y_plane, uv_plane) = out_nv12.split_at_mut(y_size);
 
-    let row_pairs = eh / 2;
-    if ew * eh >= 1280 * 720 && row_pairs >= 8 {
-        let bands = 4usize;
-        let pairs_per_band = row_pairs.div_ceil(bands);
-        let y_chunk = pairs_per_band * 2 * ew;
-        let uv_chunk = pairs_per_band * ew;
-        std::thread::scope(|s| {
-            for (band_idx, (y_sub, uv_sub)) in y_plane
-                .chunks_mut(y_chunk)
-                .zip(uv_plane.chunks_mut(uv_chunk))
-                .enumerate()
-            {
-                let start_row = band_idx * pairs_per_band * 2;
-                s.spawn(move || {
-                    convert_rgba_band_to_nv12(rgba, src_stride, ew, start_row, y_sub, uv_sub);
-                });
-            }
-        });
-    } else {
-        convert_rgba_band_to_nv12(rgba, src_stride, ew, 0, y_plane, uv_plane);
-    }
+    // Single zero-allocation SIMD-autovectorized pass on the dedicated encode worker thread
+    // (avoids spawning OS kernel threads via `std::thread::scope` on every video frame).
+    convert_rgba_band_to_nv12(rgba, src_stride, ew, 0, y_plane, uv_plane);
     Ok(())
 }
 
@@ -1105,13 +1087,16 @@ mod win_mf {
     /// Built-in Windows 10/11 synchronous H.264 encoder MFT (`mfh264enc.dll`).
     const CLSID_CMS_H264_ENCODER_MFT: GUID =
         GUID::from_u128(0x6ca50344_051a_4ded_9779_a43305165e35);
-    /// `CODECAPI_AVEncCommonQualityVsSpeed` (`0` = fastest 144Hz real-time encode, `100` = slowest).
+    /// `CODECAPI_AVEncCommonQualityVsSpeed` (`0` = fastest, `100` = highest quality).
     const CODECAPI_QUALITY_VS_SPEED: GUID =
         GUID::from_u128(0x9cbfa324_953a_49c3_b5be_6c2b0f8f25b6);
     /// `CODECAPI_AVEncNumWorkerThreads` (multi-threaded slice encoding for high-FPS 1440p/4K).
     const CODECAPI_NUM_WORKER_THREADS: GUID =
         GUID::from_u128(0xb0c8bf60_16f7_4951_a30b_1a1609493b8d);
-    /// `eAVEncH264VProfile_Main` (`77`), supporting H.264 Level 5.2 (`2560x1440 @ 144fps`).
+    /// `CODECAPI_AVEncMPVDefaultBPictureCount` (`0` = zero B-frames for 0-frame lookahead latency).
+    const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
+        GUID::from_u128(0x3d98a31d_2b0a_4338_8d41_39f635609081);
+    /// `eAVEncH264VProfile_Main` (`77`), fallback when Baseline profile is rejected.
     const H264_PROFILE_MAIN: u32 = 77;
 
     fn make_variant_bool_true() -> VARIANT {
@@ -1184,24 +1169,40 @@ mod win_mf {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                 MFStartup(MF_VERSION, 0).map_err(|e| format!("MFStartup failed: {e}"))?;
 
-                // Prefer GPU hardware / vendor synchronous H.264 MFTs first, falling back to `mfh264enc.dll`.
-                let transform: IMFTransform = match Self::enum_sync_h264_mft() {
-                    Ok(t) => t,
-                    Err(_) => CoCreateInstance(
+                // Default to deterministic zero-lookahead `CLSID_CMS_H264_ENCODER_MFT` (`mfh264enc.dll`)
+                // unless dynamic cloud profile opts into vendor hardware sync MFTs (`win_prefer_hw_mft`).
+                let prefer_hw_mft = crate::net_profile::active_network_profile().win_prefer_hw_mft;
+                let transform: IMFTransform = if prefer_hw_mft {
+                    match Self::enum_sync_h264_mft() {
+                        Ok(t) => t,
+                        Err(_) => CoCreateInstance(
+                            &CLSID_CMS_H264_ENCODER_MFT,
+                            None,
+                            CLSCTX_INPROC_SERVER,
+                        )
+                        .map_err(|e| format!("CoCreateInstance H264 MFT failed: {e}"))?,
+                    }
+                } else {
+                    match CoCreateInstance(
                         &CLSID_CMS_H264_ENCODER_MFT,
                         None,
                         CLSCTX_INPROC_SERVER,
-                    )
-                    .map_err(|e| format!("CoCreateInstance H264 MFT failed: {e}"))?,
+                    ) {
+                        Ok(t) => t,
+                        Err(_) => Self::enum_sync_h264_mft()
+                            .map_err(|e| format!("CoCreateInstance & MFTEnumEx H264 failed: {e}"))?,
+                    }
                 };
 
                 let codec_api: Option<ICodecAPI> = transform.cast().ok();
                 if let Some(ref api) = codec_api {
                     let v_true = make_variant_bool_true();
                     let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
-                    let v_speed = make_variant_u32(0);
+                    let v_zero_b = make_variant_u32(0);
+                    let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &v_zero_b);
+                    let v_speed = make_variant_u32(15);
                     let _ = api.SetValue(&CODECAPI_QUALITY_VS_SPEED, &v_speed);
-                    let v_threads = make_variant_u32(8);
+                    let v_threads = make_variant_u32(4);
                     let _ = api.SetValue(&CODECAPI_NUM_WORKER_THREADS, &v_threads);
                     let v_gop = make_variant_u32((fps_clamped * 12).clamp(90, 960));
                     let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
@@ -1232,18 +1233,23 @@ mod win_mf {
                 out_type
                     .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                     .map_err(|e| e.to_string())?;
+                // Prefer Baseline profile (`66`) first because H.264 Baseline forbids B-slices by spec,
+                // guaranteeing immediate 1-in-1-out zero-buffering output on every Windows GPU/CPU!
                 out_type
-                    .SetUINT32(&MF_MT_MPEG2_PROFILE, H264_PROFILE_MAIN)
+                    .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)
                     .map_err(|e| e.to_string())?;
                 if transform.SetOutputType(0, &out_type, 0).is_err() {
-                    let _ = out_type
-                        .SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32);
+                    // Retry Baseline with 60fps VUI metadata (actual sample cadence still runs up to 144Hz via `pts_100ns`)
+                    let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1u64);
                     if transform.SetOutputType(0, &out_type, 0).is_err() {
-                        // Retry at 60fps metadata if an older encoder caps header frame_rate at 60
-                        let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1u64);
-                        transform
-                            .SetOutputType(0, &out_type, 0)
-                            .map_err(|e| format!("MFT SetOutputType(H264) failed: {e}"))?;
+                        let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, frame_rate_packed);
+                        let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, H264_PROFILE_MAIN);
+                        if transform.SetOutputType(0, &out_type, 0).is_err() {
+                            let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1u64);
+                            transform
+                                .SetOutputType(0, &out_type, 0)
+                                .map_err(|e| format!("MFT SetOutputType(H264) failed: {e}"))?;
+                        }
                     }
                 }
 
@@ -1509,14 +1515,15 @@ mod win_mf {
                             }
                         }
                         Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                            break;
+                            // Encoder buffered this sample for pipeline warmup; NEVER treat as fatal!
+                            return Ok((Vec::new(), false, self.width, self.height));
                         }
                         Err(e) => {
                             return Err(format!("MFT ProcessOutput failed: {e}"));
                         }
                     }
                 }
-                Err("Media Foundation H.264 produced no output frame".into())
+                Ok((Vec::new(), false, self.width, self.height))
             }
         }
     }

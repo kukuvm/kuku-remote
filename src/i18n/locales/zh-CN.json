@@ -775,7 +775,12 @@
     "winAdminTitle": "管理员权限（控制任务管理器与高权限窗口）",
     "winAdminReady": "已获管理员权限",
     "winAdminBtn": "以管理员身份重启",
-    "winAdminDesc": "受 Windows UIPI 隔离保护限制，未提权时远控键鼠无法点击任务管理器或安装程序窗口"
+    "winAdminDesc": "受 Windows UIPI 隔离保护限制，未提权时远控键鼠无法点击任务管理器或安装程序窗口",
+    "dynNetTitle": "云端动态传输协议引擎（免更新热下发）",
+    "dynNetDescActive": "当前策略 v{rev} ({label}) · 内网 {lanMbps}Mbps / 外网直连 {wanMbps}Mbps · 实时热生效",
+    "dynNetDescFallback": "内置高速 P2P / 零阻塞流控策略已就绪，支持云端秒级热更新",
+    "dynNetSyncBtn": "同步云端网络策略",
+    "dynNetSyncingBtn": "同步中..."
   },
   "proHome": {
     "toolbarBack": "后退",

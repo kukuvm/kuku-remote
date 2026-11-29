@@ -988,6 +988,14 @@ export const remoteApi = {
     return invoke<boolean>("ensure_mobile_camera_permission");
   },
 
+  getDynamicNetworkProfile(): Promise<import("../types/remote").DynamicNetworkProfile> {
+    return invoke<import("../types/remote").DynamicNetworkProfile>("get_dynamic_network_profile");
+  },
+
+  syncDynamicNetworkProfile(): Promise<import("../types/remote").DynamicNetworkProfile> {
+    return invoke<import("../types/remote").DynamicNetworkProfile>("sync_dynamic_network_profile");
+  },
+
   async stageLocalPackageFile(file: File): Promise<string> {
     const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const buf = new Uint8Array(await file.arrayBuffer());

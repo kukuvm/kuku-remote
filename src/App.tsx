@@ -300,9 +300,7 @@ export default function App() {
     directDownActive: false,
   });
   const [qualityPreset, setQualityPreset] = useState<StreamQualityPreset>("auto");
-  const [targetStreamFps, setTargetStreamFps] = useState<number>(() =>
-    isMobileClient() ? 60 : 144
-  );
+  const [targetStreamFps, setTargetStreamFps] = useState<number>(60);
   const [customBitrateMbps, setCustomBitrateMbps] = useState<number | null>(null);
   const [sessionTrafficBytes, setSessionTrafficBytes] = useState<number>(0);
   const [liveRttMs, setLiveRttMs] = useState<number>(0);
@@ -588,26 +586,36 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    type KukuImeWin = Window & {
+      __KUKU_ROOT_HEIGHT__?: number;
+      __KUKU_WEBVIEW_TOP__?: number;
+      __KUKU_WIN_HEIGHT__?: number;
+      __KUKU_IME_RAW__?: number;
+      __KUKU_IME_OVERLAP__?: number;
+      __KUKU_IME_BOTTOM__?: number;
+    };
+    const w = window as KukuImeWin;
     const vv = window.visualViewport;
     let fullHeight = window.innerHeight;
     let lastOrient = window.innerWidth > window.innerHeight;
-    let nativeIme =
-      Number((window as Window & { __KUKU_IME_BOTTOM__?: number }).__KUKU_IME_BOTTOM__ ?? 0) || 0;
 
     const recomputeInset = () => {
       const curOrient = window.innerWidth > window.innerHeight;
+      const nativeRaw = Number(w.__KUKU_IME_RAW__ ?? w.__KUKU_IME_BOTTOM__ ?? 0) || 0;
+      const hasNativeBridge = typeof w.__KUKU_IME_OVERLAP__ === "number" || typeof w.__KUKU_ROOT_HEIGHT__ === "number";
+
       if (curOrient !== lastOrient) {
         lastOrient = curOrient;
         fullHeight = window.innerHeight;
-      } else if (nativeIme <= 0 && window.innerHeight > fullHeight) {
+      } else if (nativeRaw <= 0 && window.innerHeight > fullHeight) {
         fullHeight = window.innerHeight;
       }
-      const nativeWinH =
-        Number((window as Window & { __KUKU_WIN_HEIGHT__?: number }).__KUKU_WIN_HEIGHT__ ?? 0) ||
-        fullHeight;
+
       const vvBottom = vv ? vv.offsetTop + vv.height : window.innerHeight;
-      const vvImeRaw = vv ? Math.max(0, Math.round(Math.max(fullHeight, window.innerHeight) - vvBottom)) : 0;
-      const rawImePx = Math.max(nativeIme, vvImeRaw);
+      const vvImeRaw = vv
+        ? Math.max(0, Math.round(Math.max(fullHeight, window.innerHeight) - vvBottom))
+        : 0;
+      const rawImePx = Math.max(nativeRaw, vvImeRaw);
       const imeOpen = rawImePx > 48;
       setSoftKeyboardVisible(imeOpen);
 
@@ -615,26 +623,39 @@ export default function App() {
         setKeyboardInsetPx(0);
         return;
       }
-      // Measure TRUE uncompensated overlap against the rendered `.kr-shell` / `#root` container:
-      // On Android Chromium WebViews where `height: 100dvh` ALREADY shrinks `.kr-shell` to sit flush
-      // above the soft keyboard (`shellBottom <= visibleBottomY + 6`), `uncompensated` is `0px`,
-      // preventing the 2x keyboard-height double-offset black gap! On iOS / non-shrinking viewports,
-      // `shellBottom - visibleBottomY` equals the exact 1x keyboard overlap.
-      const visibleBottomY =
-        nativeIme > 48 && nativeWinH > 0
-          ? Math.min(vvBottom, nativeWinH - nativeIme)
-          : vvBottom;
+
       const shellEl =
         (document.querySelector(".kr-shell") as HTMLElement | null) ??
         document.getElementById("root");
       const shellBottom = shellEl ? shellEl.getBoundingClientRect().bottom : window.innerHeight;
-      const uncompensated = Math.max(0, Math.round(shellBottom - visibleBottomY));
+
+      if (hasNativeBridge && nativeRaw > 48) {
+        // Invariant screen-coordinate formula on Android:
+        // `imeTopInCss = (rootScreenHeight - imeRawHeight) - webViewTop` NEVER depends on whether
+        // `adjustResize` or `100dvh` has shrunk `webView.height` yet!
+        // - If `.kr-shell` ALREADY shrank to `imeTopInCss`, `shellBottom - imeTopInCss == 0px` (zero double-gap!).
+        // - If `.kr-shell` stayed full-screen, `shellBottom - imeTopInCss == 1x imeRawHeight`.
+        const rootH = Number(w.__KUKU_ROOT_HEIGHT__ ?? 0) || 0;
+        const wvTop = Number(w.__KUKU_WEBVIEW_TOP__ ?? 0) || 0;
+        const nativeOverlap = Number(w.__KUKU_IME_OVERLAP__ ?? 0) || 0;
+        const imeTopInCss =
+          rootH > nativeRaw
+            ? rootH - nativeRaw - wvTop
+            : window.innerHeight - nativeOverlap;
+        const uncompensated = Math.max(
+          0,
+          Math.min(nativeRaw, Math.round(shellBottom - imeTopInCss))
+        );
+        setKeyboardInsetPx(uncompensated > 8 ? uncompensated : 0);
+        return;
+      }
+
+      // iOS / standard browser visualViewport path
+      const uncompensated = Math.max(0, Math.round(shellBottom - vvBottom));
       setKeyboardInsetPx(uncompensated > 8 ? uncompensated : 0);
     };
 
-    const onNativeIme = (ev: Event) => {
-      const detail = (ev as CustomEvent<number>).detail;
-      nativeIme = typeof detail === "number" && Number.isFinite(detail) ? detail : 0;
+    const onNativeIme = () => {
       recomputeInset();
     };
 

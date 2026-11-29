@@ -488,3 +488,38 @@ export interface CloudFeedbackStatusItem {
   created_at_ms: number;
   replies: CloudFeedbackReplyPublic[];
 }
+
+export interface DynamicNetworkProfile {
+  revision: number;
+  profile_label: string;
+  updated_at_ms: number;
+  enable_ipv6_direct: boolean;
+  enable_cgnat_direct: boolean;
+  enable_stun_discovery: boolean;
+  stun_servers: string[];
+  stun_timeout_ms: number;
+  enable_udp_hole_punch: boolean;
+  enable_tcp_simul_open: boolean;
+  force_relay_only: boolean;
+  lan_probe_timeout_ms: number;
+  wan_probe_timeout_ms: number;
+  lan_head_start_ms: number;
+  ipv6_head_start_ms: number;
+  wan_ipv4_head_start_ms: number;
+  relay_p2p_tiebreak_ms: number;
+  enable_krp_udp_lan: boolean;
+  enable_krp_udp_wan: boolean;
+  enable_relay_udp: boolean;
+  fec_enabled: boolean;
+  wan_max_inflight_kb: number;
+  lan_default_fps: number;
+  wan_p2p_default_fps: number;
+  relay_default_fps: number;
+  lan_auto_bitrate_kbps: number;
+  wan_p2p_auto_bitrate_kbps: number;
+  relay_auto_bitrate_kbps: number;
+  wan_max_height_px: number;
+  relay_max_height_px: number;
+  multi_viewer_fps_cap: number;
+  win_prefer_hw_mft: boolean;
+}

@@ -3758,3 +3758,22 @@ pub async fn ensure_mobile_camera_permission(app: AppHandle) -> bool {
         true
     }
 }
+
+#[tauri::command]
+pub fn get_dynamic_network_profile() -> kuku_proto::DynamicNetworkProfile {
+    kuku_remote::active_network_profile()
+}
+
+#[tauri::command]
+pub async fn sync_dynamic_network_profile(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::DynamicNetworkProfile, String> {
+    let base_url = state
+        .account
+        .read()
+        .ok()
+        .and_then(|a| a.cloud_url.clone())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+    kuku_remote::refresh_network_profile_from_cloud(&base_url).await
+}
