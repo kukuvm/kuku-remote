@@ -45,6 +45,10 @@ import { HostGuardFloatingWindow, InAppHostGuardStrip } from "./components/HostG
 import { RemoteStageView } from "./components/RemoteStageView";
 import { TransferToolsView } from "./components/TransferToolsView";
 import { SettingsCenterView } from "./components/SettingsCenterView";
+import {
+  StartupUpdateAndAnnouncementPopups,
+  useOfficialAnnouncementsState,
+} from "./components/UpdateAndAnnouncementCenter";
 import { AboutAndFeedbackModal } from "./components/AboutAndFeedbackModal";
 import {
   AddDeviceModal,
@@ -376,8 +380,8 @@ export default function App() {
       return {};
     }
   });
-  const [forceSafeRelay, setForceSafeRelay] = useState<boolean>(false);
   const [miniPipOpen, setMiniPipOpen] = useState<boolean>(false);
+  const { unreadCount: unreadNoticesCount } = useOfficialAnnouncementsState();
   const [relativeMouseLocked, setRelativeMouseLocked] = useState(false);
   const [remoteCursorCss, setRemoteCursorCss] = useState("default");
   const [autoClipboard, setAutoClipboard] = useState(false);
@@ -2125,7 +2129,6 @@ export default function App() {
   useEffect(() => {
     h264RuntimeFailedRef.current = false;
     hevcRuntimeFailedRef.current = false;
-    setForceSafeRelay(false);
     setLiveSpeedKbps(0);
     virtualCursorRef.current = { x: 0.5, y: 0.5, visible: false, dragging: false };
     setVirtualCursor(virtualCursorRef.current);
@@ -4067,22 +4070,9 @@ export default function App() {
           .then(() => remoteApi.sendRemoteText(activeHost.host_id, `${pwd}\n`))
           .catch((e) => showToast(String(e)));
       }}
-      forceSafeRelay={forceSafeRelay}
+      forceSafeRelay={false}
       onToggleForceSafeRelay={() => {
-        if (!activeHost) return;
-        const next = !forceSafeRelay;
-        setForceSafeRelay(next);
-        if (next) {
-          void remoteApi
-            .reconnectHostViaRelay(activeHost.host_id, pinInput || null)
-            .then(() => refreshHosts())
-            .then(() => setStreamReconnectNonce((n) => n + 1))
-            .then(() => showToast(t("kuku.relaySwitchedToast")))
-            .catch((e) => {
-              setForceSafeRelay(false);
-              showToast(String(e));
-            });
-        }
+        // Direct P2P is strictly enforced whenever available; manual switching to Official Relay is disabled.
       }}
       onEnterMiniWindow={() => {
         setCssRotated90(false);
@@ -5147,6 +5137,13 @@ export default function App() {
         }}
       />
 
+      <StartupUpdateAndAnnouncementPopups
+        enabled={windowView.kind === "main" && activeSection !== "stage" && !appLocked}
+        language={language}
+        t={t}
+        onShowToast={showToast}
+      />
+
       {isMobileUi && (
         <MobileAppLockOverlay
           locked={appLocked}
@@ -6118,10 +6115,32 @@ export default function App() {
           <button
             type="button"
             className={`kr-mobile-tab-btn ${activeSection === "settings" ? "active" : ""}`}
+            style={{ position: "relative" }}
             onClick={() => setActiveSection("settings")}
           >
             <UserAvatarIcon size={19} />
             <span>{t("mobile.tabMe")}</span>
+            {unreadNoticesCount > 0 && (
+              <span
+                style={{
+                  position: "absolute",
+                  top: 5,
+                  right: "24%",
+                  minWidth: 15,
+                  height: 15,
+                  padding: "0 4px",
+                  borderRadius: 999,
+                  background: "#ef4444",
+                  color: "#ffffff",
+                  fontSize: 9.5,
+                  fontWeight: 800,
+                  lineHeight: "15px",
+                  textAlign: "center",
+                }}
+              >
+                {unreadNoticesCount}
+              </span>
+            )}
           </button>
         </nav>
       </div>

@@ -765,12 +765,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       : 3;
                   const signalColor =
                     signalBars === 1 ? "#ef4444" : signalBars === 2 ? "#f59e0b" : "#22c55e";
+                  const speedBytesKB = liveSpeedKbps / 8;
                   const liveSpeedText =
-                    liveSpeedKbps <= 1
+                    speedBytesKB < 0.5
                       ? t("kuku.netIdleZeroSpeed")
-                      : liveSpeedKbps >= 1024
-                      ? `${(liveSpeedKbps / 1000).toFixed(1)} Mbps`
-                      : `${Math.max(1, Math.round(liveSpeedKbps / 8))} KB/s`;
+                      : speedBytesKB >= 1024
+                      ? `${(speedBytesKB / 1024).toFixed(2)} MB/s`
+                      : `${Math.max(1, Math.round(speedBytesKB))} KB/s`;
+                  const compactSpeedText =
+                    speedBytesKB >= 1024
+                      ? `${(speedBytesKB / 1024).toFixed(1)} MB/s`
+                      : `${Math.max(1, Math.round(speedBytesKB))} KB/s`;
                   const transportText = udpFastActive
                     ? t("kuku.signalDualChannelUdp")
                     : activeHost.transport_kind === "direct_p2p"
@@ -817,15 +822,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                   background: signalColor,
                                 }}
                               />
-                              <span style={{ color: "#67e8f9", fontVariantNumeric: "tabular-nums" }}>
+                              <span
+                                style={{
+                                  color: "#67e8f9",
+                                  fontVariantNumeric: "tabular-nums",
+                                  whiteSpace: "nowrap",
+                                }}
+                              >
                                 {streamStats.fps}fps
-                                {liveSpeedKbps > 0
-                                  ? ` · ${
-                                      liveSpeedKbps >= 1024
-                                        ? `${(liveSpeedKbps / 1024).toFixed(1)}M`
-                                        : `${Math.max(1, Math.round(liveSpeedKbps / 8))}KB/s`
-                                    }`
-                                  : ""}
+                                {speedBytesKB >= 0.5 ? ` · ${compactSpeedText}` : ""}
                                 {effRtt > 0 ? ` · ${effRtt}ms` : ""}
                               </span>
                             </>
@@ -952,12 +957,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               className="kr-kuku-hud-pill kr-kuku-floating-ctl"
                               style={{
                                 borderColor: "rgba(129, 140, 248, 0.55)",
-                                background: "rgba(30, 27, 75, 0.82)",
+                                background: "rgba(30, 27, 75, 0.86)",
+                                whiteSpace: "nowrap",
+                                flexShrink: 0,
+                                gap: 8,
                               }}
                               onClick={onToggleViewOnlyMode}
                             >
-                              <span>{t("proHome.viewModeBarLabel")}</span>
-                              <span style={{ color: "#67e8f9" }}>{t("proHome.viewModeResumeCtrl")}</span>
+                              <span style={{ whiteSpace: "nowrap" }}>{t("proHome.viewModeBarLabel")}</span>
+                              <span style={{ color: "#67e8f9", whiteSpace: "nowrap" }}>
+                                {t("proHome.viewModeResumeCtrl")}
+                              </span>
                             </button>
                           )}
                         </div>
@@ -1131,16 +1141,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         )}
                       </div>
 
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                        {viewOnlyMode && (
-                          <button
-                            type="button"
-                            className="kr-kuku-hud-pill kr-kuku-floating-ctl"
-                            onClick={onToggleViewOnlyMode}
-                          >
-                            <span style={{ color: "#fbbf24" }}>{t("kuku.viewOnlyHud")}</span>
-                          </button>
-                        )}
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                         {isDesktopTarget &&
                           (viewport.zoom > 1.02 ||
                             Math.abs(viewport.panX) > 0.02 ||
@@ -1149,6 +1150,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             <button
                               type="button"
                               className="kr-kuku-hud-pill kr-kuku-floating-ctl"
+                              style={{ whiteSpace: "nowrap", flexShrink: 0 }}
                               onClick={onResetViewport}
                             >
                               <span>{Math.round(viewport.zoom * 100)}%</span>
@@ -1630,7 +1632,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         <div
                           style={{
                             position: "absolute",
-                            right: isLandscapeStage ? 68 : 12,
+                            right: isLandscapeStage
+                              ? "calc(96px + max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))"
+                              : 12,
                             bottom: isLandscapeStage ? 22 : 148,
                             display: "flex",
                             alignItems: "center",

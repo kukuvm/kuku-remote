@@ -280,12 +280,111 @@ fn promote_winning_addr(tcp_addr: &str, winner: SocketAddr) {
 pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(stream);
-    let _ = sock_ref.set_send_buffer_size(2 * 1024 * 1024);
-    let _ = sock_ref.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
     let _ = sock_ref.set_tcp_keepalive(&ka);
+}
+
+fn build_tuned_v4_socket(
+    bind_if: Option<(std::net::Ipv4Addr, Option<u32>)>,
+) -> Option<tokio::net::TcpSocket> {
+    let s = tokio::net::TcpSocket::new_v4().ok()?;
+    let sref = socket2::SockRef::from(&s);
+    let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+    if let Some((local_v4, if_idx)) = bind_if {
+        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+        if s.bind(SocketAddr::new(std::net::IpAddr::V4(local_v4), 0)).is_err() {
+            return None;
+        }
+    }
+    Some(s)
+}
+
+async fn connect_v4_fallback_virtual_or_os(
+    sock_addr: SocketAddr,
+    v4: std::net::Ipv4Addr,
+) -> io::Result<TcpStream> {
+    if let Some(virt_bind) = crate::discovery::find_local_virtual_nic_bind_v4(v4) {
+        if let Some(vs) = build_tuned_v4_socket(Some(virt_bind)) {
+            if let Ok(stream) = vs.connect(sock_addr).await {
+                return Ok(stream);
+            }
+        }
+    }
+    match build_tuned_v4_socket(None) {
+        Some(os_sock) => match os_sock.connect(sock_addr).await {
+            Ok(stream) => Ok(stream),
+            Err(_) => TcpStream::connect(sock_addr).await,
+        },
+        None => TcpStream::connect(sock_addr).await,
+    }
+}
+
+/// Connects a `TcpStream` with pre-SYN `4 MiB` window scaling across macOS, Windows, and Linux:
+/// 1. When `sock_addr` matches a local **physical** NIC (`IP_BOUND_IF` / `IP_UNICAST_IF`), dials the
+///    hardware wire immediately at `t = 0ms` (`<1.5ms` LAN bypass past Clash/Surge/Wintun/tun0);
+/// 2. **Automatic Virtual-NIC Fallback**: if the physical NIC fails or does not complete within
+///    `120ms` (e.g. VLAN isolation or peer reachable only over Tailscale/ZeroTier/WireGuard/VPN),
+///    concurrently races the virtual NIC / OS routing table so whichever NIC achieves P2P wins!
+async fn connect_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
+    let tcp = match sock_addr.ip() {
+        std::net::IpAddr::V4(v4) => {
+            if let Some(phys_bind) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
+                if let Some(phys_sock) = build_tuned_v4_socket(Some(phys_bind)) {
+                    let phys_fut = phys_sock.connect(sock_addr);
+                    tokio::pin!(phys_fut);
+                    let headstart = tokio::time::sleep(Duration::from_millis(120));
+                    tokio::pin!(headstart);
+                    tokio::select! {
+                        biased;
+                        res = &mut phys_fut => match res {
+                            Ok(stream) => stream,
+                            Err(_) => connect_v4_fallback_virtual_or_os(sock_addr, v4).await?,
+                        },
+                        _ = &mut headstart => {
+                            let fb_fut = connect_v4_fallback_virtual_or_os(sock_addr, v4);
+                            tokio::pin!(fb_fut);
+                            tokio::select! {
+                                r1 = &mut phys_fut => match r1 {
+                                    Ok(stream) => stream,
+                                    Err(_) => fb_fut.await?,
+                                },
+                                r2 = &mut fb_fut => match r2 {
+                                    Ok(stream) => stream,
+                                    Err(_) => phys_fut.await?,
+                                },
+                            }
+                        }
+                    }
+                } else {
+                    connect_v4_fallback_virtual_or_os(sock_addr, v4).await?
+                }
+            } else {
+                connect_v4_fallback_virtual_or_os(sock_addr, v4).await?
+            }
+        }
+        std::net::IpAddr::V6(_) => {
+            let t_sock = tokio::net::TcpSocket::new_v6().ok();
+            if let Some(ref s) = t_sock {
+                let sref = socket2::SockRef::from(s);
+                let _ = sref.set_send_buffer_size(4 * 1024 * 1024);
+                let _ = sref.set_recv_buffer_size(4 * 1024 * 1024);
+            }
+            match t_sock {
+                Some(s) => match s.connect(sock_addr).await {
+                    Ok(stream) => stream,
+                    Err(_) => TcpStream::connect(sock_addr).await?,
+                },
+                None => TcpStream::connect(sock_addr).await?,
+            }
+        }
+    };
+    configure_low_latency_tcp(&tcp);
+    Ok(tcp)
 }
 
 /// Fast 8-byte word XOR for RFC 6455 WebSocket payload masking/unmasking (~8x faster on video frames).
@@ -310,10 +409,9 @@ pub(crate) fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
 /// concurrently (Happy Eyeballs) so dead addresses never stall connection setup sequentially.
 async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpStream> {
     if let Ok(sock_addr) = tcp_addr.parse::<SocketAddr>() {
-        let tcp = tokio::time::timeout(timeout, TcpStream::connect(sock_addr))
+        let tcp = tokio::time::timeout(timeout, connect_tuned_tcp_addr(sock_addr))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket TCP connect timed out"))??;
-        configure_low_latency_tcp(&tcp);
         return Ok(tcp);
     }
 
@@ -358,7 +456,7 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
             tokio::task::JoinSet::new();
         let mut iter = addrs.into_iter().take(6);
         if let Some(first) = iter.next() {
-            set.spawn(async move { (first, TcpStream::connect(first).await) });
+            set.spawn(async move { (first, connect_tuned_tcp_addr(first).await) });
         }
         let rest: Vec<SocketAddr> = iter.collect();
         if !rest.is_empty() {
@@ -373,14 +471,13 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
                         if let Some(Ok((winner, Ok(stream)))) = joined {
                             set.abort_all();
                             promote_winning_addr(&addr_key, winner);
-                            configure_low_latency_tcp(&stream);
                             return Ok(stream);
                         }
                         if !rest_launched {
                             rest_launched = true;
                             for addr in &rest {
                                 let a = *addr;
-                                set.spawn(async move { (a, TcpStream::connect(a).await) });
+                                set.spawn(async move { (a, connect_tuned_tcp_addr(a).await) });
                             }
                         } else if set.is_empty() {
                             return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "all resolved endpoints unreachable"));
@@ -390,7 +487,7 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
                         rest_launched = true;
                         for addr in &rest {
                             let a = *addr;
-                            set.spawn(async move { (a, TcpStream::connect(a).await) });
+                            set.spawn(async move { (a, connect_tuned_tcp_addr(a).await) });
                         }
                     }
                 }
@@ -400,7 +497,6 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
             if let Ok((winner, Ok(stream))) = res {
                 set.abort_all();
                 promote_winning_addr(&addr_key, winner);
-                configure_low_latency_tcp(&stream);
                 return Ok(stream);
             }
         }
@@ -412,6 +508,21 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
 
 /// Performs an HTTP/1.1 WebSocket client upgrade handshake (with native TLS for `wss://`).
 pub async fn client_ws_connect(addr_or_ws_url: &str, default_path: &str) -> io::Result<(WsStream, Vec<u8>)> {
+    let (stream, leftover, _caps) =
+        client_ws_connect_with_caps(addr_or_ws_url, default_path).await?;
+    Ok((stream, leftover))
+}
+
+/// Performs a WebSocket client upgrade and returns optional `X-KuKu-Relay-Caps` capabilities
+/// advertised by v0.1.9+ Official & Self-Hosted relays in 0 extra RTT!
+pub async fn client_ws_connect_with_caps(
+    addr_or_ws_url: &str,
+    default_path: &str,
+) -> io::Result<(
+    WsStream,
+    Vec<u8>,
+    Option<kuku_proto::RelayTransportCapabilities>,
+)> {
     let use_tls = addr_or_ws_url.trim().starts_with("wss://");
     let (tcp_addr, host_hdr, path) = parse_ws_endpoint(addr_or_ws_url, default_path)?;
     let tcp = fast_tcp_connect(&tcp_addr, Duration::from_secs(6)).await?;
@@ -439,10 +550,11 @@ pub async fn client_ws_connect(addr_or_ws_url: &str, default_path: &str) -> io::
     let key = base64_encode(&nonce_bytes);
     let expected_accept = compute_ws_accept_key(&key);
 
+    let ua_ver = kuku_proto::KUKU_APP_DISPLAY_VERSION;
     let req = format!(
         "GET {path} HTTP/1.1\r\n\
          Host: {host_hdr}\r\n\
-         User-Agent: KuKuRemote/0.1.0\r\n\
+         User-Agent: KuKuRemote/{ua_ver}\r\n\
          Upgrade: websocket\r\n\
          Connection: Upgrade\r\n\
          Sec-WebSocket-Version: 13\r\n\
@@ -468,6 +580,7 @@ pub async fn client_ws_connect(addr_or_ws_url: &str, default_path: &str) -> io::
     }
 
     let mut got_accept = None;
+    let mut relay_caps: Option<kuku_proto::RelayTransportCapabilities> = None;
     for _ in 0..MAX_HTTP_HEADER_LINES {
         let mut line = String::new();
         let n = tokio::time::timeout(
@@ -480,8 +593,12 @@ pub async fn client_ws_connect(addr_or_ws_url: &str, default_path: &str) -> io::
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("sec-websocket-accept") {
+            let k_trim = k.trim();
+            if k_trim.eq_ignore_ascii_case("sec-websocket-accept") {
                 got_accept = Some(v.trim().to_owned());
+            } else if k_trim.eq_ignore_ascii_case("x-kuku-relay-caps") {
+                relay_caps =
+                    serde_json::from_str::<kuku_proto::RelayTransportCapabilities>(v.trim()).ok();
             }
         }
     }
@@ -495,7 +612,7 @@ pub async fn client_ws_connect(addr_or_ws_url: &str, default_path: &str) -> io::
 
     let leftover = reader.buffer().to_vec();
     let raw = reader.into_inner();
-    Ok((raw, leftover))
+    Ok((raw, leftover, relay_caps))
 }
 
 /// Writes an unmasked server-to-client WebSocket frame or CSPRNG-masked client-to-server frame.

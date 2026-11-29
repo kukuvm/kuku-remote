@@ -523,3 +523,38 @@ export interface DynamicNetworkProfile {
   multi_viewer_fps_cap: number;
   win_prefer_hw_mft: boolean;
 }
+
+export interface AppUpdateCheckView {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  product: string;
+  platform_slot: string;
+  file_name: string;
+  file_size_bytes: number;
+  sha256: string;
+  download_url: string;
+  published_at: string;
+}
+
+export interface ClientAnnouncementItem {
+  id: string;
+  slug: string;
+  kind: "text" | "image_poster" | string;
+  product_scope: string;
+  title_zh: string;
+  title_en: string;
+  summary_zh: string;
+  summary_en: string;
+  body_text_zh: string;
+  body_text_en: string;
+  body_html_zh: string;
+  body_html_en: string;
+  poster_image_url: string;
+  target_url: string;
+  canonical_web_url: string;
+  popup_on_launch: boolean;
+  pinned: boolean;
+  published_at_ms: number;
+  published_date: string;
+}

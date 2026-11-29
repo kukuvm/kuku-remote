@@ -407,12 +407,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const signalColor =
     signalBars === 1 ? "#E63E2A" : signalBars === 2 ? "#D97706" : "#33DD36";
 
+  const speedBytesKB = liveSpeedKbps / 8;
   const liveSpeedText =
-    liveSpeedKbps <= 1
+    speedBytesKB < 0.5
       ? t("stage.idleZeroSpeed")
-      : liveSpeedKbps >= 1024
-      ? `${(liveSpeedKbps / 1000).toFixed(1)} Mbps`
-      : `${Math.max(1, Math.round(liveSpeedKbps / 8))} KB/s`;
+      : speedBytesKB >= 1024
+      ? `${(speedBytesKB / 1024).toFixed(2)} MB/s`
+      : `${Math.max(1, Math.round(speedBytesKB))} KB/s`;
 
   const barVisibleInFullscreen = !isFullscreen || hoverTopFullscreen || openMenu !== "none";
 

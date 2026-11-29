@@ -867,21 +867,56 @@ impl LocalAgentHostBackend {
         }
     }
 
-    /// Starts (or restarts) the LAN KRP listener and UDP LAN discovery responder.
+    /// Starts (or ensures active) the LAN KRP listener and UDP LAN discovery responder.
+    /// Reuses the existing bound port when already listening so reconnects/settings refreshes
+    /// never tear down `17582` and accidentally fall back to a random ephemeral port.
     pub fn start_lan_listener(self: &Arc<Self>, preferred_port: u16) -> u16 {
+        if preferred_port > 0 && !self.shield_paused.load(Ordering::SeqCst) {
+            let existing_port = self.krp_port.load(Ordering::SeqCst);
+            let has_active_listener = self
+                .krp_shutdown_tx
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some());
+            if existing_port > 0
+                && has_active_listener
+                && (existing_port == preferred_port
+                    || (preferred_port..=preferred_port.saturating_add(4)).contains(&existing_port))
+            {
+                return existing_port;
+            }
+        }
+
         self.stop_lan_listener();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let backend_dyn: Arc<dyn RemoteHostBackend> = Arc::clone(self) as Arc<dyn RemoteHostBackend>;
-        let port = spawn_krp_host_server(
-            &format!("0.0.0.0:{preferred_port}"),
-            Arc::clone(&backend_dyn),
-            shutdown_rx.clone(),
-        )
-        .or_else(|_| {
+        let port = if preferred_port == 0 {
             spawn_krp_host_server("0.0.0.0:0", Arc::clone(&backend_dyn), shutdown_rx.clone())
-        })
-        .unwrap_or(0);
+                .unwrap_or(0)
+        } else {
+            let mut bound = 0u16;
+            for offset in 0..=3u16 {
+                let candidate = preferred_port.saturating_add(offset);
+                if let Ok(p) = spawn_krp_host_server(
+                    &format!("0.0.0.0:{candidate}"),
+                    Arc::clone(&backend_dyn),
+                    shutdown_rx.clone(),
+                ) {
+                    bound = p;
+                    break;
+                }
+            }
+            if bound == 0 {
+                bound = spawn_krp_host_server(
+                    "0.0.0.0:0",
+                    Arc::clone(&backend_dyn),
+                    shutdown_rx.clone(),
+                )
+                .unwrap_or(0);
+            }
+            bound
+        };
 
         if port > 0 {
             let beacon_self = Arc::clone(self);
@@ -923,6 +958,9 @@ impl LocalAgentHostBackend {
             }
         }
         self.krp_port.store(0, Ordering::SeqCst);
+        if self.is_desktop_host() {
+            desktop_host::set_privacy_blackout(false);
+        }
     }
 
     /// Evicts all currently connected remote controllers immediately via `SessionKicked` (so the
@@ -945,6 +983,7 @@ impl LocalAgentHostBackend {
         #[cfg(target_os = "android")]
         self.sync_android_blackout(false);
         if self.is_desktop_host() {
+            desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             desktop_host::stop_capture();
             self.desktop_last_poll_ms.store(0, Ordering::Relaxed);
@@ -974,6 +1013,7 @@ impl LocalAgentHostBackend {
         #[cfg(target_os = "android")]
         self.sync_android_blackout(false);
         if self.is_desktop_host() {
+            desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             desktop_host::stop_capture();
             self.desktop_last_poll_ms.store(0, Ordering::Relaxed);
@@ -1583,6 +1623,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             #[cfg(target_os = "android")]
             self.sync_android_blackout(false);
             if self.is_desktop_host() {
+                desktop_host::set_privacy_blackout(false);
                 desktop_host::restore_all_display_resolutions();
             }
         }
@@ -2010,6 +2051,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.blackout_enabled.store(enabled, Ordering::SeqCst);
         #[cfg(target_os = "android")]
         self.sync_android_blackout(enabled);
+        if self.is_desktop_host() {
+            desktop_host::set_privacy_blackout(enabled);
+        }
+        self.notify_guard_ui_changed();
         Ok(())
     }
 

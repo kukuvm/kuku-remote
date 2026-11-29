@@ -24,12 +24,13 @@ pub use client::{
     LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore,
 };
 pub use cloud::{
-    CloudClient, CloudMeshHandle, PersistedCloudSession, PrivateNodeAnnounceMeta,
-    RelayRateLimiter, StandbySelfHostedConfig, cached_private_node_peers, clear_cloud_session,
-    clear_standby_self_hosted, connect_self_hosted_room, http_base_to_ws_signal,
-    list_private_node_peers, load_cloud_session, load_self_hosted_relays, load_standby_self_hosted,
-    measure_relay_rtt_ms, now_epoch_ms, probe_private_node_connection, reset_network_transports,
-    save_cloud_session, save_self_hosted_relays, save_standby_self_hosted, select_nearest_official_relay_node,
+    AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
+    PersistedCloudSession, PrivateNodeAnnounceMeta, RelayRateLimiter, StandbySelfHostedConfig,
+    cached_private_node_peers, clear_cloud_session, clear_standby_self_hosted,
+    connect_self_hosted_room, http_base_to_ws_signal, list_private_node_peers, load_cloud_session,
+    load_self_hosted_relays, load_standby_self_hosted, measure_relay_rtt_ms, now_epoch_ms,
+    probe_private_node_connection, reset_network_transports, save_cloud_session,
+    save_self_hosted_relays, save_standby_self_hosted, select_nearest_official_relay_node,
     smart_connect_mesh_node, spawn_cloud_mesh_agent, spawn_private_node_standby_worker,
     spawn_standby_self_hosted_relay, warmup_nearest_official_relay_nodes,
 };

@@ -1347,6 +1347,10 @@ pub fn run() {
             commands::check_mobile_biometric,
             commands::authenticate_mobile_biometric,
             commands::ensure_mobile_camera_permission,
+            commands::check_app_update,
+            commands::download_and_install_app_update,
+            commands::open_external_url,
+            commands::fetch_official_announcements,
         ])
         .build(tauri::generate_context!())
         .expect("failed to build KuKu Remote Tauri application");
@@ -1384,6 +1388,11 @@ pub fn run() {
                     }
                 }
             }
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let tauri::RunEvent::Exit = &event {
+            desktop_host::set_privacy_blackout(false);
+            desktop_host::restore_all_display_resolutions();
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let _ = (app_handle, event);
