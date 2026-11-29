@@ -197,7 +197,7 @@ pub struct LocalAgentHostBackend {
     remember_hosting_state: AtomicBool,
     close_to_tray: AtomicBool,
     silent_autostart: AtomicBool,
-    kick_cooldown_until_ms: AtomicU64,
+    session_kick_epoch: AtomicU64,
     active_controllers: RwLock<Vec<ActiveControllerSessionView>>,
     last_guard_push_ms: AtomicU64,
     blackout_enabled: AtomicBool,
@@ -205,6 +205,7 @@ pub struct LocalAgentHostBackend {
     prefer_h264: AtomicBool,
     prefer_hevc: AtomicBool,
     target_max_height: AtomicU32,
+    target_capture_fps: AtomicU32,
     battery_percent: AtomicU8,
     krp_port: AtomicU16,
     emergency_revoked_count: AtomicU64,
@@ -223,6 +224,8 @@ pub struct LocalAgentHostBackend {
     desktop_last_poll_ms: AtomicU64,
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     desktop_last_capture_ms: AtomicU64,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    desktop_capture_gate: Mutex<()>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     desktop_active_display: RwLock<Option<String>>,
     app_handle: RwLock<Option<tauri::AppHandle>>,
@@ -301,7 +304,7 @@ impl LocalAgentHostBackend {
             remember_hosting_state: AtomicBool::new(saved_sec.remember_hosting_state),
             close_to_tray: AtomicBool::new(saved_sec.close_to_tray),
             silent_autostart: AtomicBool::new(saved_sec.silent_autostart),
-            kick_cooldown_until_ms: AtomicU64::new(0),
+            session_kick_epoch: AtomicU64::new(0),
             active_controllers: RwLock::new(Vec::new()),
             last_guard_push_ms: AtomicU64::new(0),
             blackout_enabled: AtomicBool::new(false),
@@ -311,6 +314,7 @@ impl LocalAgentHostBackend {
             prefer_h264: AtomicBool::new(true),
             prefer_hevc: AtomicBool::new(false),
             target_max_height: AtomicU32::new(0),
+            target_capture_fps: AtomicU32::new(60),
             battery_percent: AtomicU8::new(u8::MAX),
             krp_port: AtomicU16::new(0),
             emergency_revoked_count: AtomicU64::new(0),
@@ -328,6 +332,7 @@ impl LocalAgentHostBackend {
             desktop_input_state: Mutex::new(DesktopInputState::default()),
             desktop_last_poll_ms: AtomicU64::new(0),
             desktop_last_capture_ms: AtomicU64::new(0),
+            desktop_capture_gate: Mutex::new(()),
             desktop_active_display: RwLock::new(None),
             app_handle: RwLock::new(None),
             #[cfg(target_os = "android")]
@@ -920,12 +925,12 @@ impl LocalAgentHostBackend {
         self.krp_port.store(0, Ordering::SeqCst);
     }
 
-    /// Evicts all currently connected remote controllers immediately (with a sliding anti-reconnect
-    /// shield + rotated reconnect secret) while preserving remembered standby configuration.
+    /// Evicts all currently connected remote controllers immediately via `SessionKicked` (so the
+    /// controller stops auto-retrying cleanly) while keeping LAN & Cloud standby online for
+    /// instant manual reconnection at any time.
     pub fn disconnect_active_controllers(&self, reason: &str) {
         kuku_remote::rotate_host_reconnect_secret_epoch();
-        self.kick_cooldown_until_ms
-            .store(now_epoch_ms().saturating_add(12_000), Ordering::SeqCst);
+        self.session_kick_epoch.fetch_add(1, Ordering::SeqCst);
         self.blackout_enabled.store(false, Ordering::SeqCst);
         self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut g) = self.last_disconnect_reason.write() {
@@ -940,19 +945,20 @@ impl LocalAgentHostBackend {
         #[cfg(target_os = "android")]
         self.sync_android_blackout(false);
         if self.is_desktop_host() {
+            desktop_host::restore_all_display_resolutions();
             desktop_host::stop_capture();
             self.desktop_last_poll_ms.store(0, Ordering::Relaxed);
             if let Ok(mut g) = self.desktop_active_display.write() {
                 *g = None;
             }
         }
-        self.stop_lan_listener();
         self.notify_guard_ui_changed();
     }
 
     /// Emergency anti-spy kill switch (`notification button`, `Vol-Down x2`, or UI Panic Stop).
     pub fn emergency_stop(&self, reason: &str) {
         kuku_remote::rotate_host_reconnect_secret_epoch();
+        self.session_kick_epoch.fetch_add(1, Ordering::SeqCst);
         self.shield_paused.store(true, Ordering::SeqCst);
         self.blackout_enabled.store(false, Ordering::SeqCst);
         self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
@@ -968,6 +974,7 @@ impl LocalAgentHostBackend {
         #[cfg(target_os = "android")]
         self.sync_android_blackout(false);
         if self.is_desktop_host() {
+            desktop_host::restore_all_display_resolutions();
             desktop_host::stop_capture();
             self.desktop_last_poll_ms.store(0, Ordering::Relaxed);
             if let Ok(mut g) = self.desktop_active_display.write() {
@@ -1438,22 +1445,73 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.is_shield_paused() {
             return Err((
                 "agent_shield_paused".into(),
-                "agent_shield_paused: 被控端当前未开启远程被控".into(),
-            ));
-        }
-        let until = self.kick_cooldown_until_ms.load(Ordering::SeqCst);
-        let now = now_epoch_ms();
-        if until > now {
-            // Sliding 9s shield extension blocks older un-updated clients that background-poll every 4.5s–5s,
-            // while updated clients stop polling immediately on `kicked_by_host_user` so manual reconnect clears in ~12s.
-            self.kick_cooldown_until_ms
-                .store(until.max(now.saturating_add(9_000)), Ordering::SeqCst);
-            return Err((
-                "kicked_by_host_user".into(),
-                "kicked_by_host_user: 被控端用户已主动断开本次远控连接".into(),
+                "被控端当前未开启远程被控".into(),
             ));
         }
         Ok(())
+    }
+
+    fn session_kick_epoch(&self) -> u64 {
+        self.session_kick_epoch.load(Ordering::SeqCst)
+    }
+
+    fn session_kick_message(&self) -> (String, String) {
+        (
+            "kicked_by_host_user".into(),
+            "被控端用户已主动断开本次远程连接".into(),
+        )
+    }
+
+    fn list_display_modes(
+        &self,
+        target_id: &str,
+    ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+        if self.is_desktop_host() {
+            let mon = self
+                .resolve_desktop_monitor(target_id)
+                .ok_or_else(|| "找不到指定的被控显示器".to_owned())?;
+            return desktop_host::list_monitor_display_modes(&mon);
+        }
+        let cur = self
+            .list_targets()
+            .into_iter()
+            .find(|t| t.id == target_id)
+            .map(|t| t.resolution)
+            .unwrap_or((1080, 2400));
+        Ok((
+            cur,
+            cur,
+            vec![kuku_proto::DisplayResolutionOption {
+                width: cur.0,
+                height: cur.1,
+                is_native: true,
+            }],
+        ))
+    }
+
+    fn set_display_resolution(
+        &self,
+        target_id: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32), String> {
+        if !self.is_desktop_host() {
+            return Err("移动端被控设备不支持修改物理屏幕分辨率，请使用画质档位调节清晰度".into());
+        }
+        let mon = self
+            .resolve_desktop_monitor(target_id)
+            .ok_or_else(|| "找不到指定的被控显示器".to_owned())?;
+        let applied = desktop_host::set_monitor_display_resolution(&mon, width, height)?;
+        // Force fresh capture pipeline re-sync at the newly applied resolution
+        #[cfg(target_os = "macos")]
+        {
+            desktop_host::stop_capture();
+            if let Ok(mut g) = self.desktop_active_display.write() {
+                *g = None;
+            }
+        }
+        self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
+        Ok(applied)
     }
 
     fn on_controller_connected(
@@ -1524,6 +1582,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             self.blackout_enabled.store(false, Ordering::SeqCst);
             #[cfg(target_os = "android")]
             self.sync_android_blackout(false);
+            if self.is_desktop_host() {
+                desktop_host::restore_all_display_resolutions();
+            }
         }
         self.notify_guard_ui_changed();
     }
@@ -2045,23 +2106,17 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
             #[cfg(target_os = "windows")]
             {
+                let _ = mon;
+                let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
                 let prev = self.desktop_last_capture_ms.load(Ordering::Relaxed);
-                // DXGI Desktop Duplication supports up to 120 FPS (<0.05ms when static via WAIT_TIMEOUT).
-                if now.saturating_sub(prev) >= 8
-                    && self
-                        .desktop_last_capture_ms
-                        .compare_exchange(prev, now, Ordering::SeqCst, Ordering::Relaxed)
-                        .is_ok()
-                {
-                    if let Some((w, h, seq, rgba)) = desktop_host::capture_monitor_rgba_now(&mon) {
-                        if let Ok(mut g) = self.latest_frame.write() {
-                            *g = (w, h, seq, 0, Arc::new(rgba));
-                        }
-                        self.last_frame_seq.store(seq, Ordering::SeqCst);
-                    }
+                let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(15, 144);
+                let min_interval_ms = (1000 / fps as u64).max(5);
+                // Never run blocking DXGI staging copies on the Tokio async worker thread;
+                // signal readiness when interval elapses so `spawn_blocking` runs `latest_rgba_frame`.
+                if cur_seq == 0 || now.saturating_sub(prev) >= min_interval_ms {
+                    return Some(cur_seq.wrapping_add(1).max(1));
                 }
-                let seq = self.last_frame_seq.load(Ordering::SeqCst);
-                return if seq > 0 { Some(seq) } else { None };
+                return if cur_seq > 0 { Some(cur_seq) } else { None };
             }
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
@@ -2113,16 +2168,17 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
             #[cfg(target_os = "windows")]
             {
+                let _gate = self.desktop_capture_gate.lock().ok();
                 let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
                 let prev = self.desktop_last_capture_ms.load(Ordering::Relaxed);
-                let short_cap = self.target_max_height.load(Ordering::Relaxed);
-                if cur_seq == 0 || now.saturating_sub(prev) >= 8 {
+                let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(15, 144);
+                let min_interval_ms = (1000 / fps as u64).max(5);
+                if cur_seq == 0 || now.saturating_sub(prev) >= min_interval_ms {
                     self.desktop_last_capture_ms.store(now, Ordering::Relaxed);
                     if let Some((w, h, seq, rgba)) = desktop_host::capture_monitor_rgba_now(&mon) {
-                        let (out_w, out_h, out_rgba) =
-                            desktop_host::downscale_rgba_short_edge(w, h, &rgba, short_cap)
-                                .unwrap_or((w, h, rgba));
-                        let frame = (out_w, out_h, seq, 0u16, Arc::new(out_rgba));
+                        // Store crisp native resolution in `latest_frame`; stream downscaling is
+                        // unified in the shared encoder so multi-controller QoS never ping-pongs dimensions!
+                        let frame = (w, h, seq, 0u16, Arc::new(rgba));
                         if let Ok(mut g) = self.latest_frame.write() {
                             *g = frame.clone();
                         }
@@ -2219,15 +2275,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return None;
         }
         let _ = target_id;
-        let mut hq = self.h264_queue.lock().ok()?;
-        if after_seq > 0 {
-            while hq
-                .front()
-                .is_some_and(|f| (after_seq.wrapping_sub(f.seq) as i32) >= 0)
-            {
-                hq.pop_front();
-            }
-        }
+        // Non-destructive ring lookup so ≥2 simultaneous controllers never steal P-frames from each other.
+        // (`push_h264_access_unit` clears `h264_queue` at each IDR keyframe and bounds it to <=96 units.)
+        let hq = self.h264_queue.lock().ok()?;
         if hq.is_empty() {
             if after_seq == 0 {
                 drop(hq);
@@ -2264,7 +2314,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         {
             return self.is_desktop_host();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "android")]
+        {
+            return self.h264_queue.lock().ok().is_some_and(|q| !q.is_empty());
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "android")))]
         {
             false
         }
@@ -2312,6 +2366,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn set_h264_fps(&self, _target_id: &str, fps: u32) {
+        self.target_capture_fps
+            .store(fps.clamp(12, 144), Ordering::Relaxed);
         #[cfg(target_os = "macos")]
         if self.is_desktop_host() {
             desktop_host::set_capture_fps(fps.clamp(12, 144));
@@ -3076,14 +3132,24 @@ mod tests {
         let st_clip = backend.status_view();
         assert_eq!(st_clip.active_controllers[0].last_activity_kind, "clipboard_sync");
 
-        // Host user clicks Disconnect: active session is evicted and immediate auto-reconnect is blocked
+        // Host user clicks Disconnect: active session receives `SessionKicked` and closes cleanly,
+        // while keeping the LAN listener alive so a fresh manual reconnect succeeds immediately!
         backend.disconnect_active_controllers("guard_banner_disconnect");
         assert_eq!(backend.status_view().active_controllers.len(), 0);
         assert!(backend.should_auto_restore_hosting(), "disconnecting session must keep remembered standby");
+        assert_eq!(backend.krp_port(), port, "LAN listener must stay bound without port churn");
 
-        let port2 = backend.start_lan_listener(0);
-        let reconn_err = KrpRemoteClient::connect_with_account(
-            &format!("127.0.0.1:{port2}"),
+        for _ in 0..40 {
+            if !cli.is_connected() && cli.was_kicked_by_host() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(cli.was_kicked_by_host(), "evicted session must receive explicit SessionKicked notice");
+        assert!(!cli.is_connected(), "evicted session must disconnect cleanly");
+
+        let cli_reconn = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
             "Xiaomi 15 Pro",
             "android",
             None,
@@ -3091,11 +3157,8 @@ mod tests {
             Some("owner-guard".into()),
         )
         .await
-        .err()
-        .expect("immediate auto-reconnect during kick cooldown must be rejected");
-        assert!(
-            reconn_err.contains("kicked_by_host_user"),
-            "unexpected error: {reconn_err}"
-        );
+        .expect("fresh manual reconnect right after host disconnect must succeed immediately");
+        assert!(cli_reconn.is_connected());
+        cli_reconn.disconnect();
     }
 }

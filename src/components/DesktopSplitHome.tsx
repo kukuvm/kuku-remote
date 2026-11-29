@@ -41,6 +41,7 @@ export interface DesktopSplitHomeProps {
   onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
   onOpenSettings: () => void;
   onOpenFeedback: () => void;
+  onSignOut?: () => void;
   onEnterVmControl: (hostId: string, target: RemoteTargetSummary, viewOnly?: boolean) => void;
   onEnterCloudTarget: (
     node: MeshNodeSummary,
@@ -232,6 +233,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onOpenAuthModal,
     onOpenSettings,
     onOpenFeedback,
+    onSignOut,
     onEnterVmControl,
     onEnterCloudTarget,
     onToggleWallTarget,
@@ -261,7 +263,24 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const [loadingApps, setLoadingApps] = useState(false);
   const [apkInstalling, setApkInstalling] = useState(false);
   const apkPickerRef = useRef<HTMLInputElement | null>(null);
+  const userMenuRef = useRef<HTMLDivElement | null>(null);
+  const moreMenuRef = useRef<HTMLDivElement | null>(null);
   const [nowTickMs, setNowTickMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!userMenuOpen && !moreMenuOpen) return;
+    const onPointerDown = (ev: PointerEvent) => {
+      const target = ev.target as Node | null;
+      if (userMenuOpen && userMenuRef.current && target && !userMenuRef.current.contains(target)) {
+        setUserMenuOpen(false);
+      }
+      if (moreMenuOpen && moreMenuRef.current && target && !moreMenuRef.current.contains(target)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    return () => window.removeEventListener("pointerdown", onPointerDown, true);
+  }, [userMenuOpen, moreMenuOpen]);
 
   useEffect(() => {
     if ((agentHostStatus?.active_controllers?.length ?? 0) === 0) return;
@@ -655,7 +674,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           </button>
 
           {/* User Avatar 36px + Popover (`SplitHomeToolbarUserView`) */}
-          <div style={{ position: "relative" }}>
+          <div ref={userMenuRef} style={{ position: "relative" }}>
             <button
               type="button"
               className="kr-pro-tb-user"
@@ -671,19 +690,43 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 {userTitle.slice(0, 1).toUpperCase()}
               </span>
               <span className="kr-pro-tb-username">{userTitle}</span>
+              {account?.signed_in && account.trust_mode === "temporary" && (
+                <span className="kr-pro-temp-pill">{t("proHome.tempLoginBadge")}</span>
+              )}
             </button>
 
             {userMenuOpen && (
               <div
                 className="kr-pro-dropdown"
-                style={{ right: 0, top: 42, minWidth: 196 }}
-                onMouseLeave={() => setUserMenuOpen(false)}
+                style={{ right: 0, top: 42, minWidth: 224, zIndex: 45 }}
               >
-                <div style={{ padding: "6px 10px 8px", borderBottom: "1px solid var(--border-subtle)" }}>
-                  <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)" }}>
-                    {userTitle}
+                <div style={{ padding: "7px 10px 9px", borderBottom: "1px solid var(--border-subtle)" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)" }}>
+                      {userTitle}
+                    </span>
+                    {account?.signed_in && account.trust_mode === "temporary" && (
+                      <span className="kr-pro-temp-pill">{t("proHome.tempLoginBadge")}</span>
+                    )}
                   </div>
-                  <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2 }}>
+                  {account?.signed_in && (
+                    <div
+                      style={{
+                        fontSize: 11,
+                        marginTop: 4,
+                        lineHeight: 1.4,
+                        color:
+                          account.trust_mode === "temporary"
+                            ? "#d97706"
+                            : "var(--text-secondary)",
+                      }}
+                    >
+                      {account.trust_mode === "temporary"
+                        ? t("kuku.trustBadgeTemp", { mins: account.temp_idle_timeout_mins ?? 30 })
+                        : t("kuku.trustBadgeTrusted")}
+                    </div>
+                  )}
+                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
                     v{displayVersion}
                   </div>
                 </div>
@@ -707,6 +750,21 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 >
                   {t("proHome.footerHelp")}
                 </button>
+                {account?.signed_in && onSignOut && (
+                  <>
+                    <div style={{ height: 1, background: "var(--border-subtle)", margin: "4px 0" }} />
+                    <button
+                      type="button"
+                      className="kr-pro-dropdown-item danger"
+                      onClick={() => {
+                        setUserMenuOpen(false);
+                        onSignOut();
+                      }}
+                    >
+                      {t("app.signOutBtn")}
+                    </button>
+                  </>
+                )}
               </div>
             )}
           </div>
@@ -1175,12 +1233,14 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                   {/* Wallpaper Surface + Hero Device Card (`NowDeviceDesktopView`) */}
                   <div className="kr-pro-wallpaper-stage">
                     {thumbUrl && (
-                      <img
-                        src={thumbUrl}
-                        alt=""
-                        aria-hidden="true"
-                        className="kr-pro-wallpaper-blur"
-                      />
+                      <div className="kr-pro-wallpaper-bg" aria-hidden="true">
+                        <img
+                          src={thumbUrl}
+                          alt=""
+                          aria-hidden="true"
+                          className="kr-pro-wallpaper-blur"
+                        />
+                      </div>
                     )}
                     <div className="kr-pro-hero-card">
                       <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
@@ -1375,10 +1435,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       </button>
 
                       {selectedItem.kind === "connected" && (
-                        <div style={{ position: "relative" }}>
+                        <div ref={moreMenuRef} style={{ position: "relative", zIndex: 32 }}>
                           <button
                             type="button"
-                            className="kr-pro-tool-btn"
+                            className={`kr-pro-tool-btn${moreMenuOpen ? " selected" : ""}`}
                             onClick={() => setMoreMenuOpen((v) => !v)}
                           >
                             <span>⋯ {t("proHome.toolMore")}</span>
@@ -1387,8 +1447,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           {moreMenuOpen && (
                             <div
                               className="kr-pro-dropdown"
-                              style={{ right: 0, top: 38, minWidth: 168 }}
-                              onMouseLeave={() => setMoreMenuOpen(false)}
+                              style={{ right: 0, top: 40, minWidth: 176, zIndex: 50 }}
                             >
                               <button
                                 type="button"

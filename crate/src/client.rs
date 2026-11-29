@@ -312,6 +312,17 @@ fn store_cached_reconnect_ticket(endpoint: &str, host_id: &str, ticket: &str) {
 }
 
 /// Connected session to a single `KuKuVM` host or `kuku-remote` Android phone agent.
+fn clear_cached_reconnect_ticket(endpoint: &str, host_id: &str) {
+    if let Some(lock) = RECONNECT_TICKET_CACHE.get() {
+        if let Ok(mut g) = lock.write() {
+            g.remove(&format!("ep:{endpoint}"));
+            if !host_id.trim().is_empty() {
+                g.remove(&format!("hid:{host_id}"));
+            }
+        }
+    }
+}
+
 pub struct KrpRemoteClient {
     pub addr: String,
     pub via_relay: bool,
@@ -330,6 +341,8 @@ pub struct KrpRemoteClient {
     latest_cursor: RwLock<CursorShapeSync>,
     pushed_clipboard: RwLock<(u64, String)>,
     connected: Arc<AtomicBool>,
+    kicked_by_host: AtomicBool,
+    kicked_reason: RwLock<Option<String>>,
     dead_tx: watch::Sender<bool>,
     pending_ack_flags: AtomicU8,
     fec_recovered_count: AtomicU64,
@@ -793,6 +806,8 @@ impl KrpRemoteClient {
             latest_cursor: RwLock::new(CursorShapeSync::default()),
             pushed_clipboard: RwLock::new((0, String::new())),
             connected: Arc::clone(&connected),
+            kicked_by_host: AtomicBool::new(false),
+            kicked_reason: RwLock::new(None),
             dead_tx: dead_tx.clone(),
             pending_ack_flags: AtomicU8::new(0),
             fec_recovered_count: AtomicU64::new(0),
@@ -1202,6 +1217,22 @@ impl KrpRemoteClient {
                                 .ok()
                                 .and_then(|v| v.get("req_id").and_then(|n| n.as_u64()));
                             if let Ok(msg) = serde_json::from_str::<KrpRpcMessage>(&txt) {
+                                if let KrpRpcMessage::SessionKicked { message, .. } = msg {
+                                    clear_cached_reconnect_ticket(
+                                        &client_reader.addr,
+                                        &client_reader.host_id,
+                                    );
+                                    client_reader.kicked_by_host.store(true, Ordering::SeqCst);
+                                    if let Ok(mut g) = client_reader.kicked_reason.write() {
+                                        *g = Some(message);
+                                    }
+                                    client_reader.connected.store(false, Ordering::SeqCst);
+                                    if let Ok(mut q) = client_reader.rpc_waiters.lock() {
+                                        q.clear();
+                                    }
+                                    let _ = dead_tx_r.send(true);
+                                    return;
+                                }
                                 if let KrpRpcMessage::TargetsSnapshot { ref targets } = msg {
                                     if let Ok(mut g) = client_reader.targets.write() {
                                         *g = targets.clone();
@@ -1614,6 +1645,63 @@ impl KrpRemoteClient {
             KrpRpcMessage::ActionOk { .. } => Ok(()),
             KrpRpcMessage::Error { message, .. } => Err(message),
             other => Err(format!("unexpected signout reply: {other:?}")),
+        }
+    }
+
+    pub fn was_kicked_by_host(&self) -> bool {
+        self.kicked_by_host.load(Ordering::SeqCst)
+    }
+
+    pub fn kicked_by_host_reason(&self) -> Option<String> {
+        self.kicked_reason.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Queries supported OS display modes `(current, original, modes)` for `target_id`.
+    pub async fn list_display_modes(
+        &self,
+        target_id: &str,
+    ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::ListDisplayModes {
+                    target_id: target_id.to_owned(),
+                },
+                6,
+            )
+            .await?
+        {
+            KrpRpcMessage::DisplayModes {
+                current,
+                original,
+                modes,
+                ..
+            } => Ok((current, original, modes)),
+            KrpRpcMessage::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected display modes reply: {other:?}")),
+        }
+    }
+
+    /// Switches the controlled host's physical/virtual display resolution (`0, 0` = restore original).
+    pub async fn set_display_resolution(
+        &self,
+        target_id: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<String, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::SetDisplayResolution {
+                    target_id: target_id.to_owned(),
+                    width,
+                    height,
+                },
+                10,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { detail, .. } => Ok(detail),
+            KrpRpcMessage::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected set display resolution reply: {other:?}")),
         }
     }
 

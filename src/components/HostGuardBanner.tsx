@@ -67,22 +67,53 @@ export function formatControllerActivityText(
   }
 }
 
+function stripLeadingEmoji(text: string): string {
+  return text.replace(/^[^\p{L}\p{N}]+/u, "").trim() || text;
+}
+
+function resolveCurrentTheme(): "light" | "dark" {
+  if (typeof window !== "undefined") {
+    const attr = document.documentElement.getAttribute("data-theme");
+    if (attr === "light" || attr === "dark") return attr;
+    const saved = window.localStorage.getItem("kuku-remote-theme");
+    if (saved === "light" || saved === "dark") return saved;
+  }
+  return "light";
+}
+
 /**
- * Standalone Always-On-Top transparent floating security capsule (`?view=host-guard`) rendered on
+ * Standalone Always-On-Top rectangular security bar (`?view=host-guard`) rendered on
  * Desktop (`macOS`, `Windows`, `Linux`) whenever ≥1 remote controller is connected.
+ * Matches the main window's Light/Dark surface and KuKu Logo brand accent (`#A855F7 -> #6366F1 -> #06B6D4`).
  */
 export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
   const [status, setStatus] = useState<AgentHostStatusView | null>(null);
   const [collapsed, setCollapsed] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [uiTheme, setUiTheme] = useState<"light" | "dark">(() => resolveCurrentTheme());
 
   useEffect(() => {
-    document.documentElement.style.background = "transparent";
-    document.body.style.background = "transparent";
-    document.body.style.margin = "0";
-    document.body.style.overflow = "hidden";
+    const syncTheme = () => {
+      const next = resolveCurrentTheme();
+      setUiTheme(next);
+      const bg = next === "dark" ? "#181a24" : "#ffffff";
+      document.documentElement.setAttribute("data-theme", next);
+      document.documentElement.style.background = bg;
+      document.body.style.background = bg;
+      document.body.style.margin = "0";
+      document.body.style.overflow = "hidden";
+    };
+    syncTheme();
+
+    const onStorage = (ev: StorageEvent) => {
+      if (!ev.key || ev.key === "kuku-remote-theme") {
+        syncTheme();
+      }
+    };
+    window.addEventListener("storage", onStorage);
 
     const pull = () => {
+      syncTheme();
       void remoteApi.getAgentHostStatus().then(setStatus).catch(() => {});
     };
     pull();
@@ -97,6 +128,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     });
 
     return () => {
+      window.removeEventListener("storage", onStorage);
       window.clearInterval(poll);
       unlisten?.();
     };
@@ -108,83 +140,97 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
   };
 
   const startDrag = (e: React.PointerEvent) => {
-    const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-    if (tag === "button") return;
+    const el = e.target as HTMLElement | null;
+    if (el?.closest("button")) return;
     void getCurrentWindow().startDragging().catch(() => {});
   };
+
+  const isDark = uiTheme === "dark";
+  const surfaceBg = isDark ? "#181a24" : "#ffffff";
+  const borderCol = isDark ? "#2d3144" : "#dfe3ee";
+  const textStrong = isDark ? "#f4f5fa" : "#151826";
+  const textSecondary = isDark ? "#9aa1b8" : "#646a82";
+  const accentText = isDark ? "#818cf8" : "#4f46e5";
+  const subtleBtnBg = isDark ? "#232738" : "#f3f4f9";
+  const subtleBtnBorder = isDark ? "#353a52" : "#dcdfec";
+  const subtleBtnText = isDark ? "#e2e6f3" : "#30354a";
 
   const controllers = status?.active_controllers ?? [];
   const primary = controllers[0];
   if (!primary) {
-    return <div style={{ width: "100%", height: "100%", background: "transparent" }} />;
+    return <div style={{ width: "100vw", height: "100vh", background: surfaceBg }} />;
   }
 
   const elapsed = formatElapsedClock(primary.connected_at_ms, nowMs);
-  const actText = formatControllerActivityText(t, primary);
+  const actText = stripLeadingEmoji(formatControllerActivityText(t, primary));
 
   if (collapsed) {
     return (
       <div
         onPointerDown={startDrag}
         style={{
-          width: "100%",
-          height: "100%",
+          width: "100vw",
+          height: "100vh",
           boxSizing: "border-box",
-          padding: "3px 6px",
+          background: surfaceBg,
+          border: `1px solid ${borderCol}`,
           display: "flex",
           alignItems: "center",
-          justifyContent: "center",
+          justifyContent: "space-between",
+          padding: "0 8px 0 0",
           userSelect: "none",
           cursor: "grab",
+          overflow: "hidden",
         }}
       >
-        <div
-          style={{
-            width: "100%",
-            height: 34,
-            borderRadius: 999,
-            background: "rgba(15, 23, 42, 0.94)",
-            border: "1px solid rgba(16, 185, 129, 0.68)",
-            boxShadow: "0 6px 18px rgba(0, 0, 0, 0.42)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            padding: "0 10px",
-            gap: 6,
-            color: "#f8fafc",
-            fontSize: 12,
-            fontWeight: 600,
-          }}
-        >
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-            <span
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: 999,
-                background: "#10b981",
-                boxShadow: "0 0 8px #10b981",
-              }}
-            />
-            <span>{elapsed}</span>
-          </span>
-          <button
-            type="button"
-            onClick={() => toggleCollapsed(false)}
+        <div style={{ display: "flex", alignItems: "center", height: "100%", gap: 8 }}>
+          <span
+            aria-hidden="true"
             style={{
-              border: "none",
+              width: 4,
+              height: "100%",
+              background: "linear-gradient(180deg, #a855f7 0%, #6366f1 52%, #06b6d4 100%)",
+              flexShrink: 0,
+            }}
+          />
+          <span
+            style={{
+              width: 7,
+              height: 7,
               borderRadius: 999,
-              background: "rgba(255, 255, 255, 0.14)",
-              color: "#fff",
-              fontSize: 11,
+              background: "#6366f1",
+              boxShadow: "0 0 0 2px rgba(99, 102, 241, 0.2)",
+              flexShrink: 0,
+            }}
+          />
+          <span
+            style={{
+              color: textStrong,
+              fontSize: 12,
               fontWeight: 600,
-              padding: "3px 8px",
-              cursor: "pointer",
+              fontVariantNumeric: "tabular-nums",
             }}
           >
-            {t("kuku.guardExpandBtn")}
-          </button>
+            {elapsed}
+          </span>
         </div>
+        <button
+          type="button"
+          onClick={() => toggleCollapsed(false)}
+          style={{
+            border: `1px solid ${subtleBtnBorder}`,
+            borderRadius: 5,
+            background: subtleBtnBg,
+            color: subtleBtnText,
+            fontSize: 11,
+            fontWeight: 600,
+            height: 24,
+            padding: "0 9px",
+            cursor: "pointer",
+          }}
+        >
+          {t("kuku.guardExpandBtn")}
+        </button>
       </div>
     );
   }
@@ -193,144 +239,176 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     <div
       onPointerDown={startDrag}
       style={{
-        width: "100%",
-        height: "100%",
+        width: "100vw",
+        height: "100vh",
         boxSizing: "border-box",
-        padding: "3px 5px",
+        background: surfaceBg,
+        border: `1px solid ${borderCol}`,
         display: "flex",
         alignItems: "center",
+        justifyContent: "space-between",
+        padding: "0 8px 0 0",
+        gap: 10,
         userSelect: "none",
         cursor: "grab",
+        overflow: "hidden",
       }}
     >
       <div
         style={{
-          width: "100%",
-          height: 48,
-          borderRadius: 999,
-          background: "rgba(15, 23, 42, 0.95)",
-          border: "1px solid rgba(16, 185, 129, 0.68)",
-          boxShadow: "0 8px 24px rgba(0, 0, 0, 0.48)",
           display: "flex",
           alignItems: "center",
-          justifyContent: "space-between",
-          padding: "0 8px 0 13px",
-          gap: 9,
-          color: "#f8fafc",
+          height: "100%",
+          gap: 10,
+          minWidth: 0,
+          flex: 1,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0, flex: 1 }}>
-          <span
+        <span
+          aria-hidden="true"
+          style={{
+            width: 4,
+            height: "100%",
+            background: "linear-gradient(180deg, #a855f7 0%, #6366f1 52%, #06b6d4 100%)",
+            flexShrink: 0,
+          }}
+        />
+        <span
+          aria-hidden="true"
+          style={{
+            width: 24,
+            height: 24,
+            borderRadius: 6,
+            background: isDark
+              ? "rgba(99, 102, 241, 0.18)"
+              : "rgba(99, 102, 241, 0.10)",
+            color: accentText,
+            display: "inline-flex",
+            alignItems: "center",
+            justifyContent: "center",
+            flexShrink: 0,
+          }}
+        >
+          <svg
+            width="13"
+            height="13"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.1"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <rect x="2" y="3" width="20" height="14" rx="2" />
+            <line x1="8" y1="21" x2="16" y2="21" />
+            <line x1="12" y1="17" x2="12" y2="21" />
+          </svg>
+        </span>
+        <div style={{ display: "flex", flexDirection: "column", minWidth: 0, flex: 1, gap: 1 }}>
+          <div
             style={{
-              width: 9,
-              height: 9,
-              borderRadius: 999,
-              background: "#10b981",
-              boxShadow: "0 0 10px #10b981",
-              flexShrink: 0,
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              fontSize: 12,
+              fontWeight: 600,
+              color: textStrong,
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
             }}
-          />
-          <div style={{ display: "flex", flexDirection: "column", minWidth: 0, flex: 1 }}>
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: 6,
-                fontSize: 12,
-                fontWeight: 700,
-                color: "#fff",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-            >
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
-                {controllers.length > 1
-                  ? t("kuku.guardTitleMulti", {
-                      count: controllers.length,
-                      name: primary.client_name,
-                    })
-                  : t("kuku.guardTitleSingle", { name: primary.client_name })}
-              </span>
-              <span
-                style={{
-                  fontSize: 10.5,
-                  fontVariantNumeric: "tabular-nums",
-                  color: "#94a3b8",
-                  flexShrink: 0,
-                }}
-              >
-                {elapsed}
-              </span>
-            </div>
-            <div
+          >
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+              {controllers.length > 1
+                ? t("kuku.guardTitleMulti", {
+                    count: controllers.length,
+                    name: primary.client_name,
+                  })
+                : t("kuku.guardTitleSingle", { name: primary.client_name })}
+            </span>
+            <span
               style={{
                 fontSize: 11,
-                color: "#6ee7b7",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
+                fontWeight: 500,
+                fontVariantNumeric: "tabular-nums",
+                color: textSecondary,
+                flexShrink: 0,
               }}
             >
-              {actText}
-            </div>
+              {elapsed}
+            </span>
+          </div>
+          <div
+            style={{
+              fontSize: 11,
+              color: accentText,
+              whiteSpace: "nowrap",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+            }}
+          >
+            {actText}
           </div>
         </div>
+      </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
-          <button
-            type="button"
-            onClick={() => {
-              void remoteApi.disconnectActiveAgentSessions("desktop_guard_disconnect");
-            }}
-            style={{
-              border: "none",
-              borderRadius: 999,
-              background: "#dc2626",
-              color: "#fff",
-              fontSize: 11.5,
-              fontWeight: 700,
-              padding: "5px 11px",
-              cursor: "pointer",
-            }}
-          >
-            {t("kuku.guardDisconnectBtn")}
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              void remoteApi.stopAllAgentSessions("desktop_guard_pause_host");
-            }}
-            style={{
-              border: "1px solid rgba(255,255,255,0.18)",
-              borderRadius: 999,
-              background: "rgba(255,255,255,0.08)",
-              color: "#e2e8f0",
-              fontSize: 11,
-              fontWeight: 600,
-              padding: "4px 9px",
-              cursor: "pointer",
-            }}
-          >
-            {t("kuku.guardPauseHostBtn")}
-          </button>
-          <button
-            type="button"
-            title={t("kuku.guardCollapseBtn")}
-            onClick={() => toggleCollapsed(true)}
-            style={{
-              border: "none",
-              borderRadius: 999,
-              background: "transparent",
-              color: "#94a3b8",
-              fontSize: 12,
-              padding: "4px 6px",
-              cursor: "pointer",
-            }}
-          >
-            –
-          </button>
-        </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
+        <button
+          type="button"
+          onClick={() => {
+            void remoteApi.disconnectActiveAgentSessions("desktop_guard_disconnect");
+          }}
+          style={{
+            border: "1px solid rgba(220, 38, 38, 0.25)",
+            borderRadius: 6,
+            background: isDark ? "rgba(220, 38, 38, 0.88)" : "#ef4444",
+            color: "#ffffff",
+            fontSize: 11.5,
+            fontWeight: 600,
+            height: 26,
+            padding: "0 10px",
+            cursor: "pointer",
+          }}
+        >
+          {t("kuku.guardDisconnectBtn")}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            void remoteApi.stopAllAgentSessions("desktop_guard_pause_host");
+          }}
+          style={{
+            border: `1px solid ${subtleBtnBorder}`,
+            borderRadius: 6,
+            background: subtleBtnBg,
+            color: subtleBtnText,
+            fontSize: 11,
+            fontWeight: 600,
+            height: 26,
+            padding: "0 9px",
+            cursor: "pointer",
+          }}
+        >
+          {t("kuku.guardPauseHostBtn")}
+        </button>
+        <button
+          type="button"
+          title={t("kuku.guardCollapseBtn")}
+          onClick={() => toggleCollapsed(true)}
+          style={{
+            border: "none",
+            borderRadius: 5,
+            background: "transparent",
+            color: textSecondary,
+            fontSize: 13,
+            width: 22,
+            height: 26,
+            padding: 0,
+            cursor: "pointer",
+          }}
+        >
+          –
+        </button>
       </div>
     </div>
   );
@@ -363,16 +441,17 @@ export function InAppHostGuardStrip({
   if (!primary) return null;
 
   const elapsed = formatElapsedClock(primary.connected_at_ms, nowMs);
-  const actText = formatControllerActivityText(t, primary);
+  const actText = stripLeadingEmoji(formatControllerActivityText(t, primary));
 
   return (
     <div
       style={{
         margin: "8px 14px 0",
         padding: "8px 12px",
-        borderRadius: 12,
-        background: "rgba(16, 185, 129, 0.12)",
-        border: "1px solid rgba(16, 185, 129, 0.45)",
+        borderRadius: 8,
+        background: "var(--accent-soft, rgba(99, 102, 241, 0.08))",
+        border: "1px solid var(--accent-border, rgba(99, 102, 241, 0.28))",
+        borderLeft: "3px solid #6366f1",
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
@@ -386,13 +465,13 @@ export function InAppHostGuardStrip({
             width: 8,
             height: 8,
             borderRadius: 999,
-            background: "var(--online)",
-            boxShadow: "0 0 8px var(--online)",
+            background: "#6366f1",
+            boxShadow: "0 0 0 2px rgba(99, 102, 241, 0.2)",
             flexShrink: 0,
           }}
         />
         <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+          <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-strong)" }}>
             {controllers.length > 1
               ? t("kuku.guardTitleMulti", {
                   count: controllers.length,
@@ -403,7 +482,7 @@ export function InAppHostGuardStrip({
               ({primary.client_platform} · {elapsed})
             </span>
           </div>
-          <div style={{ fontSize: 11.5, color: "var(--online-text)" }}>{actText}</div>
+          <div style={{ fontSize: 11.5, color: "var(--accent-text)" }}>{actText}</div>
         </div>
       </div>
       <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>

@@ -2070,15 +2070,9 @@ pub async fn smart_connect_mesh_node(
         }
     }
 
-    let mut initial_direct: Vec<String> = Vec::new();
-    for a in node.lan_addrs.iter().chain(node.wan_addrs.iter()) {
-        if !a.is_empty() && !a.ends_with(":0") && !initial_direct.contains(a) {
-            initial_direct.push(a.clone());
-        }
-    }
-
-    let my_lan_prefixes: HashSet<[u8; 3]> = crate::discovery::detect_local_lan_ips(0)
-        .into_iter()
+    let my_local_addrs = crate::discovery::detect_local_lan_ips(0);
+    let my_lan_prefixes: HashSet<[u8; 3]> = my_local_addrs
+        .iter()
         .filter_map(|s| match s.parse::<std::net::SocketAddr>().ok()?.ip() {
             std::net::IpAddr::V4(v4) => {
                 let o = v4.octets();
@@ -2087,6 +2081,34 @@ pub async fn smart_connect_mesh_node(
             std::net::IpAddr::V6(_) => None,
         })
         .collect();
+    let local_has_ipv6 = my_local_addrs.iter().any(|s| s.starts_with('['));
+
+    let mut initial_direct: Vec<String> = Vec::new();
+    for a in node.lan_addrs.iter().chain(node.wan_addrs.iter()) {
+        if !a.is_empty() && !a.ends_with(":0") && !initial_direct.contains(a) {
+            initial_direct.push(a.clone());
+        }
+    }
+    // Order candidates: same-subnet LAN IPv4 -> Global/ULA IPv6 & CGNAT -> public WAN IPv4
+    initial_direct.sort_by_key(|a| {
+        a.parse::<std::net::SocketAddr>()
+            .ok()
+            .map(|sa| match sa.ip() {
+                std::net::IpAddr::V4(v4) if v4.is_loopback() => 0u8,
+                std::net::IpAddr::V4(v4)
+                    if crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
+                        && my_lan_prefixes.contains(&[v4.octets()[0], v4.octets()[1], v4.octets()[2]]) =>
+                {
+                    0u8
+                }
+                std::net::IpAddr::V4(v4) if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) => 1u8,
+                std::net::IpAddr::V6(v6) if local_has_ipv6 && crate::discovery::is_usable_direct_ipv6(v6) => 1u8,
+                std::net::IpAddr::V4(v4) if !crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4)) => 2u8,
+                _ => 3u8,
+            })
+            .unwrap_or(4u8)
+    });
+
     let same_lan_subnet = initial_direct.iter().any(|a| {
         a.parse::<std::net::SocketAddr>()
             .ok()
@@ -2099,9 +2121,21 @@ pub async fn smart_connect_mesh_node(
                 _ => false,
             })
     });
+    let has_routable_p2p_candidate = initial_direct.iter().any(|a| {
+        a.parse::<std::net::SocketAddr>()
+            .ok()
+            .is_some_and(|sa| match sa.ip() {
+                std::net::IpAddr::V6(v6) => local_has_ipv6 && crate::discovery::is_usable_direct_ipv6(v6),
+                std::net::IpAddr::V4(v4) => {
+                    crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                        || !crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
+                }
+            })
+    });
     let has_cloud_token = cloud.is_some()
         && access_token.is_some_and(|s| !s.trim().is_empty());
     let has_relay = preferred_self_hosted.is_some() || has_cloud_token;
+    let udp_punch_ok = crate::preflight::execute_udp_preflight().allows_wan_punch();
 
     let cloud_for_p2p = cloud.cloned();
     let tok_for_p2p = access_token.map(str::to_owned);
@@ -2121,9 +2155,24 @@ pub async fn smart_connect_mesh_node(
             let pin_c = pin_for_p2p.clone();
             let tok_c = tok_for_p2p.clone();
             let uid_c = uid_for_p2p.clone();
+            let is_private_v4 = addr
+                .parse::<std::net::SocketAddr>()
+                .ok()
+                .is_some_and(|sa| match sa.ip() {
+                    std::net::IpAddr::V4(v4) => {
+                        crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
+                            && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+                    }
+                    std::net::IpAddr::V6(_) => false,
+                });
+            let probe_timeout = if is_private_v4 {
+                Duration::from_millis(550)
+            } else {
+                Duration::from_millis(950)
+            };
             set.spawn(async move {
                 tokio::time::timeout(
-                    Duration::from_millis(650),
+                    probe_timeout,
                     crate::client::KrpRemoteClient::connect_with_account(
                         &addr, &cname, &cos, pin_c, tok_c, uid_c,
                     ),
@@ -2148,10 +2197,45 @@ pub async fn smart_connect_mesh_node(
                 let (Some(c), Some(tok)) = (cloud_p, tok_p.filter(|s| !s.trim().is_empty())) else {
                     return Vec::new();
                 };
-                let controller_addrs = c
-                    .cached_whoami_nonblocking()
-                    .map(|ip| vec![format!("{ip}:0")])
-                    .unwrap_or_default();
+                // Bind an ephemeral reusable local TCP port so host's PunchHoleOffer simultaneous-open
+                // probes target a real port (>0) rather than ':0'.
+                let ctrl_punch_port = tokio::net::TcpSocket::new_v4()
+                    .and_then(|s| {
+                        let _ = s.set_reuseaddr(true);
+                        #[cfg(unix)]
+                        let _ = s.set_reuseport(true);
+                        s.bind("0.0.0.0:0".parse().unwrap())?;
+                        Ok(s.local_addr()?.port())
+                    })
+                    .unwrap_or(0);
+                let mut controller_addrs: Vec<String> = Vec::new();
+                if let Some(stun_addr) =
+                    crate::preflight::discover_stun_mapped_addr(0, Duration::from_millis(160)).await
+                {
+                    controller_addrs.push(stun_addr.to_string());
+                    if ctrl_punch_port > 0 {
+                        let tcp_cand =
+                            std::net::SocketAddr::new(stun_addr.ip(), ctrl_punch_port).to_string();
+                        if !controller_addrs.contains(&tcp_cand) {
+                            controller_addrs.push(tcp_cand);
+                        }
+                    }
+                }
+                if ctrl_punch_port > 0 {
+                    for local_a in crate::discovery::detect_local_lan_ips(ctrl_punch_port) {
+                        if local_a.starts_with('[') && !controller_addrs.contains(&local_a) {
+                            controller_addrs.push(local_a);
+                        }
+                    }
+                    if let Some(ip_str) = c.cached_whoami_nonblocking() {
+                        if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+                            let cand = std::net::SocketAddr::new(ip, ctrl_punch_port).to_string();
+                            if !controller_addrs.contains(&cand) {
+                                controller_addrs.push(cand);
+                            }
+                        }
+                    }
+                }
                 match tokio::time::timeout(
                     Duration::from_millis(500),
                     c.request_punch_hole_addrs(
@@ -2170,7 +2254,7 @@ pub async fn smart_connect_mesh_node(
                 }
             }
         };
-        if has_cloud_token && crate::preflight::execute_udp_preflight().allows_wan_punch() {
+        if has_cloud_token && udp_punch_ok {
             punch_pending = true;
         }
         tokio::pin!(punch_fut);
@@ -2237,10 +2321,13 @@ pub async fn smart_connect_mesh_node(
         return direct_p2p_fut.await;
     }
 
-    // Only delay Relay when we actually share the target's /24 LAN subnet (or loopback).
-    // On 4G/5G cellular or cross-subnet WAN, race Direct P2P + PunchHole + Relay at t=0ms!
+    // Give Direct P2P (LAN, native Global IPv6, Tailscale/CGNAT, or STUN NAT punch) a bounded
+    // head-start before launching Relay so direct links win cleanly without Relay stealing the race.
+    // Note: `select!` below exits in 0ms as soon as P2P succeeds OR fails early!
     let head_start = if same_lan_subnet {
-        Duration::from_millis(120)
+        Duration::from_millis(160)
+    } else if has_routable_p2p_candidate || (has_cloud_token && udp_punch_ok) {
+        Duration::from_millis(380)
     } else {
         Duration::ZERO
     };
@@ -2413,10 +2500,34 @@ pub fn spawn_cloud_mesh_agent(
                 }
                 if reg_now.krp_port > 0 {
                     reg_now.lan_addrs = crate::discovery::detect_local_lan_ips(reg_now.krp_port);
+                    // Promote native Global IPv6 ('[2xxx:...]:port') into `wan_addrs` for cross-WAN P2P
+                    for a in &reg_now.lan_addrs {
+                        if a.starts_with('[') && !reg_now.wan_addrs.contains(a) {
+                            reg_now.wan_addrs.push(a.clone());
+                        }
+                    }
+                    // Discover real domestic ISP public IP via UDP STUN (bypasses HTTPS split-tunnel proxies)
+                    if let Some(stun_mapped) = crate::preflight::discover_stun_mapped_addr(
+                        0,
+                        Duration::from_millis(200),
+                    )
+                    .await
+                    {
+                        let cand =
+                            std::net::SocketAddr::new(stun_mapped.ip(), reg_now.krp_port).to_string();
+                        if !reg_now.wan_addrs.contains(&cand) {
+                            reg_now.wan_addrs.push(cand);
+                        }
+                    }
                     if let Some(pub_ip) =
                         CloudClient::new(&cloud_base_url).cached_whoami_nonblocking()
                     {
-                        let cand = format!("{pub_ip}:{}", reg_now.krp_port);
+                        let cand = match pub_ip.parse::<std::net::IpAddr>() {
+                            Ok(parsed) => {
+                                std::net::SocketAddr::new(parsed, reg_now.krp_port).to_string()
+                            }
+                            Err(_) => format!("{pub_ip}:{}", reg_now.krp_port),
+                        };
                         if !reg_now.wan_addrs.contains(&cand) {
                             reg_now.wan_addrs.push(cand);
                         }
@@ -2555,10 +2666,11 @@ pub fn spawn_cloud_mesh_agent(
                                         }
                                         SignalEnvelope::PunchHoleOffer { peer_addrs, .. } => {
                                             // RustDesk `hbbs`-style multi-round NAT pinhole probe:
-                                            // 3 staggered UDP bursts on a shared socket + reusable-port
-                                            // TCP simultaneous-open probe covering OS 1s SYN RTO.
+                                            // 3 staggered UDP bursts + reusable-port TCP simultaneous-open
+                                            // bound to `reg_now.krp_port` (covering IPv4 & IPv6).
                                             let allow_udp_punch =
                                                 crate::preflight::execute_udp_preflight().allows_wan_punch();
+                                            let host_krp_port = reg_now.krp_port;
                                             for addr_str in peer_addrs.into_iter().take(8) {
                                                 if let Ok(sock_addr) = addr_str.parse::<std::net::SocketAddr>() {
                                                     if sock_addr.port() == 0 || sock_addr.ip().is_loopback() {
@@ -2566,7 +2678,12 @@ pub fn spawn_cloud_mesh_agent(
                                                     }
                                                     if allow_udp_punch {
                                                         tokio::spawn(async move {
-                                                            if let Ok(udp) = tokio::net::UdpSocket::bind("0.0.0.0:0").await {
+                                                            let bind_str = if sock_addr.is_ipv6() {
+                                                                "[::]:0"
+                                                            } else {
+                                                                "0.0.0.0:0"
+                                                            };
+                                                            if let Ok(udp) = tokio::net::UdpSocket::bind(bind_str).await {
                                                                 for delay_ms in [0u64, 60, 150] {
                                                                     if delay_ms > 0 {
                                                                         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
@@ -2577,20 +2694,42 @@ pub fn spawn_cloud_mesh_agent(
                                                         });
                                                     }
                                                     tokio::spawn(async move {
-                                                        let sock = if sock_addr.is_ipv4() {
-                                                            tokio::net::TcpSocket::new_v4()
-                                                        } else {
-                                                            tokio::net::TcpSocket::new_v6()
+                                                        let make_sock = || {
+                                                            if sock_addr.is_ipv4() {
+                                                                tokio::net::TcpSocket::new_v4()
+                                                            } else {
+                                                                tokio::net::TcpSocket::new_v6()
+                                                            }
                                                         };
-                                                        if let Ok(s) = sock {
+                                                        if let Ok(s) = make_sock() {
                                                             let _ = s.set_reuseaddr(true);
                                                             #[cfg(unix)]
                                                             let _ = s.set_reuseport(true);
-                                                            let _ = tokio::time::timeout(
-                                                                Duration::from_millis(1150),
-                                                                s.connect(sock_addr),
-                                                            )
-                                                            .await;
+                                                            let bound_ok = if host_krp_port > 0 {
+                                                                let bind_local: std::net::SocketAddr =
+                                                                    if sock_addr.is_ipv4() {
+                                                                        ([0, 0, 0, 0], host_krp_port).into()
+                                                                    } else {
+                                                                        ([0u16; 8], host_krp_port).into()
+                                                                    };
+                                                                s.bind(bind_local).is_ok()
+                                                            } else {
+                                                                false
+                                                            };
+                                                            if bound_ok {
+                                                                let _ = tokio::time::timeout(
+                                                                    Duration::from_millis(1150),
+                                                                    s.connect(sock_addr),
+                                                                )
+                                                                .await;
+                                                            } else if let Ok(fallback) = make_sock() {
+                                                                let _ = fallback.set_reuseaddr(true);
+                                                                let _ = tokio::time::timeout(
+                                                                    Duration::from_millis(1150),
+                                                                    fallback.connect(sock_addr),
+                                                                )
+                                                                .await;
+                                                            }
                                                         }
                                                     });
                                                 }

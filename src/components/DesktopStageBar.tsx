@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import { remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
   ConnectedHostView,
   KeymapProfile,
   PipelineDiagnostics,
+  RemoteDisplayModesView,
   RemoteTargetSummary,
   StreamQualityPreset,
 } from "../types/remote";
@@ -210,6 +212,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   });
   const [copiedTelem, setCopiedTelem] = useState(false);
   const [viewBarHidden, setViewBarHidden] = useState(false);
+  const [displayModesInfo, setDisplayModesInfo] = useState<RemoteDisplayModesView | null>(null);
+  const [switchingDisplayRes, setSwitchingDisplayRes] = useState(false);
   const [floatingBallEnabled, setFloatingBallEnabled] = useState(false);
   const [floatingBallExpanded, setFloatingBallExpanded] = useState(false);
   const [fbPos, setFbPos] = useState<{ right: number; top: number }>({ right: 18, top: 88 });
@@ -263,6 +267,93 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       setViewBarHidden(false);
     }
   }, [viewOnlyMode]);
+
+  useEffect(() => {
+    if (
+      openMenu !== "control" ||
+      !isDesktopTarget ||
+      !activeHost?.connected ||
+      !activeTarget
+    ) {
+      return;
+    }
+    let cancelled = false;
+    void remoteApi
+      .listRemoteDisplayModes(activeHost.host_id, activeTarget.id)
+      .then((info) => {
+        if (!cancelled) setDisplayModesInfo(info);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        const [cw, ch] = activeTarget.resolution;
+        const std: Array<[number, number]> = [
+          [3840, 2160],
+          [2560, 1440],
+          [1920, 1200],
+          [1920, 1080],
+          [1600, 900],
+          [1366, 768],
+          [1280, 720],
+        ];
+        const merged = [[cw, ch] as [number, number], ...std].filter(
+          ([w, h], idx, arr) =>
+            w <= cw &&
+            h <= ch &&
+            arr.findIndex(([x, y]) => x === w && y === h) === idx
+        );
+        setDisplayModesInfo({
+          target_id: activeTarget.id,
+          current: [cw, ch],
+          original: [cw, ch],
+          modes: merged.map(([w, h]) => ({
+            width: w,
+            height: h,
+            is_native: w === cw && h === ch,
+          })),
+        });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [openMenu, isDesktopTarget, activeHost?.host_id, activeHost?.connected, activeTarget?.id]);
+
+  const handleSelectHostDisplayRes = (rawVal: string) => {
+    if (!activeHost || !activeTarget || switchingDisplayRes) return;
+    let reqW = 0;
+    let reqH = 0;
+    if (rawVal !== "restore") {
+      const parts = rawVal.split("x").map(Number);
+      if (parts.length === 2 && parts[0] > 0 && parts[1] > 0) {
+        reqW = parts[0];
+        reqH = parts[1];
+      } else {
+        return;
+      }
+    }
+    setSwitchingDisplayRes(true);
+    void remoteApi
+      .setRemoteDisplayResolution(activeHost.host_id, activeTarget.id, reqW, reqH)
+      .then(() => remoteApi.listRemoteDisplayModes(activeHost.host_id, activeTarget.id).catch(() => null))
+      .then((fresh) => {
+        if (fresh) setDisplayModesInfo(fresh);
+        void remoteApi.refreshHostTargets(activeHost.host_id).catch(() => {});
+      })
+      .catch(() => {
+        // Fallback for older hosts: lock stream spatial ceiling to match requested resolution
+        const shortEdge = reqW > 0 && reqH > 0 ? Math.min(reqW, reqH) : null;
+        void remoteApi
+          .setRemoteStreamQuality(
+            activeHost.host_id,
+            activeTarget.id,
+            shortEdge ? "ultra" : "auto",
+            targetFps,
+            shortEdge,
+            customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null
+          )
+          .catch(() => {});
+      })
+      .finally(() => setSwitchingDisplayRes(false));
+  };
 
   useEffect(() => {
     if (openMenu === "none") return;
@@ -907,6 +998,62 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </button>
                       ))}
                     </div>
+
+                    {isDesktopTarget && activeTarget && (
+                      <div className="kr-pro-inline-row">
+                        <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                          {t("stage.proHostDisplayResLabel")}
+                        </span>
+                        <select
+                          aria-label="host-display-resolution"
+                          className="kr-input"
+                          disabled={!isTargetRunning || switchingDisplayRes}
+                          value={(() => {
+                            const cur = displayModesInfo?.current ?? activeTarget.resolution;
+                            const orig = displayModesInfo?.original ?? activeTarget.resolution;
+                            if (cur[0] === orig[0] && cur[1] === orig[1]) {
+                              return "restore";
+                            }
+                            return `${cur[0]}x${cur[1]}`;
+                          })()}
+                          onChange={(e) => handleSelectHostDisplayRes(e.target.value)}
+                          style={{
+                            height: 26,
+                            minHeight: 26,
+                            padding: "0 8px",
+                            fontSize: 11.5,
+                            width: 152,
+                          }}
+                        >
+                          {(() => {
+                            const orig = displayModesInfo?.original ?? activeTarget.resolution;
+                            const modes = displayModesInfo?.modes ?? [
+                              { width: orig[0], height: orig[1], is_native: true },
+                            ];
+                            return (
+                              <>
+                                <option value="restore">
+                                  {t("stage.proHostDisplayResRestore", {
+                                    w: orig[0],
+                                    h: orig[1],
+                                  })}
+                                </option>
+                                {modes
+                                  .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
+                                  .map((m) => (
+                                    <option
+                                      key={`${m.width}x${m.height}`}
+                                      value={`${m.width}x${m.height}`}
+                                    >
+                                      {m.width}×{m.height}
+                                    </option>
+                                  ))}
+                              </>
+                            );
+                          })()}
+                        </select>
+                      </div>
+                    )}
 
                     {onApplyStreamQuality && (
                       <div className="kr-pro-inline-row">

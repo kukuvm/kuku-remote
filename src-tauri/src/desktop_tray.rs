@@ -294,7 +294,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
 
                 if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
                     if session_just_started || display_changed {
-                        anchor_guard_window_top_right(&app_clone, &win, 448.0);
+                        anchor_guard_window_top_right(&app_clone, &win, 440.0);
                     }
                     let _ = win.set_always_on_top(true);
                     let _ = win.show();
@@ -307,7 +307,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         if let Some(existing) = spawn_app.get_webview_window(HOST_GUARD_WINDOW_LABEL)
                         {
                             GUARD_SPAWNING.store(false, Ordering::SeqCst);
-                            anchor_guard_window_top_right(&spawn_app, &existing, 448.0);
+                            anchor_guard_window_top_right(&spawn_app, &existing, 440.0);
                             let _ = existing.set_always_on_top(true);
                             let _ = existing.show();
                             return;
@@ -318,11 +318,11 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             WebviewUrl::App("index.html?view=host-guard".into()),
                         )
                         .title("KuKu 远程安全提示")
-                        .inner_size(448.0, 56.0)
+                        .inner_size(440.0, 48.0)
                         .decorations(false)
-                        .shadow(false)
-                        .transparent(cfg!(target_os = "macos"))
-                        .background_color(tauri::window::Color(0, 0, 0, 0))
+                        .shadow(true)
+                        .transparent(false)
+                        .background_color(tauri::window::Color(255, 255, 255, 255))
                         .always_on_top(true)
                         .resizable(false)
                         .skip_taskbar(true)
@@ -331,7 +331,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         .build();
                         GUARD_SPAWNING.store(false, Ordering::SeqCst);
                         if let Ok(win) = built {
-                            anchor_guard_window_top_right(&spawn_app, &win, 448.0);
+                            anchor_guard_window_top_right(&spawn_app, &win, 440.0);
                             let _ = win.set_always_on_top(true);
                             let _ = win.show();
                         }
@@ -411,9 +411,9 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
                 return;
             };
             let (next_w, next_h) = if collapsed {
-                (164.0, 42.0)
+                (172.0, 36.0)
             } else {
-                (448.0, 56.0)
+                (440.0, 48.0)
             };
             let monitor = win
                 .current_monitor()

@@ -40,6 +40,11 @@
       "signingIdentity": "-",
       "minimumSystemVersion": "13.0"
     },
+    "windows": {
+      "nsis": {
+        "installMode": "perMachine"
+      }
+    },
     "fileAssociations": [
       {
         "ext": [

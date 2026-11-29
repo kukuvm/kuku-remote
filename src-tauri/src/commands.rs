@@ -466,20 +466,16 @@ pub(crate) fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> Acco
 }
 
 #[tauri::command]
-pub fn sign_out_account(state: State<'_, RemoteAppState>) -> Result<AccountSessionView, String> {
-    // Policy: Desktop (`Windows / macOS / Linux`) CANNOT manually sign out a trusted account;
-    // only mobile devices can sign out accounts (or desktop temporary sessions auto-expiring).
-    if !matches!(current_os_label(), "android" | "ios") {
-        let is_temp = state
-            .account
-            .read()
-            .map(|a| a.trust_mode == "temporary")
-            .unwrap_or(false);
-        if !is_temp {
-            return Err("电脑端禁止退出信任账号，请在手机端设备列表中退出该电脑账号".into());
-        }
-    }
-    Ok(force_sign_out_state(&state, "account_signed_out"))
+pub fn sign_out_account(
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<AccountSessionView, String> {
+    let signed_out = force_sign_out_state(&state, "account_signed_out");
+    let _ = app.emit(
+        "account-remotely-signed-out",
+        serde_json::json!({ "by": "local_user" }),
+    );
+    Ok(signed_out)
 }
 
 #[tauri::command]
@@ -1749,8 +1745,37 @@ pub fn disconnect_remote_host(
     );
 }
 
+pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle) {
+    let mut kicked: Vec<(String, String)> = Vec::new();
+    if let Ok(mut map) = state.clients.lock() {
+        map.retain(|_, c| {
+            if c.was_kicked_by_host() {
+                let reason = c
+                    .kicked_by_host_reason()
+                    .unwrap_or_else(|| "被控端用户已主动断开本次远程连接".to_owned());
+                kicked.push((c.host_id.clone(), reason));
+                false
+            } else {
+                true
+            }
+        });
+    }
+    for (hid, reason) in kicked {
+        close_remote_windows_for_host(app, &hid);
+        crate::desktop_tray::show_main_window(app, Some("devices"));
+        let _ = app.emit(
+            "remote-host-kicked-by-peer",
+            serde_json::json!({ "host_id": hid, "reason": reason }),
+        );
+    }
+}
+
 #[tauri::command]
-pub fn list_connected_hosts(state: State<'_, RemoteAppState>) -> Vec<ConnectedHostView> {
+pub fn list_connected_hosts(
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Vec<ConnectedHostView> {
+    evict_kicked_remote_hosts(&state, &app);
     let Ok(mut map) = state.clients.lock() else {
         return Vec::new();
     };
@@ -2078,6 +2103,44 @@ pub async fn set_remote_stream_quality(
     };
     client
         .set_stream_quality(&target_id, parsed, max_fps, max_height_px, bitrate_kbps)
+        .await
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RemoteDisplayModesView {
+    pub target_id: String,
+    pub current: (u32, u32),
+    pub original: (u32, u32),
+    pub modes: Vec<kuku_proto::DisplayResolutionOption>,
+}
+
+#[tauri::command]
+pub async fn list_remote_display_modes(
+    host_id: String,
+    target_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<RemoteDisplayModesView, String> {
+    let client = get_client(&state, &host_id)?;
+    let (current, original, modes) = client.list_display_modes(&target_id).await?;
+    Ok(RemoteDisplayModesView {
+        target_id,
+        current,
+        original,
+        modes,
+    })
+}
+
+#[tauri::command]
+pub async fn set_remote_display_resolution(
+    host_id: String,
+    target_id: String,
+    width: u32,
+    height: u32,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    let client = get_client(&state, &host_id)?;
+    client
+        .set_display_resolution(&target_id, width, height)
         .await
 }
 
@@ -3201,33 +3264,21 @@ pub(crate) fn stop_all_agent_sessions_inner(
     }
 }
 
-/// Disconnects all currently active remote controllers immediately (with a 10s anti-reconnect
-/// cooldown) while keeping standby hosting enabled if it was previously armed.
+/// Disconnects all currently active remote controllers immediately via `SessionKicked`
+/// while keeping LAN & Cloud standby online so manual reconnection succeeds at any time.
 pub(crate) fn disconnect_active_agent_sessions_inner(
     state: &RemoteAppState,
     reason: &str,
 ) -> AgentHostStatusView {
-    if let Ok(mut ch) = state.cloud_handle.lock() {
-        if let Some(prev) = ch.take() {
-            prev.shutdown();
-        }
-    }
-    if let Ok(mut sh) = state.standby_sh_shutdown.lock() {
-        if let Some(prev) = sh.take() {
-            let _ = prev.send(true);
-        }
-    }
     #[cfg(feature = "role-agent")]
     {
         let was_listening = !state.agent_backend.is_shield_paused();
         state.agent_backend.disconnect_active_controllers(reason);
-        if was_listening {
+        if was_listening && state.agent_backend.krp_port() == 0 {
             let _ = state
                 .agent_backend
                 .start_lan_listener(kuku_proto::DEFAULT_KRP_PORT);
-            reconfigure_private_cloud_standby(state);
         }
-        sync_cloud_mesh_registration_inner(state);
         state.agent_backend.notify_guard_ui_changed();
         return state.agent_backend.status_view();
     }

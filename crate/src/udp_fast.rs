@@ -1053,6 +1053,7 @@ struct HostUdpSessionSlot {
 /// Shared UDP listener multiplexor bound alongside `KrpHostServer` on LAN or outbound to `kuku-relay`.
 pub struct HostUdpMux {
     socket: Arc<UdpSocket>,
+    socket_v6: Option<Arc<UdpSocket>>,
     pub local_port: u16,
     pub relay_info: Option<(String, u16)>,
     relay_bind_target: Option<(SocketAddr, [u8; 16])>,
@@ -1141,7 +1142,7 @@ impl HostUdpSessionHandle {
             if total_dgrams > 10 && idx > 0 && idx % 8 == 0 {
                 tokio::time::sleep(Duration::from_micros(350)).await;
             }
-            if self.mux.socket.send_to(&dgram, addr).await.is_err() {
+            if self.mux.send_datagram(&dgram, addr).await.is_err() {
                 return false;
             }
         }
@@ -1155,7 +1156,34 @@ pub(crate) fn tune_udp_socket_buffers(sock: &std::net::UdpSocket) {
     let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
 }
 
+fn bind_companion_ipv6_udp_socket(local_port: u16) -> Option<Arc<UdpSocket>> {
+    let s6 = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    )
+    .ok()?;
+    let _ = s6.set_only_v6(true);
+    let _ = s6.set_reuse_address(true);
+    let v6_addr = SocketAddr::from(([0u16; 8], local_port));
+    s6.bind(&v6_addr.into()).ok()?;
+    let std_v6: std::net::UdpSocket = s6.into();
+    tune_udp_socket_buffers(&std_v6);
+    std_v6.set_nonblocking(true).ok()?;
+    let tok_v6 = UdpSocket::from_std(std_v6).ok()?;
+    Some(Arc::new(tok_v6))
+}
+
 impl HostUdpMux {
+    async fn send_datagram(&self, dgram: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
+        if addr.is_ipv6() {
+            if let Some(ref v6) = self.socket_v6 {
+                return v6.send_to(dgram, addr).await;
+            }
+        }
+        self.socket.send_to(dgram, addr).await
+    }
+
     pub fn bind_matching(tcp_bind_ip: std::net::IpAddr, preferred_port: u16) -> Option<Arc<Self>> {
         let std_sock = std::net::UdpSocket::bind((tcp_bind_ip, preferred_port))
             .or_else(|_| std::net::UdpSocket::bind((tcp_bind_ip, 0)))
@@ -1164,14 +1192,23 @@ impl HostUdpMux {
         let local_port = std_sock.local_addr().ok()?.port();
         std_sock.set_nonblocking(true).ok()?;
         let sock = UdpSocket::from_std(std_sock).ok()?;
+        let socket_v6 = if tcp_bind_ip == std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED) {
+            bind_companion_ipv6_udp_socket(local_port)
+        } else {
+            None
+        };
         let mux = Arc::new(Self {
             socket: Arc::new(sock),
+            socket_v6,
             local_port,
             relay_info: None,
             relay_bind_target: None,
             sessions: Mutex::new(HashMap::new()),
         });
-        Self::spawn_rx_loop(&mux);
+        Self::spawn_rx_loop_on_socket(&mux, Arc::clone(&mux.socket));
+        if let Some(ref v6) = mux.socket_v6 {
+            Self::spawn_rx_loop_on_socket(&mux, Arc::clone(v6));
+        }
         Some(mux)
     }
 
@@ -1195,6 +1232,7 @@ impl HostUdpMux {
         let prebind_sid = derive_relay_udp_session_id(&relay_sid);
         let mux = Arc::new(Self {
             socket: Arc::new(sock),
+            socket_v6: None,
             local_port,
             relay_info: Some((relay_sid, relay_port)),
             relay_bind_target: Some((relay_addr, host_mac)),
@@ -1218,16 +1256,16 @@ impl HostUdpMux {
                 let _ = prebind_sock.send_to(&pkt, relay_addr).await;
             }
         });
-        Self::spawn_rx_loop(&mux);
+        Self::spawn_rx_loop_on_socket(&mux, Arc::clone(&mux.socket));
         Some(mux)
     }
 
-    fn spawn_rx_loop(mux: &Arc<Self>) {
+    fn spawn_rx_loop_on_socket(mux: &Arc<Self>, rx_sock: Arc<UdpSocket>) {
         let mux_rx = Arc::clone(mux);
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             loop {
-                let Ok((n, peer)) = mux_rx.socket.recv_from(&mut buf).await else {
+                let Ok((n, peer)) = rx_sock.recv_from(&mut buf).await else {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     continue;
                 };
@@ -1258,7 +1296,7 @@ impl HostUdpMux {
                             .cipher
                             .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, &plain)
                         {
-                            let _ = mux_rx.socket.send_to(&ack, peer).await;
+                            let _ = rx_sock.send_to(&ack, peer).await;
                         }
                     }
                     UDP_PKT_CTRL_INPUT => {
@@ -1282,7 +1320,7 @@ impl HostUdpMux {
                                 }
                             }
                             for dgram in rtx_pkts {
-                                let _ = mux_rx.socket.send_to(&dgram, peer).await;
+                                let _ = rx_sock.send_to(&dgram, peer).await;
                             }
                         }
                     }

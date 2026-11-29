@@ -244,7 +244,14 @@ pub fn is_autostart_enabled() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        return win_reg::query_run_entry_exists();
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let task_exists = std::process::Command::new("schtasks")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/Query", "/TN", "KuKuRemoteAutostart"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        return task_exists || win_reg::query_run_entry_exists();
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
@@ -291,11 +298,40 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if enabled {
             let exe = current_executable_string()?;
             let cmd_val = format!("\"{exe}\" --autostart");
-            win_reg::set_run_entry(Some(&cmd_val))
+            // Register highest-privilege Scheduled Task so `requireAdministrator` binary launches
+            // silently at Windows logon without UAC prompts or Run-key suppression!
+            let task_ok = std::process::Command::new("schtasks")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "/Create",
+                    "/TN",
+                    "KuKuRemoteAutostart",
+                    "/TR",
+                    &cmd_val,
+                    "/SC",
+                    "ONLOGON",
+                    "/RL",
+                    "HIGHEST",
+                    "/F",
+                ])
+                .output()
+                .is_ok_and(|o| o.status.success());
+            if task_ok {
+                let _ = win_reg::set_run_entry(None);
+                Ok(true)
+            } else {
+                win_reg::set_run_entry(Some(&cmd_val))
+            }
         } else {
+            let _ = std::process::Command::new("schtasks")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/Delete", "/TN", "KuKuRemoteAutostart", "/F"])
+                .output();
             win_reg::set_run_entry(None)
         }
     }
