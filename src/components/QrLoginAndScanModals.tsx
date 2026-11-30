@@ -244,6 +244,7 @@ interface MobileQrScannerModalProps {
   onRequireSignIn: () => void;
   onConfirmed: () => void;
   onShowToast: (msg: string) => void;
+  onDirectConnectQr?: (targetAddrOrId: string, pin?: string) => void;
 }
 
 export function MobileQrScannerModal({
@@ -254,6 +255,7 @@ export function MobileQrScannerModal({
   onRequireSignIn,
   onConfirmed,
   onShowToast,
+  onDirectConnectQr,
 }: MobileQrScannerModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [manualUri, setManualUri] = useState("");
@@ -261,16 +263,50 @@ export function MobileQrScannerModal({
   const [scannedInfo, setScannedInfo] = useState<ScannedQrLoginInfo | null>(null);
   const [idleMins, setIdleMins] = useState<number>(30);
   const [submitting, setSubmitting] = useState(false);
+  const handlingScanRef = useRef<boolean>(false);
 
   const handleDetectedRaw = (raw: string) => {
     const clean = raw.trim();
-    if (!clean.includes("qrlogin?") && !clean.includes("id=")) return;
-    void remoteApi
-      .scanQrLoginUri(clean)
-      .then((info) => {
-        setScannedInfo(info);
-      })
-      .catch((err) => onShowToast(String(err)));
+    if (!clean || handlingScanRef.current) return;
+    if (clean.includes("qrlogin?") || clean.includes("id=")) {
+      if (!signedIn) {
+        onShowToast(t("kuku.qrSignInPhoneFirst"));
+        onClose();
+        onRequireSignIn();
+        return;
+      }
+      handlingScanRef.current = true;
+      void remoteApi
+        .scanQrLoginUri(clean)
+        .then((info) => {
+          setScannedInfo(info);
+        })
+        .catch((err) => onShowToast(String(err)))
+        .finally(() => {
+          handlingScanRef.current = false;
+        });
+      return;
+    }
+    if (onDirectConnectQr) {
+      if (clean.startsWith("kukuremote://")) {
+        try {
+          const parsed = new URL(clean);
+          const addr = parsed.searchParams.get("addr") || parsed.searchParams.get("peer") || "";
+          const pin = parsed.searchParams.get("pin") || undefined;
+          if (addr.trim()) {
+            onClose();
+            onDirectConnectQr(addr.trim(), pin);
+            return;
+          }
+        } catch {
+          // ignore malformed URI
+        }
+      }
+      if (/^\d{6,12}$/.test(clean.replace(/\s+/g, "")) || /^[\w.-]+:\d{2,5}$/.test(clean)) {
+        onClose();
+        onDirectConnectQr(clean);
+      }
+    }
   };
 
   useEffect(() => {
@@ -279,9 +315,10 @@ export function MobileQrScannerModal({
       setManualUri("");
       setCameraError(null);
       setIdleMins(30);
+      handlingScanRef.current = false;
       return;
     }
-    if (!signedIn || scannedInfo) {
+    if (scannedInfo) {
       return;
     }
 
@@ -374,23 +411,7 @@ export function MobileQrScannerModal({
           </button>
         </div>
 
-        {!signedIn ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              {t("kuku.qrSignInPhoneFirst")}
-            </div>
-            <button
-              type="button"
-              className="kr-btn primary"
-              onClick={() => {
-                onClose();
-                onRequireSignIn();
-              }}
-            >
-              {t("app.modeLogin")}
-            </button>
-          </div>
-        ) : scannedInfo ? (
+        {scannedInfo ? (
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div
               style={{
@@ -534,6 +555,36 @@ export function MobileQrScannerModal({
                 {t("kuku.qrParseBtn")}
               </button>
             </div>
+
+            {!signedIn && (
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 8,
+                  padding: "8px 10px",
+                  borderRadius: 9,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  fontSize: 11.5,
+                  color: "var(--text-secondary)",
+                }}
+              >
+                <span style={{ flex: 1, minWidth: 0 }}>{t("kuku.qrSignInPhoneFirst")}</span>
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5, flexShrink: 0 }}
+                  onClick={() => {
+                    onClose();
+                    onRequireSignIn();
+                  }}
+                >
+                  {t("app.modeLogin")}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

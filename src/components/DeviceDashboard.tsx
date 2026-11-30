@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -11,6 +11,12 @@ import type {
   TransportPathKind,
 } from "../types/remote";
 import {
+  DeviceGroupManagerModal,
+  useCustomDeviceGroups,
+  type AssignableDeviceSummary,
+} from "../utils/deviceGroups";
+import {
+  GroupFolderIcon,
   KukuLogo,
   MacHostIcon,
   OfflineScreenArt,
@@ -18,7 +24,7 @@ import {
   SearchIcon,
 } from "./Icons";
 
-export type DeviceFilterKind = "all" | "vm" | "desktop" | "phone" | "history";
+export type DeviceFilterKind = "all" | "vm" | "desktop" | "phone" | "history" | string;
 
 interface DeviceDashboardProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -148,12 +154,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     setSearchQuery,
     collapsedGroups,
     toggleGroupCollapse,
-    scanning,
+    scanning: _scanning,
     connecting,
     activeHostId,
     activeTargetId,
     wallTargetKeys,
-    onScanLan,
+    onScanLan: _onScanLan,
     onRefreshSync,
     onOpenAddModal,
     onOpenAuthModal,
@@ -174,6 +180,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     | { kind: "cloud"; node: MeshNodeSummary; isDesktop: boolean }
     | null
   >(null);
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const {
+    groups: customGroups,
+    createGroup,
+    renameGroup,
+    deleteGroup,
+    toggleDeviceInGroup,
+    isDeviceInGroup,
+  } = useCustomDeviceGroups();
 
   const selfDeviceId =
     agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || "";
@@ -269,22 +284,72 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
 
   const matchesQuery = (text: string) => !q || text.toLowerCase().includes(q);
 
-  const showVmSection = deviceFilter === "all" || deviceFilter === "vm";
-  const showDesktopSection = deviceFilter === "all" || deviceFilter === "desktop";
-  const showPhoneSection = deviceFilter === "all" || deviceFilter === "phone";
-  const showHistorySection = deviceFilter === "all" || deviceFilter === "history";
+  const isCustomGroupFilter =
+    deviceFilter.startsWith("grp_") && customGroups.some((g) => g.id === deviceFilter);
+  const effectiveFilter =
+    deviceFilter.startsWith("grp_") && !isCustomGroupFilter ? "all" : deviceFilter;
+
+  const matchesGroupFilter = (deviceId: string) =>
+    !isCustomGroupFilter || isDeviceInGroup(deviceId, effectiveFilter);
+
+  const assignableDevices = useMemo<AssignableDeviceSummary[]>(() => {
+    const seen = new Set<string>();
+    const list: AssignableDeviceSummary[] = [];
+    for (const entry of allHostEntries) {
+      const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
+      const name = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
+      const sub = entry.kind === "connected" ? entry.host.addr : entry.node.os_platform;
+      if (!seen.has(id)) {
+        seen.add(id);
+        list.push({ id, name, subtitle: sub });
+      }
+    }
+    for (const p of unconnectedDiscovered) {
+      if (!seen.has(p.beacon.host_id)) {
+        seen.add(p.beacon.host_id);
+        list.push({ id: p.beacon.host_id, name: p.beacon.host_name, subtitle: p.addr });
+      }
+    }
+    for (const bm of unconnectedBookmarks) {
+      if (!seen.has(bm.host_id)) {
+        seen.add(bm.host_id);
+        list.push({ id: bm.host_id, name: bm.host_name, subtitle: bm.addr });
+      }
+    }
+    return list;
+  }, [allHostEntries, unconnectedDiscovered, unconnectedBookmarks]);
+
+  const showVmSection =
+    effectiveFilter === "all" || effectiveFilter === "vm" || isCustomGroupFilter;
+  const showDesktopSection =
+    effectiveFilter === "all" || effectiveFilter === "desktop" || isCustomGroupFilter;
+  const showPhoneSection =
+    effectiveFilter === "all" || effectiveFilter === "phone" || isCustomGroupFilter;
+  const showHistorySection =
+    effectiveFilter === "all" || effectiveFilter === "history" || isCustomGroupFilter;
 
   return (
     <div className="kr-devices-layout">
       {/* Desktop Middle Filter Column (matches Desktop prototype) */}
       <aside className="kr-filter-col">
         <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          <div style={{ fontSize: 16, fontWeight: 700, padding: "0 6px 8px", color: "var(--text-strong)" }}>
-            {t("mobile.filterTitle")}
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "0 6px 8px" }}>
+            <span style={{ fontSize: 16, fontWeight: 700, color: "var(--text-strong)" }}>
+              {t("mobile.filterTitle")}
+            </span>
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11.5 }}
+              onClick={() => setGroupModalOpen(true)}
+            >
+              <GroupFolderIcon size={13} />
+              <span>{t("mobile.groupEditBtn")}</span>
+            </button>
           </div>
 
           <button
-            className={`kr-filter-btn ${deviceFilter === "all" ? "active" : ""}`}
+            className={`kr-filter-btn ${effectiveFilter === "all" ? "active" : ""}`}
             onClick={() => setDeviceFilter("all")}
           >
             <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t("mobile.filterAll")}</span>
@@ -293,8 +358,22 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             </span>
           </button>
 
+          {customGroups.map((grp) => {
+            const grpCount = assignableDevices.filter((d) => isDeviceInGroup(d.id, grp.id)).length;
+            return (
+              <button
+                key={grp.id}
+                className={`kr-filter-btn ${effectiveFilter === grp.id ? "active" : ""}`}
+                onClick={() => setDeviceFilter(grp.id)}
+              >
+                <span style={{ fontSize: 13.5, fontWeight: 600 }}>{grp.name}</span>
+                <span style={{ fontSize: 11, color: "var(--text-muted)" }}>({grpCount})</span>
+              </button>
+            );
+          })}
+
           <button
-            className={`kr-filter-btn ${deviceFilter === "vm" ? "active" : ""}`}
+            className={`kr-filter-btn ${effectiveFilter === "vm" ? "active" : ""}`}
             onClick={() => setDeviceFilter("vm")}
           >
             <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t("mobile.filterVm")}</span>
@@ -304,7 +383,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           </button>
 
           <button
-            className={`kr-filter-btn ${deviceFilter === "desktop" ? "active" : ""}`}
+            className={`kr-filter-btn ${effectiveFilter === "desktop" ? "active" : ""}`}
             onClick={() => setDeviceFilter("desktop")}
           >
             <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t("mobile.filterDesktop")}</span>
@@ -314,7 +393,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           </button>
 
           <button
-            className={`kr-filter-btn ${deviceFilter === "phone" ? "active" : ""}`}
+            className={`kr-filter-btn ${effectiveFilter === "phone" ? "active" : ""}`}
             onClick={() => setDeviceFilter("phone")}
           >
             <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t("mobile.filterPhone")}</span>
@@ -324,7 +403,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           </button>
 
           <button
-            className={`kr-filter-btn ${deviceFilter === "history" ? "active" : ""}`}
+            className={`kr-filter-btn ${effectiveFilter === "history" ? "active" : ""}`}
             onClick={() => setDeviceFilter("history")}
           >
             <span style={{ fontSize: 13.5, fontWeight: 600 }}>{t("mobile.filterHistory")}</span>
@@ -340,14 +419,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           <button className="kr-btn primary" style={{ width: "100%", height: 38 }} onClick={onOpenAddModal}>
             + {t("mobile.addDeviceBtn")}
           </button>
-          <button
-            className="kr-btn"
-            style={{ width: "100%", height: 36 }}
-            disabled={scanning}
-            onClick={onScanLan}
-          >
-            {scanning ? t("hosts.scanningBtn") : t("hosts.scanBtn")}
-          </button>
         </div>
       </aside>
 
@@ -356,38 +427,50 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         {/* Mobile Horizontal Filter Chips (matches Mobile prototype top pill strip) */}
         <div className="kr-mobile-chips">
           <button
-            className={`kr-chip-pill ${deviceFilter === "all" ? "active" : ""}`}
+            className={`kr-chip-pill ${effectiveFilter === "all" ? "active" : ""}`}
             onClick={() => setDeviceFilter("all")}
           >
             {t("mobile.filterAll")} ({totalDevices})
           </button>
+          {customGroups.map((grp) => {
+            const grpCount = assignableDevices.filter((d) => isDeviceInGroup(d.id, grp.id)).length;
+            return (
+              <button
+                key={grp.id}
+                className={`kr-chip-pill ${effectiveFilter === grp.id ? "active" : ""}`}
+                onClick={() => setDeviceFilter(grp.id)}
+              >
+                {grp.name} ({grpCount})
+              </button>
+            );
+          })}
           <button
-            className={`kr-chip-pill ${deviceFilter === "vm" ? "active" : ""}`}
+            className={`kr-chip-pill ${effectiveFilter === "vm" ? "active" : ""}`}
             onClick={() => setDeviceFilter("vm")}
           >
             {t("mobile.filterVm")} ({vmHostEntries.length})
           </button>
           <button
-            className={`kr-chip-pill ${deviceFilter === "desktop" ? "active" : ""}`}
+            className={`kr-chip-pill ${effectiveFilter === "desktop" ? "active" : ""}`}
             onClick={() => setDeviceFilter("desktop")}
           >
             {t("mobile.filterDesktop")} ({totalDesktops})
           </button>
           <button
-            className={`kr-chip-pill ${deviceFilter === "phone" ? "active" : ""}`}
+            className={`kr-chip-pill ${effectiveFilter === "phone" ? "active" : ""}`}
             onClick={() => setDeviceFilter("phone")}
           >
             {t("mobile.filterPhone")} ({totalPhones})
           </button>
           <button
-            className={`kr-chip-pill ${deviceFilter === "history" ? "active" : ""}`}
+            className={`kr-chip-pill ${effectiveFilter === "history" ? "active" : ""}`}
             onClick={() => setDeviceFilter("history")}
           >
             {t("mobile.filterHistory")} ({unconnectedDiscovered.length + unconnectedBookmarks.length})
           </button>
         </div>
 
-        {/* Search & Refresh Toolbar */}
+        {/* Search, Add Device, Group Edit & Refresh Toolbar */}
         <div className="kr-toolbar">
           <div style={{ flex: 1, minWidth: 0, position: "relative", display: "flex", alignItems: "center" }}>
             <span style={{ position: "absolute", left: 11, color: "var(--text-muted)", pointerEvents: "none", display: "flex" }}>
@@ -401,16 +484,25 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               placeholder={t("mobile.searchPlaceholder")}
             />
           </div>
-          <button className="kr-btn" onClick={onRefreshSync} style={{ height: 36, flexShrink: 0 }}>
-            {t("mobile.batchControlsBtn")}
+          <button
+            type="button"
+            className="kr-btn primary"
+            onClick={onOpenAddModal}
+            style={{ height: 36, padding: "0 11px", flexShrink: 0 }}
+          >
+            + {t("mobile.addDeviceShortBtn")}
           </button>
           <button
-            className="kr-btn kr-hide-mobile"
-            disabled={scanning}
-            onClick={onScanLan}
-            style={{ height: 36, flexShrink: 0 }}
+            type="button"
+            className="kr-btn"
+            onClick={() => setGroupModalOpen(true)}
+            style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
           >
-            {scanning ? t("hosts.scanningBtn") : t("hosts.scanBtn")}
+            <GroupFolderIcon size={14} />
+            <span>{t("mobile.groupEditBtn")}</span>
+          </button>
+          <button type="button" className="kr-btn" onClick={onRefreshSync} style={{ height: 36, padding: "0 10px", flexShrink: 0 }}>
+            {t("mobile.batchControlsBtn")}
           </button>
         </div>
 
@@ -504,6 +596,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         {showVmSection &&
           vmHostEntries
             .filter((entry) => {
+              const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
+              if (!matchesGroupFilter(id)) return false;
               const name = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
               const targets = entry.kind === "connected" ? entry.host.targets : entry.node.targets;
               return matchesQuery(name) || targets.some((tg) => matchesQuery(tg.name));
@@ -714,6 +808,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           <div className="kr-phone-grid">
             {desktopHostEntries
               .filter((entry) => {
+                const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
+                if (!matchesGroupFilter(id)) return false;
                 const lbl = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
                 return matchesQuery(lbl);
               })
@@ -907,6 +1003,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             {showPhoneSection &&
               phoneHostEntries
                 .filter((entry) => {
+                  const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
+                  if (!matchesGroupFilter(id)) return false;
                   const lbl = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
                   return matchesQuery(lbl);
                 })
@@ -1069,7 +1167,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
 
             {showHistorySection &&
               unconnectedDiscovered
-                .filter((p) => matchesQuery(p.beacon.host_name) || matchesQuery(p.addr))
+                .filter(
+                  (p) =>
+                    matchesGroupFilter(p.beacon.host_id) &&
+                    (matchesQuery(p.beacon.host_name) || matchesQuery(p.addr))
+                )
                 .map((p) => (
                   <div
                     key={p.beacon.host_id}
@@ -1120,7 +1222,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
 
             {showHistorySection &&
               unconnectedBookmarks
-                .filter((bm) => matchesQuery(bm.host_name) || matchesQuery(bm.addr))
+                .filter(
+                  (bm) =>
+                    matchesGroupFilter(bm.host_id) &&
+                    (matchesQuery(bm.host_name) || matchesQuery(bm.addr))
+                )
                 .map((bm) => (
                   <div
                     key={bm.host_id}
@@ -1288,6 +1394,34 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                 </button>
               )}
 
+              {customGroups.length > 0 && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                    {t("mobile.groupAssignLabel")}
+                  </span>
+                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                    {customGroups.map((grp) => {
+                      const devId =
+                        mobileDetail.kind === "connected"
+                          ? mobileDetail.host.host_id
+                          : mobileDetail.node.device_id;
+                      const inGrp = isDeviceInGroup(devId, grp.id);
+                      return (
+                        <button
+                          key={grp.id}
+                          type="button"
+                          className={`kr-chip-pill ${inGrp ? "active" : ""}`}
+                          style={{ height: 28, fontSize: 11.5 }}
+                          onClick={() => toggleDeviceInGroup(devId, grp.id)}
+                        >
+                          {inGrp ? `✓ ${grp.name}` : `+ ${grp.name}`}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {mobileDetail.kind === "connected" && (
                 <div style={{ display: "flex", gap: 8 }}>
                   <button
@@ -1317,6 +1451,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             </div>
           </div>
         )}
+
+        <DeviceGroupManagerModal
+          open={groupModalOpen}
+          onClose={() => setGroupModalOpen(false)}
+          t={t}
+          groups={customGroups}
+          devices={assignableDevices}
+          isDeviceInGroup={isDeviceInGroup}
+          onCreateGroup={createGroup}
+          onRenameGroup={renameGroup}
+          onDeleteGroup={deleteGroup}
+          onToggleDeviceInGroup={toggleDeviceInGroup}
+        />
       </section>
     </div>
   );

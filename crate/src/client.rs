@@ -18,7 +18,7 @@ use kuku_apk::sha256_file_hex;
 use kuku_core::TouchSlotCommand;
 use kuku_proto::{
     APK_UPLOAD_CHUNK_BYTES, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES, EntitlementPolicy,
-    InputAckPacket, KrpInputPacket, KrpRpcMessage, KrpRpcRequest, NavActionCode,
+    InputAckPacket, KrpInputPacket, KrpRpcMessage, KrpRpcRequest, NavActionCode, OP_AUDIO_FRAME,
     OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK, OP_INPUT_POINTER_MOUSE, OP_QOS_TELEMETRY, OP_TERM_DATA,
     OP_VIDEO_FRAME, QosPipelineTelemetry, RemoteAppEntry, RemoteFilesListing,
     RemoteSystemTelemetry, RemoteTargetSummary, RemoteTerminalSummary, StreamQualityPreset,
@@ -441,6 +441,8 @@ pub struct KrpRemoteClient {
     term_rx_buffers: Mutex<HashMap<u16, VecDeque<(u64, Vec<u8>)>>>,
     term_exits: Mutex<HashMap<u16, (Option<i32>, String)>>,
     term_notify: watch::Sender<u64>,
+    audio_rx_ring: Mutex<VecDeque<(u32, Arc<Vec<u8>>)>>,
+    audio_notify: watch::Sender<u64>,
     loopback_tunnel_rx: Mutex<HashMap<String, Vec<u8>>>,
     last_input_ack: RwLock<Option<(u64, InputAckPacket)>>,
     pub frames: Arc<LatestRemoteFrameStore>,
@@ -1036,6 +1038,8 @@ impl KrpRemoteClient {
             term_rx_buffers: Mutex::new(HashMap::new()),
             term_exits: Mutex::new(HashMap::new()),
             term_notify: term_notify_tx,
+            audio_rx_ring: Mutex::new(VecDeque::with_capacity(24)),
+            audio_notify: watch::channel(0u64).0,
             loopback_tunnel_rx: Mutex::new(HashMap::new()),
             last_input_ack: RwLock::new(None),
             frames: Arc::clone(&frames),
@@ -1061,6 +1065,50 @@ impl KrpRemoteClient {
         });
 
         if let Some(ref udp_ep) = udp_fast_tx {
+            let cli_bh = Arc::clone(&client);
+            let mut dead_rx_bh = dead_tx.subscribe();
+            tokio::spawn(async move {
+                // Asymmetric One-Way UDP Blackhole Breaker (e.g. Android VPN `tun0` capturing Host->Client UDP
+                // while Client->Host UDP reaches `HostUdpMux`): if subscribed for >=320ms with 0 frames and
+                // `udp_active == false`, emit 4 spaced `VIDEO_ACK_FLAG_UDP_LOSS_HINT` PLIs so legacy hosts
+                // immediately demote UDP to TCP WebSocket!
+                let mut strikes_for_sub = 0u8;
+                let mut last_sub_target: Option<String> = None;
+                let mut check_tick = tokio::time::interval(Duration::from_millis(330));
+                check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                check_tick.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = dead_rx_bh.changed() => break,
+                        _ = check_tick.tick() => {
+                            if !cli_bh.is_connected() {
+                                break;
+                            }
+                            let cur_sub = cli_bh
+                                .active_stream_sub
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.as_ref().map(|(t, _, _)| t.clone()));
+                            if cur_sub != last_sub_target {
+                                last_sub_target = cur_sub.clone();
+                                strikes_for_sub = 0;
+                                continue;
+                            }
+                            if cur_sub.is_none()
+                                || cli_bh.udp_active.load(Ordering::Relaxed)
+                                || cli_bh.frames.has_h264_frames()
+                                || cli_bh.frames.latest().is_some()
+                            {
+                                continue;
+                            }
+                            if strikes_for_sub < 5 {
+                                strikes_for_sub += 1;
+                                let _ = cli_bh.request_keyframe_with_loss_hint();
+                            }
+                        }
+                    }
+                }
+            });
             let cli_udp = Arc::clone(&client);
             let ep_rx = Arc::clone(udp_ep);
             let mut rebind_rx_reader = udp_ep.rebind_tx.subscribe();
@@ -1094,7 +1142,12 @@ impl KrpRemoteClient {
                             let _ = sock_probe.send(&bpkt).await;
                         }
                         let now_ms = session_started_at.elapsed().as_millis() as u64;
-                        if let Ok(probe) = crate::udp_fast::seal_client_probe(&ep_probe.cipher, now_ms) {
+                        let rx_ok = cli_probe.udp_active.load(Ordering::Relaxed);
+                        if let Ok(probe) = crate::udp_fast::seal_client_probe_with_rx_state(
+                            &ep_probe.cipher,
+                            now_ms,
+                            rx_ok,
+                        ) {
                             let _ = sock_probe.send(&probe).await;
                         }
                     }
@@ -1143,7 +1196,12 @@ impl KrpRemoteClient {
                                         let _ = sock_probe.send(&bpkt).await;
                                     }
                                     let now_ms = session_started_at.elapsed().as_millis() as u64;
-                                    if let Ok(probe) = crate::udp_fast::seal_client_probe(&ep_probe.cipher, now_ms) {
+                                    let rx_ok = cli_probe.udp_active.load(Ordering::Relaxed);
+                                    if let Ok(probe) = crate::udp_fast::seal_client_probe_with_rx_state(
+                                        &ep_probe.cipher,
+                                        now_ms,
+                                        rx_ok,
+                                    ) {
                                         let _ = sock_probe.send(&probe).await;
                                     }
                                 }
@@ -1153,17 +1211,19 @@ impl KrpRemoteClient {
                             if !cli_probe.is_connected() {
                                 break;
                             }
-                            if cli_probe.udp_active.load(Ordering::Relaxed) {
+                            let rx_ok = cli_probe.udp_active.load(Ordering::Relaxed);
+                            if rx_ok {
                                 unactivated_ticks = 0;
                             } else {
                                 unactivated_ticks = unactivated_ticks.saturating_add(1);
                                 // Silently retry rebinding onto fresh physical/virtual NIC routes every ~6.4s
-                                // when KRP-UDP has not yet activated (e.g. after switching 5G -> Wi-Fi).
+                                // when KRP-UDP has not yet activated — and DO NOT spam Client->Host probes every
+                                // 1.6s when Host->Client UDP is blackholed (lets legacy 5s Host `peer_addr` expire!).
                                 if unactivated_ticks.is_multiple_of(4) {
                                     let prefer_phys = !cli_probe.via_relay && ((unactivated_ticks / 4) % 2 == 1);
                                     let _ = cli_probe.rebind_udp_fast_path_with_mode(prefer_phys);
-                                    continue;
                                 }
+                                continue;
                             }
                             let Some(sock_probe) = ep_probe.sock.read().ok().map(|g| Arc::clone(&g)) else {
                                 break;
@@ -1182,7 +1242,11 @@ impl KrpRemoteClient {
                                 }
                             }
                             let now_ms = session_started_at.elapsed().as_millis() as u64;
-                            if let Ok(probe) = crate::udp_fast::seal_client_probe(&ep_probe.cipher, now_ms) {
+                            if let Ok(probe) = crate::udp_fast::seal_client_probe_with_rx_state(
+                                &ep_probe.cipher,
+                                now_ms,
+                                true,
+                            ) {
                                 if sock_probe.send(&probe).await.is_err() {
                                     cli_probe.rebind_udp_fast_path();
                                 }
@@ -1220,7 +1284,17 @@ impl KrpRemoteClient {
                         return;
                     };
                     *last_udp_rx = Instant::now();
-                    cli_udp.udp_active.store(true, Ordering::Relaxed);
+                    let newly_activated = !cli_udp.udp_active.swap(true, Ordering::Relaxed);
+                    if newly_activated {
+                        let confirm_ms = session_started_at.elapsed().as_millis() as u64;
+                        if let Ok(confirm_pkt) = crate::udp_fast::seal_client_probe_with_rx_state(
+                            &ep_rx.cipher,
+                            confirm_ms,
+                            true,
+                        ) {
+                            let _ = cur_sock.try_send(&confirm_pkt);
+                        }
+                    }
                     match kind {
                         crate::udp_fast::UDP_PKT_PROBE_ACK if plain.len() >= 8 => {
                             if let Ok(raw8) = plain[..8].try_into() {
@@ -1231,6 +1305,9 @@ impl KrpRemoteClient {
                                     cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
                                 }
                             }
+                        }
+                        crate::udp_fast::UDP_PKT_AUDIO_FRAME => {
+                            ingest_inbound_audio_packet(&cli_udp, plain);
                         }
                         crate::udp_fast::UDP_PKT_VIDEO_FRAG
                         | crate::udp_fast::UDP_PKT_VIDEO_RTX
@@ -1567,6 +1644,8 @@ impl KrpRemoteClient {
                                         *g = telem;
                                     }
                                 }
+                            } else if bin.first() == Some(&OP_AUDIO_FRAME) {
+                                ingest_inbound_audio_packet(&client_reader, &bin);
                             } else if bin.first() == Some(&OP_VIDEO_FRAME) {
                                 ingest_inbound_video_packet(&client_reader, &bin);
                             }
@@ -2326,6 +2405,28 @@ impl KrpRemoteClient {
             .read()
             .map(|g| *g)
             .unwrap_or_default()
+    }
+
+    pub fn subscribe_audio(&self) -> watch::Receiver<u64> {
+        self.audio_notify.subscribe()
+    }
+
+    pub fn drain_audio_packets(&self, after_seq: u32) -> (u32, Vec<Arc<Vec<u8>>>) {
+        let Ok(mut q) = self.audio_rx_ring.lock() else {
+            return (after_seq, Vec::new());
+        };
+        if q.is_empty() {
+            return (after_seq, Vec::new());
+        }
+        let mut cur_seq = after_seq;
+        let mut out = Vec::new();
+        while let Some((seq, pkt)) = q.pop_front() {
+            if cur_seq == 0 || seq.wrapping_sub(cur_seq) < 0x8000_0000 && seq != cur_seq {
+                cur_seq = seq;
+                out.push(pkt);
+            }
+        }
+        (cur_seq, out)
     }
 
     pub fn pushed_clipboard_since(&self, since_seq: u64) -> Option<(u64, String)> {
@@ -3427,6 +3528,24 @@ fn bind_connected_client_udp_socket_with_mode(
 #[allow(dead_code)]
 fn resolve_udp_peer_addr(endpoint: &str, udp_port: u16) -> Option<std::net::SocketAddr> {
     crate::udp_fast::resolve_udp_endpoint_addr(endpoint, udp_port)
+}
+
+fn ingest_inbound_audio_packet(client: &KrpRemoteClient, bin: &[u8]) {
+    let Ok(hdr) = kuku_proto::AudioFrameHeader::decode(bin) else {
+        return;
+    };
+    let total_len = kuku_proto::AUDIO_HEADER_LEN + usize::from(hdr.payload_len);
+    let trimmed = &bin[..total_len];
+    if let Ok(mut q) = client.audio_rx_ring.lock() {
+        if q.iter().any(|(s, _)| *s == hdr.seq) {
+            return;
+        }
+        while q.len() >= 18 {
+            q.pop_front();
+        }
+        q.push_back((hdr.seq, Arc::new(trimmed.to_vec())));
+    }
+    client.audio_notify.send_modify(|v| *v = v.wrapping_add(1));
 }
 
 fn ingest_inbound_video_packet(client: &KrpRemoteClient, bin: &[u8]) {

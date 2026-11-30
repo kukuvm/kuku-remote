@@ -1,5 +1,6 @@
 package com.kukuvm.remote.agent
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,10 +8,15 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioPlaybackCaptureConfiguration
+import android.media.AudioRecord
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaCodec
@@ -23,6 +29,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.Process
 import android.view.Display
 import android.view.Surface
 import android.view.WindowManager
@@ -68,6 +75,8 @@ class KukuMediaProjectionService : Service() {
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
     private var encoderDrainThread: Thread? = null
+    private var audioRecord: AudioRecord? = null
+    private var audioCaptureThread: Thread? = null
     private var displayListener: DisplayManager.DisplayListener? = null
 
     @Volatile
@@ -190,6 +199,64 @@ class KukuMediaProjectionService : Service() {
         virtualDisplay = display
         capturing.set(true)
         registerDisplayRotationWatcher(handler)
+        startInternalAudioPlaybackCapture(mediaProjection)
+    }
+
+    private fun startInternalAudioPlaybackCapture(mediaProjection: MediaProjection) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            return
+        }
+        runCatching {
+            val pbCfg = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+                .addMatchingUsage(AudioAttributes.USAGE_MEDIA)
+                .addMatchingUsage(AudioAttributes.USAGE_GAME)
+                .addMatchingUsage(AudioAttributes.USAGE_UNKNOWN)
+                .excludeUid(Process.myUid())
+                .build()
+            val fmt = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(24000)
+                .setChannelMask(AudioFormat.CHANNEL_IN_STEREO)
+                .build()
+            val minBuf = AudioRecord.getMinBufferSize(
+                24000,
+                AudioFormat.CHANNEL_IN_STEREO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            ).coerceAtLeast(1920 * 4)
+            val rec = AudioRecord.Builder()
+                .setAudioFormat(fmt)
+                .setBufferSizeInBytes(minBuf)
+                .setAudioPlaybackCaptureConfig(pbCfg)
+                .build()
+            if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                rec.release()
+                return
+            }
+            rec.startRecording()
+            audioRecord = rec
+            val t = Thread({
+                Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
+                val frameBytes = ByteArray(1920) // 480 stereo samples * 4B = 20ms @ 24kHz
+                while (capturing.get() && audioRecord === rec) {
+                    var offset = 0
+                    var broken = false
+                    while (offset < frameBytes.size && capturing.get()) {
+                        val n = rec.read(frameBytes, offset, frameBytes.size - offset)
+                        if (n <= 0) {
+                            broken = true
+                            break
+                        }
+                        offset += n
+                    }
+                    if (broken) break
+                    enqueueAudioPcm24k(frameBytes.copyOf())
+                }
+            }, "kuku-audio-playback-cap")
+            t.isDaemon = true
+            t.start()
+            audioCaptureThread = t
+        }
     }
 
     private fun registerDisplayRotationWatcher(handler: Handler) {
@@ -286,6 +353,9 @@ class KukuMediaProjectionService : Service() {
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, bps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                // Repeat static Surface buffer after 100ms so newly connected controllers get an
+                // immediate IDR keyframe even when 0 pixels are moving on the phone screen!
+                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
                 // 10s GOP avoids constant IDR bursts on slow networks; PLI requests instant sync frame!
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)
                 setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
@@ -320,6 +390,7 @@ class KukuMediaProjectionService : Service() {
                     )
                     setInteger(MediaFormat.KEY_BIT_RATE, bps)
                     setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
                     setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)
                 }
                 codec.configure(fallbackFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -338,17 +409,53 @@ class KukuMediaProjectionService : Service() {
             drain.isDaemon = true
             drain.start()
             encoderDrainThread = drain
+            captureHandler?.postDelayed({ requestSyncFrameInternal() }, 140L)
             surface
         }.getOrNull()
     }
 
+    private fun extractCsdFromOutputFormat(fmt: MediaFormat): ByteArray? {
+        val parts = ArrayList<ByteArray>(3)
+        var total = 0
+        for (key in arrayOf("csd-0", "csd-1", "csd-2")) {
+            val bb = runCatching { fmt.getByteBuffer(key) }.getOrNull() ?: continue
+            val dup = bb.duplicate()
+            val rem = dup.remaining()
+            if (rem > 0) {
+                val arr = ByteArray(rem)
+                dup.get(arr)
+                parts.add(arr)
+                total += rem
+            }
+        }
+        if (total == 0) return null
+        val merged = ByteArray(total)
+        var pos = 0
+        for (p in parts) {
+            System.arraycopy(p, 0, merged, pos, p.size)
+            pos += p.size
+        }
+        return merged
+    }
+
     private fun drainMediaCodecLoop(codec: MediaCodec, width: Int, height: Int, isHevc: Boolean) {
         val info = MediaCodec.BufferInfo()
+        var emittedAnyVcl = false
         while (runningEncoder.get()) {
             val outIndex = try {
                 codec.dequeueOutputBuffer(info, 25_000L)
             } catch (_: Throwable) {
                 break
+            }
+            if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                runCatching { codec.outputFormat }
+                    .getOrNull()
+                    ?.let { fmt ->
+                        extractCsdFromOutputFormat(fmt)?.let { csd ->
+                            cachedSpsPps = csd
+                        }
+                    }
+                continue
             }
             if (outIndex >= 0) {
                 try {
@@ -360,10 +467,11 @@ class KukuMediaProjectionService : Service() {
                         buf.get(chunk)
 
                         val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                        val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
                         if (isConfig) {
                             cachedSpsPps = chunk
                         } else {
+                            val isKey = ((info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0) || !emittedAnyVcl
+                            emittedAnyVcl = true
                             val payload = if (isKey) {
                                 val csd = cachedSpsPps
                                 if (csd != null && csd.isNotEmpty() && !startsWithParameterSet(chunk, isHevc)) {
@@ -441,6 +549,12 @@ class KukuMediaProjectionService : Service() {
         }
         displayListener = null
         stopEncoderAndReaderOnly()
+        audioRecord?.let { rec ->
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
+        }
+        audioRecord = null
+        audioCaptureThread = null
         virtualDisplay?.release()
         virtualDisplay = null
         projection?.stop()
@@ -450,6 +564,9 @@ class KukuMediaProjectionService : Service() {
         captureHandler = null
         synchronized(h264Lock) {
             h264Queue.clear()
+        }
+        synchronized(audioLock) {
+            audioQueue.clear()
         }
         if (activeService === this) {
             activeService = null
@@ -647,6 +764,27 @@ class KukuMediaProjectionService : Service() {
         private val h264Lock = Any()
         private val h264Sequence = AtomicLong(0L)
         private val h264Queue = ArrayDeque<EncodedAndroidH264Frame>(64)
+
+        private val audioLock = Any()
+        private val audioQueue = ArrayDeque<ByteArray>(24)
+
+        private fun enqueueAudioPcm24k(pcm1920: ByteArray) {
+            synchronized(audioLock) {
+                while (audioQueue.size >= 20) {
+                    audioQueue.removeFirst()
+                }
+                audioQueue.addLast(pcm1920)
+            }
+        }
+
+        fun drainAudioPcm24k(maxChunks: Int = 6): List<ByteArray> = synchronized(audioLock) {
+            if (audioQueue.isEmpty()) return emptyList()
+            val out = ArrayList<ByteArray>(minOf(maxChunks, audioQueue.size))
+            while (out.size < maxChunks && audioQueue.isNotEmpty()) {
+                out.add(audioQueue.removeFirst())
+            }
+            out
+        }
 
         @Volatile
         private var latestRgbaFrame: ByteArray? = null

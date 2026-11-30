@@ -1371,13 +1371,50 @@ export const remoteApi = {
       }
       return;
     }
-    if (typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
+    if (typeof navigator !== "undefined" && /iPhone|iPad|iPod/i.test(navigator.userAgent)) {
       window.open(url, "_blank", "noopener,noreferrer");
     }
   },
 
   fetchOfficialAnnouncements(): Promise<import("../types/remote").ClientAnnouncementItem[]> {
     return invoke<import("../types/remote").ClientAnnouncementItem[]>("fetch_official_announcements");
+  },
+
+  setAndroidAutoPipState(eligible: boolean, width: number, height: number): Promise<boolean> {
+    return invoke<boolean>("set_android_auto_pip_state", {
+      eligible,
+      width: Math.max(16, Math.round(width || 16)),
+      height: Math.max(9, Math.round(height || 9)),
+    });
+  },
+
+  enterAndroidPipMode(
+    width: number,
+    height: number
+  ): Promise<{ entered: boolean; permission_required: boolean; supported: boolean }> {
+    return invoke<{ entered: boolean; permission_required: boolean; supported: boolean }>(
+      "enter_android_pip_mode",
+      {
+        width: Math.max(16, Math.round(width || 16)),
+        height: Math.max(9, Math.round(height || 9)),
+      }
+    );
+  },
+
+  getMacosPreloginStatus(): Promise<import("../types/remote").MacosPreloginStatus> {
+    return invoke<import("../types/remote").MacosPreloginStatus>("get_macos_prelogin_status");
+  },
+
+  installMacosPreloginService(): Promise<import("../types/remote").MacosPreloginStatus> {
+    return invoke<import("../types/remote").MacosPreloginStatus>("install_macos_prelogin_service");
+  },
+
+  uninstallMacosPreloginService(): Promise<import("../types/remote").MacosPreloginStatus> {
+    return invoke<import("../types/remote").MacosPreloginStatus>("uninstall_macos_prelogin_service");
+  },
+
+  triggerMacosFilevaultAuthrestart(): Promise<void> {
+    return invoke<void>("trigger_macos_filevault_authrestart");
   },
 
   startWindowDragging(): Promise<void> {

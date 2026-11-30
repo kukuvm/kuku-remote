@@ -432,6 +432,12 @@ function rewriteH264SpsForZeroLatency(sps: Uint8Array): Uint8Array {
 
     const vuiPresent = r.readBit();
     w.writeBit(1); // Force vui_parameters_present_flag = 1
+    let mvOverPic = 1;
+    let maxBytesDenom = 0;
+    let maxBitsDenom = 0;
+    let log2MvH = 13;
+    let log2MvV = 11;
+    let decBufFrames = Math.max(1, maxNumRefFrames);
     if (vuiPresent === 0) {
       // aspect_ratio=0, overscan=0, video_signal=0, chroma_loc=0, timing=0, nal_hrd=0, vcl_hrd=0, pic_struct=0
       w.writeBits(0, 8);
@@ -489,18 +495,37 @@ function rewriteH264SpsForZeroLatency(sps: Uint8Array): Uint8Array {
         copyBit(); // low_delay_hrd_flag
       }
       copyBit(); // pic_struct_present_flag
-      r.readBit(); // Discard original bitstream_restriction_flag
+      const origRestriction = r.readBit();
+      if (origRestriction === 1) {
+        mvOverPic = r.readBit();
+        maxBytesDenom = Math.min(16, r.readUe());
+        maxBitsDenom = Math.min(16, r.readUe());
+        const origMvH = r.readUe();
+        const origMvV = r.readUe();
+        const origMaxReorder = r.readUe();
+        const origMaxDecBuf = r.readUe();
+        // When the encoder (e.g. Apple VideoToolbox with AllowFrameReordering=NO) already emits
+        // compliant zero-reorder VUI (`max_num_reorder_frames == 0` and MV lengths <= 15),
+        // preserve the hardware encoder's original SPS untouched!
+        if (origMaxReorder === 0 && origMvH <= 15 && origMvV <= 15 && origMaxDecBuf <= 16) {
+          return sps;
+        }
+        log2MvH = Math.min(15, origMvH);
+        log2MvV = Math.min(15, origMvV);
+        decBufFrames = Math.max(1, maxNumRefFrames, Math.min(16, origMaxDecBuf));
+      }
     }
 
-    // Write strict zero-reorder VUI bitstream_restriction
+    // Write ITU-T H.264 Annex E.2.1 compliant zero-reorder VUI bitstream_restriction
+    // (`log2_max_mv_length_horizontal/vertical` MUST be in 0..15; 16 overflows 16-bit DXVA2 MVs!)
     w.writeBit(1); // bitstream_restriction_flag = 1
-    w.writeBit(1); // motion_vectors_over_pic_boundaries_flag = 1
-    w.writeUe(0); // max_bytes_per_pic_denom = 0
-    w.writeUe(0); // max_bits_per_mb_denom = 0
-    w.writeUe(16); // log2_max_mv_length_horizontal = 16
-    w.writeUe(16); // log2_max_mv_length_vertical = 16
+    w.writeBit(mvOverPic);
+    w.writeUe(maxBytesDenom);
+    w.writeUe(maxBitsDenom);
+    w.writeUe(log2MvH);
+    w.writeUe(log2MvV);
     w.writeUe(0); // max_num_reorder_frames = 0 (ZERO decode reorder queue!)
-    w.writeUe(Math.max(1, maxNumRefFrames)); // max_dec_frame_buffering = exact ref count
+    w.writeUe(decBufFrames);
 
     const newRbsp = w.finishRbsp();
     const escaped: number[] = [sps[0]];
@@ -1071,20 +1096,15 @@ export class HardwareH264StreamDecoder {
 
     if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc) || !this.decoder) return true;
 
-    if (this.decoder.decodeQueueSize > 6) {
-      // Self-heal stuck D3D11VA / MediaCodec hardware surface pool immediately (<100ms)
+    if (this.decoder.decodeQueueSize > 16) {
+      // Self-heal genuinely wedged hardware surface pools without tearing down on normal Wi-Fi bursts
       this.closeDecoder();
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;
     }
 
-    if (isKey && this.decoder.decodeQueueSize > 2) {
-      this.closeDecoder();
-      if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc) || !this.decoder) return true;
-    }
-
-    if (this.decoder.decodeQueueSize > 3 && !isKey) {
+    if (this.decoder.decodeQueueSize > 8 && !isKey) {
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;

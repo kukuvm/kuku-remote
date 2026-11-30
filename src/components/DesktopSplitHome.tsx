@@ -12,14 +12,19 @@ import type {
   RemoteTargetSummary,
   SavedHostBookmark,
 } from "../types/remote";
-import { KukuLogo, MoonIcon, SearchIcon, SunIcon } from "./Icons";
+import {
+  DeviceGroupManagerModal,
+  useCustomDeviceGroups,
+  type AssignableDeviceSummary,
+} from "../utils/deviceGroups";
+import { GroupFolderIcon, KukuLogo, MoonIcon, SearchIcon, SunIcon } from "./Icons";
 
 export interface DesktopSplitHomeProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   theme: "dark" | "light";
   onToggleTheme: () => void;
   displayVersion: string;
-  activeSection: "devices" | "stage" | "apps" | "transfer" | "settings" | "terminal";
+  activeSection: "devices" | "stage" | "apps" | "transfer" | "settings" | "terminal" | "assist";
   onChangeSection: (sec: "devices" | "stage" | "transfer" | "terminal") => void;
   transferSubView?: ReactNode;
   account: AccountSessionView | null;
@@ -259,6 +264,15 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const [paneMode, setPaneMode] = useState<"device" | "assist">("device");
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
   const [collapsedSec, setCollapsedSec] = useState<Record<string, boolean>>({});
+  const [groupModalOpen, setGroupModalOpen] = useState(false);
+  const {
+    groups: customGroups,
+    createGroup,
+    renameGroup,
+    deleteGroup,
+    toggleDeviceInGroup,
+    isDeviceInGroup,
+  } = useCustomDeviceGroups();
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const { unreadCount: unreadNotices } = useOfficialAnnouncementsState();
   const [userMenuOpen, setUserMenuOpen] = useState(false);
@@ -422,6 +436,19 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
   const myDevices = filteredItems.filter((i) => i.group === "my");
   const vmDevices = filteredItems.filter((i) => i.group === "vm");
+
+  const assignableDevices = useMemo<AssignableDeviceSummary[]>(() => {
+    const seen = new Set<string>();
+    const list: AssignableDeviceSummary[] = [];
+    for (const item of sidebarItems) {
+      const id = item.kind === "connected" ? item.host.host_id : item.node.device_id;
+      if (!seen.has(id)) {
+        seen.add(id);
+        list.push({ id, name: item.title });
+      }
+    }
+    return list;
+  }, [sidebarItems]);
 
   // Auto-select first available device so NowDevice is immediately populated
   useEffect(() => {
@@ -819,15 +846,73 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     {t("proHome.sectionMyDevices")} ({myDevices.length})
                   </span>
                 </button>
-                <button
-                  type="button"
-                  className="kr-pro-sec-plus"
-                  title={t("mobile.addDeviceBtn")}
-                  onClick={onOpenAddModal}
-                >
-                  +
-                </button>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                  <button
+                    type="button"
+                    className="kr-pro-sec-plus"
+                    title={t("mobile.groupModalTitle")}
+                    onClick={() => setGroupModalOpen(true)}
+                  >
+                    <GroupFolderIcon size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-pro-sec-plus"
+                    title={t("mobile.addDeviceBtn")}
+                    onClick={onOpenAddModal}
+                  >
+                    +
+                  </button>
+                </div>
               </div>
+
+              {customGroups.map((grp) => {
+                const grpItems = filteredItems.filter((item) => {
+                  const devId = item.kind === "connected" ? item.host.host_id : item.node.device_id;
+                  return isDeviceInGroup(devId, grp.id);
+                });
+                const secKey = `custom_${grp.id}`;
+                return (
+                  <div key={grp.id} style={{ marginBottom: 4 }}>
+                    <button
+                      type="button"
+                      className="kr-pro-sec-toggle"
+                      style={{ padding: "4px 8px", width: "100%" }}
+                      onClick={() => setCollapsedSec((p) => ({ ...p, [secKey]: !p[secKey] }))}
+                    >
+                      <span>{collapsedSec[secKey] ? "▸" : "▾"}</span>
+                      <span>
+                        {grp.name} ({grpItems.length})
+                      </span>
+                    </button>
+                    {!collapsedSec[secKey] &&
+                      grpItems.map((item) => {
+                        const selected =
+                          activeSection === "devices" &&
+                          paneMode === "device" &&
+                          selectedItem?.key === item.key;
+                        return (
+                          <button
+                            key={`${grp.id}:${item.key}`}
+                            type="button"
+                            className={`kr-pro-dev-cell${selected ? " selected" : ""}`}
+                            onClick={() => {
+                              onChangeSection("devices");
+                              setPaneMode("device");
+                              setSelectedItemKey(item.key);
+                            }}
+                            onDoubleClick={() => handlePrimaryEnter(item, false)}
+                          >
+                            <PlatformBadgeIcon kind={item.platformKind} size={30} />
+                            <div className="kr-pro-dev-cell-meta">
+                              <div className="kr-pro-dev-cell-name">{item.title}</div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                  </div>
+                );
+              })}
 
               {!collapsedSec.my &&
                 myDevices.map((item) => {
@@ -1840,6 +1925,19 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           )}
         </main>
       </div>
+
+      <DeviceGroupManagerModal
+        open={groupModalOpen}
+        onClose={() => setGroupModalOpen(false)}
+        t={t}
+        groups={customGroups}
+        devices={assignableDevices}
+        isDeviceInGroup={isDeviceInGroup}
+        onCreateGroup={createGroup}
+        onRenameGroup={renameGroup}
+        onDeleteGroup={deleteGroup}
+        onToggleDeviceInGroup={toggleDeviceInGroup}
+      />
     </div>
   );
 }

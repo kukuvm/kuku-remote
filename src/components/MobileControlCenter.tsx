@@ -61,6 +61,8 @@ interface MobileControlCenterProps {
   onToggleViewOnlyMode: () => void;
   landscapeRotated: boolean;
   onToggleRotateScreen: () => void;
+  remoteAudioEnabled?: boolean;
+  onToggleRemoteAudio?: () => void;
   hostMuted: boolean;
   onToggleHostMuted: () => void;
   restoreSoundOnExit: boolean;
@@ -323,6 +325,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onToggleViewOnlyMode,
     landscapeRotated,
     onToggleRotateScreen,
+    remoteAudioEnabled = true,
+    onToggleRemoteAudio,
     hostMuted,
     onToggleHostMuted,
     restoreSoundOnExit,
@@ -547,11 +551,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
 
               <button
                 type="button"
-                className={`kr-kuku-quick-tile ${!hostMuted ? "active" : ""}`}
-                onClick={onToggleHostMuted}
+                className={`kr-kuku-quick-tile ${remoteAudioEnabled ? "active" : ""}`}
+                onClick={() => (onToggleRemoteAudio ?? onToggleHostMuted)()}
               >
-                <span style={{ fontSize: 18 }}>{hostMuted ? "🔇" : "🔊"}</span>
-                <span>{hostMuted ? t("kuku.soundMuted") : t("kuku.soundOn")}</span>
+                <span style={{ fontSize: 18 }}>{remoteAudioEnabled ? "🔊" : "🔇"}</span>
+                <span>{remoteAudioEnabled ? t("kuku.soundOn") : t("kuku.soundMuted")}</span>
               </button>
 
               <button
@@ -1137,6 +1141,18 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 <span style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.secLockOnExit")}</span>
                 <ToggleSwitch checked={lockHostOnExit} onChange={onToggleLockHostOnExit} />
               </div>
+
+              {onToggleRemoteAudio && (
+                <div className="kr-kuku-row-item" style={{ alignItems: "flex-start", gap: 10 }}>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.remoteAudioTitle")}</div>
+                    <div style={{ fontSize: 11.5, color: "rgba(255,255,255,0.58)", marginTop: 2, lineHeight: 1.4 }}>
+                      {t("kuku.remoteAudioDesc")}
+                    </div>
+                  </div>
+                  <ToggleSwitch checked={remoteAudioEnabled} onChange={onToggleRemoteAudio} />
+                </div>
+              )}
 
               <div className="kr-kuku-row-item">
                 <span style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.secHostMute")}</span>

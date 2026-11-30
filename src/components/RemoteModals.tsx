@@ -84,7 +84,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     pinInput,
     setPinInput,
     connecting,
-    scanning,
+    scanning: _scanning,
     officialNodes: _officialNodes,
     selectedOfficialNodeId: _selectedOfficialNodeId,
     setSelectedOfficialNodeId: _setSelectedOfficialNodeId,
@@ -103,7 +103,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     setShRoomInput,
     onOpenQrScanner,
     onOpenAuthModal,
-    onScanLan,
+    onScanLan: _onScanLan,
     onConnectManual,
     onConnectPeerId,
     onAddSelfHosted,
@@ -352,19 +352,8 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
               <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
-                {t("hosts.discoveredLabel")} / IP
+                IP:Port
               </span>
-              <button
-                type="button"
-                className="kr-btn"
-                disabled={scanning}
-                onClick={() => {
-                  onScanLan();
-                  onClose();
-                }}
-              >
-                {scanning ? t("hosts.scanningBtn") : t("hosts.scanBtn")}
-              </button>
             </div>
             <input
               className="kr-input"

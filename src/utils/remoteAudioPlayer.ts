@@ -1,0 +1,200 @@
+/**
+ * Dedicated Low-Latency Virtual Remote Audio Stream Decoder & WebAudio Scheduler (`OP_AUDIO_FRAME = 0x13`).
+ *
+ * Decodes self-healing 20ms Stereo IMA-ADPCM (`codec = 1`) and PCM16LE (`codec = 0`) frames from
+ * `frame_ws` and schedules gapless interactive playback with automatic drift clamping (`<= 120ms`).
+ */
+
+const OP_AUDIO_FRAME = 0x13;
+const AUDIO_HEADER_LEN = 16;
+const CODEC_PCM16_LE = 0;
+const CODEC_IMA_ADPCM_STEREO = 1;
+
+const IMA_INDEX_TABLE = new Int8Array([
+  -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8,
+]);
+
+const IMA_STEP_TABLE = new Int32Array([
+  7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+  73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+  494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+  2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+  10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+]);
+
+export function isRemoteAudioPacket(buf: ArrayBuffer): boolean {
+  if (buf.byteLength < AUDIO_HEADER_LEN) return false;
+  const dv = new DataView(buf);
+  if (dv.getUint8(0) !== OP_AUDIO_FRAME) return false;
+  const payloadLen = dv.getUint16(14, true);
+  return buf.byteLength === AUDIO_HEADER_LEN + payloadLen;
+}
+
+export class RemoteAudioStreamPlayer {
+  private ctx: AudioContext | null = null;
+  private gainNode: GainNode | null = null;
+  private nextPlayTime = 0;
+  private enabled = true;
+  private disposed = false;
+  private unlockHandler: (() => void) | null = null;
+
+  constructor(initialEnabled = true) {
+    this.enabled = initialEnabled;
+    if (typeof window !== "undefined") {
+      this.unlockHandler = () => {
+        if (this.ctx && this.ctx.state === "suspended" && this.enabled) {
+          void this.ctx.resume().catch(() => {});
+        }
+      };
+      window.addEventListener("pointerdown", this.unlockHandler, { passive: true });
+      window.addEventListener("keydown", this.unlockHandler, { passive: true });
+      window.addEventListener("touchstart", this.unlockHandler, { passive: true });
+    }
+  }
+
+  public setEnabled(on: boolean) {
+    this.enabled = on;
+    if (this.gainNode && this.ctx) {
+      this.gainNode.gain.setValueAtTime(on ? 1.0 : 0.0, this.ctx.currentTime);
+    }
+    if (on && this.ctx && this.ctx.state === "suspended") {
+      void this.ctx.resume().catch(() => {});
+    }
+    if (!on) {
+      this.nextPlayTime = 0;
+    }
+  }
+
+  private ensureContext(sampleRate: number): AudioContext | null {
+    if (this.disposed || typeof window === "undefined") return null;
+    if (!this.ctx) {
+      const AudioCtor =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtor) return null;
+      try {
+        this.ctx = new AudioCtor({
+          latencyHint: "interactive",
+          sampleRate: sampleRate >= 8000 && sampleRate <= 48000 ? sampleRate : 24000,
+        });
+      } catch {
+        try {
+          this.ctx = new AudioCtor();
+        } catch {
+          return null;
+        }
+      }
+      this.gainNode = this.ctx.createGain();
+      this.gainNode.gain.value = this.enabled ? 1.0 : 0.0;
+      this.gainNode.connect(this.ctx.destination);
+    }
+    if (this.ctx.state === "suspended" && this.enabled) {
+      void this.ctx.resume().catch(() => {});
+    }
+    return this.ctx;
+  }
+
+  public enqueuePacket(buf: ArrayBuffer) {
+    if (!this.enabled || this.disposed || buf.byteLength < AUDIO_HEADER_LEN) {
+      return;
+    }
+    const dv = new DataView(buf);
+    if (dv.getUint8(0) !== OP_AUDIO_FRAME) return;
+    const codec = dv.getUint8(1);
+    const channels = Math.max(1, Math.min(2, dv.getUint8(2)));
+    const sampleRate = dv.getUint32(4, true) || 24000;
+    const samplesPerCh = dv.getUint16(12, true);
+    const payloadLen = dv.getUint16(14, true);
+    if (samplesPerCh === 0 || samplesPerCh > 4096) return;
+    if (buf.byteLength < AUDIO_HEADER_LEN + payloadLen) return;
+
+    const ctx = this.ensureContext(sampleRate);
+    if (!ctx || !this.gainNode) return;
+
+    const audioBuf = ctx.createBuffer(channels, samplesPerCh, sampleRate);
+    const left = audioBuf.getChannelData(0);
+    const right = channels > 1 ? audioBuf.getChannelData(1) : left;
+    const invScale = 1.0 / 32768.0;
+
+    if (codec === CODEC_IMA_ADPCM_STEREO) {
+      if (payloadLen < 8 + samplesPerCh) return;
+      let predL = dv.getInt16(AUDIO_HEADER_LEN, true);
+      let idxL = Math.max(0, Math.min(88, dv.getUint8(AUDIO_HEADER_LEN + 2)));
+      let predR = dv.getInt16(AUDIO_HEADER_LEN + 4, true);
+      let idxR = Math.max(0, Math.min(88, dv.getUint8(AUDIO_HEADER_LEN + 6)));
+      const nibbles = new Uint8Array(buf, AUDIO_HEADER_LEN + 8, samplesPerCh);
+
+      for (let i = 0; i < samplesPerCh; i++) {
+        const byte = nibbles[i];
+        const nl = byte & 0x0f;
+        const stepL = IMA_STEP_TABLE[idxL];
+        let diffL = stepL >> 3;
+        if (nl & 4) diffL += stepL;
+        if (nl & 2) diffL += stepL >> 1;
+        if (nl & 1) diffL += stepL >> 2;
+        predL += nl & 8 ? -diffL : diffL;
+        if (predL > 32767) predL = 32767;
+        else if (predL < -32768) predL = -32768;
+        idxL += IMA_INDEX_TABLE[nl];
+        if (idxL < 0) idxL = 0;
+        else if (idxL > 88) idxL = 88;
+        left[i] = predL * invScale;
+
+        const nr = (byte >> 4) & 0x0f;
+        const stepR = IMA_STEP_TABLE[idxR];
+        let diffR = stepR >> 3;
+        if (nr & 4) diffR += stepR;
+        if (nr & 2) diffR += stepR >> 1;
+        if (nr & 1) diffR += stepR >> 2;
+        predR += nr & 8 ? -diffR : diffR;
+        if (predR > 32767) predR = 32767;
+        else if (predR < -32768) predR = -32768;
+        idxR += IMA_INDEX_TABLE[nr];
+        if (idxR < 0) idxR = 0;
+        else if (idxR > 88) idxR = 88;
+        right[i] = predR * invScale;
+      }
+    } else if (codec === CODEC_PCM16_LE) {
+      const needBytes = samplesPerCh * channels * 2;
+      if (payloadLen < needBytes) return;
+      let off = AUDIO_HEADER_LEN;
+      for (let i = 0; i < samplesPerCh; i++) {
+        left[i] = dv.getInt16(off, true) * invScale;
+        off += 2;
+        if (channels > 1) {
+          right[i] = dv.getInt16(off, true) * invScale;
+          off += 2;
+        }
+      }
+    } else {
+      return;
+    }
+
+    const now = ctx.currentTime;
+    if (this.nextPlayTime < now + 0.008 || this.nextPlayTime > now + 0.125) {
+      // 36ms interactive jitter cushion; clamp if drift exceeds 125ms so audio never lags video!
+      this.nextPlayTime = now + 0.036;
+    }
+
+    const src = ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(this.gainNode);
+    src.start(this.nextPlayTime);
+    this.nextPlayTime += audioBuf.duration;
+  }
+
+  public dispose() {
+    this.disposed = true;
+    if (typeof window !== "undefined" && this.unlockHandler) {
+      window.removeEventListener("pointerdown", this.unlockHandler);
+      window.removeEventListener("keydown", this.unlockHandler);
+      window.removeEventListener("touchstart", this.unlockHandler);
+      this.unlockHandler = null;
+    }
+    if (this.ctx) {
+      void this.ctx.close().catch(() => {});
+      this.ctx = null;
+      this.gainNode = null;
+    }
+  }
+}

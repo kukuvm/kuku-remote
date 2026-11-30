@@ -189,18 +189,18 @@ export function StartupUpdateAndAnnouncementPopups({
         }}
       >
         <div
-          className="kr-modal"
-          style={{ width: "min(420px, 92vw)", display: "flex", flexDirection: "column", gap: 12 }}
+          className="kr-card kr-modal"
+          style={{ width: "min(430px, 92vw)", display: "flex", flexDirection: "column", gap: 12 }}
           onClick={(e) => e.stopPropagation()}
         >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <strong style={{ fontSize: 16 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+            <strong style={{ fontSize: 16, color: "var(--text-strong)" }}>
               {t("proHome.updAvailableTitle", { version: updatePrompt.latest_version })}
             </strong>
             <button
               type="button"
-              className="kr-btn"
-              style={{ height: 28, minHeight: 28, padding: "0 8px" }}
+              className="kr-modal-close-btn"
+              aria-label="Close"
               disabled={installingUpdate}
               onClick={() => setDismissedUpdateVer(updatePrompt.latest_version)}
             >
@@ -234,7 +234,11 @@ export function StartupUpdateAndAnnouncementPopups({
                 void remoteApi
                   .downloadAndInstallAppUpdate()
                   .then((res) => {
-                    onShowToast(t("proHome.updLaunchedToast", { info: res.replace(/^external:/, "") }));
+                    onShowToast(
+                      t("proHome.updLaunchedToast", {
+                        info: res.replace(/^external(?:_opened)?:/, ""),
+                      })
+                    );
                     setDismissedUpdateVer(updatePrompt.latest_version);
                   })
                   .catch((e) => onShowToast(String(e)))
@@ -256,48 +260,39 @@ export function StartupUpdateAndAnnouncementPopups({
       ? popupItem.body_text_zh || popupItem.summary_zh
       : popupItem.body_text_en || popupItem.body_text_zh || popupItem.summary_en;
 
-    // Image Poster Mode: ONLY display a single clickable poster image + floating close button!
+    // Image Poster Mode: solid framed card + unmistakable close button so transparent PNGs never blend into the desktop!
     if (popupItem.kind === "image_poster" && popupItem.poster_image_url) {
       return (
         <div
           className="kr-modal-backdrop"
-          style={{ zIndex: 118, background: "rgba(4, 6, 12, 0.72)" }}
+          style={{ zIndex: 118 }}
           onClick={() => dismissPopupUnread(popupItem.id)}
         >
           <div
+            className="kr-card kr-modal"
             style={{
-              position: "relative",
-              maxWidth: "min(440px, 88vw)",
-              maxHeight: "82vh",
+              maxWidth: "min(460px, 90vw)",
+              maxHeight: "86vh",
+              padding: 14,
               display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
+              flexDirection: "column",
+              gap: 10,
             }}
             onClick={(e) => e.stopPropagation()}
           >
-            <button
-              type="button"
-              aria-label="Close"
-              onClick={() => dismissPopupUnread(popupItem.id)}
-              style={{
-                position: "absolute",
-                top: -14,
-                right: -14,
-                width: 32,
-                height: 32,
-                borderRadius: 999,
-                border: "1px solid rgba(255,255,255,0.28)",
-                background: "rgba(15, 17, 24, 0.88)",
-                color: "#ffffff",
-                fontSize: 15,
-                fontWeight: 700,
-                cursor: "pointer",
-                zIndex: 2,
-                boxShadow: "0 6px 18px rgba(0,0,0,0.45)",
-              }}
-            >
-              ✕
-            </button>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <div style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text-strong)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {title}
+              </div>
+              <button
+                type="button"
+                className="kr-modal-close-btn"
+                aria-label="Close"
+                onClick={() => dismissPopupUnread(popupItem.id)}
+              >
+                ✕
+              </button>
+            </div>
             <img
               src={popupItem.poster_image_url}
               alt={title}
@@ -310,13 +305,29 @@ export function StartupUpdateAndAnnouncementPopups({
               style={{
                 display: "block",
                 maxWidth: "100%",
-                maxHeight: "80vh",
-                borderRadius: 16,
+                maxHeight: "68vh",
+                borderRadius: 12,
                 objectFit: "contain",
+                background: "var(--bg-elevated)",
                 cursor: webUrl ? "pointer" : "default",
-                boxShadow: "0 22px 54px rgba(0, 0, 0, 0.65)",
               }}
             />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                className="kr-btn"
+                onClick={() => dismissPopupUnread(popupItem.id)}
+              >
+                {t("proHome.annPopupCloseLater")}
+              </button>
+              <button
+                type="button"
+                className="kr-btn primary"
+                onClick={() => confirmPopupRead(popupItem.id)}
+              >
+                {t("proHome.annPopupGotIt")}
+              </button>
+            </div>
           </div>
         </div>
       );
@@ -330,23 +341,25 @@ export function StartupUpdateAndAnnouncementPopups({
         onClick={() => dismissPopupUnread(popupItem.id)}
       >
         <div
-          className="kr-modal"
-          style={{ width: "min(440px, 92vw)", display: "flex", flexDirection: "column", gap: 12 }}
+          className="kr-card kr-modal"
+          style={{ width: "min(450px, 92vw)", display: "flex", flexDirection: "column", gap: 14 }}
           onClick={(e) => e.stopPropagation()}
         >
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 10 }}>
-            <div>
-              <div style={{ fontSize: 16, fontWeight: 700 }}>{title}</div>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 16.5, fontWeight: 700, color: "var(--text-strong)", lineHeight: 1.35 }}>
+                {title}
+              </div>
               {popupItem.published_date && (
-                <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3 }}>
+                <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 4 }}>
                   {popupItem.published_date}
                 </div>
               )}
             </div>
             <button
               type="button"
-              className="kr-btn"
-              style={{ height: 28, minHeight: 28, padding: "0 8px", flexShrink: 0 }}
+              className="kr-modal-close-btn"
+              aria-label="Close"
               onClick={() => dismissPopupUnread(popupItem.id)}
             >
               ✕
@@ -357,6 +370,10 @@ export function StartupUpdateAndAnnouncementPopups({
             style={{
               fontSize: 13.5,
               color: "var(--text-primary)",
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+              borderRadius: 11,
+              padding: "12px 14px",
               lineHeight: 1.7,
               whiteSpace: "pre-wrap",
               maxHeight: "52vh",
@@ -465,7 +482,9 @@ export function AppUpdateCard({
                   .downloadAndInstallAppUpdate()
                   .then((res) =>
                     onShowToast?.(
-                      t("proHome.updLaunchedToast", { info: res.replace(/^external:/, "") })
+                      t("proHome.updLaunchedToast", {
+                        info: res.replace(/^external(?:_opened)?:/, ""),
+                      })
                     )
                   )
                   .catch((e) => onShowToast?.(String(e)))

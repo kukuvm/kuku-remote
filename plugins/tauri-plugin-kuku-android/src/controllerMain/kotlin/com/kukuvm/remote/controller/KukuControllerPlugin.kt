@@ -2,8 +2,10 @@ package com.kukuvm.remote.controller
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ShortcutManager
+import android.net.Uri
 import android.util.Base64
 import android.webkit.WebView
 import androidx.core.app.ActivityCompat
@@ -15,11 +17,24 @@ import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.kukuvm.remote.KukuBiometricBridge
+import com.kukuvm.remote.KukuPipBridge
 import com.kukuvm.remote.KukuWindowInsetsBridge
+
+@InvokeArg
+class ControllerPipArgs {
+    var eligible: Boolean = false
+    var width: Int = 16
+    var height: Int = 9
+}
 
 @InvokeArg
 class SystemBarThemeArgs {
     var light: Boolean = false
+}
+
+@InvokeArg
+class ControllerExternalUrlArgs {
+    var url: String = ""
 }
 
 @InvokeArg
@@ -53,6 +68,28 @@ class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(SystemBarThemeArgs::class.java)
         KukuWindowInsetsBridge.setSystemBarTheme(activity, args.light)
         invoke.resolve()
+    }
+
+    @Command
+    fun openExternalUrl(invoke: Invoke) {
+        val clean = invoke.parseArgs(ControllerExternalUrlArgs::class.java).url.trim()
+        if (!clean.startsWith("https://") && !clean.startsWith("http://")) {
+            invoke.reject("Only http/https URLs are supported")
+            return
+        }
+        activity.runOnUiThread {
+            runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.startActivity(intent)
+                val ret = JSObject()
+                ret.put("opened", true)
+                invoke.resolve(ret)
+            }.onFailure { err ->
+                invoke.reject(err.message ?: "Failed to open external browser")
+            }
+        }
     }
 
     @Command
@@ -127,5 +164,28 @@ class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("accepted", accepted)
         ret.put("shortcutId", id)
         invoke.resolve(ret)
+    }
+
+    @Command
+    fun setAutoPipState(invoke: Invoke) {
+        val args = invoke.parseArgs(ControllerPipArgs::class.java)
+        KukuPipBridge.updateAutoPipState(activity, args.eligible, args.width, args.height)
+        val ret = JSObject()
+        ret.put("supported", KukuPipBridge.isPipSupported(activity))
+        ret.put("allowed", KukuPipBridge.isPipPermissionAllowed(activity))
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun enterPipMode(invoke: Invoke) {
+        val args = invoke.parseArgs(ControllerPipArgs::class.java)
+        activity.runOnUiThread {
+            val res = KukuPipBridge.enterPipNow(activity, args.width, args.height)
+            val ret = JSObject()
+            ret.put("entered", res.entered)
+            ret.put("permissionRequired", res.permissionRequired)
+            ret.put("supported", res.supported)
+            invoke.resolve(ret)
+        }
     }
 }

@@ -706,3 +706,10 @@ export interface ClientAnnouncementItem {
   published_at_ms: number;
   published_date: string;
 }
+
+export interface MacosPreloginStatus {
+  supported: boolean;
+  service_installed: boolean;
+  filevault_active: boolean;
+  authrestart_supported: boolean;
+}

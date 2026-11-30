@@ -3623,6 +3623,31 @@ pub(crate) fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
     let _ = state;
 }
 
+/// Starts KRP LAN listener + Private Cloud / Official Cloud mesh registration unconditionally
+/// when launched as the macOS `LoginWindow` pre-login daemon (`--loginwindow-agent`), before
+/// any user logs into `Aqua`.
+pub(crate) fn force_start_loginwindow_hosting(state: &RemoteAppState) {
+    #[cfg(all(feature = "role-agent", target_os = "macos"))]
+    {
+        let has_account_uid = state
+            .account
+            .read()
+            .ok()
+            .and_then(|a| a.lease.as_ref().map(|l| l.user_id.clone()));
+        if let Some(uid) = has_account_uid {
+            state.agent_backend.set_bound_user_id(Some(uid));
+        }
+        let _ = state
+            .agent_backend
+            .start_lan_listener(kuku_proto::DEFAULT_KRP_PORT);
+        state.agent_backend.mark_hosting_remembered(true);
+        reconfigure_private_cloud_standby(state);
+        sync_cloud_mesh_registration_inner(state);
+    }
+    #[cfg(not(all(feature = "role-agent", target_os = "macos")))]
+    let _ = state;
+}
+
 pub(crate) fn stop_all_agent_sessions_inner(
     state: &RemoteAppState,
     reason: &str,
@@ -3902,6 +3927,37 @@ pub async fn get_desktop_permissions() -> Result<crate::desktop_host::DesktopPer
     tokio::task::spawn_blocking(crate::desktop_host::permission_status)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_macos_prelogin_status() -> Result<crate::autostart::MacosPreloginStatus, String> {
+    tokio::task::spawn_blocking(crate::autostart::get_macos_prelogin_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn install_macos_prelogin_service(
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::autostart::MacosPreloginStatus, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || crate::autostart::install_macos_prelogin_service(&data_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn uninstall_macos_prelogin_service() -> Result<crate::autostart::MacosPreloginStatus, String> {
+    tokio::task::spawn_blocking(crate::autostart::uninstall_macos_prelogin_service)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn trigger_macos_filevault_authrestart() -> Result<(), String> {
+    tokio::task::spawn_blocking(crate::autostart::trigger_macos_filevault_authrestart)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -4203,6 +4259,100 @@ pub async fn ensure_mobile_camera_permission(app: AppHandle) -> bool {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AndroidPipResult {
+    pub entered: bool,
+    pub permission_required: bool,
+    pub supported: bool,
+}
+
+#[tauri::command]
+pub fn set_android_auto_pip_state(
+    app: AppHandle,
+    eligible: bool,
+    width: u32,
+    height: u32,
+) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let payload = serde_json::json!({
+            "eligible": eligible,
+            "width": width.max(16),
+            "height": height.max(9),
+        });
+        #[cfg(feature = "role-controller")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
+            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("setAutoPipState", payload.clone()) {
+                return res.get("allowed").and_then(|v| v.as_bool()).unwrap_or(false);
+            }
+        }
+        #[cfg(feature = "role-agent")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("setAutoPipState", payload) {
+                return res.get("allowed").and_then(|v| v.as_bool()).unwrap_or(false);
+            }
+        }
+        return false;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, eligible, width, height);
+        false
+    }
+}
+
+#[tauri::command]
+pub fn enter_android_pip_mode(
+    app: AppHandle,
+    width: u32,
+    height: u32,
+) -> AndroidPipResult {
+    #[cfg(target_os = "android")]
+    {
+        use tauri::Manager;
+        let payload = serde_json::json!({
+            "eligible": true,
+            "width": width.max(16),
+            "height": height.max(9),
+        });
+        #[cfg(feature = "role-controller")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
+            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("enterPipMode", payload.clone()) {
+                return AndroidPipResult {
+                    entered: res.get("entered").and_then(|v| v.as_bool()).unwrap_or(false),
+                    permission_required: res.get("permissionRequired").and_then(|v| v.as_bool()).unwrap_or(false),
+                    supported: res.get("supported").and_then(|v| v.as_bool()).unwrap_or(false),
+                };
+            }
+        }
+        #[cfg(feature = "role-agent")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("enterPipMode", payload) {
+                return AndroidPipResult {
+                    entered: res.get("entered").and_then(|v| v.as_bool()).unwrap_or(false),
+                    permission_required: res.get("permissionRequired").and_then(|v| v.as_bool()).unwrap_or(false),
+                    supported: res.get("supported").and_then(|v| v.as_bool()).unwrap_or(false),
+                };
+            }
+        }
+        return AndroidPipResult {
+            entered: false,
+            permission_required: false,
+            supported: false,
+        };
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, width, height);
+        AndroidPipResult {
+            entered: false,
+            permission_required: false,
+            supported: false,
+        }
+    }
+}
+
 #[tauri::command]
 pub fn get_dynamic_network_profile() -> kuku_proto::DynamicNetworkProfile {
     kuku_remote::active_network_profile()
@@ -4280,14 +4430,10 @@ pub async fn check_app_update(
         .await
 }
 
-#[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), String> {
-    let clean = url.trim();
-    if !clean.starts_with("https://") && !clean.starts_with("http://") {
-        return Err("仅支持打开 http/https 链接".into());
-    }
+fn open_platform_external_url(app: &AppHandle, clean: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
+        let _ = app;
         let _ = std::process::Command::new("/usr/bin/open")
             .arg(clean)
             .spawn()
@@ -4296,6 +4442,7 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
+        let _ = app;
         let _ = std::process::Command::new("rundll32")
             .args(["url.dll,FileProtocolHandler", clean])
             .spawn()
@@ -4304,17 +4451,51 @@ pub fn open_external_url(url: String) -> Result<(), String> {
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = app;
         let _ = std::process::Command::new("xdg-open")
             .arg(clean)
             .spawn()
             .map_err(|e| format!("无法打开浏览器: {e}"))?;
         return Ok(());
     }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     {
-        let _ = clean;
+        use tauri::Manager;
+        let payload = serde_json::json!({ "url": clean });
+        #[cfg(feature = "role-controller")]
+        if let Some(ctrl) = app.try_state::<crate::KukuAndroidControllerHandle>() {
+            if ctrl
+                .0
+                .run_mobile_plugin::<serde_json::Value>("openExternalUrl", payload.clone())
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        #[cfg(feature = "role-agent")]
+        if let Some(agent) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            agent
+                .0
+                .run_mobile_plugin::<serde_json::Value>("openExternalUrl", payload)
+                .map_err(|e| format!("无法拉起系统浏览器: {e}"))?;
+            return Ok(());
+        }
+        return Err("无法调用安卓系统浏览器组件".into());
+    }
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (app, clean);
         Ok(())
     }
+}
+
+#[tauri::command]
+pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
+    let clean = url.trim();
+    if !clean.starts_with("https://") && !clean.starts_with("http://") {
+        return Err("仅支持打开 http/https 链接".into());
+    }
+    open_platform_external_url(&app, clean)
 }
 
 #[tauri::command]
@@ -4339,8 +4520,8 @@ pub async fn download_and_install_app_update(
 
     #[cfg(all(target_os = "android", not(feature = "role-agent")))]
     {
-        let _ = app;
-        return Ok(format!("external:{}", info.download_url));
+        open_platform_external_url(&app, info.download_url.trim())?;
+        return Ok(format!("external_opened:{}", info.download_url.trim()));
     }
 
     #[cfg(not(any(
@@ -4349,12 +4530,19 @@ pub async fn download_and_install_app_update(
     )))]
     {
         let safe_name: String = if info.file_name.trim().is_empty() {
-            format!("kuku-remote-update-{}", info.latest_version)
+            #[cfg(target_os = "android")]
+            {
+                format!("kuku-remote-update-{}.apk", info.latest_version)
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                format!("kuku-remote-update-{}", info.latest_version)
+            }
         } else {
             std::path::Path::new(info.file_name.trim())
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("kuku-remote-update.pkg")
+                .unwrap_or("kuku-remote-update.apk")
                 .to_owned()
         };
         let dest = state.data_dir.join("updates").join(&safe_name);
@@ -4398,19 +4586,26 @@ pub async fn download_and_install_app_update(
         #[cfg(all(target_os = "android", feature = "role-agent"))]
         {
             use tauri::Manager;
-            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
-                if handle
-                    .0
-                    .run_mobile_plugin::<serde_json::Value>(
-                        "installApk",
-                        serde_json::json!({ "apkPath": saved.to_string_lossy() }),
-                    )
-                    .is_ok()
-                {
-                    return Ok(saved.to_string_lossy().into_owned());
+            let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() else {
+                open_platform_external_url(&app, info.download_url.trim())?;
+                return Ok(format!("external_opened:{}", info.download_url.trim()));
+            };
+            match handle.0.run_mobile_plugin::<serde_json::Value>(
+                "installApk",
+                serde_json::json!({ "apkPath": saved.to_string_lossy() }),
+            ) {
+                Ok(_) => return Ok(saved.to_string_lossy().into_owned()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("UNKNOWN_SOURCES_REQUIRED") {
+                        return Err("请先开启「允许来自此来源的应用」权限后再次点击立刻安装".into());
+                    }
+                    if open_platform_external_url(&app, info.download_url.trim()).is_ok() {
+                        return Ok(format!("external_opened:{}", info.download_url.trim()));
+                    }
+                    return Err(format!("拉起安卓安装器失败: {msg}"));
                 }
             }
-            return Ok(format!("external:{}", info.download_url));
         }
     }
 }

@@ -245,8 +245,12 @@ pub struct LocalAgentHostBackend {
     h264_keyframe_requests: AtomicU64,
     last_disconnect_reason: RwLock<Option<String>>,
     last_frame_seq: AtomicU32,
+    video_dimensions: RwLock<(u32, u32)>,
     latest_frame: RwLock<(u32, u32, u32, u16, Arc<Vec<u8>>)>,
     h264_queue: Mutex<VecDeque<QueuedH264Unit>>,
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    audio_encoder: Mutex<kuku_proto::ImaAdpcmStereoEncoder>,
+    audio_ring: Mutex<VecDeque<(u32, Arc<Vec<u8>>)>>,
     apps_catalog: RwLock<Vec<RemoteAppEntry>>,
     clipboard: RwLock<String>,
     launched_packages: Mutex<Vec<String>>,
@@ -366,8 +370,11 @@ impl LocalAgentHostBackend {
             h264_keyframe_requests: AtomicU64::new(0),
             last_disconnect_reason: RwLock::new(None),
             last_frame_seq: AtomicU32::new(if is_desktop { 0 } else { 1 }),
+            video_dimensions: RwLock::new((0, 0)),
             latest_frame: RwLock::new((width, height, if is_desktop { 0 } else { 1 }, 0, Arc::new(standby))),
             h264_queue: Mutex::new(VecDeque::with_capacity(32)),
+            audio_encoder: Mutex::new(kuku_proto::ImaAdpcmStereoEncoder::new(24_000)),
+            audio_ring: Mutex::new(VecDeque::with_capacity(32)),
             apps_catalog: RwLock::new(default_apps),
             clipboard: RwLock::new(String::new()),
             launched_packages: Mutex::new(Vec::new()),
@@ -554,6 +561,13 @@ impl LocalAgentHostBackend {
                             ) else {
                                 break;
                             };
+                            if let Some(arr) = res.get("audioPcmBase64").and_then(|v| v.as_array()) {
+                                for item in arr {
+                                    if let Some(raw_pcm) = item.as_str().and_then(decode_base64_bytes) {
+                                        backend.push_audio_pcm24k_le(&raw_pcm);
+                                    }
+                                }
+                            }
                             let h264_on = res
                                 .get("h264Active")
                                 .and_then(|v| v.as_bool())
@@ -987,6 +1001,9 @@ impl LocalAgentHostBackend {
 
     pub fn push_frame_rgba(&self, width: u32, height: u32, rotation_deg: u16, rgba: Arc<Vec<u8>>) {
         let next_seq = self.last_frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(mut vd) = self.video_dimensions.write() {
+            *vd = (width, height);
+        }
         if let Ok(mut g) = self.latest_frame.write() {
             *g = (width, height, next_seq, rotation_deg, rgba);
         }
@@ -1003,6 +1020,29 @@ impl LocalAgentHostBackend {
         self.push_frame_video(width, height, rotation_deg, keyframe, false, annex_b);
     }
 
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    pub fn push_audio_pcm24k_le(&self, raw_pcm_bytes: &[u8]) {
+        if raw_pcm_bytes.len() < 4 || !raw_pcm_bytes.len().is_multiple_of(4) {
+            return;
+        }
+        let mut samples = Vec::with_capacity(raw_pcm_bytes.len() / 2);
+        for pair in raw_pcm_bytes.chunks_exact(2) {
+            samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+        }
+        let Ok(mut enc) = self.audio_encoder.lock() else {
+            return;
+        };
+        if let Some(pkt) = enc.encode_frame(&samples) {
+            let seq = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+            if let Ok(mut q) = self.audio_ring.lock() {
+                while q.len() >= 28 {
+                    q.pop_front();
+                }
+                q.push_back((seq, Arc::new(pkt)));
+            }
+        }
+    }
+
     pub fn push_frame_video(
         &self,
         width: u32,
@@ -1013,11 +1053,10 @@ impl LocalAgentHostBackend {
         annex_b: Arc<Vec<u8>>,
     ) {
         let next_seq = self.last_frame_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        if let Ok(mut g) = self.latest_frame.write() {
-            g.0 = width;
-            g.1 = height;
-            g.2 = next_seq;
-            g.3 = rotation_deg;
+        // Update `video_dimensions` without overwriting `latest_frame` dimensions so `latest_frame`
+        // strictly preserves `rgba.len() == w * h * 4` for `ZlibRgb565` / `CaptureThumbnail` fallback!
+        if let Ok(mut vd) = self.video_dimensions.write() {
+            *vd = (width, height);
         }
         if let Ok(mut hq) = self.h264_queue.lock() {
             if keyframe {
@@ -2047,11 +2086,20 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         {
             return Vec::new();
         }
-        let (w, h) = self
-            .latest_frame
+        let (vw, vh) = self
+            .video_dimensions
             .read()
-            .map(|g| (g.0, g.1))
-            .unwrap_or((360, 640));
+            .ok()
+            .map(|g| *g)
+            .unwrap_or((0, 0));
+        let (w, h) = if vw > 0 && vh > 0 {
+            (vw, vh)
+        } else {
+            self.latest_frame
+                .read()
+                .map(|g| (g.0, g.1))
+                .unwrap_or((360, 640))
+        };
         let bat = self.battery_percent.load(Ordering::Relaxed);
         vec![RemoteTargetSummary {
             id: "primary".into(),
@@ -2878,6 +2926,25 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return None;
         }
         Some(desktop_host::current_cursor_shape())
+    }
+
+    fn next_audio_frame(&self, _target_id: &str, after_seq: u32) -> Option<(u32, Arc<Vec<u8>>)> {
+        if self.is_shield_paused() {
+            return None;
+        }
+        if self.is_desktop_host() {
+            return desktop_host::take_captured_audio(after_seq);
+        }
+        let q = self.audio_ring.lock().ok()?;
+        if q.is_empty() {
+            return None;
+        }
+        if after_seq == 0 {
+            return q.back().cloned();
+        }
+        q.iter()
+            .find(|(s, _)| s.wrapping_sub(after_seq) < 0x8000_0000 && *s != after_seq)
+            .cloned()
     }
 
     fn send_key_combo(&self, _target_id: &str, combo: &str) -> Result<String, String> {
