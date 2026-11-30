@@ -13,7 +13,9 @@ import type {
   RemoteSystemTelemetry,
   RemoteTargetSummary,
   RemoteTerminalSummary,
+  TerminalEnvironmentView,
 } from "../types/remote";
+import { localizeRemoteError } from "../utils/errorLocalizer";
 import { encodeTerminalKeyEvent, VtClientEngine } from "../utils/vtClientEngine";
 
 export interface RemoteTerminalViewProps {
@@ -26,6 +28,14 @@ export interface RemoteTerminalViewProps {
   onOpenFileTransfer?: () => void;
   onShowToast: (msg: string) => void;
 }
+
+type TerminalLifecycleStage =
+  | "system"
+  | "unlock"
+  | "connection"
+  | "ready"
+  | "resume"
+  | "hint";
 
 interface AttachedPaneRuntime {
   termId: string;
@@ -64,6 +74,25 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     onShowToast,
   } = props;
 
+  const [lifecycleStage, setLifecycleStage] = useState<TerminalLifecycleStage>("system");
+  const [envInfo, setEnvInfo] = useState<TerminalEnvironmentView | null>(null);
+  const [connectAttempt, setConnectAttempt] = useState<{ cur: number; max: number }>({
+    cur: 1,
+    max: 3,
+  });
+  const [hintErrorMsg, setHintErrorMsg] = useState<string>("");
+  const [unlockPassword, setUnlockPassword] = useState<string>("");
+  const [unlockBusy, setUnlockBusy] = useState(false);
+  const [unlockAutoTrying, setUnlockAutoTrying] = useState(false);
+  const [unlockAttempts, setUnlockAttempts] = useState<{ used: number; max: number }>({
+    used: 0,
+    max: 5,
+  });
+  const [unlockErrorMsg, setUnlockErrorMsg] = useState<string>("");
+  const [closePromptSession, setClosePromptSession] =
+    useState<RemoteTerminalSummary | null>(null);
+  const [coViewBusy, setCoViewBusy] = useState(false);
+
   const [sessions, setSessions] = useState<RemoteTerminalSummary[]>([]);
   const [activeTermId, setActiveTermId] = useState<string | null>(null);
   const [splitTermId, setSplitTermId] = useState<string | null>(null);
@@ -78,6 +107,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const [oauthBridgeBusy, setOauthBridgeBusy] = useState(false);
   const [ctrlArmed, setCtrlArmed] = useState(false);
   const [altArmed, setAltArmed] = useState(false);
+  const [bootNonce, setBootNonce] = useState(0);
   const [, setRenderTick] = useState(0);
 
   const runtimesRef = useRef<Map<string, AttachedPaneRuntime>>(new Map());
@@ -85,11 +115,15 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const primaryInputRef = useRef<HTMLTextAreaElement | null>(null);
   const splitInputRef = useRef<HTMLTextAreaElement | null>(null);
   const bootInitializedRef = useRef<string>("");
+  const prevHostConnectedRef = useRef<boolean>(host.connected);
 
   const availableShells = useMemo(() => {
+    if (envInfo && envInfo.available_shells.length > 0) {
+      return envInfo.available_shells;
+    }
     const list = target.capabilities.terminal?.available_shells ?? [];
     return list.length > 0 ? list : ["zsh", "bash", "sh"];
-  }, [target.capabilities.terminal]);
+  }, [envInfo, target.capabilities.terminal]);
 
   const supportsScreenStage = useMemo(
     () =>
@@ -153,6 +187,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       }
       if (attached.payload_base64) {
         const ev = rt.engine.feedBase64(attached.payload_base64);
+        if (ev.oscClipboard && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(ev.oscClipboard).catch(() => {});
+        }
         if (ev.detectedAuthUrl) rt.detectedAuthUrl = ev.detectedAuthUrl;
         if (ev.detectedLocalhostPort) rt.detectedOauthPort = ev.detectedLocalhostPort;
       }
@@ -171,8 +208,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   );
 
   const handleOpenNewSession = useCallback(
-    async (shellOverride?: string, intoSplit = false) => {
-      if (busyOpening) return;
+    async (shellOverride?: string, intoSplit = false, silentError = false): Promise<boolean> => {
+      if (busyOpening) return false;
       setBusyOpening(true);
       try {
         const { cols, rows } = computeGridDimensions(intoSplit || Boolean(splitTermId));
@@ -192,8 +229,15 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           setActiveTermId(res.summary.term_id);
           setFocusedPane("primary");
         }
+        return true;
       } catch (err) {
-        onShowToast(`${t("terminal.openFailed")}: ${String(err)}`);
+        const localized = localizeRemoteError(err, t);
+        if (String(err).includes("HOST_SCREEN_LOCKED")) {
+          setLifecycleStage("unlock");
+        } else if (!silentError) {
+          onShowToast(`${t("terminal.openFailed")}: ${localized}`);
+        }
+        return false;
       } finally {
         setBusyOpening(false);
       }
@@ -212,7 +256,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   );
 
   const handleAttachExisting = useCallback(
-    async (termId: string, intoSplit = false) => {
+    async (termId: string, intoSplit = false, silentError = false): Promise<boolean> => {
       try {
         const { cols, rows } = computeGridDimensions(intoSplit || Boolean(splitTermId));
         const existingRt = runtimesRef.current.get(termId);
@@ -232,8 +276,15 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           setActiveTermId(termId);
           setFocusedPane("primary");
         }
+        return true;
       } catch (err) {
-        onShowToast(`${t("terminal.attachFailed")}: ${String(err)}`);
+        const localized = localizeRemoteError(err, t);
+        if (String(err).includes("HOST_SCREEN_LOCKED")) {
+          setLifecycleStage("unlock");
+        } else if (!silentError) {
+          onShowToast(`${t("terminal.attachFailed")}: ${localized}`);
+        }
+        return false;
       }
     },
     [
@@ -247,28 +298,121 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     ]
   );
 
-  // Initial session discovery: attach to existing persistent session or open a fresh login shell!
+  const connectOrAttachSessions = useCallback(async () => {
+    const MAX_TRIES = 3;
+    setLifecycleStage("connection");
+    let lastErr: unknown = null;
+    for (let attempt = 1; attempt <= MAX_TRIES; attempt++) {
+      setConnectAttempt({ cur: attempt, max: MAX_TRIES });
+      try {
+        const existing = await remoteApi.listRemoteTerminals(host.host_id, target.id);
+        setSessions(existing);
+        const prefer = existing.find((s) => s.state !== "exited") ?? existing[0] ?? null;
+        const ok = prefer
+          ? await handleAttachExisting(prefer.term_id, false, true)
+          : await handleOpenNewSession(undefined, false, true);
+        if (ok) {
+          setHintErrorMsg("");
+          setLifecycleStage("ready");
+          return;
+        }
+      } catch (err) {
+        lastErr = err;
+        if (String(err).includes("HOST_SCREEN_LOCKED")) {
+          setLifecycleStage("unlock");
+          return;
+        }
+        if (attempt < MAX_TRIES) {
+          await new Promise((r) => window.setTimeout(r, 320 * attempt));
+        }
+      }
+    }
+    setHintErrorMsg(
+      lastErr ? localizeRemoteError(lastErr, t) : t("terminal.openFailed")
+    );
+    setLifecycleStage("hint");
+  }, [handleAttachExisting, handleOpenNewSession, host.host_id, t, target.id]);
+
+  // 5-Stage Lifecycle Orchestration: Stage 1 (system) -> Stage 2 (unlock) -> Stage 3 (connection) -> ready / hint
   useEffect(() => {
-    const bootKey = `${host.host_id}::${target.id}`;
+    const bootKey = `${host.host_id}::${target.id}::${bootNonce}`;
     if (bootInitializedRef.current === bootKey) return;
     bootInitializedRef.current = bootKey;
 
     let cancelled = false;
     void (async () => {
+      setLifecycleStage("system");
+      setHintErrorMsg("");
+      setUnlockErrorMsg("");
       try {
-        const existing = await remoteApi.listRemoteTerminals(host.host_id, target.id);
-        if (cancelled) return;
-        setSessions(existing);
-        const prefer =
-          existing.find((s) => s.state !== "exited") ?? existing[0] ?? null;
-        if (prefer) {
-          await handleAttachExisting(prefer.term_id, false);
-        } else {
-          await handleOpenNewSession(undefined, false);
+        let env: TerminalEnvironmentView | null = null;
+        try {
+          env = await remoteApi.checkRemoteTerminalEnvironment(host.host_id, target.id);
+        } catch (probeErr) {
+          // Older hosts pre-0.1.8.0018 may not implement CheckTerminalEnvironment: proceed directly to Stage 3
+          const rawMsg = String(probeErr);
+          if (
+            rawMsg.includes("PERM_TERMINAL_DISABLED") ||
+            rawMsg.includes("PLATFORM_CAP_UNSUPPORTED")
+          ) {
+            throw probeErr;
+          }
         }
+        if (cancelled) return;
+        if (env) {
+          setEnvInfo(env);
+          if (!env.user_logged_in) {
+            setHintErrorMsg(t("terminal.errHostUserNotLoggedIn"));
+            setLifecycleStage("hint");
+            return;
+          }
+          if (!env.ready) {
+            setHintErrorMsg(
+              env.hint ? localizeRemoteError(env.hint, t) : t("terminal.errTerminalDisabled")
+            );
+            setLifecycleStage("hint");
+            return;
+          }
+          if (env.screen_locked && !env.access_verified) {
+            let savedPwd = "";
+            try {
+              savedPwd =
+                window.localStorage.getItem(`kuku.remote.unlockPwd.${host.host_id}`) ?? "";
+            } catch {
+              savedPwd = "";
+            }
+            if (savedPwd.trim()) {
+              setLifecycleStage("unlock");
+              setUnlockAutoTrying(true);
+              try {
+                const autoRes = await remoteApi.verifyRemoteTerminalAccess(
+                  host.host_id,
+                  target.id,
+                  savedPwd.trim(),
+                  false
+                );
+                if (cancelled) return;
+                setUnlockAutoTrying(false);
+                if (autoRes.verified) {
+                  setEnvInfo((prev) =>
+                    prev ? { ...prev, access_verified: true } : prev
+                  );
+                  await connectOrAttachSessions();
+                  return;
+                }
+              } catch {
+                if (!cancelled) setUnlockAutoTrying(false);
+              }
+            }
+            setLifecycleStage("unlock");
+            return;
+          }
+        }
+        await connectOrAttachSessions();
       } catch (err) {
         if (!cancelled) {
-          onShowToast(`${t("terminal.openFailed")}: ${String(err)}`);
+          setHintErrorMsg(localizeRemoteError(err, t));
+          setLifecycleStage("hint");
         }
       }
     })();
@@ -276,10 +420,81 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     return () => {
       cancelled = true;
     };
-  }, [host.host_id, target.id, handleAttachExisting, handleOpenNewSession, onShowToast, t]);
+  }, [bootNonce, connectOrAttachSessions, host.host_id, t, target.id]);
+
+  // Stage 4 (`resume`): Automatic silent session re-hydration across network reconnects
+  useEffect(() => {
+    const wasConnected = prevHostConnectedRef.current;
+    prevHostConnectedRef.current = host.connected;
+
+    if (!host.connected && lifecycleStage === "ready") {
+      setLifecycleStage("resume");
+      return;
+    }
+    if (host.connected && (!wasConnected || lifecycleStage === "resume")) {
+      void (async () => {
+        if (activeTermId) {
+          const ok = await handleAttachExisting(activeTermId, false, true);
+          if (ok) {
+            if (splitTermId) {
+              await handleAttachExisting(splitTermId, true, true);
+            }
+            setLifecycleStage("ready");
+            return;
+          }
+        }
+        setBootNonce((n) => n + 1);
+      })();
+    }
+  }, [activeTermId, handleAttachExisting, host.connected, lifecycleStage, splitTermId]);
+
+  const handleSubmitUnlockVerify = useCallback(async () => {
+    const cred = unlockPassword.trim();
+    if (!cred || unlockBusy) return;
+    setUnlockBusy(true);
+    setUnlockErrorMsg("");
+    try {
+      const res = await remoteApi.verifyRemoteTerminalAccess(
+        host.host_id,
+        target.id,
+        cred,
+        false
+      );
+      setUnlockAttempts({ used: res.attempts_used, max: res.max_attempts });
+      if (res.verified) {
+        setUnlockPassword("");
+        setEnvInfo((prev) => (prev ? { ...prev, access_verified: true } : prev));
+        await connectOrAttachSessions();
+      } else {
+        setUnlockErrorMsg(localizeRemoteError(res.message, t));
+      }
+    } catch (err) {
+      setUnlockErrorMsg(localizeRemoteError(err, t));
+    } finally {
+      setUnlockBusy(false);
+    }
+  }, [connectOrAttachSessions, host.host_id, t, target.id, unlockBusy, unlockPassword]);
+
+  const handleOpenLocalCoView = useCallback(async () => {
+    if (!activeTermId || coViewBusy) return;
+    setCoViewBusy(true);
+    try {
+      const appName = await remoteApi.openRemoteLocalTerminalCoView(
+        host.host_id,
+        target.id,
+        activeTermId
+      );
+      onShowToast(t("terminal.localCoViewOpenedToast", { app: appName }));
+    } catch (err) {
+      onShowToast(localizeRemoteError(err, t));
+    } finally {
+      setCoViewBusy(false);
+    }
+  }, [activeTermId, coViewBusy, host.host_id, onShowToast, t, target.id]);
 
   // Periodic metadata & system telemetry sync (every 2.5s; 0 video frames!)
   useEffect(() => {
+    if (lifecycleStage !== "ready") return;
     let cancelled = false;
     const syncMeta = async () => {
       try {
@@ -300,10 +515,11 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [host.host_id, target.id]);
+  }, [host.host_id, lifecycleStage, target.id]);
 
   // Fast output drain loop for visible panes (`primary` + optional `split`)
   useEffect(() => {
+    if (lifecycleStage !== "ready") return;
     let cancelled = false;
     let timer = 0;
 
@@ -356,7 +572,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
     };
-  }, [host.host_id, activeTermId, splitTermId]);
+  }, [host.host_id, activeTermId, splitTermId, lifecycleStage]);
 
   // Responsive PTY resize observer (`OP_TERM_RESIZE`)
   useEffect(() => {
@@ -395,16 +611,15 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       rt.scrollOffset = 0;
       void remoteApi
         .writeRemoteTerminal(host.host_id, rt.termNum, { text: rawText })
-        .catch((err) => onShowToast(String(err)));
+        .catch((err) => onShowToast(localizeRemoteError(err, t)));
     },
-    [activeTermId, splitTermId, host.host_id, onShowToast]
+    [activeTermId, splitTermId, host.host_id, onShowToast, t]
   );
 
   const handlePaneKeyDown = useCallback(
     (pane: "primary" | "split", e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
       if (e.nativeEvent.isComposing) return;
 
-      // Copy selection on Cmd+C / Ctrl+Shift+C, OR smart Ctrl+C when non-empty selection exists (`docs/11` Section 6.2.3)
       const isPlainCtrlC =
         e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.key === "c" || e.key === "C");
       if (
@@ -460,7 +675,6 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       const rt = tid ? runtimesRef.current.get(tid) : undefined;
       if (!rt) return;
 
-      // Check for pasted image/screenshot first (`docs/11` Section 6.4.2)!
       const items = Array.from(e.clipboardData?.items ?? []);
       const imgItem = items.find((it) => it.type.startsWith("image/"));
       if (imgItem) {
@@ -483,7 +697,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             sendTextToPane(pane, rt.engine.encodePastePayload(injected));
             onShowToast(t("terminal.imageUploadedAndInserted", { path: remotePath }));
           } catch (err) {
-            onShowToast(`${t("terminal.imagePasteFailed")}: ${String(err)}`);
+            onShowToast(`${t("terminal.imagePasteFailed")}: ${localizeRemoteError(err, t)}`);
           }
           return;
         }
@@ -522,10 +736,32 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           }
         }
       } catch (err) {
-        onShowToast(String(err));
+        onShowToast(localizeRemoteError(err, t));
       }
     },
-    [activeTermId, handleAttachExisting, host.host_id, onShowToast, splitTermId, target.id]
+    [activeTermId, handleAttachExisting, host.host_id, onShowToast, splitTermId, t, target.id]
+  );
+
+  const handleDetachSingleSession = useCallback(
+    async (termId: string) => {
+      try {
+        const updated = await remoteApi.detachRemoteTerminal(host.host_id, target.id, termId);
+        setSessions(updated);
+        onShowToast(t("terminal.detachedKeepAliveToast"));
+        const other = updated.find((s) => s.term_id !== termId && s.term_id !== splitTermId);
+        if (splitTermId === termId) {
+          setSplitTermId(null);
+          setFocusedPane("primary");
+        } else if (other) {
+          await handleAttachExisting(other.term_id, false);
+        } else {
+          onBack();
+        }
+      } catch {
+        onBack();
+      }
+    },
+    [handleAttachExisting, host.host_id, onBack, onShowToast, splitTermId, t, target.id]
   );
 
   const handleDetachBackground = useCallback(
@@ -555,10 +791,10 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         );
         setSessions(updated);
       } catch (err) {
-        onShowToast(String(err));
+        onShowToast(localizeRemoteError(err, t));
       }
     },
-    [host.host_id, onShowToast, renameDraft, target.id]
+    [host.host_id, onShowToast, renameDraft, t, target.id]
   );
 
   const handleOauthCallbackSubmit = useCallback(async () => {
@@ -571,7 +807,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       setOauthBridgeOpen(false);
       onShowToast(t("terminal.oauthBridgeSuccess"));
     } catch (err) {
-      onShowToast(`${t("terminal.oauthBridgeFailed")}: ${String(err)}`);
+      onShowToast(`${t("terminal.oauthBridgeFailed")}: ${localizeRemoteError(err, t)}`);
     } finally {
       setOauthBridgeBusy(false);
     }
@@ -585,6 +821,236 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     setFocusedPane(pane);
     const ref = pane === "split" ? splitInputRef.current : primaryInputRef.current;
     ref?.focus({ preventScroll: true });
+  };
+
+  const renderLifecycleGate = () => {
+    if (lifecycleStage === "system" || lifecycleStage === "connection") {
+      return (
+        <div
+          style={{
+            flex: 1,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 24,
+          }}
+        >
+          <div
+            style={{
+              maxWidth: 420,
+              width: "100%",
+              padding: "24px 22px",
+              borderRadius: 14,
+              background: "rgba(15, 23, 42, 0.92)",
+              border: "1px solid rgba(56, 189, 248, 0.25)",
+              textAlign: "center",
+            }}
+          >
+            <div style={{ fontSize: 15, fontWeight: 700, color: "#f8fafc", marginBottom: 8 }}>
+              {lifecycleStage === "system"
+                ? t("terminal.stageSystemPreparing")
+                : t("terminal.stageConnectingAttempt", {
+                    attempt: connectAttempt.cur,
+                    max: connectAttempt.max,
+                  })}
+            </div>
+            <div style={{ fontSize: 12.5, color: "#94a3b8" }}>
+              {envInfo?.mux_version ?? t("terminal.e2eeZeroVideoBadge")}
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    if (lifecycleStage === "unlock") {
+      return (
+        <div
+          style={{
+            flex: 1,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
+          }}
+        >
+          <div
+            style={{
+              maxWidth: 440,
+              width: "100%",
+              padding: "24px 22px",
+              borderRadius: 14,
+              background: "rgba(15, 23, 42, 0.96)",
+              border: "1px solid rgba(245, 158, 11, 0.38)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <span style={{ fontSize: 15, fontWeight: 700, color: "#fef3c7" }}>
+                {t("terminal.unlockCardTitle")}
+              </span>
+              {unlockAttempts.used > 0 && (
+                <span
+                  style={{
+                    fontSize: 11.5,
+                    padding: "2px 8px",
+                    borderRadius: 999,
+                    background: "rgba(245, 158, 11, 0.18)",
+                    color: "#fbbf24",
+                  }}
+                >
+                  {t("terminal.unlockAttemptsBadge", {
+                    used: unlockAttempts.used,
+                    max: unlockAttempts.max,
+                  })}
+                </span>
+              )}
+            </div>
+            <div style={{ fontSize: 12.5, color: "#cbd5e1", lineHeight: 1.55 }}>
+              {unlockAutoTrying
+                ? t("terminal.unlockAutoTrying")
+                : t("terminal.unlockCardDesc")}
+            </div>
+            {!unlockAutoTrying && (
+              <>
+                <input
+                  type="password"
+                  autoFocus
+                  value={unlockPassword}
+                  onChange={(ev) => setUnlockPassword(ev.target.value)}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "Enter") void handleSubmitUnlockVerify();
+                  }}
+                  placeholder={t("terminal.unlockInputPlaceholder")}
+                  style={{
+                    padding: "9px 12px",
+                    borderRadius: 8,
+                    border: "1px solid rgba(148, 163, 184, 0.32)",
+                    background: "#090d16",
+                    color: "#f8fafc",
+                    fontSize: 13,
+                  }}
+                />
+                {unlockErrorMsg ? (
+                  <div style={{ fontSize: 12, color: "#fca5a5" }}>{unlockErrorMsg}</div>
+                ) : null}
+                <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
+                  {supportsScreenStage ? (
+                    <button
+                      type="button"
+                      onClick={onSwitchToDesktopStage}
+                      style={{
+                        padding: "7px 12px",
+                        borderRadius: 8,
+                        border: "1px solid rgba(148, 163, 184, 0.28)",
+                        background: "rgba(30, 41, 59, 0.75)",
+                        color: "#e2e8f0",
+                        fontSize: 12.5,
+                        cursor: "pointer",
+                      }}
+                    >
+                      {t("terminal.switchToDesktop")}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    disabled={unlockBusy || !unlockPassword.trim()}
+                    onClick={() => void handleSubmitUnlockVerify()}
+                    style={{
+                      padding: "7px 16px",
+                      borderRadius: 8,
+                      border: "none",
+                      background: "#0284c7",
+                      color: "#ffffff",
+                      fontSize: 12.5,
+                      fontWeight: 600,
+                      cursor: "pointer",
+                    }}
+                  >
+                    {unlockBusy
+                      ? t("terminal.unlockVerifyingBtn")
+                      : t("terminal.unlockSubmitBtn")}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    if (lifecycleStage === "hint") {
+      return (
+        <div
+          style={{
+            flex: 1,
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 20,
+          }}
+        >
+          <div
+            style={{
+              maxWidth: 440,
+              width: "100%",
+              padding: "24px 22px",
+              borderRadius: 14,
+              background: "rgba(15, 23, 42, 0.96)",
+              border: "1px solid rgba(248, 113, 113, 0.35)",
+              display: "flex",
+              flexDirection: "column",
+              gap: 12,
+            }}
+          >
+            <div style={{ fontSize: 15, fontWeight: 700, color: "#fecaca" }}>
+              {t("terminal.openFailed")}
+            </div>
+            <div style={{ fontSize: 12.5, color: "#cbd5e1", lineHeight: 1.55 }}>
+              {hintErrorMsg || t("terminal.openFailed")}
+            </div>
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap" }}>
+              {supportsScreenStage ? (
+                <button
+                  type="button"
+                  onClick={onSwitchToDesktopStage}
+                  style={{
+                    padding: "7px 12px",
+                    borderRadius: 8,
+                    border: "1px solid rgba(99, 102, 241, 0.4)",
+                    background: "rgba(99, 102, 241, 0.16)",
+                    color: "#c7d2fe",
+                    fontSize: 12.5,
+                    cursor: "pointer",
+                  }}
+                >
+                  {t("terminal.switchToDesktop")}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => setBootNonce((n) => n + 1)}
+                style={{
+                  padding: "7px 15px",
+                  borderRadius: 8,
+                  border: "1px solid rgba(56, 189, 248, 0.45)",
+                  background: "rgba(56, 189, 248, 0.18)",
+                  color: "#bae6fd",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                {t("terminal.retryConnectBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
+    return null;
   };
 
   const renderTerminalPane = (
@@ -768,11 +1234,11 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           }}
         />
 
-        {/* VT Grid */}
+        {/* VT Grid with 1-line fine scroll step */}
         <div
           onWheel={(ev) => {
             if (!rt || rt.engine.isAlternateScreen()) return;
-            const deltaLines = ev.deltaY < 0 ? 3 : -3;
+            const deltaLines = ev.deltaY < 0 ? 1 : -1;
             const next = Math.max(
               0,
               Math.min(rt.engine.scrollbackLength(), rt.scrollOffset + deltaLines)
@@ -831,7 +1297,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           ))}
         </div>
 
-        {/* Tombstone Banner when session exited (`docs/11` Section 6.5.1) */}
+        {/* Tombstone Banner when session exited */}
         {summary?.state === "exited" || rt?.exitedReason ? (
           <div
             style={{
@@ -897,6 +1363,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     );
   };
 
+  const gateView = renderLifecycleGate();
+
   return (
     <div
       style={{
@@ -907,9 +1375,10 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         minHeight: 0,
         background: "#070b14",
         color: "#e2e8f0",
+        position: "relative",
       }}
     >
-      {/* Top Toolbar: Back + Host Identity + Zero-Video Badge + Telemetry + Actions */}
+      {/* Top Toolbar: Back + Host Identity + Mux Badge + Zero-Video Badge + Telemetry + Actions */}
       <div
         style={{
           display: "flex",
@@ -922,7 +1391,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           borderBottom: "1px solid rgba(148, 163, 184, 0.16)",
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexWrap: "wrap" }}>
           <button
             type="button"
             onClick={() =>
@@ -957,6 +1426,21 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           >
             {t("terminal.e2eeZeroVideoBadge")} · {Math.max(1, host.rtt_ms)}ms
           </span>
+          {envInfo?.mux_version ? (
+            <span
+              style={{
+                padding: "2px 7px",
+                borderRadius: 999,
+                background: "rgba(56, 189, 248, 0.12)",
+                border: "1px solid rgba(56, 189, 248, 0.3)",
+                color: "#7dd3fc",
+                fontSize: 11,
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+              }}
+            >
+              {envInfo.mux_version}
+            </span>
+          ) : null}
           {telemetry ? (
             <span style={{ fontSize: 11.5, color: "#94a3b8" }}>
               CPU {telemetry.cpu_usage_pct.toFixed(0)}% · RAM{" "}
@@ -989,7 +1473,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
           <button
             type="button"
-            disabled={busyOpening}
+            disabled={busyOpening || Boolean(gateView)}
             onClick={() => void handleOpenNewSession(undefined, false)}
             style={{
               padding: "4px 10px",
@@ -1005,7 +1489,27 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             + {t("terminal.newTab")}
           </button>
 
-          {!isMobile ? (
+          {envInfo?.supports_local_co_view && activeTermId && !gateView ? (
+            <button
+              type="button"
+              disabled={coViewBusy}
+              onClick={() => void handleOpenLocalCoView()}
+              title={t("terminal.localCoViewHint")}
+              style={{
+                padding: "4px 10px",
+                borderRadius: 6,
+                border: "1px solid rgba(16, 185, 129, 0.38)",
+                background: "rgba(16, 185, 129, 0.14)",
+                color: "#6ee7b7",
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              {t("terminal.localCoViewBtn")}
+            </button>
+          ) : null}
+
+          {!isMobile && !gateView ? (
             <button
               type="button"
               disabled={busyOpening}
@@ -1094,7 +1598,23 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         </div>
       </div>
 
-      {/* OAuth Localhost Callback Tunnel Bar (`docs/11` Section 6.4.1) */}
+      {/* Stage 4 (`resume`): Non-intrusive Reconnecting Banner */}
+      {lifecycleStage === "resume" ? (
+        <div
+          style={{
+            padding: "6px 14px",
+            background: "rgba(245, 158, 11, 0.18)",
+            borderBottom: "1px solid rgba(245, 158, 11, 0.35)",
+            color: "#fde68a",
+            fontSize: 12,
+            fontWeight: 600,
+          }}
+        >
+          {t("terminal.stageResumingBanner")}
+        </div>
+      ) : null}
+
+      {/* OAuth Localhost Callback Tunnel Bar */}
       {oauthBridgeOpen ? (
         <div
           style={{
@@ -1147,303 +1667,414 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         </div>
       ) : null}
 
-      {/* Persistent Multi-Session Tab Strip */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 6,
-          padding: "6px 12px",
-          overflowX: "auto",
-          background: "rgba(15, 23, 42, 0.75)",
-          borderBottom: "1px solid rgba(148, 163, 184, 0.14)",
-        }}
-      >
-        {sessions.map((sess, idx) => {
-          const isPrimary = sess.term_id === activeTermId;
-          const isSplit = sess.term_id === splitTermId;
-          const label =
-            sess.custom_title ||
-            sess.osc_title ||
-            `${sess.foreground_cmd || sess.shell} #${idx + 1}`;
-          return (
-            <div
-              key={sess.term_id}
-              onClick={() => void handleAttachExisting(sess.term_id, false)}
-              onDoubleClick={() => {
-                setRenamingTermId(sess.term_id);
-                setRenameDraft(sess.custom_title ?? label);
-              }}
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                padding: "4px 9px",
-                borderRadius: 7,
-                border: isPrimary
-                  ? "1px solid rgba(56, 189, 248, 0.55)"
-                  : isSplit
-                  ? "1px solid rgba(129, 140, 248, 0.45)"
-                  : "1px solid rgba(148, 163, 184, 0.18)",
-                background: isPrimary
-                  ? "rgba(56, 189, 248, 0.14)"
-                  : isSplit
-                  ? "rgba(99, 102, 241, 0.14)"
-                  : "rgba(30, 41, 59, 0.55)",
-                fontSize: 12,
-                cursor: "pointer",
-                flexShrink: 0,
-              }}
-            >
-              {renamingTermId === sess.term_id ? (
-                <input
-                  type="text"
-                  autoFocus
-                  value={renameDraft}
-                  onClick={(ev) => ev.stopPropagation()}
-                  onChange={(ev) => setRenameDraft(ev.target.value)}
-                  onBlur={() => void handleSubmitRename(sess.term_id)}
-                  onKeyDown={(ev) => {
-                    if (ev.key === "Enter") void handleSubmitRename(sess.term_id);
-                    if (ev.key === "Escape") setRenamingTermId(null);
+      {gateView ? (
+        gateView
+      ) : (
+        <>
+          {/* Persistent Multi-Session Tab Strip */}
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "6px 12px",
+              overflowX: "auto",
+              background: "rgba(15, 23, 42, 0.75)",
+              borderBottom: "1px solid rgba(148, 163, 184, 0.14)",
+            }}
+          >
+            {sessions.map((sess, idx) => {
+              const isPrimary = sess.term_id === activeTermId;
+              const isSplit = sess.term_id === splitTermId;
+              const label =
+                sess.custom_title ||
+                sess.osc_title ||
+                `${sess.foreground_cmd || sess.shell} #${idx + 1}`;
+              return (
+                <div
+                  key={sess.term_id}
+                  onClick={() => void handleAttachExisting(sess.term_id, false)}
+                  onDoubleClick={() => {
+                    setRenamingTermId(sess.term_id);
+                    setRenameDraft(sess.custom_title ?? label);
                   }}
                   style={{
-                    width: 110,
-                    padding: "1px 5px",
-                    borderRadius: 4,
-                    border: "1px solid #38bdf8",
-                    background: "#0f172a",
-                    color: "#f8fafc",
-                    fontSize: 11.5,
-                  }}
-                />
-              ) : (
-                <span style={{ maxWidth: 165, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {label}
-                </span>
-              )}
-
-              {sess.bell_pending && !isPrimary ? (
-                <span
-                  style={{
-                    padding: "1px 5px",
-                    borderRadius: 999,
-                    background: "rgba(245, 158, 11, 0.2)",
-                    color: "#fbbf24",
-                    fontSize: 10.5,
-                    fontWeight: 700,
+                    display: "inline-flex",
+                    alignItems: "center",
+                    gap: 6,
+                    padding: "4px 9px",
+                    borderRadius: 7,
+                    border: isPrimary
+                      ? "1px solid rgba(56, 189, 248, 0.55)"
+                      : isSplit
+                      ? "1px solid rgba(129, 140, 248, 0.45)"
+                      : "1px solid rgba(148, 163, 184, 0.18)",
+                    background: isPrimary
+                      ? "rgba(56, 189, 248, 0.14)"
+                      : isSplit
+                      ? "rgba(99, 102, 241, 0.14)"
+                      : "rgba(30, 41, 59, 0.55)",
+                    fontSize: 12,
+                    cursor: "pointer",
+                    flexShrink: 0,
                   }}
                 >
-                  {t("terminal.bellPendingBadge")}
-                </span>
-              ) : null}
+                  {renamingTermId === sess.term_id ? (
+                    <input
+                      type="text"
+                      autoFocus
+                      value={renameDraft}
+                      onClick={(ev) => ev.stopPropagation()}
+                      onChange={(ev) => setRenameDraft(ev.target.value)}
+                      onBlur={() => void handleSubmitRename(sess.term_id)}
+                      onKeyDown={(ev) => {
+                        if (ev.key === "Enter") void handleSubmitRename(sess.term_id);
+                        if (ev.key === "Escape") setRenamingTermId(null);
+                      }}
+                      style={{
+                        width: 110,
+                        padding: "1px 5px",
+                        borderRadius: 4,
+                        border: "1px solid #38bdf8",
+                        background: "#0f172a",
+                        color: "#f8fafc",
+                        fontSize: 11.5,
+                      }}
+                    />
+                  ) : (
+                    <span
+                      style={{
+                        maxWidth: 165,
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {label}
+                    </span>
+                  )}
 
-              {sess.state === "exited" ? (
-                <span style={{ color: "#f87171", fontSize: 10.5 }}>
-                  [{sess.exit_code ?? 0}]
-                </span>
-              ) : null}
+                  {sess.bell_pending && !isPrimary ? (
+                    <span
+                      style={{
+                        padding: "1px 5px",
+                        borderRadius: 999,
+                        background: "rgba(245, 158, 11, 0.2)",
+                        color: "#fbbf24",
+                        fontSize: 10.5,
+                        fontWeight: 700,
+                      }}
+                    >
+                      {t("terminal.bellPendingBadge")}
+                    </span>
+                  ) : null}
+
+                  {sess.state === "exited" ? (
+                    <span style={{ color: "#f87171", fontSize: 10.5 }}>
+                      [{sess.exit_code ?? 0}]
+                    </span>
+                  ) : null}
+
+                  <button
+                    type="button"
+                    title={t("terminal.closeSessionTitle")}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      if (sess.state === "exited") {
+                        void handleCloseSession(sess.term_id);
+                      } else {
+                        setClosePromptSession(sess);
+                      }
+                    }}
+                    style={{
+                      border: "none",
+                      background: "transparent",
+                      color: "#94a3b8",
+                      fontSize: 12,
+                      padding: "0 2px",
+                      cursor: "pointer",
+                    }}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Main Terminal Viewport (Single or Split) */}
+          <div
+            ref={primaryBoxRef}
+            style={{
+              flex: 1,
+              minHeight: 0,
+              display: "flex",
+              gap: 8,
+              padding: 8,
+            }}
+          >
+            {renderTerminalPane("primary", activeTermId, activeRuntime)}
+            {splitTermId ? renderTerminalPane("split", splitTermId, splitRuntime) : null}
+          </div>
+
+          {/* AI CLI Quick Action & Mobile Hotkey Bar */}
+          <div
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 5,
+              padding: isMobile ? "6px 8px 10px" : "6px 12px 8px",
+              background: "rgba(15, 23, 42, 0.96)",
+              borderTop: "1px solid rgba(148, 163, 184, 0.16)",
+            }}
+          >
+            <div style={{ display: "flex", gap: 6, overflowX: "auto" }}>
+              {[
+                { label: "Esc", action: () => sendTextToPane(focusedPane, "\x1b") },
+                { label: "Tab", action: () => sendTextToPane(focusedPane, "\t") },
+                { label: "Shift+Tab", action: () => sendTextToPane(focusedPane, "\x1b[Z") },
+                {
+                  label: "Shift+Enter",
+                  action: () => sendTextToPane(focusedPane, "\x1b[13;2u"),
+                },
+                {
+                  label: "Ctrl+C",
+                  action: () => {
+                    if (focusedRuntime) {
+                      void remoteApi
+                        .signalRemoteTerminal(host.host_id, focusedRuntime.termNum, "sigint")
+                        .catch(() => sendTextToPane(focusedPane, "\x03"));
+                    }
+                  },
+                },
+                { label: "Ctrl+D", action: () => sendTextToPane(focusedPane, "\x04") },
+                { label: "Ctrl+Z", action: () => sendTextToPane(focusedPane, "\x1a") },
+                { label: "y + Enter", action: () => sendTextToPane(focusedPane, "y\r") },
+              ].map((btn) => (
+                <button
+                  key={btn.label}
+                  type="button"
+                  onClick={() => {
+                    btn.action();
+                    focusTerminalInput(focusedPane);
+                  }}
+                  style={{
+                    padding: "4px 9px",
+                    borderRadius: 6,
+                    border: "1px solid rgba(148, 163, 184, 0.24)",
+                    background: "rgba(30, 41, 59, 0.85)",
+                    color: "#e2e8f0",
+                    fontSize: 11.5,
+                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    flexShrink: 0,
+                    cursor: "pointer",
+                  }}
+                >
+                  {btn.label}
+                </button>
+              ))}
 
               <button
                 type="button"
-                title={t("terminal.closeSessionTitle")}
-                onClick={(ev) => {
-                  ev.stopPropagation();
-                  void handleCloseSession(sess.term_id);
+                onClick={() => {
+                  setCtrlArmed((v) => !v);
+                  focusTerminalInput(focusedPane);
                 }}
                 style={{
-                  border: "none",
-                  background: "transparent",
-                  color: "#94a3b8",
-                  fontSize: 12,
-                  padding: "0 2px",
+                  padding: "4px 9px",
+                  borderRadius: 6,
+                  border: ctrlArmed
+                    ? "1px solid #38bdf8"
+                    : "1px solid rgba(148, 163, 184, 0.24)",
+                  background: ctrlArmed ? "rgba(56, 189, 248, 0.22)" : "rgba(30, 41, 59, 0.85)",
+                  color: "#e2e8f0",
+                  fontSize: 11.5,
+                  flexShrink: 0,
                   cursor: "pointer",
                 }}
               >
-                ×
+                Ctrl
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setAltArmed((v) => !v);
+                  focusTerminalInput(focusedPane);
+                }}
+                style={{
+                  padding: "4px 9px",
+                  borderRadius: 6,
+                  border: altArmed
+                    ? "1px solid #38bdf8"
+                    : "1px solid rgba(148, 163, 184, 0.24)",
+                  background: altArmed ? "rgba(56, 189, 248, 0.22)" : "rgba(30, 41, 59, 0.85)",
+                  color: "#e2e8f0",
+                  fontSize: 11.5,
+                  flexShrink: 0,
+                  cursor: "pointer",
+                }}
+              >
+                Alt
+              </button>
+
+              {[
+                { label: "↑", seq: focusedRuntime?.engine.appCursorKeys ? "\x1bOA" : "\x1b[A" },
+                { label: "↓", seq: focusedRuntime?.engine.appCursorKeys ? "\x1bOB" : "\x1b[B" },
+                { label: "←", seq: focusedRuntime?.engine.appCursorKeys ? "\x1bOD" : "\x1b[D" },
+                { label: "→", seq: focusedRuntime?.engine.appCursorKeys ? "\x1bOC" : "\x1b[C" },
+                { label: "/", seq: "/" },
+                { label: "-", seq: "-" },
+                { label: "|", seq: "|" },
+              ].map((k) => (
+                <button
+                  key={k.label}
+                  type="button"
+                  onClick={() => {
+                    sendTextToPane(focusedPane, k.seq);
+                    focusTerminalInput(focusedPane);
+                  }}
+                  style={{
+                    padding: "4px 9px",
+                    borderRadius: 6,
+                    border: "1px solid rgba(148, 163, 184, 0.24)",
+                    background: "rgba(30, 41, 59, 0.85)",
+                    color: "#e2e8f0",
+                    fontSize: 11.5,
+                    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                    flexShrink: 0,
+                    cursor: "pointer",
+                  }}
+                >
+                  {k.label}
+                </button>
+              ))}
+
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!focusedRuntime || !navigator.clipboard?.readText) return;
+                  try {
+                    const txt = await navigator.clipboard.readText();
+                    if (txt) {
+                      sendTextToPane(focusedPane, focusedRuntime.engine.encodePastePayload(txt));
+                    }
+                  } catch {
+                    // ignore permission error
+                  }
+                  focusTerminalInput(focusedPane);
+                }}
+                style={{
+                  padding: "4px 10px",
+                  borderRadius: 6,
+                  border: "1px solid rgba(56, 189, 248, 0.35)",
+                  background: "rgba(56, 189, 248, 0.14)",
+                  color: "#bae6fd",
+                  fontSize: 11.5,
+                  flexShrink: 0,
+                  cursor: "pointer",
+                }}
+              >
+                {t("terminal.pasteBtn")}
               </button>
             </div>
-          );
-        })}
-      </div>
+          </div>
+        </>
+      )}
 
-      {/* Main Terminal Viewport (Single or Split) */}
-      <div
-        ref={primaryBoxRef}
-        style={{
-          flex: 1,
-          minHeight: 0,
-          display: "flex",
-          gap: 8,
-          padding: 8,
-        }}
-      >
-        {renderTerminalPane("primary", activeTermId, activeRuntime)}
-        {splitTermId ? renderTerminalPane("split", splitTermId, splitRuntime) : null}
-      </div>
-
-      {/* AI CLI Quick Action & Mobile 2-Row Hotkey Bar (`docs/11` Section 6.4.4) */}
-      <div
-        style={{
-          display: "flex",
-          flexDirection: "column",
-          gap: 5,
-          padding: isMobile ? "6px 8px 10px" : "6px 12px 8px",
-          background: "rgba(15, 23, 42, 0.96)",
-          borderTop: "1px solid rgba(148, 163, 184, 0.16)",
-        }}
-      >
-        <div style={{ display: "flex", gap: 6, overflowX: "auto" }}>
-          {[
-            { label: "Esc", action: () => sendTextToPane(focusedPane, "\x1b") },
-            { label: "Tab", action: () => sendTextToPane(focusedPane, "\t") },
-            { label: "Shift+Tab", action: () => sendTextToPane(focusedPane, "\x1b[Z") },
-            {
-              label: "Shift+Enter",
-              action: () => sendTextToPane(focusedPane, "\x1b[13;2u"),
-            },
-            {
-              label: "Ctrl+C",
-              action: () => {
-                if (focusedRuntime) {
-                  void remoteApi
-                    .signalRemoteTerminal(host.host_id, focusedRuntime.termNum, "sigint")
-                    .catch(() => sendTextToPane(focusedPane, "\x03"));
-                }
-              },
-            },
-            { label: "Ctrl+D", action: () => sendTextToPane(focusedPane, "\x04") },
-            { label: "Ctrl+Z", action: () => sendTextToPane(focusedPane, "\x1a") },
-            { label: "y + Enter", action: () => sendTextToPane(focusedPane, "y\r") },
-          ].map((btn) => (
+      {/* 3-Way Close Session Modal (`Detach & Keep Running` vs `Close & Terminate Process` vs `Cancel`) */}
+      {closePromptSession ? (
+        <div
+          onClick={() => setClosePromptSession(null)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 90,
+            background: "rgba(2, 6, 23, 0.72)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 16,
+          }}
+        >
+          <div
+            onClick={(ev) => ev.stopPropagation()}
+            style={{
+              maxWidth: 400,
+              width: "100%",
+              borderRadius: 14,
+              background: "#0f172a",
+              border: "1px solid rgba(148, 163, 184, 0.24)",
+              padding: "20px 18px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div style={{ fontSize: 14.5, fontWeight: 700, color: "#f8fafc" }}>
+              {t("terminal.closeModalTitle")}
+            </div>
+            <div style={{ fontSize: 12.5, color: "#94a3b8", lineHeight: 1.5 }}>
+              {t("terminal.closeModalDesc")}
+            </div>
             <button
-              key={btn.label}
               type="button"
               onClick={() => {
-                btn.action();
-                focusTerminalInput(focusedPane);
+                const tid = closePromptSession.term_id;
+                setClosePromptSession(null);
+                void handleDetachSingleSession(tid);
               }}
               style={{
-                padding: "4px 9px",
-                borderRadius: 6,
-                border: "1px solid rgba(148, 163, 184, 0.24)",
-                background: "rgba(30, 41, 59, 0.85)",
-                color: "#e2e8f0",
-                fontSize: 11.5,
-                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                flexShrink: 0,
+                padding: "9px 12px",
+                borderRadius: 8,
+                border: "1px solid rgba(56, 189, 248, 0.45)",
+                background: "rgba(56, 189, 248, 0.16)",
+                color: "#e0f2fe",
+                fontSize: 13,
+                fontWeight: 600,
                 cursor: "pointer",
               }}
             >
-              {btn.label}
+              {t("terminal.closeKeepRunningBtn")}
             </button>
-          ))}
-
-          <button
-            type="button"
-            onClick={() => {
-              setCtrlArmed((v) => !v);
-              focusTerminalInput(focusedPane);
-            }}
-            style={{
-              padding: "4px 9px",
-              borderRadius: 6,
-              border: ctrlArmed
-                ? "1px solid #38bdf8"
-                : "1px solid rgba(148, 163, 184, 0.24)",
-              background: ctrlArmed ? "rgba(56, 189, 248, 0.22)" : "rgba(30, 41, 59, 0.85)",
-              color: "#e2e8f0",
-              fontSize: 11.5,
-              flexShrink: 0,
-              cursor: "pointer",
-            }}
-          >
-            Ctrl
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setAltArmed((v) => !v);
-              focusTerminalInput(focusedPane);
-            }}
-            style={{
-              padding: "4px 9px",
-              borderRadius: 6,
-              border: altArmed
-                ? "1px solid #38bdf8"
-                : "1px solid rgba(148, 163, 184, 0.24)",
-              background: altArmed ? "rgba(56, 189, 248, 0.22)" : "rgba(30, 41, 59, 0.85)",
-              color: "#e2e8f0",
-              fontSize: 11.5,
-              flexShrink: 0,
-              cursor: "pointer",
-            }}
-          >
-            Alt
-          </button>
-
-          {[
-            { label: "↑", seq: focusedRuntime?.engine.appCursorKeys ? "\x1bOA" : "\x1b[A" },
-            { label: "↓", seq: focusedRuntime?.engine.appCursorKeys ? "\x1bOB" : "\x1b[B" },
-            { label: "←", seq: focusedRuntime?.engine.appCursorKeys ? "\x1bOD" : "\x1b[D" },
-            { label: "→", seq: focusedRuntime?.engine.appCursorKeys ? "\x1bOC" : "\x1b[C" },
-            { label: "/", seq: "/" },
-            { label: "-", seq: "-" },
-            { label: "|", seq: "|" },
-          ].map((k) => (
             <button
-              key={k.label}
               type="button"
               onClick={() => {
-                sendTextToPane(focusedPane, k.seq);
-                focusTerminalInput(focusedPane);
+                const tid = closePromptSession.term_id;
+                setClosePromptSession(null);
+                void handleCloseSession(tid);
               }}
               style={{
-                padding: "4px 9px",
-                borderRadius: 6,
-                border: "1px solid rgba(148, 163, 184, 0.24)",
-                background: "rgba(30, 41, 59, 0.85)",
-                color: "#e2e8f0",
-                fontSize: 11.5,
-                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-                flexShrink: 0,
+                padding: "9px 12px",
+                borderRadius: 8,
+                border: "1px solid rgba(248, 113, 113, 0.45)",
+                background: "rgba(239, 68, 68, 0.16)",
+                color: "#fecaca",
+                fontSize: 13,
+                fontWeight: 600,
                 cursor: "pointer",
               }}
             >
-              {k.label}
+              {t("terminal.closeKillProcessBtn")}
             </button>
-          ))}
-
-          <button
-            type="button"
-            onClick={async () => {
-              if (!focusedRuntime || !navigator.clipboard?.readText) return;
-              try {
-                const txt = await navigator.clipboard.readText();
-                if (txt) {
-                  sendTextToPane(focusedPane, focusedRuntime.engine.encodePastePayload(txt));
-                }
-              } catch {
-                // ignore permission error
-              }
-              focusTerminalInput(focusedPane);
-            }}
-            style={{
-              padding: "4px 10px",
-              borderRadius: 6,
-              border: "1px solid rgba(56, 189, 248, 0.35)",
-              background: "rgba(56, 189, 248, 0.14)",
-              color: "#bae6fd",
-              fontSize: 11.5,
-              flexShrink: 0,
-              cursor: "pointer",
-            }}
-          >
-            {t("terminal.pasteBtn")}
-          </button>
+            <button
+              type="button"
+              onClick={() => setClosePromptSession(null)}
+              style={{
+                padding: "8px 12px",
+                borderRadius: 8,
+                border: "1px solid rgba(148, 163, 184, 0.22)",
+                background: "transparent",
+                color: "#cbd5e1",
+                fontSize: 12.5,
+                cursor: "pointer",
+              }}
+            >
+              {t("terminal.closeCancelBtn")}
+            </button>
+          </div>
         </div>
-      </div>
+      ) : null}
     </div>
   );
 }

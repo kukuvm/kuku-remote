@@ -172,6 +172,8 @@ export interface DesktopTargetCapabilities {
   monitor_count: number;
   supports_session_lock: boolean;
   supports_uac_elevation: boolean;
+  is_virtual?: boolean;
+  supports_virtual_display?: boolean;
 }
 
 export interface TerminalTargetCapabilities {
@@ -182,6 +184,32 @@ export interface TerminalTargetCapabilities {
   supports_exec_command: boolean;
   supports_loopback_tunnel: boolean;
   filesystem_scope: string;
+  mux_available?: boolean;
+  mux_version?: string | null;
+  supports_local_co_view?: boolean;
+}
+
+export interface TerminalEnvironmentView {
+  target_id: string;
+  ready: boolean;
+  mux_backend: string;
+  mux_version?: string | null;
+  available_shells: string[];
+  default_shell: string;
+  user_logged_in: boolean;
+  screen_locked: boolean;
+  access_verified: boolean;
+  supports_local_co_view: boolean;
+  os_platform: string;
+  hint?: string | null;
+}
+
+export interface TerminalAccessVerifyView {
+  target_id: string;
+  verified: boolean;
+  attempts_used: number;
+  max_attempts: number;
+  message: string;
 }
 
 export interface McpTargetCapabilities {

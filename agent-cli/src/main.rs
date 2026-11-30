@@ -30,13 +30,15 @@ use kuku_proto::{
     derive_peer_code, percent_encode, private_node_scope_id,
 };
 use kuku_remote::{
-    CloudClient, HostIdentityKeypair, PersistedCloudSession, PrivateNodeAnnounceMeta,
-    PtySessionManager, RemoteHostBackend, StandbySelfHostedConfig, base64_decode, base64_encode,
-    collect_host_system_telemetry, detect_local_lan_ips, load_cloud_session,
-    load_standby_self_hosted, now_epoch_ms, rotate_host_reconnect_secret_epoch,
-    save_cloud_session, save_standby_self_hosted, spawn_cloud_mesh_agent,
-    spawn_krp_host_server, spawn_lan_discovery_responder, spawn_private_node_standby_worker,
-    verify_exact_pin_channel_binding, zeroize_bytes, zeroize_string,
+    CloudClient, HostIdentityKeypair, KrpRemoteClient, PersistedCloudSession,
+    PrivateNodeAnnounceMeta, PtySessionManager, RemoteHostBackend, StandbySelfHostedConfig,
+    base64_decode, base64_encode, cli_local_mux_has, cli_local_mux_kill, cli_local_mux_list,
+    cli_local_mux_new_or_attach, cli_local_mux_rename, collect_host_system_telemetry,
+    detect_local_lan_ips, load_cloud_session, load_standby_self_hosted, now_epoch_ms,
+    rotate_host_reconnect_secret_epoch, save_cloud_session, save_standby_self_hosted,
+    spawn_cloud_mesh_agent, spawn_krp_host_server, spawn_lan_discovery_responder,
+    spawn_private_node_standby_worker, verify_exact_pin_channel_binding, zeroize_bytes,
+    zeroize_string,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -355,12 +357,13 @@ impl HeadlessServerBackend {
         let staging_dir = data_dir.join("staging");
         let _ = fs::create_dir_all(&staging_dir);
         let host_key = HostIdentityKeypair::load_or_generate(&data_dir)?;
+        let mux_dir = data_dir.join("kuku-mux");
         Ok(Self {
             data_dir,
             staging_dir,
             cfg: RwLock::new(cfg),
             host_key,
-            pty_mgr: PtySessionManager::new(),
+            pty_mgr: PtySessionManager::with_mux_dir(mux_dir),
             kick_epoch: AtomicU64::new(0),
             active_sessions: Mutex::new(Vec::new()),
         })
@@ -845,6 +848,8 @@ fn print_usage() {
            kuku-remote-agent private-relay [--data-dir <dir>] --ws-url <ws://host:port> [--key <access_key>]\n\
            kuku-remote-agent status [--data-dir <dir>] [--json]\n\
            kuku-remote-agent audit [--data-dir <dir>] [--tail <lines>]\n\
+           kuku-remote-agent lterm <list|new|attach|has|kill|rename> [args] [--json]\n\
+           kuku-remote-agent term -d <host:port> [--pin <code>] <list|new|has|kill|rename|exec> [args] [--json]\n\
            kuku-remote-agent kick-all [--data-dir <dir>]\n\
            kuku-remote-agent systemd-install [--data-dir <dir>] [--write <unit_path>]\n",
         kuku_proto::KUKU_APP_DISPLAY_VERSION
@@ -1199,11 +1204,303 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
             Ok(())
         }
         "daemon" => run_daemon(rest, data_dir).await,
+        "lterm" => run_lterm_cli(rest, data_dir),
+        "term" => run_remote_term_cli(rest, data_dir).await,
         _ => {
             print_usage();
             Ok(())
         }
     }
+}
+
+fn run_lterm_cli(rest: &[String], data_dir: &Path) -> Result<(), String> {
+    if std::env::var("KUKU_IN_MUX").ok().as_deref() == Some("1") {
+        return Err(
+            "Local terminal operations are not allowed inside an active KuKu mux session"
+                .to_owned(),
+        );
+    }
+    let mux_dir = data_dir.join("kuku-mux");
+    let json_mode = rest.iter().any(|a| a == "--json");
+    let action = rest
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .unwrap_or("list");
+    let pos_args: Vec<&str> = rest
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .map(String::as_str)
+        .skip(1)
+        .collect();
+
+    match action {
+        "list" | "ls" => {
+            let sessions = cli_local_mux_list(&mux_dir)?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&sessions).unwrap_or_else(|_| "[]".into())
+                );
+            } else if sessions.is_empty() {
+                println!("No active local kuku-mux sessions.");
+            } else {
+                for s in sessions {
+                    println!(
+                        "{}\t{}\t{}x{}\t{}",
+                        s.term_id,
+                        s.custom_title.as_deref().unwrap_or(&s.shell),
+                        s.cols,
+                        s.rows,
+                        s.cwd
+                    );
+                }
+            }
+            Ok(())
+        }
+        "has" => {
+            let sid = pos_args
+                .first()
+                .copied()
+                .ok_or_else(|| "usage: lterm has <session_id>".to_owned())?;
+            let exists = cli_local_mux_has(&mux_dir, sid);
+            if json_mode {
+                println!("{}", serde_json::json!({ "term_id": sid, "exists": exists }));
+            } else {
+                println!("{exists}");
+            }
+            if exists {
+                Ok(())
+            } else {
+                Err(format!("session '{sid}' not found"))
+            }
+        }
+        "new" => {
+            let detached = rest.iter().any(|a| a == "-d" || a == "--detached");
+            let title = pos_args.first().copied();
+            let sid = cli_local_mux_new_or_attach(&mux_dir, None, title, detached)?;
+            if json_mode {
+                println!("{}", serde_json::json!({ "term_id": sid, "status": "created" }));
+            } else {
+                println!("{sid}");
+            }
+            Ok(())
+        }
+        "attach" => {
+            let sid = pos_args
+                .first()
+                .copied()
+                .ok_or_else(|| "usage: lterm attach <session_id>".to_owned())?;
+            let _ = cli_local_mux_new_or_attach(&mux_dir, Some(sid), None, false)?;
+            Ok(())
+        }
+        "kill" => {
+            let sid = pos_args
+                .first()
+                .copied()
+                .ok_or_else(|| "usage: lterm kill <session_id>".to_owned())?;
+            cli_local_mux_kill(&mux_dir, sid)?;
+            if json_mode {
+                println!("{}", serde_json::json!({ "term_id": sid, "killed": true }));
+            } else {
+                println!("killed {sid}");
+            }
+            Ok(())
+        }
+        "rename" => {
+            let sid = pos_args
+                .first()
+                .copied()
+                .ok_or_else(|| "usage: lterm rename <session_id> <title>".to_owned())?;
+            let title = pos_args
+                .get(1)
+                .copied()
+                .ok_or_else(|| "usage: lterm rename <session_id> <title>".to_owned())?;
+            cli_local_mux_rename(&mux_dir, sid, title)?;
+            if json_mode {
+                println!("{}", serde_json::json!({ "term_id": sid, "title": title }));
+            } else {
+                println!("renamed {sid} -> {title}");
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown lterm action '{other}'")),
+    }
+}
+
+async fn run_remote_term_cli(rest: &[String], data_dir: &Path) -> Result<(), String> {
+    let mut dest_addr = String::new();
+    let mut pin: Option<String> = None;
+    let mut target_id = "server-host".to_owned();
+    let mut json_mode = false;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-d" | "--device" if i + 1 < rest.len() => {
+                dest_addr = rest[i + 1].trim().to_owned();
+                i += 2;
+            }
+            "--pin" if i + 1 < rest.len() => {
+                pin = Some(rest[i + 1].trim().to_owned());
+                i += 2;
+            }
+            "--target" if i + 1 < rest.len() => {
+                target_id = rest[i + 1].trim().to_owned();
+                i += 2;
+            }
+            "--data-dir" if i + 1 < rest.len() => {
+                i += 2;
+            }
+            "--json" => {
+                json_mode = true;
+                i += 1;
+            }
+            arg => {
+                positional.push(arg.to_owned());
+                i += 1;
+            }
+        }
+    }
+    if dest_addr.is_empty() {
+        return Err("usage: kuku-remote-agent term -d <host:port> <list|new|has|kill|rename|exec>".into());
+    }
+    let action = positional.first().map(String::as_str).unwrap_or("list");
+    let uid = load_cloud_session(data_dir).map(|c| c.lease.user_id);
+    let cli = KrpRemoteClient::connect_with_account(
+        &dest_addr,
+        "kuku-remote-agent-cli",
+        std::env::consts::OS,
+        pin,
+        None,
+        uid,
+    )
+    .await?;
+
+    let resolved_tid = cli
+        .cached_targets()
+        .first()
+        .map(|t| t.id.clone())
+        .unwrap_or(target_id);
+
+    let out = match action {
+        "list" | "ls" => {
+            let list = cli.list_terminals(&resolved_tid).await?;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
+                );
+            } else {
+                for s in list {
+                    println!(
+                        "{}\t{}\t{}\t{}x{}\t{}",
+                        s.term_id,
+                        s.state,
+                        s.custom_title.as_deref().unwrap_or(&s.shell),
+                        s.cols,
+                        s.rows,
+                        s.cwd
+                    );
+                }
+            }
+            Ok(())
+        }
+        "has" => {
+            let sid = positional
+                .get(1)
+                .ok_or_else(|| "usage: term -d <host:port> has <term_id>".to_owned())?;
+            let list = cli.list_terminals(&resolved_tid).await?;
+            let exists = list.iter().any(|s| &s.term_id == sid && s.state != "exited");
+            if json_mode {
+                println!("{}", serde_json::json!({ "term_id": sid, "exists": exists }));
+            } else {
+                println!("{exists}");
+            }
+            if exists {
+                Ok(())
+            } else {
+                Err(format!("remote session '{sid}' not found"))
+            }
+        }
+        "new" => {
+            let title = positional.get(1).cloned();
+            let (summary, _, _, _) = cli
+                .open_terminal(&resolved_tid, title, None, 120, 36, None, true, false)
+                .await?;
+            let _ = cli.detach_terminal(&resolved_tid, &summary.term_id).await;
+            if json_mode {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&summary).unwrap_or_default()
+                );
+            } else {
+                println!("{}", summary.term_id);
+            }
+            Ok(())
+        }
+        "kill" => {
+            let sid = positional
+                .get(1)
+                .ok_or_else(|| "usage: term -d <host:port> kill <term_id>".to_owned())?;
+            let _ = cli.close_terminal(&resolved_tid, sid, true).await?;
+            if json_mode {
+                println!("{}", serde_json::json!({ "term_id": sid, "killed": true }));
+            } else {
+                println!("killed {sid}");
+            }
+            Ok(())
+        }
+        "rename" => {
+            let sid = positional
+                .get(1)
+                .ok_or_else(|| "usage: term -d <host:port> rename <term_id> <title>".to_owned())?;
+            let title = positional
+                .get(2)
+                .cloned()
+                .ok_or_else(|| "usage: term -d <host:port> rename <term_id> <title>".to_owned())?;
+            let _ = cli.rename_terminal(&resolved_tid, sid, Some(title.clone())).await?;
+            if json_mode {
+                println!("{}", serde_json::json!({ "term_id": sid, "title": title }));
+            } else {
+                println!("renamed {sid} -> {title}");
+            }
+            Ok(())
+        }
+        "exec" => {
+            let cmd = positional[1..].join(" ");
+            if cmd.trim().is_empty() {
+                return Err("usage: term -d <host:port> exec <command>".into());
+            }
+            let res = cli
+                .exec_command(
+                    &resolved_tid,
+                    &cmd,
+                    None,
+                    None,
+                    std::collections::HashMap::new(),
+                    Some(30_000),
+                    None,
+                    false,
+                )
+                .await?;
+            if json_mode {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
+            } else {
+                if !res.stdout.is_empty() {
+                    print!("{}", res.stdout);
+                }
+                if !res.stderr.is_empty() {
+                    eprint!("{}", res.stderr);
+                }
+            }
+            Ok(())
+        }
+        other => Err(format!("unknown term action '{other}'")),
+    };
+    cli.disconnect();
+    out
 }
 
 async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {

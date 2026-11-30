@@ -19,6 +19,8 @@ if [[ ! -d "$APP_PATH" ]]; then
   exit 1
 fi
 
+bash "$REPO_ROOT/scripts/bundle-macos-kuku-mux.sh" "$APP_PATH"
+
 echo "==> Signing KuKu Remote.app with Identifier=com.kukuvm.remote (identity: $SIGN_IDENTITY)..."
 find "$APP_PATH" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
 codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.kukuvm.remote" "$APP_PATH"

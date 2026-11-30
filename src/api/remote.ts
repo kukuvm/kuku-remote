@@ -605,6 +605,68 @@ export const remoteApi = {
     });
   },
 
+  checkRemoteTerminalEnvironment(
+    hostId: string,
+    targetId: string
+  ): Promise<import("../types/remote").TerminalEnvironmentView> {
+    return invoke<import("../types/remote").TerminalEnvironmentView>(
+      "check_remote_terminal_environment",
+      { hostId, targetId }
+    );
+  },
+
+  verifyRemoteTerminalAccess(
+    hostId: string,
+    targetId: string,
+    credential: string,
+    unlockDesktop = false
+  ): Promise<import("../types/remote").TerminalAccessVerifyView> {
+    return invoke<import("../types/remote").TerminalAccessVerifyView>(
+      "verify_remote_terminal_access",
+      { hostId, targetId, credential, unlockDesktop }
+    );
+  },
+
+  openRemoteLocalTerminalCoView(
+    hostId: string,
+    targetId: string,
+    termId: string
+  ): Promise<string> {
+    return invoke<string>("open_remote_local_terminal_co_view", {
+      hostId,
+      targetId,
+      termId,
+    });
+  },
+
+  createRemoteVirtualDisplay(
+    hostId: string,
+    width: number,
+    height: number,
+    refreshRate = 60,
+    hiDpi = false,
+    name?: string | null
+  ): Promise<RemoteTargetSummary[]> {
+    return invoke<RemoteTargetSummary[]>("create_remote_virtual_display", {
+      hostId,
+      width,
+      height,
+      refreshRate,
+      hiDpi,
+      name: name ?? null,
+    });
+  },
+
+  removeRemoteVirtualDisplay(
+    hostId: string,
+    targetId: string
+  ): Promise<RemoteTargetSummary[]> {
+    return invoke<RemoteTargetSummary[]>("remove_remote_virtual_display", {
+      hostId,
+      targetId,
+    });
+  },
+
   setAgentTerminalAndMcpOptions(opts: {
     allowRemoteTerminal?: boolean;
     mcpAllowed?: boolean;

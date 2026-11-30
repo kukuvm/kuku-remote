@@ -2153,9 +2153,8 @@ export default function App() {
   const activeHostConnected = activeHost?.connected ?? false;
   const activeTargetId = activeTarget?.id ?? null;
   const activeTargetStatus = activeTarget?.status ?? null;
-  const activeTargetRefresh = activeTarget?.refresh_rate ?? 144;
-  const targetStreamFps =
-    userStreamFps ?? Math.min(144, Math.max(15, activeTargetRefresh || 60));
+  const activeTargetRefresh = activeTarget?.refresh_rate ?? 60;
+  const targetStreamFps = userStreamFps ?? 60;
   const streamShouldRun =
     windowView.kind === "vm" ||
     Boolean(standaloneReq) ||
@@ -2544,7 +2543,7 @@ export default function App() {
         } else {
           h264RuntimeFailedRef.current = true;
           void remoteApi
-            .subscribeRemoteStream(activeHostId, activeTargetId, activeTargetRefresh || 144, false)
+            .subscribeRemoteStream(activeHostId, activeTargetId, targetStreamFps, false)
             .catch(() => {});
         }
         return;
@@ -4398,6 +4397,8 @@ export default function App() {
         setSelectedHostId(host.host_id);
         setSelectedTargetId(target.id);
       }}
+      onRefreshHosts={refreshHosts}
+      onShowToast={showToast}
       onRemoveFromWall={(hostId, targetId) => removeWallTarget(hostId, targetId)}
       onStartTarget={(hostId, targetId) => {
         const foundHost = hosts.find((h) => h.host_id === hostId);

@@ -29,6 +29,7 @@ pub struct DesktopMonitorInfo {
     pub origin_y: i32,
     pub refresh_rate: u32,
     pub is_primary: bool,
+    pub is_virtual: bool,
     pub native_id: u64,
 }
 
@@ -428,6 +429,20 @@ mod platform {
         fn kuku_macos_current_cursor_shape() -> u8;
         fn kuku_macos_trigger_dock_action(kind: i32) -> i32;
         fn kuku_macos_set_privacy_blackout(enabled: i32);
+        fn kuku_macos_is_virtual_display(display_id: u32) -> i32;
+        fn kuku_macos_create_virtual_display(
+            width: u32,
+            height: u32,
+            refresh_rate: u32,
+            hi_dpi: i32,
+            custom_name: *const i8,
+            out_display_id: *mut u32,
+        ) -> i32;
+        fn kuku_macos_remove_virtual_display(display_id: u32) -> i32;
+        fn kuku_macos_query_session_lock_state(
+            out_logged_in: *mut i32,
+            out_screen_locked: *mut i32,
+        ) -> i32;
 
         // From CoreGraphics & CoreFoundation
         fn CGGetActiveDisplayList(
@@ -502,6 +517,7 @@ mod platform {
                 origin_y: 0,
                 refresh_rate: 60,
                 is_primary: true,
+                is_virtual: false,
                 native_id: unsafe { CGMainDisplayID() } as u64,
             }];
         }
@@ -524,10 +540,13 @@ mod platform {
                 }
             };
             let is_primary = did == main_id;
+            let is_virtual = unsafe { kuku_macos_is_virtual_display(did) != 0 };
             out.push(DesktopMonitorInfo {
                 id: format!("display-{idx}"),
-                name: if is_primary {
-                    format!("Display {} (主屏)", idx + 1)
+                name: if is_virtual {
+                    format!("Display {} (Virtual)", idx + 1)
+                } else if is_primary {
+                    format!("Display {} (Primary)", idx + 1)
                 } else {
                     format!("Display {}", idx + 1)
                 },
@@ -537,10 +556,81 @@ mod platform {
                 origin_y: bounds.origin.y.round() as i32,
                 refresh_rate: hz,
                 is_primary,
+                is_virtual,
                 native_id: did as u64,
             });
         }
         out
+    }
+
+    pub fn create_virtual_display(
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        hi_dpi: bool,
+        name: Option<&str>,
+    ) -> Result<String, String> {
+        let cname = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| std::ffi::CString::new(s).ok());
+        let name_ptr = cname.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+        let mut out_did = 0u32;
+        let rc = unsafe {
+            kuku_macos_create_virtual_display(
+                width.clamp(800, 3840),
+                height.clamp(600, 2160),
+                refresh_rate.clamp(30, 144),
+                if hi_dpi { 1 } else { 0 },
+                name_ptr,
+                &mut out_did,
+            )
+        };
+        match rc {
+            0 if out_did != 0 => {
+                let mons = list_monitors();
+                let found_id = mons
+                    .iter()
+                    .find(|m| m.native_id == u64::from(out_did))
+                    .map(|m| m.id.clone())
+                    .unwrap_or_else(|| format!("display-{}", mons.len().saturating_sub(1)));
+                Ok(found_id)
+            }
+            -1 => Err("VIRTUAL_DISPLAY_OS_UNSUPPORTED: CGVirtualDisplay is unavailable on this macOS version".into()),
+            -2 => Err("VIRTUAL_DISPLAY_LIMIT_REACHED: maximum of 4 virtual displays reached".into()),
+            _ => Err("VIRTUAL_DISPLAY_CREATE_FAILED: failed to create macOS virtual display".into()),
+        }
+    }
+
+    pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
+        if target_id.trim().eq_ignore_ascii_case("all") || target_id.trim().is_empty() {
+            let _ = unsafe { kuku_macos_remove_virtual_display(0) };
+            return Ok(());
+        }
+        let mons = list_monitors();
+        let target = mons
+            .iter()
+            .find(|m| m.id == target_id)
+            .or_else(|| mons.iter().rev().find(|m| m.is_virtual))
+            .ok_or_else(|| "VIRTUAL_DISPLAY_NOT_FOUND: no virtual display found".to_owned())?;
+        if !target.is_virtual {
+            return Err("VIRTUAL_DISPLAY_PHYSICAL_PROTECTED: physical displays cannot be removed".into());
+        }
+        let rc = unsafe { kuku_macos_remove_virtual_display(target.native_id as u32) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err("VIRTUAL_DISPLAY_REMOVE_FAILED: failed to remove virtual display".into())
+        }
+    }
+
+    pub fn query_session_lock_state() -> (bool, bool) {
+        let mut logged_in = 1i32;
+        let mut locked = 0i32;
+        unsafe {
+            let _ = kuku_macos_query_session_lock_state(&mut logged_in, &mut locked);
+        }
+        (logged_in != 0, locked != 0)
     }
 
     struct MacSavedDisplayMode {
@@ -713,6 +803,7 @@ mod platform {
     }
 
     pub fn restore_all_display_resolutions() {
+        let _ = unsafe { kuku_macos_remove_virtual_display(0) };
         let Some(lock) = MAC_SAVED_MODES.get() else {
             return;
         };
@@ -2150,10 +2241,22 @@ mod platform {
             }
             let idx = list.len();
             let is_primary = (info.dw_flags & 1) != 0;
+            let end_dev = info
+                .sz_device
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.sz_device.len());
+            let dev_str = String::from_utf16_lossy(&info.sz_device[..end_dev]);
+            let is_virtual = WIN_ATTACHED_VIRTUAL_OUTPUTS
+                .get()
+                .and_then(|lk| lk.lock().ok())
+                .is_some_and(|set| set.contains(&dev_str));
             list.push(DesktopMonitorInfo {
                 id: format!("display-{idx}"),
-                name: if is_primary {
-                    format!("Display {} (主屏)", idx + 1)
+                name: if is_virtual {
+                    format!("Display {} (Virtual)", idx + 1)
+                } else if is_primary {
+                    format!("Display {} (Primary)", idx + 1)
                 } else {
                     format!("Display {}", idx + 1)
                 },
@@ -2163,6 +2266,7 @@ mod platform {
                 origin_y: oy,
                 refresh_rate: hz,
                 is_primary,
+                is_virtual,
                 native_id: hmonitor as usize as u64,
             });
         }
@@ -2194,13 +2298,14 @@ mod platform {
         if list.is_empty() {
             list.push(DesktopMonitorInfo {
                 id: "display-0".into(),
-                name: "Display 1 (主屏)".into(),
+                name: "Display 1 (Primary)".into(),
                 width: 1920,
                 height: 1080,
                 origin_x: 0,
                 origin_y: 0,
                 refresh_rate: 60,
                 is_primary: true,
+                is_virtual: false,
                 native_id: 0,
             });
         }
@@ -2225,6 +2330,203 @@ mod platform {
     static WIN_SAVED_MODES: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<String, WinSavedDisplayMode>>,
     > = std::sync::OnceLock::new();
+    static WIN_ATTACHED_VIRTUAL_OUTPUTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashSet<String>>,
+    > = std::sync::OnceLock::new();
+
+    pub fn create_virtual_display(
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        _hi_dpi: bool,
+        _name: Option<&str>,
+    ) -> Result<String, String> {
+        use windows::Win32::Graphics::Gdi::{
+            DEVMODEW, DEVMODE_FIELD_FLAGS, DISPLAY_DEVICEW, EnumDisplayDevicesW,
+        };
+        const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x0000_0001;
+        const DISPLAY_DEVICE_MIRRORING_DRIVER: u32 = 0x0000_0008;
+        const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
+        const CDS_NORESET: u32 = 0x1000_0000;
+        const DM_POSITION: u32 = 0x0000_0020;
+        const DM_PELSWIDTH: u32 = 0x0008_0000;
+        const DM_PELSHEIGHT: u32 = 0x0010_0000;
+        const DM_BITSPERPEL: u32 = 0x0004_0000;
+        const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
+
+        // If USBMMIDD / VirtualDisplayDriver CLI is installed, request 1 extra IDD head first
+        for helper in [
+            r"C:\usbmmidd_v2\deviceinstaller64.exe",
+            r"C:\Program Files\VirtualDisplayDriver\deviceinstaller64.exe",
+        ] {
+            if std::path::Path::new(helper).is_file() {
+                let _ = std::process::Command::new(helper)
+                    .args(["enableidd", "1"])
+                    .output();
+                break;
+            }
+        }
+
+        let target_w = width.clamp(800, 3840);
+        let target_h = height.clamp(600, 2160);
+        let target_hz = refresh_rate.clamp(30, 144);
+        let right_edge = unsafe {
+            (GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN)).max(1920)
+        };
+
+        unsafe {
+            for dev_idx in 0..32u32 {
+                let mut dd = DISPLAY_DEVICEW::default();
+                dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+                if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() {
+                    break;
+                }
+                if (dd.StateFlags.0 & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0
+                    || (dd.StateFlags.0 & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) != 0
+                {
+                    continue;
+                }
+                let end = dd
+                    .DeviceName
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(dd.DeviceName.len());
+                let dev_name = String::from_utf16_lossy(&dd.DeviceName[..end]);
+                if dev_name.is_empty() {
+                    continue;
+                }
+
+                let mut dm = DEVMODEW::default();
+                dm.dmSize = size_of::<DEVMODEW>() as u16;
+                dm.dmBitsPerPel = 32;
+                dm.dmPelsWidth = target_w;
+                dm.dmPelsHeight = target_h;
+                dm.dmDisplayFrequency = target_hz;
+                dm.Anonymous1.Anonymous2.dmPosition.x = right_edge;
+                dm.Anonymous1.Anonymous2.dmPosition.y = 0;
+                dm.dmFields = DEVMODE_FIELD_FLAGS(
+                    DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY,
+                );
+
+                let staged = ChangeDisplaySettingsExW(
+                    dd.DeviceName.as_ptr(),
+                    &dm,
+                    ptr::null_mut(),
+                    CDS_UPDATEREGISTRY | CDS_NORESET,
+                    ptr::null_mut(),
+                );
+                if staged == 0 {
+                    let applied = ChangeDisplaySettingsExW(
+                        ptr::null(),
+                        ptr::null(),
+                        ptr::null_mut(),
+                        0,
+                        ptr::null_mut(),
+                    );
+                    if applied == 0 {
+                        let set = WIN_ATTACHED_VIRTUAL_OUTPUTS
+                            .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+                        if let Ok(mut g) = set.lock() {
+                            g.insert(dev_name);
+                        }
+                        reset_win_capture_caches();
+                        let mons = list_monitors();
+                        let new_id = mons
+                            .iter()
+                            .rev()
+                            .find(|m| m.is_virtual)
+                            .or_else(|| mons.last())
+                            .map(|m| m.id.clone())
+                            .unwrap_or_else(|| "display-1".into());
+                        return Ok(new_id);
+                    }
+                }
+            }
+        }
+        Err("VIRTUAL_DISPLAY_IDD_MISSING: no idle Windows virtual display output found (install Virtual-Display-Driver / IDD on the host)".into())
+    }
+
+    pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
+        const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
+        const CDS_NORESET: u32 = 0x1000_0000;
+        const DM_POSITION: u32 = 0x0000_0020;
+        const DM_PELSWIDTH: u32 = 0x0008_0000;
+        const DM_PELSHEIGHT: u32 = 0x0010_0000;
+
+        let to_detach: Vec<String> = if target_id.trim().eq_ignore_ascii_case("all")
+            || target_id.trim().is_empty()
+        {
+            WIN_ATTACHED_VIRTUAL_OUTPUTS
+                .get()
+                .and_then(|lk| lk.lock().ok())
+                .map(|mut g| g.drain().collect())
+                .unwrap_or_default()
+        } else {
+            let mons = list_monitors();
+            let mon = mons
+                .iter()
+                .find(|m| m.id == target_id && m.is_virtual)
+                .or_else(|| mons.iter().rev().find(|m| m.is_virtual))
+                .ok_or_else(|| "VIRTUAL_DISPLAY_NOT_FOUND: no virtual display found".to_owned())?;
+            let (_, dev_key) = resolve_win_monitor_device(mon)
+                .ok_or_else(|| "VIRTUAL_DISPLAY_REMOVE_FAILED: unable to resolve virtual display device".to_owned())?;
+            if let Some(lk) = WIN_ATTACHED_VIRTUAL_OUTPUTS.get() {
+                if let Ok(mut g) = lk.lock() {
+                    g.remove(&dev_key);
+                }
+            }
+            vec![dev_key]
+        };
+
+        if to_detach.is_empty() {
+            return Ok(());
+        }
+        unsafe {
+            for dev in &to_detach {
+                let dev_w = wide_z(dev);
+                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
+                dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+                dm.dmPelsWidth = 0;
+                dm.dmPelsHeight = 0;
+                dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
+                    DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT,
+                );
+                let _ = ChangeDisplaySettingsExW(
+                    dev_w.as_ptr(),
+                    &dm,
+                    ptr::null_mut(),
+                    CDS_UPDATEREGISTRY | CDS_NORESET,
+                    ptr::null_mut(),
+                );
+            }
+            let _ = ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null_mut());
+        }
+        for helper in [
+            r"C:\usbmmidd_v2\deviceinstaller64.exe",
+            r"C:\Program Files\VirtualDisplayDriver\deviceinstaller64.exe",
+        ] {
+            if std::path::Path::new(helper).is_file() {
+                let _ = std::process::Command::new(helper)
+                    .args(["enableidd", "0"])
+                    .output();
+                break;
+            }
+        }
+        reset_win_capture_caches();
+        Ok(())
+    }
+
+    pub fn query_session_lock_state() -> (bool, bool) {
+        const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
+        unsafe {
+            let h_desk = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP);
+            if h_desk.is_null() {
+                return (true, true);
+            }
+            let _ = CloseDesktop(h_desk);
+        }
+        (true, false)
+    }
 
     fn reset_win_capture_caches() {
         if let Some(mc) = WIN_MONITOR_CACHE.get() {
@@ -2492,6 +2794,7 @@ mod platform {
     }
 
     pub fn restore_all_display_resolutions() {
+        let _ = remove_virtual_display("all");
         const CDS_FULLSCREEN: u32 = 0x0000_0004;
         const DM_PELSWIDTH: u32 = 0x0008_0000;
         const DM_PELSHEIGHT: u32 = 0x0010_0000;
@@ -3918,7 +4221,119 @@ mod platform {
         Err("当前系统暂不支持远程切换物理屏幕分辨率".into())
     }
 
-    pub fn restore_all_display_resolutions() {}
+    pub fn restore_all_display_resolutions() {
+        let _ = remove_virtual_display("all");
+    }
+
+    static LINUX_VIRTUAL_OUTPUTS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
+        std::sync::OnceLock::new();
+
+    pub fn create_virtual_display(
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        _hi_dpi: bool,
+        _name: Option<&str>,
+    ) -> Result<String, String> {
+        let w = width.clamp(800, 3840);
+        let h = height.clamp(600, 2160);
+        let hz = refresh_rate.clamp(30, 144);
+        let Ok(out) = std::process::Command::new("xrandr").arg("--query").output() else {
+            return Err("VIRTUAL_DISPLAY_XRANDR_MISSING: xrandr is unavailable or host is headless".into());
+        };
+        if !out.status.success() {
+            return Err("VIRTUAL_DISPLAY_X11_UNAVAILABLE: unable to query X11 display outputs".into());
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut primary_out: Option<String> = None;
+        let mut disconnected_virt: Option<String> = None;
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains(" connected") && primary_out.is_none() {
+                primary_out = trimmed.split_whitespace().next().map(str::to_owned);
+            } else if trimmed.contains(" disconnected") {
+                if let Some(name) = trimmed.split_whitespace().next() {
+                    let up = name.to_ascii_uppercase();
+                    if up.starts_with("VIRTUAL") || up.starts_with("DUMMY") || up.starts_with("HEADLESS") {
+                        disconnected_virt = Some(name.to_owned());
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(vout) = disconnected_virt else {
+            return Err("VIRTUAL_DISPLAY_NO_FREE_OUTPUT: no disconnected VIRTUAL output exposed by X11 driver".into());
+        };
+        let mode_name = format!("KuKu_{w}x{h}_{hz}");
+        if let Ok(cvt) = std::process::Command::new("cvt")
+            .args([w.to_string(), h.to_string(), hz.to_string()])
+            .output()
+        {
+            let cvt_txt = String::from_utf8_lossy(&cvt.stdout);
+            if let Some(modeline) = cvt_txt.lines().find(|l| l.trim_start().starts_with("Modeline")) {
+                let parts: Vec<&str> = modeline.split_whitespace().skip(2).collect();
+                if !parts.is_empty() {
+                    let mut newmode_args = vec!["--newmode", &mode_name];
+                    newmode_args.extend(parts);
+                    let _ = std::process::Command::new("xrandr").args(&newmode_args).status();
+                }
+            }
+        }
+        let _ = std::process::Command::new("xrandr")
+            .args(["--addmode", &vout, &mode_name])
+            .status();
+        let mut enable_args = vec!["--output".to_owned(), vout.clone(), "--mode".to_owned(), mode_name];
+        if let Some(p) = primary_out {
+            enable_args.push("--right-of".into());
+            enable_args.push(p);
+        }
+        let ok = std::process::Command::new("xrandr")
+            .args(&enable_args)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return Err(format!("VIRTUAL_DISPLAY_ENABLE_FAILED: failed to enable virtual output {vout}"));
+        }
+        let store = LINUX_VIRTUAL_OUTPUTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
+        let idx = if let Ok(mut g) = store.lock() {
+            if !g.contains(&vout) {
+                g.push(vout);
+            }
+            g.len()
+        } else {
+            1
+        };
+        Ok(format!("display-{idx}"))
+    }
+
+    pub fn remove_virtual_display(_target_id: &str) -> Result<(), String> {
+        let outputs = LINUX_VIRTUAL_OUTPUTS
+            .get()
+            .and_then(|lk| lk.lock().ok())
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for name in outputs {
+            let _ = std::process::Command::new("xrandr")
+                .args(["--output", &name, "--off"])
+                .status();
+        }
+        Ok(())
+    }
+
+    pub fn query_session_lock_state() -> (bool, bool) {
+        if let Ok(out) = std::process::Command::new("loginctl")
+            .args(["show-session", "auto", "-p", "LockedHint", "--value"])
+            .output()
+        {
+            if out.status.success() {
+                let locked = String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case("yes");
+                return (true, locked);
+            }
+        }
+        (true, false)
+    }
 
     static LINUX_DIMMED_OUTPUTS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
         std::sync::OnceLock::new();
@@ -3985,9 +4400,10 @@ mod platform {
 }
 
 pub use platform::{
-    current_cursor_shape, dispatch_input, ensure_capture_started, get_clipboard,
-    init_process_dpi_awareness, latest_capture_seq, latest_h264_seq, list_monitor_display_modes,
-    list_monitors, permission_status, release_single_instance_mutex, request_h264_keyframe,
+    create_virtual_display, current_cursor_shape, dispatch_input, ensure_capture_started,
+    get_clipboard, init_process_dpi_awareness, latest_capture_seq, latest_h264_seq,
+    list_monitor_display_modes, list_monitors, permission_status, query_session_lock_state,
+    release_single_instance_mutex, remove_virtual_display, request_h264_keyframe,
     request_permission, restore_all_display_resolutions, send_key_combo, set_capture_fps,
     set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode, set_max_height,
     set_monitor_display_resolution, set_privacy_blackout, stop_capture, sync_host_power_keepawake,
@@ -4013,6 +4429,7 @@ mod tests {
             origin_y: -200,
             refresh_rate: 120,
             is_primary: false,
+            is_virtual: false,
             native_id: 2,
         };
         let (x0, y0) = map_pointer_to_monitor(&mon, 0, 0);

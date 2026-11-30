@@ -117,6 +117,8 @@ interface RemoteStageViewProps {
   onTapVirtualHidKey?: (usage: number, modifiersOverride?: number) => void;
   onDirectText?: (text: string) => void;
   onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onRefreshHosts?: () => Promise<void> | void;
+  onShowToast?: (msg: string) => void;
   onRemoveFromWall: (hostId: string, targetId: string) => void;
   onStartTarget: (hostId: string, targetId: string) => void;
   onStopTarget?: (hostId: string, targetId: string) => void;
@@ -400,6 +402,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onPullClipboard,
     onBackToDevices,
     stageBackHandlerRef,
+    onRefreshHosts,
+    onShowToast,
   } = props;
 
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -622,6 +626,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           wallEntries={wallEntries}
           switchableTargets={switchableTargets}
           onSelectTarget={onSelectTarget}
+          onRefreshHosts={onRefreshHosts}
+          onShowToast={onShowToast}
           onCloseTab={(host, target) => {
             if (!singleWindowMode && wallEntries.length > 1) {
               const remaining = wallEntries.filter(
@@ -954,6 +960,46 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               >
                                 !
                               </span>
+                            </button>
+                          )}
+
+                          {activeHost.targets.length > 1 && (
+                            <button
+                              type="button"
+                              className="kr-kuku-hud-pill kr-kuku-floating-ctl"
+                              style={{
+                                whiteSpace: "nowrap",
+                                flexShrink: 0,
+                                gap: 5,
+                                borderColor: "rgba(56, 189, 248, 0.45)",
+                                background: "rgba(15, 23, 42, 0.84)",
+                              }}
+                              onClick={() => {
+                                const curIdx = activeHost.targets.findIndex(
+                                  (tg) => tg.id === activeTarget.id
+                                );
+                                const nextTg =
+                                  activeHost.targets[
+                                    (curIdx >= 0 ? curIdx + 1 : 0) % activeHost.targets.length
+                                  ];
+                                if (nextTg) {
+                                  onSelectTarget(activeHost, nextTg);
+                                }
+                              }}
+                            >
+                              <span style={{ color: "#38bdf8", fontWeight: 700 }}>
+                                {t("stage.quickMonitorPill", {
+                                  cur:
+                                    Math.max(
+                                      0,
+                                      activeHost.targets.findIndex(
+                                        (tg) => tg.id === activeTarget.id
+                                      )
+                                    ) + 1,
+                                  total: activeHost.targets.length,
+                                })}
+                              </span>
+                              <span style={{ opacity: 0.85 }}>⟳</span>
                             </button>
                           )}
 
@@ -1938,6 +1984,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     isMacTarget={isMacTarget}
                     switchableTargets={switchableTargets}
                     onSelectTarget={onSelectTarget}
+                    onRefreshHosts={onRefreshHosts}
+                    onShowToast={onShowToast}
                     streamStats={streamStats}
                     sessionTrafficBytes={sessionTrafficBytes}
                     liveRttMs={liveRttMs}
