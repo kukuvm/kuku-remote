@@ -1378,6 +1378,8 @@ async fn serve_krp_ws_stream(
     let mut last_telemetry_at = Instant::now();
     let mut udp_inbound_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
     let mut udp_loss_pli_window: (Instant, u8) = (Instant::now(), 0);
+    let mut last_loss_pli_dedup: Option<(Instant, u32)> = None;
+    let mut udp_demote_strikes: u8 = 0;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut auto_clipboard_enabled = false;
     let last_pushed_clipboard = Arc::new(Mutex::new(String::new()));
@@ -1656,18 +1658,33 @@ async fn serve_krp_ws_stream(
                         if let Ok(ack) = VideoFrameAck::decode(&bin) {
                             let now_ack = Instant::now();
                             if ack.requests_keyframe() && ack.has_udp_loss_hint() {
-                                if now_ack.saturating_duration_since(udp_loss_pli_window.0)
-                                    <= Duration::from_millis(3500)
-                                {
-                                    udp_loss_pli_window.1 = udp_loss_pli_window.1.saturating_add(1);
-                                } else {
-                                    udp_loss_pli_window = (now_ack, 1);
-                                }
-                                if udp_loss_pli_window.1 >= 2 {
-                                    udp_loss_pli_window.1 = 0;
-                                    let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
-                                        duration: Duration::from_secs(120),
-                                    });
+                                let is_dup = last_loss_pli_dedup.is_some_and(|(prev_at, prev_seq)| {
+                                    now_ack.saturating_duration_since(prev_at)
+                                        < Duration::from_millis(320)
+                                        || (ack.acked_seq > 0 && prev_seq == ack.acked_seq)
+                                });
+                                if !is_dup {
+                                    last_loss_pli_dedup = Some((now_ack, ack.acked_seq));
+                                    if now_ack.saturating_duration_since(udp_loss_pli_window.0)
+                                        <= Duration::from_millis(5000)
+                                    {
+                                        udp_loss_pli_window.1 =
+                                            udp_loss_pli_window.1.saturating_add(1);
+                                    } else {
+                                        udp_loss_pli_window = (now_ack, 1);
+                                    }
+                                    if udp_loss_pli_window.1 >= 4 {
+                                        udp_loss_pli_window.1 = 0;
+                                        udp_demote_strikes = udp_demote_strikes.saturating_add(1);
+                                        let cooldown = match udp_demote_strikes {
+                                            1 => Duration::from_secs(12),
+                                            2 => Duration::from_secs(35),
+                                            _ => Duration::from_secs(90),
+                                        };
+                                        let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
+                                            duration: cooldown,
+                                        });
+                                    }
                                 }
                             }
                             qos.on_ack(ack, now_ack);
@@ -1786,19 +1803,33 @@ async fn serve_krp_ws_stream(
                             if let Ok(ack) = VideoFrameAck::decode(&bin) {
                                 let now_ack = Instant::now();
                                 if ack.requests_keyframe() && ack.has_udp_loss_hint() {
-                                    if now_ack.saturating_duration_since(udp_loss_pli_window.0)
-                                        <= Duration::from_millis(3500)
-                                    {
-                                        udp_loss_pli_window.1 =
-                                            udp_loss_pli_window.1.saturating_add(1);
-                                    } else {
-                                        udp_loss_pli_window = (now_ack, 1);
-                                    }
-                                    if udp_loss_pli_window.1 >= 2 {
-                                        udp_loss_pli_window.1 = 0;
-                                        let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
-                                            duration: Duration::from_secs(120),
-                                        });
+                                    let is_dup = last_loss_pli_dedup.is_some_and(|(prev_at, prev_seq)| {
+                                        now_ack.saturating_duration_since(prev_at)
+                                            < Duration::from_millis(320)
+                                            || (ack.acked_seq > 0 && prev_seq == ack.acked_seq)
+                                    });
+                                    if !is_dup {
+                                        last_loss_pli_dedup = Some((now_ack, ack.acked_seq));
+                                        if now_ack.saturating_duration_since(udp_loss_pli_window.0)
+                                            <= Duration::from_millis(5000)
+                                        {
+                                            udp_loss_pli_window.1 =
+                                                udp_loss_pli_window.1.saturating_add(1);
+                                        } else {
+                                            udp_loss_pli_window = (now_ack, 1);
+                                        }
+                                        if udp_loss_pli_window.1 >= 4 {
+                                            udp_loss_pli_window.1 = 0;
+                                            udp_demote_strikes = udp_demote_strikes.saturating_add(1);
+                                            let cooldown = match udp_demote_strikes {
+                                                1 => Duration::from_secs(12),
+                                                2 => Duration::from_secs(35),
+                                                _ => Duration::from_secs(90),
+                                            };
+                                            let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
+                                                duration: cooldown,
+                                            });
+                                        }
                                     }
                                 }
                                 qos.on_ack(ack, now_ack);

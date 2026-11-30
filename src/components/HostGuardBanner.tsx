@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { remoteApi } from "../api/remote";
 import type { ActiveControllerSessionView, AgentHostStatusView } from "../types/remote";
 
@@ -113,22 +112,37 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
     window.addEventListener("storage", onStorage);
 
     const pull = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       syncTheme();
       void remoteApi.getAgentHostStatus().then(setStatus).catch(() => {});
     };
     pull();
     const poll = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       setNowMs(Date.now());
       pull();
     }, 900);
 
+    const onVis = () => {
+      if (!document.hidden) {
+        setNowMs(Date.now());
+        pull();
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+
     let unlisten: (() => void) | undefined;
-    void listen("agent-host-guard-updated", pull).then((fn) => {
+    void listen("agent-host-guard-updated", () => {
+      setNowMs(Date.now());
+      syncTheme();
+      void remoteApi.getAgentHostStatus().then(setStatus).catch(() => {});
+    }).then((fn) => {
       unlisten = fn;
     });
 
     return () => {
       window.removeEventListener("storage", onStorage);
+      document.removeEventListener("visibilitychange", onVis);
       window.clearInterval(poll);
       unlisten?.();
     };
@@ -142,7 +156,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
   const startDrag = (e: React.PointerEvent) => {
     const el = e.target as HTMLElement | null;
     if (el?.closest("button")) return;
-    void getCurrentWindow().startDragging().catch(() => {});
+    void remoteApi.startWindowDragging().catch(() => {});
   };
 
   const isDark = uiTheme === "dark";

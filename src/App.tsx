@@ -116,8 +116,12 @@ const CURSOR_KIND_CSS_MAP: readonly string[] = [
 ];
 
 function cursorShapeByteToCss(shape: number, visible: boolean): string {
-  if (!visible) return "none";
-  return CURSOR_KIND_CSS_MAP[shape] ?? "default";
+  // Never return `"none"` here: desktop capture deliberately omits the host OS cursor (`showsCursor = NO`),
+  // so Windows "Hide pointer while typing" (`SPI_GETMOUSEVANISH`) or macOS `setHiddenUntilMouseMoves`
+  // would otherwise erase the ONLY cursor visible to the controller!
+  if (!visible || shape === 12) return "default";
+  const mapped = CURSOR_KIND_CSS_MAP[shape];
+  return mapped && mapped !== "none" ? mapped : "default";
 }
 
 function parseQueryWindowView(): QueryWindowView {
@@ -242,6 +246,8 @@ export default function App() {
   const [desktopPermissions, setDesktopPermissions] = useState<DesktopPermissionStatus | null>(null);
   const stageBoxRef = useRef<HTMLDivElement | null>(null);
   const stageWrapRef = useRef<HTMLDivElement | null>(null);
+  const stageTransformDomRef = useRef<HTMLDivElement | null>(null);
+  const streamDimsRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const stageBackHandlerRef = useRef<(() => boolean) | null>(null);
   const lastRootBackPressRef = useRef<number>(0);
   const cachedCanvasRectRef = useRef<DOMRect | null>(null);
@@ -304,7 +310,7 @@ export default function App() {
     directDownActive: false,
   });
   const [qualityPreset, setQualityPreset] = useState<StreamQualityPreset>("auto");
-  const [targetStreamFps, setTargetStreamFps] = useState<number>(60);
+  const [userStreamFps, setTargetStreamFps] = useState<number | null>(null);
   const [customBitrateMbps, setCustomBitrateMbps] = useState<number | null>(null);
   const [sessionTrafficBytes, setSessionTrafficBytes] = useState<number>(0);
   const [liveRttMs, setLiveRttMs] = useState<number>(0);
@@ -343,8 +349,15 @@ export default function App() {
     udpActive: false,
   });
   const [pointerSpeed, setPointerSpeed] = useState<number>(1.3);
-  const [autoHideCursor, setAutoHideCursor] = useState<boolean>(true);
-  const autoHideCursorRef = useRef<boolean>(true);
+  const [autoHideCursor, setAutoHideCursor] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    try {
+      return window.localStorage.getItem("kuku.remote.autoHideCursor.v2") === "1";
+    } catch {
+      return false;
+    }
+  });
+  const autoHideCursorRef = useRef<boolean>(false);
   const cursorHideTimerRef = useRef<number>(0);
   const [viewOnlyMode, setViewOnlyMode] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
@@ -381,11 +394,15 @@ export default function App() {
     }
   });
   const [miniPipOpen, setMiniPipOpen] = useState<boolean>(false);
-  const { unreadCount: unreadNoticesCount } = useOfficialAnnouncementsState();
+  const { unreadCount: unreadNoticesCount } = useOfficialAnnouncementsState(
+    windowView.kind === "main" || windowView.kind === "settings"
+  );
   const [relativeMouseLocked, setRelativeMouseLocked] = useState(false);
   const [remoteCursorCss, setRemoteCursorCss] = useState("default");
   const [autoClipboard, setAutoClipboard] = useState(false);
   const lastPushedClipSeqRef = useRef<number>(0);
+  const lastLocalNicHashRef = useRef<number>(0);
+  const silentUpgradeBusyRef = useRef<boolean>(false);
   const [gamepadConnected, setGamepadConnected] = useState(false);
 
   const [discovered, setDiscovered] = useState<DiscoveredPeer[]>([]);
@@ -960,10 +977,7 @@ export default function App() {
         if (
           stageContextActiveRef.current &&
           selectedHostId === hostId &&
-          meta.isDirect &&
-          meta.addr &&
-          !meta.addr.startsWith("ws://") &&
-          !meta.addr.startsWith("wss://")
+          meta.addr
         ) {
           pendingReconnectRef.current.set(hostId, {
             hostId,
@@ -1245,12 +1259,24 @@ export default function App() {
           continue;
         }
         const discoveredMatch = discovered.find((d) => d.beacon.host_id === hostId);
-        const targetAddr = discoveredMatch?.addr ?? entry.addr;
+        const meshMatch = cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
         entry.attempts += 1;
         entry.lastTryAt = now;
         autoConnectingIdsRef.current.add(hostId);
-        void remoteApi
-          .connectRemoteHost(targetAddr, entry.pin ?? null, false)
+        const reconnectPromise = discoveredMatch
+          ? remoteApi.connectRemoteHost(discoveredMatch.addr, entry.pin ?? null, false)
+          : meshMatch
+          ? remoteApi.smartConnectMeshNode(
+              meshMatch,
+              entry.pin ?? null,
+              selectedSelfHostedLatestRef.current || null,
+              selectedOfficialLatestRef.current || null,
+              true
+            )
+          : !entry.addr.startsWith("ws://") && !entry.addr.startsWith("wss://")
+          ? remoteApi.connectRemoteHost(entry.addr, entry.pin ?? null, false)
+          : Promise.reject(new Error("relay_session_expired"));
+        void reconnectPromise
           .then(() => {
             pendingReconnectRef.current.delete(hostId);
             setHasPendingReconnect(pendingReconnectRef.current.size > 0);
@@ -2100,6 +2126,8 @@ export default function App() {
   const activeTargetId = activeTarget?.id ?? null;
   const activeTargetStatus = activeTarget?.status ?? null;
   const activeTargetRefresh = activeTarget?.refresh_rate ?? 144;
+  const targetStreamFps =
+    userStreamFps ?? Math.min(144, Math.max(15, activeTargetRefresh || 60));
   const streamShouldRun =
     windowView.kind === "vm" ||
     Boolean(standaloneReq) ||
@@ -2107,11 +2135,35 @@ export default function App() {
 
   useEffect(() => {
     autoHideCursorRef.current = autoHideCursor;
-    if (!autoHideCursor && cursorHideTimerRef.current) {
-      window.clearTimeout(cursorHideTimerRef.current);
-      cursorHideTimerRef.current = 0;
+    try {
+      window.localStorage.setItem("kuku.remote.autoHideCursor.v2", autoHideCursor ? "1" : "0");
+    } catch {
+      // ignore storage quota
     }
-  }, [autoHideCursor]);
+    if (!autoHideCursor) {
+      if (cursorHideTimerRef.current) {
+        window.clearTimeout(cursorHideTimerRef.current);
+        cursorHideTimerRef.current = 0;
+      }
+      if (isMobileClient() && activeIsDesktop && desktopTouchMode === "trackpad" && !virtualCursorRef.current.visible) {
+        virtualCursorRef.current = { ...virtualCursorRef.current, visible: true };
+        setVirtualCursor(virtualCursorRef.current);
+      }
+    }
+  }, [autoHideCursor, activeIsDesktop, desktopTouchMode]);
+
+  // Reset per-session decoder failure guard & initialize virtual cursor when switching target
+  useEffect(() => {
+    h264RuntimeFailedRef.current = false;
+    hevcRuntimeFailedRef.current = false;
+    setLiveSpeedKbps(0);
+    const showInitCursor = isMobileClient() && activeIsDesktop && desktopTouchMode === "trackpad";
+    virtualCursorRef.current = { x: 0.5, y: 0.5, visible: showInitCursor, dragging: false };
+    setVirtualCursor(virtualCursorRef.current);
+    if (activeHostId) {
+      setSessionTrafficBytes(remoteApi.getSessionTrafficBytes(activeHostId));
+    }
+  }, [activeHostId, activeTargetId]);
 
   useEffect(() => {
     viewOnlyModeRef.current = viewOnlyMode;
@@ -2124,18 +2176,6 @@ export default function App() {
   useEffect(() => {
     rightClickModeHeldRef.current = rightClickModeHeld;
   }, [rightClickModeHeld]);
-
-  // Reset per-session decoder failure guard & hide virtual cursor by default whenever switching target
-  useEffect(() => {
-    h264RuntimeFailedRef.current = false;
-    hevcRuntimeFailedRef.current = false;
-    setLiveSpeedKbps(0);
-    virtualCursorRef.current = { x: 0.5, y: 0.5, visible: false, dragging: false };
-    setVirtualCursor(virtualCursorRef.current);
-    if (activeHostId) {
-      setSessionTrafficBytes(remoteApi.getSessionTrafficBytes(activeHostId));
-    }
-  }, [activeHostId, activeTargetId]);
 
   const prevStreamTargetKeyRef = useRef<string>("");
 
@@ -2192,16 +2232,29 @@ export default function App() {
       return renderer;
     };
 
+    let firstFrameNotified = false;
+    const notifyFrameAlive = () => {
+      if (!firstFrameNotified) {
+        firstFrameNotified = true;
+        setHasFirstFrame(true);
+      }
+      setStreamStale((prev) => (prev ? false : prev));
+    };
+
     const recordFrameDelivered = (w: number, h: number) => {
       delivered++;
+      if (w > 0 && h > 0) {
+        streamDimsRef.current = { w, h };
+      }
       const now = performance.now();
       const elapsed = now - windowStart;
       if (elapsed >= 1000) {
-        setStreamStats({
-          fps: Math.round((delivered * 1000) / elapsed),
-          w,
-          h,
-        });
+        const nextFps = Math.round((delivered * 1000) / elapsed);
+        setStreamStats((prev) =>
+          prev.fps === nextFps && prev.w === w && prev.h === h
+            ? prev
+            : { fps: nextFps, w, h }
+        );
         delivered = 0;
         windowStart = now;
       } else if (delivered === 1 && w > 0) {
@@ -2219,8 +2272,7 @@ export default function App() {
         try {
           lastSeqRef.current = nextVf.seq;
           lastFrameAt = performance.now();
-          setHasFirstFrame(true);
-          setStreamStale(false);
+          notifyFrameAlive();
           const glRenderer = getRenderer();
           if (glRenderer) {
             glRenderer.renderVideoFrame(nextVf.frame, true);
@@ -2245,8 +2297,7 @@ export default function App() {
 
       lastSeqRef.current = seq;
       lastFrameAt = performance.now();
-      setHasFirstFrame(true);
-      setStreamStale(false);
+      notifyFrameAlive();
 
       const glRenderer = getRenderer();
       if (glRenderer) {
@@ -2306,10 +2357,12 @@ export default function App() {
               pendingVideoFrame.frame.close();
             }
             pendingVideoFrame = { frame, w, h, seq };
-            // Zero-RAF fast path: present immediately to `desynchronized` WebGL canvas whenever >=7ms elapsed
-            // since previous draw, shaving 8–16.6ms of display-latch latency on interactive cursor/typing updates!
+            // Idle-wakeup vs VSync-locked 144Hz dual path:
+            // Present immediately after an idle gap (>=18ms) for 0ms cursor/typing latch, and pace
+            // continuous 60–144Hz motion 1:1 with native VSync (`requestAnimationFrame`) so `6.94ms`
+            // 144Hz frames never suffer 7.0ms beat-frequency sawtooth drops!
             if (!drawScheduled) {
-              if (performance.now() - lastFrameAt >= 7.0) {
+              if (performance.now() - lastFrameAt >= 18.0) {
                 drawLatest();
               } else {
                 drawScheduled = true;
@@ -2432,13 +2485,14 @@ export default function App() {
       if (bwElapsed >= 950) {
         const curKbps = Math.round((bwWindowBytes * 8) / bwElapsed);
         liveTelemetryRef.current.rxKbps = curKbps;
-        setLiveSpeedKbps(curKbps);
+        setLiveSpeedKbps((prev) => (Math.abs(prev - curKbps) < 4 && curKbps > 0 ? prev : curKbps));
         bwWindowBytes = 0;
         bwWindowStart = nowPerf;
       }
-      if (nowPerf - lastTrafficUiSyncAt >= 650) {
+      if (nowPerf - lastTrafficUiSyncAt >= 1000) {
         lastTrafficUiSyncAt = nowPerf;
-        setSessionTrafficBytes(remoteApi.getSessionTrafficBytes(activeHostId));
+        const nextBytes = remoteApi.getSessionTrafficBytes(activeHostId);
+        setSessionTrafficBytes((prev) => (prev === nextBytes ? prev : nextBytes));
       }
       // 7-byte OP_CURSOR_SHAPE_SYNC (0x08) pushed directly over frame_ws (< 1ms latency)
       if (buf.byteLength === 7) {
@@ -2453,7 +2507,7 @@ export default function App() {
       const dv = new DataView(buf);
       if (buf.byteLength > 20 && dv.getUint32(0, true) === LIVE_H264_PACKET_MAGIC) {
         const h264Seq = dv.getUint32(12, true);
-        if (h264Seq > lastSeqRef.current) {
+        if (h264Seq > lastSeqRef.current || (h264Seq <= 4 && lastSeqRef.current > 16)) {
           lastSeqRef.current = h264Seq;
         }
         const support = h264CodecRef.current;
@@ -2684,8 +2738,15 @@ export default function App() {
       const rect = cachedCanvasRectRef.current;
       if (rect.width <= 0 || rect.height <= 0) return;
 
-      const nx = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
-      const ny = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+      const isRot90 = cssRotated90Ref.current;
+      const rawNx = isRot90
+        ? (e.clientY - rect.top) / rect.height
+        : (e.clientX - rect.left) / rect.width;
+      const rawNy = isRot90
+        ? (rect.right - e.clientX) / rect.width
+        : (e.clientY - rect.top) / rect.height;
+      const nx = Math.min(1, Math.max(0, rawNx));
+      const ny = Math.min(1, Math.max(0, rawNy));
 
       if (activeIsDesktop) {
         const stageEl = stageBoxRef.current ?? canvas;
@@ -2698,18 +2759,40 @@ export default function App() {
         }
         const stageRect = cachedStageRectRef.current;
         const wrapRect = cachedWrapRectRef.current;
-        const isRot90 = cssRotated90Ref.current;
+        const wrapPadBottom = parseFloat(wrapEl.style.paddingBottom || "0") || 0;
+        const wrapPadRight = parseFloat(wrapEl.style.paddingRight || "0") || 0;
+        const innerWrapScreenW = Math.max(120, wrapRect.width - wrapPadRight);
+        const innerWrapScreenH = Math.max(120, wrapRect.height - wrapPadBottom);
         const effBoxW = isRot90 ? stageRect.height : stageRect.width;
         const effBoxH = isRot90 ? stageRect.width : stageRect.height;
-        const effWrapW = isRot90 ? wrapRect.height : wrapRect.width;
-        const effWrapH = isRot90 ? wrapRect.width : wrapRect.height;
+        const effWrapW = isRot90 ? innerWrapScreenH : innerWrapScreenW;
+        const effWrapH = isRot90 ? innerWrapScreenW : innerWrapScreenH;
         const remoteAspect =
-          (streamStats.w || activeTarget.resolution[0] || 1920) /
-          Math.max(1, streamStats.h || activeTarget.resolution[1] || 1080);
-        const setVp = (next: ViewportTransform) => {
+          (streamDimsRef.current.w || activeTarget.resolution[0] || 1920) /
+          Math.max(1, streamDimsRef.current.h || activeTarget.resolution[1] || 1080);
+        const setVp = (next: ViewportTransform, commitReactState = false) => {
+          const prev = viewportRef.current;
           const clamped = clampViewport(next, effBoxW, effBoxH, effWrapW, effWrapH);
           viewportRef.current = clamped;
-          setViewport(clamped);
+          if (stageTransformDomRef.current) {
+            const hasXform =
+              clamped.zoom > 1.005 ||
+              Math.abs(clamped.panX) > 0.005 ||
+              Math.abs(clamped.panY) > 0.005;
+            stageTransformDomRef.current.style.transform = hasXform
+              ? `scale(${clamped.zoom}) translate3d(${clamped.panX * 100}%, ${clamped.panY * 100}%, 0)`
+              : "";
+          }
+          if (virtualCursorDomRef.current) {
+            virtualCursorDomRef.current.style.transform = `scale(${1 / Math.max(1, clamped.zoom)})`;
+          }
+          if (
+            commitReactState ||
+            !stageTransformDomRef.current ||
+            (prev.zoom > 1.02) !== (clamped.zoom > 1.02)
+          ) {
+            setViewport(clamped);
+          }
         };
         const updateVirtualCursor = (x: number, y: number, visible: boolean, dragging: boolean) => {
           const clampedX = Math.min(1, Math.max(0, x));
@@ -3008,6 +3091,16 @@ export default function App() {
                 viewportRef.current,
                 isRot90
               );
+              const panned = autoPanForCursor(
+                rx,
+                ry,
+                viewportRef.current,
+                effBoxW,
+                effBoxH,
+                effWrapW,
+                effWrapH
+              );
+              if (panned !== viewportRef.current) setVp(panned);
               const px = Math.round(rx * 65535);
               const py = Math.round(ry * 65535);
               lastDesktopPosRef.current = { x: px, y: py };
@@ -3040,9 +3133,27 @@ export default function App() {
               }
               g.twoFingerActive = false;
               g.twoFingerMode = "undecided";
+              setViewport(viewportRef.current);
+              setVirtualCursor({ ...virtualCursorRef.current });
             }
             return;
           }
+
+          setViewport((prev) =>
+            prev.zoom === viewportRef.current.zoom &&
+            prev.panX === viewportRef.current.panX &&
+            prev.panY === viewportRef.current.panY
+              ? prev
+              : viewportRef.current
+          );
+          setVirtualCursor((prev) =>
+            prev.x === virtualCursorRef.current.x &&
+            prev.y === virtualCursorRef.current.y &&
+            prev.visible === virtualCursorRef.current.visible &&
+            prev.dragging === virtualCursorRef.current.dragging
+              ? prev
+              : { ...virtualCursorRef.current }
+          );
 
           if (viewOnlyModeRef.current) return;
 
@@ -3112,8 +3223,29 @@ export default function App() {
           e.clientX,
           e.clientY,
           stageRect,
-          viewportRef.current
+          viewportRef.current,
+          isRot90
         );
+        if (phase === "move") {
+          const panned = autoPanForCursor(
+            rx,
+            ry,
+            viewportRef.current,
+            effBoxW,
+            effBoxH,
+            effWrapW,
+            effWrapH
+          );
+          if (panned !== viewportRef.current) setVp(panned);
+        } else if (phase === "up") {
+          setViewport((prev) =>
+            prev.zoom === viewportRef.current.zoom &&
+            prev.panX === viewportRef.current.panX &&
+            prev.panY === viewportRef.current.panY
+              ? prev
+              : viewportRef.current
+          );
+        }
         const px = Math.round(rx * 65535);
         const py = Math.round(ry * 65535);
         lastDesktopPosRef.current = { x: px, y: py };
@@ -3196,8 +3328,6 @@ export default function App() {
       relativeMouseLocked,
       desktopTouchMode,
       pointerSpeed,
-      streamStats.w,
-      streamStats.h,
       scheduleCursorAutoHide,
     ]
   );
@@ -3211,6 +3341,89 @@ export default function App() {
     return () => document.removeEventListener("pointerlockchange", onLockChange);
   }, []);
 
+  const activeHostTransport = activeHost?.transport_kind ?? null;
+  const activeHostAddr = activeHost?.addr ?? "";
+
+  const triggerSilentDirectUpgrade = useCallback(
+    (nicChanged: boolean) => {
+      if (!activeHostId || !activeHostConnected || silentUpgradeBusyRef.current) return;
+      if (typeof document !== "undefined" && document.hidden) return;
+      silentUpgradeBusyRef.current = true;
+      const savedPin =
+        (activeHostAddr ? savedAddrPinsRef.current.get(activeHostAddr) : undefined) ?? null;
+      void remoteApi
+        .trySilentUpgradeConnection(activeHostId, savedPin, false, nicChanged)
+        .then((upgraded) => {
+          if (upgraded && upgraded.connected) {
+            void refreshHosts();
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          silentUpgradeBusyRef.current = false;
+        });
+    },
+    [activeHostId, activeHostConnected, activeHostAddr, refreshHosts]
+  );
+
+  // Silent Relay -> Direct P2P / LAN / KRP-UDP background promotion + live network-change listener:
+  // Minimizes Relay usage by silently probing LAN & WAN hole-punching while streaming on Relay
+  // (e.g. started on 5G cellular -> switched to Wi-Fi LAN, or NAT hole-punch opened after initial race).
+  useEffect(() => {
+    if (!streamShouldRun || !activeHostId || !activeHostConnected) return;
+    let cancelled = false;
+    let timer = 0;
+    let step = 0;
+
+    const needsProbe = activeHostTransport !== "direct_p2p" || !udpFastActive;
+    const scheduleNext = () => {
+      if (cancelled || !needsProbe) return;
+      const delays = [2200, 5500, 12000, 25000];
+      const waitMs = delays[Math.min(step, delays.length - 1)];
+      step += 1;
+      timer = window.setTimeout(() => {
+        if (cancelled) return;
+        triggerSilentDirectUpgrade(false);
+        scheduleNext();
+      }, waitMs);
+    };
+    if (needsProbe) {
+      scheduleNext();
+    }
+
+    const onNetChange = () => {
+      if (cancelled) return;
+      window.setTimeout(() => {
+        if (!cancelled) triggerSilentDirectUpgrade(true);
+      }, 450);
+      window.setTimeout(() => {
+        if (!cancelled) triggerSilentDirectUpgrade(true);
+      }, 2200);
+    };
+    window.addEventListener("online", onNetChange);
+    const navConn = (navigator as Navigator & {
+      connection?: {
+        addEventListener?: (type: string, cb: () => void) => void;
+        removeEventListener?: (type: string, cb: () => void) => void;
+      };
+    }).connection;
+    navConn?.addEventListener?.("change", onNetChange);
+
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+      window.removeEventListener("online", onNetChange);
+      navConn?.removeEventListener?.("change", onNetChange);
+    };
+  }, [
+    streamShouldRun,
+    activeHostId,
+    activeHostConnected,
+    activeHostTransport,
+    udpFastActive,
+    triggerSilentDirectUpgrade,
+  ]);
+
   // Poll live KRP-UDP / RTT telemetry + pushed auto-clipboard updates while viewing a stream.
   useEffect(() => {
     if (!streamShouldRun || !activeHostId || !activeHostConnected) return;
@@ -3221,34 +3434,64 @@ export default function App() {
         .pollRemoteLiveMeta(activeHostId, lastPushedClipSeqRef.current)
         .then((meta) => {
           if (cancelled) return;
+          if (typeof meta.local_nic_hash === "number" && meta.local_nic_hash > 0) {
+            const prevHash = lastLocalNicHashRef.current;
+            lastLocalNicHashRef.current = meta.local_nic_hash;
+            if (prevHash !== 0 && prevHash !== meta.local_nic_hash) {
+              triggerSilentDirectUpgrade(true);
+            }
+          }
+          if (
+            (meta.transport_kind && meta.transport_kind !== activeHostTransport) ||
+            (meta.addr && activeHostAddr && meta.addr !== activeHostAddr)
+          ) {
+            void refreshHosts();
+          }
           if (typeof meta.live_rtt_ms === "number" && meta.live_rtt_ms > 0) {
             liveTelemetryRef.current.rttMs = meta.live_rtt_ms;
-            setLiveRttMs(meta.live_rtt_ms);
+            setLiveRttMs((prev) => (prev === meta.live_rtt_ms ? prev : meta.live_rtt_ms!));
           }
           if (typeof meta.udp_active === "boolean") {
             liveTelemetryRef.current.udpActive = meta.udp_active;
-            setUdpFastActive(meta.udp_active);
+            setUdpFastActive((prev) => (prev === meta.udp_active ? prev : meta.udp_active!));
           }
           if (typeof meta.quality_tier === "number") {
-            setAutoEquilibriumTier(meta.quality_tier);
+            setAutoEquilibriumTier((prev) => (prev === meta.quality_tier ? prev : meta.quality_tier!));
           }
-          setPipelineDiag({
-            captureMs: typeof meta.capture_ms === "number" ? meta.capture_ms : 0,
-            encodeMs: typeof meta.encode_ms === "number" ? meta.encode_ms : 0,
-            pacerMs: typeof meta.pacer_ms === "number" ? meta.pacer_ms : 0,
-            decodeMs:
-              typeof meta.decode_ms === "number" && meta.decode_ms > 0
-                ? meta.decode_ms
-                : liveTelemetryRef.current.decodeEmaMs,
-            fecActive: Boolean(meta.fec_active),
-            fecRecovered: typeof meta.fec_recovered === "number" ? meta.fec_recovered : 0,
-            sessionState:
-              meta.session_state === "degraded"
-                ? "degraded"
-                : meta.session_state === "still"
-                ? "still"
-                : "connected",
-          });
+          const nextCapture = typeof meta.capture_ms === "number" ? meta.capture_ms : 0;
+          const nextEncode = typeof meta.encode_ms === "number" ? meta.encode_ms : 0;
+          const nextPacer = typeof meta.pacer_ms === "number" ? meta.pacer_ms : 0;
+          const nextDecode =
+            typeof meta.decode_ms === "number" && meta.decode_ms > 0
+              ? meta.decode_ms
+              : liveTelemetryRef.current.decodeEmaMs;
+          const nextFecActive = Boolean(meta.fec_active);
+          const nextFecRecovered = typeof meta.fec_recovered === "number" ? meta.fec_recovered : 0;
+          const nextSessionState: "connected" | "degraded" | "still" =
+            meta.session_state === "degraded"
+              ? "degraded"
+              : meta.session_state === "still"
+              ? "still"
+              : "connected";
+          setPipelineDiag((prev) =>
+            prev.captureMs === nextCapture &&
+            prev.encodeMs === nextEncode &&
+            prev.pacerMs === nextPacer &&
+            prev.decodeMs === nextDecode &&
+            prev.fecActive === nextFecActive &&
+            prev.fecRecovered === nextFecRecovered &&
+            prev.sessionState === nextSessionState
+              ? prev
+              : {
+                  captureMs: nextCapture,
+                  encodeMs: nextEncode,
+                  pacerMs: nextPacer,
+                  decodeMs: nextDecode,
+                  fecActive: nextFecActive,
+                  fecRecovered: nextFecRecovered,
+                  sessionState: nextSessionState,
+                }
+          );
           if (
             autoClipboard &&
             meta.clipboard_text &&
@@ -3365,6 +3608,12 @@ export default function App() {
 
   const handleResetViewport = useCallback(() => {
     viewportRef.current = DEFAULT_VIEWPORT;
+    if (stageTransformDomRef.current) {
+      stageTransformDomRef.current.style.transform = "";
+    }
+    if (virtualCursorDomRef.current) {
+      virtualCursorDomRef.current.style.transform = "scale(1)";
+    }
     setViewport(DEFAULT_VIEWPORT);
   }, []);
 
@@ -3943,6 +4192,7 @@ export default function App() {
       canvasRef={canvasRef}
       stageBoxRef={stageBoxRef}
       stageWrapRef={stageWrapRef}
+      stageTransformDomRef={stageTransformDomRef}
       stageBackHandlerRef={stageBackHandlerRef}
       onCanvasPointer={handleCanvasPointer}
       onCanvasWheel={handleCanvasWheel}
@@ -4000,11 +4250,16 @@ export default function App() {
         if (m === "touch" && virtualCursorRef.current.visible) {
           virtualCursorRef.current = { ...virtualCursorRef.current, visible: false, dragging: false };
           setVirtualCursor(virtualCursorRef.current);
+        } else if (m === "trackpad" && !virtualCursorRef.current.visible) {
+          virtualCursorRef.current = { ...virtualCursorRef.current, visible: true, dragging: false };
+          setVirtualCursor(virtualCursorRef.current);
         }
       }}
       viewport={viewport}
+      viewportLiveRef={viewportRef}
       onResetViewport={handleResetViewport}
       virtualCursor={virtualCursor}
+      virtualCursorLiveRef={virtualCursorRef}
       virtualCursorDomRef={virtualCursorDomRef}
       pointerSpeed={pointerSpeed}
       onChangePointerSpeed={setPointerSpeed}
@@ -4095,9 +4350,7 @@ export default function App() {
         }
         if (singleWindow) {
           void remoteApi.closeCurrentRemoteWindow(targetHid, true).catch(() => {
-            void import("@tauri-apps/api/window")
-              .then((m) => m.getCurrentWindow().close())
-              .catch(() => {});
+            void remoteApi.closeCurrentWindowFallback().catch(() => {});
           });
           return;
         }

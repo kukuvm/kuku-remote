@@ -112,9 +112,17 @@ interface ParsedAnnexBFrame {
 /**
  * Splits an Annex-B byte slice into NAL units (`SPS`, `PPS`, and 4-byte length-prefixed VCL/SEI slices).
  */
+// Reusable scratch buffers for zero-allocation 144Hz Annex-B -> AVCC slicing
+// (`new EncodedVideoChunk({ data })` copies `data` synchronously per W3C WebCodecs spec).
+let sharedNalStarts = new Int32Array(128);
+let sharedNalEnds = new Int32Array(128);
+let sharedSliceIdxs = new Int32Array(128);
+let sharedAvccScratch = new Uint8Array(262_144);
+let sharedAvccView = new DataView(sharedAvccScratch.buffer);
+
 function parseAnnexBToAvc(annexB: Uint8Array): ParsedAnnexBFrame {
   const len = annexB.byteLength;
-  const nalRanges: Array<[number, number]> = [];
+  let nalCount = 0;
   let i = 0;
   let nalStart = -1;
 
@@ -128,7 +136,19 @@ function parseAnnexBToAvc(annexB: Uint8Array): ParsedAnnexBFrame {
       }
       if (scLen > 0) {
         if (nalStart >= 0 && i > nalStart) {
-          nalRanges.push([nalStart, i]);
+          if (nalCount >= sharedNalStarts.length) {
+            const grown = sharedNalStarts.length * 2;
+            const ns = new Int32Array(grown);
+            const ne = new Int32Array(grown);
+            ns.set(sharedNalStarts);
+            ne.set(sharedNalEnds);
+            sharedNalStarts = ns;
+            sharedNalEnds = ne;
+            sharedSliceIdxs = new Int32Array(grown);
+          }
+          sharedNalStarts[nalCount] = nalStart;
+          sharedNalEnds[nalCount] = i;
+          nalCount++;
         }
         nalStart = i + scLen;
         i += scLen;
@@ -138,21 +158,34 @@ function parseAnnexBToAvc(annexB: Uint8Array): ParsedAnnexBFrame {
     i++;
   }
   if (nalStart >= 0 && nalStart < len) {
-    nalRanges.push([nalStart, len]);
+    if (nalCount >= sharedNalStarts.length) {
+      const grown = sharedNalStarts.length * 2;
+      const ns = new Int32Array(grown);
+      const ne = new Int32Array(grown);
+      ns.set(sharedNalStarts);
+      ne.set(sharedNalEnds);
+      sharedNalStarts = ns;
+      sharedNalEnds = ne;
+      sharedSliceIdxs = new Int32Array(grown);
+    }
+    sharedNalStarts[nalCount] = nalStart;
+    sharedNalEnds[nalCount] = len;
+    nalCount++;
   }
 
   let sps: Uint8Array | null = null;
   let pps: Uint8Array | null = null;
   let hasIdr = false;
   let totalSliceBytes = 0;
-  const sliceRanges: Array<[number, number]> = [];
+  let sliceCount = 0;
 
-  for (let idx = 0; idx < nalRanges.length; idx++) {
-    const [s, e] = nalRanges[idx];
-    let end = e;
+  for (let idx = 0; idx < nalCount; idx++) {
+    const s = sharedNalStarts[idx];
+    let end = sharedNalEnds[idx];
     while (end > s && annexB[end - 1] === 0) {
       end--;
     }
+    sharedNalEnds[idx] = end;
     const naluLen = end - s;
     if (naluLen <= 0) continue;
     const nalType = annexB[s] & 0x1f;
@@ -164,7 +197,7 @@ function parseAnnexBToAvc(annexB: Uint8Array): ParsedAnnexBFrame {
       // Skip AUD (Access Unit Delimiter) in length-prefixed avc mode
     } else {
       if (nalType === 5) hasIdr = true;
-      sliceRanges.push([s, end]);
+      sharedSliceIdxs[sliceCount++] = idx;
       totalSliceBytes += 4 + naluLen;
     }
   }
@@ -173,19 +206,26 @@ function parseAnnexBToAvc(annexB: Uint8Array): ParsedAnnexBFrame {
     return { sps, pps, avccPayload: null, hasIdr };
   }
 
-  const out = new Uint8Array(totalSliceBytes);
-  const dv = new DataView(out.buffer);
+  if (totalSliceBytes > sharedAvccScratch.byteLength) {
+    let nextCap = sharedAvccScratch.byteLength * 2;
+    while (nextCap < totalSliceBytes) nextCap *= 2;
+    sharedAvccScratch = new Uint8Array(nextCap);
+    sharedAvccView = new DataView(sharedAvccScratch.buffer);
+  }
+
   let pos = 0;
-  for (let idx = 0; idx < sliceRanges.length; idx++) {
-    const [s, e] = sliceRanges[idx];
+  for (let k = 0; k < sliceCount; k++) {
+    const idx = sharedSliceIdxs[k];
+    const s = sharedNalStarts[idx];
+    const e = sharedNalEnds[idx];
     const naluLen = e - s;
-    dv.setUint32(pos, naluLen, false); // Big-Endian 4-byte NALU length
+    sharedAvccView.setUint32(pos, naluLen, false); // Big-Endian 4-byte NALU length
     pos += 4;
-    out.set(annexB.subarray(s, e), pos);
+    sharedAvccScratch.set(annexB.subarray(s, e), pos);
     pos += naluLen;
   }
 
-  return { sps, pps, avccPayload: out, hasIdr };
+  return { sps, pps, avccPayload: sharedAvccScratch.subarray(0, totalSliceBytes), hasIdr };
 }
 
 const H264_HIGH_PROFILE_IDCS = new Set([

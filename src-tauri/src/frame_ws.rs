@@ -107,21 +107,94 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
         return Ok(());
     };
 
-    let mut frame_rx = client.frames.subscribe_seq();
     let mut raw_read = reader.into_inner();
-    let mut rx_buf = Vec::with_capacity(4096);
-    let mut chunk_buf = [0u8; 2048];
+    let (ctrl_frame_tx, mut ctrl_frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
+
+    // Dedicated decoupled Input/ACK Reader task:
+    // Reads `OP_INPUT` and `OP_VIDEO_ACK` immediately from the WebView socket so 144Hz video writes
+    // or brief WebCodecs backpressure NEVER delay 1000Hz mouse/keyboard input!
+    let reader_clients = Arc::clone(&clients);
+    let reader_host_id = host_id.clone();
+    let mut reader_client = Arc::clone(&client);
+    let reader_task = tokio::spawn(async move {
+        let mut rx_buf = Vec::with_capacity(4096);
+        let mut chunk_buf = [0u8; 2048];
+        let mut swap_counter = 0u8;
+        loop {
+            match raw_read.read(&mut chunk_buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    swap_counter = swap_counter.wrapping_add(1);
+                    if !reader_client.is_connected() || swap_counter.is_multiple_of(8) {
+                        if let Ok(guard) = reader_clients.lock() {
+                            if let Some(newer) = guard
+                                .get(&reader_host_id)
+                                .filter(|c| !Arc::ptr_eq(c, &reader_client) && c.is_connected())
+                            {
+                                reader_client = Arc::clone(newer);
+                            }
+                        }
+                    }
+                    rx_buf.extend_from_slice(&chunk_buf[..n]);
+                    let mut should_close = false;
+                    while let Some((opcode, payload)) = try_decode_client_ws_frame(&mut rx_buf) {
+                        match opcode {
+                            0x2 => {
+                                if payload.first() == Some(&OP_VIDEO_ACK) {
+                                    if let Ok(ack) = VideoFrameAck::decode(&payload) {
+                                        let _ = reader_client.send_video_ack(ack);
+                                    }
+                                } else if let Ok(input_pkt) = KrpInputPacket::decode(&payload) {
+                                    let _ = reader_client.send_input_now(&input_pkt);
+                                }
+                            }
+                            0x8 => {
+                                let _ = ctrl_frame_tx.send(vec![0x88, 0x00]);
+                                should_close = true;
+                                break;
+                            }
+                            0x9 => {
+                                let pong_len = payload.len().min(125);
+                                let mut pong = Vec::with_capacity(2 + pong_len);
+                                pong.push(0x8A);
+                                pong.push(pong_len as u8);
+                                pong.extend_from_slice(&payload[..pong_len]);
+                                if ctrl_frame_tx.send(pong).is_err() {
+                                    should_close = true;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if should_close || rx_buf.len() > MAX_CLIENT_FRAME_BYTES * 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = close_tx.send(true);
+    });
+
+    let mut frame_rx = client.frames.subscribe_seq();
     let mut last_seq = 0u32;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
-
-    // Drain any bytes already buffered right after HTTP 101 upgrade
-    if !rx_buf.is_empty() {
-        // placeholder
-    }
+    let mut writer_swap_ticks = 0u8;
 
     loop {
-        if !client.is_connected() {
+        if *close_rx.borrow() {
+            break;
+        }
+        while let Ok(raw_ctrl) = ctrl_frame_rx.try_recv() {
+            if write_half.write_all(&raw_ctrl).await.is_err() || raw_ctrl.first() == Some(&0x88) {
+                reader_task.abort();
+                return Ok(());
+            }
+        }
+        writer_swap_ticks = writer_swap_ticks.wrapping_add(1);
+        if !client.is_connected() || writer_swap_ticks.is_multiple_of(8) {
             if let Ok(guard) = clients.lock() {
                 if let Some(newer) = guard
                     .get(&host_id)
@@ -181,52 +254,21 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
 
         tokio::select! {
             biased;
-            read_res = raw_read.read(&mut chunk_buf) => {
-                match read_res {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        rx_buf.extend_from_slice(&chunk_buf[..n]);
-                        let mut should_close = false;
-                        while let Some((opcode, payload)) = try_decode_client_ws_frame(&mut rx_buf) {
-                            match opcode {
-                                0x2 => {
-                                    if payload.first() == Some(&OP_VIDEO_ACK) {
-                                        if let Ok(ack) = VideoFrameAck::decode(&payload) {
-                                            let _ = client.send_video_ack(ack);
-                                        }
-                                    } else if let Ok(input_pkt) = KrpInputPacket::decode(&payload) {
-                                        let _ = client.send_input_now(&input_pkt);
-                                    }
-                                }
-                                0x8 => {
-                                    let _ = write_half.write_all(&[0x88, 0x00]).await;
-                                    should_close = true;
-                                    break;
-                                }
-                                0x9 => {
-                                    let pong_len = payload.len().min(125);
-                                    let mut pong = Vec::with_capacity(2 + pong_len);
-                                    pong.push(0x8A);
-                                    pong.push(pong_len as u8);
-                                    pong.extend_from_slice(&payload[..pong_len]);
-                                    if write_half.write_all(&pong).await.is_err() {
-                                        should_close = true;
-                                        break;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if should_close || rx_buf.len() > MAX_CLIENT_FRAME_BYTES * 2 {
-                            break;
-                        }
-                    }
+            _ = close_rx.changed() => {
+                if *close_rx.borrow() {
+                    break;
+                }
+            }
+            Some(raw_ctrl) = ctrl_frame_rx.recv() => {
+                if write_half.write_all(&raw_ctrl).await.is_err() || raw_ctrl.first() == Some(&0x88) {
+                    break;
                 }
             }
             Ok(()) = frame_rx.changed() => {}
             _ = tokio::time::sleep(Duration::from_millis(24)) => {}
         }
     }
+    reader_task.abort();
     let _ = WS_MAGIC_GUID;
     Ok(())
 }
@@ -349,14 +391,32 @@ async fn send_binary_ws_frame<W: AsyncWriteExt + Unpin>(
         hdr[2..10].copy_from_slice(&(len as u64).to_be_bytes());
         10
     };
-    if len <= 256 * 1024 {
-        let mut combined = Vec::with_capacity(hdr_len + len);
-        combined.extend_from_slice(&hdr[..hdr_len]);
-        combined.extend_from_slice(payload);
-        writer.write_all(&combined).await?;
-    } else {
-        writer.write_all(&hdr[..hdr_len]).await?;
-        writer.write_all(payload).await?;
+    // Zero-allocation scatter-gather `writev` loop (`[ws_hdr, payload]`)
+    let mut h_off = 0usize;
+    let mut p_off = 0usize;
+    while h_off < hdr_len || p_off < len {
+        let n = if h_off < hdr_len {
+            let slices = [
+                std::io::IoSlice::new(&hdr[h_off..hdr_len]),
+                std::io::IoSlice::new(&payload[p_off..]),
+            ];
+            writer.write_vectored(&slices).await?
+        } else {
+            writer.write(&payload[p_off..]).await?
+        };
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "ws write_vectored returned 0",
+            ));
+        }
+        let h_rem = hdr_len - h_off;
+        if n <= h_rem {
+            h_off += n;
+        } else {
+            h_off = hdr_len;
+            p_off += n - h_rem;
+        }
     }
     Ok(())
 }

@@ -44,6 +44,7 @@ interface RemoteStageViewProps {
   canvasRef: RefObject<HTMLCanvasElement | null>;
   stageBoxRef?: RefObject<HTMLDivElement | null>;
   stageWrapRef?: RefObject<HTMLDivElement | null>;
+  stageTransformDomRef?: RefObject<HTMLDivElement | null>;
   onCanvasPointer: (
     phase: "down" | "move" | "up",
     e: ReactPointerEvent<HTMLElement>
@@ -75,8 +76,10 @@ interface RemoteStageViewProps {
   desktopTouchMode?: DesktopTouchMode;
   onChangeDesktopTouchMode?: (mode: DesktopTouchMode) => void;
   viewport?: ViewportTransform;
+  viewportLiveRef?: RefObject<ViewportTransform>;
   onResetViewport?: () => void;
   virtualCursor?: { x: number; y: number; visible: boolean; dragging: boolean };
+  virtualCursorLiveRef?: RefObject<{ x: number; y: number; visible: boolean; dragging: boolean }>;
   virtualCursorDomRef?: RefObject<HTMLDivElement | null>;
   pointerSpeed?: number;
   onChangePointerSpeed?: (speed: number) => void;
@@ -316,6 +319,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     canvasRef,
     stageBoxRef,
     stageWrapRef,
+    stageTransformDomRef,
     onCanvasPointer,
     onCanvasWheel,
     onFloatingMouseButton,
@@ -343,8 +347,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     desktopTouchMode = "trackpad",
     onChangeDesktopTouchMode,
     viewport = { zoom: 1, panX: 0, panY: 0 },
+    viewportLiveRef,
     onResetViewport,
     virtualCursor,
+    virtualCursorLiveRef,
     virtualCursorDomRef,
     pointerSpeed = 1.3,
     onChangePointerSpeed,
@@ -1192,69 +1198,81 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     position: "relative",
                   }}
                 >
-                  <div
-                    style={{
-                      width: "100%",
-                      height: "100%",
-                      position: "relative",
-                      transformOrigin: "center center",
-                      transform:
-                        isDesktopTarget &&
-                        (viewport.zoom > 1.005 ||
-                          Math.abs(viewport.panX) > 0.005 ||
-                          Math.abs(viewport.panY) > 0.005)
-                          ? `scale(${viewport.zoom}) translate3d(${viewport.panX * 100}%, ${viewport.panY * 100}%, 0)`
-                          : undefined,
-                    }}
-                  >
-                    <canvas
-                      ref={canvasRef}
-                      style={{
-                        width: "100%",
-                        height: "100%",
-                        display: "block",
-                        objectFit: "contain",
-                        background: "transparent",
-                        touchAction: "none",
-                        cursor: isDesktopTarget && !relativeMouseLocked ? remoteCursorCss : "default",
-                        opacity: hasFirstFrame && !isStopped ? 1 : 0,
-                      }}
-                    />
-                    {isDesktopTarget &&
-                      hasFirstFrame &&
-                      !isStopped &&
-                      virtualCursor?.visible &&
-                      remoteCursorCss !== "none" && (
-                        <div
-                          ref={virtualCursorDomRef}
+                  {(() => {
+                    const liveVp = viewportLiveRef?.current ?? viewport;
+                    const liveVc = virtualCursorLiveRef?.current ?? virtualCursor;
+                    const effectiveCssCursor =
+                      remoteCursorCss && remoteCursorCss !== "none" ? remoteCursorCss : "default";
+                    return (
+                      <div
+                        ref={stageTransformDomRef}
+                        style={{
+                          width: "100%",
+                          height: "100%",
+                          position: "relative",
+                          transformOrigin: "center center",
+                          transform:
+                            isDesktopTarget &&
+                            (liveVp.zoom > 1.005 ||
+                              Math.abs(liveVp.panX) > 0.005 ||
+                              Math.abs(liveVp.panY) > 0.005)
+                              ? `scale(${liveVp.zoom}) translate3d(${liveVp.panX * 100}%, ${liveVp.panY * 100}%, 0)`
+                              : undefined,
+                        }}
+                      >
+                        <canvas
+                          ref={canvasRef}
                           style={{
-                            position: "absolute",
-                            left: `${virtualCursor.x * 100}%`,
-                            top: `${virtualCursor.y * 100}%`,
-                            pointerEvents: "none",
-                            zIndex: 6,
-                            transform: `scale(${1 / Math.max(1, viewport.zoom)})`,
-                            transformOrigin: "0 0",
+                            width: "100%",
+                            height: "100%",
+                            display: "block",
+                            objectFit: "contain",
+                            background: "transparent",
+                            touchAction: "none",
+                            cursor: isDesktopTarget
+                              ? relativeMouseLocked
+                                ? "none"
+                                : effectiveCssCursor
+                              : "default",
+                            opacity: hasFirstFrame && !isStopped ? 1 : 0,
                           }}
-                        >
-                          {virtualCursor.dragging && (
+                        />
+                        {isDesktopTarget &&
+                          hasFirstFrame &&
+                          !isStopped &&
+                          liveVc?.visible && (
                             <div
+                              ref={virtualCursorDomRef}
                               style={{
                                 position: "absolute",
-                                left: -9,
-                                top: -9,
-                                width: 18,
-                                height: 18,
-                                borderRadius: 999,
-                                border: "1.8px solid #38bdf8",
-                                background: "rgba(56, 189, 248, 0.24)",
+                                left: `${liveVc.x * 100}%`,
+                                top: `${liveVc.y * 100}%`,
+                                pointerEvents: "none",
+                                zIndex: 6,
+                                transform: `scale(${1 / Math.max(1, liveVp.zoom)})`,
+                                transformOrigin: "0 0",
                               }}
-                            />
+                            >
+                              {liveVc.dragging && (
+                                <div
+                                  style={{
+                                    position: "absolute",
+                                    left: -9,
+                                    top: -9,
+                                    width: 18,
+                                    height: 18,
+                                    borderRadius: 999,
+                                    border: "1.8px solid #38bdf8",
+                                    background: "rgba(56, 189, 248, 0.24)",
+                                  }}
+                                />
+                              )}
+                              <VirtualCursorGraphic cssCursor={effectiveCssCursor} />
+                            </div>
                           )}
-                          <VirtualCursorGraphic cssCursor={remoteCursorCss} />
-                        </div>
-                      )}
-                  </div>
+                      </div>
+                    );
+                  })()}
 
                   {showPreFrameCard && (
                     <div className="kr-stage-placeholder">
@@ -1591,20 +1609,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         maxYPct,
                         Math.max(10, g.startYPct + (effDy / spanH) * 100)
                       );
-                      setMouseBtnLayout((prev) => {
-                        const updated: SavedMouseBtnLayout = {
-                          ...prev,
-                          [orientKey]: {
-                            ...prev[orientKey],
-                            [which]: {
-                              xPct: Math.round(nextXPct * 10) / 10,
-                              yPct: Math.round(nextYPct * 10) / 10,
-                            },
+                      setMouseBtnLayout((prev) => ({
+                        ...prev,
+                        [orientKey]: {
+                          ...prev[orientKey],
+                          [which]: {
+                            xPct: Math.round(nextXPct * 10) / 10,
+                            yPct: Math.round(nextYPct * 10) / 10,
                           },
-                        };
-                        saveMouseBtnLayout(updated);
-                        return updated;
-                      });
+                        },
+                      }));
                     };
 
                     const handleMouseBtnUp = (
@@ -1622,7 +1636,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       setDraggingMouseBtn(null);
                       if (which === "left") setLeftBtnHeld(false);
                       else setRightBtnHeld(false);
-                      if (!wasRepositioning) {
+                      if (wasRepositioning) {
+                        setMouseBtnLayout((cur) => {
+                          saveMouseBtnLayout(cur);
+                          return cur;
+                        });
+                      } else {
                         onFloatingMouseButton?.(mask, false);
                       }
                     };

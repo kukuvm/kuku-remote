@@ -441,6 +441,18 @@ impl KrpUdpCipher {
     }
 
     pub fn open_datagram(&self, expected_dir: u8, packet: &[u8]) -> Option<(u8, Vec<u8>)> {
+        let mut buf = packet.to_vec();
+        let (kind, plain) = self.open_datagram_in_place(expected_dir, &mut buf)?;
+        Some((kind, plain.to_vec()))
+    }
+
+    /// Zero-allocation in-place ChaCha20-Poly1305 datagram opener: authenticates and decrypts
+    /// directly inside the caller's reusable receive buffer.
+    pub fn open_datagram_in_place<'a>(
+        &self,
+        expected_dir: u8,
+        packet: &'a mut [u8],
+    ) -> Option<(u8, &'a [u8])> {
         if packet.len() < WIRE_HDR_LEN + TAG_LEN {
             return None;
         }
@@ -454,11 +466,10 @@ impl KrpUdpCipher {
         }
         let seq = u64::from_le_bytes(packet[12..20].try_into().ok()?);
         let hdr: [u8; WIRE_HDR_LEN] = packet[..WIRE_HDR_LEN].try_into().ok()?;
-        let mut body = packet[WIRE_HDR_LEN..].to_vec();
         let nonce = build_nonce(expected_dir, sid, seq);
         let plain_len = self
             .aead
-            .open_in_place(nonce, Aad::from(&hdr), &mut body)
+            .open_in_place(nonce, Aad::from(&hdr), &mut packet[WIRE_HDR_LEN..])
             .ok()?
             .len();
         if let Ok(mut rw) = self.replay_guard.lock() {
@@ -466,8 +477,7 @@ impl KrpUdpCipher {
                 return None;
             }
         }
-        body.truncate(plain_len);
-        Some((kind, body))
+        Some((kind, &packet[WIRE_HDR_LEN..WIRE_HDR_LEN + plain_len]))
     }
 }
 
@@ -794,26 +804,37 @@ impl UdpVideoReassembler {
                     }
                 }
             }
-            let has_inflight_keyframe = self.in_flight.iter().any(|(&s, f)| {
-                s < frame_seq
-                    && f.frag_total >= 4
-                    && now.saturating_duration_since(f.started_at) < Duration::from_millis(450)
+            let mut expired_older_loss = false;
+            self.in_flight.retain(|&s, f| {
+                if s >= frame_seq {
+                    now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
+                } else {
+                    // Keep young (<140ms) incomplete older frames alive so NACK/RTX + Parity FEC
+                    // can finish recovering out-of-order packets instead of firing premature PLIs!
+                    let keep = now.saturating_duration_since(f.started_at) < Duration::from_millis(140);
+                    if !keep {
+                        expired_older_loss = true;
+                    }
+                    keep
+                }
             });
-            if nack_requests.is_empty() && !has_inflight_keyframe {
-                let had_older_incomplete = self.in_flight.iter().any(|(&s, _)| s < frame_seq);
-                self.in_flight.retain(|&s, f| {
-                    s > frame_seq
-                        && now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
-                });
-                self.last_completed_seq = frame_seq;
-                return UdpReassemblyOutcome {
-                    completed_frame: Some(payload.to_vec()),
-                    loss_detected: had_older_incomplete,
-                    fec_recovered: false,
-                    rtx_recovered: is_rtx,
-                    nack_requests,
-                };
-            }
+            let min_inflight_older = self
+                .in_flight
+                .keys()
+                .copied()
+                .filter(|&s| s < frame_seq)
+                .min();
+            self.last_completed_seq = match min_inflight_older {
+                Some(floor) => floor.saturating_sub(1),
+                None => frame_seq,
+            };
+            return UdpReassemblyOutcome {
+                completed_frame: Some(payload.to_vec()),
+                loss_detected: expired_older_loss,
+                fec_recovered: false,
+                rtx_recovered: is_rtx,
+                nack_requests,
+            };
         }
 
         let loss_detected = self.evict_stale(frame_seq, now);
@@ -956,20 +977,21 @@ impl UdpVideoReassembler {
     }
 }
 
-const RTX_RING_CAP: usize = 512;
+const RTX_FRAME_RING_CAP: usize = 32;
 const RTX_MAX_AGE: Duration = Duration::from_millis(650);
 
-struct CachedVideoFragment {
+struct CachedSentVideoFrame {
     frame_seq: u32,
-    frag_idx: u16,
+    frag_total: u16,
     sent_at: Instant,
-    plaintext: Vec<u8>,
+    payload: Arc<[u8]>,
 }
 
-/// Bounded 512-slot sent-fragment cache + token-bucket RTX bandwidth cap (`rtx_cap_bps`) and
-/// 650ms late-packet rejection guard so NACK bursts recover 1080p keyframes cleanly over WAN.
+/// Zero-fragment-clone 32-frame sent ring + token-bucket RTX bandwidth cap (`rtx_cap_bps`) and
+/// 650ms late-packet rejection guard. Stores 1 `Arc<[u8]>` per frame instead of 80+ fragment `Vec`s,
+/// slicing out individual 1180-byte chunks lazily only when a NACK actually arrives!
 struct UdpRtxSentCache {
-    ring: std::collections::VecDeque<CachedVideoFragment>,
+    ring: std::collections::VecDeque<CachedSentVideoFrame>,
     cap_bytes_per_sec: f64,
     tokens_bytes: f64,
     last_refill: Instant,
@@ -980,7 +1002,7 @@ struct UdpRtxSentCache {
 impl UdpRtxSentCache {
     fn new(now: Instant) -> Self {
         Self {
-            ring: std::collections::VecDeque::with_capacity(RTX_RING_CAP),
+            ring: std::collections::VecDeque::with_capacity(RTX_FRAME_RING_CAP),
             cap_bytes_per_sec: 512.0 * 1024.0,
             tokens_bytes: 256.0 * 1024.0,
             last_refill: now,
@@ -994,28 +1016,23 @@ impl UdpRtxSentCache {
         self.cap_bytes_per_sec = cap;
     }
 
-    fn record_sent_frame(&mut self, frame_seq: u32, encoded_frame: &[u8], now: Instant) {
-        let chunks: Vec<&[u8]> = encoded_frame.chunks(MAX_UDP_VIDEO_CHUNK).collect();
-        let frag_total = chunks.len() as u16;
-        if frag_total == 0 || frag_total > MAX_VIDEO_FRAGS_PER_FRAME {
+    fn record_sent_frame(&mut self, frame_seq: u32, encoded_frame: Arc<[u8]>, now: Instant) {
+        if encoded_frame.is_empty() {
             return;
         }
-        for (idx, &ch) in chunks.iter().enumerate() {
-            if self.ring.len() >= RTX_RING_CAP {
-                self.ring.pop_front();
-            }
-            let mut plain = Vec::with_capacity(8 + ch.len());
-            plain.extend_from_slice(&frame_seq.to_le_bytes());
-            plain.extend_from_slice(&(idx as u16).to_le_bytes());
-            plain.extend_from_slice(&frag_total.to_le_bytes());
-            plain.extend_from_slice(ch);
-            self.ring.push_back(CachedVideoFragment {
-                frame_seq,
-                frag_idx: idx as u16,
-                sent_at: now,
-                plaintext: plain,
-            });
+        let total_chunks = encoded_frame.len().div_ceil(MAX_UDP_VIDEO_CHUNK);
+        if total_chunks == 0 || total_chunks > MAX_VIDEO_FRAGS_PER_FRAME as usize {
+            return;
         }
+        if self.ring.len() >= RTX_FRAME_RING_CAP {
+            self.ring.pop_front();
+        }
+        self.ring.push_back(CachedSentVideoFrame {
+            frame_seq,
+            frag_total: total_chunks as u16,
+            sent_at: now,
+            payload: encoded_frame,
+        });
     }
 
     fn fetch_for_rtx(&mut self, frame_seq: u32, frag_idx: u16, now: Instant) -> Option<Vec<u8>> {
@@ -1024,22 +1041,32 @@ impl UdpRtxSentCache {
         let max_burst = (self.cap_bytes_per_sec * 0.75).max(128.0 * 1024.0);
         self.tokens_bytes = (self.tokens_bytes + elapsed * self.cap_bytes_per_sec).min(max_burst);
 
-        let found = self
-            .ring
-            .iter()
-            .rev()
-            .find(|c| c.frame_seq == frame_seq && c.frag_idx == frag_idx)?;
+        let found = self.ring.iter().rev().find(|c| c.frame_seq == frame_seq)?;
+        if frag_idx >= found.frag_total {
+            return None;
+        }
         if now.saturating_duration_since(found.sent_at) > RTX_MAX_AGE {
             self.late_rejected_count = self.late_rejected_count.saturating_add(1);
             return None;
         }
-        let cost = found.plaintext.len() as f64;
+        let start = (frag_idx as usize) * MAX_UDP_VIDEO_CHUNK;
+        if start >= found.payload.len() {
+            return None;
+        }
+        let end = (start + MAX_UDP_VIDEO_CHUNK).min(found.payload.len());
+        let slice = &found.payload[start..end];
+        let cost = (8 + slice.len()) as f64;
         if self.tokens_bytes < cost {
             self.budget_rejected_count = self.budget_rejected_count.saturating_add(1);
             return None;
         }
         self.tokens_bytes -= cost;
-        Some(found.plaintext.clone())
+        let mut plain = Vec::with_capacity(8 + slice.len());
+        plain.extend_from_slice(&frame_seq.to_le_bytes());
+        plain.extend_from_slice(&frag_idx.to_le_bytes());
+        plain.extend_from_slice(&found.frag_total.to_le_bytes());
+        plain.extend_from_slice(slice);
+        Some(plain)
     }
 }
 
@@ -1105,14 +1132,15 @@ impl HostUdpSessionHandle {
             Some((a, seen)) if seen.elapsed() < Duration::from_secs(5) => a,
             _ => return false,
         };
+        let shared_encoded: Arc<[u8]> = Arc::from(encoded);
         if let Ok(mut rtx) = self.slot.rtx_cache.lock() {
-            rtx.record_sent_frame(frame_seq, encoded, Instant::now());
+            rtx.record_sent_frame(frame_seq, Arc::clone(&shared_encoded), Instant::now());
         }
         // Offload multi-block parity XOR + AEAD sealing onto the dedicated blocking worker pool
         // so large keyframes never stall the async network I/O thread.
         let dgrams_opt = if fec_group_size >= 2 && encoded.len() > MAX_UDP_VIDEO_CHUNK * 6 {
             let cipher_clone = Arc::clone(&self.slot.cipher);
-            let payload_owned = encoded.to_vec();
+            let payload_owned = Arc::clone(&shared_encoded);
             tokio::task::spawn_blocking(move || {
                 fragment_and_seal_video_frame_with_fec(
                     &cipher_clone,
@@ -1128,7 +1156,7 @@ impl HostUdpSessionHandle {
             fragment_and_seal_video_frame_with_fec(
                 &self.slot.cipher,
                 frame_seq,
-                encoded,
+                &shared_encoded,
                 fec_group_size,
             )
         };
@@ -1137,10 +1165,15 @@ impl HostUdpSessionHandle {
         };
         let total_dgrams = dgrams.len();
         for (idx, dgram) in dgrams.into_iter().enumerate() {
-            // Smooth micro-burst pacing on multi-fragment keyframes (>10 packets, ~210 Mbps ceiling)
-            // prevents router/NAT/OS UDP socket queue tail drops while adding <4ms to a 100 KB IDR!
-            if total_dgrams > 10 && idx > 0 && idx % 8 == 0 {
-                tokio::time::sleep(Duration::from_micros(350)).await;
+            // Avoid Tokio's 1ms+ timer-wheel granularity trap on <=48 datagram frames:
+            // push bursts straight into the 4 MiB kernel socket buffer via non-blocking `try_send_to`,
+            // yielding cooperatively every 32 packets (and 1ms pacing only above 64-datagram jumbo IDRs).
+            if idx > 0 && idx % 32 == 0 {
+                if total_dgrams > 64 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                } else {
+                    tokio::task::yield_now().await;
+                }
             }
             if self.mux.send_datagram(&dgram, addr).await.is_err() {
                 return false;
@@ -1176,12 +1209,16 @@ fn bind_companion_ipv6_udp_socket(local_port: u16) -> Option<Arc<UdpSocket>> {
 
 impl HostUdpMux {
     async fn send_datagram(&self, dgram: &[u8], addr: SocketAddr) -> std::io::Result<usize> {
-        if addr.is_ipv6() {
-            if let Some(ref v6) = self.socket_v6 {
-                return v6.send_to(dgram, addr).await;
-            }
+        let sock = if addr.is_ipv6() {
+            self.socket_v6.as_ref().unwrap_or(&self.socket)
+        } else {
+            &self.socket
+        };
+        match sock.try_send_to(dgram, addr) {
+            Ok(n) => Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => sock.send_to(dgram, addr).await,
+            Err(e) => Err(e),
         }
-        self.socket.send_to(dgram, addr).await
     }
 
     pub fn bind_matching(tcp_bind_ip: std::net::IpAddr, preferred_port: u16) -> Option<Arc<Self>> {
@@ -1265,66 +1302,87 @@ impl HostUdpMux {
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             loop {
-                let Ok((n, peer)) = rx_sock.recv_from(&mut buf).await else {
+                let Ok((mut n, mut peer)) = rx_sock.recv_from(&mut buf).await else {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                     continue;
                 };
-                let pkt = &buf[..n];
-                if pkt.len() >= 20 && pkt[0..2] == KRP_UDP_MAGIC && pkt[2] == UDP_PKT_RELAY_BIND_ACK {
-                    continue;
-                }
-                let Some(sid) = peek_datagram_session_id(pkt) else {
-                    continue;
-                };
-                let slot = mux_rx
-                    .sessions
-                    .lock()
-                    .ok()
-                    .and_then(|m| m.get(&sid).cloned());
-                let Some(slot) = slot else {
-                    continue;
-                };
-                let Some((kind, plain)) = slot.cipher.open_datagram(DIR_CLIENT_TO_HOST, pkt) else {
-                    continue;
-                };
-                if let Ok(mut g) = slot.peer_addr.lock() {
-                    *g = Some((peer, Instant::now()));
-                }
-                match kind {
-                    UDP_PKT_PROBE => {
-                        if let Ok(ack) = slot
-                            .cipher
-                            .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, &plain)
-                        {
-                            let _ = rx_sock.send_to(&ack, peer).await;
+                for batch_i in 0..32usize {
+                    if batch_i > 0 {
+                        match rx_sock.try_recv_from(&mut buf) {
+                            Ok((next_n, next_peer)) => {
+                                n = next_n;
+                                peer = next_peer;
+                            }
+                            Err(_) => break,
                         }
                     }
-                    UDP_PKT_CTRL_INPUT => {
-                        let _ = slot.inbound_tx.send(plain);
+                    let pkt = &mut buf[..n];
+                    if pkt.len() >= 20
+                        && pkt[0..2] == KRP_UDP_MAGIC
+                        && pkt[2] == UDP_PKT_RELAY_BIND_ACK
+                    {
+                        continue;
                     }
-                    UDP_PKT_VIDEO_NACK => {
-                        if let Some((fseq, indices)) = decode_video_nack_payload(&plain) {
-                            let now = Instant::now();
-                            let mut rtx_pkts: Vec<Vec<u8>> = Vec::new();
-                            if let Ok(mut cache) = slot.rtx_cache.lock() {
-                                for idx in indices {
-                                    if let Some(frag_plain) = cache.fetch_for_rtx(fseq, idx, now) {
-                                        if let Ok(dgram) = slot.cipher.seal_datagram(
-                                            UDP_PKT_VIDEO_RTX,
-                                            DIR_HOST_TO_CLIENT,
-                                            &frag_plain,
-                                        ) {
-                                            rtx_pkts.push(dgram);
+                    let Some(sid) = peek_datagram_session_id(pkt) else {
+                        continue;
+                    };
+                    let slot = mux_rx
+                        .sessions
+                        .lock()
+                        .ok()
+                        .and_then(|m| m.get(&sid).cloned());
+                    let Some(slot) = slot else {
+                        continue;
+                    };
+                    let Some((kind, plain)) =
+                        slot.cipher.open_datagram_in_place(DIR_CLIENT_TO_HOST, pkt)
+                    else {
+                        continue;
+                    };
+                    if let Ok(mut g) = slot.peer_addr.lock() {
+                        *g = Some((peer, Instant::now()));
+                    }
+                    match kind {
+                        UDP_PKT_PROBE => {
+                            if let Ok(ack) = slot
+                                .cipher
+                                .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, plain)
+                            {
+                                if rx_sock.try_send_to(&ack, peer).is_err() {
+                                    let _ = rx_sock.send_to(&ack, peer).await;
+                                }
+                            }
+                        }
+                        UDP_PKT_CTRL_INPUT => {
+                            let _ = slot.inbound_tx.send(plain.to_vec());
+                        }
+                        UDP_PKT_VIDEO_NACK => {
+                            if let Some((fseq, indices)) = decode_video_nack_payload(plain) {
+                                let now = Instant::now();
+                                let mut rtx_pkts: Vec<Vec<u8>> = Vec::with_capacity(indices.len());
+                                if let Ok(mut cache) = slot.rtx_cache.lock() {
+                                    for idx in indices {
+                                        if let Some(frag_plain) = cache.fetch_for_rtx(fseq, idx, now)
+                                        {
+                                            if let Ok(dgram) = slot.cipher.seal_datagram(
+                                                UDP_PKT_VIDEO_RTX,
+                                                DIR_HOST_TO_CLIENT,
+                                                &frag_plain,
+                                            ) {
+                                                rtx_pkts.push(dgram);
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            for dgram in rtx_pkts {
-                                let _ = rx_sock.send_to(&dgram, peer).await;
+                                for dgram in rtx_pkts {
+                                    if rx_sock.try_send_to(&dgram, peer).is_err() {
+                                        let _ = rx_sock.send_to(&dgram, peer).await;
+                                    }
+                                }
                             }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
         });
@@ -1446,6 +1504,13 @@ pub fn open_host_datagram(cipher: &KrpUdpCipher, packet: &[u8]) -> Option<(u8, V
     cipher.open_datagram(DIR_HOST_TO_CLIENT, packet)
 }
 
+pub fn open_host_datagram_in_place<'a>(
+    cipher: &KrpUdpCipher,
+    packet: &'a mut [u8],
+) -> Option<(u8, &'a [u8])> {
+    cipher.open_datagram_in_place(DIR_HOST_TO_CLIENT, packet)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1557,7 +1622,7 @@ mod tests {
         let orig_frame: Vec<u8> = (0..5200).map(|i| ((i * 19 + 7) & 0xff) as u8).collect();
         let now = Instant::now();
         let mut rtx_cache = UdpRtxSentCache::new(now);
-        rtx_cache.record_sent_frame(12, &orig_frame, now);
+        rtx_cache.record_sent_frame(12, Arc::from(orig_frame.as_slice()), now);
         let dgrams = fragment_and_seal_video_frame_with_fec(&host_cipher, 12, &orig_frame, 0).unwrap();
         assert_eq!(dgrams.len(), 5);
 

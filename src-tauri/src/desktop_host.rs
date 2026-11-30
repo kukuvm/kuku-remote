@@ -2169,7 +2169,19 @@ mod platform {
         1
     }
 
+    static WIN_MONITOR_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, Vec<DesktopMonitorInfo>)>>,
+    > = std::sync::OnceLock::new();
+
     pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
+        let cache = WIN_MONITOR_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(guard) = cache.lock() {
+            if let Some((ref ts, ref cached)) = *guard {
+                if ts.elapsed() < std::time::Duration::from_millis(1000) && !cached.is_empty() {
+                    return cached.clone();
+                }
+            }
+        }
         let mut list: Vec<DesktopMonitorInfo> = Vec::new();
         unsafe {
             EnumDisplayMonitors(
@@ -2192,6 +2204,9 @@ mod platform {
                 native_id: 0,
             });
         }
+        if let Ok(mut guard) = cache.lock() {
+            *guard = Some((std::time::Instant::now(), list.clone()));
+        }
         list
     }
 
@@ -2212,6 +2227,11 @@ mod platform {
     > = std::sync::OnceLock::new();
 
     fn reset_win_capture_caches() {
+        if let Some(mc) = WIN_MONITOR_CACHE.get() {
+            if let Ok(mut g) = mc.lock() {
+                *g = None;
+            }
+        }
         if let Some(dxgi) = WIN_DXGI_CACHE.get() {
             if let Ok(mut g) = dxgi.lock() {
                 g.duplicator = None;
@@ -3390,6 +3410,12 @@ mod platform {
         send_inputs(&batch);
     }
 
+    static WIN_STD_CURSORS: std::sync::OnceLock<[(usize, CursorShapeKind); 10]> =
+        std::sync::OnceLock::new();
+    static WIN_LAST_CURSOR_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<(usize, u32, CursorShapeSync)>,
+    > = std::sync::OnceLock::new();
+
     pub fn current_cursor_shape() -> CursorShapeSync {
         unsafe {
             let mut ci = CURSORINFO {
@@ -3410,34 +3436,43 @@ mod platform {
                 };
             }
             let hc = ci.h_cursor;
+            let hc_key = hc as usize;
+            let cache =
+                WIN_LAST_CURSOR_CACHE.get_or_init(|| std::sync::Mutex::new((0, 0, CursorShapeSync::default())));
+            if let Ok(g) = cache.lock() {
+                if g.0 == hc_key && g.1 == ci.flags && hc_key != 0 {
+                    return g.2;
+                }
+            }
+            let std_table = WIN_STD_CURSORS.get_or_init(|| {
+                [
+                    (LoadCursorW(ptr::null_mut(), 32649) as usize, CursorShapeKind::Pointer),
+                    (LoadCursorW(ptr::null_mut(), 32513) as usize, CursorShapeKind::Text),
+                    (LoadCursorW(ptr::null_mut(), 32515) as usize, CursorShapeKind::Crosshair),
+                    (LoadCursorW(ptr::null_mut(), 32644) as usize, CursorShapeKind::EwResize),
+                    (LoadCursorW(ptr::null_mut(), 32645) as usize, CursorShapeKind::NsResize),
+                    (LoadCursorW(ptr::null_mut(), 32642) as usize, CursorShapeKind::NwseResize),
+                    (LoadCursorW(ptr::null_mut(), 32643) as usize, CursorShapeKind::NeswResize),
+                    (LoadCursorW(ptr::null_mut(), 32648) as usize, CursorShapeKind::NotAllowed),
+                    (LoadCursorW(ptr::null_mut(), 32514) as usize, CursorShapeKind::Wait),
+                    (LoadCursorW(ptr::null_mut(), 32650) as usize, CursorShapeKind::Wait),
+                ]
+            });
             let (hx, hy) = cursor_hotspot_win32(hc);
-            let shape = if hc == LoadCursorW(ptr::null_mut(), 32649) {
-                CursorShapeKind::Pointer // IDC_HAND
-            } else if hc == LoadCursorW(ptr::null_mut(), 32513) {
-                CursorShapeKind::Text // IDC_IBEAM
-            } else if hc == LoadCursorW(ptr::null_mut(), 32515) {
-                CursorShapeKind::Crosshair // IDC_CROSS
-            } else if hc == LoadCursorW(ptr::null_mut(), 32644) {
-                CursorShapeKind::EwResize // IDC_SIZEWE
-            } else if hc == LoadCursorW(ptr::null_mut(), 32645) {
-                CursorShapeKind::NsResize // IDC_SIZENS
-            } else if hc == LoadCursorW(ptr::null_mut(), 32642) {
-                CursorShapeKind::NwseResize // IDC_SIZENWSE
-            } else if hc == LoadCursorW(ptr::null_mut(), 32643) {
-                CursorShapeKind::NeswResize // IDC_SIZENESW
-            } else if hc == LoadCursorW(ptr::null_mut(), 32648) {
-                CursorShapeKind::NotAllowed // IDC_NO
-            } else if hc == LoadCursorW(ptr::null_mut(), 32514) || hc == LoadCursorW(ptr::null_mut(), 32650) {
-                CursorShapeKind::Wait // IDC_WAIT / IDC_APPSTARTING
-            } else {
-                CursorShapeKind::Default
-            };
-            CursorShapeSync {
+            let shape = std_table
+                .iter()
+                .find_map(|&(k, s)| (k != 0 && k == hc_key).then_some(s))
+                .unwrap_or(CursorShapeKind::Default);
+            let resolved = CursorShapeSync {
                 shape,
                 visible: true,
                 hot_x: hx.clamp(0, 255) as u16,
                 hot_y: hy.clamp(0, 255) as u16,
+            };
+            if let Ok(mut g) = cache.lock() {
+                *g = (hc_key, ci.flags, resolved);
             }
+            resolved
         }
     }
 

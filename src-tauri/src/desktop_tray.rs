@@ -7,7 +7,7 @@
 //!    (`host-guard-banner`) whenever ≥1 remote controller is connected, showing live controller
 //!    identity, elapsed time, real-time behavior, and a 1-click Disconnect button.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::AppHandle;
 #[cfg(not(mobile))]
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
