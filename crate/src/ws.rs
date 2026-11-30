@@ -44,10 +44,20 @@ pub(crate) fn rustls_http_client_config() -> io::Result<rustls::ClientConfig> {
     Ok(cfg)
 }
 
-/// Unified WebSocket byte stream supporting plain `ws://` TCP and `wss://` TLS connections.
+/// Unified WebSocket byte stream supporting plain `ws://` TCP, `wss://` TLS, and NAT-punched `udp://` connections.
 pub enum WsStream {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+    Udp(crate::udp_stream::UdpReliableStream),
+}
+
+impl WsStream {
+    pub fn shared_client_udp(&self) -> Option<Arc<crate::udp_stream::SharedClientUdpTransport>> {
+        match self {
+            WsStream::Udp(u) => u.shared_client_udp(),
+            _ => None,
+        }
+    }
 }
 
 impl AsyncRead for WsStream {
@@ -59,6 +69,7 @@ impl AsyncRead for WsStream {
         match self.get_mut() {
             WsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
+            WsStream::Udp(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -72,6 +83,7 @@ impl AsyncWrite for WsStream {
         match self.get_mut() {
             WsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+            WsStream::Udp(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -79,6 +91,7 @@ impl AsyncWrite for WsStream {
         match self.get_mut() {
             WsStream::Plain(s) => Pin::new(s).poll_flush(cx),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+            WsStream::Udp(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -86,6 +99,7 @@ impl AsyncWrite for WsStream {
         match self.get_mut() {
             WsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+            WsStream::Udp(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -145,6 +159,13 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
 /// Performs an HTTP/1.1 WebSocket server upgrade handshake and returns `(request_path, raw_stream)`.
 pub async fn accept_ws_upgrade(stream: TcpStream) -> io::Result<(String, TcpStream)> {
     configure_low_latency_tcp(&stream);
+    accept_ws_upgrade_stream(stream).await
+}
+
+/// Generic HTTP/1.1 WebSocket server upgrade over any async byte stream (`TcpStream` or `UdpReliableStream`).
+pub async fn accept_ws_upgrade_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+) -> io::Result<(String, S)> {
     let mut reader = BufReader::new(stream);
     let mut req_line = String::new();
     let first_n = tokio::time::timeout(
@@ -211,9 +232,16 @@ fn strip_port_for_sni(authority: &str) -> &str {
     }
 }
 
-/// Parses either `host:port`, `ws://host[:port]/path?query`, or `wss://host[:port]/path?query`.
+/// Parses either `host:port`, `ws://host[:port]/path?query`, `wss://host[:port]/path?query`, or `udp://host:port`.
 pub fn parse_ws_endpoint(target: &str, default_path: &str) -> io::Result<(String, String, String)> {
     let trimmed = target.trim();
+    if let Some(rest) = trimmed.strip_prefix("udp://") {
+        let (authority, path_and_query) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, default_path),
+        };
+        return Ok((authority.to_owned(), authority.to_owned(), path_and_query.to_owned()));
+    }
     if let Some(rest) = trimmed.strip_prefix("wss://") {
         let (authority, path_and_query) = match rest.find('/') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
@@ -277,11 +305,21 @@ fn promote_winning_addr(tcp_addr: &str, winner: SocketAddr) {
     }
 }
 
+/// Tunes a localhost `127.0.0.1` `frame_ws` socket with `TCP_NODELAY` and `4 MiB` kernel buffers so
+/// Win32 modal window drag/resize loops (`WM_ENTERSIZEMOVE`) never stall or drop the WebView stream.
+pub fn tune_loopback_frame_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock_ref = socket2::SockRef::from(stream);
+    let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+}
+
 pub(crate) fn configure_low_latency_tcp(stream: &TcpStream) {
     let _ = stream.set_nodelay(true);
     let sock_ref = socket2::SockRef::from(stream);
     let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
     let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    let _ = sock_ref.set_tos_v4(0x88); // DSCP AF41 low-latency WMM AC_VI queue
     let ka = socket2::TcpKeepalive::new()
         .with_time(Duration::from_secs(15))
         .with_interval(Duration::from_secs(5));
@@ -662,11 +700,21 @@ pub async fn client_ws_connect_with_caps(
     Vec<u8>,
     Option<kuku_proto::RelayTransportCapabilities>,
 )> {
-    let use_tls = addr_or_ws_url.trim().starts_with("wss://");
+    let trimmed_target = addr_or_ws_url.trim();
+    let use_udp = trimmed_target.starts_with("udp://");
+    let use_tls = trimmed_target.starts_with("wss://");
     let (tcp_addr, host_hdr, path) = parse_ws_endpoint(addr_or_ws_url, default_path)?;
-    let tcp = fast_tcp_connect(&tcp_addr, Duration::from_secs(6)).await?;
 
-    let stream = if use_tls {
+    let stream = if use_udp {
+        let peer_sock = tcp_addr.parse::<SocketAddr>().map_err(|e| {
+            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid UDP endpoint {tcp_addr}: {e}"))
+        })?;
+        let udp_s =
+            crate::udp_stream::connect_udp_reliable_stream(peer_sock, Duration::from_millis(1200))
+                .await?;
+        WsStream::Udp(udp_s)
+    } else if use_tls {
+        let tcp = fast_tcp_connect(&tcp_addr, Duration::from_secs(6)).await?;
         let tls_cfg = rustls_client_config()?;
         let connector = tokio_rustls::TlsConnector::from(tls_cfg);
         let sni_host = strip_port_for_sni(&host_hdr).to_owned();
@@ -682,6 +730,7 @@ pub async fn client_ws_connect_with_caps(
         .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, format!("TLS handshake failed: {e}")))?;
         WsStream::Tls(Box::new(tls_stream))
     } else {
+        let tcp = fast_tcp_connect(&tcp_addr, Duration::from_secs(6)).await?;
         WsStream::Plain(tcp)
     };
 

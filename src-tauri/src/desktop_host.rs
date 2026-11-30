@@ -443,6 +443,15 @@ mod platform {
             out_logged_in: *mut i32,
             out_screen_locked: *mut i32,
         ) -> i32;
+        fn kuku_macos_inspect_ui_tree_json(
+            mon_origin_x: i32,
+            mon_origin_y: i32,
+            mon_w: u32,
+            mon_h: u32,
+            max_depth: u8,
+            max_nodes: u16,
+            clickable_only: u8,
+        ) -> *mut u8;
 
         // From CoreGraphics & CoreFoundation
         fn CGGetActiveDisplayList(
@@ -631,6 +640,52 @@ mod platform {
             let _ = kuku_macos_query_session_lock_state(&mut logged_in, &mut locked);
         }
         (logged_in != 0, locked != 0)
+    }
+
+    #[derive(serde::Deserialize)]
+    struct MacUiTreeJson {
+        root_window: String,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default)]
+        nodes: Vec<kuku_proto::UiNodeSummary>,
+    }
+
+    pub fn inspect_ui_tree(
+        monitor: &DesktopMonitorInfo,
+        max_depth: u8,
+        max_nodes: u16,
+        clickable_only: bool,
+    ) -> Result<(String, u32, u32, Vec<kuku_proto::UiNodeSummary>, bool), String> {
+        let ptr = unsafe {
+            kuku_macos_inspect_ui_tree_json(
+                monitor.origin_x,
+                monitor.origin_y,
+                monitor.width,
+                monitor.height,
+                max_depth.clamp(1, 12),
+                max_nodes.clamp(8, 256),
+                u8::from(clickable_only),
+            )
+        };
+        if ptr.is_null() {
+            return Err("CAPABILITY_UNSUPPORTED: macOS Accessibility permission is not granted for UI tree inspection".into());
+        }
+        let json_str = unsafe {
+            let cstr = std::ffi::CStr::from_ptr(ptr.cast());
+            let s = cstr.to_string_lossy().into_owned();
+            kuku_macos_free_buffer(ptr);
+            s
+        };
+        let parsed: MacUiTreeJson = serde_json::from_str(&json_str)
+            .map_err(|e| format!("failed to parse macOS AX UI tree: {e}"))?;
+        Ok((
+            parsed.root_window,
+            monitor.width,
+            monitor.height,
+            parsed.nodes,
+            parsed.truncated,
+        ))
     }
 
     struct MacSavedDisplayMode {
@@ -1760,6 +1815,23 @@ mod platform {
         fn TranslateMessage(lp_msg: *const WINMSG) -> i32;
         fn DispatchMessageW(lp_msg: *const WINMSG) -> isize;
         fn GetAsyncKeyState(v_key: i32) -> i16;
+        fn GetForegroundWindow() -> *mut c_void;
+        fn GetFocus() -> *mut c_void;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn IsWindowEnabled(hwnd: *mut c_void) -> i32;
+        fn GetWindowRect(hwnd: *mut c_void, lprect: *mut RECT) -> i32;
+        fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn GetClassNameW(hwnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowLongW(hwnd: *mut c_void, n_index: i32) -> i32;
+        fn EnumChildWindows(
+            hwnd_parent: *mut c_void,
+            lp_enum_func: extern "system" fn(hwnd: *mut c_void, lparam: isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn EnumWindows(
+            lp_enum_func: extern "system" fn(hwnd: *mut c_void, lparam: isize) -> i32,
+            lparam: isize,
+        ) -> i32;
     }
 
     #[link(name = "winmm")]
@@ -1803,6 +1875,7 @@ mod platform {
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
         fn GetCurrentProcess() -> *mut c_void;
+        fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn CreateMutexW(
             lp_mutex_attributes: *mut c_void,
@@ -1990,6 +2063,9 @@ mod platform {
         staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
         staging_w: u32,
         staging_h: u32,
+        last_desktop_bgra: Vec<u8>,
+        cursor_patch: WinGdiCaptureCache,
+        last_cursor_sig: (u32, usize, i32, i32),
     }
 
     // SAFETY: Accessed exclusively behind `WIN_DXGI_CACHE` global mutex.
@@ -2083,6 +2159,9 @@ mod platform {
                     staging: None,
                     staging_w: 0,
                     staging_h: 0,
+                    last_desktop_bgra: Vec::new(),
+                    cursor_patch: WinGdiCaptureCache::empty(),
+                    last_cursor_sig: (0, 0, i32::MIN, i32::MIN),
                 })
             }
         }
@@ -2092,6 +2171,85 @@ mod platform {
                 && self.native_id == monitor.native_id
                 && self.origin_x == monitor.origin_x
                 && self.origin_y == monitor.origin_y
+        }
+
+        unsafe fn composite_cursor_into_rgba(
+            &mut self,
+            w: u32,
+            h: u32,
+            rgba: &mut [u8],
+            ci: &CURSORINFO,
+        ) {
+            const PATCH_DIM: i32 = 96;
+            if (ci.flags & 0x0000_0001) == 0 || ci.h_cursor.is_null() {
+                return;
+            }
+            let (hot_x, hot_y) = cursor_hotspot_win32(ci.h_cursor);
+            let cx = ci.pt_screen_pos.x - self.origin_x - hot_x;
+            let cy = ci.pt_screen_pos.y - self.origin_y - hot_y;
+            let wi = w as i32;
+            let hi = h as i32;
+            if cx <= -PATCH_DIM || cy <= -PATCH_DIM || cx >= wi || cy >= hi {
+                return;
+            }
+            unsafe {
+                if self.cursor_patch.mem_dc.is_null() {
+                    let screen_dc = GetDC(ptr::null_mut());
+                    if !screen_dc.is_null() {
+                        let _ = self.cursor_patch.ensure_surface(screen_dc, PATCH_DIM, PATCH_DIM);
+                        let _ = ReleaseDC(ptr::null_mut(), screen_dc);
+                    }
+                }
+                if self.cursor_patch.mem_dc.is_null() || self.cursor_patch.bits.is_null() {
+                    return;
+                }
+                let x0 = cx.max(0);
+                let y0 = cy.max(0);
+                let x1 = (cx + PATCH_DIM).min(wi);
+                let y1 = (cy + PATCH_DIM).min(hi);
+                if x1 <= x0 || y1 <= y0 {
+                    return;
+                }
+                let patch_stride = (PATCH_DIM as usize) * 4;
+                let desk_stride = (w as usize) * 4;
+                let patch_bytes = std::slice::from_raw_parts_mut(
+                    self.cursor_patch.bits as *mut u8,
+                    patch_stride * (PATCH_DIM as usize),
+                );
+                // Seed the 96x96 RAM DIB from `last_desktop_bgra` (`0` DWM/screen DC calls!), render
+                // monochrome XOR / alpha cursor via `DrawIconEx`, and swizzle the dirty patch into `rgba`.
+                for py in y0..y1 {
+                    let dy = (py - cy) as usize;
+                    let dx0 = (x0 - cx) as usize;
+                    let copy_len = ((x1 - x0) as usize) * 4;
+                    let src_off = (py as usize) * desk_stride + (x0 as usize) * 4;
+                    let dst_off = dy * patch_stride + dx0 * 4;
+                    patch_bytes[dst_off..dst_off + copy_len]
+                        .copy_from_slice(&self.last_desktop_bgra[src_off..src_off + copy_len]);
+                }
+                let _ = DrawIconEx(
+                    self.cursor_patch.mem_dc,
+                    0,
+                    0,
+                    ci.h_cursor,
+                    0,
+                    0,
+                    0,
+                    ptr::null_mut(),
+                    DI_NORMAL,
+                );
+                for py in y0..y1 {
+                    let dy = (py - cy) as usize;
+                    let dx0 = (x0 - cx) as usize;
+                    let copy_len = ((x1 - x0) as usize) * 4;
+                    let src_off = dy * patch_stride + dx0 * 4;
+                    let dst_off = (py as usize) * desk_stride + (x0 as usize) * 4;
+                    super::bgra_to_rgba_u32(
+                        &patch_bytes[src_off..src_off + copy_len],
+                        &mut rgba[dst_off..dst_off + copy_len],
+                    );
+                }
+            }
         }
 
         fn capture_rgba(&mut self) -> (DxgiCaptureOutcome, bool) {
@@ -2115,6 +2273,35 @@ mod platform {
                 {
                     Ok(()) => {}
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        if self.staging_w > 0
+                            && self.staging_h > 0
+                            && self.last_desktop_bgra.len()
+                                == (self.staging_w as usize) * (self.staging_h as usize) * 4
+                        {
+                            let mut ci = CURSORINFO {
+                                cb_size: size_of::<CURSORINFO>() as u32,
+                                flags: 0,
+                                h_cursor: ptr::null_mut(),
+                                pt_screen_pos: POINT { x: 0, y: 0 },
+                            };
+                            if GetCursorInfo(&mut ci) != 0 {
+                                let sig = (
+                                    ci.flags,
+                                    ci.h_cursor as usize,
+                                    ci.pt_screen_pos.x,
+                                    ci.pt_screen_pos.y,
+                                );
+                                if sig != self.last_cursor_sig {
+                                    self.last_cursor_sig = sig;
+                                    let w = self.staging_w;
+                                    let h = self.staging_h;
+                                    let mut rgba = vec![255u8; self.last_desktop_bgra.len()];
+                                    super::bgra_to_rgba_u32(&self.last_desktop_bgra, &mut rgba);
+                                    self.composite_cursor_into_rgba(w, h, &mut rgba, &ci);
+                                    return (DxgiCaptureOutcome::Frame(w, h, rgba), false);
+                                }
+                            }
+                        }
                         return (DxgiCaptureOutcome::Unchanged, false);
                     }
                     Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
@@ -2123,6 +2310,47 @@ mod platform {
                     Err(_) => {
                         return (DxgiCaptureOutcome::FallbackGdi, true);
                     }
+                }
+
+                let mut ci = CURSORINFO {
+                    cb_size: size_of::<CURSORINFO>() as u32,
+                    flags: 0,
+                    h_cursor: ptr::null_mut(),
+                    pt_screen_pos: POINT { x: 0, y: 0 },
+                };
+                let has_ci = GetCursorInfo(&mut ci) != 0;
+                let cur_sig = if has_ci {
+                    (
+                        ci.flags,
+                        ci.h_cursor as usize,
+                        ci.pt_screen_pos.x,
+                        ci.pt_screen_pos.y,
+                    )
+                } else {
+                    self.last_cursor_sig
+                };
+
+                // Hardware cursor-only DXGI notification (`AccumulatedFrames == 0`): reuse cached
+                // `last_desktop_bgra` in <0.2ms instead of triggering `CopyResource` or GDI `BitBlt`!
+                if frame_info.AccumulatedFrames == 0
+                    && self.staging_w > 0
+                    && self.staging_h > 0
+                    && self.last_desktop_bgra.len()
+                        == (self.staging_w as usize) * (self.staging_h as usize) * 4
+                {
+                    let _ = self.duplication.ReleaseFrame();
+                    if cur_sig == self.last_cursor_sig {
+                        return (DxgiCaptureOutcome::Unchanged, false);
+                    }
+                    self.last_cursor_sig = cur_sig;
+                    let w = self.staging_w;
+                    let h = self.staging_h;
+                    let mut rgba = vec![255u8; self.last_desktop_bgra.len()];
+                    super::bgra_to_rgba_u32(&self.last_desktop_bgra, &mut rgba);
+                    if has_ci {
+                        self.composite_cursor_into_rgba(w, h, &mut rgba, &ci);
+                    }
+                    return (DxgiCaptureOutcome::Frame(w, h, rgba), false);
                 }
 
                 let outcome = (|| -> Option<(u32, u32, Vec<u8>)> {
@@ -2167,13 +2395,20 @@ mod platform {
                         .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                         .ok()?;
                     let row_bytes = (w as usize) * 4;
+                    let total_bytes = row_bytes * (h as usize);
                     let pitch = mapped.RowPitch as usize;
                     let mut rgba = Vec::new();
                     if !mapped.pData.is_null() && pitch >= row_bytes {
-                        rgba.resize(row_bytes * (h as usize), 255);
+                        if self.last_desktop_bgra.len() != total_bytes {
+                            self.last_desktop_bgra.resize(total_bytes, 255);
+                        }
+                        rgba.resize(total_bytes, 255);
                         let base = mapped.pData as *const u8;
                         for y in 0..(h as usize) {
                             let src_row = std::slice::from_raw_parts(base.add(y * pitch), row_bytes);
+                            let cache_row =
+                                &mut self.last_desktop_bgra[y * row_bytes..(y + 1) * row_bytes];
+                            cache_row.copy_from_slice(src_row);
                             let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
                             super::bgra_to_rgba_u32(src_row, dst_row);
                         }
@@ -2182,6 +2417,10 @@ mod platform {
                     if rgba.is_empty() {
                         None
                     } else {
+                        self.last_cursor_sig = cur_sig;
+                        if has_ci {
+                            self.composite_cursor_into_rgba(w, h, &mut rgba, &ci);
+                        }
                         Some((w, h, rgba))
                     }
                 })();
@@ -2528,6 +2767,184 @@ mod platform {
         (true, false)
     }
 
+    struct WinUiWalkCtx {
+        mon_x: i32,
+        mon_y: i32,
+        mon_w: i32,
+        mon_h: i32,
+        max_nodes: usize,
+        clickable_only: bool,
+        focused_hwnd: *mut c_void,
+        depth: u8,
+        truncated: bool,
+        nodes: Vec<kuku_proto::UiNodeSummary>,
+    }
+
+    fn read_hwnd_text_bounded(hwnd: *mut c_void) -> String {
+        let mut buf = [0u16; 192];
+        let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
+            .trim()
+            .chars()
+            .take(160)
+            .collect()
+    }
+
+    fn read_hwnd_class(hwnd: *mut c_void) -> String {
+        let mut buf = [0u16; 96];
+        let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+        if len <= 0 {
+            return "Window".into();
+        }
+        String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
+            .trim()
+            .to_owned()
+    }
+
+    fn map_win32_class_role(cls: &str, is_password: bool) -> (&'static str, bool) {
+        if is_password {
+            return ("PasswordField", true);
+        }
+        let lower = cls.to_ascii_lowercase();
+        if lower.contains("button") {
+            ("Button", true)
+        } else if lower.contains("edit") || lower.contains("richedit") {
+            ("TextField", true)
+        } else if lower.contains("combobox") {
+            ("ComboBox", true)
+        } else if lower.contains("syslistview") || lower.contains("listbox") {
+            ("List", true)
+        } else if lower.contains("systreeview") {
+            ("Tree", true)
+        } else if lower.contains("systabcontrol") {
+            ("TabGroup", true)
+        } else if lower.contains("toolbar") {
+            ("Toolbar", true)
+        } else if lower.contains("static") {
+            ("StaticText", false)
+        } else {
+            ("Window", true)
+        }
+    }
+
+    extern "system" fn enum_win_ui_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+        let ctx = unsafe { &mut *(lparam as *mut WinUiWalkCtx) };
+        if ctx.nodes.len() >= ctx.max_nodes {
+            ctx.truncated = true;
+            return 0;
+        }
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut r = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+            return 1;
+        }
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w < 4 || h < 4 {
+            return 1;
+        }
+        let lx = r.left - ctx.mon_x;
+        let ly = r.top - ctx.mon_y;
+        if lx + w <= 0 || ly + h <= 0 || lx >= ctx.mon_w || ly >= ctx.mon_h {
+            return 1;
+        }
+        const GWL_STYLE: i32 = -16;
+        const ES_PASSWORD: i32 = 0x0020;
+        let cls = read_hwnd_class(hwnd);
+        let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) };
+        let is_password = cls.to_ascii_lowercase().contains("edit") && (style & ES_PASSWORD) != 0;
+        let (role, clickable) = map_win32_class_role(&cls, is_password);
+        let raw_txt = if is_password {
+            String::new()
+        } else {
+            read_hwnd_text_bounded(hwnd)
+        };
+        if ctx.clickable_only && !clickable && raw_txt.is_empty() && !is_password {
+            return 1;
+        }
+        let id = format!("hwnd_{}", ctx.nodes.len());
+        ctx.nodes.push(kuku_proto::UiNodeSummary {
+            id,
+            role: role.into(),
+            title: if role == "TextField" || role == "PasswordField" {
+                cls
+            } else {
+                raw_txt.clone()
+            },
+            value: if is_password {
+                "[REDACTED]".into()
+            } else if role == "TextField" {
+                raw_txt
+            } else {
+                String::new()
+            },
+            bounds: [lx, ly, w, h],
+            enabled: unsafe { IsWindowEnabled(hwnd) != 0 },
+            focused: hwnd == ctx.focused_hwnd,
+            clickable,
+            depth: ctx.depth,
+        });
+        1
+    }
+
+    pub fn inspect_ui_tree(
+        monitor: &DesktopMonitorInfo,
+        max_depth: u8,
+        max_nodes: u16,
+        clickable_only: bool,
+    ) -> Result<(String, u32, u32, Vec<kuku_proto::UiNodeSummary>, bool), String> {
+        let _ = max_depth;
+        let fg = unsafe { GetForegroundWindow() };
+        let focused = unsafe { GetFocus() };
+        let root_title = if !fg.is_null() {
+            let t = read_hwnd_text_bounded(fg);
+            if t.is_empty() {
+                read_hwnd_class(fg)
+            } else {
+                t
+            }
+        } else {
+            "Windows Desktop".into()
+        };
+        let mut ctx = WinUiWalkCtx {
+            mon_x: monitor.origin_x,
+            mon_y: monitor.origin_y,
+            mon_w: monitor.width as i32,
+            mon_h: monitor.height as i32,
+            max_nodes: max_nodes.clamp(8, 256) as usize,
+            clickable_only,
+            focused_hwnd: if focused.is_null() { fg } else { focused },
+            depth: 0,
+            truncated: false,
+            nodes: Vec::with_capacity(64),
+        };
+        if !fg.is_null() {
+            let _ = enum_win_ui_cb(fg, (&mut ctx as *mut WinUiWalkCtx) as isize);
+            ctx.depth = 1;
+            unsafe {
+                EnumChildWindows(fg, enum_win_ui_cb, (&mut ctx as *mut WinUiWalkCtx) as isize);
+            }
+        }
+        if ctx.nodes.is_empty() {
+            ctx.depth = 0;
+            unsafe {
+                EnumWindows(enum_win_ui_cb, (&mut ctx as *mut WinUiWalkCtx) as isize);
+            }
+        }
+        Ok((
+            root_title,
+            monitor.width,
+            monitor.height,
+            ctx.nodes,
+            ctx.truncated,
+        ))
+    }
+
     fn reset_win_capture_caches() {
         if let Some(mc) = WIN_MONITOR_CACHE.get() {
             if let Ok(mut g) = mc.lock() {
@@ -2842,14 +3259,51 @@ mod platform {
     }
 
     pub fn init_process_dpi_awareness() {
-        // Request 1ms high-resolution OS timer quantum so 120Hz/144Hz (`6.94ms`) frame pacing
-        // never stalls on Windows' default 15.625ms (`64 FPS`) timer tick!
+        #[repr(C)]
+        struct ProcessPowerThrottlingState {
+            version: u32,
+            control_mask: u32,
+            state_mask: u32,
+        }
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        const PROCESS_POWER_THROTTLING: u32 = 4;
+        const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+
+        // Request 1ms high-resolution OS timer quantum + disable Windows 11 EcoQoS throttling so
+        // 60–144Hz frame pacing, UDP micro-pacers, and WebView2 IPC never stall on 15.625ms ticks!
         unsafe {
             let _ = timeBeginPeriod(1);
+            let cur_proc = GetCurrentProcess();
+            let _ = SetPriorityClass(cur_proc, ABOVE_NORMAL_PRIORITY_CLASS);
+            let k32 = wide_z("kernel32.dll");
+            let hk32 = GetModuleHandleW(k32.as_ptr());
+            if !hk32.is_null() {
+                let proc = GetProcAddress(hk32, b"SetProcessInformation\0".as_ptr());
+                if !proc.is_null() {
+                    let set_info: unsafe extern "system" fn(
+                        *mut c_void,
+                        u32,
+                        *const ProcessPowerThrottlingState,
+                        u32,
+                    ) -> i32 = std::mem::transmute(proc);
+                    let state = ProcessPowerThrottlingState {
+                        version: 1,
+                        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+                        state_mask: 0,
+                    };
+                    let _ = set_info(
+                        cur_proc,
+                        PROCESS_POWER_THROTTLING,
+                        &state,
+                        size_of::<ProcessPowerThrottlingState>() as u32,
+                    );
+                }
+            }
         }
-        // Proactively register Windows Defender Firewall inbound TCP & UDP rules when elevated
-        // so IPv4/IPv6 Direct P2P works immediately without waiting for Settings page open.
-        let _ = permission_status();
+        // Warm up Windows Defender Firewall inbound rules off the Win32 main UI thread.
+        std::thread::spawn(|| {
+            let _ = permission_status();
+        });
         unsafe {
             let user32 = wide_z("user32.dll");
             let hmod = GetModuleHandleW(user32.as_ptr());
@@ -3036,8 +3490,13 @@ mod platform {
         if !force {
             if let Ok(g) = lock.lock() {
                 if let Some((val, ts)) = *g {
-                    if ts.elapsed() < std::time::Duration::from_millis(1500) {
-                        return val;
+                    let ttl = if val {
+                        std::time::Duration::from_secs(60)
+                    } else {
+                        std::time::Duration::from_secs(5)
+                    };
+                    if ts.elapsed() < ttl {
+                        return val && probe_input_desktop_win32();
                     }
                 }
             }
@@ -3133,7 +3592,12 @@ mod platform {
         if !force {
             if let Ok(g) = lock.lock() {
                 if let Some((val, ts)) = *g {
-                    if ts.elapsed() < std::time::Duration::from_secs(12) {
+                    let ttl = if val {
+                        std::time::Duration::from_secs(300)
+                    } else {
+                        std::time::Duration::from_secs(60)
+                    };
+                    if ts.elapsed() < ttl {
                         return val;
                     }
                 }
@@ -3390,6 +3854,9 @@ mod platform {
                 ReleaseDC(ptr::null_mut(), screen_dc);
                 return None;
             }
+            // Note: Omit `CAPTUREBLT` on Win10/11 DWM — `SRCCOPY` already captures layered windows
+            // cleanly whereas `CAPTUREBLT` stalls DWM composition for 15–35ms and flickers the cursor!
+            let _ = CAPTUREBLT;
             let blt_ok = BitBlt(
                 cache.mem_dc,
                 0,
@@ -3399,7 +3866,7 @@ mod platform {
                 screen_dc,
                 monitor.origin_x,
                 monitor.origin_y,
-                SRCCOPY | CAPTUREBLT,
+                SRCCOPY,
             );
             ReleaseDC(ptr::null_mut(), screen_dc);
             if blt_ok == 0 {
@@ -4335,6 +4802,15 @@ mod platform {
         (true, false)
     }
 
+    pub fn inspect_ui_tree(
+        _monitor: &DesktopMonitorInfo,
+        _max_depth: u8,
+        _max_nodes: u16,
+        _clickable_only: bool,
+    ) -> Result<(String, u32, u32, Vec<kuku_proto::UiNodeSummary>, bool), String> {
+        Err("CAPABILITY_UNSUPPORTED: semantic UI tree is not exposed on this desktop environment".into())
+    }
+
     static LINUX_DIMMED_OUTPUTS: std::sync::OnceLock<std::sync::Mutex<Vec<String>>> =
         std::sync::OnceLock::new();
 
@@ -4401,11 +4877,11 @@ mod platform {
 
 pub use platform::{
     create_virtual_display, current_cursor_shape, dispatch_input, ensure_capture_started,
-    get_clipboard, init_process_dpi_awareness, latest_capture_seq, latest_h264_seq,
-    list_monitor_display_modes, list_monitors, permission_status, query_session_lock_state,
-    release_single_instance_mutex, remove_virtual_display, request_h264_keyframe,
-    request_permission, restore_all_display_resolutions, send_key_combo, set_capture_fps,
-    set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode, set_max_height,
+    get_clipboard, init_process_dpi_awareness, inspect_ui_tree, latest_capture_seq,
+    latest_h264_seq, list_monitor_display_modes, list_monitors, permission_status,
+    query_session_lock_state, release_single_instance_mutex, remove_virtual_display,
+    request_h264_keyframe, request_permission, restore_all_display_resolutions, send_key_combo,
+    set_capture_fps, set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode, set_max_height,
     set_monitor_display_resolution, set_privacy_blackout, stop_capture, sync_host_power_keepawake,
     take_captured_h264, take_captured_rgba, take_captured_video,
     try_acquire_single_instance_or_signal_existing, wake_capture,

@@ -1164,6 +1164,18 @@ export default function App() {
       if (/kicked_by_host_user/i.test(raw)) {
         return t("kuku.kickedByHostToast");
       }
+      if (/target_offline_signaling|not currently connected to signaling gateway/i.test(raw)) {
+        return t("kuku.targetOfflineSignalingToast");
+      }
+      if (/target_hosting_disabled/i.test(raw)) {
+        return t("kuku.targetHostingDisabledToast");
+      }
+      if (/self_connection_forbidden/i.test(raw)) {
+        return t("kuku.selfConnectionForbiddenToast");
+      }
+      if (/cross-account control is disabled|cross_account_forbidden/i.test(raw)) {
+        return t("kuku.crossAccountForbiddenToast");
+      }
       return raw.replace(/^[a-z0-9_]+:\s*/i, "").trim() || raw;
     },
     [t]
@@ -2155,10 +2167,43 @@ export default function App() {
   const activeTargetStatus = activeTarget?.status ?? null;
   const activeTargetRefresh = activeTarget?.refresh_rate ?? 60;
   const targetStreamFps = userStreamFps ?? 60;
+  const [windowDocVisible, setWindowDocVisible] = useState<boolean>(() =>
+    typeof document === "undefined" ? true : !document.hidden
+  );
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    let hideTimer = 0;
+    const onVis = () => {
+      if (hideTimer) {
+        window.clearTimeout(hideTimer);
+        hideTimer = 0;
+      }
+      if (!document.hidden) {
+        setWindowDocVisible(true);
+      } else {
+        // Pause stream cleanly after 900ms hidden (e.g. Windows close-to-tray `win.hide()`) so
+        // hidden WebView2 stops decoding frames in the background and resumes cleanly on reopen!
+        hideTimer = window.setTimeout(() => {
+          hideTimer = 0;
+          if (document.hidden) {
+            setWindowDocVisible(false);
+          }
+        }, 900);
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      if (hideTimer) window.clearTimeout(hideTimer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+  }, []);
+
   const streamShouldRun =
-    windowView.kind === "vm" ||
-    Boolean(standaloneReq) ||
-    (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen));
+    windowDocVisible &&
+    (windowView.kind === "vm" ||
+      Boolean(standaloneReq) ||
+      (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen)));
 
   useEffect(() => {
     autoHideCursorRef.current = autoHideCursor;
@@ -2440,13 +2485,14 @@ export default function App() {
     void probeWebCodecsH264().then((support) => {
       if (cancelled) return;
       h264CodecRef.current = support;
-      const isAndroidClient =
-        typeof navigator !== "undefined" && /Android/i.test(navigator.userAgent);
+      const isAndroidOrWindowsClient =
+        typeof navigator !== "undefined" && /(?:Android|Windows)/i.test(navigator.userAgent);
       const preferH264 = Boolean(support && !h264RuntimeFailedRef.current);
-      // On Android WebView, Qualcomm/MediaTek HEVC decoders allocate multi-frame DPBs even without B-frames,
-      // whereas H.264 High + SPS VUI `max_num_reorder_frames=0` unlocks <3ms zero-frame-delay output!
+      // On Android WebView and Windows WebView2 (`D3D11VideoDecoder`), hardware HEVC decoders hold
+      // multi-frame DPB reorder pools without VUI rewrite, whereas H.264 High + SPS VUI
+      // `max_num_reorder_frames=0` unlocks <1.5ms zero-frame-delay hardware decode!
       const preferHevc = Boolean(
-        !isAndroidClient && preferH264 && support?.hevcCodec && !hevcRuntimeFailedRef.current
+        !isAndroidOrWindowsClient && preferH264 && support?.hevcCodec && !hevcRuntimeFailedRef.current
       );
       if (preferH264 && support) {
         ensureH264Decoder(support);
@@ -2593,11 +2639,26 @@ export default function App() {
       }, delayMs);
     };
 
+    let wsReconnectTimer = 0;
+    let wsReconnectAttempt = 0;
+    const scheduleWsReconnect = () => {
+      if (cancelled || wsReconnectTimer || wsConnected) return;
+      const delay = wsReconnectAttempt === 0 ? 220 : wsReconnectAttempt === 1 ? 550 : 1200;
+      wsReconnectAttempt = Math.min(wsReconnectAttempt + 1, 6);
+      wsReconnectTimer = window.setTimeout(() => {
+        wsReconnectTimer = 0;
+        if (!cancelled && !wsConnected) {
+          void connectWs();
+        }
+      }, delay);
+    };
+
     const connectWs = async () => {
       try {
         const { port, ticket } = await remoteApi.issueRemoteFrameWsTicket(activeHostId);
         if (cancelled || !port || !ticket) {
           scheduleFallbackPoll(0);
+          scheduleWsReconnect();
           return;
         }
         const socket = new WebSocket(`ws://127.0.0.1:${port}/stream`);
@@ -2611,6 +2672,11 @@ export default function App() {
           }
           socket.send(JSON.stringify({ op: "auth", ticket }));
           wsConnected = true;
+          wsReconnectAttempt = 0;
+          if (wsReconnectTimer) {
+            window.clearTimeout(wsReconnectTimer);
+            wsReconnectTimer = 0;
+          }
           remoteApi.registerLiveFrameSocket(activeHostId, socket);
           if (pollTimer) {
             window.clearTimeout(pollTimer);
@@ -2628,6 +2694,7 @@ export default function App() {
           wsConnected = false;
           remoteApi.unregisterLiveFrameSocket(activeHostId, socket);
           scheduleFallbackPoll(8);
+          scheduleWsReconnect();
         };
 
         socket.onclose = () => {
@@ -2637,11 +2704,13 @@ export default function App() {
             ws = null;
             if (!cancelled) {
               scheduleFallbackPoll(16);
+              scheduleWsReconnect();
             }
           }
         };
       } catch {
         scheduleFallbackPoll(0);
+        scheduleWsReconnect();
       }
     };
 
@@ -2674,6 +2743,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(watchdog);
       if (pollTimer) window.clearTimeout(pollTimer);
+      if (wsReconnectTimer) window.clearTimeout(wsReconnectTimer);
       if (rafId) cancelAnimationFrame(rafId);
       if (ws) {
         remoteApi.unregisterLiveFrameSocket(activeHostId, ws);

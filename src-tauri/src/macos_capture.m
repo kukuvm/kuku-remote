@@ -1873,3 +1873,341 @@ int kuku_macos_query_session_lock_state(int *outLoggedIn, int *outScreenLocked) 
     CFRelease(dict);
     return 0;
 }
+
+static NSString *kuku_ax_copy_string(AXUIElementRef el, CFStringRef attr, NSUInteger maxChars) {
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) {
+        return @"";
+    }
+    NSString *out = @"";
+    if (CFGetTypeID(val) == CFStringGetTypeID()) {
+        NSString *s = (__bridge NSString *)val;
+        if (s.length > maxChars) {
+            out = [[s substringToIndex:maxChars] copy];
+        } else {
+            out = [s copy];
+        }
+    } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+        out = [(__bridge NSNumber *)val stringValue] ?: @"";
+    }
+    CFRelease(val);
+    return out;
+}
+
+static BOOL kuku_ax_copy_bool(AXUIElementRef el, CFStringRef attr, BOOL defaultVal) {
+    CFTypeRef val = NULL;
+    if (AXUIElementCopyAttributeValue(el, attr, &val) != kAXErrorSuccess || !val) {
+        return defaultVal;
+    }
+    BOOL res = defaultVal;
+    if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+        res = CFBooleanGetValue((CFBooleanRef)val) ? YES : NO;
+    }
+    CFRelease(val);
+    return res;
+}
+
+static BOOL kuku_ax_copy_frame(AXUIElementRef el, CGRect *outRect) {
+    CFTypeRef posRef = NULL;
+    CFTypeRef sizeRef = NULL;
+    CGPoint pt = CGPointZero;
+    CGSize sz = CGSizeZero;
+    BOOL okPos = (AXUIElementCopyAttributeValue(el, kAXPositionAttribute, &posRef) == kAXErrorSuccess && posRef);
+    BOOL okSize = (AXUIElementCopyAttributeValue(el, kAXSizeAttribute, &sizeRef) == kAXErrorSuccess && sizeRef);
+    if (okPos && CFGetTypeID(posRef) == AXValueGetTypeID()) {
+        AXValueGetValue((AXValueRef)posRef, kAXValueCGPointType, &pt);
+    } else {
+        okPos = NO;
+    }
+    if (okSize && CFGetTypeID(sizeRef) == AXValueGetTypeID()) {
+        AXValueGetValue((AXValueRef)sizeRef, kAXValueCGSizeType, &sz);
+    } else {
+        okSize = NO;
+    }
+    if (posRef) CFRelease(posRef);
+    if (sizeRef) CFRelease(sizeRef);
+    if (!okPos || !okSize) {
+        return NO;
+    }
+    *outRect = CGRectMake(pt.x, pt.y, sz.width, sz.height);
+    return YES;
+}
+
+static BOOL kuku_ax_role_is_clickable(NSString *role) {
+    static NSSet<NSString *> *sRoles = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sRoles = [NSSet setWithArray:@[
+            @"AXButton", @"AXLink", @"AXMenuItem", @"AXMenuBarItem",
+            @"AXPopUpButton", @"AXCheckBox", @"AXRadioButton", @"AXTab",
+            @"AXTextField", @"AXSecureTextField", @"AXTextArea", @"AXComboBox",
+            @"AXSlider", @"AXDisclosureTriangle", @"AXCell", @"AXRow"
+        ]];
+    });
+    return role != nil && [sRoles containsObject:role];
+}
+
+static void kuku_ax_walk_element(
+    AXUIElementRef el,
+    uint8_t depth,
+    uint8_t maxDepth,
+    uint16_t maxNodes,
+    BOOL clickableOnly,
+    int32_t monOriginX,
+    int32_t monOriginY,
+    uint32_t monW,
+    uint32_t monH,
+    NSMutableArray<NSDictionary *> *nodes,
+    BOOL *outTruncated
+) {
+    if (!el || *outTruncated) return;
+    if (nodes.count >= (NSUInteger)maxNodes) {
+        *outTruncated = YES;
+        return;
+    }
+    AXUIElementSetMessagingTimeout(el, 0.12f);
+
+    NSString *role = kuku_ax_copy_string(el, kAXRoleAttribute, 48);
+    if (role.length == 0) role = @"AXElement";
+    NSString *subrole = kuku_ax_copy_string(el, kAXSubroleAttribute, 48);
+    BOOL isSecure = [role isEqualToString:@"AXSecureTextField"] || [subrole isEqualToString:@"AXSecureTextField"];
+
+    NSString *title = kuku_ax_copy_string(el, kAXTitleAttribute, 160);
+    if (title.length == 0) {
+        title = kuku_ax_copy_string(el, kAXDescriptionAttribute, 160);
+    }
+    NSString *valStr = isSecure ? @"[REDACTED]" : kuku_ax_copy_string(el, kAXValueAttribute, 160);
+    BOOL enabled = kuku_ax_copy_bool(el, kAXEnabledAttribute, YES);
+    BOOL focused = kuku_ax_copy_bool(el, kAXFocusedAttribute, NO);
+    BOOL clickable = kuku_ax_role_is_clickable(role);
+
+    CGRect frame = CGRectZero;
+    BOOL hasFrame = kuku_ax_copy_frame(el, &frame);
+    if (hasFrame && frame.size.width >= 2.0 && frame.size.height >= 2.0) {
+        int32_t lx = (int32_t)llround(frame.origin.x) - monOriginX;
+        int32_t ly = (int32_t)llround(frame.origin.y) - monOriginY;
+        int32_t lw = (int32_t)llround(frame.size.width);
+        int32_t lh = (int32_t)llround(frame.size.height);
+        BOOL intersects = (lx + lw > 0) && (ly + lh > 0) && (lx < (int32_t)monW) && (ly < (int32_t)monH);
+        BOOL keep = intersects && (!clickableOnly || clickable || title.length > 0 || isSecure);
+        if (keep) {
+            NSString *nodeId = [NSString stringWithFormat:@"ax_%lu", (unsigned long)nodes.count];
+            [nodes addObject:@{
+                @"id": nodeId,
+                @"role": role,
+                @"title": title ?: @"",
+                @"value": valStr ?: @"",
+                @"bounds": @[@(lx), @(ly), @(lw), @(lh)],
+                @"enabled": @(enabled),
+                @"focused": @(focused),
+                @"clickable": @(clickable),
+                @"depth": @(depth)
+            }];
+            if (nodes.count >= (NSUInteger)maxNodes) {
+                *outTruncated = YES;
+                return;
+            }
+        }
+    }
+
+    if (depth >= maxDepth) {
+        return;
+    }
+
+    CFTypeRef childrenRef = NULL;
+    if (AXUIElementCopyAttributeValue(el, kAXChildrenAttribute, &childrenRef) == kAXErrorSuccess && childrenRef) {
+        if (CFGetTypeID(childrenRef) == CFArrayGetTypeID()) {
+            CFArrayRef arr = (CFArrayRef)childrenRef;
+            CFIndex cnt = CFArrayGetCount(arr);
+            CFIndex cap = cnt > 96 ? 96 : cnt;
+            for (CFIndex i = 0; i < cap; i++) {
+                if (*outTruncated) break;
+                AXUIElementRef child = (AXUIElementRef)CFArrayGetValueAtIndex(arr, i);
+                if (child && CFGetTypeID(child) == AXUIElementGetTypeID()) {
+                    kuku_ax_walk_element(
+                        child,
+                        depth + 1,
+                        maxDepth,
+                        maxNodes,
+                        clickableOnly,
+                        monOriginX,
+                        monOriginY,
+                        monW,
+                        monH,
+                        nodes,
+                        outTruncated
+                    );
+                }
+            }
+            if (cnt > cap) {
+                *outTruncated = YES;
+            }
+        }
+        CFRelease(childrenRef);
+    }
+}
+
+char *kuku_macos_inspect_ui_tree_json(
+    int32_t monOriginX,
+    int32_t monOriginY,
+    uint32_t monW,
+    uint32_t monH,
+    uint8_t maxDepth,
+    uint16_t maxNodes,
+    uint8_t clickableOnly
+) {
+    if (!AXIsProcessTrusted()) {
+        return NULL;
+    }
+    @autoreleasepool {
+        NSMutableArray<NSDictionary *> *nodes = [NSMutableArray arrayWithCapacity:64];
+        BOOL truncated = NO;
+        NSString *rootTitle = @"macOS Desktop";
+
+        NSRunningApplication *frontApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        AXUIElementRef appEl = NULL;
+        if (frontApp && frontApp.processIdentifier > 0) {
+            if (frontApp.localizedName.length > 0) {
+                rootTitle = frontApp.localizedName;
+            }
+            appEl = AXUIElementCreateApplication(frontApp.processIdentifier);
+        } else {
+            AXUIElementRef sys = AXUIElementCreateSystemWide();
+            if (sys) {
+                AXUIElementSetMessagingTimeout(sys, 0.15f);
+                CFTypeRef focusedApp = NULL;
+                if (AXUIElementCopyAttributeValue(sys, kAXFocusedApplicationAttribute, &focusedApp) == kAXErrorSuccess && focusedApp) {
+                    if (CFGetTypeID(focusedApp) == AXUIElementGetTypeID()) {
+                        appEl = (AXUIElementRef)focusedApp;
+                    } else {
+                        CFRelease(focusedApp);
+                    }
+                }
+                CFRelease(sys);
+            }
+        }
+
+        if (appEl) {
+            AXUIElementSetMessagingTimeout(appEl, 0.15f);
+            CFTypeRef focusedWin = NULL;
+            if (AXUIElementCopyAttributeValue(appEl, kAXFocusedWindowAttribute, &focusedWin) == kAXErrorSuccess && focusedWin) {
+                if (CFGetTypeID(focusedWin) == AXUIElementGetTypeID()) {
+                    NSString *wt = kuku_ax_copy_string((AXUIElementRef)focusedWin, kAXTitleAttribute, 160);
+                    if (wt.length > 0) {
+                        rootTitle = [NSString stringWithFormat:@"%@ — %@", rootTitle, wt];
+                    }
+                    kuku_ax_walk_element(
+                        (AXUIElementRef)focusedWin,
+                        0,
+                        maxDepth,
+                        maxNodes,
+                        clickableOnly != 0,
+                        monOriginX,
+                        monOriginY,
+                        monW,
+                        monH,
+                        nodes,
+                        &truncated
+                    );
+                }
+                CFRelease(focusedWin);
+            }
+            if (nodes.count == 0) {
+                CFTypeRef winsRef = NULL;
+                if (AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute, &winsRef) == kAXErrorSuccess && winsRef) {
+                    if (CFGetTypeID(winsRef) == CFArrayGetTypeID()) {
+                        CFArrayRef warr = (CFArrayRef)winsRef;
+                        CFIndex wcnt = CFArrayGetCount(warr);
+                        for (CFIndex i = 0; i < wcnt && !truncated; i++) {
+                            AXUIElementRef w = (AXUIElementRef)CFArrayGetValueAtIndex(warr, i);
+                            if (w && CFGetTypeID(w) == AXUIElementGetTypeID()) {
+                                kuku_ax_walk_element(
+                                    w,
+                                    0,
+                                    maxDepth,
+                                    maxNodes,
+                                    clickableOnly != 0,
+                                    monOriginX,
+                                    monOriginY,
+                                    monW,
+                                    monH,
+                                    nodes,
+                                    &truncated
+                                );
+                            }
+                        }
+                    }
+                    CFRelease(winsRef);
+                }
+            }
+            CFRelease(appEl);
+        }
+
+        // Fallback to CoreGraphics visible window bounds when the focused app exposes no AX window tree.
+        if (nodes.count == 0) {
+            CFArrayRef winList = CGWindowListCopyWindowInfo(
+                kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+                kCGNullWindowID
+            );
+            if (winList) {
+                CFIndex count = CFArrayGetCount(winList);
+                for (CFIndex i = 0; i < count; i++) {
+                    if (nodes.count >= (NSUInteger)maxNodes) {
+                        truncated = YES;
+                        break;
+                    }
+                    NSDictionary *info = (__bridge NSDictionary *)CFArrayGetValueAtIndex(winList, i);
+                    int layer = [info[(id)kCGWindowLayer] intValue];
+                    if (layer != 0) continue;
+                    NSDictionary *bdict = info[(id)kCGWindowBounds];
+                    CGRect rect = CGRectZero;
+                    if (!bdict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bdict, &rect)) {
+                        continue;
+                    }
+                    if (rect.size.width < 16.0 || rect.size.height < 16.0) continue;
+                    int32_t lx = (int32_t)llround(rect.origin.x) - monOriginX;
+                    int32_t ly = (int32_t)llround(rect.origin.y) - monOriginY;
+                    int32_t lw = (int32_t)llround(rect.size.width);
+                    int32_t lh = (int32_t)llround(rect.size.height);
+                    if (lx + lw <= 0 || ly + lh <= 0 || lx >= (int32_t)monW || ly >= (int32_t)monH) {
+                        continue;
+                    }
+                    NSString *owner = info[(id)kCGWindowOwnerName] ?: @"";
+                    NSString *wname = info[(id)kCGWindowName] ?: @"";
+                    NSString *label = wname.length > 0
+                        ? [NSString stringWithFormat:@"%@ — %@", owner, wname]
+                        : owner;
+                    [nodes addObject:@{
+                        @"id": [NSString stringWithFormat:@"win_%lu", (unsigned long)nodes.count],
+                        @"role": @"AXWindow",
+                        @"title": label ?: @"",
+                        @"value": @"",
+                        @"bounds": @[@(lx), @(ly), @(lw), @(lh)],
+                        @"enabled": @YES,
+                        @"focused": @(nodes.count == 0),
+                        @"clickable": @YES,
+                        @"depth": @0
+                    }];
+                }
+                CFRelease(winList);
+            }
+        }
+
+        NSDictionary *payload = @{
+            @"root_window": rootTitle ?: @"macOS Desktop",
+            @"truncated": @(truncated),
+            @"nodes": nodes
+        };
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if (!jsonData || jsonData.length == 0) {
+            return NULL;
+        }
+        char *buf = (char *)malloc(jsonData.length + 1);
+        if (!buf) {
+            return NULL;
+        }
+        memcpy(buf, jsonData.bytes, jsonData.length);
+        buf[jsonData.length] = '\0';
+        return buf;
+    }
+}

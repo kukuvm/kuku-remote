@@ -315,6 +315,7 @@ pub fn resolve_udp_endpoint_addr(endpoint: &str, udp_port: u16) -> Option<Socket
         .trim()
         .strip_prefix("ws://")
         .or_else(|| endpoint.trim().strip_prefix("wss://"))
+        .or_else(|| endpoint.trim().strip_prefix("udp://"))
         .unwrap_or(endpoint.trim());
     let host_port = trimmed.split('/').next().unwrap_or(trimmed);
     if let Ok(mut sock) = host_port.parse::<SocketAddr>() {
@@ -587,25 +588,52 @@ struct FecParityRecord {
 
 struct PartialUdpFrame {
     started_at: Instant,
+    last_pkt_at: Instant,
     frag_total: u16,
     received_count: u16,
     fec_recovered: bool,
     rtx_recovered: bool,
     highest_seen_idx: u16,
-    nacked_mask: Vec<bool>,
+    nack_count: Vec<u8>,
+    last_nack_at: Vec<Option<Instant>>,
     chunks: Vec<Option<Vec<u8>>>,
     parities: Vec<FecParityRecord>,
 }
 
 impl PartialUdpFrame {
-    fn collect_unrecoverable_gap_nacks(&mut self, upto_idx: u16) -> Vec<u16> {
+    fn collect_unrecoverable_gap_nacks(&mut self, upto_idx: u16, now: Instant) -> Vec<u16> {
         let limit = (upto_idx as usize).min(self.chunks.len());
         let mut out = Vec::new();
         for idx in 0..limit {
-            if self.chunks[idx].is_none() && !self.nacked_mask[idx] {
-                self.nacked_mask[idx] = true;
+            if self.chunks[idx].is_none() && self.nack_count[idx] == 0 {
+                self.nack_count[idx] = 1;
+                self.last_nack_at[idx] = Some(now);
                 out.push(idx as u16);
                 if out.len() >= 6 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn collect_tail_or_retry_nacks(&mut self, retry_delay: Duration, now: Instant) -> Vec<u16> {
+        let mut out = Vec::new();
+        for idx in 0..self.chunks.len() {
+            if self.chunks[idx].is_some() {
+                continue;
+            }
+            let due = match self.nack_count[idx] {
+                0 => true,
+                1 => self.last_nack_at[idx]
+                    .is_some_and(|prev| now.saturating_duration_since(prev) >= retry_delay),
+                _ => false,
+            };
+            if due {
+                self.nack_count[idx] = self.nack_count[idx].saturating_add(1);
+                self.last_nack_at[idx] = Some(now);
+                out.push(idx as u16);
+                if out.len() >= 8 {
                     break;
                 }
             }
@@ -684,6 +712,42 @@ pub struct UdpVideoReassembler {
 }
 
 impl UdpVideoReassembler {
+    pub fn has_inflight(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
+    /// RFC 8985-inspired Tail-Loss Probe (TLP) & 2nd-chance retry NACK scanner:
+    /// Fires when an incomplete frame receives no datagrams for `clamp(rtt/2, 10, 24)ms` (recovering
+    /// dropped trailing fragments in 1 RTT without waiting for the next video frame!) and allows one
+    /// bounded retry NACK after `clamp(rtt, 30, 85)ms` if the initial NACK/RTX packet dropped.
+    pub fn poll_tail_loss_nacks(&mut self, now: Instant, rtt_ms: u32) -> Vec<(u32, Vec<u16>)> {
+        if self.in_flight.is_empty() {
+            return Vec::new();
+        }
+        let eff_rtt = if rtt_ms == 0 { 28 } else { rtt_ms };
+        let tlp_silence = Duration::from_millis(u64::from((eff_rtt / 2).clamp(10, 24)));
+        let retry_delay = Duration::from_millis(u64::from(eff_rtt.clamp(30, 85)));
+        let mut out = Vec::new();
+        let mut seqs: Vec<u32> = self.in_flight.keys().copied().collect();
+        seqs.sort_unstable();
+        for seq in seqs {
+            let Some(entry) = self.in_flight.get_mut(&seq) else {
+                continue;
+            };
+            if now.saturating_duration_since(entry.started_at) >= Duration::from_millis(360)
+                || entry.frag_total.saturating_sub(entry.received_count) > 24
+                || now.saturating_duration_since(entry.last_pkt_at) < tlp_silence
+            {
+                continue;
+            }
+            let missing = entry.collect_tail_or_retry_nacks(retry_delay, now);
+            if !missing.is_empty() {
+                out.push((seq, missing));
+            }
+        }
+        out
+    }
+
     pub fn push_fragment(&mut self, plain: &[u8], now: Instant) -> (Option<Vec<u8>>, bool) {
         let out = self.push_datagram(UDP_PKT_VIDEO_FRAG, plain, now);
         (out.completed_frame, out.loss_detected)
@@ -798,7 +862,7 @@ impl UdpVideoReassembler {
                 if now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
                     && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 24
                 {
-                    let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total);
+                    let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total, now);
                     if !missing.is_empty() {
                         nack_requests.push((prev_seq, missing));
                     }
@@ -845,7 +909,7 @@ impl UdpVideoReassembler {
                 if now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
                     && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 24
                 {
-                    let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total);
+                    let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total, now);
                     if !missing.is_empty() {
                         nack_requests.push((prev_seq, missing));
                     }
@@ -858,15 +922,18 @@ impl UdpVideoReassembler {
             .entry(frame_seq)
             .or_insert_with(|| PartialUdpFrame {
                 started_at: now,
+                last_pkt_at: now,
                 frag_total,
                 received_count: 0,
                 fec_recovered: false,
                 rtx_recovered: false,
                 highest_seen_idx: 0,
-                nacked_mask: vec![false; frag_total as usize],
+                nack_count: vec![0u8; frag_total as usize],
+                last_nack_at: vec![None; frag_total as usize],
                 chunks: vec![None; frag_total as usize],
                 parities: Vec::new(),
             });
+        entry.last_pkt_at = now;
         if entry.frag_total != frag_total {
             self.in_flight.remove(&frame_seq);
             return UdpReassemblyOutcome {
@@ -898,7 +965,7 @@ impl UdpVideoReassembler {
             // emit a one-shot NACK immediately so 1-KB RTX arrives within 1 RTT!
             if !is_rtx && frag_idx >= 2 && entry.received_count < entry.frag_total {
                 let gap_upto = frag_idx.saturating_sub(1);
-                let missing = entry.collect_unrecoverable_gap_nacks(gap_upto);
+                let missing = entry.collect_unrecoverable_gap_nacks(gap_upto, now);
                 if !missing.is_empty() {
                     nack_requests.push((frame_seq, missing));
                 }
@@ -935,15 +1002,18 @@ impl UdpVideoReassembler {
             .entry(frame_seq)
             .or_insert_with(|| PartialUdpFrame {
                 started_at: now,
+                last_pkt_at: now,
                 frag_total,
                 received_count: 0,
                 fec_recovered: false,
                 rtx_recovered: false,
                 highest_seen_idx: 0,
-                nacked_mask: vec![false; frag_total as usize],
+                nack_count: vec![0u8; frag_total as usize],
+                last_nack_at: vec![None; frag_total as usize],
                 chunks: vec![None; frag_total as usize],
                 parities: Vec::new(),
             });
+        entry.last_pkt_at = now;
         if entry.frag_total != frag_total {
             self.in_flight.remove(&frame_seq);
             return UdpReassemblyOutcome {
@@ -968,7 +1038,7 @@ impl UdpVideoReassembler {
             // Parity arrived at end of block `[group_start .. group_end]` and >= 2 chunks are still
             // missing in that block: immediately NACK the missing slots in that block!
             let g_end = group_start.saturating_add(u16::from(group_count));
-            let missing = entry.collect_unrecoverable_gap_nacks(g_end);
+            let missing = entry.collect_unrecoverable_gap_nacks(g_end, now);
             if !missing.is_empty() {
                 nack_requests.push((frame_seq, missing));
             }
@@ -1075,6 +1145,37 @@ struct HostUdpSessionSlot {
     peer_addr: Mutex<Option<(SocketAddr, Instant)>>,
     inbound_tx: mpsc::UnboundedSender<Vec<u8>>,
     rtx_cache: Mutex<UdpRtxSentCache>,
+    target_bps: std::sync::atomic::AtomicU32,
+}
+
+static ACTIVE_HOST_UDP_MUX: std::sync::OnceLock<std::sync::RwLock<Option<Weak<HostUdpMux>>>> =
+    std::sync::OnceLock::new();
+
+/// Queries the Host's REAL listening `HostUdpMux` socket via multi-server RFC 5389 STUN,
+/// returning `udp://public_ip:mapped_port` plus sequential port-stride predictions (`+delta`, `+2*delta`)
+/// when the host sits behind a predictable-stride Symmetric NAT!
+pub async fn active_host_discover_wan_udp_addrs(force_fresh: bool, timeout: Duration) -> Vec<String> {
+    let mux = ACTIVE_HOST_UDP_MUX
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .and_then(|g| g.as_ref().and_then(Weak::upgrade));
+    let Some(mux) = mux else {
+        return Vec::new();
+    };
+    mux.discover_live_wan_udp_addrs(force_fresh, timeout).await
+}
+
+/// Fires staggered outbound NAT pinhole bursts (`0ms, 30ms, 75ms, 150ms, 280ms`) **directly from
+/// the Host's active `HostUdpMux` socket** towards `peer_addrs` (plus `+1/-1/+2` stride neighbors),
+/// opening the router's stateful UDP firewall pinhole straight into `HostUdpMux`!
+pub fn active_host_punch_towards(peer_addrs: &[String]) {
+    let mux = ACTIVE_HOST_UDP_MUX
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .and_then(|g| g.as_ref().and_then(Weak::upgrade));
+    if let Some(mux) = mux {
+        mux.punch_towards_peer_addrs(peer_addrs);
+    }
 }
 
 /// Shared UDP listener multiplexor bound alongside `KrpHostServer` on LAN or outbound to `kuku-relay`.
@@ -1085,6 +1186,9 @@ pub struct HostUdpMux {
     pub relay_info: Option<(String, u16)>,
     relay_bind_target: Option<(SocketAddr, [u8; 16])>,
     sessions: Mutex<HashMap<u64, Arc<HostUdpSessionSlot>>>,
+    stream_acceptor: Option<Arc<crate::udp_stream::HostUdpStreamAcceptor>>,
+    stun_waiters: Mutex<Vec<([u8; 12], tokio::sync::oneshot::Sender<SocketAddr>)>>,
+    cached_wan_udp: Mutex<Option<(Vec<String>, Instant)>>,
 }
 
 pub struct HostUdpSessionHandle {
@@ -1111,6 +1215,9 @@ impl HostUdpSessionHandle {
     }
 
     pub fn update_rtx_bitrate_bps(&self, target_bps: u32) {
+        self.slot
+            .target_bps
+            .store(target_bps, Ordering::Relaxed);
         if let Ok(mut c) = self.slot.rtx_cache.lock() {
             c.set_target_bitrate_bps(target_bps);
         }
@@ -1121,7 +1228,7 @@ impl HostUdpSessionHandle {
     }
 
     /// Fragments, caches recent slices for 1-RTT selective RTX, optionally computes off-thread block
-    /// parity FEC, seals, and transmits a video frame.
+    /// parity FEC, seals, and transmits a video frame with smooth WAN sub-frame micro-pacing.
     pub async fn try_send_video_frame_with_fec(
         &self,
         frame_seq: u32,
@@ -1132,13 +1239,26 @@ impl HostUdpSessionHandle {
             Some((a, seen)) if seen.elapsed() < Duration::from_secs(5) => a,
             _ => return false,
         };
+        let is_lan_peer = crate::ws::is_private_lan_ip(&addr.ip());
+        // Proactively attach lightweight 12.5% (`group_size = 8`) parity on multi-chunk WAN/Relay
+        // keyframes (`>= 10` chunks) so scene cuts & initial frames never freeze from single Wi-Fi tail drops!
+        let effective_fec = if fec_group_size == 0
+            && !is_lan_peer
+            && encoded.len() >= MAX_UDP_VIDEO_CHUNK * 10
+            && crate::net_profile::active_network_profile().fec_enabled
+        {
+            8
+        } else {
+            fec_group_size
+        };
+
         let shared_encoded: Arc<[u8]> = Arc::from(encoded);
         if let Ok(mut rtx) = self.slot.rtx_cache.lock() {
             rtx.record_sent_frame(frame_seq, Arc::clone(&shared_encoded), Instant::now());
         }
         // Offload multi-block parity XOR + AEAD sealing onto the dedicated blocking worker pool
         // so large keyframes never stall the async network I/O thread.
-        let dgrams_opt = if fec_group_size >= 2 && encoded.len() > MAX_UDP_VIDEO_CHUNK * 6 {
+        let dgrams_opt = if effective_fec >= 2 && encoded.len() > MAX_UDP_VIDEO_CHUNK * 6 {
             let cipher_clone = Arc::clone(&self.slot.cipher);
             let payload_owned = Arc::clone(&shared_encoded);
             tokio::task::spawn_blocking(move || {
@@ -1146,7 +1266,7 @@ impl HostUdpSessionHandle {
                     &cipher_clone,
                     frame_seq,
                     &payload_owned,
-                    fec_group_size,
+                    effective_fec,
                 )
             })
             .await
@@ -1157,26 +1277,37 @@ impl HostUdpSessionHandle {
                 &self.slot.cipher,
                 frame_seq,
                 &shared_encoded,
-                fec_group_size,
+                effective_fec,
             )
         };
         let Some(dgrams) = dgrams_opt else {
             return false;
         };
         let total_dgrams = dgrams.len();
-        for (idx, dgram) in dgrams.into_iter().enumerate() {
-            // Avoid Tokio's 1ms+ timer-wheel granularity trap on <=48 datagram frames:
-            // push bursts straight into the 4 MiB kernel socket buffer via non-blocking `try_send_to`,
-            // yielding cooperatively every 32 packets (and 1ms pacing only above 64-datagram jumbo IDRs).
-            if idx > 0 && idx % 32 == 0 {
-                if total_dgrams > 64 {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                } else {
+        if is_lan_peer || total_dgrams <= 10 {
+            for (idx, dgram) in dgrams.into_iter().enumerate() {
+                if idx > 0 && idx % 32 == 0 {
                     tokio::task::yield_now().await;
                 }
+                if self.mux.send_datagram(&dgram, addr).await.is_err() {
+                    return false;
+                }
             }
-            if self.mux.send_datagram(&dgram, addr).await.is_err() {
-                return false;
+        } else {
+            // Smooth WAN/Relay Sub-Frame Micro-Pacing (Moonlight / WebRTC Pacer style):
+            // Space bursts into 8-packet (~9 KB) micro-trains across ~40-60% of a frame interval
+            // so shallow Wi-Fi AP, 5G PDCP, and PPPoE optical-modem buffers NEVER tail-drop!
+            let cur_bps = self.slot.target_bps.load(Ordering::Relaxed);
+            let pace_bps = (u64::from(cur_bps) * 8 / 5).clamp(12_000_000, 80_000_000);
+            let burst_bits: u64 = 8 * 1160 * 8;
+            let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(350, 1100);
+            for (idx, dgram) in dgrams.into_iter().enumerate() {
+                if idx > 0 && idx % 8 == 0 {
+                    tokio::time::sleep(Duration::from_micros(pace_us)).await;
+                }
+                if self.mux.send_datagram(&dgram, addr).await.is_err() {
+                    return false;
+                }
             }
         }
         true
@@ -1187,6 +1318,8 @@ pub(crate) fn tune_udp_socket_buffers(sock: &std::net::UdpSocket) {
     let sock_ref = socket2::SockRef::from(sock);
     let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
     let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
+    // Mark DSCP AF41 (`0x88`) so OS & Wi-Fi 802.11e WMM place KuKu media in the low-latency `AC_VI` queue
+    let _ = sock_ref.set_tos_v4(0x88);
 }
 
 fn bind_companion_ipv6_udp_socket(local_port: u16) -> Option<Arc<UdpSocket>> {
@@ -1222,6 +1355,16 @@ impl HostUdpMux {
     }
 
     pub fn bind_matching(tcp_bind_ip: std::net::IpAddr, preferred_port: u16) -> Option<Arc<Self>> {
+        Self::bind_matching_with_streams(tcp_bind_ip, preferred_port).map(|(m, _)| m)
+    }
+
+    pub fn bind_matching_with_streams(
+        tcp_bind_ip: std::net::IpAddr,
+        preferred_port: u16,
+    ) -> Option<(
+        Arc<Self>,
+        tokio::sync::mpsc::Receiver<(crate::udp_stream::UdpReliableStream, SocketAddr)>,
+    )> {
         let std_sock = std::net::UdpSocket::bind((tcp_bind_ip, preferred_port))
             .or_else(|_| std::net::UdpSocket::bind((tcp_bind_ip, 0)))
             .ok()?;
@@ -1234,6 +1377,7 @@ impl HostUdpMux {
         } else {
             None
         };
+        let (acceptor, accept_rx) = crate::udp_stream::HostUdpStreamAcceptor::new();
         let mux = Arc::new(Self {
             socket: Arc::new(sock),
             socket_v6,
@@ -1241,12 +1385,207 @@ impl HostUdpMux {
             relay_info: None,
             relay_bind_target: None,
             sessions: Mutex::new(HashMap::new()),
+            stream_acceptor: Some(acceptor),
+            stun_waiters: Mutex::new(Vec::new()),
+            cached_wan_udp: Mutex::new(None),
         });
         Self::spawn_rx_loop_on_socket(&mux, Arc::clone(&mux.socket));
         if let Some(ref v6) = mux.socket_v6 {
             Self::spawn_rx_loop_on_socket(&mux, Arc::clone(v6));
         }
-        Some(mux)
+        if !tcp_bind_ip.is_loopback() {
+            let lock = ACTIVE_HOST_UDP_MUX.get_or_init(|| std::sync::RwLock::new(None));
+            if let Ok(mut g) = lock.write() {
+                *g = Some(Arc::downgrade(&mux));
+            }
+            // Background NAT pinhole keepalive (every 22s) so the Host's STUN-mapped UDP port on
+            // `HostUdpMux.socket` stays open across residential NATs with 30s UDP timeouts!
+            let weak_ka = Arc::downgrade(&mux);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(22)).await;
+                    let Some(live) = weak_ka.upgrade() else {
+                        break;
+                    };
+                    let _ = live
+                        .discover_live_wan_udp_addrs(true, Duration::from_millis(95))
+                        .await;
+                }
+            });
+        }
+        Some((mux, accept_rx))
+    }
+
+    pub async fn discover_live_wan_udp_addrs(
+        &self,
+        force_fresh: bool,
+        timeout: Duration,
+    ) -> Vec<String> {
+        let prof = crate::net_profile::active_network_profile();
+        if !prof.enable_stun_discovery || !crate::preflight::execute_udp_preflight().allows_wan_punch() {
+            return Vec::new();
+        }
+        if !force_fresh {
+            if let Ok(g) = self.cached_wan_udp.lock() {
+                if let Some((ref list, ts)) = *g {
+                    if ts.elapsed() < Duration::from_secs(20) && !list.is_empty() {
+                        return list.clone();
+                    }
+                }
+            }
+        }
+
+        let mut dns_set = tokio::task::JoinSet::new();
+        for host in prof.stun_servers.iter().take(3).cloned() {
+            dns_set.spawn(async move {
+                tokio::time::timeout(
+                    Duration::from_millis(65),
+                    tokio::net::lookup_host(host.as_str()),
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .and_then(|mut it| it.find(|a| a.is_ipv4()))
+            });
+        }
+        let mut stun_targets: Vec<SocketAddr> = Vec::new();
+        while let Some(res) = dns_set.join_next().await {
+            if let Ok(Some(addr)) = res {
+                if !stun_targets.iter().any(|a| a.ip() == addr.ip()) {
+                    stun_targets.push(addr);
+                }
+            }
+        }
+        if stun_targets.is_empty() {
+            return Vec::new();
+        }
+
+        let mut rx_chans = Vec::with_capacity(stun_targets.len());
+        for target in &stun_targets {
+            let txid: [u8; 12] = rand::random();
+            let req = crate::preflight::build_stun_binding_request(&txid);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if let Ok(mut w) = self.stun_waiters.lock() {
+                if w.len() >= 32 {
+                    w.remove(0);
+                }
+                w.push((txid, tx));
+            }
+            if self.socket.send_to(&req, *target).await.is_ok() {
+                rx_chans.push((txid, rx));
+            }
+        }
+
+        let mut waiter_set = tokio::task::JoinSet::new();
+        for (_, rx) in rx_chans {
+            let wait_dur = timeout.clamp(Duration::from_millis(55), Duration::from_millis(250));
+            waiter_set.spawn(async move { tokio::time::timeout(wait_dur, rx).await.ok()?.ok() });
+        }
+        let mut observed: Vec<SocketAddr> = Vec::new();
+        while let Some(joined) = waiter_set.join_next().await {
+            if let Ok(Some(mapped)) = joined {
+                if let std::net::IpAddr::V4(v4) = mapped.ip() {
+                    if crate::portmap::is_routable_wan_ipv4(v4) && mapped.port() > 0 {
+                        observed.push(mapped);
+                    }
+                }
+            }
+        }
+        if let Ok(mut w) = self.stun_waiters.lock() {
+            w.retain(|(_, tx)| !tx.is_closed());
+        }
+        if observed.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out: Vec<String> = Vec::new();
+        for addr in &observed {
+            let u = format!("udp://{addr}");
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+        // Tailscale Magicsock-style Port-Stride Prediction for Sequential Symmetric NATs:
+        // When >= 2 distinct STUN servers observe the same public IPv4 with sequential port stride
+        // `1 <= |delta| <= 16`, predict the next 2 external ports (`last + delta`, `last + 2*delta`)!
+        if observed.len() >= 2 && observed[0].ip() == observed[1].ip() {
+            let p0 = i32::from(observed[0].port());
+            let p1 = i32::from(observed[1].port());
+            let delta = p1 - p0;
+            if delta != 0 && delta.abs() <= 16 {
+                let ip = observed[1].ip();
+                let base_p = i32::from(observed.last().unwrap().port());
+                for step in [1i32, 2i32] {
+                    let pred = base_p + delta * step;
+                    if (1024..=65535).contains(&pred) {
+                        let cand = format!("udp://{ip}:{pred}");
+                        if !out.contains(&cand) {
+                            out.push(cand);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut g) = self.cached_wan_udp.lock() {
+            *g = Some((out.clone(), Instant::now()));
+        }
+        out
+    }
+
+    pub fn punch_towards_peer_addrs(&self, peer_addrs: &[String]) {
+        let mut targets: Vec<SocketAddr> = Vec::new();
+        for raw in peer_addrs.iter().take(12) {
+            let stripped = raw.trim().strip_prefix("udp://").unwrap_or(raw.trim());
+            let Ok(sa) = stripped.parse::<SocketAddr>() else {
+                continue;
+            };
+            if sa.port() == 0 || sa.ip().is_loopback() {
+                continue;
+            }
+            if !targets.contains(&sa) {
+                targets.push(sa);
+            }
+            // Also probe immediate neighbor ports (`+1, -1, +2`) for sequential-stride Symmetric NAT peers!
+            if let std::net::IpAddr::V4(v4) = sa.ip() {
+                if crate::portmap::is_routable_wan_ipv4(v4) {
+                    for delta in [1i32, -1i32, 2i32] {
+                        let p = i32::from(sa.port()) + delta;
+                        if (1024..=65535).contains(&p) {
+                            let neighbor = SocketAddr::new(std::net::IpAddr::V4(v4), p as u16);
+                            if targets.len() < 24 && !targets.contains(&neighbor) {
+                                targets.push(neighbor);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        let sock4 = Arc::clone(&self.socket);
+        let sock6 = self.socket_v6.clone();
+        tokio::spawn(async move {
+            let base_nonce = rand::random::<u64>();
+            for (wave, delay_ms) in [0u64, 30, 75, 150, 280].into_iter().enumerate() {
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                let pkt = crate::udp_stream::build_hole_punch_probe(
+                    base_nonce.wrapping_add(wave as u64),
+                );
+                for &dst in &targets {
+                    if dst.is_ipv6() {
+                        if let Some(ref s6) = sock6 {
+                            let _ = s6.send_to(&pkt, dst).await;
+                        }
+                    } else {
+                        let _ = sock4.send_to(&pkt, dst).await;
+                    }
+                }
+            }
+        });
     }
 
     /// Creates an outbound UDP fast-path socket towards a `kuku-relay` server (`17690/udp`),
@@ -1274,6 +1613,9 @@ impl HostUdpMux {
             relay_info: Some((relay_sid, relay_port)),
             relay_bind_target: Some((relay_addr, host_mac)),
             sessions: Mutex::new(HashMap::new()),
+            stream_acceptor: None,
+            stun_waiters: Mutex::new(Vec::new()),
+            cached_wan_udp: Mutex::new(None),
         });
         // Pre-bind `host_addr` on `kuku-relay` immediately (before `Hello` even arrives!) so the
         // controller's very first t=0ms `UDP_PKT_PROBE` is routed with zero race drop!
@@ -1317,6 +1659,36 @@ impl HostUdpMux {
                         }
                     }
                     let pkt = &mut buf[..n];
+                    // 1. Intercept RFC 5389 STUN Binding Success Responses on shared HostUdpMux socket
+                    if pkt.len() >= 20
+                        && pkt[0..2] == [0x01, 0x01]
+                        && pkt[4..8] == [0x21, 0x12, 0xA4, 0x42]
+                    {
+                        if let Ok(txid) = <[u8; 12]>::try_from(&pkt[8..20]) {
+                            let waiter_opt = mux_rx.stun_waiters.lock().ok().and_then(|mut w| {
+                                let pos = w.iter().position(|(id, _)| *id == txid)?;
+                                Some(w.remove(pos).1)
+                            });
+                            if let Some(tx) = waiter_opt {
+                                if let Some(mapped) =
+                                    crate::preflight::parse_stun_binding_response(pkt, &txid)
+                                {
+                                    let _ = tx.send(mapped);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // 2. Dispatch NAT-traversed `UdpReliableStream` (`udp://`) & hole-punch datagrams
+                    if pkt.len() >= 16
+                        && pkt[0..2] == KRP_UDP_MAGIC
+                        && crate::udp_stream::is_udp_stream_packet_kind(pkt[2])
+                    {
+                        if let Some(ref acc) = mux_rx.stream_acceptor {
+                            acc.handle_datagram(pkt, peer, &rx_sock);
+                        }
+                        continue;
+                    }
                     if pkt.len() >= 20
                         && pkt[0..2] == KRP_UDP_MAGIC
                         && pkt[2] == UDP_PKT_RELAY_BIND_ACK
@@ -1400,6 +1772,7 @@ impl HostUdpMux {
             peer_addr: Mutex::new(None),
             inbound_tx: tx,
             rtx_cache: Mutex::new(UdpRtxSentCache::new(Instant::now())),
+            target_bps: std::sync::atomic::AtomicU32::new(12_000_000),
         });
         if let Ok(mut map) = self.sessions.lock() {
             map.insert(sid, Arc::clone(&slot));
@@ -1682,5 +2055,65 @@ mod tests {
         let (ts, parsed_obs) = parse_edge_echo_response(&echo_resp, 0xDEAD_BEEF_CAFE_1234).unwrap();
         assert_eq!(ts, 9876);
         assert_eq!(parsed_obs, Some(obs));
+    }
+
+    #[test]
+    fn tail_loss_probe_recovers_dropped_final_fragment_and_retries_lost_nack() {
+        let (key, _, _) = generate_udp_session_key();
+        let host_cipher = KrpUdpCipher::new(&key).unwrap();
+        let client_cipher = KrpUdpCipher::new(&key).unwrap();
+
+        // 4-chunk frame where ONLY the final trailing chunk (#3) is dropped by a router buffer tail-drop
+        let orig_frame: Vec<u8> = (0..4000).map(|i| ((i * 31 + 11) & 0xff) as u8).collect();
+        let t0 = Instant::now();
+        let mut rtx_cache = UdpRtxSentCache::new(t0);
+        rtx_cache.record_sent_frame(77, Arc::from(orig_frame.as_slice()), t0);
+        let dgrams = fragment_and_seal_video_frame_with_fec(&host_cipher, 77, &orig_frame, 0).unwrap();
+        assert_eq!(dgrams.len(), 4);
+
+        let mut reasm = UdpVideoReassembler::default();
+        for dg in &dgrams[..3] {
+            let (kind, plain) = open_host_datagram(&client_cipher, dg).unwrap();
+            let out = reasm.push_datagram(kind, &plain, t0);
+            assert!(out.completed_frame.is_none());
+            assert!(
+                out.nack_requests.is_empty(),
+                "trailing chunk #3 has no higher-numbered sibling to trigger gap NACK"
+            );
+        }
+        assert!(reasm.has_inflight());
+
+        // Too early (5ms < 18ms TLP window at 36ms RTT): no premature NACK
+        assert!(
+            reasm
+                .poll_tail_loss_nacks(t0 + Duration::from_millis(5), 36)
+                .is_empty()
+        );
+
+        // At +20ms (>= 18ms TLP window): emits immediate Tail-Loss Probe NACK for chunk #3 without waiting for frame 78!
+        let tlp1 = reasm.poll_tail_loss_nacks(t0 + Duration::from_millis(20), 36);
+        assert_eq!(tlp1, vec![(77, vec![3])]);
+
+        // If the first NACK datagram itself was lost on Wi-Fi, 2nd-chance retry fires after RTT (~36ms)
+        assert!(
+            reasm
+                .poll_tail_loss_nacks(t0 + Duration::from_millis(35), 36)
+                .is_empty()
+        );
+        let tlp2 = reasm.poll_tail_loss_nacks(t0 + Duration::from_millis(62), 36);
+        assert_eq!(tlp2, vec![(77, vec![3])]);
+
+        // Deliver RTX chunk #3 and verify zero-loss frame completion
+        let rtx_plain = rtx_cache
+            .fetch_for_rtx(77, 3, t0 + Duration::from_millis(65))
+            .unwrap();
+        let rtx_dgram = host_cipher
+            .seal_datagram(UDP_PKT_VIDEO_RTX, DIR_HOST_TO_CLIENT, &rtx_plain)
+            .unwrap();
+        let (rtx_kind, rtx_opened) = open_host_datagram(&client_cipher, &rtx_dgram).unwrap();
+        let done = reasm.push_datagram(rtx_kind, &rtx_opened, t0 + Duration::from_millis(66));
+        assert!(done.rtx_recovered);
+        assert_eq!(done.completed_frame.unwrap(), orig_frame);
+        assert!(!reasm.has_inflight());
     }
 }
