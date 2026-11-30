@@ -19,8 +19,8 @@ export interface DesktopSplitHomeProps {
   theme: "dark" | "light";
   onToggleTheme: () => void;
   displayVersion: string;
-  activeSection: "devices" | "stage" | "apps" | "transfer" | "settings";
-  onChangeSection: (sec: "devices" | "stage" | "transfer") => void;
+  activeSection: "devices" | "stage" | "apps" | "transfer" | "settings" | "terminal";
+  onChangeSection: (sec: "devices" | "stage" | "transfer" | "terminal") => void;
   transferSubView?: ReactNode;
   account: AccountSessionView | null;
   privateCloud: PrivateCloudStatusView | null;
@@ -47,11 +47,12 @@ export interface DesktopSplitHomeProps {
   onEnterCloudTarget: (
     node: MeshNodeSummary,
     targetId: string,
-    dest: "window" | "wall" | "transfer",
+    dest: "window" | "wall" | "transfer" | "terminal",
     viewOnly?: boolean
   ) => void;
   onToggleWallTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
   onOpenTransferForTarget: (hostId: string, targetId: string) => void;
+  onOpenTerminalForTarget: (hostId: string, targetId: string) => void;
   onConnectCloudNode: (node: MeshNodeSummary, targetId?: string, viewOnly?: boolean) => void;
   onConnectAddr: (
     label: string,
@@ -105,7 +106,8 @@ function detectPlatformKind(
   const p = osPlatform.toLowerCase();
   if (nodeKind === "windows_desktop" || p.includes("win")) return "windows";
   if (nodeKind === "mac_os_desktop" || p.includes("mac") || p.includes("darwin")) return "macos";
-  if (nodeKind === "linux_desktop" || p.includes("linux")) return "linux";
+  if (nodeKind === "linux_desktop" || nodeKind === "linux_server" || p.includes("linux"))
+    return "linux";
   return "android";
 }
 
@@ -239,6 +241,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onEnterCloudTarget,
     onToggleWallTarget,
     onOpenTransferForTarget,
+    onOpenTerminalForTarget,
     onConnectCloudNode,
     onConnectAddr,
     onConnectAssistInput,
@@ -497,10 +500,21 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         onControlTarget(item.host.host_id, item.target.id, "start");
         return;
       }
+      if (
+        item.target.capabilities.node_kind === "linux_server" ||
+        item.target.resolution[0] === 0
+      ) {
+        onOpenTerminalForTarget(item.host.host_id, item.target.id);
+        return;
+      }
       onEnterVmControl(item.host.host_id, item.target, viewOnly);
       return;
     }
     if (!item.online || item.hostDisabled || connecting) return;
+    if (item.node.node_kind === "linux_server") {
+      onEnterCloudTarget(item.node, item.target?.id ?? "primary", "terminal", false);
+      return;
+    }
     if (item.target) {
       onEnterCloudTarget(item.node, item.target.id, "window", viewOnly);
     } else {
@@ -1007,7 +1021,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         <main className="kr-pro-content kr-scroll">
           {(activeSection === "transfer" ||
             activeSection === "apps" ||
-            activeSection === "settings") &&
+            activeSection === "settings" ||
+            activeSection === "terminal") &&
           transferSubView ? (
             transferSubView
           ) : paneMode === "assist" ? (
@@ -1318,6 +1333,12 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         >
                           {isVm && !selectedItem.online
                             ? t("proHome.bootVmBtn")
+                            : (selectedItem.kind === "connected" &&
+                                (selectedItem.target.capabilities.node_kind === "linux_server" ||
+                                  selectedItem.target.resolution[0] === 0)) ||
+                              (selectedItem.kind === "cloud" &&
+                                selectedItem.node.node_kind === "linux_server")
+                            ? t("terminal.enterTerminalBtn")
                             : isDesktop
                             ? t("proHome.enterDesktopBtn")
                             : t("proHome.enterPhoneBtn")}
@@ -1327,6 +1348,48 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
 
                     {/* Horizontal Tool Bar (`NowDeviceToolBarView`) */}
                     <div className="kr-pro-device-toolbar">
+                      {(isDesktop ||
+                        (selectedItem.kind === "connected" &&
+                          Boolean(selectedItem.target.capabilities.terminal))) && (
+                        <button
+                          type="button"
+                          className="kr-pro-tool-btn"
+                          disabled={
+                            !selectedItem.online ||
+                            (selectedItem.kind === "cloud" && selectedItem.hostDisabled)
+                          }
+                          onClick={() => {
+                            if (selectedItem.kind === "connected") {
+                              onOpenTerminalForTarget(
+                                selectedItem.host.host_id,
+                                selectedItem.target.id
+                              );
+                            } else if (selectedItem.online && !selectedItem.hostDisabled) {
+                              onEnterCloudTarget(
+                                selectedItem.node,
+                                selectedItem.target?.id ?? "primary",
+                                "terminal"
+                              );
+                            }
+                          }}
+                        >
+                          <svg
+                            width="16"
+                            height="16"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="1.85"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          >
+                            <polyline points="4 17 10 11 4 5" />
+                            <line x1="12" y1="19" x2="20" y2="19" />
+                          </svg>
+                          <span>{t("terminal.toolRemoteTerminal")}</span>
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         className="kr-pro-tool-btn"

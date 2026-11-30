@@ -1127,18 +1127,33 @@ impl CloudClient {
             node_rtts: node_rtts.to_vec(),
             exclude_node_ids: exclude_node_ids.to_vec(),
         };
-        let resp = self
-            .send_resilient(|c| c.post(&url).bearer_auth(access_token).json(&req_body))
-            .await
-            .map_err(|e| format!("open relay session failed: {e}"))?;
-        if !resp.status().is_success() {
+        for attempt in 0..3u8 {
+            let resp = self
+                .send_resilient(|c| c.post(&url).bearer_auth(access_token).json(&req_body))
+                .await
+                .map_err(|e| format!("open relay session failed: {e}"))?;
             let status = resp.status();
+            if status.is_success() {
+                return resp
+                    .json::<RelaySessionTicket>()
+                    .await
+                    .map_err(|e| format!("invalid relay session ticket: {e}"));
+            }
             let text = resp.text().await.unwrap_or_default();
-            return Err(format!("open relay session rejected ({status}): {text}"));
+            if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                continue;
+            }
+            let clean_msg = Self::extract_err_message(status, &text);
+            if clean_msg.contains("not currently connected to signaling gateway") {
+                return Err(
+                    "目标被控设备当前未连接云端信令网关（可能已休眠、断网或退出客户端），请确认被控端在线后重试"
+                        .into(),
+                );
+            }
+            return Err(format!("open relay session rejected ({status}): {clean_msg}"));
         }
-        resp.json::<RelaySessionTicket>()
-            .await
-            .map_err(|e| format!("invalid relay session ticket: {e}"))
+        Err("open relay session failed after retries".into())
     }
 
     /// Returns cached observed public WAN IP in 0ms (TTL 5m) and refreshes in background when stale.
@@ -3341,6 +3356,11 @@ pub fn spawn_cloud_mesh_agent(
                         }
                         _ = reconnect_rx.changed() => {
                             connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(120),
+                                write_ws_frame(&mut writer, 0x8, &[], true),
+                            )
+                            .await;
                             fast_rebind = true;
                             break;
                         }
@@ -3401,8 +3421,13 @@ pub fn spawn_cloud_mesh_agent(
                             }
                         }
                         _ = hb_interval.tick() => {
-                            if last_server_rx.elapsed() > Duration::from_secs(28) {
+                            if last_server_rx.elapsed() > Duration::from_secs(45) {
                                 connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(120),
+                                    write_ws_frame(&mut writer, 0x8, &[], true),
+                                )
+                                .await;
                                 break;
                             }
                             let _ = write_ws_frame(&mut writer, 0x9, &[], true).await;

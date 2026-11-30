@@ -43,6 +43,7 @@ import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashb
 import { DesktopSplitHome } from "./components/DesktopSplitHome";
 import { HostGuardFloatingWindow, InAppHostGuardStrip } from "./components/HostGuardBanner";
 import { RemoteStageView } from "./components/RemoteStageView";
+import { RemoteTerminalView } from "./components/RemoteTerminalView";
 import { TransferToolsView } from "./components/TransferToolsView";
 import { SettingsCenterView } from "./components/SettingsCenterView";
 import {
@@ -85,6 +86,7 @@ import type {
   PrivateCloudStatusView,
   RemoteAppEntry,
   RemoteAppLaunchUri,
+  RemoteMcpControlState,
   RemoteTargetSummary,
   SavedHostBookmark,
   SelfHostedRelayNode,
@@ -224,7 +226,7 @@ export default function App() {
   const genericFileInputRef = useRef<HTMLInputElement | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [activeSection, setActiveSection] = useState<
-    "devices" | "stage" | "apps" | "transfer" | "settings"
+    "devices" | "stage" | "apps" | "transfer" | "settings" | "terminal"
   >("devices");
   const [deviceFilter, setDeviceFilter] = useState<DeviceFilterKind>("all");
   const [searchQuery, setSearchQuery] = useState("");
@@ -488,7 +490,7 @@ export default function App() {
     addr?: string;
     meshNode?: MeshNodeSummary;
     meshTargetId?: string;
-    meshDest?: "window" | "wall" | "transfer" | "none";
+    meshDest?: "window" | "wall" | "transfer" | "terminal" | "none";
     retryWithPin?: (pin: string) => void;
   } | null>(null);
   const [pinPromptInput, setPinPromptInput] = useState("");
@@ -505,6 +507,27 @@ export default function App() {
       ((desktopPermissions.screen_capture_granted || agentHostStatus?.screen_capture_granted) &&
         (desktopPermissions.input_control_granted || agentHostStatus?.input_control_granted)),
   );
+
+  const [mcpControlStates, setMcpControlStates] = useState<RemoteMcpControlState[]>([]);
+
+  useEffect(() => {
+    if (isMobileClient() || windowView.kind === "host-guard") return;
+    let cancelled = false;
+    const pollMcpStates = () => {
+      void remoteApi
+        .getMcpControlStates()
+        .then((list) => {
+          if (!cancelled) setMcpControlStates(list);
+        })
+        .catch(() => {});
+    };
+    pollMcpStates();
+    const timer = window.setInterval(pollMcpStates, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [windowView.kind]);
 
   useEffect(() => {
     const refreshPermissionsAndAgent = () => {
@@ -838,7 +861,8 @@ export default function App() {
         ev.payload === "stage" ||
         ev.payload === "apps" ||
         ev.payload === "transfer" ||
-        ev.payload === "settings"
+        ev.payload === "settings" ||
+        ev.payload === "terminal"
       ) {
         setActiveSection(ev.payload);
       }
@@ -1149,7 +1173,7 @@ export default function App() {
     async (
       view: ConnectedHostView,
       preferredTargetId?: string,
-      dest: "window" | "wall" | "transfer" | "none" = "none"
+      dest: "window" | "wall" | "transfer" | "terminal" | "none" = "none"
     ) => {
       manualDisconnectIdsRef.current.delete(view.host_id);
       pendingReconnectRef.current.delete(view.host_id);
@@ -1164,7 +1188,11 @@ export default function App() {
           view.targets.find((tg) => tg.status === "running" || tg.status === "online") ??
           view.targets[0];
         setSelectedTargetId(chosen.id);
-        if (dest === "window") {
+        const isHeadlessOnly =
+          chosen.capabilities.node_kind === "linux_server" || chosen.resolution[0] === 0;
+        if (dest === "terminal" || (dest === "window" && isHeadlessOnly)) {
+          setActiveSection("terminal");
+        } else if (dest === "window") {
           if (isMobileClient()) {
             addWallTarget(view.host_id, chosen.id);
             setActiveSection("stage");
@@ -2568,14 +2596,12 @@ export default function App() {
 
     const connectWs = async () => {
       try {
-        const port = await remoteApi.getRemoteFrameWsPort();
-        if (cancelled || !port) {
+        const { port, ticket } = await remoteApi.issueRemoteFrameWsTicket(activeHostId);
+        if (cancelled || !port || !ticket) {
           scheduleFallbackPoll(0);
           return;
         }
-        const socket = new WebSocket(
-          `ws://127.0.0.1:${port}/?host=${encodeURIComponent(activeHostId)}`
-        );
+        const socket = new WebSocket(`ws://127.0.0.1:${port}/stream`);
         socket.binaryType = "arraybuffer";
         ws = socket;
 
@@ -2584,6 +2610,7 @@ export default function App() {
             socket.close();
             return;
           }
+          socket.send(JSON.stringify({ op: "auth", ticket }));
           wsConnected = true;
           remoteApi.registerLiveFrameSocket(activeHostId, socket);
           if (pollTimer) {
@@ -4076,12 +4103,16 @@ export default function App() {
   const handleSelectConnectedTarget = (
     host: ConnectedHostView,
     target: RemoteTargetSummary,
-    dest: "stage" | "transfer",
+    dest: "stage" | "transfer" | "terminal",
     viewOnly = false
   ) => {
     setSelectedHostId(host.host_id);
     setSelectedTargetId(target.id);
     if (dest === "stage") {
+      if (target.capabilities.node_kind === "linux_server" || target.resolution[0] === 0) {
+        setActiveSection("terminal");
+        return;
+      }
       setViewOnlyMode(viewOnly);
       addWallTarget(host.host_id, target.id);
     }
@@ -4091,7 +4122,7 @@ export default function App() {
   const handleConnectCloudMesh = (
     node: MeshNodeSummary,
     targetId?: string,
-    dest: "window" | "wall" | "transfer" | "none" = "window",
+    dest: "window" | "wall" | "transfer" | "terminal" | "none" = "window",
     viewOnly = false
   ) => {
     setViewOnlyMode(viewOnly);
@@ -4715,6 +4746,12 @@ export default function App() {
       onUpdateSecurityOptions={(opts) => {
         void remoteApi
           .setAgentSecurityOptions(opts)
+          .then(setAgentHostStatus)
+          .catch((e) => showToast(String(e)));
+      }}
+      onUpdateTerminalAndMcpOptions={(opts) => {
+        void remoteApi
+          .setAgentTerminalAndMcpOptions(opts)
           .then(setAgentHostStatus)
           .catch((e) => showToast(String(e)));
       }}
@@ -5465,6 +5502,77 @@ export default function App() {
         t={t}
       />
 
+      {!isMobileUi && mcpControlStates.length > 0 && (
+        <div
+          style={{
+            position: "fixed",
+            top: 12,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 75,
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            maxWidth: "min(620px, calc(100vw - 32px))",
+          }}
+        >
+          {mcpControlStates.map((st) => {
+            const matchedHost = hosts.find((h) => h.host_id === st.host_id);
+            const hostLabel = matchedHost?.host_name || st.host_id;
+            return (
+              <div
+                key={st.host_id}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 12,
+                  padding: "7px 12px",
+                  borderRadius: 999,
+                  background: st.paused
+                    ? "rgba(180, 83, 9, 0.94)"
+                    : "rgba(185, 28, 28, 0.94)",
+                  border: "1px solid rgba(255, 255, 255, 0.24)",
+                  color: "#ffffff",
+                  boxShadow: "0 8px 24px rgba(0, 0, 0, 0.35)",
+                  fontSize: 12,
+                  fontWeight: 600,
+                }}
+              >
+                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {t(st.paused ? "mcpHost.aiBannerPaused" : "mcpHost.aiBannerOperating", {
+                    host: hostLabel,
+                  })}
+                </span>
+                <button
+                  type="button"
+                  style={{
+                    border: "1px solid rgba(255,255,255,0.45)",
+                    background: "rgba(15, 23, 42, 0.45)",
+                    color: "#ffffff",
+                    borderRadius: 999,
+                    padding: "3px 10px",
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    cursor: "pointer",
+                    flexShrink: 0,
+                  }}
+                  onClick={() => {
+                    void remoteApi
+                      .setMcpHumanPause(st.host_id, !st.paused)
+                      .then(() => remoteApi.getMcpControlStates())
+                      .then(setMcpControlStates)
+                      .catch(() => {});
+                  }}
+                >
+                  {t(st.paused ? "mcpHost.aiResumeBtn" : "mcpHost.aiPauseBtn")}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {toast && (
         <div
           style={{
@@ -5710,6 +5818,36 @@ export default function App() {
     />
   );
 
+  const renderTerminalView = () => {
+    const termHost = selectedHostObj ?? activeHost;
+    const termTarget = selectedTargetObj ?? activeTarget ?? termHost?.targets[0] ?? null;
+    if (!termHost || !termTarget) {
+      return (
+        <div className="kr-card" style={{ margin: 16 }}>
+          {t("terminal.noActiveHost")}
+        </div>
+      );
+    }
+    return (
+      <RemoteTerminalView
+        t={t}
+        isMobile={isMobileUi}
+        host={termHost}
+        target={termTarget}
+        onBack={() => setActiveSection("devices")}
+        onSwitchToDesktopStage={() =>
+          handleEnterVmControl(termHost.host_id, termTarget, false)
+        }
+        onOpenFileTransfer={() => {
+          setSelectedHostId(termHost.host_id);
+          setSelectedTargetId(termTarget.id);
+          setActiveSection("transfer");
+        }}
+        onShowToast={showToast}
+      />
+    );
+  };
+
   if (!isMobileUi) {
     if (activeSection === "stage") {
       return (
@@ -5737,6 +5875,8 @@ export default function App() {
               ? renderTransferTools()
               : activeSection === "settings"
               ? renderSettingsView()
+              : activeSection === "terminal"
+              ? renderTerminalView()
               : undefined
           }
           account={account}
@@ -5808,6 +5948,11 @@ export default function App() {
             setSelectedHostId(hostId);
             setSelectedTargetId(targetId);
             setActiveSection("transfer");
+          }}
+          onOpenTerminalForTarget={(hostId, targetId) => {
+            setSelectedHostId(hostId);
+            setSelectedTargetId(targetId);
+            setActiveSection("terminal");
           }}
           onConnectCloudNode={(node, targetId, viewOnly) =>
             handleConnectCloudMesh(node, targetId, "window", viewOnly)
@@ -6236,6 +6381,8 @@ export default function App() {
         )}
 
         {activeSection === "stage" && renderStageView(false)}
+
+        {activeSection === "terminal" && renderTerminalView()}
 
         {(activeSection === "transfer" || activeSection === "apps") && renderTransferTools()}
 

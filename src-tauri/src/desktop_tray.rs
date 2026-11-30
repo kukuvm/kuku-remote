@@ -8,6 +8,8 @@
 //!    identity, elapsed time, real-time behavior, and a 1-click Disconnect button.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(mobile))]
+use std::sync::atomic::AtomicU64;
 use tauri::AppHandle;
 #[cfg(not(mobile))]
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};

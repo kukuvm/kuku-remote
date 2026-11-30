@@ -455,6 +455,159 @@ pub fn derive_media_lane_ciphers(
     Ok((client_bind, host_bind, host_tx, client_rx))
 }
 
+/// Compiler-fence protected memory zeroization (`docs/11` §9.2).
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    use zeroize::Zeroize;
+    buf.zeroize();
+}
+
+/// Compiler-fence protected `String` zeroization (`docs/11` §9.2).
+pub fn zeroize_string(s: &mut String) {
+    use zeroize::Zeroize;
+    s.zeroize();
+}
+
+const HOST_TRANSCRIPT_SIG_DOMAIN: &[u8] = b"kuku-host-id-v1:";
+
+/// Persistent `Ed25519` host identity keypair stored with `0600` permissions (`docs/11` §4.1).
+///
+/// Signs `e2ee_transcript_id` during `Welcome` so controllers can cryptographically verify the
+/// physical host's identity even over untrusted LANs or self-hosted relays.
+#[derive(Clone)]
+pub struct HostIdentityKeypair {
+    signing_key: ed25519_dalek::SigningKey,
+}
+
+impl HostIdentityKeypair {
+    /// Generates a fresh in-memory `Ed25519` host identity keypair (used for ephemeral test hosts
+    /// or before persistent storage is initialized).
+    pub fn generate_ephemeral() -> Self {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut seed);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        zeroize_bytes(&mut seed);
+        Self { signing_key }
+    }
+
+    /// Loads `<data_dir>/host_ed25519.key` or atomically generates and persists it with `0600` mode.
+    pub fn load_or_generate(data_dir: &std::path::Path) -> Result<Self, String> {
+        let key_path = data_dir.join("host_ed25519.key");
+        if let Ok(mut existing) = std::fs::read(&key_path) {
+            if existing.len() == 32 {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&existing);
+                zeroize_bytes(&mut existing);
+                let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+                zeroize_bytes(&mut seed);
+                return Ok(Self { signing_key });
+            }
+            if let Ok(txt) = std::str::from_utf8(&existing) {
+                if let Ok(mut decoded) = kuku_proto::hex_decode_vec(txt.trim()) {
+                    if decoded.len() == 32 {
+                        let mut seed = [0u8; 32];
+                        seed.copy_from_slice(&decoded);
+                        zeroize_bytes(&mut decoded);
+                        zeroize_bytes(&mut existing);
+                        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+                        zeroize_bytes(&mut seed);
+                        return Ok(Self { signing_key });
+                    }
+                    zeroize_bytes(&mut decoded);
+                }
+            }
+            zeroize_bytes(&mut existing);
+        }
+
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| format!("unable to create host key directory: {e}"))?;
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut seed);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+
+        let tmp_path = data_dir.join(format!(
+            ".host_ed25519.key.tmp.{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    zeroize_bytes(&mut seed);
+                    format!("unable to create host_ed25519.key: {e}")
+                })?;
+            if let Err(e) = f.write_all(&seed).and_then(|_| f.sync_all()) {
+                zeroize_bytes(&mut seed);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("unable to write host_ed25519.key: {e}"));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Err(e) = std::fs::write(&tmp_path, &seed) {
+                zeroize_bytes(&mut seed);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("unable to write host_ed25519.key: {e}"));
+            }
+        }
+        zeroize_bytes(&mut seed);
+        std::fs::rename(&tmp_path, &key_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("unable to finalize host_ed25519.key: {e}")
+        })?;
+        Ok(Self { signing_key })
+    }
+
+    pub fn pubkey_hex(&self) -> String {
+        hex_encode(self.signing_key.verifying_key().as_bytes())
+    }
+
+    /// Signs `"kuku-host-id-v1:" || transcript_id` and returns the 128-char hex signature.
+    pub fn sign_transcript(&self, transcript_id: &[u8; 32]) -> String {
+        use ed25519_dalek::Signer;
+        let mut msg = [0u8; HOST_TRANSCRIPT_SIG_DOMAIN.len() + 32];
+        msg[..HOST_TRANSCRIPT_SIG_DOMAIN.len()].copy_from_slice(HOST_TRANSCRIPT_SIG_DOMAIN);
+        msg[HOST_TRANSCRIPT_SIG_DOMAIN.len()..].copy_from_slice(transcript_id);
+        let sig = self.signing_key.sign(&msg);
+        hex_encode(&sig.to_bytes())
+    }
+}
+
+/// Verifies `host_transcript_sig_hex` against `host_identity_pubkey_hex` and the active session's
+/// `e2ee_transcript_id` (`docs/11` §4.1).
+pub fn verify_host_transcript_signature(
+    pubkey_hex: &str,
+    transcript_id: &[u8; 32],
+    sig_hex: &str,
+) -> bool {
+    use ed25519_dalek::Verifier;
+    let Ok(pk_vec) = kuku_proto::hex_decode_vec(pubkey_hex.trim()) else {
+        return false;
+    };
+    let Ok(sig_vec) = kuku_proto::hex_decode_vec(sig_hex.trim()) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_vec.try_into() else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_vec.try_into() else {
+        return false;
+    };
+    let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+    let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+    let mut msg = [0u8; HOST_TRANSCRIPT_SIG_DOMAIN.len() + 32];
+    msg[..HOST_TRANSCRIPT_SIG_DOMAIN.len()].copy_from_slice(HOST_TRANSCRIPT_SIG_DOMAIN);
+    msg[HOST_TRANSCRIPT_SIG_DOMAIN.len()..].copy_from_slice(transcript_id);
+    verifying_key.verify(&msg, &sig).is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

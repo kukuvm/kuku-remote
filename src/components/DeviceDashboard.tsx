@@ -51,14 +51,14 @@ interface DeviceDashboardProps {
   onEnterCloudTarget: (
     node: MeshNodeSummary,
     targetId: string,
-    dest: "window" | "wall",
+    dest: "window" | "wall" | "terminal",
     viewOnly?: boolean
   ) => void;
   onToggleWallTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
   onSelectConnectedTarget: (
     host: ConnectedHostView,
     target: RemoteTargetSummary,
-    dest: "stage" | "transfer",
+    dest: "stage" | "transfer" | "terminal",
     viewOnly?: boolean
   ) => void;
   onConnectCloudNode: (node: MeshNodeSummary, targetId?: string, viewOnly?: boolean) => void;
@@ -79,7 +79,8 @@ function isDesktopHostNode(
   if (
     nodeKind === "windows_desktop" ||
     nodeKind === "mac_os_desktop" ||
-    nodeKind === "linux_desktop"
+    nodeKind === "linux_desktop" ||
+    nodeKind === "linux_server"
   ) {
     return true;
   }
@@ -88,7 +89,8 @@ function isDesktopHostNode(
       Boolean(tg.capabilities.desktop) ||
       tg.capabilities.node_kind === "windows_desktop" ||
       tg.capabilities.node_kind === "mac_os_desktop" ||
-      tg.capabilities.node_kind === "linux_desktop"
+      tg.capabilities.node_kind === "linux_desktop" ||
+      tg.capabilities.node_kind === "linux_server"
   );
 }
 
@@ -811,6 +813,12 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               </button>
                               <button
                                 className="kr-btn"
+                                onClick={() => onSelectConnectedTarget(entry.host, primaryTarget, "terminal")}
+                              >
+                                {t("terminal.toolRemoteTerminal")}
+                              </button>
+                              <button
+                                className="kr-btn"
                                 onClick={() => onSelectConnectedTarget(entry.host, primaryTarget, "transfer")}
                               >
                                 {t("mobile.tabTools")}
@@ -1256,6 +1264,29 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   {t("proHome.toolFileTransfer")}
                 </button>
               </div>
+
+              {mobileDetail.isDesktop && (
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ width: "100%", height: 38 }}
+                  onClick={() => {
+                    const d = mobileDetail;
+                    setMobileDetail(null);
+                    if (d.kind === "connected") {
+                      onSelectConnectedTarget(d.host, d.target, "terminal");
+                    } else {
+                      onEnterCloudTarget(
+                        d.node,
+                        d.node.targets[0]?.id ?? "primary",
+                        "terminal"
+                      );
+                    }
+                  }}
+                >
+                  {t("terminal.toolRemoteTerminal")}
+                </button>
+              )}
 
               {mobileDetail.kind === "connected" && (
                 <div style={{ display: "flex", gap: 8 }}>

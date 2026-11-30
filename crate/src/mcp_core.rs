@@ -1,0 +1,3130 @@
+//! Dual-Layer Safe MCP Protocol & Execution Engine (`docs/11` §§8–13).
+//!
+//! Implements the architectural contract of the *AI Remote Desktop & Terminal MCP Framework*:
+//! - **Layer 1 (`McpAdapterEngine`)**: JSON-RPC 2.0 protocol surface, 28 model-visible `kuku_*`
+//!   tool schemas with mandatory MCP `annotations` (`readOnlyHint`, `destructiveHint`,
+//!   `openWorldHint`), **zero password/PIN fields in any model-visible schema**, session-level
+//!   `instructions`, `SnapshotToken` lifecycle (30s TTL + `epoch` invalidation + adaptive
+//!   `FRAME_STALE`), 5-step coordinate back-projection, `IdemStore` (128 entries / 5m TTL + 4-state
+//!   outcome + `dirty` flag), Human-in-the-Loop control triad (`mode × paused × holder` with NO
+//!   model-callable resume tool), `<= 64 KiB` / depth `<= 32` / `<= 32` in-flight fail-closed guards,
+//!   and scrubbed append-only `mcp_audit.jsonl`.
+//! - **Layer 2 (`McpBackendHost` / `KrpExecutor`)**: Native execution trait bridging into live
+//!   `KrpRemoteClient` sessions (persistent PTY multiplexer, `exec_command`, chunked file transfer,
+//!   on-demand PNG/RGBA snapshot encoding, and KRP mouse/keyboard/sequence injection with `0x09`
+//!   `OP_INPUT_ACK` confirmation).
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use flate2::Compression;
+use flate2::write::ZlibEncoder;
+use kuku_core::TouchSlotCommand;
+use kuku_proto::{
+    InputAckStatus, KrpInputPacket, RemoteNodeKind, RemoteTargetSummary, TermSignalCode,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::client::KrpRemoteClient;
+use crate::cloud::now_epoch_ms;
+use crate::pty::strip_ansi_for_incremental;
+use crate::pty::vt::VtScreenBuffer;
+use crate::ws::base64_encode;
+
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const DEFAULT_REMOTE_MCP_PORT: u16 = 17581;
+pub const MAX_MCP_REQUEST_BYTES: usize = 64 * 1024;
+pub const MAX_MCP_JSON_DEPTH: usize = 32;
+pub const MAX_MCP_IN_FLIGHT: usize = 32;
+pub const MAX_MCP_TEXT_INPUT_BYTES: usize = 16 * 1024;
+pub const MAX_MCP_CLIPBOARD_WRITE_BYTES: usize = 16 * 1024;
+pub const MAX_MCP_CLIPBOARD_READ_BYTES: usize = 128 * 1024;
+
+const SNAPSHOT_TTL_MS: u64 = 30_000;
+const MAX_CACHED_SNAPSHOTS: usize = 32;
+const IDEM_TTL_MS: u64 = 5 * 60 * 1000;
+const MAX_IDEM_ENTRIES: usize = 128;
+
+pub const MCP_SESSION_INSTRUCTIONS: &str = "\
+1. Capabilities First: Call `kuku_capabilities` before operating a newly connected host; never guess whether GUI capture, input ack, or file write is enabled.\n\
+2. Prefer Terminal Over GUI: Whenever a task can be completed via `kuku_exec_command` or `kuku_term_*`, always prefer terminal tools over screen capture and pointer clicks (lower latency, deterministic exit codes, zero coordinate drift).\n\
+3. Explicit Control Mode: Sessions start in `view` mode. Call `kuku_set_mode` with `mode=\"operate\"` before mutating actions, and return to `mode=\"view\"` once done.\n\
+4. Snapshot Token Discipline: Every `kuku_pointer_action`, `kuku_scroll`, or coordinate-based `kuku_action_sequence` MUST reference a fresh `snapshot_token` (< 30s, matching `epoch`) from `kuku_screen_capture`. On `FRAME_STALE` or `SNAPSHOT_EPOCH_CHANGED`, capture a new snapshot first.\n\
+5. Idempotency & Dirty Side-Effects: Always pass a unique `idem_key` on mutating calls. If an error returns `dirty: true` or `IDEM_INDETERMINATE_DIRTY`, STOP automatic retries immediately and inspect terminal/screen state before deciding next steps.\n\
+6. Zero Secrets in Tool Arguments: NEVER ask the user to type passwords, PINs, or API tokens into chat or tool parameters. Call `kuku_open_panel` so the user completes authentication inside the trusted KuKu Remote UI.\n\
+7. Respect Human Takeover: If any call returns `PAUSED_BY_HUMAN`, stop operating immediately, explain what you were doing, and wait for the human user to resume in the KuKu Remote UI (no model tool can unpause).\n\
+8. Background Long Tasks: For builds, servers, or interactive AI CLIs (`claude`, `codex`, `gemini`), use persistent `kuku_term_open` + `kuku_term_write` + `kuku_term_read` (`incremental=true`) instead of huge `timeout_ms` values.\n\
+9. Small Bounded Sequences: Keep `kuku_action_sequence` to 1..=8 deterministic steps and re-observe screen state after navigation or dialog transitions.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpControlMode {
+    View,
+    Operate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpControlHolder {
+    None,
+    Agent,
+    Human,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpSessionTriad {
+    pub mode: McpControlMode,
+    pub paused: bool,
+    pub holder: McpControlHolder,
+    pub epoch: u64,
+}
+
+impl Default for McpSessionTriad {
+    fn default() -> Self {
+        Self {
+            mode: McpControlMode::View,
+            paused: false,
+            holder: McpControlHolder::None,
+            epoch: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdemDeliveryState {
+    Acked,
+    Delivered,
+    NotDelivered,
+    Indeterminate,
+}
+
+fn canonicalize_json_without_idem(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut sorted = BTreeMap::new();
+            for (k, v) in map {
+                if k == "idem_key" {
+                    continue;
+                }
+                sorted.insert(k.clone(), canonicalize_json_without_idem(v));
+            }
+            let mut out = serde_json::Map::with_capacity(sorted.len());
+            for (k, v) in sorted {
+                out.insert(k, v);
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(canonicalize_json_without_idem).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+pub fn compute_canonical_args_digest(tool_name: &str, args: &Value) -> [u8; 32] {
+    let canonical = canonicalize_json_without_idem(args);
+    let mut hasher = Sha256::new();
+    hasher.update(tool_name.as_bytes());
+    hasher.update(b":");
+    if let Ok(bytes) = serde_json::to_vec(&canonical) {
+        hasher.update(&bytes);
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+#[derive(Debug, Clone)]
+struct IdemRecord {
+    args_digest: [u8; 32],
+    state: IdemDeliveryState,
+    dirty: bool,
+    cached_payload: Value,
+    recorded_at_ms: u64,
+}
+
+#[derive(Default)]
+pub struct McpIdemStore {
+    entries: Mutex<VecDeque<(String, IdemRecord)>>,
+}
+
+impl McpIdemStore {
+    /// Looks up `key` and verifies `args_digest` (`docs/11` §8.2):
+    /// - `Ok(Some(rec))`: identical key + identical normalized parameters
+    /// - `Ok(None)`: fresh key
+    /// - `Err(())`: `IDEM_CONFLICT` (same `idem_key` reused with different arguments!)
+    fn lookup(
+        &self,
+        key: &str,
+        expected_digest: &[u8; 32],
+        now_ms: u64,
+    ) -> Result<Option<IdemRecord>, ()> {
+        let Ok(mut q) = self.entries.lock() else {
+            return Ok(None);
+        };
+        q.retain(|(_, rec)| now_ms.saturating_sub(rec.recorded_at_ms) <= IDEM_TTL_MS);
+        let Some((_, found)) = q.iter().find(|(k, _)| k == key) else {
+            return Ok(None);
+        };
+        if &found.args_digest != expected_digest {
+            return Err(());
+        }
+        Ok(Some(found.clone()))
+    }
+
+    fn record(
+        &self,
+        key: String,
+        args_digest: [u8; 32],
+        state: IdemDeliveryState,
+        dirty: bool,
+        payload: Value,
+    ) {
+        let Ok(mut q) = self.entries.lock() else {
+            return;
+        };
+        let now_ms = now_epoch_ms();
+        q.retain(|(k, rec)| k != &key && now_ms.saturating_sub(rec.recorded_at_ms) <= IDEM_TTL_MS);
+        if q.len() >= MAX_IDEM_ENTRIES {
+            q.pop_front();
+        }
+        q.push_back((
+            key,
+            IdemRecord {
+                args_digest,
+                state,
+                dirty,
+                cached_payload: payload,
+                recorded_at_ms: now_ms,
+            },
+        ));
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SnapshotMeta {
+    pub token: String,
+    pub host_id: String,
+    pub target_id: String,
+    pub epoch: u64,
+    pub snapshot_w: u32,
+    pub snapshot_h: u32,
+    pub crop_x: u32,
+    pub crop_y: u32,
+    pub crop_w: u32,
+    pub crop_h: u32,
+    pub monitor_w: u32,
+    pub monitor_h: u32,
+    pub frame_seq: u32,
+    pub refresh_hz: u32,
+    pub captured_at_ms: u64,
+}
+
+#[derive(Default)]
+pub struct McpSnapshotStore {
+    items: Mutex<VecDeque<SnapshotMeta>>,
+}
+
+impl McpSnapshotStore {
+    pub fn insert(&self, meta: SnapshotMeta) {
+        if let Ok(mut q) = self.items.lock() {
+            let now = now_epoch_ms();
+            q.retain(|m| now.saturating_sub(m.captured_at_ms) <= SNAPSHOT_TTL_MS);
+            if q.len() >= MAX_CACHED_SNAPSHOTS {
+                q.pop_front();
+            }
+            q.push_back(meta);
+        }
+    }
+
+    pub fn validate(
+        &self,
+        token: &str,
+        expected_host_id: &str,
+        expected_target_id: &str,
+        current_epoch: u64,
+        now_ms: u64,
+        live_frame_age_and_p95: Option<(u64, u64)>,
+    ) -> Result<SnapshotMeta, McpStructuredError> {
+        let q = self
+            .items
+            .lock()
+            .map_err(|_| McpStructuredError::new("INTERNAL_ERROR", "snapshot lock poisoned", false, false))?;
+        let Some(found) = q.iter().find(|m| m.token == token.trim()).cloned() else {
+            return Err(McpStructuredError::new(
+                "SNAPSHOT_TOKEN_UNKNOWN",
+                "snapshot_token is unknown or expired (> 30s); call kuku_screen_capture first",
+                false,
+                false,
+            ));
+        };
+        if found.host_id != expected_host_id || found.target_id != expected_target_id {
+            return Err(McpStructuredError::new(
+                "SNAPSHOT_TARGET_MISMATCH",
+                "snapshot_token belongs to a different host_id or target_id",
+                false,
+                false,
+            ));
+        };
+        if found.epoch != current_epoch {
+            return Err(McpStructuredError::new(
+                "SNAPSHOT_EPOCH_CHANGED",
+                "display resolution or session epoch changed since snapshot was captured; re-capture screen",
+                false,
+                false,
+            ));
+        }
+        let age_ms = now_ms.saturating_sub(found.captured_at_ms);
+        if age_ms > SNAPSHOT_TTL_MS {
+            return Err(McpStructuredError::new(
+                "SNAPSHOT_TOKEN_EXPIRED",
+                "snapshot_token exceeded 30s TTL; call kuku_screen_capture for a fresh view",
+                false,
+                false,
+            ));
+        }
+        if let Some((live_age_ms, p95_ms)) = live_frame_age_and_p95 {
+            let stale_limit_ms = (p95_ms.saturating_mul(3)).clamp(1_000, 5_000);
+            if live_age_ms > stale_limit_ms {
+                return Err(McpStructuredError::new(
+                    "FRAME_STALE",
+                    format!(
+                        "live stream frame age {live_age_ms}ms exceeds adaptive freshness threshold {stale_limit_ms}ms; re-capture first"
+                    ),
+                    true,
+                    false,
+                ));
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// Single authoritative 5-step coordinate back-projection chain (`docs/11` §8.3.1):
+/// `snapshot px -> crop rect px -> monitor source px -> monitor clamp -> KRP 0..65535 norm`.
+pub fn project_snapshot_coord_to_remote_norm(
+    meta: &SnapshotMeta,
+    x: f64,
+    y: f64,
+) -> Result<(i32, i32, u32, u32), McpStructuredError> {
+    if !x.is_finite()
+        || !y.is_finite()
+        || x < 0.0
+        || y < 0.0
+        || x >= meta.snapshot_w.max(1) as f64
+        || y >= meta.snapshot_h.max(1) as f64
+    {
+        return Err(McpStructuredError::new(
+            "COORD_OUT_OF_BOUNDS",
+            format!(
+                "coordinate ({x}, {y}) falls outside snapshot bounds {}x{}",
+                meta.snapshot_w, meta.snapshot_h
+            ),
+            false,
+            false,
+        ));
+    }
+    let scale_x = (meta.crop_w.max(1) as f64) / (meta.snapshot_w.max(1) as f64);
+    let scale_y = (meta.crop_h.max(1) as f64) / (meta.snapshot_h.max(1) as f64);
+    let src_x = (meta.crop_x as f64 + x * scale_x).floor() as i64;
+    let src_y = (meta.crop_y as f64 + y * scale_y).floor() as i64;
+    let clamped_x = src_x.clamp(0, meta.monitor_w.saturating_sub(1) as i64) as u32;
+    let clamped_y = src_y.clamp(0, meta.monitor_h.saturating_sub(1) as i64) as u32;
+    let denom_w = meta.monitor_w.saturating_sub(1).max(1) as u64;
+    let denom_h = meta.monitor_h.saturating_sub(1).max(1) as u64;
+    let norm_x = (((clamped_x as u64) * 65_535 + denom_w / 2) / denom_w).min(65_535) as i32;
+    let norm_y = (((clamped_y as u64) * 65_535 + denom_h / 2) / denom_h).min(65_535) as i32;
+    Ok((norm_x, norm_y, clamped_x, clamped_y))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpStructuredError {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    pub dirty: bool,
+}
+
+impl McpStructuredError {
+    pub fn new(code: &str, message: impl Into<String>, retryable: bool, dirty: bool) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.into(),
+            retryable,
+            dirty,
+        }
+    }
+
+    pub fn from_backend_err(raw: &str, dirty: bool) -> Self {
+        let trimmed = raw.trim();
+        for known in [
+            "MCP_SCOPE_DENIED",
+            "CAPABILITY_UNSUPPORTED",
+            "HOST_IDENTITY_MISMATCH",
+            "AGENT_SHIELD_PAUSED",
+            "PATH_TRAVERSAL_FORBIDDEN",
+            "FILESYSTEM_SCOPE_DENIED",
+        ] {
+            if trimmed.starts_with(known) {
+                return Self::new(known, trimmed, false, dirty);
+            }
+        }
+        if trimmed.contains("pin") || trimmed.contains("auth") || trimmed.contains("credential") {
+            return Self::new("CREDENTIAL_REQUIRED", trimmed, false, false);
+        }
+        if trimmed.contains("disconnected") || trimmed.contains("closed") {
+            return Self::new("SESSION_LOST", trimmed, true, dirty);
+        }
+        Self::new("EXECUTION_FAILED", trimmed, false, dirty)
+    }
+
+    pub fn to_mcp_tool_result(&self) -> Value {
+        let payload = json!({
+            "ok": false,
+            "error": {
+                "code": self.code,
+                "message": self.message,
+                "retryable": self.retryable,
+                "dirty": self.dirty,
+            }
+        });
+        json!({
+            "isError": true,
+            "content": [{
+                "type": "text",
+                "text": serde_json::to_string_pretty(&payload).unwrap_or_else(|_| self.message.clone()),
+            }],
+            "structuredContent": payload,
+        })
+    }
+}
+
+/// Host environment adapter implemented by `kuku-remote/src-tauri` (or unit-test harnesses).
+pub trait McpBackendHost: Send + Sync + 'static {
+    fn data_dir(&self) -> PathBuf;
+    fn list_known_devices(&self) -> Vec<Value>;
+    fn get_connected_client(&self, host_id: &str) -> Option<Arc<KrpRemoteClient>>;
+    fn list_connected_clients(&self) -> Vec<Arc<KrpRemoteClient>>;
+    fn open_trusted_ui_panel(&self, panel: &str, host_id: Option<&str>) -> Result<String, String>;
+    fn connect_authorized_device(
+        &self,
+        host_id_or_addr: &str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Arc<KrpRemoteClient>, McpStructuredError>> + Send + '_>>;
+    fn disconnect_device(&self, host_id: &str) -> Result<(), String>;
+}
+
+struct AttachedMcpTerm {
+    term_num: u16,
+    read_cursor_chars: usize,
+    raw_accum: Vec<u8>,
+    vt: VtScreenBuffer,
+}
+
+pub struct McpAdapterEngine {
+    host: Arc<dyn McpBackendHost>,
+    triads: RwLock<HashMap<String, McpSessionTriad>>,
+    last_target_geometry: Mutex<HashMap<(String, String), (u32, u32)>>,
+    allow_agent_operate: AtomicBool,
+    snapshots: McpSnapshotStore,
+    idem: McpIdemStore,
+    attached_terms: Mutex<HashMap<(String, String), AttachedMcpTerm>>,
+    in_flight: AtomicUsize,
+    next_snap_seq: AtomicU64,
+}
+
+impl McpAdapterEngine {
+    pub fn new(host: Arc<dyn McpBackendHost>) -> Arc<Self> {
+        Arc::new(Self {
+            host,
+            triads: RwLock::new(HashMap::new()),
+            last_target_geometry: Mutex::new(HashMap::new()),
+            allow_agent_operate: AtomicBool::new(true),
+            snapshots: McpSnapshotStore::default(),
+            idem: McpIdemStore::default(),
+            attached_terms: Mutex::new(HashMap::new()),
+            in_flight: AtomicUsize::new(0),
+            next_snap_seq: AtomicU64::new(1),
+        })
+    }
+
+    /// App-only (`ui_*`) control hook: human pauses or resumes AI operation on `host_id`.
+    /// Immediately releases any held pointer/keyboard/touch inputs when `paused == true` (`docs/11` §8.4).
+    pub fn ui_set_human_pause(&self, host_id: &str, paused: bool) -> McpSessionTriad {
+        let snap = {
+            let mut map = self.triads.write().unwrap();
+            let entry = map.entry(host_id.to_owned()).or_default();
+            entry.paused = paused;
+            entry.epoch = entry.epoch.saturating_add(1);
+            if paused {
+                entry.holder = McpControlHolder::Human;
+            } else if entry.holder == McpControlHolder::Human {
+                entry.holder = if entry.mode == McpControlMode::Operate {
+                    McpControlHolder::Agent
+                } else {
+                    McpControlHolder::None
+                };
+            }
+            entry.clone()
+        };
+        if paused {
+            if let Some(cli) = self.host.get_connected_client(host_id) {
+                cli.release_held_inputs_now();
+            }
+        }
+        self.append_audit("ui_set_human_pause", Some(host_id), json!({ "paused": paused }));
+        snap
+    }
+
+    /// App-only (`ui_*`) policy hook: locks or unlocks whether MCP agents may enter `operate` mode.
+    pub fn ui_set_allow_agent_operate(&self, allow: bool) {
+        self.allow_agent_operate.store(allow, Ordering::SeqCst);
+        if !allow {
+            if let Ok(mut map) = self.triads.write() {
+                for (_, entry) in map.iter_mut() {
+                    if entry.mode == McpControlMode::Operate {
+                        entry.mode = McpControlMode::View;
+                        if entry.holder == McpControlHolder::Agent {
+                            entry.holder = McpControlHolder::None;
+                        }
+                        entry.epoch = entry.epoch.saturating_add(1);
+                    }
+                }
+            }
+        }
+        self.append_audit("ui_set_allow_agent_operate", None, json!({ "allow": allow }));
+    }
+
+    pub fn ui_allow_agent_operate(&self) -> bool {
+        self.allow_agent_operate.load(Ordering::SeqCst)
+    }
+
+    /// Returns all active/paused host control states for the Human-in-the-Loop UI banner.
+    pub fn ui_list_control_states(&self) -> Vec<Value> {
+        let Ok(map) = self.triads.read() else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter(|(_, t)| t.paused || t.mode == McpControlMode::Operate || t.holder != McpControlHolder::None)
+            .map(|(hid, t)| {
+                json!({
+                    "host_id": hid,
+                    "mode": t.mode,
+                    "paused": t.paused,
+                    "holder": t.holder,
+                    "epoch": t.epoch,
+                })
+            })
+            .collect()
+    }
+
+    pub fn ui_bump_epoch(&self, host_id: &str) {
+        if let Ok(mut map) = self.triads.write() {
+            let entry = map.entry(host_id.to_owned()).or_default();
+            entry.epoch = entry.epoch.saturating_add(1);
+        }
+    }
+
+    pub fn triad_for(&self, host_id: &str) -> McpSessionTriad {
+        self.triads
+            .read()
+            .ok()
+            .and_then(|m| m.get(host_id).cloned())
+            .unwrap_or_default()
+    }
+
+    fn require_operate_mode(&self, host_id: &str) -> Result<McpSessionTriad, McpStructuredError> {
+        let triad = self.triad_for(host_id);
+        if triad.paused {
+            return Err(McpStructuredError::new(
+                "PAUSED_BY_HUMAN",
+                "human user paused AI operation on this host; wait for human resume in KuKu Remote UI",
+                false,
+                false,
+            ));
+        }
+        if triad.mode != McpControlMode::Operate {
+            return Err(McpStructuredError::new(
+                "MODE_VIEW_ONLY",
+                "session is currently in 'view' mode; call kuku_set_mode with mode='operate' first",
+                false,
+                false,
+            ));
+        }
+        Ok(triad)
+    }
+
+    fn require_not_paused(&self, host_id: &str) -> Result<McpSessionTriad, McpStructuredError> {
+        let triad = self.triad_for(host_id);
+        if triad.paused {
+            return Err(McpStructuredError::new(
+                "PAUSED_BY_HUMAN",
+                "human user paused AI access on this host",
+                false,
+                false,
+            ));
+        }
+        Ok(triad)
+    }
+
+    fn resolve_client_and_target(
+        &self,
+        args: &Value,
+    ) -> Result<(Arc<KrpRemoteClient>, RemoteTargetSummary), McpStructuredError> {
+        let host_id_opt = args
+            .get("host_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let client = if let Some(hid) = host_id_opt {
+            self.host.get_connected_client(hid).ok_or_else(|| {
+                McpStructuredError::new(
+                    "HOST_NOT_CONNECTED",
+                    format!("host '{hid}' is not connected; call kuku_connect first"),
+                    false,
+                    false,
+                )
+            })?
+        } else {
+            let mut all = self.host.list_connected_clients();
+            all.retain(|c| c.is_connected());
+            if all.len() == 1 {
+                all.remove(0)
+            } else if all.is_empty() {
+                return Err(McpStructuredError::new(
+                    "HOST_NOT_CONNECTED",
+                    "no remote host is currently connected; call kuku_list_devices and kuku_connect",
+                    false,
+                    false,
+                ));
+            } else {
+                return Err(McpStructuredError::new(
+                    "AMBIGUOUS_HOST",
+                    "multiple hosts are connected; specify 'host_id' explicitly",
+                    false,
+                    false,
+                ));
+            }
+        };
+
+        if !client.is_connected() {
+            return Err(McpStructuredError::new(
+                "SESSION_LOST",
+                format!("connection to host '{}' was lost", client.host_id),
+                true,
+                false,
+            ));
+        }
+
+        let targets = client.cached_targets();
+        let target_id_opt = args
+            .get("target_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let chosen = if let Some(tid) = target_id_opt {
+            targets.into_iter().find(|t| t.id == tid).ok_or_else(|| {
+                McpStructuredError::new(
+                    "TARGET_NOT_FOUND",
+                    format!("target '{tid}' not found on host '{}'", client.host_id),
+                    false,
+                    false,
+                )
+            })?
+        } else {
+            targets.into_iter().next().ok_or_else(|| {
+                McpStructuredError::new(
+                    "TARGET_NOT_FOUND",
+                    format!("host '{}' exposed zero targets", client.host_id),
+                    false,
+                    false,
+                )
+            })?
+        };
+        if let Ok(mut geom) = self.last_target_geometry.lock() {
+            let key = (client.host_id.clone(), chosen.id.clone());
+            if let Some(&prev_res) = geom.get(&key) {
+                if prev_res != chosen.resolution {
+                    geom.insert(key, chosen.resolution);
+                    self.ui_bump_epoch(&client.host_id);
+                }
+            } else {
+                geom.insert(key, chosen.resolution);
+            }
+        }
+        Ok((client, chosen))
+    }
+
+    fn append_audit(&self, tool_or_event: &str, host_id: Option<&str>, summary: Value) {
+        let mut scrubbed = serde_json::to_string(&summary).unwrap_or_default();
+        for secret_key in ["pin", "password", "secret", "access_token", "refresh_token"] {
+            if scrubbed.contains(secret_key) {
+                scrubbed = "[REDACTED_FIELDS]".to_owned();
+                break;
+            }
+        }
+        let line_obj = json!({
+            "ts_ms": now_epoch_ms(),
+            "op": tool_or_event,
+            "host_id": host_id,
+            "summary": scrubbed.chars().take(300).collect::<String>(),
+        });
+        let Ok(mut line) = serde_json::to_string(&line_obj) else {
+            return;
+        };
+        line.push('\n');
+        let dir = self.host.data_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("mcp_audit.jsonl");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(mut f) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+                let _ = f.write_all(line.as_bytes());
+            }
+        }
+    }
+
+    /// Validates raw JSON-RPC payload size (`<= 64 KiB`), nesting depth (`<= 32`), and in-flight
+    /// concurrency (`<= 32` -> `BUSY`), then dispatches the MCP JSON-RPC request.
+    pub async fn handle_raw_jsonrpc_bytes(&self, raw: &[u8]) -> Result<Option<Value>, McpStructuredError> {
+        if raw.len() > MAX_MCP_REQUEST_BYTES {
+            return Err(McpStructuredError::new(
+                "MESSAGE_TOO_LARGE",
+                format!("MCP request exceeds {} KiB hard limit", MAX_MCP_REQUEST_BYTES / 1024),
+                false,
+                false,
+            ));
+        }
+        if check_json_depth(raw, MAX_MCP_JSON_DEPTH).is_err() {
+            return Err(McpStructuredError::new(
+                "INVALID_ARGUMENT",
+                format!("JSON nesting depth exceeds {MAX_MCP_JSON_DEPTH}"),
+                false,
+                false,
+            ));
+        }
+        let parsed: Value = serde_json::from_slice(raw).map_err(|e| {
+            McpStructuredError::new(
+                "SESSION_LOST",
+                format!("JSON stream parse error (fail-closed): {e}"),
+                false,
+                false,
+            )
+        })?;
+        Ok(self.handle_jsonrpc_value(parsed).await)
+    }
+
+    pub async fn handle_jsonrpc_value(&self, msg: Value) -> Option<Value> {
+        let id = msg.get("id").cloned();
+        let Some(method) = msg.get("method").and_then(|v| v.as_str()) else {
+            return id.map(|req_id| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": { "code": -32600, "message": "Invalid JSON-RPC request" }
+                })
+            });
+        };
+
+        // Notifications (no `id`) produce no response object
+        if id.is_none() || method.starts_with("notifications/") {
+            return None;
+        }
+        let req_id = id.unwrap_or(Value::Null);
+
+        let prev = self.in_flight.fetch_add(1, Ordering::SeqCst);
+        if prev >= MAX_MCP_IN_FLIGHT {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let busy = McpStructuredError::new(
+                "BUSY",
+                format!("exceeded {MAX_MCP_IN_FLIGHT} concurrent in-flight MCP requests"),
+                true,
+                false,
+            );
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": busy.to_mcp_tool_result(),
+            }));
+        }
+
+        let response = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {
+                        "tools": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "kuku-remote-mcp",
+                        "version": kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                    },
+                    "instructions": MCP_SESSION_INSTRUCTIONS,
+                }
+            }),
+            "ping" => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {}
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "tools": build_mcp_tool_definitions(),
+                }
+            }),
+            "tools/call" => {
+                let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+                let name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                if name.starts_with("ui_") {
+                    let err = McpStructuredError::new(
+                        "UI_NAMESPACE_FORBIDDEN",
+                        "ui_* methods are reserved exclusively for the local human UI and cannot be called by models",
+                        false,
+                        false,
+                    );
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": err.to_mcp_tool_result(),
+                    })
+                } else {
+                    let tool_res = self.dispatch_tool_call(name, args).await;
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": tool_res,
+                    })
+                }
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": { "code": -32601, "message": format!("Method not found: {method}") }
+            }),
+        };
+
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        Some(response)
+    }
+
+    async fn dispatch_tool_call(&self, name: &str, args: Value) -> Value {
+        let t0 = Instant::now();
+        let idem_key = args
+            .get("idem_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("{name}:{s}"));
+        let args_digest = compute_canonical_args_digest(name, &args);
+
+        if let Some(ref ik) = idem_key {
+            match self.idem.lookup(ik, &args_digest, now_epoch_ms()) {
+                Err(()) => {
+                    return McpStructuredError::new(
+                        "IDEM_CONFLICT",
+                        "reused idem_key with different tool arguments; generate a fresh idem_key for new parameters",
+                        false,
+                        false,
+                    )
+                    .to_mcp_tool_result();
+                }
+                Ok(Some(existing)) => match existing.state {
+                    IdemDeliveryState::Acked | IdemDeliveryState::Delivered => {
+                        let mut replayed = existing.cached_payload;
+                        if let Some(obj) = replayed.as_object_mut() {
+                            obj.insert("replayed".to_owned(), json!(true));
+                        }
+                        return wrap_ok_tool_result(replayed);
+                    }
+                    IdemDeliveryState::Indeterminate => {
+                        return McpStructuredError::new(
+                            "IDEM_INDETERMINATE_DIRTY",
+                            "previous call with this idem_key ended in indeterminate state with dirty=true; inspect state before retrying with a fresh idem_key",
+                            false,
+                            existing.dirty,
+                        )
+                        .to_mcp_tool_result();
+                    }
+                    IdemDeliveryState::NotDelivered => {
+                        // Safe to retry cleanly
+                    }
+                },
+                Ok(None) => {}
+            }
+        }
+
+        let res = self.execute_tool_inner(name, &args, t0).await;
+        match res {
+            Ok((payload, state)) => {
+                if let Some(ik) = idem_key {
+                    self.idem.record(ik, args_digest, state, false, payload.clone());
+                }
+                wrap_ok_tool_result(payload)
+            }
+            Err(err) => {
+                if let Some(ik) = idem_key {
+                    let st = if err.dirty {
+                        IdemDeliveryState::Indeterminate
+                    } else {
+                        IdemDeliveryState::NotDelivered
+                    };
+                    self.idem.record(ik, args_digest, st, err.dirty, Value::Null);
+                }
+                err.to_mcp_tool_result()
+            }
+        }
+    }
+
+    async fn execute_tool_inner(
+        &self,
+        name: &str,
+        args: &Value,
+        t0: Instant,
+    ) -> Result<(Value, IdemDeliveryState), McpStructuredError> {
+        let validate_ms = t0.elapsed().as_millis() as u64;
+
+        match name {
+            // ==================== 1. Connection & Session Governance (6) ====================
+            "kuku_list_devices" => {
+                let devices = self.host.list_known_devices();
+                Ok((json!({ "ok": true, "devices": devices }), IdemDeliveryState::Acked))
+            }
+            "kuku_connect" => {
+                let host_ref = args
+                    .get("host_id")
+                    .or_else(|| args.get("addr"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        McpStructuredError::new(
+                            "INVALID_ARGUMENT",
+                            "kuku_connect requires 'host_id'",
+                            false,
+                            false,
+                        )
+                    })?;
+                let client = self.host.connect_authorized_device(host_ref).await?;
+                let triad = self.triad_for(&client.host_id);
+                self.append_audit("kuku_connect", Some(&client.host_id), json!({ "ok": true }));
+                Ok((
+                    json!({
+                        "ok": true,
+                        "host_id": client.host_id,
+                        "host_name": client.host_name,
+                        "host_platform": client.host_platform,
+                        "transport_kind": client.transport_kind,
+                        "rtt_ms": client.handshake_rtt_ms,
+                        "host_identity_pubkey_hex": client.host_identity_pubkey_hex,
+                        "session_state": triad,
+                        "targets": client.cached_targets(),
+                    }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_disconnect" => {
+                let (client, _) = self.resolve_client_and_target(args)?;
+                let hid = client.host_id.clone();
+                self.host
+                    .disconnect_device(&hid)
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                self.append_audit("kuku_disconnect", Some(&hid), json!({}));
+                Ok((json!({ "ok": true, "host_id": hid }), IdemDeliveryState::Acked))
+            }
+            "kuku_capabilities" => {
+                let wait_for = args
+                    .get("wait_for")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let timeout_ms = args
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5_000)
+                    .clamp(100, 15_000);
+
+                if wait_for == Some("connected") {
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                    while self.resolve_client_and_target(args).is_err()
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                }
+
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let mut wait_satisfied = wait_for.is_none();
+                if let Some(cond) = wait_for {
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                    loop {
+                        match cond {
+                            "connected" => {
+                                wait_satisfied = client.is_connected();
+                            }
+                            "resumed" => {
+                                wait_satisfied = !self.triad_for(&client.host_id).paused;
+                            }
+                            "bell" => {
+                                if let Ok(list) = client.list_terminals(&target.id).await {
+                                    wait_satisfied = list.iter().any(|s| s.bell_pending);
+                                }
+                            }
+                            _ => {
+                                return Err(McpStructuredError::new(
+                                    "INVALID_ARGUMENT",
+                                    "wait_for must be 'connected', 'resumed', or 'bell'",
+                                    false,
+                                    false,
+                                ));
+                            }
+                        }
+                        if wait_satisfied || tokio::time::Instant::now() >= deadline {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                    }
+                }
+
+                let triad = self.triad_for(&client.host_id);
+                Ok((
+                    json!({
+                        "ok": true,
+                        "host_id": client.host_id,
+                        "host_name": client.host_name,
+                        "target_id": target.id,
+                        "resolution": target.resolution,
+                        "refresh_rate": target.refresh_rate,
+                        "session_state": triad,
+                        "allow_agent_operate": self.ui_allow_agent_operate(),
+                        "wait_satisfied": wait_satisfied,
+                        "capabilities": target.capabilities,
+                    }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_set_mode" => {
+                let (client, _) = self.resolve_client_and_target(args)?;
+                let next_mode_str = args
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let next_mode = match next_mode_str {
+                    "view" => McpControlMode::View,
+                    "operate" => McpControlMode::Operate,
+                    _ => {
+                        return Err(McpStructuredError::new(
+                            "INVALID_ARGUMENT",
+                            "mode must be 'view' or 'operate'",
+                            false,
+                            false,
+                        ));
+                    }
+                };
+                if next_mode == McpControlMode::Operate && !self.ui_allow_agent_operate() {
+                    return Err(McpStructuredError::new(
+                        "PERM_VIEW_ONLY",
+                        "human user locked this controller to View-Only mode in KuKu Remote settings; agent cannot self-elevate to operate",
+                        false,
+                        false,
+                    ));
+                }
+                let mut map = self.triads.write().unwrap();
+                let entry = map.entry(client.host_id.clone()).or_default();
+                if entry.paused {
+                    return Err(McpStructuredError::new(
+                        "PAUSED_BY_HUMAN",
+                        "session is paused by human user; wait for human resume in KuKu Remote UI",
+                        false,
+                        false,
+                    ));
+                }
+                entry.mode = next_mode;
+                entry.holder = if next_mode == McpControlMode::Operate {
+                    McpControlHolder::Agent
+                } else {
+                    McpControlHolder::None
+                };
+                let snapshot = entry.clone();
+                drop(map);
+                self.append_audit(
+                    "kuku_set_mode",
+                    Some(&client.host_id),
+                    json!({ "mode": next_mode_str }),
+                );
+                Ok((
+                    json!({ "ok": true, "host_id": client.host_id, "session_state": snapshot }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_open_panel" => {
+                let panel = args
+                    .get("panel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("devices");
+                let host_id = args.get("host_id").and_then(|v| v.as_str());
+                let detail = self
+                    .host
+                    .open_trusted_ui_panel(panel, host_id)
+                    .map_err(|e| McpStructuredError::new("UI_UNAVAILABLE", e, false, false))?;
+                Ok((
+                    json!({ "ok": true, "panel": panel, "detail": detail }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+
+            // ==================== 2. Terminal & Command Execution (7) ====================
+            "kuku_exec_command" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_operate_mode(&client.host_id)?;
+                let command = args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        McpStructuredError::new(
+                            "INVALID_ARGUMENT",
+                            "command must be a non-empty string",
+                            false,
+                            false,
+                        )
+                    })?;
+                let shell = args.get("shell").and_then(|v| v.as_str()).map(str::to_owned);
+                let cwd = args.get("cwd").and_then(|v| v.as_str()).map(str::to_owned);
+                let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64());
+                let max_output_bytes = args
+                    .get("max_output_bytes")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n.clamp(1024, 2 * 1024 * 1024) as u32);
+                let ipc_start = Instant::now();
+                let res = client
+                    .exec_command(
+                        &target.id,
+                        command,
+                        shell,
+                        cwd,
+                        HashMap::new(),
+                        timeout_ms,
+                        max_output_bytes,
+                        true,
+                    )
+                    .await
+                    .map_err(|e| {
+                        let dirty = !e.starts_with("MCP_SCOPE_DENIED")
+                            && !e.starts_with("CAPABILITY_UNSUPPORTED");
+                        McpStructuredError::from_backend_err(&e, dirty)
+                    })?;
+                let ipc_ms = ipc_start.elapsed().as_millis() as u64;
+                self.append_audit(
+                    "kuku_exec_command",
+                    Some(&client.host_id),
+                    json!({ "exit_code": res.exit_code, "timed_out": res.timed_out }),
+                );
+                Ok((
+                    json!({
+                        "ok": true,
+                        "exit_code": res.exit_code,
+                        "timed_out": res.timed_out,
+                        "stdout": res.stdout,
+                        "stderr": res.stderr,
+                        "truncated": res.truncated,
+                        "duration_ms": res.duration_ms,
+                        "timing_ms": {
+                            "validate": validate_ms,
+                            "ipc": ipc_ms,
+                            "inject": res.duration_ms,
+                            "settle": 0,
+                            "total": t0.elapsed().as_millis() as u64,
+                        }
+                    }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_term_list" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_not_paused(&client.host_id)?;
+                let sessions = client
+                    .list_terminals(&target.id)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                Ok((
+                    json!({ "ok": true, "sessions": sessions }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_term_open" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_operate_mode(&client.host_id)?;
+                check_target_mcp_scope(&target, "terminal_exec")?;
+                let title = args.get("title").and_then(|v| v.as_str()).map(str::to_owned);
+                let shell = args.get("shell").and_then(|v| v.as_str()).map(str::to_owned);
+                let cwd = args.get("cwd").and_then(|v| v.as_str()).map(str::to_owned);
+                let cols = args
+                    .get("cols")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(120)
+                    .clamp(20, 400) as u16;
+                let rows = args
+                    .get("rows")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(36)
+                    .clamp(6, 200) as u16;
+                let persistent = args
+                    .get("persistent")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let (summary, term_num, hydrate_mode, initial_bytes) = client
+                    .open_terminal(&target.id, title, shell, cols, rows, cwd, persistent, true)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                if let Ok(mut map) = self.attached_terms.lock() {
+                    let mut vt = VtScreenBuffer::new(cols, rows);
+                    if !initial_bytes.is_empty() {
+                        vt.feed(&initial_bytes);
+                    }
+                    map.insert(
+                        (client.host_id.clone(), summary.term_id.clone()),
+                        AttachedMcpTerm {
+                            term_num,
+                            read_cursor_chars: 0,
+                            raw_accum: initial_bytes,
+                            vt,
+                        },
+                    );
+                }
+                self.append_audit(
+                    "kuku_term_open",
+                    Some(&client.host_id),
+                    json!({ "term_id": summary.term_id }),
+                );
+                Ok((
+                    json!({
+                        "ok": true,
+                        "session": summary,
+                        "hydrate_mode": hydrate_mode,
+                    }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_term_write" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_operate_mode(&client.host_id)?;
+                check_target_mcp_scope(&target, "terminal_exec")?;
+                let term_id = required_str(args, "term_id")?;
+                let input = required_str(args, "input")?;
+                if input.len() > MAX_MCP_TEXT_INPUT_BYTES {
+                    return Err(McpStructuredError::new(
+                        "MESSAGE_TOO_LARGE",
+                        format!("terminal input exceeds {} KiB cap", MAX_MCP_TEXT_INPUT_BYTES / 1024),
+                        false,
+                        false,
+                    ));
+                }
+                let post_wait_ms = args
+                    .get("wait_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .min(5_000);
+                let term_num = self
+                    .ensure_mcp_term_attached(&client, &target.id, term_id)
+                    .await?;
+                let inject_t0 = Instant::now();
+                client
+                    .send_terminal_input(term_num, input.as_bytes())
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                let inject_ms = inject_t0.elapsed().as_millis() as u64;
+                let mut observed_output = String::new();
+                if post_wait_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(post_wait_ms)).await;
+                    let (chunk, _, _) = client.drain_terminal_output(term_num);
+                    if !chunk.is_empty() {
+                        if let Ok(mut map) = self.attached_terms.lock() {
+                            if let Some(entry) =
+                                map.get_mut(&(client.host_id.clone(), term_id.to_owned()))
+                            {
+                                entry.vt.feed(&chunk);
+                                entry.raw_accum.extend_from_slice(&chunk);
+                                if entry.raw_accum.len() > 256 * 1024 {
+                                    let drop_n = entry.raw_accum.len() - 256 * 1024;
+                                    entry.raw_accum.drain(..drop_n);
+                                    entry.read_cursor_chars = 0;
+                                }
+                                let stripped = strip_ansi_for_incremental(&entry.raw_accum);
+                                let chars: Vec<char> = stripped.chars().collect();
+                                let start = entry.read_cursor_chars.min(chars.len());
+                                observed_output = chars[start..].iter().collect();
+                                entry.read_cursor_chars = chars.len();
+                            }
+                        }
+                    }
+                }
+                self.append_audit(
+                    "kuku_term_write",
+                    Some(&client.host_id),
+                    json!({ "term_id": term_id, "bytes": input.len() }),
+                );
+                Ok((
+                    json!({
+                        "ok": true,
+                        "term_id": term_id,
+                        "bytes_written": input.len(),
+                        "confirmation": "delivered",
+                        "observed_change": !observed_output.is_empty(),
+                        "observed_output": observed_output,
+                        "timing_ms": {
+                            "validate": validate_ms,
+                            "ipc": inject_ms,
+                            "inject": inject_ms,
+                            "settle": post_wait_ms,
+                            "total": t0.elapsed().as_millis() as u64,
+                        }
+                    }),
+                    IdemDeliveryState::Delivered,
+                ))
+            }
+            "kuku_term_read" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_not_paused(&client.host_id)?;
+                check_target_mcp_scope(&target, "terminal_exec")?;
+                let term_id = required_str(args, "term_id")?;
+                let screen_snapshot = args
+                    .get("screen_snapshot")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let scrollback_lines = args
+                    .get("scrollback_lines")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(40)
+                    .min(500) as usize;
+                let incremental = args
+                    .get("incremental")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(!screen_snapshot);
+                let wait_ms = args
+                    .get("wait_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(120)
+                    .min(5_000);
+                let term_num = self
+                    .ensure_mcp_term_attached(&client, &target.id, term_id)
+                    .await?;
+                if wait_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(wait_ms)).await;
+                }
+                let (chunk, latest_offset, exit_info) = client.drain_terminal_output(term_num);
+                let mut plain_out = String::new();
+                if let Ok(mut map) = self.attached_terms.lock() {
+                    if let Some(entry) = map.get_mut(&(client.host_id.clone(), term_id.to_owned())) {
+                        if !chunk.is_empty() {
+                            entry.vt.feed(&chunk);
+                            entry.raw_accum.extend_from_slice(&chunk);
+                            if entry.raw_accum.len() > 256 * 1024 {
+                                let drop_n = entry.raw_accum.len() - 256 * 1024;
+                                entry.raw_accum.drain(..drop_n);
+                                entry.read_cursor_chars = 0;
+                            }
+                        }
+                        if screen_snapshot {
+                            plain_out = entry.vt.render_plain_text(scrollback_lines);
+                        } else {
+                            let stripped = strip_ansi_for_incremental(&entry.raw_accum);
+                            if incremental {
+                                let chars: Vec<char> = stripped.chars().collect();
+                                let start = entry.read_cursor_chars.min(chars.len());
+                                plain_out = chars[start..].iter().collect();
+                                entry.read_cursor_chars = chars.len();
+                            } else {
+                                plain_out = stripped;
+                            }
+                        }
+                    }
+                }
+                Ok((
+                    json!({
+                        "ok": true,
+                        "term_id": term_id,
+                        "mode": if screen_snapshot { "vt_snapshot" } else if incremental { "incremental" } else { "full_ring" },
+                        "text": plain_out,
+                        "latest_offset": latest_offset,
+                        "exited": exit_info.as_ref().map(|(code, reason)| json!({ "exit_code": code, "reason": reason })),
+                    }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_term_signal" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_operate_mode(&client.host_id)?;
+                check_target_mcp_scope(&target, "terminal_exec")?;
+                let term_id = required_str(args, "term_id")?;
+                let sig_str = required_str(args, "signal")?;
+                let term_num = self
+                    .ensure_mcp_term_attached(&client, &target.id, term_id)
+                    .await?;
+                if sig_str.eq_ignore_ascii_case("eof") {
+                    client
+                        .send_terminal_input(term_num, &[0x04])
+                        .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                } else {
+                    let sig = TermSignalCode::from_name(sig_str).ok_or_else(|| {
+                        McpStructuredError::new(
+                            "INVALID_ARGUMENT",
+                            format!("unsupported signal '{sig_str}'"),
+                            false,
+                            false,
+                        )
+                    })?;
+                    client
+                        .send_terminal_signal(term_num, sig)
+                        .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                }
+                Ok((
+                    json!({ "ok": true, "term_id": term_id, "signal": sig_str }),
+                    IdemDeliveryState::Delivered,
+                ))
+            }
+            "kuku_term_close" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_operate_mode(&client.host_id)?;
+                let term_id = required_str(args, "term_id")?;
+                let force_kill = args
+                    .get("force_kill")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let remaining = client
+                    .close_terminal(&target.id, term_id, force_kill)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                if let Ok(mut map) = self.attached_terms.lock() {
+                    map.remove(&(client.host_id.clone(), term_id.to_owned()));
+                }
+                Ok((
+                    json!({ "ok": true, "closed_term_id": term_id, "remaining_sessions": remaining }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+
+            // ==================== 3. Filesystem & System Telemetry (6) ====================
+            "kuku_fs_list" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_not_paused(&client.host_id)?;
+                check_target_mcp_scope(&target, "file_read")?;
+                let path = args.get("path").and_then(|v| v.as_str());
+                let listing = client
+                    .list_files(&target.id, path)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                Ok((json!({ "ok": true, "listing": listing }), IdemDeliveryState::Acked))
+            }
+            "kuku_fs_read_text" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_not_paused(&client.host_id)?;
+                check_target_mcp_scope(&target, "file_read")?;
+                let remote_path = required_str(args, "path")?;
+                let max_bytes = args
+                    .get("max_bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(256 * 1024)
+                    .min(2 * 1024 * 1024) as usize;
+                let tmp_dir = self
+                    .host
+                    .data_dir()
+                    .join("mcp_tmp")
+                    .join(uuid::Uuid::new_v4().simple().to_string());
+                let (saved_path, total_bytes) = client
+                    .download_remote_file_to_dir(&target.id, remote_path, &tmp_dir)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                let bytes = std::fs::read(&saved_path).unwrap_or_default();
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                if bytes[..bytes.len().min(8192)].contains(&0) {
+                    return Err(McpStructuredError::new(
+                        "BINARY_FILE_REJECTED",
+                        "target file appears to be binary (contains NUL bytes); use kuku_fs_download instead of kuku_fs_read_text",
+                        false,
+                        false,
+                    ));
+                }
+                let truncated = bytes.len() > max_bytes;
+                let text = String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).into_owned();
+                Ok((
+                    json!({
+                        "ok": true,
+                        "path": remote_path,
+                        "total_bytes": total_bytes,
+                        "truncated": truncated,
+                        "content": text,
+                    }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_fs_write_text" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_operate_mode(&client.host_id)?;
+                check_target_mcp_scope(&target, "file_write")?;
+                let remote_path = required_str(args, "path")?;
+                let content = args
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        McpStructuredError::new("INVALID_ARGUMENT", "missing 'content'", false, false)
+                    })?;
+                if content.len() > 256 * 1024 {
+                    return Err(McpStructuredError::new(
+                        "MESSAGE_TOO_LARGE",
+                        "kuku_fs_write_text is capped at 256 KiB; use kuku_fs_upload for larger files",
+                        false,
+                        false,
+                    ));
+                }
+                let p = Path::new(remote_path);
+                let fname = p
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| {
+                        McpStructuredError::new("INVALID_ARGUMENT", "invalid file path", false, false)
+                    })?;
+                let dest_dir = p
+                    .parent()
+                    .and_then(|d| d.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/");
+                let tmp_dir = self
+                    .host
+                    .data_dir()
+                    .join("mcp_tmp")
+                    .join(uuid::Uuid::new_v4().simple().to_string());
+                let _ = std::fs::create_dir_all(&tmp_dir);
+                let local_file = tmp_dir.join(fname);
+                std::fs::write(&local_file, content.as_bytes()).map_err(|e| {
+                    McpStructuredError::new("IO_ERROR", format!("temp write failed: {e}"), false, false)
+                })?;
+                let res = client
+                    .upload_and_push_file_to(&local_file, &target.id, Some(dest_dir))
+                    .await;
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                let (pushed_path, dedup) =
+                    res.map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                self.append_audit(
+                    "kuku_fs_write_text",
+                    Some(&client.host_id),
+                    json!({ "path": pushed_path, "bytes": content.len() }),
+                );
+                Ok((
+                    json!({ "ok": true, "path": pushed_path, "bytes_written": content.len(), "dedup_hit": dedup }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_fs_upload" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_operate_mode(&client.host_id)?;
+                check_target_mcp_scope(&target, "file_write")?;
+                let local_path_str = required_str(args, "local_path")?;
+                let local_path = validate_local_mcp_transfer_path(local_path_str, true)?;
+                let dest_dir = args.get("remote_dir").and_then(|v| v.as_str());
+                let (pushed_path, dedup) = client
+                    .upload_and_push_file_to(&local_path, &target.id, dest_dir)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                Ok((
+                    json!({ "ok": true, "remote_path": pushed_path, "dedup_hit": dedup }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_fs_download" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_not_paused(&client.host_id)?;
+                check_target_mcp_scope(&target, "file_read")?;
+                let remote_path = required_str(args, "remote_path")?;
+                let local_dir_str = required_str(args, "local_dir")?;
+                let local_dir = validate_local_mcp_transfer_path(local_dir_str, false)?;
+                let (saved_path, bytes) = client
+                    .download_remote_file_to_dir(&target.id, remote_path, &local_dir)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                Ok((
+                    json!({ "ok": true, "local_path": saved_path, "bytes": bytes }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_system_state" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_not_paused(&client.host_id)?;
+                let telemetry = client
+                    .get_system_telemetry(&target.id)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                Ok((
+                    json!({ "ok": true, "telemetry": telemetry }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+
+            // ==================== 4. Screen Observation & GUI Computer-Use (9) ====================
+            "kuku_screen_capture" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let triad = self.require_not_paused(&client.host_id)?;
+                if target.capabilities.node_kind == RemoteNodeKind::LinuxServer
+                    || target.resolution.0 == 0
+                {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "target is a headless server with zero graphical display; use kuku_exec_command or kuku_term_*",
+                        false,
+                        false,
+                    ));
+                }
+                check_target_mcp_scope(&target, "screen_capture")?;
+                let max_edge = args
+                    .get("max_edge")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1280)
+                    .clamp(320, 2560) as u32;
+
+                // Primary path: on-demand host-side PNG snapshot (`CaptureThumbnail` 120..=2560),
+                // working natively across macOS VideoToolbox, Windows MediaFoundation, Android, and KuKuVM
+                // with ZERO continuous 60fps video streaming! Fallback to cached RGBA if needed.
+                let (snap_w, snap_h, b64, mon_w, mon_h, frame_seq) =
+                    match client.capture_snapshot_png(&target.id, max_edge).await {
+                        Ok((sw, sh, png_b64)) => (
+                            sw,
+                            sh,
+                            png_b64,
+                            target.resolution.0.max(sw),
+                            target.resolution.1.max(sh),
+                            client.frames.latest_seq().unwrap_or(1),
+                        ),
+                        Err(_) => {
+                            if client.frames.latest().is_none() {
+                                let _ = client.subscribe_stream(&target.id, 15).await;
+                                let deadline = tokio::time::Instant::now()
+                                    + std::time::Duration::from_millis(600);
+                                while client.frames.latest().is_none()
+                                    && tokio::time::Instant::now() < deadline
+                                {
+                                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                                }
+                                let _ = client.unsubscribe_stream().await;
+                            }
+                            let frame = client.frames.latest().ok_or_else(|| {
+                                McpStructuredError::new(
+                                    "CAPTURE_UNAVAILABLE",
+                                    "no frame currently available from remote display",
+                                    true,
+                                    false,
+                                )
+                            })?;
+                            let (sw, sh, png_bytes) = encode_downscaled_rgba_png(
+                                &frame.rgba,
+                                frame.width,
+                                frame.height,
+                                max_edge,
+                            )?;
+                            (
+                                sw,
+                                sh,
+                                base64_encode(&png_bytes),
+                                frame.width,
+                                frame.height,
+                                frame.seq,
+                            )
+                        }
+                    };
+
+                let seq = self.next_snap_seq.fetch_add(1, Ordering::Relaxed);
+                let token = format!("snap_{}_{}", seq, &uuid::Uuid::new_v4().simple().to_string()[..12]);
+                let meta = SnapshotMeta {
+                    token: token.clone(),
+                    host_id: client.host_id.clone(),
+                    target_id: target.id.clone(),
+                    epoch: triad.epoch,
+                    snapshot_w: snap_w,
+                    snapshot_h: snap_h,
+                    crop_x: 0,
+                    crop_y: 0,
+                    crop_w: mon_w,
+                    crop_h: mon_h,
+                    monitor_w: mon_w,
+                    monitor_h: mon_h,
+                    frame_seq,
+                    refresh_hz: target.refresh_rate.max(30),
+                    captured_at_ms: now_epoch_ms(),
+                };
+                self.snapshots.insert(meta);
+                let structured = json!({
+                    "ok": true,
+                    "snapshot_token": token,
+                    "epoch": triad.epoch,
+                    "width": snap_w,
+                    "height": snap_h,
+                    "monitor_width": mon_w,
+                    "monitor_height": mon_h,
+                    "frame_seq": frame_seq,
+                    "mime_type": "image/png",
+                    "image_base64": b64,
+                });
+                return Ok((structured, IdemDeliveryState::Acked));
+            }
+            "kuku_pointer_action" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let triad = self.require_operate_mode(&client.host_id)?;
+                check_gui_input_capable(&target)?;
+                let token = required_str(args, "snapshot_token")?;
+                let x = required_f64(args, "x")?;
+                let y = required_f64(args, "y")?;
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("click");
+                let button_mask: u8 = match args.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
+                    "right" => 0x02,
+                    "middle" => 0x04,
+                    _ => 0x01,
+                };
+                let snap = self.snapshots.validate(
+                    token,
+                    &client.host_id,
+                    &target.id,
+                    triad.epoch,
+                    now_epoch_ms(),
+                    client.frames.frame_age_and_p95_interval_ms(),
+                )?;
+                let (nx, ny, src_x, src_y) = project_snapshot_coord_to_remote_norm(&snap, x, y)?;
+                let prev_ack_seq = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
+                let inject_start = Instant::now();
+                dispatch_pointer_or_touch_primitive(&client, &target, action, button_mask, nx, ny).await?;
+                let (delivery_state, inject_ms) =
+                    await_optional_input_ack(&client, prev_ack_seq, inject_start).await;
+                Ok((
+                    json!({
+                        "ok": true,
+                        "confirmation": delivery_state,
+                        "screen_changed": "unknown",
+                        "mapped_monitor_px": [src_x, src_y],
+                        "timing_ms": {
+                            "validate": validate_ms,
+                            "ipc": inject_ms,
+                            "inject": inject_ms,
+                            "settle": 0,
+                            "total": t0.elapsed().as_millis() as u64,
+                        }
+                    }),
+                    delivery_state,
+                ))
+            }
+            "kuku_scroll" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let triad = self.require_operate_mode(&client.host_id)?;
+                check_gui_input_capable(&target)?;
+                let token = required_str(args, "snapshot_token")?;
+                let x = required_f64(args, "x")?;
+                let y = required_f64(args, "y")?;
+                let dx = args.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let dy = args.get("dy").and_then(|v| v.as_f64()).unwrap_or(-120.0) as f32;
+                let snap = self.snapshots.validate(
+                    token,
+                    &client.host_id,
+                    &target.id,
+                    triad.epoch,
+                    now_epoch_ms(),
+                    client.frames.frame_age_and_p95_interval_ms(),
+                )?;
+                let (nx, ny, _, _) = project_snapshot_coord_to_remote_norm(&snap, x, y)?;
+                client
+                    .send_input_now(&KrpInputPacket::PointerMouse {
+                        relative: false,
+                        buttons: 0,
+                        x_or_dx: nx,
+                        y_or_dy: ny,
+                    })
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                client
+                    .send_input_now(&KrpInputPacket::WheelScroll {
+                        line_units: false,
+                        dx,
+                        dy,
+                    })
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                Ok((
+                    json!({ "ok": true, "confirmation": "delivered", "screen_changed": "unknown" }),
+                    IdemDeliveryState::Delivered,
+                ))
+            }
+            "kuku_keyboard_type" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_operate_mode(&client.host_id)?;
+                check_gui_input_capable(&target)?;
+                let text = required_str(args, "text")?;
+                if text.len() > MAX_MCP_TEXT_INPUT_BYTES {
+                    return Err(McpStructuredError::new(
+                        "MESSAGE_TOO_LARGE",
+                        format!("text input exceeds {} KiB cap", MAX_MCP_TEXT_INPUT_BYTES / 1024),
+                        false,
+                        false,
+                    ));
+                }
+                client
+                    .send_text_commit(text)
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                Ok((
+                    json!({ "ok": true, "chars_typed": text.chars().count(), "confirmation": "delivered" }),
+                    IdemDeliveryState::Delivered,
+                ))
+            }
+            "kuku_keyboard_key" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_operate_mode(&client.host_id)?;
+                check_gui_input_capable(&target)?;
+                let combo = required_str(args, "key")?;
+                let detail = client
+                    .send_key_combo(&target.id, combo)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                Ok((
+                    json!({ "ok": true, "key": combo, "detail": detail, "confirmation": "acked" }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_action_sequence" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let triad = self.require_operate_mode(&client.host_id)?;
+                check_gui_input_capable(&target)?;
+                let steps = args
+                    .get("steps")
+                    .and_then(|v| v.as_array())
+                    .ok_or_else(|| {
+                        McpStructuredError::new(
+                            "INVALID_ARGUMENT",
+                            "steps must be an array of 1..=8 actions",
+                            false,
+                            false,
+                        )
+                    })?;
+                if steps.is_empty() || steps.len() > 8 {
+                    return Err(McpStructuredError::new(
+                        "INVALID_ARGUMENT",
+                        "kuku_action_sequence requires between 1 and 8 steps",
+                        false,
+                        false,
+                    ));
+                }
+                let snap_opt = if let Some(tok) = args.get("snapshot_token").and_then(|v| v.as_str()) {
+                    Some(self.snapshots.validate(
+                        tok,
+                        &client.host_id,
+                        &target.id,
+                        triad.epoch,
+                        now_epoch_ms(),
+                        client.frames.frame_age_and_p95_interval_ms(),
+                    )?)
+                } else {
+                    None
+                };
+                // Static pre-validation before executing step 0 (`docs/11` §3.2 & §10.2)
+                let mut total_text_bytes = 0usize;
+                let mut total_wait_ms = 0u64;
+                for (idx, step) in steps.iter().enumerate() {
+                    let kind = step.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                    if !matches!(kind, "click" | "type" | "key" | "wait") {
+                        return Err(McpStructuredError::new(
+                            "ACTION_SEQUENCE_INVALID",
+                            format!("step[{idx}] has unsupported or hold-open kind '{kind}'"),
+                            false,
+                            false,
+                        ));
+                    }
+                    if kind == "click" {
+                        let Some(ref snap) = snap_opt else {
+                            return Err(McpStructuredError::new(
+                                "SNAPSHOT_REQUIRED",
+                                "click steps inside kuku_action_sequence require snapshot_token",
+                                false,
+                                false,
+                            ));
+                        };
+                        let sx = required_f64(step, "x")?;
+                        let sy = required_f64(step, "y")?;
+                        let _ = project_snapshot_coord_to_remote_norm(snap, sx, sy)?;
+                    } else if kind == "type" {
+                        let txt = step.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        total_text_bytes = total_text_bytes.saturating_add(txt.len());
+                        if total_text_bytes > MAX_MCP_TEXT_INPUT_BYTES {
+                            return Err(McpStructuredError::new(
+                                "MESSAGE_TOO_LARGE",
+                                "sequence total text exceeds 16 KiB limit",
+                                false,
+                                false,
+                            ));
+                        }
+                    } else if kind == "wait" {
+                        total_wait_ms = total_wait_ms.saturating_add(
+                            step.get("ms").and_then(|v| v.as_u64()).unwrap_or(100),
+                        );
+                        if total_wait_ms > 8_000 {
+                            return Err(McpStructuredError::new(
+                                "ACTION_SEQUENCE_INVALID",
+                                "sequence total planned wait exceeds 8,000ms limit",
+                                false,
+                                false,
+                            ));
+                        }
+                    }
+                }
+
+                let mut completed_steps = 0usize;
+                for step in steps {
+                    if self.triad_for(&client.host_id).paused {
+                        return Err(McpStructuredError::new(
+                            "PAUSED_BY_HUMAN",
+                            format!("human paused mid-sequence after {completed_steps} steps"),
+                            false,
+                            completed_steps > 0,
+                        ));
+                    }
+                    let kind = step.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                    match kind {
+                        "click" => {
+                            let snap = snap_opt.as_ref().unwrap();
+                            let (nx, ny, _, _) = project_snapshot_coord_to_remote_norm(
+                                snap,
+                                step["x"].as_f64().unwrap_or(0.0),
+                                step["y"].as_f64().unwrap_or(0.0),
+                            )?;
+                            dispatch_pointer_or_touch_primitive(&client, &target, "click", 0x01, nx, ny)
+                                .await
+                                .map_err(|mut e| {
+                                    e.dirty = completed_steps > 0 || e.dirty;
+                                    e
+                                })?;
+                        }
+                        "type" => {
+                            let txt = step.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                            client.send_text_commit(txt).map_err(|e| {
+                                McpStructuredError::from_backend_err(&e, true)
+                            })?;
+                        }
+                        "key" => {
+                            let k = step.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                            client
+                                .send_key_combo(&target.id, k)
+                                .await
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        }
+                        "wait" => {
+                            let ms = step
+                                .get("ms")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(100)
+                                .min(3_000);
+                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                        }
+                        _ => {}
+                    }
+                    completed_steps += 1;
+                }
+                Ok((
+                    json!({ "ok": true, "completed_steps": completed_steps }),
+                    IdemDeliveryState::Delivered,
+                ))
+            }
+            "kuku_clipboard_get" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_not_paused(&client.host_id)?;
+                if !target.capabilities.transfer.clipboard_sync {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "target does not support system clipboard sync",
+                        false,
+                        false,
+                    ));
+                }
+                let text = client
+                    .get_clipboard(&target.id)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                let truncated = text.len() > MAX_MCP_CLIPBOARD_READ_BYTES;
+                let safe_text = if truncated {
+                    let mut end = MAX_MCP_CLIPBOARD_READ_BYTES;
+                    while !text.is_char_boundary(end) && end > 0 {
+                        end -= 1;
+                    }
+                    text[..end].to_owned()
+                } else {
+                    text
+                };
+                Ok((
+                    json!({ "ok": true, "text": safe_text, "truncated": truncated }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_clipboard_set" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_operate_mode(&client.host_id)?;
+                if !target.capabilities.transfer.clipboard_sync {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "target does not support system clipboard sync",
+                        false,
+                        false,
+                    ));
+                }
+                let text = required_str(args, "text")?;
+                if text.len() > MAX_MCP_CLIPBOARD_WRITE_BYTES {
+                    return Err(McpStructuredError::new(
+                        "MESSAGE_TOO_LARGE",
+                        format!(
+                            "clipboard write exceeds {} KiB limit",
+                            MAX_MCP_CLIPBOARD_WRITE_BYTES / 1024
+                        ),
+                        false,
+                        false,
+                    ));
+                }
+                client
+                    .set_clipboard(&target.id, text)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                Ok((
+                    json!({ "ok": true, "chars": text.chars().count() }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_ui_tree" => {
+                let (_, target) = self.resolve_client_and_target(args)?;
+                let supports_a11y = target
+                    .capabilities
+                    .mcp
+                    .as_ref()
+                    .map(|m| m.supports_a11y_tree)
+                    .unwrap_or(false);
+                if !supports_a11y {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "target does not expose semantic accessibility tree (supports_a11y_tree=false); use kuku_screen_capture or terminal tools",
+                        false,
+                        false,
+                    ));
+                }
+                Err(McpStructuredError::new(
+                    "CAPABILITY_UNSUPPORTED",
+                    "semantic UI tree provider is not active on this target",
+                    false,
+                    false,
+                ))
+            }
+            unknown => Err(McpStructuredError::new(
+                "UNKNOWN_TOOL",
+                format!("unknown MCP tool '{unknown}'"),
+                false,
+                false,
+            )),
+        }
+    }
+
+    async fn ensure_mcp_term_attached(
+        &self,
+        client: &Arc<KrpRemoteClient>,
+        target_id: &str,
+        term_id: &str,
+    ) -> Result<u16, McpStructuredError> {
+        if let Ok(map) = self.attached_terms.lock() {
+            if let Some(existing) = map.get(&(client.host_id.clone(), term_id.to_owned())) {
+                return Ok(existing.term_num);
+            }
+        }
+        let (_, term_num, _, initial) = client
+            .attach_terminal(target_id, term_id, 120, 36, None)
+            .await
+            .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+        if let Ok(mut map) = self.attached_terms.lock() {
+            let mut vt = VtScreenBuffer::new(120, 36);
+            if !initial.is_empty() {
+                vt.feed(&initial);
+            }
+            map.insert(
+                (client.host_id.clone(), term_id.to_owned()),
+                AttachedMcpTerm {
+                    term_num,
+                    read_cursor_chars: 0,
+                    raw_accum: initial,
+                    vt,
+                },
+            );
+        }
+        Ok(term_num)
+    }
+}
+
+fn wrap_ok_tool_result(payload: Value) -> Value {
+    if let (Some("image/png"), Some(b64)) = (
+        payload.get("mime_type").and_then(|v| v.as_str()),
+        payload.get("image_base64").and_then(|v| v.as_str()),
+    ) {
+        let mut meta_only = payload.clone();
+        if let Some(obj) = meta_only.as_object_mut() {
+            obj.remove("image_base64");
+        }
+        return json!({
+            "isError": false,
+            "content": [
+                {
+                    "type": "text",
+                    "text": serde_json::to_string_pretty(&meta_only).unwrap_or_default(),
+                },
+                {
+                    "type": "image",
+                    "data": b64,
+                    "mimeType": "image/png",
+                }
+            ],
+            "structuredContent": meta_only,
+        });
+    }
+    json!({
+        "isError": false,
+        "content": [{
+            "type": "text",
+            "text": serde_json::to_string_pretty(&payload).unwrap_or_default(),
+        }],
+        "structuredContent": payload,
+    })
+}
+
+fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str, McpStructuredError> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            McpStructuredError::new(
+                "INVALID_ARGUMENT",
+                format!("missing or empty required string argument '{key}'"),
+                false,
+                false,
+            )
+        })
+}
+
+fn required_f64(args: &Value, key: &str) -> Result<f64, McpStructuredError> {
+    args.get(key)
+        .and_then(|v| v.as_f64())
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| {
+            McpStructuredError::new(
+                "INVALID_ARGUMENT",
+                format!("missing or non-finite numeric argument '{key}'"),
+                false,
+                false,
+            )
+        })
+}
+
+fn check_target_mcp_scope(
+    target: &RemoteTargetSummary,
+    scope: &str,
+) -> Result<(), McpStructuredError> {
+    let Some(ref mcp) = target.capabilities.mcp else {
+        return Ok(());
+    };
+    if !mcp.mcp_allowed {
+        return Err(McpStructuredError::new(
+            "MCP_SCOPE_DENIED",
+            "controlled host has not enabled AI MCP control in Security Center",
+            false,
+            false,
+        ));
+    }
+    let ok = match scope {
+        "terminal_exec" => mcp.allow_terminal_exec,
+        "file_read" => mcp.allow_file_read,
+        "file_write" => mcp.allow_file_write,
+        "screen_capture" => mcp.allow_screen_capture,
+        "gui_input" => mcp.allow_gui_input,
+        _ => true,
+    };
+    if !ok {
+        return Err(McpStructuredError::new(
+            "MCP_SCOPE_DENIED",
+            format!("controlled host has not granted MCP permission '{scope}'"),
+            false,
+            false,
+        ));
+    }
+    Ok(())
+}
+
+fn check_gui_input_capable(target: &RemoteTargetSummary) -> Result<(), McpStructuredError> {
+    if target.capabilities.node_kind == RemoteNodeKind::LinuxServer || target.resolution.0 == 0 {
+        return Err(McpStructuredError::new(
+            "CAPABILITY_UNSUPPORTED",
+            "headless Linux server does not support GUI pointer/keyboard injection; use kuku_term_* or kuku_exec_command",
+            false,
+            false,
+        ));
+    }
+    check_target_mcp_scope(target, "gui_input")
+}
+
+async fn dispatch_pointer_or_touch_primitive(
+    client: &Arc<KrpRemoteClient>,
+    target: &RemoteTargetSummary,
+    action: &str,
+    button_mask: u8,
+    nx: i32,
+    ny: i32,
+) -> Result<(), McpStructuredError> {
+    let use_touch = target.capabilities.input.multitouch_slots > 0
+        && !target.capabilities.input.relative_mouse
+        && target.capabilities.desktop.is_none();
+    if use_touch {
+        let ux = nx.max(0) as u32;
+        let uy = ny.max(0) as u32;
+        let tap_once = || async {
+            client
+                .send_input_now(&KrpInputPacket::Multitouch {
+                    normalized: true,
+                    slots: vec![TouchSlotCommand {
+                        slot: 0,
+                        tracking_id: 101,
+                        x: ux,
+                        y: uy,
+                        pressure: 1000,
+                    }],
+                })
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+            tokio::time::sleep(std::time::Duration::from_millis(28)).await;
+            client
+                .send_input_now(&KrpInputPacket::Multitouch {
+                    normalized: true,
+                    slots: vec![TouchSlotCommand {
+                        slot: 0,
+                        tracking_id: -1,
+                        x: ux,
+                        y: uy,
+                        pressure: 0,
+                    }],
+                })
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true))
+        };
+        return match action {
+            "move" => Ok(()),
+            "down" => client
+                .send_input_now(&KrpInputPacket::Multitouch {
+                    normalized: true,
+                    slots: vec![TouchSlotCommand {
+                        slot: 0,
+                        tracking_id: 101,
+                        x: ux,
+                        y: uy,
+                        pressure: 1000,
+                    }],
+                })
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true)),
+            "up" => client
+                .send_input_now(&KrpInputPacket::Multitouch {
+                    normalized: true,
+                    slots: vec![TouchSlotCommand {
+                        slot: 0,
+                        tracking_id: -1,
+                        x: ux,
+                        y: uy,
+                        pressure: 0,
+                    }],
+                })
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true)),
+            "double_click" => {
+                tap_once().await?;
+                tokio::time::sleep(std::time::Duration::from_millis(45)).await;
+                tap_once().await
+            }
+            _ => tap_once().await,
+        };
+    }
+
+    let move_pkt = KrpInputPacket::PointerMouse {
+        relative: false,
+        buttons: 0,
+        x_or_dx: nx,
+        y_or_dy: ny,
+    };
+    client
+        .send_input_now(&move_pkt)
+        .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+
+    match action {
+        "move" => Ok(()),
+        "down" => client
+            .send_input_now(&KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: button_mask,
+                x_or_dx: nx,
+                y_or_dy: ny,
+            })
+            .map_err(|e| McpStructuredError::from_backend_err(&e, true)),
+        "up" => client
+            .send_input_now(&KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0,
+                x_or_dx: nx,
+                y_or_dy: ny,
+            })
+            .map_err(|e| McpStructuredError::from_backend_err(&e, true)),
+        "double_click" => {
+            for _ in 0..2 {
+                client
+                    .send_input_now(&KrpInputPacket::PointerMouse {
+                        relative: false,
+                        buttons: button_mask,
+                        x_or_dx: nx,
+                        y_or_dy: ny,
+                    })
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                tokio::time::sleep(std::time::Duration::from_millis(24)).await;
+                client
+                    .send_input_now(&KrpInputPacket::PointerMouse {
+                        relative: false,
+                        buttons: 0,
+                        x_or_dx: nx,
+                        y_or_dy: ny,
+                    })
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                tokio::time::sleep(std::time::Duration::from_millis(36)).await;
+            }
+            Ok(())
+        }
+        _ => {
+            client
+                .send_input_now(&KrpInputPacket::PointerMouse {
+                    relative: false,
+                    buttons: button_mask,
+                    x_or_dx: nx,
+                    y_or_dy: ny,
+                })
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            client
+                .send_input_now(&KrpInputPacket::PointerMouse {
+                    relative: false,
+                    buttons: 0,
+                    x_or_dx: nx,
+                    y_or_dy: ny,
+                })
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true))
+        }
+    }
+}
+
+async fn await_optional_input_ack(
+    client: &Arc<KrpRemoteClient>,
+    prev_seq: u64,
+    started: Instant,
+) -> (IdemDeliveryState, u64) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(65);
+    while tokio::time::Instant::now() < deadline {
+        if let Some((seq, pkt)) = client.latest_input_ack() {
+            if seq > prev_seq {
+                let st = if pkt.status == InputAckStatus::Acked {
+                    IdemDeliveryState::Acked
+                } else {
+                    IdemDeliveryState::NotDelivered
+                };
+                return (st, started.elapsed().as_millis() as u64);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+    }
+    (IdemDeliveryState::Delivered, started.elapsed().as_millis() as u64)
+}
+
+fn validate_local_mcp_transfer_path(raw: &str, must_exist_file: bool) -> Result<PathBuf, McpStructuredError> {
+    let p = PathBuf::from(raw.trim());
+    for comp in p.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err(McpStructuredError::new(
+                "PATH_TRAVERSAL_FORBIDDEN",
+                "local path must not contain '..'",
+                false,
+                false,
+            ));
+        }
+    }
+    if must_exist_file && !p.is_file() {
+        return Err(McpStructuredError::new(
+            "FILE_NOT_FOUND",
+            format!("local file does not exist: {}", p.display()),
+            false,
+            false,
+        ));
+    }
+    Ok(p)
+}
+
+pub fn check_json_depth(bytes: &[u8], max_depth: usize) -> Result<(), ()> {
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    for &b in bytes {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return Err(());
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Minimal pure-Rust RGBA -> PNG encoder (zero external image crate needed) with aspect-preserving
+/// box downscaling to `max_edge`.
+fn encode_downscaled_rgba_png(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    max_edge: u32,
+) -> Result<(u32, u32, Vec<u8>), McpStructuredError> {
+    if src_w == 0 || src_h == 0 || src_rgba.len() < (src_w as usize) * (src_h as usize) * 4 {
+        return Err(McpStructuredError::new(
+            "CAPTURE_UNAVAILABLE",
+            "invalid RGBA buffer dimensions",
+            false,
+            false,
+        ));
+    }
+    let longest = src_w.max(src_h);
+    let (dst_w, dst_h) = if longest > max_edge && max_edge > 0 {
+        let ratio = (max_edge as f64) / (longest as f64);
+        (
+            ((src_w as f64 * ratio).round() as u32).max(1),
+            ((src_h as f64 * ratio).round() as u32).max(1),
+        )
+    } else {
+        (src_w, src_h)
+    };
+
+    let mut raw_scanlines = Vec::with_capacity((dst_h as usize) * (1 + (dst_w as usize) * 4));
+    for dy in 0..dst_h {
+        raw_scanlines.push(0u8); // PNG filter 0 (None)
+        let sy = ((dy as u64 * src_h as u64) / dst_h as u64) as usize;
+        for dx in 0..dst_w {
+            let sx = ((dx as u64 * src_w as u64) / dst_w as u64) as usize;
+            let off = (sy * (src_w as usize) + sx) * 4;
+            raw_scanlines.extend_from_slice(&src_rgba[off..off + 4]);
+        }
+    }
+
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&raw_scanlines)
+        .map_err(|e| McpStructuredError::new("ENCODE_FAILED", e.to_string(), false, false))?;
+    let idat = enc
+        .finish()
+        .map_err(|e| McpStructuredError::new("ENCODE_FAILED", e.to_string(), false, false))?;
+
+    let mut png = Vec::with_capacity(64 + idat.len());
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&dst_w.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&dst_h.to_be_bytes());
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 6; // RGBA
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &idat);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    Ok((dst_w, dst_h, png))
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let mut crc = 0xffff_ffffu32;
+    for &b in tag.iter().chain(data.iter()) {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    out.extend_from_slice(&(!crc).to_be_bytes());
+}
+
+fn tool_def(
+    name: &str,
+    description: &str,
+    read_only: bool,
+    destructive: bool,
+    open_world: bool,
+    properties: Value,
+    required: &[&str],
+) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "annotations": {
+            "readOnlyHint": read_only,
+            "destructiveHint": destructive,
+            "openWorldHint": open_world,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        }
+    })
+}
+
+/// Complete 28-tool catalog (`docs/11` §10). Every single tool carries MCP `annotations`, and ZERO
+/// tools accept passwords, PINs, or raw secrets in their `inputSchema`!
+pub fn build_mcp_tool_definitions() -> Vec<Value> {
+    vec![
+        // 1..=6: Connection & Session Governance
+        tool_def(
+            "kuku_list_devices",
+            "Lists known remote servers, desktops, phones, and VMs visible to KuKu Remote along with online status and capabilities.",
+            true,
+            false,
+            false,
+            json!({}),
+            &[],
+        ),
+        tool_def(
+            "kuku_connect",
+            "Connects to an already-paired/authorized remote device by host_id. Never accepts PINs or passwords; if authentication is needed, returns CREDENTIAL_REQUIRED so you can call kuku_open_panel.",
+            false,
+            false,
+            true,
+            json!({
+                "host_id": { "type": "string", "description": "Device host_id from kuku_list_devices" },
+                "idem_key": { "type": "string" }
+            }),
+            &["host_id"],
+        ),
+        tool_def(
+            "kuku_disconnect",
+            "Disconnects an active remote control connection while leaving persistent PTY sessions running on the remote host.",
+            false,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "idem_key": { "type": "string" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "kuku_capabilities",
+            "Returns static node_kind and live runtime MCP/terminal/screen permissions for the connected host, with optional bounded long-polling ('wait_for': 'connected'|'resumed'|'bell').",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "wait_for": { "type": "string", "enum": ["connected", "resumed", "bell"] },
+                "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 15000 }
+            }),
+            &[],
+        ),
+        tool_def(
+            "kuku_set_mode",
+            "Switches the MCP session between 'view' (read-only observation) and 'operate' (mutating actions permitted). Cannot unpause a human-paused session.",
+            false,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "mode": { "type": "string", "enum": ["view", "operate"] },
+                "idem_key": { "type": "string" }
+            }),
+            &["mode"],
+        ),
+        tool_def(
+            "kuku_open_panel",
+            "Opens the local trusted KuKu Remote UI panel ('devices', 'pin_auth', 'permissions', or 'terminal') so the human user can enter credentials or grant permissions safely.",
+            false,
+            false,
+            false,
+            json!({
+                "panel": { "type": "string", "enum": ["devices", "pin_auth", "permissions", "terminal"] },
+                "host_id": { "type": "string" }
+            }),
+            &["panel"],
+        ),
+        // 7..=13: Terminal & Command Execution
+        tool_def(
+            "kuku_exec_command",
+            "Executes a non-interactive login-shell command on the remote host and returns structured exit_code, stdout, stderr, and timing_ms. Preferred over GUI clicks whenever possible.",
+            false,
+            true,
+            true,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "command": { "type": "string" },
+                "shell": { "type": "string" },
+                "cwd": { "type": "string" },
+                "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000 },
+                "max_output_bytes": { "type": "integer", "minimum": 1024, "maximum": 2097152 },
+                "idem_key": { "type": "string" }
+            }),
+            &["command"],
+        ),
+        tool_def(
+            "kuku_term_list",
+            "Lists all concurrent persistent PTY terminal sessions (running, idle, and exited tombstones) on the remote host.",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "kuku_term_open",
+            "Opens a new persistent interactive PTY terminal session on the remote host (survives disconnects until natural exit or kuku_term_close).",
+            false,
+            false,
+            true,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "title": { "type": "string" },
+                "shell": { "type": "string" },
+                "cwd": { "type": "string" },
+                "cols": { "type": "integer", "minimum": 20, "maximum": 400 },
+                "rows": { "type": "integer", "minimum": 6, "maximum": 200 },
+                "persistent": { "type": "boolean" },
+                "idem_key": { "type": "string" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "kuku_term_write",
+            "Writes stdin characters or key sequences (include '\\n' or '\\r' to submit, <= 16 KiB) to an open remote PTY session, with optional wait_ms post-observation.",
+            false,
+            true,
+            true,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "term_id": { "type": "string" },
+                "input": { "type": "string" },
+                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000 },
+                "idem_key": { "type": "string" }
+            }),
+            &["term_id", "input"],
+        ),
+        tool_def(
+            "kuku_term_read",
+            "Reads ANSI-stripped plain text or clean headless VT screen grid ('screen_snapshot': true) from a remote PTY session.",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "term_id": { "type": "string" },
+                "incremental": { "type": "boolean" },
+                "screen_snapshot": { "type": "boolean" },
+                "scrollback_lines": { "type": "integer", "minimum": 0, "maximum": 500 },
+                "wait_ms": { "type": "integer", "minimum": 0, "maximum": 5000 }
+            }),
+            &["term_id"],
+        ),
+        tool_def(
+            "kuku_term_signal",
+            "Sends an out-of-band signal ('sigint', 'sigterm', 'sigkill', 'sigtstp', 'sighup', or 'eof') to the foreground process group of a remote PTY session.",
+            false,
+            true,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "term_id": { "type": "string" },
+                "signal": { "type": "string", "enum": ["sigint", "sigterm", "sigkill", "sigtstp", "sighup", "eof"] },
+                "idem_key": { "type": "string" }
+            }),
+            &["term_id", "signal"],
+        ),
+        tool_def(
+            "kuku_term_close",
+            "Explicitly terminates a remote PTY session's process tree (or clears an exited tombstone).",
+            false,
+            true,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "term_id": { "type": "string" },
+                "force_kill": { "type": "boolean" },
+                "idem_key": { "type": "string" }
+            }),
+            &["term_id"],
+        ),
+        // 14..=19: Filesystem & System Telemetry
+        tool_def(
+            "kuku_fs_list",
+            "Lists files and directories inside the remote host's permitted filesystem scope.",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "path": { "type": "string" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "kuku_fs_read_text",
+            "Reads a UTF-8 text file from the remote host (capped at max_bytes, default 256 KiB).",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "path": { "type": "string" },
+                "max_bytes": { "type": "integer", "minimum": 64, "maximum": 2097152 }
+            }),
+            &["path"],
+        ),
+        tool_def(
+            "kuku_fs_write_text",
+            "Writes UTF-8 text atomically to a file on the remote host.",
+            false,
+            true,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "path": { "type": "string" },
+                "content": { "type": "string" },
+                "idem_key": { "type": "string" }
+            }),
+            &["path", "content"],
+        ),
+        tool_def(
+            "kuku_fs_upload",
+            "Uploads a local file to the remote host using SHA-256 deduplicated chunked E2EE transfer.",
+            false,
+            true,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "local_path": { "type": "string" },
+                "remote_dir": { "type": "string" },
+                "idem_key": { "type": "string" }
+            }),
+            &["local_path"],
+        ),
+        tool_def(
+            "kuku_fs_download",
+            "Downloads a file from the remote host into a local directory and verifies SHA-256 integrity.",
+            false,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "remote_path": { "type": "string" },
+                "local_dir": { "type": "string" },
+                "idem_key": { "type": "string" }
+            }),
+            &["remote_path", "local_dir"],
+        ),
+        tool_def(
+            "kuku_system_state",
+            "Returns structured CPU, memory, disk, uptime, active PTY count, and lock-screen state from the remote host.",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" }
+            }),
+            &[],
+        ),
+        // 20..=28: Screen Observation & GUI Computer-Use
+        tool_def(
+            "kuku_screen_capture",
+            "Captures an on-demand PNG snapshot of a graphical remote target and issues a 30s snapshot_token for coordinate-verified GUI actions.",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "max_edge": { "type": "integer", "minimum": 320, "maximum": 2560 }
+            }),
+            &[],
+        ),
+        tool_def(
+            "kuku_pointer_action",
+            "Performs a coordinate-verified mouse action ('click', 'double_click', 'move', 'down', 'up') bound to a fresh snapshot_token.",
+            false,
+            true,
+            true,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "snapshot_token": { "type": "string" },
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "action": { "type": "string", "enum": ["click", "double_click", "move", "down", "up"] },
+                "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                "idem_key": { "type": "string" }
+            }),
+            &["snapshot_token", "x", "y"],
+        ),
+        tool_def(
+            "kuku_scroll",
+            "Scrolls the mouse wheel at snapshot coordinates (x, y) bound to a fresh snapshot_token.",
+            false,
+            false,
+            true,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "snapshot_token": { "type": "string" },
+                "x": { "type": "number" },
+                "y": { "type": "number" },
+                "dx": { "type": "number" },
+                "dy": { "type": "number" },
+                "idem_key": { "type": "string" }
+            }),
+            &["snapshot_token", "x", "y"],
+        ),
+        tool_def(
+            "kuku_keyboard_type",
+            "Types Unicode text into the focused GUI window on a graphical remote host.",
+            false,
+            true,
+            true,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "text": { "type": "string" },
+                "idem_key": { "type": "string" }
+            }),
+            &["text"],
+        ),
+        tool_def(
+            "kuku_keyboard_key",
+            "Sends a single key or shortcut chord (e.g., 'ctrl_c', 'cmd_v', 'alt_tab', 'enter') to a graphical remote host.",
+            false,
+            true,
+            true,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "key": { "type": "string" },
+                "idem_key": { "type": "string" }
+            }),
+            &["key"],
+        ),
+        tool_def(
+            "kuku_action_sequence",
+            "Executes a statically pre-validated micro-batch of 1..=8 GUI steps ('click', 'type', 'key', 'wait'). Stops immediately on error or human pause.",
+            false,
+            true,
+            true,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "snapshot_token": { "type": "string" },
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["click", "type", "key", "wait"] },
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "text": { "type": "string" },
+                            "key": { "type": "string" },
+                            "ms": { "type": "integer", "minimum": 1, "maximum": 3000 }
+                        },
+                        "required": ["kind"]
+                    }
+                },
+                "idem_key": { "type": "string" }
+            }),
+            &["steps"],
+        ),
+        tool_def(
+            "kuku_clipboard_get",
+            "Reads plain text from the remote host's system GUI clipboard.",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "kuku_clipboard_set",
+            "Writes plain text to the remote host's system GUI clipboard.",
+            false,
+            true,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "text": { "type": "string" },
+                "idem_key": { "type": "string" }
+            }),
+            &["text"],
+        ),
+        tool_def(
+            "kuku_ui_tree",
+            "Queries the semantic accessibility UI tree when supported by the target OS (returns CAPABILITY_UNSUPPORTED when supports_a11y_tree=false).",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" }
+            }),
+            &[],
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyMcpHost {
+        dir: PathBuf,
+    }
+
+    impl McpBackendHost for DummyMcpHost {
+        fn data_dir(&self) -> PathBuf {
+            self.dir.clone()
+        }
+        fn list_known_devices(&self) -> Vec<Value> {
+            vec![json!({ "host_id": "srv-1", "node_kind": "linux_server" })]
+        }
+        fn get_connected_client(&self, _host_id: &str) -> Option<Arc<KrpRemoteClient>> {
+            None
+        }
+        fn list_connected_clients(&self) -> Vec<Arc<KrpRemoteClient>> {
+            Vec::new()
+        }
+        fn open_trusted_ui_panel(&self, panel: &str, _host_id: Option<&str>) -> Result<String, String> {
+            Ok(format!("opened {panel}"))
+        }
+        fn connect_authorized_device(
+            &self,
+            _host_id_or_addr: &str,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Arc<KrpRemoteClient>, McpStructuredError>> + Send + '_>,
+        > {
+            Box::pin(async {
+                Err(McpStructuredError::new(
+                    "CREDENTIAL_REQUIRED",
+                    "PIN required; call kuku_open_panel(panel='pin_auth')",
+                    false,
+                    false,
+                ))
+            })
+        }
+        fn disconnect_device(&self, _host_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn schema_security_gate_enforces_28_annotated_tools_zero_secrets_and_blocks_ui_namespace() {
+        let tools = build_mcp_tool_definitions();
+        assert_eq!(tools.len(), 28, "must expose all 28 kuku_* tools");
+
+        let forbidden_prop_names = ["pin", "security_pin", "password", "secret", "access_token"];
+        for t in &tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(name.starts_with("kuku_"), "unexpected tool namespace: {name}");
+            assert!(t.get("annotations").is_some(), "{name} missing MCP annotations");
+            let props = t["inputSchema"]["properties"].as_object().unwrap();
+            for bad in forbidden_prop_names {
+                assert!(
+                    !props.contains_key(bad),
+                    "SECURITY VIOLATION: tool {name} must NEVER expose credential field '{bad}' to the model!"
+                );
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("kuku-mcp-core-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let engine = McpAdapterEngine::new(Arc::new(DummyMcpHost { dir: dir.clone() }));
+
+        // Calling a `ui_*` method via MCP `tools/call` MUST be rejected!
+        let resp = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "ui_set_human_pause", "arguments": { "paused": false } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["code"],
+            "UI_NAMESPACE_FORBIDDEN"
+        );
+
+        // Oversized > 64 KiB frame MUST fail with MESSAGE_TOO_LARGE
+        let huge = vec![b' '; MAX_MCP_REQUEST_BYTES + 16];
+        let err = engine.handle_raw_jsonrpc_bytes(&huge).await.unwrap_err();
+        assert_eq!(err.code, "MESSAGE_TOO_LARGE");
+
+        // Corrupt JSON MUST fail with SESSION_LOST (fail-closed)
+        let bad = engine.handle_raw_jsonrpc_bytes(b"{corrupt").await.unwrap_err();
+        assert_eq!(bad.code, "SESSION_LOST");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn five_step_snapshot_projection_and_human_pause_triad_enforce_invariants() {
+        let meta = SnapshotMeta {
+            token: "snap_1".into(),
+            host_id: "h1".into(),
+            target_id: "display-0".into(),
+            epoch: 3,
+            snapshot_w: 1280,
+            snapshot_h: 720,
+            crop_x: 0,
+            crop_y: 0,
+            crop_w: 2560,
+            crop_h: 1440,
+            monitor_w: 2560,
+            monitor_h: 1440,
+            frame_seq: 10,
+            refresh_hz: 60,
+            captured_at_ms: now_epoch_ms(),
+        };
+
+        // Out-of-bounds rejected before IPC
+        assert_eq!(
+            project_snapshot_coord_to_remote_norm(&meta, 1280.0, 100.0)
+                .unwrap_err()
+                .code,
+            "COORD_OUT_OF_BOUNDS"
+        );
+        assert_eq!(
+            project_snapshot_coord_to_remote_norm(&meta, -1.0, 100.0)
+                .unwrap_err()
+                .code,
+            "COORD_OUT_OF_BOUNDS"
+        );
+
+        // Center (640, 360) maps to monitor (1280, 720) -> ~32768 norm
+        let (nx, ny, sx, sy) = project_snapshot_coord_to_remote_norm(&meta, 640.0, 360.0).unwrap();
+        assert_eq!((sx, sy), (1280, 720));
+        assert!((nx - 32780).abs() <= 30);
+        assert!((ny - 32790).abs() <= 30);
+
+        // Human pause bumps epoch (invalidating old snapshots!) and blocks operate mode
+        let dir = std::env::temp_dir().join(format!("kuku-mcp-triad-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let engine = McpAdapterEngine::new(Arc::new(DummyMcpHost { dir: dir.clone() }));
+        assert_eq!(
+            engine.require_operate_mode("h1").unwrap_err().code,
+            "MODE_VIEW_ONLY"
+        );
+        let paused_triad = engine.ui_set_human_pause("h1", true);
+        assert!(paused_triad.paused);
+        assert_eq!(paused_triad.holder, McpControlHolder::Human);
+        assert_eq!(
+            engine.require_operate_mode("h1").unwrap_err().code,
+            "PAUSED_BY_HUMAN"
+        );
+
+        // Adaptive FRAME_STALE gate (`clamp(3 * P95, 1000ms, 5000ms)`) & IDEM_CONFLICT check
+        let store = McpSnapshotStore::default();
+        store.insert(meta.clone());
+        assert!(
+            store
+                .validate("snap_1", "h1", "display-0", 3, now_epoch_ms(), Some((200, 33)))
+                .is_ok()
+        );
+        assert_eq!(
+            store
+                .validate("snap_1", "h1", "display-0", 3, now_epoch_ms(), Some((1800, 33)))
+                .unwrap_err()
+                .code,
+            "FRAME_STALE"
+        );
+
+        let idem = McpIdemStore::default();
+        let d1 = compute_canonical_args_digest("kuku_exec_command", &json!({"command":"ls","idem_key":"k1"}));
+        let d1_reordered = compute_canonical_args_digest("kuku_exec_command", &json!({"idem_key":"k99","command":"ls"}));
+        let d2 = compute_canonical_args_digest("kuku_exec_command", &json!({"command":"rm -rf /","idem_key":"k1"}));
+        assert_eq!(d1, d1_reordered);
+        idem.record("kuku_exec_command:k1".into(), d1, IdemDeliveryState::Acked, false, json!({"ok":true}));
+        assert!(idem.lookup("kuku_exec_command:k1", &d1, now_epoch_ms()).unwrap().is_some());
+        assert!(idem.lookup("kuku_exec_command:k1", &d2, now_epoch_ms()).is_err(), "mismatched args must trigger IDEM_CONFLICT");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

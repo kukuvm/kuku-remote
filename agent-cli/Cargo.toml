@@ -1,0 +1,28 @@
+[package]
+name = "kuku-remote-agent"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+description = "Headless Linux server & cross-platform CLI daemon for KuKu Remote (zero SSH, zero GUI, mandatory E2EE)"
+
+[[bin]]
+name = "kuku-remote-agent"
+path = "src/main.rs"
+
+[dependencies]
+argon2.workspace = true
+ed25519-dalek.workspace = true
+kuku-proto.workspace = true
+kuku-remote.workspace = true
+libc.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

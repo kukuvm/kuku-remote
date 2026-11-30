@@ -18,6 +18,7 @@ pub mod commands;
 pub mod desktop_host;
 pub mod desktop_tray;
 pub mod frame_ws;
+pub mod mcp;
 pub mod qr_login;
 
 use std::collections::HashMap;
@@ -81,6 +82,8 @@ pub struct SavedHostBookmark {
     pub addr: String,
     #[serde(default)]
     pub security_pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_identity_pubkey_hex: Option<String>,
 }
 
 fn default_trust_mode_str() -> String {
@@ -269,6 +272,46 @@ pub struct AgentHostStatusView {
     pub last_disconnect_reason: Option<String>,
     pub input_events_received: u64,
     pub launched_packages: Vec<String>,
+    #[serde(default)]
+    pub allow_remote_terminal: bool,
+    #[serde(default)]
+    pub mcp_allowed: bool,
+    #[serde(default)]
+    pub mcp_allow_terminal_exec: bool,
+    #[serde(default)]
+    pub mcp_allow_file_read: bool,
+    #[serde(default)]
+    pub mcp_allow_file_write: bool,
+    #[serde(default)]
+    pub mcp_allow_screen_capture: bool,
+    #[serde(default)]
+    pub mcp_allow_gui_input: bool,
+    #[serde(default)]
+    pub active_pty_sessions: u32,
+    #[serde(default)]
+    pub host_identity_pubkey_hex: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FrameWsTicketView {
+    pub port: u16,
+    pub ticket: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteTerminalAttachedView {
+    pub summary: kuku_proto::RemoteTerminalSummary,
+    pub term_num: u16,
+    pub hydrate_mode: String,
+    pub payload_base64: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteTerminalPollView {
+    pub data_base64: String,
+    pub latest_offset: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub exit_reason: Option<String>,
 }
 
 pub struct RemoteAppState {
@@ -278,6 +321,9 @@ pub struct RemoteAppState {
     pub clients: Arc<Mutex<HashMap<String, Arc<KrpRemoteClient>>>>,
     pub connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     pub frame_ws_port: std::sync::atomic::AtomicU16,
+    pub frame_ws_tickets: frame_ws::FrameWsTicketStore,
+    pub mcp_http_port: std::sync::atomic::AtomicU16,
+    pub mcp_engine: Mutex<Option<Arc<kuku_remote::McpAdapterEngine>>>,
     pub bookmarks: RwLock<Vec<SavedHostBookmark>>,
     pub account: RwLock<AccountSessionView>,
     pub cloud_handle: Mutex<Option<CloudMeshHandle>>,
@@ -479,6 +525,9 @@ impl RemoteAppState {
             clients: Arc::new(Mutex::new(HashMap::new())),
             connect_locks: Mutex::new(HashMap::new()),
             frame_ws_port: std::sync::atomic::AtomicU16::new(0),
+            frame_ws_tickets: frame_ws::FrameWsTicketStore::new(),
+            mcp_http_port: std::sync::atomic::AtomicU16::new(0),
+            mcp_engine: Mutex::new(None),
             bookmarks: RwLock::new(bookmarks),
             account: RwLock::new(account),
             cloud_handle: Mutex::new(cloud_handle),
@@ -1040,6 +1089,12 @@ fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool, bool) 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(not(mobile))]
+    if std::env::args().skip(1).any(|a| a == "--mcp") {
+        mcp::run_mcp_stdio_bridge(&resolve_remote_data_dir());
+        return;
+    }
+
     desktop_host::init_process_dpi_awareness();
     let (cli_pkgs, cli_launch, cli_autostart, cli_relaunch_elevated) = parse_startup_cli();
     if cli_relaunch_elevated {
@@ -1153,7 +1208,10 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
             });
-            let ws_port = frame_ws::spawn_frame_ws_server(Arc::clone(&state.clients));
+            let ws_port = frame_ws::spawn_frame_ws_server(
+                Arc::clone(&state.clients),
+                state.frame_ws_tickets.clone(),
+            );
             state
                 .frame_ws_port
                 .store(ws_port, std::sync::atomic::Ordering::SeqCst);
@@ -1195,6 +1253,20 @@ pub fn run() {
                 let _ = cli_autostart;
             }
             app.manage(state);
+            #[cfg(not(mobile))]
+            if let Some(st) = app.try_state::<RemoteAppState>() {
+                let eng = mcp::create_gui_mcp_engine(app.handle().clone());
+                let mcp_port = mcp::spawn_mcp_http_server(
+                    Arc::clone(&eng),
+                    &st.data_dir,
+                    kuku_remote::DEFAULT_REMOTE_MCP_PORT,
+                );
+                st.mcp_http_port
+                    .store(mcp_port, std::sync::atomic::Ordering::SeqCst);
+                if let Ok(mut g) = st.mcp_engine.lock() {
+                    *g = Some(eng);
+                }
+            }
             if let Some(st) = app.try_state::<RemoteAppState>() {
                 commands::try_auto_restore_agent_hosting(&st);
             }
@@ -1288,7 +1360,27 @@ pub fn run() {
             commands::try_silent_upgrade_connection,
             commands::request_remote_keyframe,
             commands::get_remote_frame_ws_port,
+            commands::issue_remote_frame_ws_ticket,
             commands::poll_remote_frame,
+            commands::list_remote_terminals,
+            commands::open_remote_terminal,
+            commands::attach_remote_terminal,
+            commands::detach_remote_terminal,
+            commands::rename_remote_terminal,
+            commands::close_remote_terminal,
+            commands::write_remote_terminal,
+            commands::resize_remote_terminal,
+            commands::signal_remote_terminal,
+            commands::poll_remote_terminal_output,
+            commands::exec_remote_command,
+            commands::get_remote_system_telemetry,
+            commands::bridge_remote_oauth_callback,
+            commands::paste_image_to_remote_terminal,
+            commands::set_agent_terminal_and_mcp_options,
+            mcp::get_mcp_gateway_status,
+            mcp::get_mcp_control_states,
+            mcp::set_mcp_allow_operate,
+            mcp::set_mcp_human_pause,
             commands::send_remote_multitouch,
             commands::send_remote_pointer,
             commands::send_remote_wheel,

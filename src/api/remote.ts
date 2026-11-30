@@ -402,6 +402,255 @@ export const remoteApi = {
     return invoke<number>("get_remote_frame_ws_port");
   },
 
+  issueRemoteFrameWsTicket(
+    hostId: string
+  ): Promise<import("../types/remote").FrameWsTicketView> {
+    return invoke<import("../types/remote").FrameWsTicketView>(
+      "issue_remote_frame_ws_ticket",
+      { hostId }
+    );
+  },
+
+  listRemoteTerminals(
+    hostId: string,
+    targetId: string
+  ): Promise<import("../types/remote").RemoteTerminalSummary[]> {
+    return invoke<import("../types/remote").RemoteTerminalSummary[]>(
+      "list_remote_terminals",
+      { hostId, targetId }
+    );
+  },
+
+  openRemoteTerminal(params: {
+    hostId: string;
+    targetId: string;
+    customTitle?: string | null;
+    shell?: string | null;
+    cols: number;
+    rows: number;
+    cwd?: string | null;
+    persistent?: boolean;
+  }): Promise<import("../types/remote").RemoteTerminalAttachedView> {
+    return invoke<import("../types/remote").RemoteTerminalAttachedView>(
+      "open_remote_terminal",
+      {
+        hostId: params.hostId,
+        targetId: params.targetId,
+        customTitle: params.customTitle ?? null,
+        shell: params.shell ?? null,
+        cols: params.cols,
+        rows: params.rows,
+        cwd: params.cwd ?? null,
+        persistent: params.persistent ?? true,
+      }
+    );
+  },
+
+  attachRemoteTerminal(params: {
+    hostId: string;
+    targetId: string;
+    termId: string;
+    cols: number;
+    rows: number;
+    knownOffset?: number | null;
+  }): Promise<import("../types/remote").RemoteTerminalAttachedView> {
+    return invoke<import("../types/remote").RemoteTerminalAttachedView>(
+      "attach_remote_terminal",
+      {
+        hostId: params.hostId,
+        targetId: params.targetId,
+        termId: params.termId,
+        cols: params.cols,
+        rows: params.rows,
+        knownOffset: params.knownOffset ?? null,
+      }
+    );
+  },
+
+  detachRemoteTerminal(
+    hostId: string,
+    targetId: string,
+    termId: string
+  ): Promise<import("../types/remote").RemoteTerminalSummary[]> {
+    return invoke<import("../types/remote").RemoteTerminalSummary[]>(
+      "detach_remote_terminal",
+      { hostId, targetId, termId }
+    );
+  },
+
+  renameRemoteTerminal(
+    hostId: string,
+    targetId: string,
+    termId: string,
+    customTitle: string | null
+  ): Promise<import("../types/remote").RemoteTerminalSummary[]> {
+    return invoke<import("../types/remote").RemoteTerminalSummary[]>(
+      "rename_remote_terminal",
+      { hostId, targetId, termId, customTitle }
+    );
+  },
+
+  closeRemoteTerminal(
+    hostId: string,
+    targetId: string,
+    termId: string,
+    forceKill = true
+  ): Promise<import("../types/remote").RemoteTerminalSummary[]> {
+    return invoke<import("../types/remote").RemoteTerminalSummary[]>(
+      "close_remote_terminal",
+      { hostId, targetId, termId, forceKill }
+    );
+  },
+
+  writeRemoteTerminal(
+    hostId: string,
+    termNum: number,
+    payload: { dataBase64?: string; text?: string }
+  ): Promise<void> {
+    return invoke<void>("write_remote_terminal", {
+      hostId,
+      termNum,
+      dataBase64: payload.dataBase64 ?? null,
+      text: payload.text ?? null,
+    });
+  },
+
+  resizeRemoteTerminal(
+    hostId: string,
+    termNum: number,
+    cols: number,
+    rows: number,
+    pixelWidth = 0,
+    pixelHeight = 0
+  ): Promise<void> {
+    return invoke<void>("resize_remote_terminal", {
+      hostId,
+      termNum,
+      cols,
+      rows,
+      pixelWidth,
+      pixelHeight,
+    });
+  },
+
+  signalRemoteTerminal(
+    hostId: string,
+    termNum: number,
+    signal: "sigint" | "eof" | "sigquit" | "sigtstp" | "sigterm" | "sigkill"
+  ): Promise<void> {
+    return invoke<void>("signal_remote_terminal", { hostId, termNum, signal });
+  },
+
+  pollRemoteTerminalOutput(
+    hostId: string,
+    termNum: number
+  ): Promise<import("../types/remote").RemoteTerminalPollView> {
+    return invoke<import("../types/remote").RemoteTerminalPollView>(
+      "poll_remote_terminal_output",
+      { hostId, termNum }
+    );
+  },
+
+  execRemoteCommand(params: {
+    hostId: string;
+    targetId: string;
+    command: string;
+    shell?: string | null;
+    cwd?: string | null;
+    timeoutMs?: number | null;
+  }): Promise<import("../types/remote").ExecCommandOutcome> {
+    return invoke<import("../types/remote").ExecCommandOutcome>("exec_remote_command", {
+      hostId: params.hostId,
+      targetId: params.targetId,
+      command: params.command,
+      shell: params.shell ?? null,
+      cwd: params.cwd ?? null,
+      timeoutMs: params.timeoutMs ?? null,
+    });
+  },
+
+  getRemoteSystemTelemetry(
+    hostId: string,
+    targetId: string
+  ): Promise<import("../types/remote").RemoteSystemTelemetry> {
+    return invoke<import("../types/remote").RemoteSystemTelemetry>(
+      "get_remote_system_telemetry",
+      { hostId, targetId }
+    );
+  },
+
+  bridgeRemoteOauthCallback(
+    hostId: string,
+    targetId: string,
+    callbackUrl: string
+  ): Promise<string> {
+    return invoke<string>("bridge_remote_oauth_callback", {
+      hostId,
+      targetId,
+      callbackUrl,
+    });
+  },
+
+  pasteImageToRemoteTerminal(
+    hostId: string,
+    targetId: string,
+    imageBase64: string,
+    fileName?: string | null
+  ): Promise<string> {
+    return invoke<string>("paste_image_to_remote_terminal", {
+      hostId,
+      targetId,
+      imageBase64,
+      fileName: fileName ?? null,
+    });
+  },
+
+  setAgentTerminalAndMcpOptions(opts: {
+    allowRemoteTerminal?: boolean;
+    mcpAllowed?: boolean;
+    mcpAllowTerminalExec?: boolean;
+    mcpAllowFileRead?: boolean;
+    mcpAllowFileWrite?: boolean;
+    mcpAllowScreenCapture?: boolean;
+    mcpAllowGuiInput?: boolean;
+  }): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("set_agent_terminal_and_mcp_options", {
+      allowRemoteTerminal: opts.allowRemoteTerminal ?? null,
+      mcpAllowed: opts.mcpAllowed ?? null,
+      mcpAllowTerminalExec: opts.mcpAllowTerminalExec ?? null,
+      mcpAllowFileRead: opts.mcpAllowFileRead ?? null,
+      mcpAllowFileWrite: opts.mcpAllowFileWrite ?? null,
+      mcpAllowScreenCapture: opts.mcpAllowScreenCapture ?? null,
+      mcpAllowGuiInput: opts.mcpAllowGuiInput ?? null,
+    });
+  },
+
+  getMcpGatewayStatus(): Promise<import("../types/remote").RemoteMcpGatewayStatus> {
+    return invoke<import("../types/remote").RemoteMcpGatewayStatus>("get_mcp_gateway_status");
+  },
+
+  getMcpControlStates(): Promise<import("../types/remote").RemoteMcpControlState[]> {
+    return invoke<import("../types/remote").RemoteMcpControlState[]>("get_mcp_control_states");
+  },
+
+  setMcpAllowOperate(
+    allow: boolean
+  ): Promise<import("../types/remote").RemoteMcpGatewayStatus> {
+    return invoke<import("../types/remote").RemoteMcpGatewayStatus>("set_mcp_allow_operate", {
+      allow,
+    });
+  },
+
+  setMcpHumanPause(
+    hostId: string,
+    paused: boolean
+  ): Promise<import("../types/remote").RemoteMcpControlState> {
+    return invoke<import("../types/remote").RemoteMcpControlState>("set_mcp_human_pause", {
+      hostId,
+      paused,
+    });
+  },
+
   pollRemoteFrame(hostId: string, lastSeq: number): Promise<ArrayBuffer> {
     return invoke<ArrayBuffer>("poll_remote_frame", { hostId, lastSeq });
   },

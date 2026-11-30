@@ -324,13 +324,140 @@ async fn connect_v4_fallback_virtual_or_os(
     }
 }
 
-/// Connects a `TcpStream` with pre-SYN `4 MiB` window scaling across macOS, Windows, and Linux:
+const ECMP_RACE_WIDTH_WAN: usize = 8;
+const ECMP_RACE_WIDTH_LAN: usize = 4;
+const ECMP_FAST_PATH_TARGET: Duration = Duration::from_millis(15);
+const ECMP_RERACE_CEILING: Duration = Duration::from_millis(180);
+
+struct RacedSocketGuard<T, F: FnOnce(T)> {
+    inner: Option<T>,
+    on_discard: Option<F>,
+}
+
+impl<T, F: FnOnce(T)> RacedSocketGuard<T, F> {
+    fn new(val: T, on_discard: F) -> Self {
+        Self {
+            inner: Some(val),
+            on_discard: Some(on_discard),
+        }
+    }
+
+    fn take(mut self) -> T {
+        self.on_discard = None;
+        self.inner.take().expect("raced socket guard already taken")
+    }
+}
+
+impl<T, F: FnOnce(T)> Drop for RacedSocketGuard<T, F> {
+    fn drop(&mut self) {
+        if let (Some(val), Some(discard)) = (self.inner.take(), self.on_discard.take()) {
+            discard(val);
+        }
+    }
+}
+
+fn abort_losing_tcp_stream(stream: TcpStream) {
+    let sock_ref = socket2::SockRef::from(&stream);
+    let _ = sock_ref.set_linger(Some(Duration::ZERO));
+    drop(stream);
+}
+
+fn ecmp_race_width_for_ip(ip: &std::net::IpAddr) -> usize {
+    if ip.is_loopback() {
+        1
+    } else if is_private_lan_ip(ip) {
+        ECMP_RACE_WIDTH_LAN
+    } else {
+        // Public WAN IPv4/IPv6, Carrier CGNAT / Tailscale (`100.64.0.0/10`), SD-WAN overlays
+        ECMP_RACE_WIDTH_WAN
+    }
+}
+
+/// Native ECMP 5-Tuple Happy Eyeballs Racer (`docs/11` §4.3):
+/// 1. Concurrently launches `width` (`8` on WAN/Overlay, `4` on LAN) independent TCP handshakes so
+///    each socket receives a distinct OS ephemeral source port (`src_port`), hashing across ECMP
+///    backbone/SD-WAN paths simultaneously (`(1 - p_fast)^8` miss rate).
+/// 2. Immediately selects the first socket completing `SYN -> SYN-ACK` and aborts all losing sockets
+///    via `SO_LINGER(0)` (`RST`, zero `TIME_WAIT` accumulation, zero application bytes sent).
+/// 3. If Round-1's winning `SYN-ACK` RTT exceeds `fast_target` (`15ms`) while `< 180ms` (indicating
+///    JIT jitter or unlucky 8/8 slow-path collision), holds `winner_1` as a zero-risk fallback and
+///    runs one bounded Round-2 race (`<= min(rtt_1 - 3ms, 75ms)`) to lock onto a `< 15ms` fast path.
+async fn ecmp_race_with_dialer<T, D, Fut, F>(
+    width: usize,
+    fast_target: Duration,
+    dial: D,
+    discard_loser: F,
+) -> io::Result<(T, Duration)>
+where
+    T: Send + 'static,
+    D: Fn(usize) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = io::Result<T>> + Send + 'static,
+    F: Fn(T) + Clone + Send + Sync + 'static,
+{
+    if width <= 1 {
+        let t0 = Instant::now();
+        let s = dial(0).await?;
+        return Ok((s, t0.elapsed()));
+    }
+
+    let run_round = |round_offset: usize| {
+        let dial_fn = dial.clone();
+        let discard_fn = discard_loser.clone();
+        async move {
+            let mut set: tokio::task::JoinSet<io::Result<(RacedSocketGuard<T, F>, Duration)>> =
+                tokio::task::JoinSet::new();
+            for i in 0..width {
+                let d = dial_fn.clone();
+                let disc = discard_fn.clone();
+                let slot = round_offset + i;
+                set.spawn(async move {
+                    let t0 = Instant::now();
+                    let s = d(slot).await?;
+                    let rtt = t0.elapsed();
+                    Ok((RacedSocketGuard::new(s, disc), rtt))
+                });
+            }
+            let mut last_err: Option<io::Error> = None;
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok((winner_guard, rtt))) => {
+                        set.abort_all();
+                        return Ok((winner_guard, rtt));
+                    }
+                    Ok(Err(e)) => last_err = Some(e),
+                    Err(_) => {}
+                }
+            }
+            Err(last_err.unwrap_or_else(|| {
+                io::Error::new(io::ErrorKind::ConnectionRefused, "ECMP TCP race failed")
+            }))
+        }
+    };
+
+    let (winner1_guard, rtt1) = run_round(0).await?;
+    if rtt1 <= fast_target || rtt1 >= ECMP_RERACE_CEILING {
+        return Ok((winner1_guard.take(), rtt1));
+    }
+
+    let rerace_budget = rtt1
+        .saturating_sub(Duration::from_millis(3))
+        .clamp(fast_target, Duration::from_millis(75));
+    match tokio::time::timeout(rerace_budget, run_round(width)).await {
+        Ok(Ok((winner2_guard, rtt2))) if rtt2 < rtt1 => {
+            drop(winner1_guard);
+            Ok((winner2_guard.take(), rtt2))
+        }
+        _ => Ok((winner1_guard.take(), rtt1)),
+    }
+}
+
+/// Connects a single candidate `TcpStream` with pre-SYN `4 MiB` window scaling across macOS, Windows, and Linux:
 /// 1. When `sock_addr` matches a local **physical** NIC (`IP_BOUND_IF` / `IP_UNICAST_IF`), dials the
 ///    hardware wire immediately at `t = 0ms` (`<1.5ms` LAN bypass past Clash/Surge/Wintun/tun0);
 /// 2. **Automatic Virtual-NIC Fallback**: if the physical NIC fails or does not complete within
 ///    `120ms` (e.g. VLAN isolation or peer reachable only over Tailscale/ZeroTier/WireGuard/VPN),
 ///    concurrently races the virtual NIC / OS routing table so whichever NIC achieves P2P wins!
-async fn connect_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
+async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
     let tcp = match sock_addr.ip() {
         std::net::IpAddr::V4(v4) => {
             if let Some(phys_bind) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
@@ -385,6 +512,18 @@ async fn connect_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> 
     };
     configure_low_latency_tcp(&tcp);
     Ok(tcp)
+}
+
+async fn connect_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
+    let width = ecmp_race_width_for_ip(&sock_addr.ip());
+    let (stream, _) = ecmp_race_with_dialer(
+        width,
+        ECMP_FAST_PATH_TARGET,
+        move |_| connect_single_tuned_tcp_addr(sock_addr),
+        abort_losing_tcp_stream,
+    )
+    .await?;
+    Ok(stream)
 }
 
 /// Fast 8-byte word XOR for RFC 6455 WebSocket payload masking/unmasking (~8x faster on video frames).
@@ -922,5 +1061,87 @@ mod tests {
             xor_mask_in_place(&mut got, mask);
             assert_eq!(got, orig, "inverse mismatch at len {len}");
         }
+    }
+
+    #[tokio::test]
+    async fn ecmp_five_tuple_happy_eyeballs_selects_fast_path_reraces_slow_round_and_discards_losers() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Round 1 mixed ECMP buckets (5 slow 55ms buckets + 3 fast 4ms buckets):
+        //    Must pick a 4ms fast-path bucket immediately on Round 1 without needing Round 2!
+        let discarded = Arc::new(AtomicUsize::new(0));
+        let dialed = Arc::new(AtomicUsize::new(0));
+        let d_cnt = Arc::clone(&dialed);
+        let disc_cnt = Arc::clone(&discarded);
+        let (winner_slot, rtt) = ecmp_race_with_dialer(
+            8,
+            Duration::from_millis(15),
+            move |slot| {
+                d_cnt.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let delay_ms = if slot == 5 || slot == 2 || slot == 7 {
+                        4
+                    } else {
+                        55
+                    };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    Ok(slot)
+                }
+            },
+            move |_loser| {
+                disc_cnt.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(winner_slot, 2 | 5 | 7), "must pick fast 4ms ECMP path, got {winner_slot}");
+        assert!(rtt < Duration::from_millis(25));
+        assert_eq!(dialed.load(Ordering::SeqCst), 8, "Round 1 alone should suffice when <= 15ms");
+
+        // 2. Unlucky Round 1 (all 8 sockets hit 45ms > 15ms) while Round 2 slot 11 hits 4ms:
+        //    Must automatically trigger Round 2, promote slot 11, AND discard Round 1's winner!
+        let discarded2 = Arc::new(AtomicUsize::new(0));
+        let dialed2 = Arc::new(AtomicUsize::new(0));
+        let d2 = Arc::clone(&dialed2);
+        let disc2 = Arc::clone(&discarded2);
+        let (winner2, rtt2) = ecmp_race_with_dialer(
+            8,
+            Duration::from_millis(15),
+            move |slot| {
+                d2.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    let delay_ms = if slot == 11 { 4 } else { 45 };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    Ok(slot)
+                }
+            },
+            move |_loser| {
+                disc2.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(winner2, 11, "Round 2 re-race must lock onto 4ms fast path!");
+        assert!(rtt2 < Duration::from_millis(20));
+        assert_eq!(dialed2.load(Ordering::SeqCst), 16, "must run Round 1 (8) + Round 2 (8)");
+        assert!(
+            discarded2.load(Ordering::SeqCst) >= 1,
+            "Round 1 slow winner must be cleanly discarded via abort callback"
+        );
+
+        // 3. True 60ms physical link (no <15ms path exists in Round 2 either):
+        //    Must safely retain and return Round 1's already-connected winner without failing!
+        let (winner3, _rtt3) = ecmp_race_with_dialer(
+            8,
+            Duration::from_millis(15),
+            move |slot| async move {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(slot)
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(winner3 < 8, "must fall back to Round 1 winner when Round 2 is not faster");
     }
 }
