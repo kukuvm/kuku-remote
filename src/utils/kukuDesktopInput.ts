@@ -32,8 +32,22 @@ export function clampViewport(
   wrapHeight = 0
 ): ViewportTransform {
   const zoom = Math.min(5, Math.max(1, v.zoom));
-  const zoomBoundX = (zoom - 1) / (2 * zoom);
-  const zoomBoundY = (zoom - 1) / (2 * zoom);
+  // Reserve extra edge clearance (~44px X, ~68px Y) whenever zoomed > 1.01x so the top menu bar (ny=0)
+  // and bottom taskbar/dock (ny=1) can always pan clear of floating HUD pills and bottom controls.
+  const hudAllowanceX =
+    zoom > 1.01
+      ? boxWidth > 0
+        ? Math.min(0.16, 44 / (boxWidth * zoom))
+        : 0.06
+      : 0;
+  const hudAllowanceY =
+    zoom > 1.01
+      ? boxHeight > 0
+        ? Math.min(0.22, 68 / (boxHeight * zoom))
+        : 0.1
+      : 0;
+  const zoomBoundX = (zoom - 1) / (2 * zoom) + hudAllowanceX;
+  const zoomBoundY = (zoom - 1) / (2 * zoom) + hudAllowanceY;
   const containerBoundX =
     boxWidth > 0 && wrapWidth > boxWidth
       ? Math.max(0, (wrapWidth - boxWidth * 0.35) / (2 * boxWidth * zoom))
@@ -156,33 +170,40 @@ export function autoPanForCursor(
   wrapWidth = 0,
   wrapHeight = 0
 ): ViewportTransform {
-  if (vp.zoom <= 1.01) return vp;
-  const halfVisX =
+  if (vp.zoom <= 1.005 && Math.abs(vp.panX) < 0.008 && Math.abs(vp.panY) < 0.008) {
+    return vp;
+  }
+  // Unclamped visible half-span of `wrap` in normalized [0..1] remote desktop coordinates.
+  // Never clamp to 0.5 before checking bounds: in portrait mode (`wrapHeight > boxHeight * zoom`),
+  // clamping to 0.5 previously disabled ALL vertical follow even when `panY` or keyboard/HUD offsets
+  // placed top/bottom edges of the canvas outside the visible viewport!
+  const rawHalfVisX =
     boxWidth > 0 && wrapWidth > 0
-      ? Math.min(0.5, wrapWidth / (2 * boxWidth * vp.zoom))
+      ? wrapWidth / (2 * boxWidth * vp.zoom)
       : 0.5 / vp.zoom;
-  const halfVisY =
+  const rawHalfVisY =
     boxHeight > 0 && wrapHeight > 0
-      ? Math.min(0.5, wrapHeight / (2 * boxHeight * vp.zoom))
+      ? wrapHeight / (2 * boxHeight * vp.zoom)
       : 0.5 / vp.zoom;
+
+  const safeHalfX = Math.max(0.035, rawHalfVisX * 0.84);
+  const safeHalfY = Math.max(0.035, rawHalfVisY * 0.80);
 
   const viewCenterX = 0.5 - vp.panX;
   const viewCenterY = 0.5 - vp.panY;
   let nextCenterX = viewCenterX;
   let nextCenterY = viewCenterY;
 
-  if (halfVisX < 0.495) {
-    const marginX = halfVisX * 0.18;
-    const minX = viewCenterX - halfVisX + marginX;
-    const maxX = viewCenterX + halfVisX - marginX;
+  if (safeHalfX < 0.5 || Math.abs(vp.panX) > 0.005) {
+    const minX = viewCenterX - safeHalfX;
+    const maxX = viewCenterX + safeHalfX;
     if (cursorNx < minX) nextCenterX -= minX - cursorNx;
     else if (cursorNx > maxX) nextCenterX += cursorNx - maxX;
   }
 
-  if (halfVisY < 0.495) {
-    const marginY = halfVisY * 0.18;
-    const minY = viewCenterY - halfVisY + marginY;
-    const maxY = viewCenterY + halfVisY - marginY;
+  if (safeHalfY < 0.5 || Math.abs(vp.panY) > 0.005) {
+    const minY = viewCenterY - safeHalfY;
+    const maxY = viewCenterY + safeHalfY;
     if (cursorNy < minY) nextCenterY -= minY - cursorNy;
     else if (cursorNy > maxY) nextCenterY += cursorNy - maxY;
   }

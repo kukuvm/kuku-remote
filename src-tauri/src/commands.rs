@@ -16,8 +16,8 @@ use kuku_remote::{
     RemoteShortcutRequest, StandbySelfHostedConfig, base64_encode, build_ios_webclip_html,
     clear_cloud_session, clear_standby_self_hosted, connect_self_hosted_room,
     create_native_remote_shortcut, list_private_node_peers, load_self_hosted_relays,
-    load_standby_self_hosted, probe_private_node_connection, save_cloud_session,
-    save_self_hosted_relays, save_standby_self_hosted, scan_lan_peers,
+    load_standby_self_hosted, probe_direct_p2p_only, probe_private_node_connection,
+    save_cloud_session, save_self_hosted_relays, save_standby_self_hosted, scan_lan_peers,
     smart_connect_mesh_node as core_smart_connect, spawn_cloud_mesh_agent,
 };
 use tauri::{AppHandle, Emitter, State};
@@ -1964,6 +1964,298 @@ pub async fn reconnect_host_via_relay(
     Err("系统优先使用 P2P 直连通道，不支持手动强制切换至官方中继".into())
 }
 
+fn is_private_lan_endpoint_str(addr: &str) -> bool {
+    let trimmed = addr.trim();
+    if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+        return false;
+    }
+    let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() else {
+        return false;
+    };
+    match sa.ip() {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || (kuku_remote::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
+                    && !kuku_remote::discovery::is_cgnat_or_sdwan_ipv4(v4))
+        }
+        std::net::IpAddr::V6(v6) => v6.is_loopback(),
+    }
+}
+
+fn compute_local_nic_hash_cached() -> u64 {
+    use std::hash::{Hash, Hasher};
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, u64)>> =
+        std::sync::OnceLock::new();
+    let cell = CACHE.get_or_init(|| {
+        std::sync::Mutex::new((
+            std::time::Instant::now() - std::time::Duration::from_secs(10),
+            0,
+        ))
+    });
+    if let Ok(g) = cell.lock() {
+        if g.0.elapsed() < std::time::Duration::from_millis(1500) && g.1 != 0 {
+            return g.1;
+        }
+    }
+    let mut ips = kuku_remote::detect_local_lan_ips(0);
+    ips.sort();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ips.hash(&mut h);
+    let val = h.finish().max(1);
+    if let Ok(mut g) = cell.lock() {
+        *g = (std::time::Instant::now(), val);
+    }
+    val
+}
+
+/// Silently attempts to promote an active Relay session (or WAN session after joining Wi-Fi LAN)
+/// onto a zero-relay Direct P2P / LAN + `KRP-UDP` connection without interrupting the live stream!
+/// Pre-warms the stream subscription & first IDR keyframe before swapping `state.clients` and
+/// closing the paid/shared Relay WebSocket (`0ms` black screen, `0 B/s` residual relay traffic).
+#[tauri::command]
+pub async fn try_silent_upgrade_connection(
+    host_id: String,
+    security_pin: Option<String>,
+    force_safe_relay: Option<bool>,
+    nic_changed: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Option<ConnectedHostView>, String> {
+    if force_safe_relay.unwrap_or(false) {
+        return Ok(None);
+    }
+    let clean_hid = host_id.trim();
+    if clean_hid.is_empty() || clean_hid == state.device_id {
+        return Ok(None);
+    }
+    let upgrade_lock = state.connect_lock_for(&format!("silent_upgrade:{clean_hid}"));
+    let Ok(_guard) = upgrade_lock.try_lock() else {
+        return Ok(None);
+    };
+
+    let existing = {
+        let Ok(map) = state.clients.lock() else {
+            return Ok(None);
+        };
+        map.get(clean_hid).cloned()
+    };
+    let Some(existing) = existing else {
+        return Ok(None);
+    };
+    if !existing.is_connected() {
+        return Ok(None);
+    }
+
+    let pin_opt = security_pin
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            state
+                .bookmarks
+                .read()
+                .ok()
+                .and_then(|bms| {
+                    bms.iter()
+                        .find(|b| b.host_id == clean_hid)
+                        .and_then(|b| b.security_pin.clone())
+                })
+        });
+
+    let (url_opt, token_opt, self_uid_opt) = state
+        .account
+        .read()
+        .map(|a| {
+            (
+                a.cloud_url.clone(),
+                a.access_token.clone(),
+                a.lease.as_ref().map(|l| l.user_id.clone()),
+            )
+        })
+        .unwrap_or((None, None, None));
+    let standby_sh = state
+        .standby_sh_config
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(|| load_standby_self_hosted(&state.data_dir));
+    let effective_uid = self_uid_opt.or_else(|| {
+        standby_sh
+            .as_ref()
+            .filter(|_| url_opt.is_none())
+            .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
+    });
+    let local_client_name = crate::resolve_local_device_name(&state.data_dir);
+
+    // Case A: Already on DirectP2p
+    if existing.transport_kind == TransportPathKind::DirectP2p {
+        let on_private_lan = is_private_lan_endpoint_str(&existing.addr);
+        if on_private_lan {
+            if !existing.is_udp_active() || nic_changed.unwrap_or(false) {
+                let _ = existing.rebind_udp_fast_path();
+            }
+            return Ok(None);
+        }
+        // On WAN DirectP2p: if local NICs just changed (e.g. phone switched from 5G IPv6 to home Wi-Fi),
+        // silently check if the host is reachable directly on local physical LAN!
+        if nic_changed.unwrap_or(false) {
+            kuku_remote::invalidate_udp_preflight_cache();
+            if let Some(lan_addr) =
+                kuku_remote::discovery::probe_lan_peer_instant(clean_hid, &[], 180).await
+            {
+                if let Ok(Ok(lan_client)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(650),
+                    KrpRemoteClient::connect_with_account(
+                        &lan_addr,
+                        &local_client_name,
+                        current_os_label(),
+                        pin_opt,
+                        token_opt.clone(),
+                        effective_uid.clone(),
+                    ),
+                )
+                .await
+                {
+                    if lan_client.host_id == clean_hid {
+                        lan_client.clone_stream_state_from(&existing).await;
+                        let view = ConnectedHostView {
+                            host_id: lan_client.host_id.clone(),
+                            host_name: lan_client.host_name.clone(),
+                            host_platform: lan_client.host_platform.clone(),
+                            addr: lan_client.addr.clone(),
+                            connected: lan_client.is_connected(),
+                            transport_kind: TransportPathKind::DirectP2p,
+                            rtt_ms: lan_client.handshake_rtt_ms,
+                            policy: lan_client.cached_policy(),
+                            targets: lan_client.cached_targets(),
+                        };
+                        let mut swapped = false;
+                        if let Ok(mut map) = state.clients.lock() {
+                            if map
+                                .get(clean_hid)
+                                .is_some_and(|cur| Arc::ptr_eq(cur, &existing) && cur.is_connected())
+                            {
+                                map.insert(clean_hid.to_owned(), Arc::clone(&lan_client));
+                                swapped = true;
+                            }
+                        }
+                        if swapped {
+                            existing.disconnect();
+                            return Ok(Some(view));
+                        } else {
+                            lan_client.disconnect();
+                        }
+                    } else {
+                        lan_client.disconnect();
+                    }
+                }
+            }
+        }
+        if !existing.is_udp_active() || nic_changed.unwrap_or(false) {
+            let _ = existing.rebind_udp_fast_path();
+        }
+        return Ok(None);
+    }
+
+    // Case B: Currently on Official Cloud Relay or Self-Hosted Relay -> silently probe LAN + WAN P2P!
+    kuku_remote::invalidate_udp_preflight_cache();
+    let cloud_client = url_opt.as_deref().map(CloudClient::new);
+
+    let mut fresh_node_opt: Option<MeshNodeSummary> = None;
+    if let (Some(cc), Some(tok)) = (
+        cloud_client.as_ref(),
+        token_opt.as_deref().filter(|s| !s.trim().is_empty()),
+    ) {
+        if let Ok(Ok(nodes)) =
+            tokio::time::timeout(std::time::Duration::from_millis(1800), cc.list_nodes(tok)).await
+        {
+            fresh_node_opt = nodes.into_iter().find(|n| n.device_id == clean_hid);
+        }
+    }
+    if fresh_node_opt.is_none() {
+        if let Some(ref sh) = standby_sh {
+            if let Ok(Ok(peers)) = tokio::time::timeout(
+                std::time::Duration::from_millis(1500),
+                list_private_node_peers(&sh.ws_url, sh.access_token.as_deref()),
+            )
+            .await
+            {
+                fresh_node_opt = peers.into_iter().find(|n| n.device_id == clean_hid);
+            }
+        }
+    }
+
+    let probe_node = fresh_node_opt.unwrap_or_else(|| MeshNodeSummary {
+        device_id: clean_hid.to_owned(),
+        user_id: effective_uid.clone().unwrap_or_default(),
+        display_name: existing.host_name.clone(),
+        os_platform: existing.host_platform.clone(),
+        node_kind: RemoteNodeKind::WindowsDesktop,
+        apk_flavor: None,
+        online: true,
+        krp_port: kuku_proto::DEFAULT_KRP_PORT,
+        lan_addrs: Vec::new(),
+        wan_addrs: Vec::new(),
+        requires_pin: pin_opt.is_some(),
+        targets: existing.cached_targets(),
+        last_seen_ms: 0,
+    });
+
+    let Ok(direct_client) = probe_direct_p2p_only(
+        cloud_client.as_ref(),
+        token_opt.as_deref(),
+        effective_uid.as_deref(),
+        &state.device_id,
+        &local_client_name,
+        current_os_label(),
+        &probe_node,
+        pin_opt,
+    )
+    .await
+    else {
+        // Direct path not yet reachable; if Relay UDP isn't active yet, nudge Relay KRP-UDP too
+        if !existing.is_udp_active() || nic_changed.unwrap_or(false) {
+            let _ = existing.rebind_udp_fast_path();
+        }
+        return Ok(None);
+    };
+
+    if direct_client.host_id != clean_hid {
+        direct_client.disconnect();
+        return Ok(None);
+    }
+
+    // Pre-subscribe stream & warm first IDR keyframe BEFORE cutting over so the viewer experiences 0ms drop!
+    direct_client.clone_stream_state_from(&existing).await;
+
+    let view = ConnectedHostView {
+        host_id: direct_client.host_id.clone(),
+        host_name: direct_client.host_name.clone(),
+        host_platform: direct_client.host_platform.clone(),
+        addr: direct_client.addr.clone(),
+        connected: direct_client.is_connected(),
+        transport_kind: TransportPathKind::DirectP2p,
+        rtt_ms: direct_client.handshake_rtt_ms,
+        policy: direct_client.cached_policy(),
+        targets: direct_client.cached_targets(),
+    };
+
+    let mut swapped = false;
+    if let Ok(mut map) = state.clients.lock() {
+        if map
+            .get(clean_hid)
+            .is_some_and(|cur| Arc::ptr_eq(cur, &existing) && cur.is_connected())
+        {
+            map.insert(clean_hid.to_owned(), Arc::clone(&direct_client));
+            swapped = true;
+        }
+    }
+    if swapped {
+        existing.disconnect();
+        Ok(Some(view))
+    } else {
+        direct_client.disconnect();
+        Ok(None)
+    }
+}
+
 #[tauri::command]
 pub fn request_remote_keyframe(
     host_id: String,
@@ -2147,6 +2439,9 @@ pub struct RemoteSessionLiveMeta {
     pub clipboard_text: Option<String>,
     pub live_rtt_ms: u32,
     pub udp_active: bool,
+    pub transport_kind: TransportPathKind,
+    pub addr: String,
+    pub local_nic_hash: u64,
     pub capture_ms: f32,
     pub encode_ms: f32,
     pub pacer_ms: f32,
@@ -2181,6 +2476,9 @@ pub fn poll_remote_live_meta(
         clipboard_text: clip.map(|(_, t)| t),
         live_rtt_ms: client.live_rtt_ms(),
         udp_active: client.is_udp_active(),
+        transport_kind: client.transport_kind,
+        addr: client.addr.clone(),
+        local_nic_hash: compute_local_nic_hash_cached(),
         capture_ms: telem.capture_ms,
         encode_ms: telem.encode_ms,
         pacer_ms: telem.pacer_ms,

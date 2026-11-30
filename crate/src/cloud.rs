@@ -2385,6 +2385,37 @@ async fn probe_official_relay_rtts_fast(
 ///    WAN punch-hole candidates -> `TransportPathKind::DirectP2p` (`0 B` relay).
 /// 2. After a brief 160ms P2P head-start (or immediately if direct dials fail fast), races Relay
 ///    (Self-Hosted `kuku-relay` or nearest Official Relay) concurrently with any remaining P2P probes.
+/// Silently probes ONLY Direct P2P paths (same-subnet physical-NIC LAN, UDP LAN beacon, Global IPv6,
+/// CGNAT/SD-WAN, and STUN/TCP WAN hole-punching) WITHOUT touching any Relay servers.
+/// Used to silently upgrade live Relay sessions to zero-cost Direct P2P / LAN whenever a direct route opens!
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_direct_p2p_only(
+    cloud: Option<&CloudClient>,
+    access_token: Option<&str>,
+    self_user_id: Option<&str>,
+    self_device_id: &str,
+    self_device_name: &str,
+    self_os: &str,
+    node: &MeshNodeSummary,
+    security_pin: Option<String>,
+) -> Result<Arc<crate::client::KrpRemoteClient>, String> {
+    smart_connect_mesh_node_internal(
+        cloud,
+        access_token,
+        self_user_id,
+        self_device_id,
+        self_device_name,
+        self_os,
+        node,
+        security_pin,
+        None,
+        None,
+        true,
+    )
+    .await
+    .map(|(client, _)| client)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn smart_connect_mesh_node(
     cloud: Option<&CloudClient>,
@@ -2397,6 +2428,36 @@ pub async fn smart_connect_mesh_node(
     security_pin: Option<String>,
     preferred_self_hosted: Option<&SelfHostedRelayNode>,
     preferred_official_node_id: Option<&str>,
+) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
+    smart_connect_mesh_node_internal(
+        cloud,
+        access_token,
+        self_user_id,
+        self_device_id,
+        self_device_name,
+        self_os,
+        node,
+        security_pin,
+        preferred_self_hosted,
+        preferred_official_node_id,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn smart_connect_mesh_node_internal(
+    cloud: Option<&CloudClient>,
+    access_token: Option<&str>,
+    self_user_id: Option<&str>,
+    self_device_id: &str,
+    self_device_name: &str,
+    self_os: &str,
+    node: &MeshNodeSummary,
+    security_pin: Option<String>,
+    preferred_self_hosted: Option<&SelfHostedRelayNode>,
+    preferred_official_node_id: Option<&str>,
+    direct_only: bool,
 ) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
     if !self_device_id.trim().is_empty() && self_device_id.trim() == node.device_id.trim() {
         return Err("self_connection_forbidden: 不能远程连接本机自身".into());
@@ -2413,7 +2474,7 @@ pub async fn smart_connect_mesh_node(
     let net_prof = crate::net_profile::active_network_profile();
     let has_cloud_token = cloud.is_some()
         && access_token.is_some_and(|s| !s.trim().is_empty());
-    let has_relay = preferred_self_hosted.is_some() || has_cloud_token;
+    let has_relay = !direct_only && (preferred_self_hosted.is_some() || has_cloud_token);
     // Strict Direct-P2P First Policy: Official Relay bandwidth is metered/paid infrastructure,
     // so we NEVER bypass P2P probing for Official Relay when any LAN/Virtual-NIC/WAN direct path exists!
     let _ = preferred_official_node_id;
@@ -2757,7 +2818,12 @@ pub async fn smart_connect_mesh_node(
     } else {
         Duration::from_millis(net_prof.wan_ipv4_head_start_ms as u64)
     };
-    let relay_tiebreak = Duration::from_millis(net_prof.relay_p2p_tiebreak_ms as u64);
+    let relay_tiebreak_ms = if udp_punch_ok && has_cloud_token {
+        (net_prof.relay_p2p_tiebreak_ms as u64).max(260)
+    } else {
+        net_prof.relay_p2p_tiebreak_ms as u64
+    };
+    let relay_tiebreak = Duration::from_millis(relay_tiebreak_ms);
 
     tokio::pin!(direct_p2p_fut);
     if !head_start.is_zero() {

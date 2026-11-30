@@ -83,30 +83,44 @@ export class CrispFrameRenderer {
       return;
     }
 
+    // Precompute neighbor UVs in the vertex shader to eliminate dependent texture read stalls on mobile TBDR GPUs!
     const vsSrc = `
       attribute vec2 aPos;
+      uniform vec2 uTexelSize;
       varying vec2 vUv;
+      varying vec2 vUvN;
+      varying vec2 vUvS;
+      varying vec2 vUvW;
+      varying vec2 vUvE;
       void main() {
-        vUv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+        vec2 uv = vec2(aPos.x * 0.5 + 0.5, 0.5 - aPos.y * 0.5);
+        vUv = uv;
+        vUvN = uv + vec2(0.0, -uTexelSize.y);
+        vUvS = uv + vec2(0.0,  uTexelSize.y);
+        vUvW = uv + vec2(-uTexelSize.x, 0.0);
+        vUvE = uv + vec2( uTexelSize.x, 0.0);
         gl_Position = vec4(aPos, 0.0, 1.0);
       }
     `;
     const fsSrc = `
       precision mediump float;
       uniform sampler2D uTex;
-      uniform vec2 uTexelSize;
       uniform float uSharpen;
       varying vec2 vUv;
+      varying vec2 vUvN;
+      varying vec2 vUvS;
+      varying vec2 vUvW;
+      varying vec2 vUvE;
       void main() {
         vec3 c = texture2D(uTex, vUv).rgb;
         if (uSharpen <= 0.001) {
           gl_FragColor = vec4(c, 1.0);
           return;
         }
-        vec3 n = texture2D(uTex, vUv + vec2(0.0, -uTexelSize.y)).rgb;
-        vec3 s = texture2D(uTex, vUv + vec2(0.0,  uTexelSize.y)).rgb;
-        vec3 w = texture2D(uTex, vUv + vec2(-uTexelSize.x, 0.0)).rgb;
-        vec3 e = texture2D(uTex, vUv + vec2( uTexelSize.x, 0.0)).rgb;
+        vec3 n = texture2D(uTex, vUvN).rgb;
+        vec3 s = texture2D(uTex, vUvS).rgb;
+        vec3 w = texture2D(uTex, vUvW).rgb;
+        vec3 e = texture2D(uTex, vUvE).rgb;
 
         vec3 blur = (n + s + w + e) * 0.25;
         vec3 high = c - blur;
@@ -351,7 +365,8 @@ export class CrispFrameRenderer {
       gl.viewport(vx, vy, Math.max(1, vw), Math.max(1, vh));
       gl.useProgram(this.program);
       gl.uniform2f(this.uTexelSizeLoc, 1 / w, 1 / h);
-      gl.uniform1f(this.uSharpenLoc, sharpen ? 0.45 : 0.0);
+      const isNativeOneToOne = Math.abs(vw - w) <= 4 && Math.abs(vh - h) <= 4;
+      gl.uniform1f(this.uSharpenLoc, sharpen && !isNativeOneToOne ? 0.45 : 0.0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       return;
     }

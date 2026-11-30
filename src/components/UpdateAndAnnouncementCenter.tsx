@@ -31,15 +31,43 @@ export function markAnnouncementIdsRead(ids: string[]) {
   window.dispatchEvent(new CustomEvent(READ_SYNC_EVENT));
 }
 
-export function useOfficialAnnouncementsState() {
-  const [items, setItems] = useState<ClientAnnouncementItem[]>([]);
+let sharedAnnouncementsCache: ClientAnnouncementItem[] | null = null;
+let sharedAnnouncementsFetchedAt = 0;
+let sharedAnnouncementsInflight: Promise<ClientAnnouncementItem[]> | null = null;
+const ANNOUNCEMENTS_SYNC_EVENT = "kuku-official-announcements-data";
+
+async function fetchAnnouncementsShared(force = false): Promise<ClientAnnouncementItem[]> {
+  const now = Date.now();
+  if (!force && sharedAnnouncementsCache && now - sharedAnnouncementsFetchedAt < 30_000) {
+    return sharedAnnouncementsCache;
+  }
+  if (!sharedAnnouncementsInflight) {
+    sharedAnnouncementsInflight = remoteApi
+      .fetchOfficialAnnouncements()
+      .then((list) => {
+        sharedAnnouncementsCache = list;
+        sharedAnnouncementsFetchedAt = Date.now();
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new CustomEvent(ANNOUNCEMENTS_SYNC_EVENT));
+        }
+        return list;
+      })
+      .finally(() => {
+        sharedAnnouncementsInflight = null;
+      });
+  }
+  return sharedAnnouncementsInflight;
+}
+
+export function useOfficialAnnouncementsState(enabled = true) {
+  const [items, setItems] = useState<ClientAnnouncementItem[]>(() => sharedAnnouncementsCache ?? []);
   const [readIds, setReadIds] = useState<Set<string>>(() => loadReadAnnouncementIds());
   const [loading, setLoading] = useState(false);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (force = true) => {
     setLoading(true);
     try {
-      const list = await remoteApi.fetchOfficialAnnouncements();
+      const list = await fetchAnnouncementsShared(force);
       setItems(list);
     } catch {
       // ignore offline
@@ -49,15 +77,21 @@ export function useOfficialAnnouncementsState() {
   }, []);
 
   useEffect(() => {
-    void refresh();
+    if (!enabled) return;
+    void refresh(false);
     const onSync = () => setReadIds(loadReadAnnouncementIds());
+    const onDataSync = () => {
+      if (sharedAnnouncementsCache) setItems(sharedAnnouncementsCache);
+    };
     window.addEventListener(READ_SYNC_EVENT, onSync);
+    window.addEventListener(ANNOUNCEMENTS_SYNC_EVENT, onDataSync);
     window.addEventListener("storage", onSync);
     return () => {
       window.removeEventListener(READ_SYNC_EVENT, onSync);
+      window.removeEventListener(ANNOUNCEMENTS_SYNC_EVENT, onDataSync);
       window.removeEventListener("storage", onSync);
     };
-  }, [refresh]);
+  }, [enabled, refresh]);
 
   const unreadCount = items.filter((a) => !readIds.has(a.id)).length;
 

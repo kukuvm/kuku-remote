@@ -281,7 +281,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
         if (key.repeatable) {
           repeatTimerRef.current = window.setTimeout(() => {
             repeatIntervalRef.current = window.setInterval(() => {
-              onTapHidKey(key.usage, stickyModifiers);
+              // One-shot sticky modifiers were already consumed on initial press (`triggerPcKey`),
+              // so repeats emit pure unmodified Backspace/Arrow/Tab strokes!
+              onTapHidKey(key.usage, 0);
             }, 65);
           }, 340);
         }
@@ -324,6 +326,8 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       <textarea
         ref={imeRef}
         aria-label="Direct IME Input"
+        inputMode="text"
+        enterKeyHint="send"
         autoCapitalize="none"
         autoCorrect="off"
         autoComplete="off"
@@ -335,6 +339,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
           top: "35%",
           width: 1,
           height: 1,
+          fontSize: 16,
           opacity: 0.01,
           padding: 0,
           border: "none",

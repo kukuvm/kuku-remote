@@ -627,7 +627,7 @@ select {
   }
   .kr-input {
     height: 42px;
-    font-size: 15px;
+    font-size: 16px;
     border-radius: 10px;
   }
   .kr-modal-backdrop {
@@ -710,6 +710,10 @@ select {
   position: relative;
   overflow: hidden;
   container-type: size;
+  touch-action: none;
+  overscroll-behavior: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .kr-stage-frame-box {
@@ -1846,6 +1850,7 @@ select {
   border-radius: 0 !important;
   border: none !important;
   box-shadow: none !important;
+  overflow: visible !important;
 }
 
 .kr-pro-stage-bar-wrap {

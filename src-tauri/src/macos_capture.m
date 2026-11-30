@@ -66,6 +66,7 @@ typedef struct {
     size_t _h264Head;
     size_t _h264Count;
     uint32_t _h264Seq;
+    uint32_t _highestTakenSeq;
 }
 - (void)clearH264RingLocked;
 - (void)pushVideoAnnexB:(uint8_t *)bytes len:(size_t)len width:(uint32_t)w height:(uint32_t)h isKey:(uint8_t)isKey isHevc:(uint8_t)isHevc;
@@ -351,7 +352,7 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
 - (void)pushVideoAnnexB:(uint8_t *)bytes len:(size_t)len width:(uint32_t)w height:(uint32_t)h isKey:(uint8_t)isKey isHevc:(uint8_t)isHevc {
     os_unfair_lock_lock(&_lock);
     if (isKey) {
-        // Fresh IDR supersedes stale GOPs so viewers never decode outdated frames
+        // Fresh IDR supersedes stale GOPs so all viewers jump cleanly to the newest keyframe
         _awaitingKeyframe = NO;
         [self clearH264RingLocked];
     } else if (_awaitingKeyframe) {
@@ -359,26 +360,34 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         os_unfair_lock_unlock(&_lock);
         free(bytes);
         return;
-    } else if (_h264Count >= 6) {
-        // Live catch-up cap: if >=6 unsent P-frames (>100ms) accumulate in the capture ring because
-        // cellular/WAN send rate briefly dipped below SCStream capture rate, stop appending stale
-        // P-frames and request an immediate live IDR keyframe so video NEVER trails behind input!
-        uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
-        if (_lastOverflowIdrNs == 0 || (nowNs - _lastOverflowIdrNs) >= 280000000ULL) {
-            _lastOverflowIdrNs = nowNs;
-            _forceKeyframe = YES;
-            _awaitingKeyframe = YES;
-            os_unfair_lock_unlock(&_lock);
-            free(bytes);
-            return;
+    } else {
+        uint32_t unreadLag = (_highestTakenSeq > 0 && (int32_t)(_h264Seq - _highestTakenSeq) >= 0)
+            ? (uint32_t)(_h264Seq - _highestTakenSeq)
+            : (uint32_t)_h264Count;
+        if (unreadLag >= 8) {
+            // Live catch-up cap: only when ALL active viewers fall >=8 frames (>130ms) behind live
+            // capture do we request an immediate fresh IDR so video never trails behind input!
+            uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (_lastOverflowIdrNs == 0 || (nowNs - _lastOverflowIdrNs) >= 320000000ULL) {
+                _lastOverflowIdrNs = nowNs;
+                _forceKeyframe = YES;
+                _awaitingKeyframe = YES;
+                os_unfair_lock_unlock(&_lock);
+                free(bytes);
+                return;
+            }
         }
         if (_h264Count >= KUKU_H264_RING_CAP) {
-            [self clearH264RingLocked];
-            _forceKeyframe = YES;
-            _awaitingKeyframe = YES;
-            os_unfair_lock_unlock(&_lock);
-            free(bytes);
-            return;
+            // Non-destructive circular eviction of only the single oldest slot so concurrent viewers
+            // never destroy each other's in-flight P-frames!
+            KukuH264Slot *oldest = &_h264Ring[_h264Head];
+            if (oldest->data) {
+                free(oldest->data);
+                oldest->data = NULL;
+                oldest->len = 0;
+            }
+            _h264Head = (_h264Head + 1) % KUKU_H264_RING_CAP;
+            _h264Count -= 1;
         }
     }
     _h264Seq += 1;
@@ -1193,25 +1202,6 @@ int kuku_macos_capture_take_video(
 ) {
     KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
     os_unfair_lock_lock(&cap->_lock);
-    if (after_seq > 0) {
-        // Evict already-transmitted frames (`seq <= after_seq`) from the front of the ring so
-        // `_h264Count` stays near 0..2 instead of wrapping every KUKU_H264_RING_CAP frames and
-        // triggering periodic IDR keyframe storms across a 12-second GOP!
-        while (cap->_h264Count > 0) {
-            KukuH264Slot *front = &cap->_h264Ring[cap->_h264Head];
-            if ((int32_t)(after_seq - front->seq) >= 0) {
-                if (front->data) {
-                    free(front->data);
-                    front->data = NULL;
-                    front->len = 0;
-                }
-                cap->_h264Head = (cap->_h264Head + 1) % KUKU_H264_RING_CAP;
-                cap->_h264Count -= 1;
-            } else {
-                break;
-            }
-        }
-    }
     if (cap->_h264Count == 0) {
         if (after_seq == 0) {
             cap->_forceKeyframe = YES;
@@ -1236,20 +1226,29 @@ int kuku_macos_capture_take_video(
             return 0;
         }
     } else {
+        // If `after_seq` fell completely behind the 96-slot circular ring, request a fresh IDR
+        KukuH264Slot *oldest = &cap->_h264Ring[cap->_h264Head];
+        bool gapDetected = ((int32_t)(oldest->seq - after_seq) > 1);
+
         // Fast catch-up: if a newer IDR keyframe exists after `after_seq`, jump straight to it
         for (size_t i = cap->_h264Count; i > 0; i--) {
             size_t idx = (cap->_h264Head + i - 1) % KUKU_H264_RING_CAP;
             KukuH264Slot *s = &cap->_h264Ring[idx];
-            if (s->seq > after_seq && s->isKey && s->data && s->len > 0) {
+            if ((int32_t)(s->seq - after_seq) > 0 && s->isKey && s->data && s->len > 0) {
                 chosen = s;
                 break;
             }
         }
         if (!chosen) {
+            if (gapDetected) {
+                cap->_forceKeyframe = YES;
+                os_unfair_lock_unlock(&cap->_lock);
+                return 0;
+            }
             for (size_t i = 0; i < cap->_h264Count; i++) {
                 size_t idx = (cap->_h264Head + i) % KUKU_H264_RING_CAP;
                 KukuH264Slot *s = &cap->_h264Ring[idx];
-                if (s->seq > after_seq && s->data && s->len > 0) {
+                if ((int32_t)(s->seq - after_seq) > 0 && s->data && s->len > 0) {
                     chosen = s;
                     break;
                 }
@@ -1260,6 +1259,9 @@ int kuku_macos_capture_take_video(
     if (!chosen) {
         os_unfair_lock_unlock(&cap->_lock);
         return 0;
+    }
+    if (cap->_highestTakenSeq == 0 || (int32_t)(chosen->seq - cap->_highestTakenSeq) > 0) {
+        cap->_highestTakenSeq = chosen->seq;
     }
 
     uint8_t *copy = (uint8_t *)malloc(chosen->len);

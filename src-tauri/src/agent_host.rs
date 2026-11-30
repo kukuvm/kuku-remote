@@ -2215,12 +2215,19 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             {
                 let _gate = self.desktop_capture_gate.lock().ok();
                 let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
-                let prev = self.desktop_last_capture_ms.load(Ordering::Relaxed);
+                let now_us = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_micros() as u64)
+                    .unwrap_or(now * 1000);
+                let prev_us = self.desktop_last_capture_ms.load(Ordering::Relaxed);
                 let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(15, 144);
-                let min_interval_ms = (1000 / fps as u64).max(5);
-                if cur_seq == 0 || now.saturating_sub(prev) >= min_interval_ms {
-                    self.desktop_last_capture_ms.store(now, Ordering::Relaxed);
+                // Microsecond-precision cadence (`6944 µs` at 144Hz instead of truncated integer ms)
+                // AND only advance `desktop_last_capture_ms` AFTER an actual frame is captured so a
+                // sub-millisecond poll before DWM VBlank (`DXGI_ERROR_WAIT_TIMEOUT`) never burns a cooldown!
+                let min_interval_us = (1_000_000u64 / u64::from(fps)).max(4_500);
+                if cur_seq == 0 || now_us.saturating_sub(prev_us) >= min_interval_us {
                     if let Some((w, h, seq, rgba)) = desktop_host::capture_monitor_rgba_now(&mon) {
+                        self.desktop_last_capture_ms.store(now_us, Ordering::Relaxed);
                         // Store crisp native resolution in `latest_frame`; stream downscaling is
                         // unified in the shared encoder so multi-controller QoS never ping-pongs dimensions!
                         let frame = (w, h, seq, 0u16, Arc::new(rgba));

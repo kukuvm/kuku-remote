@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -344,6 +345,20 @@ export const remoteApi = {
     return invoke<ConnectedHostView>("reconnect_host_via_relay", {
       hostId,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
+    });
+  },
+
+  trySilentUpgradeConnection(
+    hostId: string,
+    securityPin?: string | null,
+    forceSafeRelay = false,
+    nicChanged = false
+  ): Promise<ConnectedHostView | null> {
+    return invoke<ConnectedHostView | null>("try_silent_upgrade_connection", {
+      hostId,
+      securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
+      forceSafeRelay,
+      nicChanged,
     });
   },
 
@@ -1027,6 +1042,14 @@ export const remoteApi = {
 
   fetchOfficialAnnouncements(): Promise<import("../types/remote").ClientAnnouncementItem[]> {
     return invoke<import("../types/remote").ClientAnnouncementItem[]>("fetch_official_announcements");
+  },
+
+  startWindowDragging(): Promise<void> {
+    return getCurrentWindow().startDragging();
+  },
+
+  closeCurrentWindowFallback(): Promise<void> {
+    return getCurrentWindow().close();
   },
 
   async stageLocalPackageFile(file: File): Promise<string> {

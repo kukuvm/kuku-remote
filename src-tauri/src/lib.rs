@@ -1285,6 +1285,7 @@ pub fn run() {
             commands::subscribe_remote_stream,
             commands::unsubscribe_remote_stream,
             commands::reconnect_host_via_relay,
+            commands::try_silent_upgrade_connection,
             commands::request_remote_keyframe,
             commands::get_remote_frame_ws_port,
             commands::poll_remote_frame,

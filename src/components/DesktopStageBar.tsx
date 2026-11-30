@@ -93,6 +93,25 @@ function formatHms(totalSeconds: number): string {
   return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+function SessionElapsedClock({ activeSessionKey }: { activeSessionKey: string }) {
+  const [elapsedSecs, setElapsedSecs] = useState(0);
+  const startRef = useRef<number>(Date.now());
+  useEffect(() => {
+    if (!activeSessionKey) {
+      setElapsedSecs(0);
+      return;
+    }
+    startRef.current = Date.now();
+    setElapsedSecs(0);
+    const id = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setElapsedSecs(Math.floor((Date.now() - startRef.current) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [activeSessionKey]);
+  return <span className="kr-pro-timer-text">{formatHms(elapsedSecs)}</span>;
+}
+
 function formatBytesCompact(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return "0 MB";
   if (bytes >= 1024 * 1024 * 1024) {
@@ -204,7 +223,6 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const [openMenu, setOpenMenu] = useState<"none" | "switcher" | "signal" | "control">("none");
   const [virtualKeysOpen, setVirtualKeysOpen] = useState(false);
   const [hoverTopFullscreen, setHoverTopFullscreen] = useState(false);
-  const [elapsedSecs, setElapsedSecs] = useState(0);
   const [rttHistory, setRttHistory] = useState<{ sum: number; count: number; max: number }>({
     sum: 0,
     count: 0,
@@ -238,18 +256,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       : "";
 
   useEffect(() => {
-    if (!activeSessionKey) {
-      setElapsedSecs(0);
-      setRttHistory({ sum: 0, count: 0, max: 0 });
-      return;
-    }
     sessionStartRef.current = Date.now();
-    setElapsedSecs(0);
     setRttHistory({ sum: 0, count: 0, max: 0 });
-    const id = window.setInterval(() => {
-      setElapsedSecs(Math.floor((Date.now() - sessionStartRef.current) / 1000));
-    }, 1000);
-    return () => window.clearInterval(id);
   }, [activeSessionKey]);
 
   useEffect(() => {
@@ -693,7 +701,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       fill={signalBars >= 3 ? signalColor : "rgba(148,163,184,0.38)"}
                     />
                   </svg>
-                  <span className="kr-pro-timer-text">{formatHms(elapsedSecs)}</span>
+                  <SessionElapsedClock activeSessionKey={activeSessionKey} />
                   {showHudStats && hasFirstFrame && activeHost.connected && (
                     <span className="kr-pro-hud-inline">
                       · {streamStats.fps > 0 ? `${streamStats.fps} FPS` : "LIVE"}
@@ -797,7 +805,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       </div>
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemConnTime")}</span>
-                        <strong>{formatHms(elapsedSecs)}</strong>
+                        <strong>
+                          <SessionElapsedClock activeSessionKey={activeSessionKey} />
+                        </strong>
                       </div>
                     </div>
 
@@ -806,6 +816,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       className="kr-btn"
                       style={{ width: "100%", height: 30, fontSize: 12, marginTop: 10 }}
                       onClick={() => {
+                        const nowElapsedSecs = activeSessionKey
+                          ? Math.floor((Date.now() - sessionStartRef.current) / 1000)
+                          : 0;
                         const report = [
                           `${t("proHome.telemTitle")} — ${activeHost.host_name}`,
                           `${t("proHome.telemLatency")}: ${effRtt}ms (avg ${avgRtt}ms / max ${maxRtt}ms)`,
@@ -815,7 +828,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           `${t("proHome.telemCodec")}: ${activeCodecLabel}`,
                           `${t("proHome.telemEncryption")}: ${t("proHome.telemEncryptionVal")}`,
                           `${t("proHome.telemPeerAddr")}: ${activeHost.addr}`,
-                          `${t("proHome.telemConnTime")}: ${formatHms(elapsedSecs)}`,
+                          `${t("proHome.telemConnTime")}: ${formatHms(nowElapsedSecs)}`,
                         ].join("\n");
                         void navigator.clipboard?.writeText(report).catch(() => {});
                         setCopiedTelem(true);

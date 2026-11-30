@@ -23,6 +23,9 @@ export interface RemoteSessionLiveMeta {
   clipboard_text: string | null;
   live_rtt_ms?: number;
   udp_active?: boolean;
+  transport_kind?: TransportPathKind;
+  addr?: string;
+  local_nic_hash?: number;
   capture_ms?: number;
   encode_ms?: number;
   pacer_ms?: number;
