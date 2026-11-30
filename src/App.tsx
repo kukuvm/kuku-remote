@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { remoteApi } from "./api/remote";
 import { CrispFrameRenderer } from "./utils/crispCanvas";
+import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
 import {
   HardwareH264StreamDecoder,
   type H264CodecSupport,
@@ -33,6 +34,7 @@ import {
   KuKuBotLogo,
   MonitorIcon,
   MoonIcon,
+  RemoteAssistPlusIcon,
   ScanConnectIcon,
   ScreenWallIcon,
   SettingsGearIcon,
@@ -226,8 +228,10 @@ export default function App() {
   const genericFileInputRef = useRef<HTMLInputElement | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [activeSection, setActiveSection] = useState<
-    "devices" | "stage" | "apps" | "transfer" | "settings" | "terminal"
+    "devices" | "stage" | "apps" | "transfer" | "settings" | "terminal" | "assist"
   >("devices");
+  const [assistTargetInput, setAssistTargetInput] = useState("");
+  const [assistCodeInput, setAssistCodeInput] = useState("");
   const [deviceFilter, setDeviceFilter] = useState<DeviceFilterKind>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
@@ -350,7 +354,18 @@ export default function App() {
     rttMs: 0,
     udpActive: false,
   });
-  const [pointerSpeed, setPointerSpeed] = useState<number>(1.3);
+  const [pointerSpeed, setPointerSpeed] = useState<number>(() => {
+    if (typeof window === "undefined") return 1.0;
+    try {
+      const saved = Number(window.localStorage.getItem("kuku.remote.pointerSpeed.v2"));
+      if (Number.isFinite(saved) && saved >= 0.4 && saved <= 3.0) {
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return 1.0;
+  });
   const [autoHideCursor, setAutoHideCursor] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
     try {
@@ -381,6 +396,19 @@ export default function App() {
   const rightClickModeHeldRef = useRef<boolean>(false);
   const heldEdgeModifiersRef = useRef<number>(0);
   const [hostMuted, setHostMuted] = useState<boolean>(false);
+  const [remoteAudioEnabled, setRemoteAudioEnabled] = useState<boolean>(() => {
+    if (typeof window === "undefined") return true;
+    try {
+      const v = window.localStorage.getItem("kuku.remote.audioEnabled.v1");
+      if (v === "0") return false;
+    } catch {
+      // ignore
+    }
+    return true;
+  });
+  const remoteAudioEnabledRef = useRef<boolean>(remoteAudioEnabled);
+  remoteAudioEnabledRef.current = remoteAudioEnabled;
+  const activeAudioPlayerRef = useRef<RemoteAudioStreamPlayer | null>(null);
   const [restoreSoundOnExit, setRestoreSoundOnExit] = useState<boolean>(true);
   const [blackoutEnabled, setBlackoutEnabled] = useState<boolean>(false);
   const [lockHostOnExit, setLockHostOnExit] = useState<boolean>(false);
@@ -396,6 +424,11 @@ export default function App() {
     }
   });
   const [miniPipOpen, setMiniPipOpen] = useState<boolean>(false);
+  const [inSystemPip, setInSystemPip] = useState<boolean>(false);
+  const inSystemPipRef = useRef<boolean>(false);
+  const rebindCanvasBridgeRef = useRef<(() => void) | null>(null);
+  const isAndroidMobile =
+    typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent);
   const { unreadCount: unreadNoticesCount } = useOfficialAnnouncementsState(
     windowView.kind === "main" || windowView.kind === "settings"
   );
@@ -1510,6 +1543,28 @@ export default function App() {
     };
   }, [account?.signed_in, account?.cloud_url, privateCloud?.enabled, windowView.kind]);
 
+  // Automatically scan LAN silently whenever Device List is open so users never need a manual LAN scan button.
+  useEffect(() => {
+    if (windowView.kind !== "main" || activeSection !== "devices") return;
+    let busy = false;
+    const silentScan = () => {
+      if (busy || (typeof document !== "undefined" && document.visibilityState === "hidden")) {
+        return;
+      }
+      busy = true;
+      void remoteApi
+        .scanLanHosts(850)
+        .then(setDiscovered)
+        .catch(() => {})
+        .finally(() => {
+          busy = false;
+        });
+    };
+    silentScan();
+    const timer = window.setInterval(silentScan, 10_000);
+    return () => window.clearInterval(timer);
+  }, [windowView.kind, activeSection]);
+
   // Silently auto-connect online PIN-free KuKuVM hosts only (NEVER physical Desktop/Phone hosts,
   // which must only open a live KRP remote session when the user explicitly clicks to control).
   useEffect(() => {
@@ -2199,8 +2254,41 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onSysPip = (ev: Event) => {
+      const active = Boolean((ev as CustomEvent<{ active?: boolean }>).detail?.active);
+      inSystemPipRef.current = active;
+      setInSystemPip(active);
+      if (active) {
+        setWindowDocVisible(true);
+      }
+    };
+    window.addEventListener("kuku-system-pip", onSysPip);
+    return () => window.removeEventListener("kuku-system-pip", onSysPip);
+  }, []);
+
+  useEffect(() => {
+    if (!isAndroidMobile) return;
+    const eligible =
+      windowView.kind === "main" &&
+      activeSection === "stage" &&
+      Boolean(activeHost?.connected && activeTarget);
+    const w = streamStats.w || activeTarget?.resolution[0] || 16;
+    const h = streamStats.h || activeTarget?.resolution[1] || 9;
+    void remoteApi.setAndroidAutoPipState(eligible, w, h).catch(() => {});
+  }, [
+    isAndroidMobile,
+    windowView.kind,
+    activeSection,
+    activeHost?.connected,
+    activeTarget,
+    streamStats.w,
+    streamStats.h,
+  ]);
+
   const streamShouldRun =
-    windowDocVisible &&
+    (windowDocVisible || inSystemPip) &&
     (windowView.kind === "vm" ||
       Boolean(standaloneReq) ||
       (windowView.kind === "main" && (activeSection === "stage" || miniPipOpen)));
@@ -2294,14 +2382,26 @@ export default function App() {
     const startedAt = performance.now();
     let renderer: CrispFrameRenderer | null = null;
     let h264Decoder: HardwareH264StreamDecoder | null = null;
+    const audioPlayer = new RemoteAudioStreamPlayer(remoteAudioEnabledRef.current);
+    activeAudioPlayerRef.current = audioPlayer;
 
     const getRenderer = (): CrispFrameRenderer | null => {
       const canvas = canvasRef.current;
       if (!canvas) return null;
-      if (!renderer) {
+      if (renderer && !renderer.isBoundTo(canvas)) {
+        const next = new CrispFrameRenderer(canvas);
+        renderer.transferStateTo(next, true);
+        renderer.dispose();
+        renderer = next;
+        lastSeqRef.current = 0;
+        void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
+      } else if (!renderer) {
         renderer = new CrispFrameRenderer(canvas);
       }
       return renderer;
+    };
+    rebindCanvasBridgeRef.current = () => {
+      getRenderer();
     };
 
     let firstFrameNotified = false;
@@ -2341,18 +2441,16 @@ export default function App() {
       if (pendingVideoFrame) {
         const nextVf = pendingVideoFrame;
         pendingVideoFrame = null;
-        try {
-          lastSeqRef.current = nextVf.seq;
-          lastFrameAt = performance.now();
-          notifyFrameAlive();
-          const glRenderer = getRenderer();
-          if (glRenderer) {
-            glRenderer.renderVideoFrame(nextVf.frame, true);
-          }
-          recordFrameDelivered(nextVf.w, nextVf.h);
-        } finally {
+        lastSeqRef.current = nextVf.seq;
+        lastFrameAt = performance.now();
+        notifyFrameAlive();
+        const glRenderer = getRenderer();
+        if (glRenderer) {
+          glRenderer.presentAndRetainVideoFrame(nextVf.frame, true);
+        } else {
           nextVf.frame.close();
         }
+        recordFrameDelivered(nextVf.w, nextVf.h);
         return;
       }
 
@@ -2434,7 +2532,7 @@ export default function App() {
             // continuous 60–144Hz motion 1:1 with native VSync (`requestAnimationFrame`) so `6.94ms`
             // 144Hz frames never suffer 7.0ms beat-frequency sawtooth drops!
             if (!drawScheduled) {
-              if (performance.now() - lastFrameAt >= 18.0) {
+              if (performance.now() - lastFrameAt >= 18.0 || inSystemPipRef.current) {
                 drawLatest();
               } else {
                 drawScheduled = true;
@@ -2575,6 +2673,13 @@ export default function App() {
           setRemoteCursorCss((prev) => (prev === nextCss ? prev : nextCss));
           return;
         }
+      }
+      // Dedicated low-latency virtual audio stream (`OP_AUDIO_FRAME` = 0x13)
+      if (isRemoteAudioPacket(buf)) {
+        if (remoteAudioEnabledRef.current) {
+          audioPlayer.enqueuePacket(buf);
+        }
+        return;
       }
       if (buf.byteLength < 12) return;
       const dv = new DataView(buf);
@@ -2760,6 +2865,11 @@ export default function App() {
         pendingVideoFrame.frame.close();
         pendingVideoFrame = null;
       }
+      rebindCanvasBridgeRef.current = null;
+      if (activeAudioPlayerRef.current === audioPlayer) {
+        activeAudioPlayerRef.current = null;
+      }
+      audioPlayer.dispose();
       h264Decoder?.dispose();
       h264Decoder = null;
       renderer?.dispose();
@@ -2781,8 +2891,12 @@ export default function App() {
       cachedCanvasRectRef.current = null;
       cachedStageRectRef.current = null;
       cachedWrapRectRef.current = null;
+      rebindCanvasBridgeRef.current?.();
     };
     invalidate();
+    const rafRebind = requestAnimationFrame(() => {
+      rebindCanvasBridgeRef.current?.();
+    });
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(invalidate);
@@ -2793,6 +2907,7 @@ export default function App() {
     window.addEventListener("resize", invalidate, { passive: true });
     window.addEventListener("scroll", invalidate, { passive: true, capture: true });
     return () => {
+      cancelAnimationFrame(rafRebind);
       ro?.disconnect();
       window.removeEventListener("resize", invalidate);
       window.removeEventListener("scroll", invalidate, true);
@@ -4362,7 +4477,14 @@ export default function App() {
       virtualCursorLiveRef={virtualCursorRef}
       virtualCursorDomRef={virtualCursorDomRef}
       pointerSpeed={pointerSpeed}
-      onChangePointerSpeed={setPointerSpeed}
+      onChangePointerSpeed={(next) => {
+        setPointerSpeed(next);
+        try {
+          window.localStorage.setItem("kuku.remote.pointerSpeed.v2", String(next));
+        } catch {
+          // ignore
+        }
+      }}
       autoHideCursor={autoHideCursor}
       onToggleAutoHideCursor={() => setAutoHideCursor((v) => !v)}
       viewOnlyMode={viewOnlyMode}
@@ -4377,6 +4499,20 @@ export default function App() {
         } else {
           heldEdgeModifiersRef.current &= ~bit;
         }
+      }}
+      remoteAudioEnabled={remoteAudioEnabled}
+      onToggleRemoteAudio={() => {
+        setRemoteAudioEnabled((prev) => {
+          const next = !prev;
+          remoteAudioEnabledRef.current = next;
+          activeAudioPlayerRef.current?.setEnabled(next);
+          try {
+            window.localStorage.setItem("kuku.remote.audioEnabled.v1", next ? "1" : "0");
+          } catch {
+            // ignore
+          }
+          return next;
+        });
       }}
       hostMuted={hostMuted}
       onToggleHostMuted={() => {
@@ -4431,6 +4567,27 @@ export default function App() {
       }}
       onEnterMiniWindow={() => {
         setCssRotated90(false);
+        if (isAndroidMobile) {
+          const w = streamDimsRef.current.w || activeTarget?.resolution[0] || 16;
+          const h = streamDimsRef.current.h || activeTarget?.resolution[1] || 9;
+          void remoteApi
+            .enterAndroidPipMode(w, h)
+            .then((res) => {
+              if (res.entered) {
+                return;
+              }
+              if (res.permission_required) {
+                showToast(t("kuku.pipSystemPermissionToast"));
+              }
+              setMiniPipOpen(true);
+              setActiveSection("devices");
+            })
+            .catch(() => {
+              setMiniPipOpen(true);
+              setActiveSection("devices");
+            });
+          return;
+        }
         setMiniPipOpen(true);
         setActiveSection("devices");
       }}
@@ -4439,6 +4596,9 @@ export default function App() {
         if (singleWindow) {
           void remoteApi.showMainAppWindow("transfer").catch(() => {});
           return;
+        }
+        if (isMobileUi && activeHost && activeTarget) {
+          setMiniPipOpen(true);
         }
         setActiveSection("transfer");
       }}
@@ -5457,6 +5617,20 @@ export default function App() {
           }
         }}
         onShowToast={showToast}
+        onDirectConnectQr={(targetAddrOrId, pinVal) => {
+          const cleaned = targetAddrOrId.trim();
+          const digitsOnly = cleaned.replace(/\s+/g, "");
+          if (/^\d{6,12}$/.test(digitsOnly) && !cleaned.includes(".") && !cleaned.includes(":")) {
+            setConnecting(true);
+            void remoteApi
+              .connectPrivateCloudPeerId(digitsOnly, pinVal ?? null)
+              .then((view) => activateConnectedHost(view, undefined, "window"))
+              .catch((e) => showToast(String(e)))
+              .finally(() => setConnecting(false));
+            return;
+          }
+          void handleConnect(cleaned, pinVal ?? null);
+        }}
       />
 
       <AboutAndFeedbackModal
@@ -5919,6 +6093,229 @@ export default function App() {
     );
   };
 
+  const triggerConnectAssistInput = (partnerIdOrAddr: string, verifyCode: string) => {
+    const cleaned = partnerIdOrAddr.trim();
+    if (!cleaned) return;
+    const digitsOnly = cleaned.replace(/\s+/g, "");
+    if (/^\d{6,12}$/.test(digitsOnly) && !cleaned.includes(".") && !cleaned.includes(":")) {
+      setConnecting(true);
+      void remoteApi
+        .connectPrivateCloudPeerId(digitsOnly, verifyCode || null)
+        .then((view) => activateConnectedHost(view, undefined, "window"))
+        .catch((e) => {
+          if (isPinAuthError(e)) {
+            setPinPromptInput("");
+            setPinPrompt({
+              label: `ID ${digitsOnly}`,
+              retryWithPin: (nextPin) => {
+                void remoteApi
+                  .connectPrivateCloudPeerId(digitsOnly, nextPin)
+                  .then((v) => activateConnectedHost(v, undefined, "window"))
+                  .catch((err) => showToast(String(err)));
+              },
+            });
+          }
+          showToast(String(e));
+        })
+        .finally(() => setConnecting(false));
+      return;
+    }
+    void handleConnect(cleaned, verifyCode || null);
+  };
+
+  const renderMobileAssistView = () => {
+    const localCodeRaw = privateCloud?.peer_code ?? "";
+    const formattedLocalCode = localCodeRaw
+      ? localCodeRaw.replace(/(\d{3})(?=\d)/g, "$1 ")
+      : "— — —";
+    return (
+      <section className="kr-dashboard kr-scroll" style={{ gap: 14 }}>
+        <div style={{ padding: "2px 2px 0" }}>
+          <div style={{ fontSize: 17, fontWeight: 700, color: "var(--text-strong)" }}>
+            {t("mobile.assistPageTitle")}
+          </div>
+          <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3, lineHeight: 1.5 }}>
+            {t("mobile.assistPageSub")}
+          </div>
+        </div>
+
+        <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 12, padding: 16 }}>
+          <div style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text-strong)" }}>
+            {t("proHome.assistPartnerTitle")}
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+              {t("proHome.assistPartnerIdLabel")}
+            </span>
+            <input
+              className="kr-input"
+              value={assistTargetInput}
+              onChange={(e) => setAssistTargetInput(e.target.value)}
+              placeholder={t("proHome.assistPartnerIdPlaceholder")}
+            />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+            <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+              {t("proHome.assistVerifyCodeLabel")}
+            </span>
+            <input
+              className="kr-input"
+              type="password"
+              value={assistCodeInput}
+              onChange={(e) => setAssistCodeInput(e.target.value)}
+              placeholder={t("proHome.assistVerifyCodePlaceholder")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && assistTargetInput.trim() && !connecting) {
+                  triggerConnectAssistInput(assistTargetInput, assistCodeInput);
+                }
+              }}
+            />
+          </div>
+          <button
+            type="button"
+            className="kr-btn primary"
+            style={{ height: 42, fontWeight: 700, marginTop: 2 }}
+            disabled={!assistTargetInput.trim() || connecting}
+            onClick={() => triggerConnectAssistInput(assistTargetInput, assistCodeInput)}
+          >
+            {connecting ? t("hosts.connectingBtn") : t("proHome.assistConnectBtn")}
+          </button>
+        </div>
+
+        <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 12, padding: 16 }}>
+          <div style={{ fontSize: 14.5, fontWeight: 700, color: "var(--text-strong)" }}>
+            {t("proHome.assistLocalTitle")}
+          </div>
+
+          <div
+            style={{
+              padding: "10px 12px",
+              borderRadius: 10,
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+            }}
+          >
+            <div style={{ minWidth: 0 }}>
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                {t("proHome.assistLocalIdLabel")}
+              </div>
+              <div
+                style={{
+                  fontSize: 19,
+                  fontWeight: 700,
+                  letterSpacing: "0.04em",
+                  fontVariantNumeric: "tabular-nums",
+                  color: "var(--text-strong)",
+                  marginTop: 2,
+                }}
+              >
+                {formattedLocalCode}
+              </div>
+              {!localCodeRaw && (
+                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 3 }}>
+                  {t("proHome.assistNeedPrivateOrLogin")}
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              className="kr-btn"
+              onClick={() => {
+                const codeTxt = agentHostStatus?.dynamic_token
+                  ? ` | ${t("proHome.assistDynCodeLabel")}: ${agentHostStatus.dynamic_token}`
+                  : "";
+                const shareTxt = `${t("proHome.assistLocalIdLabel")}: ${
+                  localCodeRaw || agentHostStatus?.host_name || ""
+                }${codeTxt}`;
+                void navigator.clipboard?.writeText(shareTxt).catch(() => {});
+                showToast(t("proHome.assistCopiedToast"));
+              }}
+            >
+              {t("proHome.assistCopyShareBtn")}
+            </button>
+          </div>
+
+          {agentHostStatus?.supported && (
+            <>
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                    {t("proHome.assistDynCodeLabel")}
+                  </div>
+                  <div
+                    style={{
+                      fontSize: 16,
+                      fontWeight: 700,
+                      fontVariantNumeric: "tabular-nums",
+                      color: "var(--text-strong)",
+                      marginTop: 2,
+                    }}
+                  >
+                    {agentHostStatus.dynamic_token
+                      ? agentHostStatus.dynamic_token
+                      : agentHostStatus.has_static_pin
+                      ? t("proHome.assistStaticPinActive")
+                      : "— — — —"}
+                  </div>
+                </div>
+                <button type="button" className="kr-btn" onClick={() => setActiveSection("settings")}>
+                  {t("proHome.footerSettings")}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                className={`kr-btn ${agentHostStatus.listening ? "danger" : "primary"}`}
+                style={{ height: 40 }}
+                onClick={() => {
+                  if (!agentHostStatus.listening) {
+                    void remoteApi
+                      .resumeAgentHosting()
+                      .then((st) => {
+                        setAgentHostStatus(st);
+                        showToast(t("agentShield.resumedToast"));
+                      })
+                      .catch((e) => {
+                        showToast(String(e));
+                        setActiveSection("settings");
+                      });
+                  } else {
+                    void remoteApi
+                      .stopAllAgentSessions("assist_stop_hosting")
+                      .then((st) => {
+                        setAgentHostStatus(st);
+                        showToast(t("agentShield.stoppedToast"));
+                      })
+                      .catch((e) => showToast(String(e)));
+                  }
+                }}
+              >
+                {agentHostStatus.listening
+                  ? t("proHome.assistStopAllowBtn")
+                  : t("proHome.assistAllowBtn")}
+              </button>
+            </>
+          )}
+        </div>
+      </section>
+    );
+  };
+
   if (!isMobileUi) {
     if (activeSection === "stage") {
       return (
@@ -6036,34 +6433,9 @@ export default function App() {
             }
             void handleConnect(addr, savedPin ?? pinInput);
           }}
-          onConnectAssistInput={(partnerIdOrAddr, verifyCode) => {
-            const cleaned = partnerIdOrAddr.trim();
-            const digitsOnly = cleaned.replace(/\s+/g, "");
-            if (/^\d{6,12}$/.test(digitsOnly) && !cleaned.includes(".") && !cleaned.includes(":")) {
-              setConnecting(true);
-              void remoteApi
-                .connectPrivateCloudPeerId(digitsOnly, verifyCode || null)
-                .then((view) => activateConnectedHost(view, undefined, "window"))
-                .catch((e) => {
-                  if (isPinAuthError(e)) {
-                    setPinPromptInput("");
-                    setPinPrompt({
-                      label: `ID ${digitsOnly}`,
-                      retryWithPin: (nextPin) => {
-                        void remoteApi
-                          .connectPrivateCloudPeerId(digitsOnly, nextPin)
-                          .then((v) => activateConnectedHost(v, undefined, "window"))
-                          .catch((err) => showToast(String(err)));
-                      },
-                    });
-                  }
-                  showToast(String(e));
-                })
-                .finally(() => setConnecting(false));
-              return;
-            }
-            void handleConnect(cleaned, verifyCode || null);
-          }}
+          onConnectAssistInput={(partnerIdOrAddr, verifyCode) =>
+            triggerConnectAssistInput(partnerIdOrAddr, verifyCode)
+          }
           onControlTarget={(hostId, targetId, action) => {
             if (action === "start") {
               const foundHost = hosts.find((h) => h.host_id === hostId);
@@ -6301,8 +6673,9 @@ export default function App() {
               type="button"
               className="kr-btn"
               style={{ width: 34, height: 34, minHeight: 34, padding: 0, borderRadius: 999 }}
-              aria-label={t("mobile.addDeviceBtn")}
-              onClick={() => setAddDeviceModalOpen(true)}
+              aria-label={t("mobile.qrDirectBtn")}
+              title={t("mobile.qrDirectBtn")}
+              onClick={() => setQrScannerOpen(true)}
             >
               <ScanConnectIcon size={17} />
             </button>
@@ -6455,6 +6828,8 @@ export default function App() {
 
         {activeSection === "terminal" && renderTerminalView()}
 
+        {activeSection === "assist" && renderMobileAssistView()}
+
         {(activeSection === "transfer" || activeSection === "apps") && renderTransferTools()}
 
         {activeSection === "settings" && renderSettingsView()}
@@ -6567,13 +6942,13 @@ export default function App() {
           </button>
           <button
             type="button"
-            className="kr-fab-wrap"
-            onClick={() => setAddDeviceModalOpen(true)}
+            className={`kr-fab-wrap ${activeSection === "assist" ? "active" : ""}`}
+            onClick={() => setActiveSection("assist")}
           >
             <span className="kr-fab-circle">
-              <ScanConnectIcon size={20} />
+              <RemoteAssistPlusIcon size={21} />
             </span>
-            <span>{t("mobile.tabScanConnect")}</span>
+            <span>{t("mobile.tabAssist")}</span>
           </button>
           <button
             type="button"

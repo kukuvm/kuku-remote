@@ -328,6 +328,10 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn latest_cursor_shape(&self, _target_id: &str) -> Option<CursorShapeSync> {
         None
     }
+    /// Optional dedicated pre-mute virtual audio frame (`OP_AUDIO_FRAME` = `0x13`) after `after_seq`.
+    fn next_audio_frame(&self, _target_id: &str, _after_seq: u32) -> Option<(u32, Arc<Vec<u8>>)> {
+        None
+    }
     /// Dispatches OS-level shortcut combos (`alt_tab`, `win_d`, `task_manager`, `cmd_space`, `lock_screen`, etc.).
     fn send_key_combo(&self, _target_id: &str, _combo: &str) -> Result<String, String> {
         Err("key_combo_unsupported".into())
@@ -965,6 +969,7 @@ enum ServerCtrlOutbound {
     },
     Text(String),
     Binary(Vec<u8>),
+    Audio(Arc<Vec<u8>>),
     Pong(Vec<u8>),
     Close,
 }
@@ -1543,6 +1548,7 @@ async fn serve_krp_ws_stream(
     let mut last_loss_pli_dedup: Option<(Instant, u32)> = None;
     let mut udp_demote_strikes: u8 = 0;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
+    let mut last_sent_audio_seq: u32 = 0;
     let mut auto_clipboard_enabled = false;
     let last_pushed_clipboard = Arc::new(Mutex::new(String::new()));
     let mut last_clipboard_poll = Instant::now();
@@ -1645,6 +1651,31 @@ async fn serve_krp_ws_stream(
                     };
                     if send_res.is_err() {
                         break;
+                    }
+                }
+                WriterAction::Ctrl(ServerCtrlOutbound::Audio(audio_pkt)) => {
+                    let udp_audio_ok =
+                        udp_video_demoted_until.is_none_or(|until| Instant::now() >= until);
+                    let sent_udp = match active_udp_handle {
+                        Some(ref uh) if udp_audio_ok && uh.is_active() => {
+                            uh.try_send_audio_frame(&audio_pkt).await
+                        }
+                        _ => false,
+                    };
+                    if !sent_udp {
+                        let send_res = if let Some(ref mut cipher) = active_tx_cipher {
+                            match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &audio_pkt) {
+                                Ok(sealed) => {
+                                    write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await
+                                }
+                                Err(_) => break,
+                            }
+                        } else {
+                            write_ws_frame(&mut writer, 0x2, &audio_pkt, mask_outbound).await
+                        };
+                        if send_res.is_err() {
+                            break;
+                        }
                     }
                 }
                 WriterAction::Ctrl(ServerCtrlOutbound::Pong(p)) => {
@@ -2419,6 +2450,14 @@ async fn serve_krp_ws_stream(
                         send_ctrl!(ServerCtrlOutbound::Binary(pkt));
                         last_sent_cursor = Some(cur_shape);
                     }
+                }
+                for _ in 0..6 {
+                    let Some((aseq, apkt)) = backend.next_audio_frame(tid, last_sent_audio_seq)
+                    else {
+                        break;
+                    };
+                    last_sent_audio_seq = aseq;
+                    send_ctrl!(ServerCtrlOutbound::Audio(apkt));
                 }
                 if auto_clipboard_enabled && last_clipboard_poll.elapsed() >= Duration::from_millis(1200) {
                     last_clipboard_poll = Instant::now();

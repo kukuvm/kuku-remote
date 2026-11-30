@@ -10,15 +10,18 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
+import android.provider.Settings
 import android.util.Base64
 import android.view.WindowManager
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import app.tauri.annotation.ActivityCallback
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -28,14 +31,26 @@ import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import com.kukuvm.remote.KukuBiometricBridge
+import com.kukuvm.remote.KukuPipBridge
 import com.kukuvm.remote.KukuWindowInsetsBridge
 import java.io.File
+import java.lang.ref.WeakReference
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 @InvokeArg
 class AgentInstallArgs {
     lateinit var packageFiles: List<String>
+}
+
+@InvokeArg
+class AgentSelfUpdateArgs {
+    var apkPath: String = ""
+}
+
+@InvokeArg
+class AgentExternalUrlArgs {
+    var url: String = ""
 }
 
 @InvokeArg
@@ -117,6 +132,13 @@ class AgentGuardSyncArgs {
     var activityLabel: String = ""
 }
 
+@InvokeArg
+class AgentPipArgs {
+    var eligible: Boolean = false
+    var width: Int = 16
+    var height: Int = 9
+}
+
 /**
  * Tauri 2 Android Agent Plugin (`com.kukuvm.remote.agent` & `.full`, `docs/08` §6.2).
  *
@@ -133,6 +155,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun load(webView: WebView) {
         super.load(webView)
+        activeActivityRef = WeakReference(activity)
         KukuWindowInsetsBridge.attach(activity, webView)
         KukuAccessibilityService.registerEmergencyDisconnectListener(disconnectListener)
     }
@@ -142,6 +165,18 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(AgentBarThemeArgs::class.java)
         KukuWindowInsetsBridge.setSystemBarTheme(activity, args.light)
         invoke.resolve()
+    }
+
+    private var cachedBiometricAvailable: Boolean = false
+    private var cachedBiometricCheckedAtMs: Long = 0L
+
+    private fun queryBiometricCached(): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (cachedBiometricCheckedAtMs == 0L || now - cachedBiometricCheckedAtMs >= 30_000L) {
+            cachedBiometricAvailable = KukuBiometricBridge.isAvailable(activity)
+            cachedBiometricCheckedAtMs = now
+        }
+        return cachedBiometricAvailable
     }
 
     @Command
@@ -159,7 +194,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("mediaProjectionActive", KukuMediaProjectionService.isCapturing())
         ret.put("h264Active", KukuMediaProjectionService.isH264Active())
         ret.put("batteryWhitelist", pm?.isIgnoringBatteryOptimizations(activity.packageName) == true)
-        ret.put("biometricAvailable", KukuBiometricBridge.isAvailable(activity))
+        ret.put("biometricAvailable", queryBiometricCached())
         ret.put("manufacturer", Build.MANUFACTURER)
         ret.put("model", Build.MODEL)
         if (batteryPct != null) {
@@ -201,14 +236,23 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve(ret)
             return
         }
+        val neededPerms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) !=
                 PackageManager.PERMISSION_GRANTED
         ) {
+            neededPerms.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            neededPerms.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (neededPerms.isNotEmpty()) {
             runCatching {
                 ActivityCompat.requestPermissions(
                     activity,
-                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    neededPerms.toTypedArray(),
                     1903,
                 )
             }
@@ -238,9 +282,13 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
                 rawH = dm.heightPixels.coerceAtLeast(360)
             }
             val longEdge = max(rawW, rawH)
-            val scale = if (longEdge > 1280) 1280.0 / longEdge else 1.0
-            val capW = ((rawW * scale).roundToInt().coerceAtLeast(320)) and -2
-            val capH = ((rawH * scale).roundToInt().coerceAtLeast(320)) and -2
+            var scale = if (longEdge > 1920) 1920.0 / longEdge else 1.0
+            val shortScaled = minOf(rawW, rawH) * scale
+            if (shortScaled > 1080.0) {
+                scale *= 1080.0 / shortScaled
+            }
+            val capW = ((rawW * scale).roundToInt().coerceAtLeast(360)) and -2
+            val capH = ((rawH * scale).roundToInt().coerceAtLeast(360)) and -2
 
             val svcIntent = Intent(activity, KukuMediaProjectionService::class.java).apply {
                 action = KukuMediaProjectionService.ACTION_START
@@ -456,6 +504,14 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         } else {
             ret.put("seq", KukuMediaProjectionService.latestH264Seq())
         }
+        val audioChunks = KukuMediaProjectionService.drainAudioPcm24k(4)
+        if (audioChunks.isNotEmpty()) {
+            val arr = JSArray()
+            for (c in audioChunks) {
+                arr.put(Base64.encodeToString(c, Base64.NO_WRAP))
+            }
+            ret.put("audioPcmBase64", arr)
+        }
         invoke.resolve(ret)
     }
 
@@ -530,6 +586,126 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     @Command
+    fun installApk(invoke: Invoke) {
+        activeActivityRef = WeakReference(activity)
+        val rawPath = invoke.parseArgs(AgentSelfUpdateArgs::class.java).apkPath.trim()
+        if (rawPath.isEmpty()) {
+            invoke.reject("Empty APK path")
+            return
+        }
+        val apkFile = File(rawPath)
+        if (!apkFile.isFile || apkFile.length() < 4096L) {
+            invoke.reject("Update APK missing or incomplete: $rawPath")
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !activity.packageManager.canRequestPackageInstalls()
+        ) {
+            pendingSelfUpdateApk = apkFile
+            val openedSettings = runCatching {
+                val permIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:${activity.packageName}"),
+                )
+                startActivityForResult(invoke, permIntent, "onUnknownSourcesResult")
+                true
+            }.getOrElse {
+                runCatching {
+                    val fallbackIntent = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                    startActivityForResult(invoke, fallbackIntent, "onUnknownSourcesResult")
+                    true
+                }.getOrDefault(false)
+            }
+            if (openedSettings) {
+                return
+            }
+        }
+
+        launchSelfUpdateUi(apkFile, invoke)
+    }
+
+    @ActivityCallback
+    private fun onUnknownSourcesResult(invoke: Invoke, result: ActivityResult) {
+        val _unused = result
+        val target = pendingSelfUpdateApk
+        pendingSelfUpdateApk = null
+        if (target == null || !target.isFile) {
+            invoke.reject("UNKNOWN_SOURCES_REQUIRED: Pending update APK no longer available")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !activity.packageManager.canRequestPackageInstalls()
+        ) {
+            invoke.reject("UNKNOWN_SOURCES_REQUIRED: Unknown app installation permission not granted")
+            return
+        }
+        launchSelfUpdateUi(target, invoke)
+    }
+
+    private fun resolveShareableApkUri(apkFile: File): Pair<Uri, File> {
+        val authority = "${activity.packageName}.fileprovider"
+        runCatching {
+            return FileProvider.getUriForFile(activity, authority, apkFile) to apkFile
+        }
+        val stagingDir = File(activity.cacheDir, "updates").apply { mkdirs() }
+        val stagedFile = File(stagingDir, apkFile.name.ifBlank { "kuku-remote-update.apk" })
+        if (stagedFile.absolutePath != apkFile.absolutePath) {
+            apkFile.copyTo(stagedFile, overwrite = true)
+        }
+        return FileProvider.getUriForFile(activity, authority, stagedFile) to stagedFile
+    }
+
+    private fun launchSelfUpdateUi(apkFile: File, invoke: Invoke) {
+        activity.runOnUiThread {
+            runCatching {
+                val (contentUri, stagedFile) = resolveShareableApkUri(apkFile)
+                val launchedView = runCatching {
+                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(contentUri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        putExtra(Intent.EXTRA_NOT_UNKNOWN_SOURCE, true)
+                        putExtra(Intent.EXTRA_RETURN_RESULT, false)
+                    }
+                    activity.startActivity(installIntent)
+                    true
+                }.getOrElse {
+                    KukuPackageInstallerBridge.installStagedPackage(activity, stagedFile)
+                    true
+                }
+                val ret = JSObject()
+                ret.put("launched", launchedView)
+                ret.put("apkPath", stagedFile.absolutePath)
+                invoke.resolve(ret)
+            }.onFailure { err ->
+                invoke.reject(err.message ?: "Failed to launch Android package installer")
+            }
+        }
+    }
+
+    @Command
+    fun openExternalUrl(invoke: Invoke) {
+        val clean = invoke.parseArgs(AgentExternalUrlArgs::class.java).url.trim()
+        if (!clean.startsWith("https://") && !clean.startsWith("http://")) {
+            invoke.reject("Only http/https URLs are supported")
+            return
+        }
+        activity.runOnUiThread {
+            runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                activity.startActivity(intent)
+                val ret = JSObject()
+                ret.put("opened", true)
+                invoke.resolve(ret)
+            }.onFailure { err ->
+                invoke.reject(err.message ?: "Failed to open external browser")
+            }
+        }
+    }
+
+    @Command
     fun openPermissionWizard(invoke: Invoke) {
         val args = invoke.parseArgs(AgentWizardArgs::class.java)
         val opened = when (args.step) {
@@ -583,7 +759,36 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(ret)
     }
 
+    @Command
+    fun setAutoPipState(invoke: Invoke) {
+        val args = invoke.parseArgs(AgentPipArgs::class.java)
+        KukuPipBridge.updateAutoPipState(activity, args.eligible, args.width, args.height)
+        val ret = JSObject()
+        ret.put("supported", KukuPipBridge.isPipSupported(activity))
+        ret.put("allowed", KukuPipBridge.isPipPermissionAllowed(activity))
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun enterPipMode(invoke: Invoke) {
+        val args = invoke.parseArgs(AgentPipArgs::class.java)
+        activity.runOnUiThread {
+            val res = KukuPipBridge.enterPipNow(activity, args.width, args.height)
+            val ret = JSObject()
+            ret.put("entered", res.entered)
+            ret.put("permissionRequired", res.permissionRequired)
+            ret.put("supported", res.supported)
+            invoke.resolve(ret)
+        }
+    }
+
     companion object {
         private val pendingDisconnectReason = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        @Volatile
+        private var pendingSelfUpdateApk: File? = null
+        @Volatile
+        private var activeActivityRef: WeakReference<Activity>? = null
+
+        fun activeActivity(): Activity? = activeActivityRef?.get()
     }
 }

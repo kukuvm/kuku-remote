@@ -340,6 +340,9 @@ mod macos_vt {
     unsafe extern "C" {
         static kCMTimeInvalid: CMTime;
         static kCMSampleAttachmentKey_NotSync: CFStringRef;
+        static kCMFormatDescriptionColorPrimaries_ITU_R_709_2: CFStringRef;
+        static kCMFormatDescriptionTransferFunction_ITU_R_709_2: CFStringRef;
+        static kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2: CFStringRef;
 
         fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMFormatDescriptionRef;
         fn CMSampleBufferGetSampleAttachmentsArray(
@@ -382,9 +385,13 @@ mod macos_vt {
     unsafe extern "C" {
         static kVTCompressionPropertyKey_RealTime: CFStringRef;
         static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
+        static kVTCompressionPropertyKey_AllowOpenGOP: CFStringRef;
         static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
         static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: CFStringRef;
         static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
+        static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
+        static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
+        static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;
         static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
         static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
         static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
@@ -766,8 +773,30 @@ mod macos_vt {
                 );
                 let _ = VTSessionSetProperty(
                     self.session as VTSessionRef,
+                    kVTCompressionPropertyKey_AllowOpenGOP,
+                    kCFBooleanFalse,
+                );
+                let _ = VTSessionSetProperty(
+                    self.session as VTSessionRef,
                     kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
                     kCFBooleanTrue,
+                );
+                // Tag explicit ITU-R BT.709 color space so Windows D3D11VA & Android MediaCodec
+                // never misinterpret macOS Display P3 / unspecified YCbCr matrices on UI text!
+                let _ = VTSessionSetProperty(
+                    self.session as VTSessionRef,
+                    kVTCompressionPropertyKey_ColorPrimaries,
+                    kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+                );
+                let _ = VTSessionSetProperty(
+                    self.session as VTSessionRef,
+                    kVTCompressionPropertyKey_TransferFunction,
+                    kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+                );
+                let _ = VTSessionSetProperty(
+                    self.session as VTSessionRef,
+                    kVTCompressionPropertyKey_YCbCrMatrix,
+                    kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
                 );
                 self.set_cf_int32(kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
                 if !self.is_hevc {

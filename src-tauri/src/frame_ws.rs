@@ -294,7 +294,9 @@ async fn handle_ws_client(
     });
 
     let mut frame_rx = client.frames.subscribe_seq();
+    let mut audio_rx = client.subscribe_audio();
     let mut last_seq = 0u32;
+    let mut last_audio_seq = 0u32;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
     let mut writer_swap_ticks = 0u8;
@@ -318,9 +320,27 @@ async fn handle_ws_client(
                 {
                     client = Arc::clone(newer);
                     frame_rx = client.frames.subscribe_seq();
+                    audio_rx = client.subscribe_audio();
                     last_seq = 0;
+                    last_audio_seq = 0;
                     last_sent_cursor = None;
                 }
+            }
+        }
+
+        // Flush dedicated low-latency virtual audio packets BEFORE video bursts so 4K video keyframes never delay audio!
+        {
+            let (next_aseq, audio_pkts) = client.drain_audio_packets(last_audio_seq);
+            last_audio_seq = next_aseq;
+            let mut audio_write_err = false;
+            for apkt in audio_pkts {
+                if send_binary_ws_frame(&mut write_half, &apkt).await.is_err() {
+                    audio_write_err = true;
+                    break;
+                }
+            }
+            if audio_write_err {
+                break;
             }
         }
 
@@ -385,6 +405,7 @@ async fn handle_ws_client(
                     break;
                 }
             }
+            Ok(()) = audio_rx.changed() => {}
             Ok(()) = frame_rx.changed() => {}
             _ = tokio::time::sleep(Duration::from_millis(24)) => {}
         }

@@ -79,6 +79,8 @@ export interface DesktopStageBarProps {
   onPushClipboard: () => void;
   onPullClipboard: () => void;
   onOpenFileTransfer?: () => void;
+  remoteAudioEnabled?: boolean;
+  onToggleRemoteAudio?: () => void;
   hostMuted: boolean;
   onToggleHostMuted?: () => void;
   blackoutEnabled: boolean;
@@ -214,6 +216,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onPushClipboard,
     onPullClipboard,
     onOpenFileTransfer,
+    remoteAudioEnabled = true,
+    onToggleRemoteAudio,
     hostMuted,
     onToggleHostMuted,
     blackoutEnabled,
@@ -1594,6 +1598,15 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
 
                     {isDesktopTarget && (
                       <div className="kr-pro-tile-grid-3">
+                        {onToggleRemoteAudio && (
+                          <button
+                            type="button"
+                            className={`kr-pro-chip-btn${remoteAudioEnabled ? " active" : ""}`}
+                            onClick={onToggleRemoteAudio}
+                          >
+                            {remoteAudioEnabled ? t("kuku.remoteAudioOn") : t("kuku.remoteAudioOff")}
+                          </button>
+                        )}
                         {onToggleHostMuted && (
                           <button
                             type="button"

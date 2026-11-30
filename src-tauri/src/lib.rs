@@ -636,6 +636,13 @@ pub(crate) fn persist_local_device_name(data_dir: &Path, custom: Option<&str>) -
 }
 
 fn resolve_remote_data_dir() -> PathBuf {
+    if let Some(override_dir) = std::env::var_os("KUKU_REMOTE_DATA_DIR") {
+        let p = PathBuf::from(override_dir);
+        if !p.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(&p);
+            return p;
+        }
+    }
     let base = if cfg!(target_os = "windows") {
         std::env::var_os("APPDATA")
             .or_else(|| std::env::var_os("LOCALAPPDATA"))
@@ -1046,17 +1053,22 @@ pub(crate) fn spawn_vm_remote_window(
     }
 }
 
-fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool, bool) {
+fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool, bool, bool) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pkgs = Vec::new();
     let mut launch = None;
     let mut autostart = false;
     let mut relaunch_elevated = false;
+    let mut loginwindow_agent = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if a == "--autostart" || a == "--minimized" {
             autostart = true;
+            i += 1;
+        } else if a == "--loginwindow-agent" {
+            autostart = true;
+            loginwindow_agent = true;
             i += 1;
         } else if a == "--relaunch-elevated" {
             relaunch_elevated = true;
@@ -1077,7 +1089,7 @@ fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool, bool) 
             i += 1;
         }
     }
-    (pkgs, launch, autostart, relaunch_elevated)
+    (pkgs, launch, autostart, relaunch_elevated, loginwindow_agent)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1089,7 +1101,8 @@ pub fn run() {
     }
 
     desktop_host::init_process_dpi_awareness();
-    let (cli_pkgs, cli_launch, cli_autostart, cli_relaunch_elevated) = parse_startup_cli();
+    let (cli_pkgs, cli_launch, cli_autostart, cli_relaunch_elevated, cli_loginwindow_agent) =
+        parse_startup_cli();
     if cli_relaunch_elevated {
         // Give the non-elevated instance time to release its KRP socket and WebView2 profile lock.
         std::thread::sleep(std::time::Duration::from_millis(650));
@@ -1252,7 +1265,8 @@ pub fn run() {
                 #[cfg(not(mobile))]
                 {
                     #[cfg(feature = "role-agent")]
-                    let hide_on_boot = state.agent_backend.silent_autostart();
+                    let hide_on_boot =
+                        cli_loginwindow_agent || state.agent_backend.silent_autostart();
                     #[cfg(not(feature = "role-agent"))]
                     let hide_on_boot = true;
                     if hide_on_boot {
@@ -1262,28 +1276,36 @@ pub fn run() {
                     }
                 }
                 #[cfg(mobile)]
-                let _ = cli_autostart;
+                let _ = (cli_autostart, cli_loginwindow_agent);
             }
             app.manage(state);
             #[cfg(not(mobile))]
-            if let Some(st) = app.try_state::<RemoteAppState>() {
-                let eng = mcp::create_gui_mcp_engine(app.handle().clone());
-                let mcp_port = mcp::spawn_mcp_http_server(
-                    Arc::clone(&eng),
-                    &st.data_dir,
-                    kuku_remote::DEFAULT_REMOTE_MCP_PORT,
-                );
-                st.mcp_http_port
-                    .store(mcp_port, std::sync::atomic::Ordering::SeqCst);
-                if let Ok(mut g) = st.mcp_engine.lock() {
-                    *g = Some(eng);
+            if !cli_loginwindow_agent {
+                if let Some(st) = app.try_state::<RemoteAppState>() {
+                    let eng = mcp::create_gui_mcp_engine(app.handle().clone());
+                    let mcp_port = mcp::spawn_mcp_http_server(
+                        Arc::clone(&eng),
+                        &st.data_dir,
+                        kuku_remote::DEFAULT_REMOTE_MCP_PORT,
+                    );
+                    st.mcp_http_port
+                        .store(mcp_port, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(mut g) = st.mcp_engine.lock() {
+                        *g = Some(eng);
+                    }
                 }
             }
             if let Some(st) = app.try_state::<RemoteAppState>() {
-                commands::try_auto_restore_agent_hosting(&st);
+                if cli_loginwindow_agent {
+                    commands::force_start_loginwindow_hosting(&st);
+                } else {
+                    commands::try_auto_restore_agent_hosting(&st);
+                }
             }
-            desktop_tray::setup_desktop_tray(app.handle());
-            desktop_tray::refresh_desktop_tray_and_guard(app.handle());
+            if !cli_loginwindow_agent {
+                desktop_tray::setup_desktop_tray(app.handle());
+                desktop_tray::refresh_desktop_tray_and_guard(app.handle());
+            }
             let watcher_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick: u32 = 0;
@@ -1452,12 +1474,18 @@ pub fn run() {
             commands::resolve_incoming_control_approval,
             commands::get_desktop_permissions,
             commands::request_desktop_permission,
+            commands::get_macos_prelogin_status,
+            commands::install_macos_prelogin_service,
+            commands::uninstall_macos_prelogin_service,
+            commands::trigger_macos_filevault_authrestart,
             commands::request_mobile_screen_capture,
             commands::open_mobile_permission_wizard,
             commands::set_mobile_system_bar_theme,
             commands::check_mobile_biometric,
             commands::authenticate_mobile_biometric,
             commands::ensure_mobile_camera_permission,
+            commands::set_android_auto_pip_state,
+            commands::enter_android_pip_mode,
             commands::check_app_update,
             commands::download_and_install_app_update,
             commands::open_external_url,

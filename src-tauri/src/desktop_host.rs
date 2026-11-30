@@ -415,6 +415,11 @@ mod platform {
             out_ptr: *mut *mut u8,
             out_len: *mut usize,
         ) -> i32;
+        fn kuku_macos_capture_take_audio_pcm24k(
+            after_seq: u32,
+            out_seq: *mut u32,
+            out_pcm960: *mut i16,
+        ) -> i32;
         fn kuku_macos_capture_latest_seq() -> u32;
         fn kuku_macos_capture_latest_h264_seq() -> u32;
         fn kuku_macos_capture_take_rgba(
@@ -1008,6 +1013,58 @@ mod platform {
         let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
         unsafe { kuku_macos_free_buffer(ptr_out) };
         Some((is_hevc != 0, w, h, seq, is_key != 0, data))
+    }
+
+    struct MacEncodedAudioState {
+        last_raw_seq: u32,
+        encoder: kuku_proto::ImaAdpcmStereoEncoder,
+        ring: std::collections::VecDeque<(u32, std::sync::Arc<Vec<u8>>)>,
+    }
+
+    static MAC_AUDIO_STATE: std::sync::OnceLock<std::sync::Mutex<MacEncodedAudioState>> =
+        std::sync::OnceLock::new();
+
+    pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8>>)> {
+        let lock = MAC_AUDIO_STATE.get_or_init(|| {
+            std::sync::Mutex::new(MacEncodedAudioState {
+                last_raw_seq: 0,
+                encoder: kuku_proto::ImaAdpcmStereoEncoder::new(24_000),
+                ring: std::collections::VecDeque::with_capacity(32),
+            })
+        });
+        let mut st = lock.lock().ok()?;
+        let mut pcm = [0i16; 960];
+        for _ in 0..8 {
+            let mut raw_seq = 0u32;
+            let ok = unsafe {
+                kuku_macos_capture_take_audio_pcm24k(
+                    st.last_raw_seq,
+                    &mut raw_seq,
+                    pcm.as_mut_ptr(),
+                )
+            };
+            if ok != 1 || raw_seq == 0 {
+                break;
+            }
+            st.last_raw_seq = raw_seq;
+            if let Some(pkt) = st.encoder.encode_frame(&pcm) {
+                let enc_seq = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                while st.ring.len() >= 28 {
+                    st.ring.pop_front();
+                }
+                st.ring.push_back((enc_seq, std::sync::Arc::new(pkt)));
+            }
+        }
+        if st.ring.is_empty() {
+            return None;
+        }
+        if after_seq == 0 {
+            return st.ring.back().cloned();
+        }
+        st.ring
+            .iter()
+            .find(|(s, _)| s.wrapping_sub(after_seq) < 0x8000_0000 && *s != after_seq)
+            .cloned()
     }
 
     pub fn take_captured_h264(after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
@@ -3772,6 +3829,221 @@ mod platform {
         None
     }
 
+    static WIN_AUDIO_LAST_POLL_MS: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    static WIN_AUDIO_WORKER_STARTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static WIN_AUDIO_RING: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::VecDeque<(u32, std::sync::Arc<Vec<u8>>)>>,
+    > = std::sync::OnceLock::new();
+
+    fn win_monotonic_ms() -> u64 {
+        static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+    }
+
+    fn ensure_win_wasapi_loopback_worker() {
+        if WIN_AUDIO_WORKER_STARTED
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        std::thread::spawn(|| {
+            use windows::Win32::Media::Audio::{
+                AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, AUDCLNT_STREAMFLAGS_LOOPBACK,
+                AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient, IAudioClient,
+                IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eConsole,
+                eRender,
+            };
+            use windows::Win32::System::Com::{
+                CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            };
+
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let ring_lock = WIN_AUDIO_RING
+                .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(32)));
+
+            loop {
+                if win_monotonic_ms().saturating_sub(WIN_AUDIO_LAST_POLL_MS.load(Ordering::Relaxed))
+                    > 4_000
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    continue;
+                }
+
+                let init_res: Result<(IAudioClient, IAudioCaptureClient), ()> = unsafe {
+                    (|| {
+                        let enumerator: IMMDeviceEnumerator =
+                            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                                .map_err(|_| ())?;
+                        let device = enumerator
+                            .GetDefaultAudioEndpoint(eRender, eConsole)
+                            .map_err(|_| ())?;
+                        let audio_client: IAudioClient =
+                            device.Activate(CLSCTX_ALL, None).map_err(|_| ())?;
+                        let wfx = WAVEFORMATEX {
+                            wFormatTag: WAVE_FORMAT_PCM as u16,
+                            nChannels: 2,
+                            nSamplesPerSec: 24_000,
+                            nAvgBytesPerSec: 24_000 * 4,
+                            nBlockAlign: 4,
+                            wBitsPerSample: 16,
+                            cbSize: 0,
+                        };
+                        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                        audio_client
+                            .Initialize(
+                                AUDCLNT_SHAREMODE_SHARED,
+                                flags,
+                                400_000, // 40ms buffer in 100ns units
+                                0,
+                                &wfx,
+                                None,
+                            )
+                            .map_err(|_| ())?;
+                        let cap_client: IAudioCaptureClient =
+                            audio_client.GetService().map_err(|_| ())?;
+                        audio_client.Start().map_err(|_| ())?;
+                        Ok((audio_client, cap_client))
+                    })()
+                };
+
+                let Ok((audio_client, cap_client)) = init_res else {
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                    continue;
+                };
+
+                let mut encoder = kuku_proto::ImaAdpcmStereoEncoder::new(24_000);
+                let mut accum: Vec<i16> = Vec::with_capacity(1920);
+                loop {
+                    if win_monotonic_ms()
+                        .saturating_sub(WIN_AUDIO_LAST_POLL_MS.load(Ordering::Relaxed))
+                        > 4_000
+                    {
+                        unsafe {
+                            let _ = audio_client.Stop();
+                        }
+                        break;
+                    }
+                    let mut got_any = false;
+                    let mut stream_broken = false;
+                    loop {
+                        let next_frames = match unsafe { cap_client.GetNextPacketSize() } {
+                            Ok(n) => n,
+                            Err(_) => {
+                                stream_broken = true;
+                                break;
+                            }
+                        };
+                        if next_frames == 0 {
+                            break;
+                        }
+                        got_any = true;
+                        let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                        let mut num_frames = 0u32;
+                        let mut flags = 0u32;
+                        if unsafe {
+                            cap_client.GetBuffer(
+                                &mut data_ptr,
+                                &mut num_frames,
+                                &mut flags,
+                                None,
+                                None,
+                            )
+                        }
+                        .is_err()
+                        {
+                            stream_broken = true;
+                            break;
+                        }
+                        let sample_count = (num_frames as usize) * 2;
+                        if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null()
+                        {
+                            accum.resize(accum.len() + sample_count, 0);
+                        } else {
+                            let slice = unsafe {
+                                std::slice::from_raw_parts(data_ptr as *const i16, sample_count)
+                            };
+                            accum.extend_from_slice(slice);
+                        }
+                        let _ = unsafe { cap_client.ReleaseBuffer(num_frames) };
+
+                        while accum.len() >= 960 {
+                            let frame_slice = &accum[..960];
+                            if let Some(pkt) = encoder.encode_frame(frame_slice) {
+                                let seq = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+                                if let Ok(mut q) = ring_lock.lock() {
+                                    while q.len() >= 28 {
+                                        q.pop_front();
+                                    }
+                                    q.push_back((seq, std::sync::Arc::new(pkt)));
+                                }
+                            }
+                            accum.drain(..960);
+                        }
+                    }
+                    if stream_broken {
+                        unsafe {
+                            let _ = audio_client.Stop();
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        break;
+                    }
+                    if !got_any {
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                }
+            }
+        });
+    }
+
+    pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8>>)> {
+        WIN_AUDIO_LAST_POLL_MS.store(win_monotonic_ms(), Ordering::Relaxed);
+        ensure_win_wasapi_loopback_worker();
+        let q = WIN_AUDIO_RING.get()?.lock().ok()?;
+        if q.is_empty() {
+            return None;
+        }
+        if after_seq == 0 {
+            return q.back().cloned();
+        }
+        q.iter()
+            .find(|(s, _)| s.wrapping_sub(after_seq) < 0x8000_0000 && *s != after_seq)
+            .cloned()
+    }
+
+    fn set_windows_endpoint_mute(mute: bool) -> bool {
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+        use windows::Win32::Media::Audio::{
+            IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+        };
+        use windows::Win32::System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        };
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            else {
+                return false;
+            };
+            let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+                return false;
+            };
+            let Ok(ep_vol): Result<IAudioEndpointVolume, _> = device.Activate(CLSCTX_ALL, None)
+            else {
+                return false;
+            };
+            ep_vol.SetMute(mute, std::ptr::null()).is_ok()
+        }
+    }
+
     pub fn latest_capture_seq() -> u32 {
         WIN_CAPTURE_SEQ.load(Ordering::Relaxed)
     }
@@ -4318,9 +4590,17 @@ mod platform {
                 send_vk_chord(&[0x5B, 0x10, 0x53]); // Win+Shift+S
                 Ok("sent Win+Shift+S".into())
             }
-            "host_mute_on" | "host_mute_off" => {
-                send_vk_tap(0xAD); // VK_VOLUME_MUTE
-                Ok("toggled Windows volume mute".into())
+            "host_mute_on" => {
+                if !set_windows_endpoint_mute(true) {
+                    send_vk_tap(0xAD);
+                }
+                Ok("muted Windows host output".into())
+            }
+            "host_mute_off" => {
+                if !set_windows_endpoint_mute(false) {
+                    send_vk_tap(0xAD);
+                }
+                Ok("unmuted Windows host output".into())
             }
             "wake_screen" => {
                 send_vk_tap(0x10); // benign Shift tap wakes display
@@ -4629,6 +4909,10 @@ mod platform {
         None
     }
 
+    pub fn take_captured_audio(_after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8>>)> {
+        None
+    }
+
     pub fn latest_capture_seq() -> u32 {
         0
     }
@@ -4883,7 +5167,7 @@ pub use platform::{
     request_h264_keyframe, request_permission, restore_all_display_resolutions, send_key_combo,
     set_capture_fps, set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode, set_max_height,
     set_monitor_display_resolution, set_privacy_blackout, stop_capture, sync_host_power_keepawake,
-    take_captured_h264, take_captured_rgba, take_captured_video,
+    take_captured_audio, take_captured_h264, take_captured_rgba, take_captured_video,
     try_acquire_single_instance_or_signal_existing, wake_capture,
 };
 

@@ -144,6 +144,18 @@ def patch_manifest_deeplink():
         encoding="utf-8",
     )
 
+    file_paths_cfg = xml_dir / "file_paths.xml"
+    file_paths_cfg.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<paths xmlns:android="http://schemas.android.com/apk/res/android">\n'
+        '    <files-path name="my_app_files" path="." />\n'
+        '    <cache-path name="my_cache_images" path="." />\n'
+        '    <external-files-path name="my_ext_files" path="." />\n'
+        '    <external-path name="my_images" path="." />\n'
+        '</paths>\n',
+        encoding="utf-8",
+    )
+
     manifest = ANDROID_GEN / "app" / "src" / "main" / "AndroidManifest.xml"
     if not manifest.exists():
         return
@@ -152,6 +164,12 @@ def patch_manifest_deeplink():
         text = text.replace(
             "<application\n",
             '<application\n        android:networkSecurityConfig="@xml/network_security_config"\n',
+            1,
+        )
+    if "android:supportsPictureInPicture" not in text:
+        text = text.replace(
+            'android:name=".MainActivity"',
+            'android:supportsPictureInPicture="true"\n            android:name=".MainActivity"',
             1,
         )
     if 'android:scheme="kukuremote"' not in text:
@@ -243,6 +261,7 @@ def patch_main_activity():
     main_kt.write_text(
         """package com.kukuvm.remote
 
+import android.content.res.Configuration
 import android.os.Bundle
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
@@ -256,6 +275,29 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     appWebView = webView
+  }
+
+  override fun onUserLeaveHint() {
+    super.onUserLeaveHint()
+    KukuPipBridge.maybeEnterOnUserLeave(this)
+  }
+
+  override fun onPause() {
+    super.onPause()
+    if (isInPictureInPictureMode) {
+      runCatching {
+        appWebView?.onResume()
+        appWebView?.resumeTimers()
+      }
+    }
+  }
+
+  override fun onPictureInPictureModeChanged(
+    isInPictureInPictureMode: Boolean,
+    newConfig: Configuration,
+  ) {
+    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    KukuPipBridge.notifyWebViewPipChanged(appWebView, isInPictureInPictureMode)
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {

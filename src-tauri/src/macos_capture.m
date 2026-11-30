@@ -15,6 +15,9 @@
 #include <time.h>
 
 #define KUKU_H264_RING_CAP 96
+#define KUKU_AUDIO_PCM_RING_CAP 32
+#define KUKU_AUDIO_FRAME_SAMPLES 480
+#define KUKU_AUDIO_PCM_LEN 960
 
 typedef struct {
     uint8_t *data;
@@ -67,9 +70,21 @@ typedef struct {
     size_t _h264Count;
     uint32_t _h264Seq;
     uint32_t _highestTakenSeq;
+
+    // Virtual pre-mute digital system audio mix tap (`SCStreamOutputTypeAudio` @ 48kHz -> 24kHz stereo PCM16)
+    dispatch_queue_t _audioQueue;
+    os_unfair_lock _audioLock;
+    int16_t _audioAccum[KUKU_AUDIO_PCM_LEN];
+    size_t _audioAccumFrames;
+    int16_t _audioRing[KUKU_AUDIO_PCM_RING_CAP][KUKU_AUDIO_PCM_LEN];
+    uint32_t _audioRingSeq[KUKU_AUDIO_PCM_RING_CAP];
+    size_t _audioHead;
+    size_t _audioCount;
+    uint32_t _audioSeq;
 }
 - (void)clearH264RingLocked;
 - (void)pushVideoAnnexB:(uint8_t *)bytes len:(size_t)len width:(uint32_t)w height:(uint32_t)h isKey:(uint8_t)isKey isHevc:(uint8_t)isHevc;
+- (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer;
 - (void)teardownVtSession;
 @end
 
@@ -177,6 +192,9 @@ static void kuku_vt_output_callback(
     OSStatus psStatus = isHevc
         ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, NULL, NULL, &paramCount, &nalHdrLen)
         : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &paramCount, &nalHdrLen);
+    if (isKey && (psStatus != noErr || paramCount == 0)) {
+        isKey = 0;
+    }
     size_t naluLenBytes = (psStatus == noErr && nalHdrLen >= 1 && nalHdrLen <= 4) ? (size_t)nalHdrLen : 4;
 
     CMBlockBufferRef blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer);
@@ -313,6 +331,17 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         _targetFps = 60;
         _fpsExplicitlySet = NO;
         _sampleQueue = dispatch_queue_create("com.kukuvm.remote.scstream", DISPATCH_QUEUE_SERIAL);
+        dispatch_queue_attr_t audioAttr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_SERIAL,
+            QOS_CLASS_USER_INTERACTIVE,
+            0
+        );
+        _audioQueue = dispatch_queue_create("com.kukuvm.remote.scaudio", audioAttr);
+        _audioLock = OS_UNFAIR_LOCK_INIT;
+        _audioAccumFrames = 0;
+        _audioHead = 0;
+        _audioCount = 0;
+        _audioSeq = 0;
         _vtSession = NULL;
         _vtWidth = 0;
         _vtHeight = 0;
@@ -495,10 +524,14 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
     }
 
     VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
-    // Strict zero B-frames (`AllowFrameReordering = NO`) + zero lookahead (`MaxFrameDelayCount = 0`)
-    // + speed priority for <1.5ms hardware encode latency with 0 buffered frames!
+    // Strict zero B-frames (`AllowFrameReordering = NO`) + closed-GOP IDRs (`AllowOpenGOP = NO`)
+    // + zero lookahead (`MaxFrameDelayCount = 0`) + explicit ITU-R BT.709 color tags!
     VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse);
     VTSessionSetProperty(session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, kCMFormatDescriptionColorPrimaries_ITU_R_709_2);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_TransferFunction, kCMFormatDescriptionTransferFunction_ITU_R_709_2);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2);
     int32_t zeroFrameDelay = 0;
     CFNumberRef delayNum = CFNumberCreate(NULL, kCFNumberSInt32Type, &zeroFrameDelay);
     if (delayNum) {
@@ -566,11 +599,129 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
     os_unfair_lock_unlock(&_lock);
 }
 
+- (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (!fmt) return;
+    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+    if (!asbd || asbd->mChannelsPerFrame == 0) return;
+
+    CMItemCount numFrames = CMSampleBufferGetNumSamples(sampleBuffer);
+    if (numFrames <= 0 || numFrames > 16384) return;
+
+    uint8_t ablStorage[sizeof(AudioBufferList) + 8 * sizeof(AudioBuffer)];
+    memset(ablStorage, 0, sizeof(ablStorage));
+    CMBlockBufferRef blockBuf = NULL;
+    OSStatus st = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer,
+        NULL,
+        (AudioBufferList *)ablStorage,
+        sizeof(ablStorage),
+        NULL,
+        NULL,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+        &blockBuf
+    );
+    if (st != noErr) {
+        if (blockBuf) CFRelease(blockBuf);
+        return;
+    }
+
+    AudioBufferList *abl = (AudioBufferList *)ablStorage;
+    BOOL isFloat = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+    BOOL nonInterleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    uint32_t ch = asbd->mChannelsPerFrame;
+    double srcRate = asbd->mSampleRate > 1000.0 ? asbd->mSampleRate : 48000.0;
+    size_t step = (srcRate >= 40000.0) ? 2 : 1;
+
+    if (abl->mNumberBuffers == 0 || !abl->mBuffers[0].mData) {
+        if (blockBuf) CFRelease(blockBuf);
+        return;
+    }
+
+    for (size_t i = 0; i + (step - 1) < (size_t)numFrames; i += step) {
+        float lSum = 0.0f;
+        float rSum = 0.0f;
+        for (size_t k = 0; k < step; k++) {
+            size_t idx = i + k;
+            float lVal = 0.0f;
+            float rVal = 0.0f;
+            if (isFloat && asbd->mBitsPerChannel == 32) {
+                if (nonInterleaved) {
+                    const float *bL = (const float *)abl->mBuffers[0].mData;
+                    const float *bR = (abl->mNumberBuffers > 1 && abl->mBuffers[1].mData)
+                        ? (const float *)abl->mBuffers[1].mData
+                        : bL;
+                    lVal = bL[idx];
+                    rVal = bR[idx];
+                } else {
+                    const float *inter = (const float *)abl->mBuffers[0].mData;
+                    lVal = inter[idx * ch];
+                    rVal = ch > 1 ? inter[idx * ch + 1] : lVal;
+                }
+            } else if (!isFloat && asbd->mBitsPerChannel == 16) {
+                if (nonInterleaved) {
+                    const int16_t *bL = (const int16_t *)abl->mBuffers[0].mData;
+                    const int16_t *bR = (abl->mNumberBuffers > 1 && abl->mBuffers[1].mData)
+                        ? (const int16_t *)abl->mBuffers[1].mData
+                        : bL;
+                    lVal = (float)bL[idx] / 32768.0f;
+                    rVal = (float)bR[idx] / 32768.0f;
+                } else {
+                    const int16_t *inter = (const int16_t *)abl->mBuffers[0].mData;
+                    lVal = (float)inter[idx * ch] / 32768.0f;
+                    rVal = ch > 1 ? ((float)inter[idx * ch + 1] / 32768.0f) : lVal;
+                }
+            }
+            lSum += lVal;
+            rSum += rVal;
+        }
+        float lAvg = (lSum / (float)step) * 32767.0f;
+        float rAvg = (rSum / (float)step) * 32767.0f;
+        if (lAvg > 32767.0f) lAvg = 32767.0f;
+        if (lAvg < -32768.0f) lAvg = -32768.0f;
+        if (rAvg > 32767.0f) rAvg = 32767.0f;
+        if (rAvg < -32768.0f) rAvg = -32768.0f;
+
+        _audioAccum[_audioAccumFrames * 2] = (int16_t)lAvg;
+        _audioAccum[_audioAccumFrames * 2 + 1] = (int16_t)rAvg;
+        _audioAccumFrames += 1;
+
+        if (_audioAccumFrames >= KUKU_AUDIO_FRAME_SAMPLES) {
+            os_unfair_lock_lock(&_audioLock);
+            _audioSeq += 1;
+            if (_audioSeq == 0) _audioSeq = 1;
+            size_t slotIdx;
+            if (_audioCount < KUKU_AUDIO_PCM_RING_CAP) {
+                slotIdx = (_audioHead + _audioCount) % KUKU_AUDIO_PCM_RING_CAP;
+                _audioCount += 1;
+            } else {
+                slotIdx = _audioHead;
+                _audioHead = (_audioHead + 1) % KUKU_AUDIO_PCM_RING_CAP;
+            }
+            memcpy(_audioRing[slotIdx], _audioAccum, sizeof(_audioAccum));
+            _audioRingSeq[slotIdx] = _audioSeq;
+            os_unfair_lock_unlock(&_audioLock);
+            _audioAccumFrames = 0;
+        }
+    }
+
+    if (blockBuf) {
+        CFRelease(blockBuf);
+    }
+}
+
 - (void)stream:(SCStream *)stream
 didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
         ofType:(SCStreamOutputType)type {
     (void)stream;
-    if (type != SCStreamOutputTypeScreen || !sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
+    if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
+        return;
+    }
+    if (type == SCStreamOutputTypeAudio) {
+        [self handleAudioSampleBuffer:sampleBuffer];
+        return;
+    }
+    if (type != SCStreamOutputTypeScreen) {
         return;
     }
 
@@ -823,6 +974,8 @@ static int kuku_silent_window_list_has_screen_capture(void) {
     return granted;
 }
 
+int kuku_macos_query_session_lock_state(int *out_logged_in, int *out_screen_locked);
+
 int kuku_macos_preflight_screen_capture(void) {
     if (!gLegacyDefaultsCleaned) {
         gLegacyDefaultsCleaned = 1;
@@ -834,6 +987,15 @@ int kuku_macos_preflight_screen_capture(void) {
     if (CGPreflightScreenCaptureAccess()) {
         gScreenCaptureConfirmed = 1;
         return 1;
+    }
+    if (geteuid() == 0) {
+        int loggedIn = 1;
+        int locked = 0;
+        kuku_macos_query_session_lock_state(&loggedIn, &locked);
+        if (!loggedIn) {
+            // Root LoginWindow agent runs before any Aqua user TCC session is mounted.
+            return 1;
+        }
     }
     if (kuku_silent_window_list_has_screen_capture()) {
         gScreenCaptureConfirmed = 1;
@@ -866,6 +1028,14 @@ int kuku_macos_request_screen_capture(void) {
 }
 
 int kuku_macos_is_accessibility_trusted(void) {
+    if (geteuid() == 0) {
+        int loggedIn = 1;
+        int locked = 0;
+        kuku_macos_query_session_lock_state(&loggedIn, &locked);
+        if (!loggedIn) {
+            return 1;
+        }
+    }
     NSDictionary *opts = @{(__bridge id)kAXTrustedCheckOptionPrompt : @NO};
     return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts) ? 1 : 0;
 }
@@ -919,6 +1089,10 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
     cap->_forceKeyframe = YES;
     [cap clearH264RingLocked];
     os_unfair_lock_unlock(&cap->_lock);
+    os_unfair_lock_lock(&cap->_audioLock);
+    cap->_audioHead = 0;
+    cap->_audioCount = 0;
+    os_unfair_lock_unlock(&cap->_audioLock);
     [cap teardownVtSession];
     if (oldStream) {
         [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
@@ -987,10 +1161,15 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
         cfg.width = outW;
         cfg.height = outH;
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+        cfg.colorSpaceName = kCGColorSpaceSRGB;
         // Never bake the host OS cursor into the video stream: clients render their own 0ms local
         // cursor (native CSS cursor on desktop, single virtual cursor on mobile) via OP_CURSOR_SHAPE_SYNC.
         cfg.showsCursor = NO;
-        cfg.capturesAudio = NO;
+        // Virtual pre-mute system audio capture (unaffected by macOS output mute / speaker volume!)
+        cfg.capturesAudio = YES;
+        cfg.sampleRate = 48000;
+        cfg.channelCount = 2;
+        cfg.excludesCurrentProcessAudio = YES;
         cfg.queueDepth = 2;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
 
@@ -1001,6 +1180,8 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
             dispatch_semaphore_signal(sem);
             return;
         }
+        NSError *audioAddErr = nil;
+        [stream addStreamOutput:cap type:SCStreamOutputTypeAudio sampleHandlerQueue:cap->_audioQueue error:&audioAddErr];
 
         [stream startCaptureWithCompletionHandler:^(NSError * _Nullable startErr) {
             if (startErr) {
@@ -1038,6 +1219,10 @@ void kuku_macos_capture_stop(void) {
     cap->_active = NO;
     [cap clearH264RingLocked];
     os_unfair_lock_unlock(&cap->_lock);
+    os_unfair_lock_lock(&cap->_audioLock);
+    cap->_audioHead = 0;
+    cap->_audioCount = 0;
+    os_unfair_lock_unlock(&cap->_audioLock);
     [cap teardownVtSession];
     if (oldStream) {
         [oldStream stopCaptureWithCompletionHandler:^(NSError * _Nullable err) { (void)err; }];
@@ -1103,8 +1288,12 @@ void kuku_macos_capture_set_max_height(uint32_t max_h) {
         cfg.width = targetW;
         cfg.height = targetH;
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+        cfg.colorSpaceName = kCGColorSpaceSRGB;
         cfg.showsCursor = NO;
-        cfg.capturesAudio = NO;
+        cfg.capturesAudio = YES;
+        cfg.sampleRate = 48000;
+        cfg.channelCount = 2;
+        cfg.excludesCurrentProcessAudio = YES;
         cfg.queueDepth = 2;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)curFps);
         [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
@@ -1138,8 +1327,12 @@ void kuku_macos_capture_set_fps(uint32_t fps) {
         cfg.width = curW;
         cfg.height = curH;
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+        cfg.colorSpaceName = kCGColorSpaceSRGB;
         cfg.showsCursor = NO;
-        cfg.capturesAudio = NO;
+        cfg.capturesAudio = YES;
+        cfg.sampleRate = 48000;
+        cfg.channelCount = 2;
+        cfg.excludesCurrentProcessAudio = YES;
         cfg.queueDepth = 2;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
         [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
@@ -1182,12 +1375,51 @@ void kuku_macos_capture_wake(uint32_t wake_fps) {
         cfg.width = curW;
         cfg.height = curH;
         cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+        cfg.colorSpaceName = kCGColorSpaceSRGB;
         cfg.showsCursor = NO;
-        cfg.capturesAudio = NO;
+        cfg.capturesAudio = YES;
+        cfg.sampleRate = 48000;
+        cfg.channelCount = 2;
+        cfg.excludesCurrentProcessAudio = YES;
         cfg.queueDepth = 2;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)wake_fps);
         [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
     }
+}
+
+int kuku_macos_capture_take_audio_pcm24k(
+    uint32_t after_seq,
+    uint32_t *out_seq,
+    int16_t *out_pcm960
+) {
+    if (!out_seq || !out_pcm960) return 0;
+    KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
+    os_unfair_lock_lock(&cap->_audioLock);
+    if (cap->_audioCount == 0) {
+        os_unfair_lock_unlock(&cap->_audioLock);
+        return 0;
+    }
+    size_t chosenOffset = cap->_audioCount;
+    if (after_seq == 0) {
+        chosenOffset = cap->_audioCount - 1;
+    } else {
+        for (size_t i = 0; i < cap->_audioCount; i++) {
+            size_t idx = (cap->_audioHead + i) % KUKU_AUDIO_PCM_RING_CAP;
+            if ((int32_t)(cap->_audioRingSeq[idx] - after_seq) > 0) {
+                chosenOffset = i;
+                break;
+            }
+        }
+    }
+    if (chosenOffset >= cap->_audioCount) {
+        os_unfair_lock_unlock(&cap->_audioLock);
+        return 0;
+    }
+    size_t slotIdx = (cap->_audioHead + chosenOffset) % KUKU_AUDIO_PCM_RING_CAP;
+    *out_seq = cap->_audioRingSeq[slotIdx];
+    memcpy(out_pcm960, cap->_audioRing[slotIdx], sizeof(int16_t) * KUKU_AUDIO_PCM_LEN);
+    os_unfair_lock_unlock(&cap->_audioLock);
+    return 1;
 }
 
 int kuku_macos_capture_take_video(

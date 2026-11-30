@@ -92,6 +92,8 @@ interface RemoteStageViewProps {
   rightClickModeHeld?: boolean;
   onRightClickModeHold?: (held: boolean) => void;
   onModifierHold?: (bit: number, held: boolean) => void;
+  remoteAudioEnabled?: boolean;
+  onToggleRemoteAudio?: () => void;
   hostMuted?: boolean;
   onToggleHostMuted?: () => void;
   restoreSoundOnExit?: boolean;
@@ -354,7 +356,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     virtualCursor,
     virtualCursorLiveRef,
     virtualCursorDomRef,
-    pointerSpeed = 1.3,
+    pointerSpeed = 1.0,
     onChangePointerSpeed,
     autoHideCursor = true,
     onToggleAutoHideCursor,
@@ -365,6 +367,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     rightClickModeHeld = false,
     onRightClickModeHold,
     onModifierHold,
+    remoteAudioEnabled = true,
+    onToggleRemoteAudio,
     hostMuted = false,
     onToggleHostMuted,
     restoreSoundOnExit = true,
@@ -450,6 +454,20 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       return next;
     });
   };
+
+  useEffect(() => {
+    const onPip = (ev: Event) => {
+      const active = Boolean((ev as CustomEvent<{ active?: boolean }>).detail?.active);
+      if (active) {
+        setMobileActionsOpen(false);
+        setMobileKeyboardOpen(false);
+        setSignalPopupOpen(false);
+        setLagPopupOpen(false);
+      }
+    };
+    window.addEventListener("kuku-system-pip", onPip);
+    return () => window.removeEventListener("kuku-system-pip", onPip);
+  }, []);
 
   useEffect(() => {
     if (!stageBackHandlerRef) return;
@@ -692,6 +710,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onPushClipboard={onPushClipboard}
           onPullClipboard={onPullClipboard}
           onOpenFileTransfer={onOpenFileTransfer}
+          remoteAudioEnabled={remoteAudioEnabled}
+          onToggleRemoteAudio={onToggleRemoteAudio}
           hostMuted={hostMuted}
           onToggleHostMuted={onToggleHostMuted}
           blackoutEnabled={blackoutEnabled}
@@ -2016,6 +2036,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onToggleViewOnlyMode={() => onToggleViewOnlyMode?.()}
                     landscapeRotated={isLandscapeStage}
                     onToggleRotateScreen={() => onToggleRotateScreen?.()}
+                    remoteAudioEnabled={remoteAudioEnabled}
+                    onToggleRemoteAudio={() => onToggleRemoteAudio?.()}
                     hostMuted={hostMuted}
                     onToggleHostMuted={() => onToggleHostMuted?.()}
                     restoreSoundOnExit={restoreSoundOnExit}

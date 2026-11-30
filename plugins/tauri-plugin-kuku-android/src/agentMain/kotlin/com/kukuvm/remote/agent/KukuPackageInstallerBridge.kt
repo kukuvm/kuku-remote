@@ -1,5 +1,6 @@
 package com.kukuvm.remote.agent
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInstaller
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import java.io.File
@@ -23,6 +25,18 @@ data class InstallSessionStatus(
     val statusCode: Int,
     val message: String?,
 )
+
+private fun balAllowedBundle(): Bundle? {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        ActivityOptions.makeBasic()
+            .setPendingIntentBackgroundActivityStartMode(
+                ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
+            )
+            .toBundle()
+    } else {
+        null
+    }
+}
 
 /**
  * Receives `PackageInstaller.Session.commit` status callbacks declared in `agent` / `full` manifests.
@@ -40,11 +54,31 @@ class PackageInstallStatusReceiver : BroadcastReceiver() {
                 @Suppress("DEPRECATION")
                 intent.getParcelableExtra(Intent.EXTRA_INTENT)
             }
-            confirmIntent?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             if (confirmIntent != null) {
-                // Attempt foreground launch when allowed, and also post a notification so Android 10+
-                // background activity launch (BAL) restrictions never block user confirmation.
-                runCatching { context.startActivity(confirmIntent) }
+                // Prefer launching directly from the live foreground Activity when visible so
+                // Android 14–16 BAL rules on HyperOS / ColorOS / OriginOS / OneUI never block confirmation!
+                val liveAct = KukuAgentPlugin.activeActivity()
+                var launchedFromFg = false
+                if (liveAct != null && !liveAct.isFinishing && !liveAct.isDestroyed) {
+                    liveAct.runOnUiThread {
+                        runCatching {
+                            val fgIntent = Intent(confirmIntent).apply {
+                                flags = flags and Intent.FLAG_ACTIVITY_NEW_TASK.inv()
+                            }
+                            liveAct.startActivity(fgIntent)
+                        }.onFailure {
+                            runCatching {
+                                confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                liveAct.startActivity(confirmIntent)
+                            }
+                        }
+                    }
+                    launchedFromFg = true
+                }
+                if (!launchedFromFg) {
+                    confirmIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    runCatching { context.startActivity(confirmIntent) }
+                }
                 postInstallConfirmationNotification(context, sessionId, confirmIntent)
             }
             return
@@ -74,8 +108,14 @@ class PackageInstallStatusReceiver : BroadcastReceiver() {
             )
             nm.createNotificationChannel(ch)
         }
+        val navIntent = Intent(confirmIntent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val pendingConfirm = PendingIntent.getActivity(context, 4800 + sessionId, confirmIntent, piFlags)
+        val opts = balAllowedBundle()
+        val pendingConfirm = if (opts != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.JELLY_BEAN) {
+            PendingIntent.getActivity(context, 4800 + sessionId, navIntent, piFlags, opts)
+        } else {
+            PendingIntent.getActivity(context, 4800 + sessionId, navIntent, piFlags)
+        }
         val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             Notification.Builder(context, channelId)
         } else {

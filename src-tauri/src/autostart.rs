@@ -12,6 +12,59 @@ use std::path::Path;
 use std::path::PathBuf;
 
 pub const MACOS_LAUNCH_AGENT_LABEL: &str = "com.kukuvm.remote.autostart";
+pub const MACOS_LOGINWINDOW_AGENT_LABEL: &str = "com.kukuvm.remote.loginwindow";
+pub const MACOS_LOGINWINDOW_PLIST_PATH: &str =
+    "/Library/LaunchAgents/com.kukuvm.remote.loginwindow.plist";
+pub const MACOS_SYSTEM_HOST_DATA_DIR: &str =
+    "/Library/Application Support/KuKuRemote/SystemHost";
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MacosPreloginStatus {
+    pub supported: bool,
+    pub service_installed: bool,
+    pub filevault_active: bool,
+    pub authrestart_supported: bool,
+}
+
+pub fn format_macos_loginwindow_agent_plist(exe_path: &str) -> String {
+    let escaped = exe_path
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>{MACOS_LOGINWINDOW_AGENT_LABEL}</string>
+  <key>LimitLoadToSessionType</key>
+  <array>
+    <string>LoginWindow</string>
+  </array>
+  <key>ProgramArguments</key>
+  <array>
+    <string>{escaped}</string>
+    <string>--autostart</string>
+    <string>--loginwindow-agent</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>KUKU_REMOTE_DATA_DIR</key>
+    <string>{MACOS_SYSTEM_HOST_DATA_DIR}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+</dict>
+</plist>
+"#
+    )
+}
 
 pub fn format_macos_launch_agent_plist(exe_path: &str) -> String {
     let escaped = exe_path
@@ -342,6 +395,191 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_admin_shell(shell_cmd: &str) -> Result<(), String> {
+    let escaped = shell_cmd.replace('\\', "\\\\").replace('"', "\\\"");
+    let script = format!("do shell script \"{escaped}\" with administrator privileges");
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|e| format!("无法调用 macOS 管理员授权组件: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        if stderr.contains("-128") || stderr.to_ascii_lowercase().contains("canceled") {
+            Err("已取消管理员密码授权".to_owned())
+        } else if stderr.is_empty() {
+            Err("管理员权限执行失败".to_owned())
+        } else {
+            Err(format!("管理员权限执行失败: {stderr}"))
+        }
+    }
+}
+
+pub fn get_macos_prelogin_status() -> MacosPreloginStatus {
+    #[cfg(target_os = "macos")]
+    {
+        let service_installed = Path::new(MACOS_LOGINWINDOW_PLIST_PATH).is_file();
+        let filevault_active = std::process::Command::new("/usr/bin/fdesetup")
+            .arg("isactive")
+            .output()
+            .is_ok_and(|o| {
+                o.status.success()
+                    || String::from_utf8_lossy(&o.stdout)
+                        .trim()
+                        .eq_ignore_ascii_case("true")
+            });
+        let authrestart_supported = std::process::Command::new("/usr/bin/fdesetup")
+            .arg("supportsauthrestart")
+            .output()
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case("true")
+            });
+        MacosPreloginStatus {
+            supported: true,
+            service_installed,
+            filevault_active,
+            authrestart_supported,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        MacosPreloginStatus {
+            supported: false,
+            service_installed: false,
+            filevault_active: false,
+            authrestart_supported: false,
+        }
+    }
+}
+
+pub fn install_macos_prelogin_service(user_data_dir: &Path) -> Result<MacosPreloginStatus, String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Ensure post-login user LaunchAgent is also active for seamless LoginWindow -> Aqua handoff.
+        let _ = set_autostart_enabled(true);
+
+        let exe = current_executable_string()?;
+        let stage_dir = user_data_dir.join("prelogin-stage");
+        let _ = fs::remove_dir_all(&stage_dir);
+        fs::create_dir_all(&stage_dir)
+            .map_err(|e| format!("创建临时安装目录失败: {e}"))?;
+        if let Ok(meta) = fs::metadata(&stage_dir) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o700);
+            let _ = fs::set_permissions(&stage_dir, perms);
+        }
+
+        let stage_data = stage_dir.join("SystemHost");
+        fs::create_dir_all(&stage_data)
+            .map_err(|e| format!("创建系统宿主配置目录失败: {e}"))?;
+
+        if let Ok(entries) = fs::read_dir(user_data_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if fname.ends_with(".json") || fname.ends_with(".txt") || fname.ends_with(".key") {
+                    let _ = fs::copy(&p, stage_data.join(fname));
+                }
+            }
+        }
+
+        // Force `hosting_remembered = true`, `remember_hosting_state = true`, `silent_autostart = true`
+        // inside SystemHost's `host_security.json` so LoginWindow boot always starts listening immediately.
+        let sec_path = stage_data.join("host_security.json");
+        let mut sec_json: serde_json::Value = fs::read_to_string(&sec_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = sec_json.as_object_mut() {
+            obj.insert("hosting_remembered".into(), serde_json::Value::Bool(true));
+            obj.insert("remember_hosting_state".into(), serde_json::Value::Bool(true));
+            obj.insert("silent_autostart".into(), serde_json::Value::Bool(true));
+        }
+        if let Ok(serialized) = serde_json::to_string_pretty(&sec_json) {
+            let _ = fs::write(&sec_path, serialized);
+        }
+
+        let stage_plist = stage_dir.join("com.kukuvm.remote.loginwindow.plist");
+        let plist_xml = format_macos_loginwindow_agent_plist(&exe);
+        fs::write(&stage_plist, plist_xml)
+            .map_err(|e| format!("写入 LoginWindow plist 失败: {e}"))?;
+
+        let q_stage_data = shell_single_quote(&stage_data.to_string_lossy());
+        let q_sys_dir = shell_single_quote(MACOS_SYSTEM_HOST_DATA_DIR);
+        let q_stage_plist = shell_single_quote(&stage_plist.to_string_lossy());
+        let q_dest_plist = shell_single_quote(MACOS_LOGINWINDOW_PLIST_PATH);
+        let shell_cmd = format!(
+            "mkdir -p {q_sys_dir} && cp -f {q_stage_data}/* {q_sys_dir}/ 2>/dev/null || true; \
+             chown -R root:wheel {q_sys_dir} && chmod 700 {q_sys_dir} && chmod 600 {q_sys_dir}/* 2>/dev/null || true; \
+             cp -f {q_stage_plist} {q_dest_plist} && chown root:wheel {q_dest_plist} && chmod 644 {q_dest_plist}"
+        );
+        let res = run_macos_admin_shell(&shell_cmd);
+        let _ = fs::remove_dir_all(&stage_dir);
+        res?;
+        Ok(get_macos_prelogin_status())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = user_data_dir;
+        Err("macOS pre-login service is only supported on macOS".to_owned())
+    }
+}
+
+pub fn uninstall_macos_prelogin_service() -> Result<MacosPreloginStatus, String> {
+    #[cfg(target_os = "macos")]
+    {
+        let q_dest_plist = shell_single_quote(MACOS_LOGINWINDOW_PLIST_PATH);
+        let q_sys_dir = shell_single_quote("/Library/Application Support/KuKuRemote");
+        let shell_cmd = format!("rm -f {q_dest_plist} && rm -rf {q_sys_dir}");
+        run_macos_admin_shell(&shell_cmd)?;
+        Ok(get_macos_prelogin_status())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("macOS pre-login service is only supported on macOS".to_owned())
+    }
+}
+
+pub fn trigger_macos_filevault_authrestart() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cmd_path = std::env::temp_dir().join("kuku-filevault-authrestart.command");
+        let script = "#!/bin/zsh\nclear\necho \"=========================================================\"\necho \"  KuKu Remote · FileVault 文件保险箱免锁认证重启\"\necho \"=========================================================\"\necho \"请输入本机管理员登录密码，系统将自动解锁本次重启的 FileVault 预启动层，\"\necho \"重启后将直接进入 macOS 密码登录界面并可立即远程连接：\"\necho \"\"\nsudo /usr/bin/fdesetup authrestart\n";
+        fs::write(&cmd_path, script)
+            .map_err(|e| format!("无法生成免锁重启脚本: {e}"))?;
+        if let Ok(meta) = fs::metadata(&cmd_path) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o700);
+            let _ = fs::set_permissions(&cmd_path, perms);
+        }
+        std::process::Command::new("/usr/bin/open")
+            .arg(&cmd_path)
+            .spawn()
+            .map_err(|e| format!("无法打开终端执行 fdesetup authrestart: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("FileVault authrestart is only supported on macOS".to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -354,6 +592,12 @@ mod tests {
         assert!(plist.contains("<string>--autostart</string>"));
         assert!(plist.contains("<key>RunAtLoad</key>"));
         assert!(plist.contains("<true/>"));
+
+        let lw_plist = format_macos_loginwindow_agent_plist("/Applications/KuKu Remote.app/Contents/MacOS/kuku-remote-app");
+        assert!(lw_plist.contains("<string>com.kukuvm.remote.loginwindow</string>"));
+        assert!(lw_plist.contains("<string>LoginWindow</string>"));
+        assert!(lw_plist.contains("<string>--loginwindow-agent</string>"));
+        assert!(lw_plist.contains("<key>KUKU_REMOTE_DATA_DIR</key>"));
 
         let desktop = format_linux_autostart_desktop("/usr/bin/kuku-remote-app");
         assert!(desktop.contains("Exec=\"/usr/bin/kuku-remote-app\" --autostart"));

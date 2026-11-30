@@ -18,7 +18,7 @@
   --bg-subbox: rgba(255, 255, 255, 0.04);
   --bg-hover: rgba(168, 85, 247, 0.09);
   --bg-subtle: rgba(255, 255, 255, 0.04);
-  --bg-modal-backdrop: rgba(5, 5, 10, 0.7);
+  --bg-modal-backdrop: rgba(5, 6, 12, 0.78);
   --bg-stage-grad: radial-gradient(circle at 32% 20%, rgba(168, 85, 247, 0.12), transparent 52%),
     radial-gradient(circle at 72% 28%, rgba(6, 182, 212, 0.1), transparent 54%), #09090b;
   --tool-normal: rgba(255, 255, 255, 0.04);
@@ -74,7 +74,7 @@
   --bg-subbox: #f2f4fa;
   --bg-hover: rgba(99, 102, 241, 0.06);
   --bg-subtle: rgba(15, 23, 42, 0.025);
-  --bg-modal-backdrop: rgba(9, 9, 18, 0.42);
+  --bg-modal-backdrop: rgba(9, 11, 22, 0.54);
   --bg-stage-grad: radial-gradient(circle at 30% 20%, rgba(168, 85, 247, 0.08), transparent 52%),
     radial-gradient(circle at 72% 28%, rgba(6, 182, 212, 0.07), transparent 54%), #f8f9fc;
   --tool-normal: rgba(15, 23, 42, 0.028);
@@ -513,6 +513,8 @@ select {
   position: fixed;
   inset: 0;
   background: var(--bg-modal-backdrop);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -523,11 +525,67 @@ select {
   overflow-y: auto;
 }
 
+.kr-modal {
+  position: relative;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 16px;
+  padding: 20px 22px;
+  box-shadow: var(--shadow-lg);
+}
+
+:root[data-theme="dark"] .kr-modal {
+  background: #181924;
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+:root[data-theme="light"] .kr-modal {
+  background: #ffffff;
+  border-color: #d3d8e6;
+}
+
+.kr-modal-close-btn {
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
+  color: var(--text-strong);
+  font-size: 14px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
+}
+
+.kr-modal-close-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--accent-border);
+}
+
 .kr-mobile-tabs {
   display: none;
 }
 
 .kr-show-mobile {
+  display: none !important;
+}
+
+/* Hide all HUD/chrome overlays when running inside Android OS-level Picture-in-Picture */
+:root[data-system-pip="1"] .kr-kuku-top-hud,
+:root[data-system-pip="1"] .kr-kuku-bottom-dock,
+:root[data-system-pip="1"] .kr-kuku-floating-ctl,
+:root[data-system-pip="1"] .kr-kuku-sheet-backdrop,
+:root[data-system-pip="1"] .kr-mobile-header,
+:root[data-system-pip="1"] .kr-mobile-tabs,
+:root[data-system-pip="1"] .kr-pro-floating-ball,
+:root[data-system-pip="1"] .kr-pro-fb-anchor {
   display: none !important;
 }
 

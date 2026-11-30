@@ -36,6 +36,7 @@ pub const UDP_PKT_VIDEO_NACK: u8 = 0x08;
 pub const UDP_PKT_VIDEO_RTX: u8 = 0x09;
 pub const UDP_PKT_EDGE_ECHO_REQ: u8 = 0x0A;
 pub const UDP_PKT_EDGE_ECHO_RESP: u8 = 0x0B;
+pub const UDP_PKT_AUDIO_FRAME: u8 = 0x0C;
 
 /// Reason recorded whenever [`FecSuppressionController`] toggles parity redundancy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1143,6 +1144,7 @@ impl UdpRtxSentCache {
 struct HostUdpSessionSlot {
     cipher: Arc<KrpUdpCipher>,
     peer_addr: Mutex<Option<(SocketAddr, Instant)>>,
+    rx_confirmed: std::sync::atomic::AtomicBool,
     inbound_tx: mpsc::UnboundedSender<Vec<u8>>,
     rtx_cache: Mutex<UdpRtxSentCache>,
     target_bps: std::sync::atomic::AtomicU32,
@@ -1206,6 +1208,9 @@ impl Drop for HostUdpSessionHandle {
 
 impl HostUdpSessionHandle {
     pub fn is_active(&self) -> bool {
+        if !self.slot.rx_confirmed.load(Ordering::Relaxed) {
+            return false;
+        }
         self.slot
             .peer_addr
             .lock()
@@ -1225,6 +1230,29 @@ impl HostUdpSessionHandle {
 
     pub async fn try_send_video_frame(&self, frame_seq: u32, encoded: &[u8]) -> bool {
         self.try_send_video_frame_with_fec(frame_seq, encoded, 0).await
+    }
+
+    /// Sends a single unfragmented low-latency `OP_AUDIO_FRAME` datagram (`<= 1120` bytes) over
+    /// the dedicated `UDP_PKT_AUDIO_FRAME` lane, completely bypassing video queues and micro-pacing.
+    pub async fn try_send_audio_frame(&self, encoded_audio: &[u8]) -> bool {
+        if encoded_audio.is_empty() || encoded_audio.len() > MAX_UDP_VIDEO_CHUNK {
+            return false;
+        }
+        if !self.is_active() {
+            return false;
+        }
+        let addr = match self.slot.peer_addr.lock().ok().and_then(|g| *g) {
+            Some((a, seen)) if seen.elapsed() < Duration::from_secs(5) => a,
+            _ => return false,
+        };
+        let Ok(dgram) = self
+            .slot
+            .cipher
+            .seal_datagram(UDP_PKT_AUDIO_FRAME, DIR_HOST_TO_CLIENT, encoded_audio)
+        else {
+            return false;
+        };
+        self.mux.send_datagram(&dgram, addr).await.is_ok()
     }
 
     /// Fragments, caches recent slices for 1-RTT selective RTX, optionally computes off-thread block
@@ -1716,6 +1744,12 @@ impl HostUdpMux {
                     }
                     match kind {
                         UDP_PKT_PROBE => {
+                            if plain.len() >= 9 {
+                                slot.rx_confirmed.store(plain[8] != 0, Ordering::Relaxed);
+                            } else {
+                                // Legacy 8-byte probe client
+                                slot.rx_confirmed.store(true, Ordering::Relaxed);
+                            }
                             if let Ok(ack) = slot
                                 .cipher
                                 .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, plain)
@@ -1726,9 +1760,11 @@ impl HostUdpMux {
                             }
                         }
                         UDP_PKT_CTRL_INPUT => {
+                            slot.rx_confirmed.store(true, Ordering::Relaxed);
                             let _ = slot.inbound_tx.send(plain.to_vec());
                         }
                         UDP_PKT_VIDEO_NACK => {
+                            slot.rx_confirmed.store(true, Ordering::Relaxed);
                             if let Some((fseq, indices)) = decode_video_nack_payload(plain) {
                                 let now = Instant::now();
                                 let mut rtx_pkts: Vec<Vec<u8>> = Vec::with_capacity(indices.len());
@@ -1770,6 +1806,7 @@ impl HostUdpMux {
         let slot = Arc::new(HostUdpSessionSlot {
             cipher,
             peer_addr: Mutex::new(None),
+            rx_confirmed: std::sync::atomic::AtomicBool::new(false),
             inbound_tx: tx,
             rtx_cache: Mutex::new(UdpRtxSentCache::new(Instant::now())),
             target_bps: std::sync::atomic::AtomicU32::new(12_000_000),
@@ -1831,6 +1868,17 @@ impl HostUdpMux {
 
 pub fn seal_client_probe(cipher: &KrpUdpCipher, ts_ms: u64) -> Result<Vec<u8>, String> {
     cipher.seal_datagram(UDP_PKT_PROBE, DIR_CLIENT_TO_HOST, &ts_ms.to_le_bytes())
+}
+
+pub fn seal_client_probe_with_rx_state(
+    cipher: &KrpUdpCipher,
+    ts_ms: u64,
+    rx_confirmed: bool,
+) -> Result<Vec<u8>, String> {
+    let mut plain = [0u8; 9];
+    plain[0..8].copy_from_slice(&ts_ms.to_le_bytes());
+    plain[8] = u8::from(rx_confirmed);
+    cipher.seal_datagram(UDP_PKT_PROBE, DIR_CLIENT_TO_HOST, &plain)
 }
 
 pub fn seal_client_input_or_ack(cipher: &KrpUdpCipher, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -2115,5 +2163,47 @@ mod tests {
         assert!(done.rtx_recovered);
         assert_eq!(done.completed_frame.unwrap(), orig_frame);
         assert!(!reasm.has_inflight());
+    }
+
+    #[tokio::test]
+    async fn one_way_udp_probe_never_activates_blackhole_until_rx_confirmed() {
+        let mux = HostUdpMux::bind_matching(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
+            .expect("bind loopback HostUdpMux");
+        let (key, _, _) = generate_udp_session_key();
+        let (handle, _urx) = mux.register_session(&key).expect("register_session");
+        let client_cipher = KrpUdpCipher::new(&key).unwrap();
+        let cli_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host_addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            mux.local_port,
+        );
+
+        // 1. Client sends unconfirmed probe (`rx_confirmed = false`): Host MUST echo `PROBE_ACK`
+        //    yet keep `handle.is_active() == false` so video never blackholes on asymmetric VPNs!
+        let probe0 = seal_client_probe_with_rx_state(&client_cipher, 100, false).unwrap();
+        cli_sock.send_to(&probe0, host_addr).await.unwrap();
+        let mut ack_buf = [0u8; 256];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), cli_sock.recv_from(&mut ack_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (kind, plain) = open_host_datagram(&client_cipher, &ack_buf[..n]).unwrap();
+        assert_eq!(kind, UDP_PKT_PROBE_ACK);
+        assert_eq!(u64::from_le_bytes(plain[..8].try_into().unwrap()), 100);
+        assert!(
+            !handle.is_active(),
+            "one-way unconfirmed UDP probe must NOT hijack TCP video into a UDP blackhole"
+        );
+
+        // 2. Once Client confirms it received `PROBE_ACK` (`rx_confirmed = true`), Host activates UDP!
+        let probe1 = seal_client_probe_with_rx_state(&client_cipher, 105, true).unwrap();
+        cli_sock.send_to(&probe1, host_addr).await.unwrap();
+        let (n2, _) = tokio::time::timeout(Duration::from_secs(1), cli_sock.recv_from(&mut ack_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (kind2, _) = open_host_datagram(&client_cipher, &ack_buf[..n2]).unwrap();
+        assert_eq!(kind2, UDP_PKT_PROBE_ACK);
+        assert!(handle.is_active(), "bidirectional confirmation must activate HostUdpSessionHandle");
     }
 }

@@ -8,6 +8,7 @@ import type {
   DesktopPermissionStatus,
   DynamicNetworkProfile,
   EntitlementPolicy,
+  MacosPreloginStatus,
   MeshNodeSummary,
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
@@ -207,6 +208,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [syncingNetProfile, setSyncingNetProfile] = useState(false);
   const [mcpGateway, setMcpGateway] = useState<RemoteMcpGatewayStatus | null>(null);
   const [mcpCopiedNotice, setMcpCopiedNotice] = useState(false);
+  const [macPrelogin, setMacPrelogin] = useState<MacosPreloginStatus | null>(null);
+  const [macPreloginBusy, setMacPreloginBusy] = useState(false);
+  const [macPreloginMsg, setMacPreloginMsg] = useState<string | null>(null);
+
+  const isMacDesktop =
+    !isMobile &&
+    (desktopPermissions?.platform === "macos" || flavorInfo?.os_platform === "macos");
 
   useEffect(() => {
     void remoteApi
@@ -219,7 +227,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         .then((st) => setMcpGateway(st))
         .catch(() => {});
     }
-  }, [activeMenu, isMobile]);
+    if (isMacDesktop && (activeMenu === "security" || activeMenu === "general")) {
+      void remoteApi
+        .getMacosPreloginStatus()
+        .then((st) => setMacPrelogin(st))
+        .catch(() => {});
+    }
+  }, [activeMenu, isMobile, isMacDesktop]);
 
   const handleSyncDynamicNetworkProfile = async () => {
     if (syncingNetProfile) return;
@@ -1840,6 +1854,160 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                 }
                               />
                             </label>
+
+                            {isMacDesktop && macPrelogin?.supported && (
+                              <div
+                                style={{
+                                  marginTop: 6,
+                                  paddingTop: 10,
+                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 8,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
+                                    {t("kuku.macPreLoginTitle")}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${macPrelogin.service_installed ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    {macPrelogin.service_installed
+                                      ? t("kuku.macPreLoginInstalled")
+                                      : t("kuku.macPreLoginNotInstalled")}
+                                  </span>
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: "var(--text-muted)",
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  {t("kuku.macPreLoginDesc")}
+                                </div>
+                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                  <button
+                                    type="button"
+                                    className="kr-btn primary"
+                                    disabled={macPreloginBusy}
+                                    onClick={() => {
+                                      setMacPreloginBusy(true);
+                                      setMacPreloginMsg(null);
+                                      void remoteApi
+                                        .installMacosPreloginService()
+                                        .then((st) => {
+                                          setMacPrelogin(st);
+                                          setMacPreloginMsg(t("kuku.macPreLoginSuccessToast"));
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setMacPreloginMsg(String(err));
+                                        })
+                                        .finally(() => setMacPreloginBusy(false));
+                                    }}
+                                  >
+                                    {t("kuku.macPreLoginInstallBtn")}
+                                  </button>
+                                  {macPrelogin.service_installed && (
+                                    <button
+                                      type="button"
+                                      className="kr-btn"
+                                      disabled={macPreloginBusy}
+                                      onClick={() => {
+                                        setMacPreloginBusy(true);
+                                        setMacPreloginMsg(null);
+                                        void remoteApi
+                                          .uninstallMacosPreloginService()
+                                          .then((st) => {
+                                            setMacPrelogin(st);
+                                            setMacPreloginMsg(t("kuku.macPreLoginRemovedToast"));
+                                          })
+                                          .catch((err: unknown) => {
+                                            setMacPreloginMsg(String(err));
+                                          })
+                                          .finally(() => setMacPreloginBusy(false));
+                                      }}
+                                    >
+                                      {t("kuku.macPreLoginRemoveBtn")}
+                                    </button>
+                                  )}
+                                </div>
+
+                                <div
+                                  style={{
+                                    marginTop: 4,
+                                    padding: "8px 10px",
+                                    borderRadius: 8,
+                                    background: "rgba(99, 102, 241, 0.08)",
+                                    border: "1px solid rgba(99, 102, 241, 0.22)",
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: 6,
+                                  }}
+                                >
+                                  <div style={{ fontSize: 12, fontWeight: 600 }}>
+                                    {t("kuku.macFileVaultTitle")}
+                                  </div>
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--text-secondary)",
+                                      lineHeight: 1.5,
+                                    }}
+                                  >
+                                    {macPrelogin.filevault_active
+                                      ? t("kuku.macFileVaultActiveDesc")
+                                      : t("kuku.macFileVaultOffDesc")}
+                                  </div>
+                                  {macPrelogin.filevault_active && (
+                                    <div>
+                                      <button
+                                        type="button"
+                                        className="kr-btn"
+                                        onClick={() => {
+                                          if (
+                                            typeof window !== "undefined" &&
+                                            !window.confirm(t("kuku.macFileVaultRestartConfirm"))
+                                          ) {
+                                            return;
+                                          }
+                                          void remoteApi
+                                            .triggerMacosFilevaultAuthrestart()
+                                            .catch((err: unknown) => {
+                                              setMacPreloginMsg(String(err));
+                                            });
+                                        }}
+                                      >
+                                        {t("kuku.macFileVaultRestartBtn")}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+
+                                {macPreloginMsg && (
+                                  <div
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: "var(--accent-primary, #6366f1)",
+                                      fontWeight: 500,
+                                    }}
+                                  >
+                                    {macPreloginMsg}
+                                  </div>
+                                )}
+                              </div>
+                            )}
                           </>
                         ) : (
                           !isDesktopPerms &&

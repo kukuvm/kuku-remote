@@ -9,7 +9,9 @@ export class CrispFrameRenderer {
   private canvas: HTMLCanvasElement;
   private gl: WebGLRenderingContext | null = null;
   private ctx2d: CanvasRenderingContext2D | null = null;
-  private preferDirect2dVideo: boolean;
+  private isWindows: boolean;
+  private heldVideoFrame: VideoFrame | null = null;
+  private lastRgbaSnapshot: { data: Uint8Array; w: number; h: number } | null = null;
   private program: WebGLProgram | null = null;
   private texture: WebGLTexture | null = null;
   private vbo: WebGLBuffer | null = null;
@@ -26,11 +28,7 @@ export class CrispFrameRenderer {
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
-    // On Windows WebView2 (Chromium ANGLE over D3D11), WebGL1 `texSubImage2D(gl.RGBA, VideoFrame)`
-    // triggers transient staging readbacks/FBO copies on NV12 D3D11 decoder array textures that
-    // fragment GPU memory over time, whereas a desynchronized 2D canvas (`ctx.drawImage(VideoFrame)`)
-    // binds the D3D11 NV12 video processor directly with zero copies and zero memory growth!
-    this.preferDirect2dVideo =
+    this.isWindows =
       typeof navigator !== "undefined" && /\bWindows\b/i.test(navigator.userAgent);
     const initRect = canvas.getBoundingClientRect();
     this.cssW = initRect.width;
@@ -45,25 +43,58 @@ export class CrispFrameRenderer {
       });
       this.resizeObserver.observe(canvas);
     }
-    if (!this.preferDirect2dVideo) {
-      this.onContextLostBound = (e: Event) => {
-        e.preventDefault();
-        this.program = null;
-        this.texture = null;
-        this.vbo = null;
-        this.uTexelSizeLoc = null;
-        this.uSharpenLoc = null;
-        this.texW = 0;
-        this.texH = 0;
-      };
-      this.onContextRestoredBound = () => {
-        this.gl = null;
-        this.glFailed = false;
-        this.initWebGL();
-      };
-      this.canvas.addEventListener("webglcontextlost", this.onContextLostBound, false);
-      this.canvas.addEventListener("webglcontextrestored", this.onContextRestoredBound, false);
+    this.onContextLostBound = (e: Event) => {
+      e.preventDefault();
+      this.program = null;
+      this.texture = null;
+      this.vbo = null;
+      this.uTexelSizeLoc = null;
+      this.uSharpenLoc = null;
+      this.texW = 0;
+      this.texH = 0;
+    };
+    this.onContextRestoredBound = () => {
+      this.gl = null;
+      this.glFailed = false;
       this.initWebGL();
+    };
+    this.canvas.addEventListener("webglcontextlost", this.onContextLostBound, false);
+    this.canvas.addEventListener("webglcontextrestored", this.onContextRestoredBound, false);
+    this.initWebGL();
+  }
+
+  public isBoundTo(target: HTMLCanvasElement): boolean {
+    return this.canvas === target;
+  }
+
+  /**
+   * Transfers the currently retained frame to `nextRenderer` when React mounts a new `<canvas>`
+   * (e.g. toggling between full remote stage and floating mini-PiP) so the new canvas paints
+   * immediately in 0ms without a black flash even on a static desktop!
+   */
+  public transferStateTo(nextRenderer: CrispFrameRenderer, sharpen = true): boolean {
+    if (this.heldVideoFrame) {
+      const vf = this.heldVideoFrame;
+      this.heldVideoFrame = null;
+      nextRenderer.presentAndRetainVideoFrame(vf, sharpen);
+      return true;
+    }
+    if (this.lastRgbaSnapshot) {
+      const snap = this.lastRgbaSnapshot;
+      nextRenderer.render(snap.data.buffer as ArrayBuffer, snap.data.byteOffset, snap.w, snap.h, sharpen);
+      return true;
+    }
+    return false;
+  }
+
+  private releaseHeldVideoFrame() {
+    if (this.heldVideoFrame) {
+      try {
+        this.heldVideoFrame.close();
+      } catch {
+        // ignore
+      }
+      this.heldVideoFrame = null;
     }
   }
 
@@ -79,13 +110,15 @@ export class CrispFrameRenderer {
 
   private initWebGL() {
     if (this.gl || this.glFailed) return;
+    // Note: Keep `desynchronized: false` on Windows so ANGLE's DXGI flip-model swapchain stays
+    // synchronized with DWM (eliminating Multiplane Overlay MPO flashes and mid-scanout tearing!).
     const gl = this.canvas.getContext("webgl", {
       alpha: false,
       antialias: false,
       depth: false,
       stencil: false,
       preserveDrawingBuffer: false,
-      desynchronized: true,
+      desynchronized: !this.isWindows,
       powerPreference: "high-performance",
     } as WebGLContextAttributes);
     if (!gl) {
@@ -210,9 +243,12 @@ export class CrispFrameRenderer {
     h: number,
     sharpen = true
   ) {
-    if (!this.gl && !this.ctx2d && this.preferDirect2dVideo && !this.glFailed) {
-      // Raw RGBA fallback arrived on Windows -> lazily initialize WebGL once when needed
-      this.initWebGL();
+    this.releaseHeldVideoFrame();
+    const byteLen = w * h * 4;
+    if (byteLen > 0 && byteOffset + byteLen <= buf.byteLength) {
+      const copy = new Uint8Array(byteLen);
+      copy.set(new Uint8Array(buf, byteOffset, byteLen));
+      this.lastRgbaSnapshot = { data: copy, w, h };
     }
     if (this.gl && !this.gl.isContextLost() && this.program && this.texture) {
       const gl = this.gl;
@@ -304,15 +340,44 @@ export class CrispFrameRenderer {
   }
 
   /**
+   * Uploads and draws a hardware-decoded WebCodecs `VideoFrame`, taking ownership of `frame`
+   * and deferring its `.close()` by 1 presentation cycle (`heldVideoFrame`) so `D3D11VideoDecoder`
+   * never recycles or overwrites the active `NV12` `Y` + `UV` planes while GPU rasterization runs.
+   */
+  public presentAndRetainVideoFrame(frame: VideoFrame, sharpen = true) {
+    let retained = false;
+    try {
+      this.renderVideoFrame(frame, sharpen);
+      if (this.heldVideoFrame && this.heldVideoFrame !== frame) {
+        try {
+          this.heldVideoFrame.close();
+        } catch {
+          // ignore
+        }
+      }
+      this.heldVideoFrame = frame;
+      retained = true;
+    } finally {
+      if (!retained) {
+        try {
+          frame.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
+  /**
    * Zero-copy GPU texture upload for a hardware-decoded WebCodecs `VideoFrame`.
-   * Caller retains ownership and must call `frame.close()` after this returns.
+   * Caller retains ownership unless invoked via `presentAndRetainVideoFrame`.
    */
   public renderVideoFrame(frame: VideoFrame, sharpen = true) {
     const w = frame.displayWidth || frame.codedWidth;
     const h = frame.displayHeight || frame.codedHeight;
     if (w <= 0 || h <= 0) return;
 
-    if (this.preferDirect2dVideo || !this.gl || this.gl.isContextLost() || !this.program || !this.texture) {
+    if (!this.gl || this.gl.isContextLost() || !this.program || !this.texture) {
       if (this.canvas.width !== w || this.canvas.height !== h) {
         this.canvas.width = w;
         this.canvas.height = h;
@@ -321,7 +386,6 @@ export class CrispFrameRenderer {
         this.ctx2d =
           (this.canvas.getContext("2d", {
             alpha: false,
-            desynchronized: true,
           } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
           this.canvas.getContext("2d");
         if (this.ctx2d) {
@@ -338,9 +402,10 @@ export class CrispFrameRenderer {
     const gl = this.gl;
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     const rect = this.getCachedCssSize();
-    const scaleCap = w >= 1920 ? 1.5 : 2.0;
-    const maxBackingW = Math.min(2880, Math.round(w * scaleCap));
-    const maxBackingH = Math.min(2880, Math.round(h * scaleCap));
+    const scaleCap = this.isWindows ? 1.25 : w >= 1920 ? 1.5 : 2.0;
+    const maxCapPx = this.isWindows ? 2560 : 2880;
+    const maxBackingW = Math.min(maxCapPx, Math.round(w * scaleCap));
+    const maxBackingH = Math.min(maxCapPx, Math.round(h * scaleCap));
     const targetW =
       rect.width > 0
         ? Math.max(w, Math.min(maxBackingW, Math.round(rect.width * dpr)))
@@ -370,28 +435,18 @@ export class CrispFrameRenderer {
     }
 
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    if (this.texW === w && this.texH === h) {
-      gl.texSubImage2D(
-        gl.TEXTURE_2D,
-        0,
-        0,
-        0,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        frame as unknown as TexImageSource
-      );
-    } else {
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        frame as unknown as TexImageSource
-      );
-      this.texW = w;
-      this.texH = h;
-    }
+    // Use `texImage2D` (Chromium Blink `CopyVideoFrameTexturesToGLTexture` direct NV12->RGBA path)
+    // rather than `texSubImage2D` so ANGLE D3D11 never allocates per-frame scratch textures!
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      frame as unknown as TexImageSource
+    );
+    this.texW = w;
+    this.texH = h;
 
     if (vx > 0 || vy > 0) {
       gl.viewport(0, 0, targetW, targetH);
@@ -405,9 +460,13 @@ export class CrispFrameRenderer {
     const isNativeOneToOne = Math.abs(vw - w) <= 4 && Math.abs(vh - h) <= 4;
     gl.uniform1f(this.uSharpenLoc, sharpen && !isNativeOneToOne ? 0.45 : 0.0);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    if (this.isWindows) {
+      gl.flush();
+    }
   }
 
   public dispose() {
+    this.releaseHeldVideoFrame();
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
