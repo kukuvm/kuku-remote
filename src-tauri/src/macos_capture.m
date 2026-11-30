@@ -1649,3 +1649,227 @@ void kuku_macos_set_privacy_blackout(int enabled) {
         });
     }
 }
+
+// ============================================================================
+// Dynamic Virtual Display (`CGVirtualDisplay`) & Lock-Screen Session Probe
+// ============================================================================
+
+@interface NSObject (KukuCGVirtualDisplayRuntime)
+- (void)setMaxPixelsWide:(uint32_t)w;
+- (void)setMaxPixelsHigh:(uint32_t)h;
+- (void)setSizeInMillimeters:(CGSize)sz;
+- (void)setProductID:(uint32_t)pid;
+- (void)setVendorID:(uint32_t)vid;
+- (void)setSerialNum:(uint32_t)sn;
+- (void)setQueue:(dispatch_queue_t)q;
+- (instancetype)initWithWidth:(uint32_t)w height:(uint32_t)h refreshRate:(double)hz;
+- (void)setHiDPI:(uint32_t)hiDpi;
+- (void)setModes:(NSArray *)modes;
+- (instancetype)initWithDescriptor:(id)descriptor;
+- (BOOL)applySettings:(id)settings;
+- (uint32_t)displayID;
+@end
+
+static os_unfair_lock gVirtualDisplayLock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSNumber *, id> *gVirtualDisplays = nil;
+static uint32_t gNextVirtualSerial = 1;
+
+static dispatch_queue_t kuku_virtual_display_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        q = dispatch_queue_create("com.kukuvm.virtualdisplay", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+int kuku_macos_is_virtual_display(uint32_t displayId) {
+    if (displayId == 0) return 0;
+    os_unfair_lock_lock(&gVirtualDisplayLock);
+    BOOL found = (gVirtualDisplays != nil && gVirtualDisplays[@(displayId)] != nil);
+    os_unfair_lock_unlock(&gVirtualDisplayLock);
+    return found ? 1 : 0;
+}
+
+int kuku_macos_create_virtual_display(
+    uint32_t width,
+    uint32_t height,
+    uint32_t refreshRate,
+    int hiDpi,
+    const char *customName,
+    uint32_t *outDisplayId
+) {
+    if (outDisplayId) *outDisplayId = 0;
+    Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+    Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+    Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
+    Class dispCls = NSClassFromString(@"CGVirtualDisplay");
+    if (!descCls || !modeCls || !settingsCls || !dispCls) {
+        return -1;
+    }
+
+    os_unfair_lock_lock(&gVirtualDisplayLock);
+    NSUInteger curCount = gVirtualDisplays ? gVirtualDisplays.count : 0;
+    os_unfair_lock_unlock(&gVirtualDisplayLock);
+    if (curCount >= 4) {
+        return -2;
+    }
+
+    uint32_t w = width >= 800 ? (width & ~1u) : 1920;
+    uint32_t h = height >= 600 ? (height & ~1u) : 1080;
+    double hz = (refreshRate >= 30 && refreshRate <= 144) ? (double)refreshRate : 60.0;
+    BOOL useHiDpi = (hiDpi != 0);
+    NSString *dispName = (customName && customName[0] != '\0')
+        ? [NSString stringWithUTF8String:customName]
+        : [NSString stringWithFormat:@"KuKu Virtual Display %lu", (unsigned long)(curCount + 1)];
+
+    __block uint32_t createdId = 0;
+    void (^createBlock)(void) = ^{
+        @autoreleasepool {
+            os_unfair_lock_lock(&gVirtualDisplayLock);
+            uint32_t serial = gNextVirtualSerial++;
+            os_unfair_lock_unlock(&gVirtualDisplayLock);
+
+            id desc = [[descCls alloc] init];
+            if (!desc) return;
+            if ([desc respondsToSelector:@selector(setName:)]) {
+                [desc setValue:dispName forKey:@"name"];
+            }
+            uint32_t maxW = useHiDpi ? (w * 2 > 3840 ? w * 2 : 3840) : (w > 3840 ? w : 3840);
+            uint32_t maxH = useHiDpi ? (h * 2 > 2160 ? h * 2 : 2160) : (h > 2160 ? h : 2160);
+            if ([desc respondsToSelector:@selector(setMaxPixelsWide:)]) [desc setMaxPixelsWide:maxW];
+            if ([desc respondsToSelector:@selector(setMaxPixelsHigh:)]) [desc setMaxPixelsHigh:maxH];
+            if ([desc respondsToSelector:@selector(setSizeInMillimeters:)]) {
+                [desc setSizeInMillimeters:CGSizeMake(600.0, 338.0)];
+            }
+            if ([desc respondsToSelector:@selector(setVendorID:)]) [desc setVendorID:0x4B55];
+            if ([desc respondsToSelector:@selector(setProductID:)]) [desc setProductID:(0x5600 + serial)];
+            if ([desc respondsToSelector:@selector(setSerialNum:)]) [desc setSerialNum:serial];
+            if ([desc respondsToSelector:@selector(setQueue:)]) [desc setQueue:kuku_virtual_display_queue()];
+
+            NSMutableArray *modes = [NSMutableArray arrayWithCapacity:6];
+            id primaryMode = [[modeCls alloc] initWithWidth:w height:h refreshRate:hz];
+            if (primaryMode) [modes addObject:primaryMode];
+            if (useHiDpi) {
+                id retinaMode = [[modeCls alloc] initWithWidth:(w * 2) height:(h * 2) refreshRate:hz];
+                if (retinaMode) [modes addObject:retinaMode];
+            }
+            const uint32_t extraRes[3][2] = { {1920, 1080}, {2560, 1440}, {3840, 2160} };
+            for (size_t i = 0; i < 3; i++) {
+                uint32_t ew = extraRes[i][0];
+                uint32_t eh = extraRes[i][1];
+                if ((ew != w || eh != h) && ew <= maxW && eh <= maxH) {
+                    id m = [[modeCls alloc] initWithWidth:ew height:eh refreshRate:60.0];
+                    if (m) [modes addObject:m];
+                }
+            }
+
+            id settings = [[settingsCls alloc] init];
+            if ([settings respondsToSelector:@selector(setHiDPI:)]) {
+                [settings setHiDPI:(useHiDpi ? 1 : 0)];
+            }
+            if ([settings respondsToSelector:@selector(setModes:)]) {
+                [settings setModes:modes];
+            }
+
+            id vdisp = [[dispCls alloc] initWithDescriptor:desc];
+            if (!vdisp) return;
+            if ([vdisp respondsToSelector:@selector(applySettings:)]) {
+                [vdisp applySettings:settings];
+            }
+            uint32_t did = [vdisp respondsToSelector:@selector(displayID)] ? [vdisp displayID] : 0;
+            if (did != 0) {
+                os_unfair_lock_lock(&gVirtualDisplayLock);
+                if (!gVirtualDisplays) {
+                    gVirtualDisplays = [[NSMutableDictionary alloc] init];
+                }
+                gVirtualDisplays[@(did)] = vdisp;
+                os_unfair_lock_unlock(&gVirtualDisplayLock);
+                createdId = did;
+            }
+        }
+    };
+
+    dispatch_sync(kuku_virtual_display_queue(), createBlock);
+
+    if (createdId == 0) {
+        return -3;
+    }
+
+    // Wait up to 350ms for WindowServer to activate the new CGDirectDisplayID in CGGetActiveDisplayList
+    for (int i = 0; i < 14; i++) {
+        uint32_t activeIds[16] = {0};
+        uint32_t count = 0;
+        if (CGGetActiveDisplayList(16, activeIds, &count) == kCGErrorSuccess) {
+            BOOL online = NO;
+            for (uint32_t j = 0; j < count; j++) {
+                if (activeIds[j] == createdId) {
+                    online = YES;
+                    break;
+                }
+            }
+            if (online) break;
+        }
+        struct timespec ts = { 0, 25 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+
+    if (outDisplayId) *outDisplayId = createdId;
+    return 0;
+}
+
+int kuku_macos_remove_virtual_display(uint32_t displayId) {
+    os_unfair_lock_lock(&gVirtualDisplayLock);
+    BOOL isEmpty = (gVirtualDisplays == nil || gVirtualDisplays.count == 0);
+    os_unfair_lock_unlock(&gVirtualDisplayLock);
+    if (isEmpty) {
+        return -1;
+    }
+
+    __block int removedCount = 0;
+    dispatch_sync(kuku_virtual_display_queue(), ^{
+        @autoreleasepool {
+            os_unfair_lock_lock(&gVirtualDisplayLock);
+            if (gVirtualDisplays) {
+                if (displayId == 0) {
+                    removedCount = (int)gVirtualDisplays.count;
+                    [gVirtualDisplays removeAllObjects];
+                } else if (gVirtualDisplays[@(displayId)] != nil) {
+                    [gVirtualDisplays removeObjectForKey:@(displayId)];
+                    removedCount = 1;
+                }
+            }
+            os_unfair_lock_unlock(&gVirtualDisplayLock);
+        }
+    });
+    return removedCount > 0 ? 0 : -1;
+}
+
+extern CFDictionaryRef CGSessionCopyCurrentDictionary(void) __attribute__((weak_import));
+
+int kuku_macos_query_session_lock_state(int *outLoggedIn, int *outScreenLocked) {
+    if (outLoggedIn) *outLoggedIn = 1;
+    if (outScreenLocked) *outScreenLocked = 0;
+    if (CGSessionCopyCurrentDictionary == NULL) {
+        return 0;
+    }
+    CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+    if (!dict) {
+        if (outLoggedIn) *outLoggedIn = 0;
+        return 0;
+    }
+    CFBooleanRef onConsole = (CFBooleanRef)CFDictionaryGetValue(dict, CFSTR("kCGSSessionOnConsoleKey"));
+    if (onConsole && CFGetTypeID(onConsole) == CFBooleanGetTypeID()) {
+        if (!CFBooleanGetValue(onConsole) && outLoggedIn) {
+            *outLoggedIn = 0;
+        }
+    }
+    CFBooleanRef locked = (CFBooleanRef)CFDictionaryGetValue(dict, CFSTR("CGSSessionScreenIsLocked"));
+    if (locked && CFGetTypeID(locked) == CFBooleanGetTypeID()) {
+        if (CFBooleanGetValue(locked) && outScreenLocked) {
+            *outScreenLocked = 1;
+        }
+    }
+    CFRelease(dict);
+    return 0;
+}

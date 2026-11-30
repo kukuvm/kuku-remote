@@ -224,7 +224,7 @@ pub async fn sign_in_pioneer_account(
             os_platform: current_os_label().to_owned(),
             node_kind,
             apk_flavor: Some(active_apk_flavor()),
-            public_key_hex: res.lease.public_key_hex.clone(),
+            public_key_hex: state.device_pubkey_hex.clone(),
             krp_port,
             lan_addrs,
             wan_addrs: Vec::new(),
@@ -395,7 +395,7 @@ pub(crate) fn activate_logged_in_session(
                 os_platform: current_os_label().to_owned(),
                 node_kind,
                 apk_flavor: Some(active_apk_flavor()),
-                public_key_hex: res.lease.public_key_hex.clone(),
+                public_key_hex: state.device_pubkey_hex.clone(),
                 krp_port,
                 lan_addrs,
                 wan_addrs: Vec::new(),
@@ -2485,6 +2485,38 @@ pub async fn set_remote_display_resolution(
 }
 
 #[tauri::command]
+pub async fn create_remote_virtual_display(
+    host_id: String,
+    width: u32,
+    height: u32,
+    refresh_rate: Option<u32>,
+    hi_dpi: Option<bool>,
+    name: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<RemoteTargetSummary>, String> {
+    let client = get_client(&state, &host_id)?;
+    client
+        .create_virtual_display(
+            width,
+            height,
+            refresh_rate.unwrap_or(60),
+            hi_dpi.unwrap_or(false),
+            name,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn remove_remote_virtual_display(
+    host_id: String,
+    target_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<RemoteTargetSummary>, String> {
+    let client = get_client(&state, &host_id)?;
+    client.remove_virtual_display(&target_id).await
+}
+
+#[tauri::command]
 pub async fn send_remote_key_combo(
     host_id: String,
     target_id: String,
@@ -3511,7 +3543,7 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
         os_platform: current_os_label().to_owned(),
         node_kind: current_node_kind(),
         apk_flavor: Some(active_apk_flavor()),
-        public_key_hex: lease.public_key_hex.clone(),
+        public_key_hex: state.device_pubkey_hex.clone(),
         krp_port,
         lan_addrs,
         wan_addrs: Vec::new(),
@@ -4686,6 +4718,78 @@ pub async fn paste_image_to_remote_terminal(
     let _ = std::fs::remove_file(&local_tmp);
     let (remote_display_path, _) = push_res?;
     Ok(remote_display_path)
+}
+
+#[tauri::command]
+pub async fn check_remote_terminal_environment(
+    host_id: String,
+    target_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::RemoteTerminalEnvView, String> {
+    let client = get_client(&state, &host_id)?;
+    let msg = client.check_terminal_environment(&target_id).await?;
+    match msg {
+        kuku_proto::KrpRpcMessage::TerminalEnvironment {
+            target_id,
+            ready,
+            mux_backend,
+            mux_version,
+            available_shells,
+            default_shell,
+            user_logged_in,
+            screen_locked,
+            access_verified,
+            supports_local_co_view,
+            os_platform,
+            hint,
+        } => Ok(crate::RemoteTerminalEnvView {
+            target_id,
+            ready,
+            mux_backend,
+            mux_version,
+            available_shells,
+            default_shell,
+            user_logged_in,
+            screen_locked,
+            access_verified,
+            supports_local_co_view,
+            os_platform,
+            hint,
+        }),
+        other => Err(format!("unexpected terminal environment reply: {other:?}")),
+    }
+}
+
+#[tauri::command]
+pub async fn verify_remote_terminal_access(
+    host_id: String,
+    target_id: String,
+    credential: String,
+    unlock_desktop: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::RemoteTerminalVerifyView, String> {
+    let client = get_client(&state, &host_id)?;
+    let (verified, attempts_used, max_attempts, message) = client
+        .verify_terminal_access(&target_id, &credential, unlock_desktop.unwrap_or(false))
+        .await?;
+    Ok(crate::RemoteTerminalVerifyView {
+        target_id,
+        verified,
+        attempts_used,
+        max_attempts,
+        message,
+    })
+}
+
+#[tauri::command]
+pub async fn open_remote_local_terminal_co_view(
+    host_id: String,
+    target_id: String,
+    term_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    let client = get_client(&state, &host_id)?;
+    client.open_local_terminal_co_view(&target_id, &term_id).await
 }
 
 #[tauri::command]

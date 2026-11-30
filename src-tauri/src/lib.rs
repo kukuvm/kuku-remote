@@ -314,6 +314,31 @@ pub struct RemoteTerminalPollView {
     pub exit_reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteTerminalEnvView {
+    pub target_id: String,
+    pub ready: bool,
+    pub mux_backend: String,
+    pub mux_version: Option<String>,
+    pub available_shells: Vec<String>,
+    pub default_shell: String,
+    pub user_logged_in: bool,
+    pub screen_locked: bool,
+    pub access_verified: bool,
+    pub supports_local_co_view: bool,
+    pub os_platform: String,
+    pub hint: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RemoteTerminalVerifyView {
+    pub target_id: String,
+    pub verified: bool,
+    pub attempts_used: u8,
+    pub max_attempts: u8,
+    pub message: String,
+}
+
 pub struct RemoteAppState {
     pub data_dir: PathBuf,
     pub device_id: String,
@@ -361,43 +386,11 @@ fn load_or_init_device_id(data_dir: &Path) -> String {
     fresh
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut s, "{b:02x}");
-    }
-    s
-}
-
 fn load_or_init_device_pubkey_hex(data_dir: &Path) -> String {
-    use ed25519_dalek::SigningKey;
-    use rand::RngCore;
-    let key_file = data_dir.join("device-ed25519.key");
-    let seed: [u8; 32] = if let Ok(bytes) = fs::read(&key_file) {
-        if bytes.len() == 32 {
-            let mut arr = [0u8; 32];
-            arr.copy_from_slice(&bytes);
-            arr
-        } else {
-            let mut arr = [0u8; 32];
-            rand::rng().fill_bytes(&mut arr);
-            let _ = fs::write(&key_file, &arr);
-            arr
-        }
-    } else {
-        let mut arr = [0u8; 32];
-        rand::rng().fill_bytes(&mut arr);
-        let _ = fs::write(&key_file, &arr);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600));
-        }
-        arr
-    };
-    let signing = SigningKey::from_bytes(&seed);
-    hex_lower(signing.verifying_key().as_bytes())
+    if let Ok(kp) = kuku_remote::HostIdentityKeypair::load_or_generate(data_dir) {
+        return kp.pubkey_hex();
+    }
+    kuku_remote::HostIdentityKeypair::generate_ephemeral().pubkey_hex()
 }
 
 impl Default for RemoteAppState {
@@ -475,7 +468,7 @@ impl RemoteAppState {
                     os_platform: current_os_label().to_owned(),
                     node_kind: crate::commands::current_node_kind(),
                     apk_flavor: Some(active_apk_flavor()),
-                    public_key_hex: persisted.lease.public_key_hex.clone(),
+                    public_key_hex: device_pubkey_hex.clone(),
                     krp_port: 0,
                     lan_addrs: Vec::new(),
                     wan_addrs: Vec::new(),
@@ -1363,6 +1356,9 @@ pub fn run() {
             commands::issue_remote_frame_ws_ticket,
             commands::poll_remote_frame,
             commands::list_remote_terminals,
+            commands::check_remote_terminal_environment,
+            commands::verify_remote_terminal_access,
+            commands::open_remote_local_terminal_co_view,
             commands::open_remote_terminal,
             commands::attach_remote_terminal,
             commands::detach_remote_terminal,
@@ -1388,6 +1384,8 @@ pub fn run() {
             commands::set_remote_stream_quality,
             commands::list_remote_display_modes,
             commands::set_remote_display_resolution,
+            commands::create_remote_virtual_display,
+            commands::remove_remote_virtual_display,
             commands::send_remote_key_combo,
             commands::set_remote_auto_clipboard,
             commands::poll_remote_live_meta,

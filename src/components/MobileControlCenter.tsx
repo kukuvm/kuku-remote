@@ -10,6 +10,7 @@ import type {
   StreamQualityPreset,
 } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
+import { localizeRemoteError } from "../utils/errorLocalizer";
 
 export type ControlCenterPage =
   | "main"
@@ -30,6 +31,8 @@ interface MobileControlCenterProps {
   isMacTarget: boolean;
   switchableTargets: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }>;
   onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onRefreshHosts?: () => Promise<void> | void;
+  onShowToast?: (msg: string) => void;
   streamStats: { fps: number; w: number; h: number };
   sessionTrafficBytes: number;
   liveRttMs: number;
@@ -290,6 +293,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     isMacTarget,
     switchableTargets,
     onSelectTarget,
+    onRefreshHosts,
+    onShowToast,
     streamStats,
     sessionTrafficBytes,
     liveRttMs,
@@ -367,6 +372,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   );
   const [displayModesInfo, setDisplayModesInfo] = useState<RemoteDisplayModesView | null>(null);
   const [switchingDisplayRes, setSwitchingDisplayRes] = useState(false);
+  const [virtualDispBusy, setVirtualDispBusy] = useState(false);
 
   useEffect(() => {
     if (!open || page !== "display" || !isDesktopTarget || !activeHost?.connected || !activeTarget) {
@@ -388,21 +394,39 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
 
   const trafficMb = sessionTrafficBytes / (1024 * 1024);
   const privacyProtected = blackoutEnabled || hostMuted || lockHostOnExit;
-  const autoTierMbpsMap = [4.8, 2.4, 1.15, 0.65, 0.36, 0.185];
+  const isDirectTransport =
+    udpFastActive || activeHost.transport_kind === "direct_p2p";
+  const defaultCustomMbps = isDirectTransport
+    ? 15
+    : activeHost.transport_kind === "self_hosted_relay"
+    ? 8
+    : 4;
+  const autoTierMbpsMap = isDirectTransport
+    ? [20.0, 12.0, 6.0, 3.0, 1.5, 0.8]
+    : [6.0, 4.0, 2.0, 1.0, 0.5, 0.25];
   const effectiveMbps =
     customBitrateMbps != null
       ? customBitrateMbps
       : qualityPreset === "ultra"
-      ? 8.5
+      ? isDirectTransport
+        ? 20.0
+        : 10.0
       : qualityPreset === "balanced"
-      ? 3.0
+      ? isDirectTransport
+        ? 12.0
+        : 5.0
       : qualityPreset === "smooth"
-      ? 1.1
+      ? 2.0
       : qualityPreset === "low"
-      ? 0.45
+      ? 0.8
       : qualityPreset === "ultra_low"
-      ? 0.18
-      : autoTierMbpsMap[Math.min(5, Math.max(0, autoEquilibriumTier))] ?? 1.2;
+      ? 0.25
+      : autoTierMbpsMap[Math.min(5, Math.max(0, autoEquilibriumTier))] ??
+        (isDirectTransport ? 15.0 : 4.0);
+  const fpsOptions = [30, 60, 90, 120, 144] as const;
+  const highlightedFps = fpsOptions.reduce((best, cur) =>
+    Math.abs(cur - targetFps) < Math.abs(best - targetFps) ? cur : best
+  );
   const estMbPerMin = (effectiveMbps * 7.5).toFixed(effectiveMbps < 1 ? 1 : 0);
   const rttDisplay = liveRttMs > 0 ? liveRttMs : activeHost.rtt_ms || 12;
   const qualitySummary =
@@ -778,11 +802,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>{t("kuku.lblFps")}</div>
             <div className="kr-kuku-card-group" style={{ padding: 6 }}>
               <div className="kr-kuku-segmented">
-                {[15, 30, 60, 90, 144].map((fps) => (
+                {fpsOptions.map((fps) => (
                   <button
                     key={fps}
                     type="button"
-                    className={`kr-kuku-seg-btn ${targetFps === fps ? "active" : ""}`}
+                    className={`kr-kuku-seg-btn ${highlightedFps === fps ? "active" : ""}`}
                     onClick={() => onChangeTargetFps(fps)}
                   >
                     {t("kuku.fpsUnit", { fps })}
@@ -812,7 +836,10 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   onClick={() => {
                     setQualityTab("custom");
                     if (customBitrateMbps == null) {
-                      onApplyStreamQuality("balanced", 1.0);
+                      onApplyStreamQuality(
+                        defaultCustomMbps >= 8 ? "ultra" : "balanced",
+                        defaultCustomMbps
+                      );
                     }
                   }}
                 >
@@ -856,16 +883,16 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
                     <span>{t("kuku.targetBitrate")}</span>
                     <strong style={{ color: "#67e8f9" }}>
-                      {(customBitrateMbps ?? 1) < 1
+                      {(customBitrateMbps ?? defaultCustomMbps) < 1
                         ? `${Math.round((customBitrateMbps ?? 0.2) * 1000)} Kbps (${customBitrateMbps}M)`
-                        : `${customBitrateMbps ?? 1} Mbps`}
+                        : `${customBitrateMbps ?? defaultCustomMbps} Mbps`}
                     </strong>
                   </div>
                   <InteractiveRangeSlider
                     min={0.15}
                     max={50}
                     step={0.05}
-                    value={customBitrateMbps ?? 1}
+                    value={customBitrateMbps ?? defaultCustomMbps}
                     onCommit={(val) => {
                       const basePreset: StreamQualityPreset =
                         val <= 0.3
@@ -881,7 +908,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     }}
                   />
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                    {[0.2, 0.5, 1, 2, 6, 15, 30, 50].map((mb) => (
+                    {[0.5, 1, 2, 6, 10, 15, 25, 50].map((mb) => (
                       <button
                         key={mb}
                         type="button"
@@ -920,35 +947,134 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               {switchableTargets.map(({ host, target }) => {
                 const selected =
                   host.host_id === activeHost.host_id && target.id === activeTarget.id;
+                const isVirt = Boolean(target.capabilities.desktop?.is_virtual);
                 return (
-                  <button
+                  <div
                     key={`${host.host_id}:${target.id}`}
-                    type="button"
-                    className="kr-kuku-nav-row"
-                    onClick={() => {
-                      onSelectTarget(host, target);
-                      onClose();
-                    }}
+                    style={{ display: "flex", alignItems: "center", gap: 6, paddingRight: isVirt ? 8 : 0 }}
                   >
-                    <span className="kr-kuku-nav-left">
-                      <span
-                        style={{
-                          width: 16,
-                          height: 16,
-                          borderRadius: 999,
-                          border: `2px solid ${selected ? "#6366f1" : "rgba(255,255,255,0.35)"}`,
-                          background: selected ? "#6366f1" : "transparent",
-                          display: "inline-block",
+                    <button
+                      type="button"
+                      className="kr-kuku-nav-row"
+                      style={{ flex: 1, minWidth: 0 }}
+                      onClick={() => {
+                        onSelectTarget(host, target);
+                        onClose();
+                      }}
+                    >
+                      <span className="kr-kuku-nav-left">
+                        <span
+                          style={{
+                            width: 16,
+                            height: 16,
+                            borderRadius: 999,
+                            border: `2px solid ${selected ? "#6366f1" : "rgba(255,255,255,0.35)"}`,
+                            background: selected ? "#6366f1" : "transparent",
+                            display: "inline-block",
+                            flexShrink: 0,
+                          }}
+                        />
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {target.name}
+                        </span>
+                      </span>
+                      <span className="kr-kuku-nav-right" style={{ flexShrink: 0 }}>
+                        {target.resolution[0]}×{target.resolution[1]} · {target.refresh_rate}Hz
+                      </span>
+                    </button>
+                    {isVirt && host.host_id === activeHost.host_id && (
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        disabled={virtualDispBusy}
+                        style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5, flexShrink: 0 }}
+                        onClick={() => {
+                          setVirtualDispBusy(true);
+                          void remoteApi
+                            .removeRemoteVirtualDisplay(activeHost.host_id, target.id)
+                            .then(async (updated) => {
+                              await onRefreshHosts?.();
+                              if (activeTarget.id === target.id && updated[0]) {
+                                onSelectTarget({ ...activeHost, targets: updated }, updated[0]);
+                              }
+                              onShowToast?.(t("stage.virtualDisplayRemovedToast"));
+                            })
+                            .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                            .finally(() => setVirtualDispBusy(false));
                         }}
-                      />
-                      <span>{target.name}</span>
-                    </span>
-                    <span className="kr-kuku-nav-right">
-                      {target.resolution[0]}×{target.resolution[1]} · {target.refresh_rate}Hz
-                    </span>
-                  </button>
+                      >
+                        {t("stage.removeVirtualDisplayBtn")}
+                      </button>
+                    )}
+                  </div>
                 );
               })}
+
+              {isDesktopTarget && (
+                <div
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                    padding: "10px 12px",
+                    borderTop: "1px solid rgba(255,255,255,0.08)",
+                  }}
+                >
+                  <div style={{ fontSize: 12, color: "rgba(212,212,216,0.8)" }}>
+                    {t("stage.virtualDisplaySectionTitle")}
+                  </div>
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
+                    {[
+                      { label: "+ 1080p", w: 1920, h: 1080, hz: 60 },
+                      { label: "+ 2K 144Hz", w: 2560, h: 1440, hz: 144 },
+                      { label: "+ 4K", w: 3840, h: 2160, hz: 60 },
+                    ].map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        className="kr-btn"
+                        disabled={virtualDispBusy}
+                        style={{ height: 32, minHeight: 32, fontSize: 11.5 }}
+                        onClick={() => {
+                          setVirtualDispBusy(true);
+                          void remoteApi
+                            .createRemoteVirtualDisplay(
+                              activeHost.host_id,
+                              preset.w,
+                              preset.h,
+                              preset.hz,
+                              false,
+                              null
+                            )
+                            .then(async (updated) => {
+                              await onRefreshHosts?.();
+                              const newest =
+                                [...updated]
+                                  .reverse()
+                                  .find((tg) => tg.capabilities.desktop?.is_virtual) ??
+                                updated[updated.length - 1];
+                              if (newest) {
+                                onSelectTarget({ ...activeHost, targets: updated }, newest);
+                              }
+                              onShowToast?.(
+                                t("stage.virtualDisplayCreatedToast", {
+                                  w: preset.w,
+                                  h: preset.h,
+                                  hz: preset.hz,
+                                })
+                              );
+                              onClose();
+                            })
+                            .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                            .finally(() => setVirtualDispBusy(false));
+                        }}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           </>
         )}

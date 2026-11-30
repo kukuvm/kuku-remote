@@ -54,8 +54,14 @@ impl KrpE2eeHalfCipher {
         })
     }
 
-    /// Seals `plaintext` in a single allocation: `[0x7F, seq_le(8B), inner_opcode(1B), ciphertext..., tag(16B)]`.
-    pub fn seal(&mut self, inner_opcode: u8, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    /// Seals `plaintext` into a reusable `out` buffer (zero per-frame heap allocation on hot video loops):
+    /// `[0x7F, seq_le(8B), inner_opcode(1B), ciphertext..., tag(16B)]`.
+    pub fn seal_into(
+        &mut self,
+        inner_opcode: u8,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<(), String> {
         let seq = self.seq;
         self.seq = self
             .seq
@@ -70,7 +76,8 @@ impl KrpE2eeHalfCipher {
         aad[1..9].copy_from_slice(&seq.to_le_bytes());
         aad[9] = inner_opcode;
 
-        let mut out = Vec::with_capacity(E2EE_HEADER_LEN + plaintext.len() + E2EE_TAG_LEN);
+        out.clear();
+        out.reserve(E2EE_HEADER_LEN + plaintext.len() + E2EE_TAG_LEN);
         out.extend_from_slice(&aad);
         out.extend_from_slice(plaintext);
 
@@ -83,6 +90,13 @@ impl KrpE2eeHalfCipher {
             )
             .map_err(|_| "E2EE ChaCha20-Poly1305 seal failed".to_owned())?;
         out.extend_from_slice(tag.as_ref());
+        Ok(())
+    }
+
+    /// Seals `plaintext` in a single allocation: `[0x7F, seq_le(8B), inner_opcode(1B), ciphertext..., tag(16B)]`.
+    pub fn seal(&mut self, inner_opcode: u8, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(E2EE_HEADER_LEN + plaintext.len() + E2EE_TAG_LEN);
+        self.seal_into(inner_opcode, plaintext, &mut out)?;
         Ok(out)
     }
 
@@ -520,8 +534,21 @@ impl HostIdentityKeypair {
 
         std::fs::create_dir_all(data_dir)
             .map_err(|e| format!("unable to create host key directory: {e}"))?;
+        // Adopt existing GUI `device-ed25519.key` if present so `MeshDeviceRegistration.public_key_hex`
+        // and `Welcome.host_identity_pubkey_hex` share a single unified Ed25519 identity key!
         let mut seed = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::rng(), &mut seed);
+        let legacy_device_key = data_dir.join("device-ed25519.key");
+        let adopted = std::fs::read(&legacy_device_key)
+            .ok()
+            .filter(|b| b.len() == 32)
+            .map(|mut b| {
+                seed.copy_from_slice(&b);
+                zeroize_bytes(&mut b);
+            })
+            .is_some();
+        if !adopted {
+            rand::RngCore::fill_bytes(&mut rand::rng(), &mut seed);
+        }
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
 
         let tmp_path = data_dir.join(format!(

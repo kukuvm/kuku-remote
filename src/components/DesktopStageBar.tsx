@@ -11,6 +11,7 @@ import type {
   StreamQualityPreset,
 } from "../types/remote";
 import type { ViewportTransform } from "../utils/kukuDesktopInput";
+import { localizeRemoteError } from "../utils/errorLocalizer";
 
 export interface DesktopStageBarProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -26,6 +27,8 @@ export interface DesktopStageBarProps {
   wallEntries: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }>;
   switchableTargets: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }>;
   onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onRefreshHosts?: () => Promise<void> | void;
+  onShowToast?: (msg: string) => void;
   onCloseTab: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
   onBackToDevices: () => void;
   streamStats: { fps: number; w: number; h: number };
@@ -218,9 +221,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     lockHostOnExit,
     onToggleLockHostOnExit,
     onDisconnectSession,
+    onRefreshHosts,
+    onShowToast,
   } = props;
 
   const [openMenu, setOpenMenu] = useState<"none" | "switcher" | "signal" | "control">("none");
+  const [virtualDispBusy, setVirtualDispBusy] = useState(false);
   const [virtualKeysOpen, setVirtualKeysOpen] = useState(false);
   const [hoverTopFullscreen, setHoverTopFullscreen] = useState(false);
   const [rttHistory, setRttHistory] = useState<{ sum: number; count: number; max: number }>({
@@ -433,6 +439,70 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     }
   };
 
+  const hostMonitors = activeHost?.targets ?? [];
+  const activeMonitorIndex = activeTarget
+    ? Math.max(
+        0,
+        hostMonitors.findIndex((m) => m.id === activeTarget.id)
+      )
+    : 0;
+
+  const handleCycleMonitor = () => {
+    if (!activeHost || hostMonitors.length <= 1) return;
+    const next = hostMonitors[(activeMonitorIndex + 1) % hostMonitors.length];
+    if (next) {
+      onSelectTarget(activeHost, next);
+    }
+  };
+
+  const handleCreateVirtualDisplay = (w: number, h: number, hz: number) => {
+    if (!activeHost || virtualDispBusy) return;
+    setVirtualDispBusy(true);
+    void remoteApi
+      .createRemoteVirtualDisplay(activeHost.host_id, w, h, hz, false, null)
+      .then(async (updatedTargets) => {
+        await onRefreshHosts?.();
+        const newest =
+          [...updatedTargets].reverse().find((tg) => tg.capabilities.desktop?.is_virtual) ??
+          updatedTargets[updatedTargets.length - 1];
+        if (newest) {
+          onSelectTarget({ ...activeHost, targets: updatedTargets }, newest);
+        }
+        onShowToast?.(t("stage.virtualDisplayCreatedToast", { w, h, hz }));
+      })
+      .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+      .finally(() => setVirtualDispBusy(false));
+  };
+
+  const handleRemoveVirtualDisplay = (targetId: string) => {
+    if (!activeHost || virtualDispBusy) return;
+    setVirtualDispBusy(true);
+    void remoteApi
+      .removeRemoteVirtualDisplay(activeHost.host_id, targetId)
+      .then(async (updatedTargets) => {
+        await onRefreshHosts?.();
+        if (activeTarget?.id === targetId && updatedTargets[0]) {
+          onSelectTarget({ ...activeHost, targets: updatedTargets }, updatedTargets[0]);
+        }
+        onShowToast?.(t("stage.virtualDisplayRemovedToast"));
+      })
+      .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+      .finally(() => setVirtualDispBusy(false));
+  };
+
+  useEffect(() => {
+    if (!activeHost || hostMonitors.length <= 1) return;
+    const onShortcut = (ev: KeyboardEvent) => {
+      if (ev.ctrlKey && ev.altKey && (ev.key === "m" || ev.key === "M")) {
+        ev.preventDefault();
+        const next = hostMonitors[(activeMonitorIndex + 1) % hostMonitors.length];
+        if (next) onSelectTarget(activeHost, next);
+      }
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, [activeHost, hostMonitors, activeMonitorIndex, onSelectTarget]);
+
   return (
     <>
       {isFullscreen && !barVisibleInFullscreen && (
@@ -586,6 +656,25 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               })}
             </div>
 
+            {/* 1-Click Quick Monitor Cycle Pill (Ctrl+Alt+M) + Switcher */}
+            {activeHost && hostMonitors.length > 1 && (
+              <button
+                type="button"
+                className="kr-pro-badge-pill accent"
+                title={t("stage.quickSwitchMonitorHint")}
+                onClick={handleCycleMonitor}
+                style={{ flexShrink: 0, gap: 4 }}
+              >
+                <span>
+                  {t("stage.quickMonitorPill", {
+                    cur: activeMonitorIndex + 1,
+                    total: hostMonitors.length,
+                  })}
+                </span>
+                <span>⟳</span>
+              </button>
+            )}
+
             {/* `+` Switch Display / Device Button */}
             <div style={{ position: "relative", display: "flex", alignItems: "center" }}>
               <button
@@ -612,7 +701,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
               </button>
 
               {openMenu === "switcher" && (
-                <div className="kr-pro-popover" style={{ left: 0, top: 34, minWidth: 236 }}>
+                <div className="kr-pro-popover" style={{ left: 0, top: 34, minWidth: 268 }}>
                   <div className="kr-pro-popover-section-title">
                     {t("stage.proSwitchTargetTitle")}
                   </div>
@@ -620,33 +709,88 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     {switchableTargets.map(({ host, target }) => {
                       const active =
                         activeHost?.host_id === host.host_id && activeTarget?.id === target.id;
+                      const isVirt = Boolean(target.capabilities.desktop?.is_virtual);
                       return (
-                        <button
+                        <div
                           key={`${host.host_id}:${target.id}`}
-                          type="button"
-                          className={`kr-pro-menu-item${active ? " active" : ""}`}
-                          onClick={() => {
-                            onSelectTarget(host, target);
-                            setOpenMenu("none");
-                          }}
+                          style={{ display: "flex", alignItems: "center", gap: 4 }}
                         >
-                          <span
-                            style={{
-                              overflow: "hidden",
-                              textOverflow: "ellipsis",
-                              whiteSpace: "nowrap",
+                          <button
+                            type="button"
+                            className={`kr-pro-menu-item${active ? " active" : ""}`}
+                            style={{ flex: 1, minWidth: 0 }}
+                            onClick={() => {
+                              onSelectTarget(host, target);
+                              setOpenMenu("none");
                             }}
                           >
-                            {formatTabTitle(t, host, target)}
-                          </span>
-                          <span style={{ fontSize: 11, opacity: 0.72, flexShrink: 0 }}>
-                            {active
-                              ? "✓"
-                              : `${target.resolution[0]}×${target.resolution[1]}`}
-                          </span>
-                        </button>
+                            <span
+                              style={{
+                                overflow: "hidden",
+                                textOverflow: "ellipsis",
+                                whiteSpace: "nowrap",
+                              }}
+                            >
+                              {formatTabTitle(t, host, target)}
+                            </span>
+                            <span style={{ fontSize: 11, opacity: 0.72, flexShrink: 0 }}>
+                              {active
+                                ? "✓"
+                                : `${target.resolution[0]}×${target.resolution[1]}`}
+                            </span>
+                          </button>
+                          {isVirt && activeHost?.host_id === host.host_id && (
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              disabled={virtualDispBusy}
+                              title={t("stage.removeVirtualDisplayBtn")}
+                              style={{ height: 26, minHeight: 26, padding: "0 7px", fontSize: 11 }}
+                              onClick={() => handleRemoveVirtualDisplay(target.id)}
+                            >
+                              ✕
+                            </button>
+                          )}
+                        </div>
                       );
                     })}
+                    {isDesktopTarget && activeHost && (
+                      <>
+                        <div className="kr-pro-divider" />
+                        <div className="kr-pro-popover-section-title">
+                          {t("stage.virtualDisplaySectionTitle")}
+                        </div>
+                        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 5 }}>
+                          <button
+                            type="button"
+                            className="kr-btn"
+                            disabled={virtualDispBusy}
+                            style={{ height: 27, minHeight: 27, padding: "0 6px", fontSize: 11 }}
+                            onClick={() => handleCreateVirtualDisplay(1920, 1080, 60)}
+                          >
+                            + 1080p
+                          </button>
+                          <button
+                            type="button"
+                            className="kr-btn"
+                            disabled={virtualDispBusy}
+                            style={{ height: 27, minHeight: 27, padding: "0 6px", fontSize: 11 }}
+                            onClick={() => handleCreateVirtualDisplay(2560, 1440, 144)}
+                          >
+                            + 2K 144Hz
+                          </button>
+                          <button
+                            type="button"
+                            className="kr-btn"
+                            disabled={virtualDispBusy}
+                            style={{ height: 27, minHeight: 27, padding: "0 6px", fontSize: 11 }}
+                            onClick={() => handleCreateVirtualDisplay(3840, 2160, 60)}
+                          >
+                            + 4K
+                          </button>
+                        </div>
+                      </>
+                    )}
                     <div className="kr-pro-divider" />
                     <button
                       type="button"
@@ -1000,17 +1144,23 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     </div>
 
                     <div className="kr-pro-seg-row">
-                      {[30, 60, 90, 144].map((fpsVal) => (
-                        <button
-                          key={fpsVal}
-                          type="button"
-                          disabled={!isTargetRunning}
-                          className={`kr-pro-seg-btn${targetFps === fpsVal ? " active" : ""}`}
-                          onClick={() => onChangeTargetFps?.(fpsVal)}
-                        >
-                          {fpsVal} FPS
-                        </button>
-                      ))}
+                      {([30, 60, 90, 120, 144] as const).map((fpsVal) => {
+                        const fpsList = [30, 60, 90, 120, 144] as const;
+                        const activeFpsChip = fpsList.reduce((best, cur) =>
+                          Math.abs(cur - targetFps) < Math.abs(best - targetFps) ? cur : best
+                        );
+                        return (
+                          <button
+                            key={fpsVal}
+                            type="button"
+                            disabled={!isTargetRunning}
+                            className={`kr-pro-seg-btn${activeFpsChip === fpsVal ? " active" : ""}`}
+                            onClick={() => onChangeTargetFps?.(fpsVal)}
+                          >
+                            {fpsVal} FPS
+                          </button>
+                        );
+                      })}
                     </div>
 
                     {isDesktopTarget && activeTarget && (
@@ -1098,8 +1248,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           <option value="1">1 Mbps</option>
                           <option value="2">2 Mbps</option>
                           <option value="6">6 Mbps</option>
+                          <option value="10">10 Mbps</option>
                           <option value="15">15 Mbps</option>
-                          <option value="25">25 Mbps</option>
+                          <option value="20">20 Mbps</option>
+                          <option value="30">30 Mbps</option>
+                          <option value="50">50 Mbps</option>
                         </select>
                       </div>
                     )}

@@ -244,10 +244,53 @@ fn is_same_shell_name(fg: &str, shell: &str) -> bool {
         || clean_fg == format!("{clean_sh}.exe")
 }
 
+#[derive(Debug, Clone)]
+pub struct KukuMuxProbeInfo {
+    pub mux_backend: String,
+    pub mux_version: Option<String>,
+    pub binary_path: Option<PathBuf>,
+    pub socket_path: PathBuf,
+    pub available_shells: Vec<String>,
+    pub default_shell: String,
+    pub supports_local_co_view: bool,
+}
+
+pub fn resolve_default_mux_dir(data_dir_hint: Option<&Path>) -> PathBuf {
+    if let Some(d) = data_dir_hint {
+        return d.join("kuku-mux");
+    }
+    #[cfg(unix)]
+    {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            return home.join(".kukuvm").join("kuku-mux");
+        }
+        let uid = unsafe { libc::geteuid() };
+        return std::env::temp_dir().join(format!("kuku-mux-{uid}"));
+    }
+    #[cfg(not(unix))]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("KuKuRemote")
+            .join("kuku-mux")
+    }
+}
+
+fn is_safe_mux_session_id(term_id: &str) -> bool {
+    !term_id.is_empty()
+        && term_id.len() <= 64
+        && term_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 trait NativePtyControl: Send + Sync {
     fn write_input(&self, data: &[u8]) -> Result<(), String>;
     fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> Result<(), String>;
     fn send_signal(&self, sig: TermSignalCode) -> Result<(), String>;
+    fn rename_session(&self, _title: &str) {}
     fn terminate(&self, force_kill: bool);
 }
 
@@ -258,6 +301,7 @@ struct ManagedPtyEntry {
 
 /// Host-wide persistent multi-session PTY multiplexer (`docs/11` §6.5).
 pub struct PtySessionManager {
+    mux_dir: PathBuf,
     sessions: Arc<Mutex<HashMap<String, ManagedPtyEntry>>>,
     global_listeners: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<PtyOutboundEvent>>>>,
 }
@@ -268,12 +312,62 @@ impl Default for PtySessionManager {
     }
 }
 
+#[cfg(test)]
+impl Drop for PtySessionManager {
+    fn drop(&mut self) {
+        self.close_all_terminals(true);
+        let _ = std::fs::remove_dir_all(&self.mux_dir);
+    }
+}
+
 impl PtySessionManager {
     pub fn new() -> Self {
+        #[cfg(test)]
+        let mux_dir = std::env::temp_dir().join(format!(
+            "kmux-t-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        #[cfg(not(test))]
+        let mux_dir = resolve_default_mux_dir(None);
+        Self::with_mux_dir(mux_dir)
+    }
+
+    pub fn with_mux_dir(mux_dir: PathBuf) -> Self {
+        let _ = std::fs::create_dir_all(&mux_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&mux_dir, std::fs::Permissions::from_mode(0o700));
+        }
         Self {
+            mux_dir,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             global_listeners: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn mux_dir(&self) -> &Path {
+        &self.mux_dir
+    }
+
+    pub fn probe_mux_info(&self) -> KukuMuxProbeInfo {
+        probe_terminal_mux_info(Some(&self.mux_dir))
+    }
+
+    pub fn open_local_co_view(&self, term_id: &str) -> Result<String, String> {
+        if !is_safe_mux_session_id(term_id) {
+            return Err("invalid terminal session identifier".to_owned());
+        }
+        {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "pty lock poisoned".to_owned())?;
+            if !map.contains_key(term_id) {
+                return Err(format!("terminal session '{term_id}' not found"));
+            }
+        }
+        open_local_terminal_co_view_in_dir(&self.mux_dir, term_id)
     }
 
     pub fn active_count(&self) -> u32 {
@@ -325,7 +419,88 @@ impl PtySessionManager {
         self.broadcast_metadata();
     }
 
+    /// Discovers and re-bridges any surviving `kuku-mux` background sessions on `kuku-mux.sock`
+    /// (for example after an in-place app/daemon upgrade or restart).
+    fn adopt_orphan_mux_sessions(&self) {
+        #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+        {
+            let orphans = platform_pty::discover_live_mux_sessions(&self.mux_dir);
+            if orphans.is_empty() {
+                return;
+            }
+            for item in orphans {
+                let already_known = self
+                    .sessions
+                    .lock()
+                    .ok()
+                    .is_some_and(|m| m.contains_key(&item.term_id));
+                if already_known {
+                    continue;
+                }
+                let Ok((shell_name, pid, ctl, reader_handle)) =
+                    platform_pty::attach_existing_mux_session(
+                        &self.mux_dir,
+                        &item.term_id,
+                        item.cols,
+                        item.rows,
+                        &item.shell_name,
+                        item.pane_pid,
+                    )
+                else {
+                    continue;
+                };
+                let gate = Arc::new(FlowGate {
+                    state: Mutex::new(PtyInnerState {
+                        term_id: item.term_id.clone(),
+                        custom_title: item.custom_title,
+                        shell_name,
+                        pid,
+                        created_at_ms: item.created_at_ms,
+                        persistent: true,
+                        vt: VtScreenBuffer::new(item.cols, item.rows),
+                        raw_ring: VecDeque::with_capacity(16 * 1024),
+                        ring_start_offset: 0,
+                        current_offset: 0,
+                        bell_pending: false,
+                        exited: false,
+                        exit_code: None,
+                        closed_by_user: false,
+                        cached_fg_cmd: item.fg_cmd,
+                        cached_cwd: item.cwd,
+                        viewers: HashMap::new(),
+                    }),
+                    cv: Condvar::new(),
+                });
+                let mut inserted = false;
+                if let Ok(mut map) = self.sessions.lock() {
+                    if !map.contains_key(&item.term_id) {
+                        map.insert(
+                            item.term_id.clone(),
+                            ManagedPtyEntry {
+                                gate: Arc::clone(&gate),
+                                ctl: Some(ctl.clone()),
+                            },
+                        );
+                        inserted = true;
+                    }
+                }
+                if inserted {
+                    spawn_pty_reader_loop(
+                        item.term_id,
+                        gate,
+                        reader_handle,
+                        Arc::clone(&self.sessions),
+                        Arc::clone(&self.global_listeners),
+                    );
+                } else {
+                    ctl.terminate(false);
+                }
+            }
+        }
+    }
+
     pub fn list_terminals(&self) -> Vec<RemoteTerminalSummary> {
+        self.adopt_orphan_mux_sessions();
         let Ok(map) = self.sessions.lock() else {
             return Vec::new();
         };
@@ -345,6 +520,7 @@ impl PtySessionManager {
         req: OpenPtyRequest,
         viewer_tx: mpsc::UnboundedSender<PtyOutboundEvent>,
     ) -> Result<HydratedTerminalSession, String> {
+        self.adopt_orphan_mux_sessions();
         self.prune_excess_tombstones();
         {
             let map = self
@@ -366,8 +542,17 @@ impl PtySessionManager {
         let rows = req.rows.clamp(6, 200);
         let term_id = format!("term-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let created_at_ms = now_ms();
+        let clean_title = req
+            .custom_title
+            .as_ref()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
 
         let (shell_name, pid, ctl, reader_handle) = spawn_native_pty(
+            &self.mux_dir,
+            &term_id,
+            clean_title.as_deref(),
+            req.persistent,
             cols,
             rows,
             req.shell.as_deref(),
@@ -391,10 +576,7 @@ impl PtySessionManager {
         let gate = Arc::new(FlowGate {
             state: Mutex::new(PtyInnerState {
                 term_id: term_id.clone(),
-                custom_title: req
-                    .custom_title
-                    .map(|t| t.trim().to_owned())
-                    .filter(|t| !t.is_empty()),
+                custom_title: clean_title,
                 shell_name: shell_name.clone(),
                 pid,
                 created_at_ms,
@@ -458,6 +640,7 @@ impl PtySessionManager {
         known_offset: Option<u64>,
         viewer_tx: mpsc::UnboundedSender<PtyOutboundEvent>,
     ) -> Result<HydratedTerminalSession, String> {
+        self.adopt_orphan_mux_sessions();
         let (gate, ctl_opt) = {
             let map = self
                 .sessions
@@ -543,7 +726,10 @@ impl PtySessionManager {
         term_id: &str,
         custom_title: Option<String>,
     ) -> Result<Vec<RemoteTerminalSummary>, String> {
-        {
+        let cleaned = custom_title
+            .map(|t| t.trim().chars().take(64).collect::<String>())
+            .filter(|t| !t.is_empty());
+        let ctl_opt = {
             let map = self
                 .sessions
                 .lock()
@@ -552,10 +738,12 @@ impl PtySessionManager {
                 .get(term_id)
                 .ok_or_else(|| format!("terminal session '{term_id}' not found"))?;
             if let Ok(mut st) = entry.gate.state.lock() {
-                st.custom_title = custom_title
-                    .map(|t| t.trim().chars().take(64).collect::<String>())
-                    .filter(|t| !t.is_empty());
+                st.custom_title = cleaned.clone();
             }
+            entry.ctl.clone()
+        };
+        if let (Some(ctl), Some(title)) = (ctl_opt, cleaned.as_deref()) {
+            ctl.rename_session(title);
         }
         self.broadcast_metadata();
         Ok(self.list_terminals())
@@ -1213,23 +1401,51 @@ fn sample_root_disk_space() -> (u64, u64) {
 mod platform_pty {
     use super::*;
     use std::ffi::CString;
-    use std::fs::File;
+    use std::fs::{File, OpenOptions};
     use std::io::{Read, Write};
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::{FromRawFd, RawFd};
     use std::os::unix::process::CommandExt;
+    use std::sync::OnceLock;
 
     static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+    static CACHED_MUX_BIN: OnceLock<Option<(PathBuf, String, Option<PathBuf>)>> = OnceLock::new();
+
+    #[derive(Debug, Clone)]
+    pub struct DiscoveredMuxSession {
+        pub term_id: String,
+        pub created_at_ms: u64,
+        pub custom_title: Option<String>,
+        pub pane_pid: u32,
+        pub shell_name: String,
+        pub fg_cmd: String,
+        pub cwd: String,
+        pub cols: u16,
+        pub rows: u16,
+    }
+
+    #[derive(Debug, Clone)]
+    struct MuxBinding {
+        mux_bin: PathBuf,
+        sock_path: PathBuf,
+        conf_path: PathBuf,
+        exit_path: PathBuf,
+        term_id: String,
+    }
 
     pub struct UnixPtyReader {
         master_read: File,
         child: std::process::Child,
+        exit_path: Option<PathBuf>,
+        conf_path: Option<PathBuf>,
     }
 
     struct UnixPtyControl {
         master_fd: RawFd,
         writer: Mutex<File>,
         child_pid: u32,
+        mux: Option<MuxBinding>,
     }
 
     impl Drop for UnixPtyControl {
@@ -1265,10 +1481,37 @@ mod platform_pty {
                     std::io::Error::last_os_error()
                 ));
             }
+            if let Some(ref mux) = self.mux {
+                let _ = std::process::Command::new(&mux.mux_bin)
+                    .arg("-S")
+                    .arg(&mux.sock_path)
+                    .args([
+                        "resize-window",
+                        "-t",
+                        &format!("{}:0", mux.term_id),
+                        "-x",
+                        &cols.to_string(),
+                        "-y",
+                        &rows.to_string(),
+                    ])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
             Ok(())
         }
 
         fn send_signal(&self, sig: TermSignalCode) -> Result<(), String> {
+            if self.mux.is_some() {
+                return match sig {
+                    TermSignalCode::SigInt => self.write_input(&[0x03]),
+                    TermSignalCode::SigTstp => self.write_input(&[0x1A]),
+                    TermSignalCode::SigTerm | TermSignalCode::SigKill | TermSignalCode::SigHup => {
+                        self.terminate(matches!(sig, TermSignalCode::SigKill));
+                        Ok(())
+                    }
+                };
+            }
             let signo = match sig {
                 TermSignalCode::SigInt => libc::SIGINT,
                 TermSignalCode::SigTerm => libc::SIGTERM,
@@ -1289,7 +1532,37 @@ mod platform_pty {
             Ok(())
         }
 
+        fn rename_session(&self, title: &str) {
+            if let Some(ref mux) = self.mux {
+                let clean: String = title
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect();
+                if !clean.is_empty() {
+                    let _ = std::process::Command::new(&mux.mux_bin)
+                        .arg("-S")
+                        .arg(&mux.sock_path)
+                        .args(["rename-window", "-t", &format!("{}:0", mux.term_id), &clean])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
+            }
+        }
+
         fn terminate(&self, force_kill: bool) {
+            if let Some(ref mux) = self.mux {
+                let _ = std::process::Command::new(&mux.mux_bin)
+                    .arg("-S")
+                    .arg(&mux.sock_path)
+                    .args(["kill-session", "-t", &mux.term_id])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+                let _ = std::fs::remove_file(&mux.conf_path);
+                let _ = std::fs::remove_file(&mux.exit_path);
+            }
             let sig = if force_kill {
                 libc::SIGKILL
             } else {
@@ -1308,7 +1581,148 @@ mod platform_pty {
         }
     }
 
-    fn resolve_user_home_and_shell(shell_hint: Option<&str>) -> (PathBuf, PathBuf, String) {
+    fn probe_mux_binary_uncached() -> Option<(PathBuf, String, Option<PathBuf>)> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(custom) = std::env::var("KUKU_MUX_BIN") {
+            let t = custom.trim();
+            if !t.is_empty() {
+                candidates.push(PathBuf::from(t));
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                candidates.push(exe_dir.join("kuku-mux").join("kuku-mux"));
+                candidates.push(exe_dir.join("kuku-mux"));
+                if let Some(contents_dir) = exe_dir.parent() {
+                    candidates.push(contents_dir.join("Helpers").join("kuku-mux").join("kuku-mux"));
+                    candidates.push(contents_dir.join("Resources").join("kuku-mux").join("kuku-mux"));
+                }
+            }
+        }
+        for sys in [
+            "/usr/local/bin/kuku-mux",
+            "/opt/homebrew/bin/tmux",
+            "/usr/local/bin/tmux",
+            "/usr/bin/tmux",
+            "/bin/tmux",
+        ] {
+            candidates.push(PathBuf::from(sys));
+        }
+        for bin in candidates {
+            if !bin.is_file() {
+                continue;
+            }
+            let Ok(out) = std::process::Command::new(&bin)
+                .arg("-V")
+                .stdin(std::process::Stdio::null())
+                .output()
+            else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if raw.is_empty() {
+                continue;
+            }
+            let ver_num = raw
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or(&raw)
+                .trim()
+                .to_owned();
+            let display_ver = format!("kuku-mux {ver_num}");
+            let bundled_terminfo = bin
+                .parent()
+                .map(|d| d.join("terminfo"))
+                .filter(|p| p.is_dir())
+                .or_else(|| {
+                    bin.parent()
+                        .and_then(|d| d.parent())
+                        .map(|contents| contents.join("Resources").join("kuku-mux").join("terminfo"))
+                        .filter(|p| p.is_dir())
+                });
+            return Some((bin, display_ver, bundled_terminfo));
+        }
+        None
+    }
+
+    pub fn probe_kuku_mux_binary() -> Option<(PathBuf, String, Option<PathBuf>)> {
+        CACHED_MUX_BIN.get_or_init(probe_mux_binary_uncached).clone()
+    }
+
+    fn has_tmux_256color_terminfo(bundled_terminfo: Option<&Path>) -> bool {
+        if let Some(dir) = bundled_terminfo {
+            if dir.join("74").join("tmux-256color").is_file()
+                || dir.join("t").join("tmux-256color").is_file()
+            {
+                return true;
+            }
+        }
+        for p in [
+            "/usr/share/terminfo/74/tmux-256color",
+            "/usr/share/terminfo/t/tmux-256color",
+            "/lib/terminfo/t/tmux-256color",
+            "/opt/homebrew/opt/ncurses/share/terminfo/74/tmux-256color",
+        ] {
+            if Path::new(p).is_file() {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn shell_single_quote(raw: &str) -> String {
+        format!("'{}'", raw.replace('\'', "'\"'\"'"))
+    }
+
+    pub fn write_mux_session_conf(
+        conf_path: &Path,
+        default_term: &str,
+        shell_command: &str,
+    ) -> Result<(), String> {
+        let escaped_cmd = shell_command.replace('\\', "\\\\").replace('"', "\\\"");
+        let content = format!(
+            "set -g prefix C-]\n\
+             unbind C-b\n\
+             set -g status off\n\
+             set -g set-titles on\n\
+             set -g set-titles-string \"#{{window_name}}\"\n\
+             set -g automatic-rename off\n\
+             set -g allow-rename off\n\
+             set -g default-command \"{escaped_cmd}\"\n\
+             set -g default-terminal \"{default_term}\"\n\
+             set -g window-size latest\n\
+             set -g history-limit 50000\n\
+             set -g destroy-unattached off\n\
+             set -g remain-on-exit off\n\
+             set -g escape-time 0\n\
+             set -g bell-action any\n\
+             set -g visual-bell off\n\
+             set -g set-clipboard on\n\
+             set -ga terminal-overrides \",*:Ms=\\\\E]52;%p1%s;%p2%s\\\\007\"\n\
+             bind -Tcopy-mode WheelUpPane {{ select-pane; send -N1 -X scroll-up }}\n\
+             bind -Tcopy-mode WheelDownPane {{ select-pane; send -N1 -X scroll-down }}\n\
+             bind -Tcopy-mode-vi WheelUpPane {{ select-pane; send -N1 -X scroll-up }}\n\
+             bind -Tcopy-mode-vi WheelDownPane {{ select-pane; send -N1 -X scroll-down }}\n"
+        );
+        if let Some(parent) = conf_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(conf_path)
+            .map_err(|e| format!("unable to create mux config {}: {e}", conf_path.display()))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("unable to write mux config: {e}"))
+    }
+
+    pub fn resolve_user_home_and_shell(shell_hint: Option<&str>) -> (PathBuf, PathBuf, String) {
         let mut pw_home: Option<PathBuf> = None;
         let mut pw_shell: Option<PathBuf> = None;
         let mut pw_user = std::env::var("USER")
@@ -1386,6 +1800,25 @@ mod platform_pty {
         (home, shell, pw_user)
     }
 
+    pub fn list_available_shells() -> (Vec<String>, String) {
+        let (_, default_sh, _) = resolve_user_home_and_shell(None);
+        let default_str = default_sh.to_string_lossy().into_owned();
+        let mut shells = Vec::new();
+        for cand in [
+            default_str.as_str(),
+            "/bin/zsh",
+            "/bin/bash",
+            "/opt/homebrew/bin/fish",
+            "/usr/bin/fish",
+            "/bin/sh",
+        ] {
+            if Path::new(cand).is_file() && !shells.iter().any(|s| s == cand) {
+                shells.push(cand.to_owned());
+            }
+        }
+        (shells, default_str)
+    }
+
     /// Hydrates `$PATH` so GUI LaunchAgents / systemd daemons find `claude`, `codex`, `gemini`, `node`, `cargo`, Homebrew, etc.
     pub fn build_hydrated_path(home: &Path) -> String {
         let mut entries: Vec<PathBuf> = Vec::new();
@@ -1412,7 +1845,6 @@ mod platform_pty {
                 entries.push(c);
             }
         }
-        // Also scan latest nvm node version if `~/.nvm/versions/node` exists
         let nvm_versions = home.join(".nvm/versions/node");
         if let Ok(rd) = std::fs::read_dir(&nvm_versions) {
             let mut vers: Vec<PathBuf> = rd
@@ -1453,13 +1885,7 @@ mod platform_pty {
         }
     }
 
-    pub fn spawn_native_pty(
-        cols: u16,
-        rows: u16,
-        shell_hint: Option<&str>,
-        cwd_hint: Option<&str>,
-        extra_env: &HashMap<String, String>,
-    ) -> Result<(String, u32, Arc<dyn NativePtyControl>, UnixPtyReader), String> {
+    fn open_pty_pair(cols: u16, rows: u16) -> Result<(RawFd, RawFd), String> {
         let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
         if master_fd < 0 {
             return Err(format!(
@@ -1509,7 +1935,264 @@ mod platform_pty {
         unsafe {
             let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
         }
+        Ok((master_fd, slave_fd))
+    }
 
+    unsafe fn harden_child_process_state(slave_fd: RawFd) -> std::io::Result<()> {
+        unsafe {
+            let _ = libc::umask(0o022);
+            let mut rl: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) == 0 && rl.rlim_cur < rl.rlim_max {
+                #[cfg(target_os = "macos")]
+                let cap: libc::rlim_t = 10_240;
+                #[cfg(not(target_os = "macos"))]
+                let cap: libc::rlim_t = 65_536;
+                let desired = if rl.rlim_max == libc::RLIM_INFINITY || rl.rlim_max > cap {
+                    cap
+                } else {
+                    rl.rlim_max
+                };
+                if desired > rl.rlim_cur {
+                    let updated = libc::rlimit {
+                        rlim_cur: desired,
+                        rlim_max: rl.rlim_max,
+                    };
+                    if libc::setrlimit(libc::RLIMIT_NOFILE, &updated) != 0 {
+                        let fallback = libc::rlimit {
+                            rlim_cur: 10_240.min(rl.rlim_max),
+                            rlim_max: rl.rlim_max,
+                        };
+                        let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &fallback);
+                    }
+                }
+            }
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let _ = libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0);
+            if libc::dup2(slave_fd, libc::STDIN_FILENO) < 0
+                || libc::dup2(slave_fd, libc::STDOUT_FILENO) < 0
+                || libc::dup2(slave_fd, libc::STDERR_FILENO) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if slave_fd > 2 {
+                let _ = libc::close(slave_fd);
+            }
+            Ok(())
+        }
+    }
+
+    fn spawn_attach_client_on_pty(
+        mux_bin: &Path,
+        bundled_terminfo: Option<&Path>,
+        sock_path: &Path,
+        conf_path: PathBuf,
+        exit_path: PathBuf,
+        term_id: &str,
+        cols: u16,
+        rows: u16,
+        home: &Path,
+        user_name: &str,
+        shell_path: &Path,
+        work_dir: &Path,
+    ) -> Result<(u32, Arc<dyn NativePtyControl>, UnixPtyReader), String> {
+        let (master_fd, slave_fd) = open_pty_pair(cols, rows)?;
+        let mut attach_cmd = std::process::Command::new(mux_bin);
+        attach_cmd
+            .arg("-S")
+            .arg(sock_path)
+            .args(["attach-session", "-t", term_id]);
+        attach_cmd.current_dir(work_dir);
+        attach_cmd.env_remove("TMUX");
+        attach_cmd.env_remove("TMUX_PANE");
+        attach_cmd.env("HOME", home);
+        attach_cmd.env("USER", user_name);
+        attach_cmd.env("LOGNAME", user_name);
+        attach_cmd.env("SHELL", shell_path);
+        attach_cmd.env("PATH", build_hydrated_path(home));
+        attach_cmd.env("TERM", "xterm-256color");
+        attach_cmd.env("COLORTERM", "truecolor");
+        attach_cmd.env("TERM_PROGRAM", "KuKuRemote");
+        attach_cmd.env("LANG", ensure_utf8_locale());
+        if let Some(ti) = bundled_terminfo {
+            attach_cmd.env("TERMINFO", ti);
+        }
+
+        unsafe {
+            attach_cmd.pre_exec(move || harden_child_process_state(slave_fd));
+        }
+
+        let child = match attach_cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe {
+                    let _ = libc::close(slave_fd);
+                    let _ = libc::close(master_fd);
+                }
+                return Err(format!("failed to attach kuku-mux session {term_id}: {e}"));
+            }
+        };
+        unsafe {
+            let _ = libc::close(slave_fd);
+        }
+
+        let read_fd = unsafe { libc::dup(master_fd) };
+        let write_fd = unsafe { libc::dup(master_fd) };
+        if read_fd < 0 || write_fd < 0 {
+            unsafe {
+                if read_fd >= 0 {
+                    let _ = libc::close(read_fd);
+                }
+                if write_fd >= 0 {
+                    let _ = libc::close(write_fd);
+                }
+                let _ = libc::close(master_fd);
+            }
+            return Err("dup(master_fd) failed".to_owned());
+        }
+
+        let child_pid = child.id();
+        let binding = MuxBinding {
+            mux_bin: mux_bin.to_path_buf(),
+            sock_path: sock_path.to_path_buf(),
+            conf_path: conf_path.clone(),
+            exit_path: exit_path.clone(),
+            term_id: term_id.to_owned(),
+        };
+        let ctl: Arc<dyn NativePtyControl> = Arc::new(UnixPtyControl {
+            master_fd,
+            writer: Mutex::new(unsafe { File::from_raw_fd(write_fd) }),
+            child_pid,
+            mux: Some(binding),
+        });
+        let reader = UnixPtyReader {
+            master_read: unsafe { File::from_raw_fd(read_fd) },
+            child,
+            exit_path: Some(exit_path),
+            conf_path: Some(conf_path),
+        };
+        Ok((child_pid, ctl, reader))
+    }
+
+    pub fn discover_live_mux_sessions(mux_dir: &Path) -> Vec<DiscoveredMuxSession> {
+        let sock_path = mux_dir.join("kuku-mux.sock");
+        if !sock_path.exists() {
+            return Vec::new();
+        }
+        let Some((mux_bin, _, _)) = probe_kuku_mux_binary() else {
+            return Vec::new();
+        };
+        let Ok(out) = std::process::Command::new(&mux_bin)
+            .arg("-S")
+            .arg(&sock_path)
+            .args([
+                "list-sessions",
+                "-F",
+                "#{session_name}\t#{session_created}\t#{window_name}\t#{pane_pid}\t#{pane_current_command}\t#{pane_current_path}\t#{window_width}\t#{window_height}",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+        else {
+            return Vec::new();
+        };
+        if !out.status.success() {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut list = Vec::new();
+        for line in text.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() < 8 {
+                continue;
+            }
+            let term_id = parts[0].trim();
+            if !super::is_safe_mux_session_id(term_id) {
+                continue;
+            }
+            let created_sec = parts[1].trim().parse::<u64>().unwrap_or(0);
+            let win_name = parts[2].trim();
+            let pane_pid = parts[3].trim().parse::<u32>().unwrap_or(0);
+            let fg_cmd = parts[4].trim().to_owned();
+            let cwd = parts[5].trim().to_owned();
+            let cols = parts[6].trim().parse::<u16>().unwrap_or(80).clamp(20, 400);
+            let rows = parts[7].trim().parse::<u16>().unwrap_or(24).clamp(6, 200);
+            let shell_name = if fg_cmd.is_empty() {
+                "zsh".to_owned()
+            } else {
+                fg_cmd.clone()
+            };
+            list.push(DiscoveredMuxSession {
+                term_id: term_id.to_owned(),
+                created_at_ms: if created_sec > 0 {
+                    created_sec.saturating_mul(1000)
+                } else {
+                    now_ms()
+                },
+                custom_title: if win_name.is_empty() || win_name == term_id {
+                    None
+                } else {
+                    Some(win_name.to_owned())
+                },
+                pane_pid,
+                shell_name,
+                fg_cmd,
+                cwd,
+                cols,
+                rows,
+            });
+        }
+        list
+    }
+
+    pub fn attach_existing_mux_session(
+        mux_dir: &Path,
+        term_id: &str,
+        cols: u16,
+        rows: u16,
+        shell_name: &str,
+        pane_pid: u32,
+    ) -> Result<(String, u32, Arc<dyn NativePtyControl>, UnixPtyReader), String> {
+        let (mux_bin, _, bundled_terminfo) =
+            probe_kuku_mux_binary().ok_or_else(|| "kuku-mux binary unavailable".to_owned())?;
+        let sock_path = mux_dir.join("kuku-mux.sock");
+        let conf_path = mux_dir.join(format!("{term_id}.conf"));
+        let exit_path = mux_dir.join(format!("{term_id}.exit"));
+        let (home, shell_path, user_name) = resolve_user_home_and_shell(None);
+        let (attach_pid, ctl, reader) = spawn_attach_client_on_pty(
+            &mux_bin,
+            bundled_terminfo.as_deref(),
+            &sock_path,
+            conf_path,
+            exit_path,
+            term_id,
+            cols,
+            rows,
+            &home,
+            &user_name,
+            &shell_path,
+            &home,
+        )?;
+        Ok((
+            shell_name.to_owned(),
+            if pane_pid > 0 { pane_pid } else { attach_pid },
+            ctl,
+            reader,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_native_pty(
+        mux_dir: &Path,
+        term_id: &str,
+        title_hint: Option<&str>,
+        persistent: bool,
+        cols: u16,
+        rows: u16,
+        shell_hint: Option<&str>,
+        cwd_hint: Option<&str>,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<(String, u32, Arc<dyn NativePtyControl>, UnixPtyReader), String> {
         let (home, shell_path, user_name) = resolve_user_home_and_shell(shell_hint);
         let shell_name = shell_path
             .file_name()
@@ -1521,10 +2204,146 @@ mod platform_pty {
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| home.clone());
 
+        // Primary Path: Persistent `kuku-mux` (`tmux` session server) with isolated private socket & UUID `.conf`.
+        if persistent
+            && std::env::var("KUKU_DISABLE_MUX").ok().as_deref() != Some("1")
+            && let Some((mux_bin, _, bundled_terminfo)) = probe_kuku_mux_binary()
+        {
+            let _ = std::fs::create_dir_all(mux_dir);
+            let _ = std::fs::set_permissions(mux_dir, std::fs::Permissions::from_mode(0o700));
+            let sock_path = mux_dir.join("kuku-mux.sock");
+            let conf_path = mux_dir.join(format!("{term_id}.conf"));
+            let exit_path = mux_dir.join(format!("{term_id}.exit"));
+            let _ = std::fs::remove_file(&exit_path);
+
+            let default_term = if has_tmux_256color_terminfo(bundled_terminfo.as_deref()) {
+                "tmux-256color"
+            } else {
+                "xterm-256color"
+            };
+            let shell_q = shell_single_quote(&shell_path.to_string_lossy());
+            let exit_q = shell_single_quote(&exit_path.to_string_lossy());
+            let login_flag = if matches!(shell_name.as_str(), "zsh" | "bash" | "fish" | "ksh") {
+                " -l"
+            } else {
+                ""
+            };
+            let wrapper_cmd = format!(
+                "umask 022; ulimit -Sn 65536 2>/dev/null || ulimit -Sn 10240 2>/dev/null || true; \
+                 unset TMUX TMUX_PANE; export KUKU_IN_MUX=1; \
+                 {shell_q}{login_flag}; rc=$?; printf '%s' \"$rc\" > {exit_q}; exit \"$rc\""
+            );
+
+            if write_mux_session_conf(&conf_path, default_term, &wrapper_cmd).is_ok() {
+                let win_title: String = title_hint
+                    .unwrap_or(&shell_name)
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(64)
+                    .collect();
+                let mut new_sess = std::process::Command::new(&mux_bin);
+                new_sess
+                    .arg("-f")
+                    .arg(&conf_path)
+                    .arg("-S")
+                    .arg(&sock_path)
+                    .args([
+                        "new-session",
+                        "-d",
+                        "-s",
+                        term_id,
+                        "-n",
+                        if win_title.is_empty() { &shell_name } else { &win_title },
+                        "-x",
+                        &cols.to_string(),
+                        "-y",
+                        &rows.to_string(),
+                        "-c",
+                        &work_dir.to_string_lossy(),
+                    ]);
+                new_sess.current_dir(&work_dir);
+                new_sess.env_remove("TMUX");
+                new_sess.env_remove("TMUX_PANE");
+                new_sess.env("HOME", &home);
+                new_sess.env("USER", &user_name);
+                new_sess.env("LOGNAME", &user_name);
+                new_sess.env("SHELL", &shell_path);
+                new_sess.env("PATH", build_hydrated_path(&home));
+                new_sess.env("COLORTERM", "truecolor");
+                new_sess.env("TERM_PROGRAM", "KuKuRemote");
+                new_sess.env("LANG", ensure_utf8_locale());
+                if let Some(ref ti) = bundled_terminfo {
+                    new_sess.env("TERMINFO", ti);
+                }
+                for (k, v) in extra_env {
+                    if !k.trim().is_empty() && !k.contains('=') && !k.contains('\0') {
+                        new_sess.env(k, v);
+                        new_sess.args(["-e", &format!("{k}={v}")]);
+                    }
+                }
+                new_sess.arg("/bin/sh").arg("-c").arg(&wrapper_cmd);
+
+                if new_sess
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+                {
+                    let pane_pid = std::process::Command::new(&mux_bin)
+                        .arg("-S")
+                        .arg(&sock_path)
+                        .args(["display-message", "-p", "-t", term_id, "#{pane_pid}"])
+                        .output()
+                        .ok()
+                        .and_then(|o| {
+                            String::from_utf8_lossy(&o.stdout)
+                                .trim()
+                                .parse::<u32>()
+                                .ok()
+                        })
+                        .unwrap_or(0);
+
+                    if let Ok((attach_pid, ctl, reader)) = spawn_attach_client_on_pty(
+                        &mux_bin,
+                        bundled_terminfo.as_deref(),
+                        &sock_path,
+                        conf_path.clone(),
+                        exit_path.clone(),
+                        term_id,
+                        cols,
+                        rows,
+                        &home,
+                        &user_name,
+                        &shell_path,
+                        &work_dir,
+                    ) {
+                        return Ok((
+                            shell_name,
+                            if pane_pid > 0 { pane_pid } else { attach_pid },
+                            ctl,
+                            reader,
+                        ));
+                    }
+                    let _ = std::process::Command::new(&mux_bin)
+                        .arg("-S")
+                        .arg(&sock_path)
+                        .args(["kill-session", "-t", term_id])
+                        .status();
+                }
+                let _ = std::fs::remove_file(&conf_path);
+            }
+        }
+
+        // Fallback Path: Direct hardened `openpty` login shell (`KUKU_IN_MUX=1`, `umask 022`, `RLIMIT_NOFILE`).
+        let (master_fd, slave_fd) = open_pty_pair(cols, rows)?;
+
         let mut cmd = std::process::Command::new(&shell_path);
-        // Login shell argv[0] (`-zsh` / `-bash`) loads ~/.zprofile, ~/.zshrc, ~/.bash_profile!
         cmd.arg0(format!("-{shell_name}"));
         cmd.current_dir(&work_dir);
+        cmd.env_remove("TMUX");
+        cmd.env_remove("TMUX_PANE");
+        cmd.env("KUKU_IN_MUX", "1");
         cmd.env("HOME", &home);
         cmd.env("USER", &user_name);
         cmd.env("LOGNAME", &user_name);
@@ -1541,22 +2360,7 @@ mod platform_pty {
         }
 
         unsafe {
-            cmd.pre_exec(move || {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                let _ = libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0);
-                if libc::dup2(slave_fd, libc::STDIN_FILENO) < 0
-                    || libc::dup2(slave_fd, libc::STDOUT_FILENO) < 0
-                    || libc::dup2(slave_fd, libc::STDERR_FILENO) < 0
-                {
-                    return Err(std::io::Error::last_os_error());
-                }
-                if slave_fd > 2 {
-                    let _ = libc::close(slave_fd);
-                }
-                Ok(())
-            });
+            cmd.pre_exec(move || harden_child_process_state(slave_fd));
         }
 
         let child = match cmd.spawn() {
@@ -1593,10 +2397,13 @@ mod platform_pty {
             master_fd,
             writer: Mutex::new(unsafe { File::from_raw_fd(write_fd) }),
             child_pid,
+            mux: None,
         });
         let reader = UnixPtyReader {
             master_read: unsafe { File::from_raw_fd(read_fd) },
             child,
+            exit_path: None,
+            conf_path: None,
         };
         Ok((shell_name, child_pid, ctl, reader))
     }
@@ -1644,7 +2451,18 @@ mod platform_pty {
                     }
                 }
 
-                let exit_code = reader.child.wait().ok().and_then(|s| s.code());
+                let wait_code = reader.child.wait().ok().and_then(|s| s.code());
+                let recorded_exit = reader.exit_path.as_ref().and_then(|p| {
+                    let v = std::fs::read_to_string(p)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<i32>().ok());
+                    let _ = std::fs::remove_file(p);
+                    v
+                });
+                if let Some(ref conf) = reader.conf_path {
+                    let _ = std::fs::remove_file(conf);
+                }
+                let exit_code = recorded_exit.or(wait_code);
                 finalize_exited_session(
                     &term_id,
                     &gate,
@@ -1677,6 +2495,8 @@ mod platform_pty {
             cmd.args(["-c", command]);
         }
         cmd.current_dir(work_dir);
+        cmd.env_remove("TMUX");
+        cmd.env_remove("TMUX_PANE");
         cmd.env("HOME", &home);
         cmd.env("USER", &user_name);
         cmd.env("LOGNAME", &user_name);
@@ -1698,7 +2518,6 @@ mod platform_pty {
         #[cfg(target_os = "linux")]
         {
             if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                // Field 8 in `/proc/<pid>/stat` (5th field after `(comm)`) is `tpgid`!
                 if let Some((_, after_comm)) = stat.rsplit_once(')') {
                     let fields: Vec<&str> = after_comm.split_whitespace().collect();
                     if let Some(tpgid_str) = fields.get(5) {
@@ -1731,6 +2550,103 @@ mod platform_pty {
         }
         let _ = pid;
         None
+    }
+
+    pub fn verify_os_password_non_unlocking(username_hint: Option<&str>, password: &str) -> bool {
+        if password.is_empty() || password.contains('\0') {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let (_, _, resolved_user) = resolve_user_home_and_shell(None);
+            let user = username_hint
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+                .unwrap_or(&resolved_user);
+            if user.is_empty() {
+                return false;
+            }
+            return std::process::Command::new("/usr/bin/dscl")
+                .args([".", "-authonly", user, password])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = username_hint;
+            false
+        }
+    }
+
+    pub fn open_local_co_view(mux_dir: &Path, term_id: &str) -> Result<String, String> {
+        if !super::is_safe_mux_session_id(term_id) {
+            return Err("invalid session id".to_owned());
+        }
+        let (mux_bin, _, bundled_terminfo) = probe_kuku_mux_binary().ok_or_else(|| {
+            "local terminal co-viewing requires kuku-mux session server".to_owned()
+        })?;
+        let sock_path = mux_dir.join("kuku-mux.sock");
+        if !sock_path.exists() {
+            return Err("kuku-mux socket is not active for this session".to_owned());
+        }
+        let env_ti = bundled_terminfo
+            .as_ref()
+            .map(|p| format!("TERMINFO={} ", shell_single_quote(&p.to_string_lossy())))
+            .unwrap_or_default();
+        let attach_sh = format!(
+            "{env_ti}{} -S {} attach-session -f ignore-size -t {}",
+            shell_single_quote(&mux_bin.to_string_lossy()),
+            shell_single_quote(&sock_path.to_string_lossy()),
+            shell_single_quote(term_id)
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let osa_escaped = attach_sh.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!(
+                "tell application \"Terminal\"\nactivate\ndo script \"{osa_escaped}\"\nend tell"
+            );
+            let out = std::process::Command::new("/usr/bin/osascript")
+                .arg("-e")
+                .arg(&script)
+                .output()
+                .map_err(|e| format!("unable to invoke Terminal.app: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "Terminal.app launch rejected: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ));
+            }
+            return Ok("Terminal.app".to_owned());
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            for (bin, flag) in [
+                ("x-terminal-emulator", "-e"),
+                ("gnome-terminal", "--"),
+                ("konsole", "-e"),
+                ("xfce4-terminal", "-e"),
+                ("kitty", "-e"),
+                ("alacritty", "-e"),
+            ] {
+                if std::process::Command::new(bin)
+                    .arg(flag)
+                    .arg("/bin/sh")
+                    .arg("-c")
+                    .arg(&attach_sh)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok()
+                {
+                    return Ok(bin.to_owned());
+                }
+            }
+            Err("no local graphical terminal emulator found on host".to_owned())
+        }
     }
 }
 
@@ -1828,10 +2744,13 @@ mod platform_pty {
         peak_job_memory_used: usize,
     }
 
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const JOB_OBJECT_EXTENDED_LIMIT_CLASS: i32 = 9;
+    const LOGON32_LOGON_INTERACTIVE: u32 = 2;
+    const LOGON32_PROVIDER_DEFAULT: u32 = 0;
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -1890,6 +2809,18 @@ mod platform_pty {
         fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
         fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut u32) -> i32;
         fn CloseHandle(h_object: HANDLE) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn LogonUserW(
+            lpsz_username: *const u16,
+            lpsz_domain: *const u16,
+            lpsz_password: *const u16,
+            dw_logon_type: u32,
+            dw_logon_provider: u32,
+            ph_token: *mut HANDLE,
+        ) -> i32;
     }
 
     pub struct WinPtyReader {
@@ -1977,12 +2908,63 @@ mod platform_pty {
         }
     }
 
+    pub fn list_available_shells() -> (Vec<String>, String) {
+        (
+            vec![
+                "powershell".to_owned(),
+                "cmd".to_owned(),
+                "wsl".to_owned(),
+            ],
+            "powershell".to_owned(),
+        )
+    }
+
+    fn build_win32_unicode_env_block(extra_env: &HashMap<String, String>) -> Vec<u16> {
+        let mut merged: std::collections::BTreeMap<String, (String, String)> =
+            std::collections::BTreeMap::new();
+        for (k, v) in std::env::vars() {
+            if !k.is_empty() && !k.contains('\0') && !v.contains('\0') {
+                merged.insert(k.to_ascii_uppercase(), (k, v));
+            }
+        }
+        merged.remove("TMUX");
+        merged.remove("TMUX_PANE");
+        for (k, v) in [
+            ("KUKU_IN_MUX", "1"),
+            ("TERM", "xterm-256color"),
+            ("COLORTERM", "truecolor"),
+            ("TERM_PROGRAM", "KuKuRemote"),
+        ] {
+            merged.insert(k.to_owned(), (k.to_owned(), v.to_owned()));
+        }
+        for (k, v) in extra_env {
+            let clean = k.trim();
+            if !clean.is_empty() && !clean.contains('=') && !clean.contains('\0') && !v.contains('\0') {
+                merged.insert(clean.to_ascii_uppercase(), (clean.to_owned(), v.clone()));
+            }
+        }
+        let mut block: Vec<u16> = Vec::with_capacity(2048);
+        for (_, (k, v)) in merged {
+            block.extend(k.encode_utf16());
+            block.push('=' as u16);
+            block.extend(v.encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_native_pty(
+        _mux_dir: &Path,
+        _term_id: &str,
+        _title_hint: Option<&str>,
+        _persistent: bool,
         cols: u16,
         rows: u16,
         shell_hint: Option<&str>,
         cwd_hint: Option<&str>,
-        _extra_env: &HashMap<String, String>,
+        extra_env: &HashMap<String, String>,
     ) -> Result<(String, u32, Arc<dyn NativePtyControl>, WinPtyReader), String> {
         unsafe {
             let mut in_read: HANDLE = ptr::null_mut();
@@ -2053,6 +3035,7 @@ mod platform_pty {
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
+            let env_block = build_win32_unicode_env_block(extra_env);
 
             let mut si: STARTUPINFOEXW = std::mem::zeroed();
             si.startup_info.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
@@ -2065,8 +3048,8 @@ mod platform_pty {
                 ptr::null(),
                 ptr::null(),
                 0,
-                EXTENDED_STARTUPINFO_PRESENT,
-                ptr::null(),
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                env_block.as_ptr() as *const c_void,
                 cwd_wide.as_ptr(),
                 &si,
                 &mut pi,
@@ -2194,6 +3177,69 @@ mod platform_pty {
     pub fn probe_process_cwd(_pid: u32) -> Option<String> {
         None
     }
+
+    pub fn verify_os_password_non_unlocking(username_hint: Option<&str>, password: &str) -> bool {
+        if password.is_empty() || password.contains('\0') {
+            return false;
+        }
+        let fallback_user = std::env::var("USERNAME").unwrap_or_default();
+        let raw_user = username_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('\0'))
+            .unwrap_or(&fallback_user);
+        if raw_user.is_empty() {
+            return false;
+        }
+        let (domain, account) = if let Some((d, u)) = raw_user.split_once('\\') {
+            (d, u)
+        } else {
+            (".", raw_user)
+        };
+        let user_w: Vec<u16> = account.encode_utf16().chain(std::iter::once(0)).collect();
+        let domain_w: Vec<u16> = domain.encode_utf16().chain(std::iter::once(0)).collect();
+        let pass_w: Vec<u16> = password.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let mut h_tok: HANDLE = ptr::null_mut();
+            let ok = LogonUserW(
+                user_w.as_ptr(),
+                domain_w.as_ptr(),
+                pass_w.as_ptr(),
+                LOGON32_LOGON_INTERACTIVE,
+                LOGON32_PROVIDER_DEFAULT,
+                &mut h_tok,
+            );
+            if ok != 0 && !h_tok.is_null() {
+                let _ = CloseHandle(h_tok);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn open_local_co_view(_mux_dir: &Path, term_id: &str) -> Result<String, String> {
+        if !super::is_safe_mux_session_id(term_id) {
+            return Err("invalid session id".to_owned());
+        }
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            let wt = local_app
+                .join("Microsoft")
+                .join("WindowsApps")
+                .join("wt.exe");
+            if wt.is_file()
+                && std::process::Command::new(&wt)
+                    .args(["--title", &format!("KuKu Terminal ({term_id})")])
+                    .spawn()
+                    .is_ok()
+            {
+                return Ok("Windows Terminal".to_owned());
+            }
+        }
+        std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "", "powershell.exe", "-NoLogo"])
+            .spawn()
+            .map_err(|e| format!("unable to open local console window: {e}"))?;
+        Ok("PowerShell".to_owned())
+    }
 }
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -2202,7 +3248,12 @@ mod platform_pty {
 
     pub struct MobileStubReader;
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_native_pty(
+        _mux_dir: &Path,
+        _term_id: &str,
+        _title_hint: Option<&str>,
+        _persistent: bool,
         _cols: u16,
         _rows: u16,
         _shell_hint: Option<&str>,
@@ -2228,6 +3279,14 @@ mod platform_pty {
     pub fn probe_process_cwd(_pid: u32) -> Option<String> {
         None
     }
+
+    pub fn verify_os_password_non_unlocking(_username_hint: Option<&str>, _password: &str) -> bool {
+        false
+    }
+
+    pub fn open_local_co_view(_mux_dir: &Path, _term_id: &str) -> Result<String, String> {
+        Err("local terminal co-viewing is unavailable on mobile OS".into())
+    }
 }
 
 use platform_pty::{
@@ -2235,6 +3294,274 @@ use platform_pty::{
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use platform_pty::build_stateless_login_command;
+
+/// Probes the host's terminal multiplexer backend (`kuku-mux` / `conpty` / `native-pty`), version, and shells.
+pub fn probe_terminal_mux_info(mux_dir_opt: Option<&Path>) -> KukuMuxProbeInfo {
+    let mux_dir = mux_dir_opt
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| resolve_default_mux_dir(None));
+    let socket_path = mux_dir.join("kuku-mux.sock");
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        let (available_shells, default_shell) = platform_pty::list_available_shells();
+        if let Some((bin, ver, _)) = platform_pty::probe_kuku_mux_binary() {
+            return KukuMuxProbeInfo {
+                mux_backend: "kuku-mux".to_owned(),
+                mux_version: Some(ver),
+                binary_path: Some(bin),
+                socket_path,
+                available_shells,
+                default_shell,
+                supports_local_co_view: cfg!(target_os = "macos")
+                    || std::env::var_os("DISPLAY").is_some()
+                    || std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            };
+        }
+        return KukuMuxProbeInfo {
+            mux_backend: "native-pty".to_owned(),
+            mux_version: None,
+            binary_path: None,
+            socket_path,
+            available_shells,
+            default_shell,
+            supports_local_co_view: false,
+        };
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (available_shells, default_shell) = platform_pty::list_available_shells();
+        return KukuMuxProbeInfo {
+            mux_backend: "conpty".to_owned(),
+            mux_version: Some("ConPTY".to_owned()),
+            binary_path: None,
+            socket_path,
+            available_shells,
+            default_shell,
+            supports_local_co_view: true,
+        };
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        KukuMuxProbeInfo {
+            mux_backend: "unsupported".to_owned(),
+            mux_version: None,
+            binary_path: None,
+            socket_path,
+            available_shells: Vec::new(),
+            default_shell: String::new(),
+            supports_local_co_view: false,
+        }
+    }
+}
+
+/// Verifies the host OS user account password (`dscl -authonly` on macOS, `LogonUserW` on Windows)
+/// WITHOUT unlocking the physical lock screen.
+pub fn verify_host_os_password_non_unlocking(username_hint: Option<&str>, password: &str) -> bool {
+    platform_pty::verify_os_password_non_unlocking(username_hint, password)
+}
+
+/// Opens a visible local terminal window (`Terminal.app` / `Windows Terminal` / desktop terminal)
+/// attached to `term_id` on the host machine for dual-end real-time co-viewing.
+pub fn open_local_terminal_co_view_in_dir(mux_dir: &Path, term_id: &str) -> Result<String, String> {
+    platform_pty::open_local_co_view(mux_dir, term_id)
+}
+
+/// Lists active local `kuku-mux` sessions directly from `mux_dir` for `kuku-remote-agent lterm list`.
+pub fn cli_local_mux_list(mux_dir: &Path) -> Result<Vec<RemoteTerminalSummary>, String> {
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        let items = platform_pty::discover_live_mux_sessions(mux_dir);
+        return Ok(items
+            .into_iter()
+            .map(|it| RemoteTerminalSummary {
+                term_id: it.term_id,
+                custom_title: it.custom_title,
+                osc_title: String::new(),
+                shell: it.shell_name.clone(),
+                foreground_cmd: it.fg_cmd,
+                cwd: it.cwd,
+                pid: it.pane_pid,
+                cols: it.cols,
+                rows: it.rows,
+                state: "idle_shell".to_owned(),
+                exit_code: None,
+                current_offset: 0,
+                bell_pending: false,
+                created_at_ms: it.created_at_ms,
+                attached_viewers: 0,
+            })
+            .collect());
+    }
+    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    {
+        let _ = mux_dir;
+        Ok(Vec::new())
+    }
+}
+
+pub fn cli_local_mux_has(mux_dir: &Path, term_id: &str) -> bool {
+    if !is_safe_mux_session_id(term_id) {
+        return false;
+    }
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        let sock = mux_dir.join("kuku-mux.sock");
+        if !sock.exists() {
+            return false;
+        }
+        if let Some((bin, _, _)) = platform_pty::probe_kuku_mux_binary() {
+            return std::process::Command::new(bin)
+                .arg("-S")
+                .arg(&sock)
+                .args(["has-session", "-t", term_id])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        }
+    }
+    let _ = mux_dir;
+    false
+}
+
+pub fn cli_local_mux_kill(mux_dir: &Path, term_id: &str) -> Result<(), String> {
+    if !is_safe_mux_session_id(term_id) {
+        return Err("invalid session id".to_owned());
+    }
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        let (bin, _, _) = platform_pty::probe_kuku_mux_binary()
+            .ok_or_else(|| "kuku-mux session binary not found".to_owned())?;
+        let sock = mux_dir.join("kuku-mux.sock");
+        let st = std::process::Command::new(bin)
+            .arg("-S")
+            .arg(&sock)
+            .args(["kill-session", "-t", term_id])
+            .output()
+            .map_err(|e| format!("kill-session failed: {e}"))?;
+        let _ = std::fs::remove_file(mux_dir.join(format!("{term_id}.conf")));
+        let _ = std::fs::remove_file(mux_dir.join(format!("{term_id}.exit")));
+        if !st.status.success() {
+            return Err(String::from_utf8_lossy(&st.stderr).trim().to_owned());
+        }
+        return Ok(());
+    }
+    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    {
+        let _ = mux_dir;
+        Err("local mux kill requires Unix kuku-mux".to_owned())
+    }
+}
+
+pub fn cli_local_mux_rename(mux_dir: &Path, term_id: &str, title: &str) -> Result<(), String> {
+    if !is_safe_mux_session_id(term_id) {
+        return Err("invalid session id".to_owned());
+    }
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        let (bin, _, _) = platform_pty::probe_kuku_mux_binary()
+            .ok_or_else(|| "kuku-mux session binary not found".to_owned())?;
+        let clean: String = title.chars().filter(|c| !c.is_control()).take(64).collect();
+        let sock = mux_dir.join("kuku-mux.sock");
+        let st = std::process::Command::new(bin)
+            .arg("-S")
+            .arg(&sock)
+            .args(["rename-window", "-t", &format!("{term_id}:0"), &clean])
+            .output()
+            .map_err(|e| format!("rename-window failed: {e}"))?;
+        if !st.status.success() {
+            return Err(String::from_utf8_lossy(&st.stderr).trim().to_owned());
+        }
+        return Ok(());
+    }
+    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    {
+        let _ = (mux_dir, title);
+        Err("local mux rename requires Unix kuku-mux".to_owned())
+    }
+}
+
+pub fn cli_local_mux_new_or_attach(
+    mux_dir: &Path,
+    term_id_opt: Option<&str>,
+    title_opt: Option<&str>,
+    detached: bool,
+) -> Result<String, String> {
+    if std::env::var("KUKU_IN_MUX").ok().as_deref() == Some("1") {
+        return Err(
+            "Local terminal operations are not allowed inside an active KuKu mux session"
+                .to_owned(),
+        );
+    }
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        let (bin, _, bundled_terminfo) = platform_pty::probe_kuku_mux_binary()
+            .ok_or_else(|| "kuku-mux session binary not found".to_owned())?;
+        let _ = std::fs::create_dir_all(mux_dir);
+        let sock = mux_dir.join("kuku-mux.sock");
+        let term_id = match term_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(existing) => {
+                if !is_safe_mux_session_id(existing) {
+                    return Err("invalid session id".to_owned());
+                }
+                existing.to_owned()
+            }
+            None => format!("term-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+        };
+
+        if !cli_local_mux_has(mux_dir, &term_id) {
+            if term_id_opt.is_some() {
+                return Err(format!("session '{term_id}' does not exist"));
+            }
+            let conf_path = mux_dir.join(format!("{term_id}.conf"));
+            let (_, shell_path, _) = platform_pty::resolve_user_home_and_shell(None);
+            let shell_str = shell_path.to_string_lossy();
+            let cmd_str = format!(
+                "umask 022; unset TMUX TMUX_PANE; export KUKU_IN_MUX=1; exec '{shell_str}' -l"
+            );
+            platform_pty::write_mux_session_conf(&conf_path, "xterm-256color", &cmd_str)?;
+            let mut create = std::process::Command::new(&bin);
+            create
+                .arg("-f")
+                .arg(&conf_path)
+                .arg("-S")
+                .arg(&sock)
+                .args([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    &term_id,
+                    "-n",
+                    title_opt.unwrap_or("shell"),
+                ]);
+            if let Some(ref ti) = bundled_terminfo {
+                create.env("TERMINFO", ti);
+            }
+            let out = create
+                .output()
+                .map_err(|e| format!("new-session failed: {e}"))?;
+            if !out.status.success() {
+                return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+            }
+        }
+        if !detached {
+            let mut att = std::process::Command::new(&bin);
+            att.arg("-S")
+                .arg(&sock)
+                .args(["attach-session", "-f", "ignore-size", "-t", &term_id]);
+            if let Some(ref ti) = bundled_terminfo {
+                att.env("TERMINFO", ti);
+            }
+            let _ = att.status();
+        }
+        return Ok(term_id);
+    }
+    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    {
+        let _ = (mux_dir, term_id_opt, title_opt, detached);
+        Err("local mux attach requires Unix kuku-mux".to_owned())
+    }
+}
 
 fn dispatch_pty_chunk(
     term_id: &str,

@@ -2549,22 +2549,30 @@ async fn smart_connect_mesh_node_internal(
 
     let mut lan_only_direct: Vec<String> = Vec::new();
     let mut wan_direct: Vec<String> = Vec::new();
+    let mut has_same_subnet_v4 = false;
     for a in &initial_direct {
-        let is_same_lan_v4 = a
+        let (is_private_lan_v4, is_same_subnet) = a
             .parse::<std::net::SocketAddr>()
             .ok()
-            .is_some_and(|sa| match sa.ip() {
-                std::net::IpAddr::V4(v4) if v4.is_loopback() => true,
+            .map(|sa| match sa.ip() {
+                std::net::IpAddr::V4(v4) if v4.is_loopback() => (true, true),
                 std::net::IpAddr::V4(v4)
                     if crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
                         && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4) =>
                 {
-                    crate::discovery::find_local_physical_lan_bind_v4(v4).is_some()
-                        || my_lan_prefixes.contains(&[v4.octets()[0], v4.octets()[1], v4.octets()[2]])
+                    let same_sub = crate::discovery::find_local_physical_lan_bind_v4(v4).is_some()
+                        || my_lan_prefixes.contains(&[v4.octets()[0], v4.octets()[1], v4.octets()[2]]);
+                    (true, same_sub)
                 }
-                _ => false,
-            });
-        if is_same_lan_v4 {
+                _ => (false, false),
+            })
+            .unwrap_or((false, false));
+        if is_same_subnet {
+            has_same_subnet_v4 = true;
+        }
+        // Dial ALL private RFC1918 LAN IPv4 candidates immediately at `t=0ms` (including multi-VLAN
+        // or `/16` Wi-Fi <-> wired office subnets!) while ordering same-subnet `/24` first.
+        if is_private_lan_v4 {
             if !lan_only_direct.contains(a) {
                 lan_only_direct.push(a.clone());
             }
@@ -2581,7 +2589,7 @@ async fn smart_connect_mesh_node_internal(
             wan_direct.push(a.clone());
         }
     }
-    let same_lan_subnet = !lan_only_direct.is_empty();
+    let same_lan_subnet = has_same_subnet_v4 || !lan_only_direct.is_empty();
     let hint_lan_addrs = node.lan_addrs.clone();
     let has_ipv6_or_cgnat_candidate = initial_direct.iter().any(|a| {
         a.parse::<std::net::SocketAddr>()
@@ -2696,8 +2704,11 @@ async fn smart_connect_mesh_node_internal(
                     })
                     .unwrap_or(0);
                 let mut controller_addrs: Vec<String> = Vec::new();
-                if let Some(stun_addr) =
-                    crate::preflight::discover_stun_mapped_addr(0, stun_timeout_dur).await
+                if let Some(stun_addr) = crate::preflight::discover_stun_mapped_addr(
+                    0,
+                    stun_timeout_dur.min(Duration::from_millis(110)),
+                )
+                .await
                 {
                     controller_addrs.push(stun_addr.to_string());
                     if ctrl_punch_port > 0 {
@@ -2726,7 +2737,7 @@ async fn smart_connect_mesh_node_internal(
                     }
                 }
                 match tokio::time::timeout(
-                    Duration::from_millis(500),
+                    Duration::from_millis(850),
                     c.request_punch_hole_addrs(
                         &tok,
                         &did_for_p2p,

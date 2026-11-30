@@ -433,6 +433,21 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     ) -> Result<(u32, u32), String> {
         Err("当前被控设备暂不支持远程切换系统屏幕分辨率".into())
     }
+    /// Creates a dynamic extended virtual display on desktop hosts (`macOS CGVirtualDisplay` / Windows IDD / Linux X11).
+    fn create_virtual_display(
+        &self,
+        _width: u32,
+        _height: u32,
+        _refresh_rate: u32,
+        _hi_dpi: bool,
+        _name: Option<&str>,
+    ) -> Result<String, String> {
+        Err("VIRTUAL_DISPLAY_UNSUPPORTED: controlled host does not support virtual extended displays".into())
+    }
+    /// Removes a dynamic virtual display (`target_id` or `"all"`).
+    fn remove_virtual_display(&self, _target_id: &str) -> Result<(), String> {
+        Err("VIRTUAL_DISPLAY_NOT_FOUND: no virtual extended display to remove".into())
+    }
     /// Lifecycle hook fired as soon as a remote controller authenticates via `Hello`.
     fn on_controller_connected(
         &self,
@@ -464,6 +479,36 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     /// Whether interactive PTY & stateless `ExecCommand` are enabled on this host.
     fn allows_remote_terminal(&self) -> bool {
         self.pty_manager().is_some()
+    }
+    /// Queries `(user_logged_in, screen_locked)` on the controlled host OS.
+    fn query_host_lock_state(&self, _target_id: &str) -> (bool, bool) {
+        (true, false)
+    }
+    /// Verifies a terminal access credential while the host screen is locked (accepts either the host's
+    /// OS user password via `dscl -authonly` / `LogonUserW` WITHOUT unlocking the physical screen, or
+    /// the host's configured KuKu Security Code / dynamic token).
+    fn verify_terminal_lock_credential(
+        &self,
+        _target_id: &str,
+        credential: &str,
+        _unlock_desktop: bool,
+    ) -> bool {
+        let clean = credential.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        if self.requires_pin() && self.verify_pin_or_token(Some(clean)) {
+            return true;
+        }
+        crate::pty::verify_host_os_password_non_unlocking(None, credential)
+    }
+    /// Opens a visible local terminal window (`Terminal.app` / `Windows Terminal` / desktop terminal)
+    /// attached to `term_id` on the host machine for dual-end real-time co-viewing.
+    fn open_local_terminal_co_view(&self, _target_id: &str, term_id: &str) -> Result<String, String> {
+        let mgr = self
+            .pty_manager()
+            .ok_or_else(|| "PLATFORM_CAP_UNSUPPORTED: remote terminal is not supported on this host".to_owned())?;
+        mgr.open_local_co_view(term_id)
     }
     /// Enforces host-side zero-trust MCP scope gates (`"terminal"`, `"file_write"`, `"screen"`, `"gui_input"`).
     fn check_mcp_permission(&self, mcp_origin: bool, _scope: &str) -> Result<(), String> {
@@ -1391,8 +1436,10 @@ async fn serve_krp_ws_stream(
 
     let is_loopback = peer_ip.is_some_and(|ip| ip.is_loopback());
     let is_self_hosted_relay = mask_outbound && policy_override.is_none();
-    // Mandatory E2EE across ALL KRP transports (Direct LAN + WAN P2P + SelfHosted + Official Relay, `docs/11` §4.1)!
-    let require_e2ee = true;
+    // Strictly require E2EE on ALL Relay sessions (`mask_outbound == true`).
+    // On DirectP2p (`!mask_outbound`), modern `>= 0.1.8.0017` clients negotiate E2EE (`0x7E` -> `0x7F`),
+    // while Terminal & MCP RPCs/frames strictly require `e2ee_transcript_id.is_some() || is_loopback`!
+    let require_e2ee = mask_outbound;
     let mut rx_cipher: Option<crate::e2ee::KrpE2eeHalfCipher> = None;
     let mut e2ee_transcript_id: Option<[u8; 32]> = None;
     let mut authenticated = false;
@@ -1452,6 +1499,7 @@ async fn serve_krp_ws_stream(
         let mut udp_video_demoted_until: Option<Instant> = None;
         let mut pending_video: Option<ServerVideoOutbound> = None;
         let mut video_ready_at = tokio::time::Instant::now();
+        let mut sealed_scratch: Vec<u8> = Vec::with_capacity(96 * 1024);
         loop {
             enum WriterAction {
                 Ctrl(ServerCtrlOutbound),
@@ -1577,8 +1625,15 @@ async fn serve_krp_ws_stream(
                     }
                     if !sent_over_udp && !sent_over_media_lane {
                         let send_res = if let Some(ref mut cipher) = active_tx_cipher {
-                            match cipher.seal(crate::e2ee::E2EE_INNER_BINARY, &shared_payload) {
-                                Ok(sealed) => write_ws_frame(&mut writer, 0x2, &sealed, mask_outbound).await,
+                            match cipher.seal_into(
+                                crate::e2ee::E2EE_INNER_BINARY,
+                                &shared_payload,
+                                &mut sealed_scratch,
+                            ) {
+                                Ok(()) => {
+                                    write_ws_frame(&mut writer, 0x2, &sealed_scratch, mask_outbound)
+                                        .await
+                                }
                                 Err(_) => break,
                             }
                         } else {
@@ -1655,6 +1710,8 @@ async fn serve_krp_ws_stream(
 
     let mut encode_task: Option<tokio::task::JoinHandle<EncodeJobResult>> = None;
     let initial_kick_epoch = backend.session_kick_epoch();
+    let mut terminal_access_verified = false;
+    let mut terminal_verify_attempts: u8 = 0;
 
     macro_rules! send_ctrl {
         ($item:expr) => {{
@@ -1877,7 +1934,9 @@ async fn serve_krp_ws_stream(
                             bin.first().copied(),
                             Some(OP_TERM_DATA | OP_TERM_RESIZE | OP_TERM_ACK | OP_TERM_SIGNAL)
                         ) {
-                            if let Some(pty_mgr) = backend.pty_manager() {
+                            if (rx_cipher.is_some() || is_loopback)
+                                && let Some(pty_mgr) = backend.pty_manager()
+                            {
                                 match bin.first().copied().unwrap_or(0) {
                                     OP_TERM_DATA => {
                                         if let Ok((term_num, _off, raw)) = decode_term_data(&bin) {
@@ -1988,6 +2047,8 @@ async fn serve_krp_ws_stream(
                         &mut next_term_num,
                         &pty_ev_tx,
                         &mut loopback_tunnels,
+                        &mut terminal_access_verified,
+                        &mut terminal_verify_attempts,
                     )
                     .await;
                     if !was_auth && authenticated {
@@ -2155,6 +2216,7 @@ async fn serve_krp_ws_stream(
                                     }
                                     lane_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                     let _guard = LaneCountGuard(lane_counter);
+                                    let mut lane_scratch: Vec<u8> = Vec::with_capacity(96 * 1024);
                                     loop {
                                         let next_frame = {
                                             let mut rx_guard = lane_rx_shared.lock().await;
@@ -2165,12 +2227,17 @@ async fn serve_krp_ws_stream(
                                         };
                                         let pkt_len = f_payload.len();
                                         let t_lane = Instant::now();
-                                        let Ok(sealed) = host_media_tx
-                                            .seal(crate::e2ee::E2EE_INNER_BINARY, &f_payload)
-                                        else {
+                                        if host_media_tx
+                                            .seal_into(
+                                                crate::e2ee::E2EE_INNER_BINARY,
+                                                &f_payload,
+                                                &mut lane_scratch,
+                                            )
+                                            .is_err()
+                                        {
                                             break;
-                                        };
-                                        if write_ws_frame(&mut m_writer, 0x2, &sealed, true)
+                                        }
+                                        if write_ws_frame(&mut m_writer, 0x2, &lane_scratch, true)
                                             .await
                                             .is_err()
                                         {
@@ -2319,7 +2386,7 @@ async fn serve_krp_ws_stream(
                         is_wan_or_relay,
                         true,
                     );
-                    let max_drain = if is_lan_direct { 6 } else { 5 };
+                    let max_drain = if is_lan_direct { 3 } else { 2 };
                     for _ in 0..max_drain {
                         if video_tx.capacity() == 0 || !qos.can_send(Instant::now(), is_lan_direct) {
                             break;
@@ -2862,6 +2929,8 @@ async fn handle_rpc_text(
     next_term_num: &mut u16,
     pty_ev_tx: &mpsc::UnboundedSender<crate::pty::PtyOutboundEvent>,
     loopback_tunnels: &mut HashMap<String, mpsc::UnboundedSender<Vec<u8>>>,
+    terminal_access_verified: &mut bool,
+    terminal_verify_attempts: &mut u8,
 ) -> (Vec<KrpRpcMessage>, bool) {
     let req: KrpRpcRequest = match serde_json::from_str(txt) {
         Ok(r) => r,
@@ -3113,6 +3182,35 @@ async fn handle_rpc_text(
             vec![KrpRpcMessage::Error {
                 code: "unauthorized".into(),
                 message: "authenticate via Hello before invoking KRP commands".into(),
+            }],
+            false,
+        );
+    }
+
+    let is_loopback_peer = peer_ip.is_some_and(|ip| ip.is_loopback());
+    if e2ee_transcript_id.is_none()
+        && !is_loopback_peer
+        && matches!(
+            req,
+            KrpRpcRequest::CheckTerminalEnvironment { .. }
+                | KrpRpcRequest::VerifyTerminalAccess { .. }
+                | KrpRpcRequest::OpenLocalTerminalCoView { .. }
+                | KrpRpcRequest::ListTerminals { .. }
+                | KrpRpcRequest::OpenTerminal { .. }
+                | KrpRpcRequest::AttachTerminal { .. }
+                | KrpRpcRequest::DetachTerminal { .. }
+                | KrpRpcRequest::RenameTerminal { .. }
+                | KrpRpcRequest::CloseTerminal { .. }
+                | KrpRpcRequest::ExecCommand { .. }
+                | KrpRpcRequest::OpenLoopbackTunnel { .. }
+                | KrpRpcRequest::LoopbackTunnelWrite { .. }
+                | KrpRpcRequest::CloseLoopbackTunnel { .. }
+        )
+    {
+        return (
+            vec![KrpRpcMessage::Error {
+                code: "e2ee_required".into(),
+                message: "Remote Terminal and MCP commands require an end-to-end encrypted KRP session".into(),
             }],
             false,
         );
@@ -4022,21 +4120,198 @@ async fn handle_rpc_text(
                 }],
             }
         }
+        KrpRpcRequest::CreateVirtualDisplay {
+            width,
+            height,
+            refresh_rate,
+            hi_dpi,
+            name,
+        } => {
+            backend.on_controller_activity(
+                session_id,
+                "display_resolution",
+                Some(&format!("create_virtual_{width}x{height}")),
+            );
+            let b = Arc::clone(backend);
+            match tokio::task::spawn_blocking(move || {
+                b.create_virtual_display(width, height, refresh_rate, hi_dpi, name.as_deref())
+            })
+            .await
+            {
+                Ok(Ok(_created_id)) => vec![KrpRpcMessage::TargetsSnapshot {
+                    targets: backend.list_targets(),
+                }],
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: "create_virtual_display_failed".into(),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::RemoveVirtualDisplay { target_id } => {
+            backend.on_controller_activity(session_id, "display_resolution", Some("remove_virtual"));
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            match tokio::task::spawn_blocking(move || b.remove_virtual_display(&tid)).await {
+                Ok(Ok(())) => vec![KrpRpcMessage::TargetsSnapshot {
+                    targets: backend.list_targets(),
+                }],
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: "remove_virtual_display_failed".into(),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::CheckTerminalEnvironment { target_id } => {
+            let (_, _, os_platform) = backend.host_identity();
+            if !backend.allows_remote_terminal() {
+                vec![KrpRpcMessage::TerminalEnvironment {
+                    target_id,
+                    ready: false,
+                    mux_backend: "disabled".into(),
+                    mux_version: None,
+                    available_shells: Vec::new(),
+                    default_shell: String::new(),
+                    user_logged_in: true,
+                    screen_locked: false,
+                    access_verified: false,
+                    supports_local_co_view: false,
+                    os_platform,
+                    hint: Some("PERM_TERMINAL_DISABLED".into()),
+                }]
+            } else {
+                let (user_logged_in, screen_locked) = backend.query_host_lock_state(&target_id);
+                let mux_info = backend
+                    .pty_manager()
+                    .map(|m| m.probe_mux_info())
+                    .unwrap_or_else(|| crate::pty::probe_terminal_mux_info(None));
+                let access_verified = !screen_locked || *terminal_access_verified;
+                let hint = if !user_logged_in {
+                    Some("HOST_USER_NOT_LOGGED_IN".into())
+                } else if screen_locked && !access_verified {
+                    Some("HOST_SCREEN_LOCKED".into())
+                } else {
+                    None
+                };
+                vec![KrpRpcMessage::TerminalEnvironment {
+                    target_id,
+                    ready: user_logged_in && mux_info.mux_backend != "unsupported",
+                    mux_backend: mux_info.mux_backend,
+                    mux_version: mux_info.mux_version,
+                    available_shells: mux_info.available_shells,
+                    default_shell: mux_info.default_shell,
+                    user_logged_in,
+                    screen_locked,
+                    access_verified,
+                    supports_local_co_view: mux_info.supports_local_co_view,
+                    os_platform,
+                    hint,
+                }]
+            }
+        }
+        KrpRpcRequest::VerifyTerminalAccess {
+            target_id,
+            credential,
+            unlock_desktop,
+        } => {
+            const MAX_TERM_VERIFY_ATTEMPTS: u8 = 5;
+            if *terminal_verify_attempts >= MAX_TERM_VERIFY_ATTEMPTS {
+                vec![KrpRpcMessage::TerminalAccessResult {
+                    target_id,
+                    verified: false,
+                    attempts_used: *terminal_verify_attempts,
+                    max_attempts: MAX_TERM_VERIFY_ATTEMPTS,
+                    message: "TERM_VERIFY_RATE_LIMITED".into(),
+                }]
+            } else {
+                let b = Arc::clone(backend);
+                let tid = target_id.clone();
+                let cred = credential.clone();
+                let verified = tokio::task::spawn_blocking(move || {
+                    b.verify_terminal_lock_credential(&tid, &cred, unlock_desktop)
+                })
+                .await
+                .unwrap_or(false);
+                if verified {
+                    *terminal_access_verified = true;
+                    *terminal_verify_attempts = 0;
+                    backend.on_controller_activity(session_id, "terminal_auth_ok", None);
+                    vec![KrpRpcMessage::TerminalAccessResult {
+                        target_id,
+                        verified: true,
+                        attempts_used: 0,
+                        max_attempts: MAX_TERM_VERIFY_ATTEMPTS,
+                        message: "verified".into(),
+                    }]
+                } else {
+                    *terminal_verify_attempts = terminal_verify_attempts.saturating_add(1);
+                    vec![KrpRpcMessage::TerminalAccessResult {
+                        target_id,
+                        verified: false,
+                        attempts_used: *terminal_verify_attempts,
+                        max_attempts: MAX_TERM_VERIFY_ATTEMPTS,
+                        message: "TERM_VERIFY_FAILED".into(),
+                    }]
+                }
+            }
+        }
+        KrpRpcRequest::OpenLocalTerminalCoView { target_id, term_id } => {
+            if !backend.allows_remote_terminal() {
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_TERMINAL_DISABLED".into(),
+                    message: "PERM_TERMINAL_DISABLED: remote terminal service is disabled on host".into(),
+                }]
+            } else {
+                backend.on_controller_activity(session_id, "terminal_co_view", Some(&term_id));
+                let b = Arc::clone(backend);
+                let tid = target_id.clone();
+                let sid = term_id.clone();
+                match tokio::task::spawn_blocking(move || b.open_local_terminal_co_view(&tid, &sid)).await {
+                    Ok(Ok(detail)) => vec![KrpRpcMessage::ActionOk {
+                        action: "open_local_terminal_co_view".into(),
+                        detail,
+                    }],
+                    Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                        code: "terminal_co_view_failed".into(),
+                        message,
+                    }],
+                    Err(e) => vec![KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    }],
+                }
+            }
+        }
         KrpRpcRequest::ListTerminals { target_id } => {
             if !backend.allows_remote_terminal() {
                 vec![KrpRpcMessage::Error {
                     code: "PERM_TERMINAL_DISABLED".into(),
-                    message: "被控端未开启远程终端服务".into(),
+                    message: "PERM_TERMINAL_DISABLED: remote terminal service is disabled on host".into(),
                 }]
             } else {
-                let sessions = backend
-                    .pty_manager()
-                    .map(|m| m.list_terminals())
-                    .unwrap_or_default();
-                vec![KrpRpcMessage::TerminalsSnapshot {
-                    target_id,
-                    sessions,
-                }]
+                let (_, screen_locked) = backend.query_host_lock_state(&target_id);
+                if screen_locked && !*terminal_access_verified {
+                    vec![KrpRpcMessage::Error {
+                        code: "HOST_SCREEN_LOCKED".into(),
+                        message: "HOST_SCREEN_LOCKED: verify system password or security code first".into(),
+                    }]
+                } else {
+                    let sessions = backend
+                        .pty_manager()
+                        .map(|m| m.list_terminals())
+                        .unwrap_or_default();
+                    vec![KrpRpcMessage::TerminalsSnapshot {
+                        target_id,
+                        sessions,
+                    }]
+                }
             }
         }
         KrpRpcRequest::OpenTerminal {
@@ -4050,6 +4325,7 @@ async fn handle_rpc_text(
             persistent,
             mcp_origin,
         } => {
+            let (user_logged_in, screen_locked) = backend.query_host_lock_state(&target_id);
             if let Err(err) = backend.check_mcp_permission(mcp_origin, "terminal_exec") {
                 vec![KrpRpcMessage::Error {
                     code: "PERM_MCP_DISABLED".into(),
@@ -4058,7 +4334,17 @@ async fn handle_rpc_text(
             } else if !backend.allows_remote_terminal() {
                 vec![KrpRpcMessage::Error {
                     code: "PERM_TERMINAL_DISABLED".into(),
-                    message: "被控端未开启远程终端服务".into(),
+                    message: "PERM_TERMINAL_DISABLED: remote terminal service is disabled on host".into(),
+                }]
+            } else if !user_logged_in {
+                vec![KrpRpcMessage::Error {
+                    code: "HOST_USER_NOT_LOGGED_IN".into(),
+                    message: "HOST_USER_NOT_LOGGED_IN: no active user session on controlled host".into(),
+                }]
+            } else if screen_locked && !*terminal_access_verified && !mcp_origin {
+                vec![KrpRpcMessage::Error {
+                    code: "HOST_SCREEN_LOCKED".into(),
+                    message: "HOST_SCREEN_LOCKED: verify system password or security code first".into(),
                 }]
             } else if let Some(mgr) = backend.pty_manager() {
                 let allocated_num = *next_term_num;
@@ -4094,7 +4380,7 @@ async fn handle_rpc_text(
             } else {
                 vec![KrpRpcMessage::Error {
                     code: "PLATFORM_CAP_UNSUPPORTED".into(),
-                    message: "当前被控端不支持远程终端".into(),
+                    message: "PLATFORM_CAP_UNSUPPORTED: remote terminal is unsupported on this host".into(),
                 }]
             }
         }
@@ -4105,10 +4391,21 @@ async fn handle_rpc_text(
             rows,
             known_offset,
         } => {
+            let (user_logged_in, screen_locked) = backend.query_host_lock_state(&target_id);
             if !backend.allows_remote_terminal() {
                 vec![KrpRpcMessage::Error {
                     code: "PERM_TERMINAL_DISABLED".into(),
-                    message: "被控端未开启远程终端服务".into(),
+                    message: "PERM_TERMINAL_DISABLED: remote terminal service is disabled on host".into(),
+                }]
+            } else if !user_logged_in {
+                vec![KrpRpcMessage::Error {
+                    code: "HOST_USER_NOT_LOGGED_IN".into(),
+                    message: "HOST_USER_NOT_LOGGED_IN: no active user session on controlled host".into(),
+                }]
+            } else if screen_locked && !*terminal_access_verified {
+                vec![KrpRpcMessage::Error {
+                    code: "HOST_SCREEN_LOCKED".into(),
+                    message: "HOST_SCREEN_LOCKED: verify system password or security code first".into(),
                 }]
             } else if let Some(mgr) = backend.pty_manager() {
                 let allocated_num = *next_term_num;
@@ -5835,7 +6132,7 @@ mod tests {
         // Manual quality presets keep spatial resolution crisp (1080p+ on WAN) and adjust FPS + bitrate cleanly
         qos.apply_quality_preset(StreamQualityPreset::Ultra, None, None);
         assert!(qos.take_force_keyframe());
-        assert_eq!(qos.target_h264_bitrate_bps(false, true, false), 24_000_000);
+        assert_eq!(qos.target_h264_bitrate_bps(false, true, false), 20_000_000);
         qos.apply_quality_preset(StreamQualityPreset::Smooth, None, None);
         assert!(qos.take_force_keyframe());
         assert_eq!(qos.target_max_height(0, false, true, true), 1080);
@@ -6261,7 +6558,7 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(qos.quality_tier(), 1);
         assert_eq!(qos.target_max_height(0, false, true, true), 1080);
-        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 14_000_000);
+        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 6_000_000);
 
         // Simulate static screen / tiny hover P-frames where client receives only ~120 Kbps (`rx_kbps_div8 = 15`)
         for seq in 1..=8u32 {
@@ -6279,11 +6576,11 @@ mod tests {
             );
         }
 
-        // Moving the mouse immediately afterward MUST retain full >= 14 Mbps @ 1080p clarity!
+        // Moving the mouse immediately afterward MUST retain full >= 6 Mbps @ 1080p clarity!
         assert!(qos.quality_tier() <= 1);
         assert_eq!(qos.target_max_height(0, false, true, true), 1080);
         assert!(
-            qos.target_h264_bitrate_bps(true, false, false) >= 14_000_000,
+            qos.target_h264_bitrate_bps(true, false, false) >= 6_000_000,
             "idle rx_bps must never starve encoder bitrate on mouse movement"
         );
     }

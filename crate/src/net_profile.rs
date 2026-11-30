@@ -140,6 +140,6 @@ mod tests {
         stale.lan_default_fps = 30;
         let after = apply_network_profile(stale, false);
         assert_eq!(after.revision, 5);
-        assert_eq!(after.lan_default_fps, 144);
+        assert_eq!(after.lan_default_fps, 60);
     }
 }

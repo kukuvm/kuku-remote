@@ -47,9 +47,12 @@ pub use e2ee::{
     zeroize_string,
 };
 pub use pty::{
-    ExecCommandOutcome, HydratedTerminalSession, MAX_CONCURRENT_TERMINALS, OpenPtyRequest,
-    PtyOutboundEvent, PtySessionManager, VtScreenBuffer, collect_host_system_telemetry,
-    exec_login_shell_command, strip_ansi_for_incremental,
+    ExecCommandOutcome, HydratedTerminalSession, KukuMuxProbeInfo, MAX_CONCURRENT_TERMINALS,
+    OpenPtyRequest, PtyOutboundEvent, PtySessionManager, VtScreenBuffer, cli_local_mux_has,
+    cli_local_mux_kill, cli_local_mux_list, cli_local_mux_new_or_attach, cli_local_mux_rename,
+    collect_host_system_telemetry, exec_login_shell_command, open_local_terminal_co_view_in_dir,
+    probe_terminal_mux_info, resolve_default_mux_dir, strip_ansi_for_incremental,
+    verify_host_os_password_non_unlocking,
 };
 pub use mcp_core::{
     DEFAULT_REMOTE_MCP_PORT, MAX_MCP_IN_FLIGHT, MAX_MCP_JSON_DEPTH, MAX_MCP_REQUEST_BYTES,
@@ -1305,6 +1308,241 @@ mod tests {
         assert!(audit_raw.contains("kuku_exec_command"));
         assert!(!audit_raw.contains("888999"));
 
+        let _ = shutdown_tx.send(true);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn lock_screen_terminal_verification_and_virtual_display_rpc_roundtrip() {
+        struct LockedDesktopMockBackend {
+            staging: PathBuf,
+            pty_mgr: crate::pty::PtySessionManager,
+            host_key: crate::e2ee::HostIdentityKeypair,
+            locked: std::sync::atomic::AtomicBool,
+            virtual_count: std::sync::atomic::AtomicU32,
+        }
+        impl RemoteHostBackend for LockedDesktopMockBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                ("mac-lock-01".into(), "Studio Mac".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                false
+            }
+            fn verify_pin(&self, _pin: Option<&str>) -> bool {
+                true
+            }
+            fn bound_account_user_id(&self) -> Option<String> {
+                Some("owner-lock-1".into())
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                let vc = self.virtual_count.load(std::sync::atomic::Ordering::SeqCst);
+                let total = (1 + vc) as u8;
+                let mut out = vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Display 1 (Primary)".into(),
+                    status: "online".into(),
+                    resolution: (2560, 1440),
+                    refresh_rate: 120,
+                    android_api: None,
+                    capabilities: TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        total,
+                        120,
+                    ),
+                    battery_percent: None,
+                }];
+                for i in 0..vc {
+                    let mut caps = TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        total,
+                        60,
+                    );
+                    if let Some(ref mut d) = caps.desktop {
+                        d.is_virtual = true;
+                    }
+                    out.push(RemoteTargetSummary {
+                        id: format!("display-{}", i + 1),
+                        name: format!("Display {} (Virtual)", i + 2),
+                        status: "online".into(),
+                        resolution: (1920, 1080),
+                        refresh_rate: 60,
+                        android_api: None,
+                        capabilities: caps,
+                        battery_percent: None,
+                    });
+                }
+                out
+            }
+            fn start_target(&self, _id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _id: &str, _n: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _id: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn launch_app(
+                &self,
+                _id: &str,
+                _pkg: &str,
+                _a: bool,
+                _o: Option<&str>,
+            ) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn install_staged_package(
+                &self,
+                _id: &str,
+                _p: &Path,
+                _a: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Err("unsupported".into())
+            }
+            fn latest_frame_seq(&self, _id: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _id: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _id: &str, _pkt: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+            fn host_identity_keypair(&self) -> Option<&crate::e2ee::HostIdentityKeypair> {
+                Some(&self.host_key)
+            }
+            fn pty_manager(&self) -> Option<&crate::pty::PtySessionManager> {
+                Some(&self.pty_mgr)
+            }
+            fn query_host_lock_state(&self, _target_id: &str) -> (bool, bool) {
+                (true, self.locked.load(std::sync::atomic::Ordering::SeqCst))
+            }
+            fn verify_terminal_lock_credential(
+                &self,
+                _target_id: &str,
+                credential: &str,
+                _unlock_desktop: bool,
+            ) -> bool {
+                credential == "MacPass#2026"
+            }
+            fn create_virtual_display(
+                &self,
+                _w: u32,
+                _h: u32,
+                _hz: u32,
+                _hidpi: bool,
+                _name: Option<&str>,
+            ) -> Result<String, String> {
+                let n = self
+                    .virtual_count
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                Ok(format!("display-{n}"))
+            }
+            fn remove_virtual_display(&self, _target_id: &str) -> Result<(), String> {
+                self.virtual_count
+                    .store(0, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        let scratch =
+            std::env::temp_dir().join(format!("kuku-lock-vdisp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let host_key = crate::e2ee::HostIdentityKeypair::load_or_generate(&scratch).unwrap();
+        let backend = Arc::new(LockedDesktopMockBackend {
+            staging: scratch.join("staging"),
+            pty_mgr: crate::pty::PtySessionManager::new(),
+            host_key,
+            locked: std::sync::atomic::AtomicBool::new(true),
+            virtual_count: std::sync::atomic::AtomicU32::new(0),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let port = spawn_krp_host_server("127.0.0.1:0", backend.clone(), shutdown_rx).unwrap();
+
+        let cli = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
+            "Controller",
+            "ios",
+            None,
+            None,
+            Some("owner-lock-1".into()),
+        )
+        .await
+        .unwrap();
+
+        // 1. CheckTerminalEnvironment reports `screen_locked = true` and `access_verified = false`
+        let env = cli.check_terminal_environment("display-0").await.unwrap();
+        match env {
+            kuku_proto::KrpRpcMessage::TerminalEnvironment {
+                ready,
+                screen_locked,
+                access_verified,
+                ..
+            } => {
+                assert!(ready);
+                assert!(screen_locked);
+                assert!(!access_verified);
+            }
+            other => panic!("unexpected env: {other:?}"),
+        }
+
+        // 2. OpenTerminal MUST be blocked with `HOST_SCREEN_LOCKED` before credential verification
+        let blocked = cli
+            .open_terminal("display-0", None, Some("/bin/sh".into()), 80, 24, None, true, false)
+            .await
+            .unwrap_err();
+        assert!(blocked.contains("HOST_SCREEN_LOCKED"), "got: {blocked}");
+
+        // 3. Wrong password increments attempts without unlocking; right password grants terminal access WITHOUT unlocking desktop!
+        let (ok_bad, used_bad, max_bad, _) = cli
+            .verify_terminal_access("display-0", "wrong", false)
+            .await
+            .unwrap();
+        assert!(!ok_bad);
+        assert_eq!(used_bad, 1);
+        assert_eq!(max_bad, 5);
+
+        let (ok_good, _, _, _) = cli
+            .verify_terminal_access("display-0", "MacPass#2026", false)
+            .await
+            .unwrap();
+        assert!(ok_good);
+        assert!(
+            backend.locked.load(std::sync::atomic::Ordering::SeqCst),
+            "host physical lock screen must remain locked!"
+        );
+
+        let (summary, _, _, _) = cli
+            .open_terminal("display-0", Some("LockedBuild".into()), Some("/bin/sh".into()), 80, 24, None, true, false)
+            .await
+            .unwrap();
+        cli.close_terminal("display-0", &summary.term_id, true)
+            .await
+            .unwrap();
+
+        // 4. Virtual display creation & removal dynamically update `TargetsSnapshot`
+        let after_create = cli
+            .create_virtual_display(1920, 1080, 60, false, None)
+            .await
+            .unwrap();
+        assert_eq!(after_create.len(), 2);
+        assert!(after_create[1].capabilities.desktop.as_ref().unwrap().is_virtual);
+
+        let after_remove = cli.remove_virtual_display("display-1").await.unwrap();
+        assert_eq!(after_remove.len(), 1);
+
+        cli.disconnect();
         let _ = shutdown_tx.send(true);
         let _ = std::fs::remove_dir_all(&scratch);
     }

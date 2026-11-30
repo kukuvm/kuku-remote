@@ -67,9 +67,14 @@ impl UdpPreflightReport {
 static PREFLIGHT_CACHE: OnceLock<RwLock<Option<(UdpPreflightReport, Instant)>>> = OnceLock::new();
 const PREFLIGHT_CACHE_TTL: Duration = Duration::from_secs(90);
 
-/// Invalidates the cached UDP preflight report (called on Wi-Fi <-> cellular network transitions).
+/// Invalidates the cached UDP preflight report and STUN reflex mapping (called on Wi-Fi <-> cellular network transitions).
 pub fn invalidate_udp_preflight_cache() {
     if let Some(lock) = PREFLIGHT_CACHE.get() {
+        if let Ok(mut guard) = lock.write() {
+            *guard = None;
+        }
+    }
+    if let Some(lock) = STUN_CACHE.get() {
         if let Ok(mut guard) = lock.write() {
             *guard = None;
         }
@@ -379,15 +384,24 @@ pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Op
 
     let txid: [u8; 12] = rand::random();
     let req = build_stun_binding_request(&txid);
+    let mut dns_set = tokio::task::JoinSet::new();
+    for host in prof.stun_servers.iter().take(4).cloned() {
+        dns_set.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_millis(70),
+                tokio::net::lookup_host(host.as_str()),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|mut it| it.find(|a| a.is_ipv4()))
+        });
+    }
     let mut sent_any = false;
-    for host in prof.stun_servers.iter().take(4) {
-        if let Ok(Ok(addrs)) =
-            tokio::time::timeout(Duration::from_millis(90), tokio::net::lookup_host(host.as_str())).await
-        {
-            for addr in addrs.filter(|a| a.is_ipv4()).take(1) {
-                if sock.send_to(&req, addr).await.is_ok() {
-                    sent_any = true;
-                }
+    while let Some(res) = dns_set.join_next().await {
+        if let Ok(Some(addr)) = res {
+            if sock.send_to(&req, addr).await.is_ok() {
+                sent_any = true;
             }
         }
     }

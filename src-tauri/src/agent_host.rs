@@ -345,7 +345,7 @@ impl LocalAgentHostBackend {
             mcp_allow_screen_capture: AtomicBool::new(saved_sec.mcp_allow_screen_capture),
             mcp_allow_gui_input: AtomicBool::new(saved_sec.mcp_allow_gui_input),
             host_identity_key,
-            pty_mgr: PtySessionManager::new(),
+            pty_mgr: PtySessionManager::with_mux_dir(host_data_dir.join("kuku-mux")),
             held_hid_keys: Mutex::new(std::collections::BTreeSet::new()),
             last_desktop_input_ms: AtomicU64::new(0),
             session_kick_epoch: AtomicU64::new(0),
@@ -1524,16 +1524,47 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             && self.allow_remote_terminal.load(Ordering::SeqCst)
     }
 
+    fn query_host_lock_state(&self, _target_id: &str) -> (bool, bool) {
+        if self.is_desktop_host() {
+            desktop_host::query_session_lock_state()
+        } else {
+            (true, false)
+        }
+    }
+
+    fn verify_terminal_lock_credential(
+        &self,
+        _target_id: &str,
+        credential: &str,
+        _unlock_desktop: bool,
+    ) -> bool {
+        let clean = credential.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        if self.has_any_active_verification() && self.verify_pin_or_token(Some(clean)) {
+            return true;
+        }
+        kuku_remote::verify_host_os_password_non_unlocking(None, credential)
+    }
+
+    fn open_local_terminal_co_view(&self, _target_id: &str, term_id: &str) -> Result<String, String> {
+        if !self.is_desktop_host() {
+            return Err("PLATFORM_CAP_UNSUPPORTED: local terminal co-viewing requires a desktop host".into());
+        }
+        self.pty_mgr.open_local_co_view(term_id)
+    }
+
     fn check_mcp_permission(&self, mcp_origin: bool, scope: &str) -> Result<(), String> {
         if self.is_shield_paused() {
-            return Err("AGENT_SHIELD_PAUSED: 被控端当前未开启远程被控".into());
+            return Err("AGENT_SHIELD_PAUSED: remote hosting is currently paused on the controlled host".into());
         }
         if !mcp_origin {
             return Ok(());
         }
         if !self.mcp_allowed.load(Ordering::SeqCst) {
             return Err(
-                "MCP_SCOPE_DENIED: 被控端尚未在安全中心开启「允许 AI MCP 控制」".into(),
+                "MCP_SCOPE_DENIED: AI MCP control is disabled in Security Center on the controlled host".into(),
             );
         }
         let allowed = match scope {
@@ -1545,7 +1576,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             _ => false,
         };
         if !allowed {
-            return Err(format!("MCP_SCOPE_DENIED: 被控端未授权 MCP 权限项: {scope}"));
+            return Err(format!("MCP_SCOPE_DENIED: scope '{scope}' is not granted on the controlled host"));
         }
         Ok(())
     }
@@ -1554,7 +1585,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.is_shield_paused() {
             return None;
         }
-        Some(collect_host_system_telemetry(self.pty_mgr.active_count(), false))
+        let (_, screen_locked) = self.query_host_lock_state("display-0");
+        Some(collect_host_system_telemetry(self.pty_mgr.active_count(), screen_locked))
     }
 
     fn requires_pin(&self) -> bool {
@@ -1788,6 +1820,54 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         Ok(applied)
     }
 
+    fn create_virtual_display(
+        &self,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        hi_dpi: bool,
+        name: Option<&str>,
+    ) -> Result<String, String> {
+        if self.is_shield_paused() {
+            return Err("agent_shield_paused".into());
+        }
+        if !self.is_desktop_host() {
+            return Err("VIRTUAL_DISPLAY_DESKTOP_ONLY: virtual extended displays require a desktop host".into());
+        }
+        let created = desktop_host::create_virtual_display(
+            width.clamp(800, 3840),
+            height.clamp(600, 2160),
+            refresh_rate.clamp(30, 144),
+            hi_dpi,
+            name,
+        )?;
+        self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
+        Ok(created)
+    }
+
+    fn remove_virtual_display(&self, target_id: &str) -> Result<(), String> {
+        if !self.is_desktop_host() {
+            return Err("VIRTUAL_DISPLAY_NOT_FOUND: mobile host has no virtual display".into());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let active_matches = self
+                .desktop_active_display
+                .read()
+                .ok()
+                .is_some_and(|g| g.as_deref() == Some(target_id) || target_id == "all");
+            if active_matches {
+                desktop_host::stop_capture();
+                if let Ok(mut g) = self.desktop_active_display.write() {
+                    *g = None;
+                }
+            }
+        }
+        desktop_host::remove_virtual_display(target_id)?;
+        self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
+        Ok(())
+    }
+
     fn on_controller_connected(
         &self,
         session_id: &str,
@@ -1923,6 +2003,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 .into_iter()
                 .map(|m| {
                     let mut caps = TargetCapabilities::for_desktop_host(kind, count, m.refresh_rate);
+                    if let Some(ref mut d) = caps.desktop {
+                        d.is_virtual = m.is_virtual;
+                    }
                     caps.terminal = term_caps.clone();
                     caps.mcp = mcp_caps.clone();
                     RemoteTargetSummary {
