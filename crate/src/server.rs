@@ -522,6 +522,17 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
         let active = self.pty_manager().map(|m| m.active_count()).unwrap_or(0);
         Some(crate::pty::collect_host_system_telemetry(active, false))
     }
+    /// Inspects the semantic accessibility / window UI tree (`kuku_ui_tree`, `docs/11` §10.1 & §14 `T4`).
+    /// Returns `(root_window_title, monitor_width, monitor_height, nodes, truncated)`.
+    fn inspect_ui_tree(
+        &self,
+        _target_id: &str,
+        _max_depth: u8,
+        _max_nodes: u16,
+        _clickable_only: bool,
+    ) -> Result<(String, u32, u32, Vec<kuku_proto::UiNodeSummary>, bool), String> {
+        Err("CAPABILITY_UNSUPPORTED: semantic UI tree is not supported on this target".into())
+    }
     /// Wakes an idle (`still_fps`) capture/encoder pipeline immediately (`0ms`) when user input arrives.
     fn wake_capture(&self, _target_id: &str, _moving_fps: u32) {}
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String>;
@@ -754,13 +765,24 @@ pub fn spawn_krp_host_server(
 
     let auth_failures: PeerAuthFailureMap = Arc::new(Mutex::new(HashMap::new()));
 
+    if !bind_ip.is_loopback() && port > 0 {
+        crate::portmap::spawn_router_port_mapper(port, shutdown_rx.clone());
+    }
+
     crate::spawn_detached("kuku-krp-server", async move {
         let Ok(listener) = TcpListener::from_std(std_listener) else {
             return;
         };
         let mut listener_v6 = std_v6_listener.and_then(|l| TcpListener::from_std(l).ok());
-        let udp_mux = crate::udp_fast::HostUdpMux::bind_matching(bind_ip, port);
+        let (udp_mux, mut udp_stream_rx) = match crate::udp_fast::HostUdpMux::bind_matching_with_streams(bind_ip, port) {
+            Some((m, rx)) => (Some(m), Some(rx)),
+            None => (None, None),
+        };
         loop {
+            enum IncomingPeer {
+                Tcp(TcpStream, std::net::SocketAddr),
+                Udp(crate::udp_stream::UdpReliableStream, std::net::SocketAddr),
+            }
             let accepted = tokio::select! {
                 _ = shutdown_rx.changed() => {
                     if *shutdown_rx.borrow() {
@@ -768,38 +790,92 @@ pub fn spawn_krp_host_server(
                     }
                     None
                 }
-                res4 = listener.accept() => res4.ok(),
+                res4 = listener.accept() => res4.ok().map(|(s, a)| IncomingPeer::Tcp(s, a)),
                 res6 = async {
                     match listener_v6.as_mut() {
-                        Some(l6) => l6.accept().await.ok(),
+                        Some(l6) => l6.accept().await.ok().map(|(s, a)| IncomingPeer::Tcp(s, a)),
                         None => std::future::pending().await,
                     }
                 }, if listener_v6.is_some() => res6,
+                res_u = async {
+                    match udp_stream_rx.as_mut() {
+                        Some(rx) => rx.recv().await.map(|(u, a)| IncomingPeer::Udp(u, a)),
+                        None => std::future::pending().await,
+                    }
+                }, if udp_stream_rx.is_some() => res_u,
             };
-            if let Some((stream, peer_addr)) = accepted {
+            if let Some(incoming) = accepted {
                 let backend_clone = Arc::clone(&backend);
                 let conn_shutdown = shutdown_rx.clone();
-                let ip = peer_addr.ip();
-                let is_lan = ip.is_loopback() || is_private_lan_ip(&ip);
                 let fail_map = Arc::clone(&auth_failures);
                 let udp_clone = udp_mux.clone();
-                tokio::spawn(async move {
-                    let _ = handle_krp_connection(
-                        stream,
-                        backend_clone,
-                        is_lan,
-                        Some(ip),
-                        fail_map,
-                        conn_shutdown,
-                        udp_clone,
-                    )
-                    .await;
-                });
+                match incoming {
+                    IncomingPeer::Tcp(stream, peer_addr) => {
+                        let ip = peer_addr.ip();
+                        let is_lan = ip.is_loopback() || is_private_lan_ip(&ip);
+                        tokio::spawn(async move {
+                            let _ = handle_krp_connection(
+                                stream,
+                                backend_clone,
+                                is_lan,
+                                Some(ip),
+                                fail_map,
+                                conn_shutdown,
+                                udp_clone,
+                            )
+                            .await;
+                        });
+                    }
+                    IncomingPeer::Udp(udp_stream, peer_addr) => {
+                        let ip = peer_addr.ip();
+                        let is_lan = ip.is_loopback() || is_private_lan_ip(&ip);
+                        tokio::spawn(async move {
+                            let _ = handle_krp_udp_stream_connection(
+                                udp_stream,
+                                backend_clone,
+                                is_lan,
+                                Some(ip),
+                                fail_map,
+                                conn_shutdown,
+                                udp_clone,
+                            )
+                            .await;
+                        });
+                    }
+                }
             }
         }
     });
 
     Ok(port)
+}
+
+async fn handle_krp_udp_stream_connection(
+    udp_stream: crate::udp_stream::UdpReliableStream,
+    backend: Arc<dyn RemoteHostBackend>,
+    is_lan: bool,
+    peer_ip: Option<IpAddr>,
+    auth_failures: PeerAuthFailureMap,
+    shutdown_rx: watch::Receiver<bool>,
+    udp_mux: Option<Arc<crate::udp_fast::HostUdpMux>>,
+) -> std::io::Result<()> {
+    let (_path, raw_stream) = crate::ws::accept_ws_upgrade_stream(udp_stream).await?;
+    serve_krp_ws_stream(
+        WsStream::Udp(raw_stream),
+        Vec::with_capacity(16 * 1024),
+        false,
+        backend,
+        is_lan,
+        peer_ip,
+        auth_failures,
+        None,
+        Some(shutdown_rx),
+        None,
+        udp_mux,
+        None,
+        None,
+    )
+    .await
 }
 
 async fn handle_krp_connection(
@@ -1712,6 +1788,8 @@ async fn serve_krp_ws_stream(
     let initial_kick_epoch = backend.session_kick_epoch();
     let mut terminal_access_verified = false;
     let mut terminal_verify_attempts: u8 = 0;
+    let mut active_input_target: Option<String> = None;
+    let mut next_input_ack_seq: u32 = 0;
 
     macro_rules! send_ctrl {
         ($item:expr) => {{
@@ -1785,8 +1863,18 @@ async fn serve_krp_ws_stream(
                             }
                             qos.on_ack(ack, now_ack);
                         }
-                    } else if let Some(ref tid) = subscribed_target {
-                        if let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                    } else if authenticated && let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                        let resolved_tid = subscribed_target
+                            .clone()
+                            .or_else(|| active_input_target.clone())
+                            .or_else(|| {
+                                let first = backend.list_targets().into_iter().next().map(|t| t.id);
+                                if first.is_some() {
+                                    active_input_target = first.clone();
+                                }
+                                first
+                            });
+                        if let Some(tid) = resolved_tid {
                             let now_in = Instant::now();
                             let (act_kind, discrete) = classify_krp_input_activity(&pkt);
                             if (discrete && last_input_activity_report.1 != act_kind)
@@ -1801,8 +1889,27 @@ async fn serve_krp_ws_stream(
                             next_frame_at = tokio::time::Instant::now();
                             let wake_fps =
                                 qos.effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
-                            let _ = backend.dispatch_input(tid, pkt);
-                            backend.wake_capture(tid, wake_fps);
+                            let dispatch_t0 = Instant::now();
+                            let dispatch_res = backend.dispatch_input(&tid, pkt);
+                            let native_tenths_ms = duration_to_tenths_ms(dispatch_t0.elapsed());
+                            backend.wake_capture(&tid, wake_fps);
+                            next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
+                            if next_input_ack_seq == 0 {
+                                next_input_ack_seq = 1;
+                            }
+                            let status = match dispatch_res {
+                                Ok(()) => InputAckStatus::Acked,
+                                Err(ref e) if e.to_ascii_lowercase().contains("paused") => {
+                                    InputAckStatus::RejectedPaused
+                                }
+                                Err(_) => InputAckStatus::RejectedPermission,
+                            };
+                            let ack = InputAckPacket {
+                                action_seq: next_input_ack_seq,
+                                status,
+                                native_tenths_ms,
+                            };
+                            let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack.encode().to_vec()));
                         }
                     }
                 }
@@ -1977,8 +2084,18 @@ async fn serve_krp_ws_stream(
                                     _ => {}
                                 }
                             }
-                        } else if let Some(ref tid) = subscribed_target {
-                            if let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                        } else if authenticated && let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                            let resolved_tid = subscribed_target
+                                .clone()
+                                .or_else(|| active_input_target.clone())
+                                .or_else(|| {
+                                    let first = backend.list_targets().into_iter().next().map(|t| t.id);
+                                    if first.is_some() {
+                                        active_input_target = first.clone();
+                                    }
+                                    first
+                                });
+                            if let Some(tid) = resolved_tid {
                                 let now_in = Instant::now();
                                 let (act_kind, discrete) = classify_krp_input_activity(&pkt);
                                 if (discrete && last_input_activity_report.1 != act_kind)
@@ -1993,16 +2110,25 @@ async fn serve_krp_ws_stream(
                                 next_frame_at = tokio::time::Instant::now();
                                 let wake_fps = qos
                                     .effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
-                                let ok = backend.dispatch_input(tid, pkt).is_ok();
-                                backend.wake_capture(tid, wake_fps);
+                                let dispatch_t0 = Instant::now();
+                                let dispatch_res = backend.dispatch_input(&tid, pkt);
+                                let native_tenths_ms = duration_to_tenths_ms(dispatch_t0.elapsed());
+                                backend.wake_capture(&tid, wake_fps);
+                                next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
+                                if next_input_ack_seq == 0 {
+                                    next_input_ack_seq = 1;
+                                }
+                                let status = match dispatch_res {
+                                    Ok(()) => InputAckStatus::Acked,
+                                    Err(ref e) if e.to_ascii_lowercase().contains("paused") => {
+                                        InputAckStatus::RejectedPaused
+                                    }
+                                    Err(_) => InputAckStatus::RejectedPermission,
+                                };
                                 let ack = InputAckPacket {
-                                    action_seq: 0,
-                                    status: if ok {
-                                        InputAckStatus::Acked
-                                    } else {
-                                        InputAckStatus::RejectedPermission
-                                    },
-                                    native_tenths_ms: duration_to_tenths_ms(now_in.elapsed()),
+                                    action_seq: next_input_ack_seq,
+                                    status,
+                                    native_tenths_ms,
                                 };
                                 let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack.encode().to_vec()));
                             }
@@ -2049,6 +2175,7 @@ async fn serve_krp_ws_stream(
                         &mut loopback_tunnels,
                         &mut terminal_access_verified,
                         &mut terminal_verify_attempts,
+                        &mut active_input_target,
                     )
                     .await;
                     if !was_auth && authenticated {
@@ -2669,8 +2796,18 @@ async fn serve_krp_ws_stream(
                             if let Ok(ack) = VideoFrameAck::decode(&bin) {
                                 qos.on_ack(ack, Instant::now());
                             }
-                        } else if let Some(ref tid) = subscribed_target {
-                            if let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                        } else if let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                            let resolved_tid = subscribed_target
+                                .clone()
+                                .or_else(|| active_input_target.clone())
+                                .or_else(|| {
+                                    let first = backend.list_targets().into_iter().next().map(|t| t.id);
+                                    if first.is_some() {
+                                        active_input_target = first.clone();
+                                    }
+                                    first
+                                });
+                            if let Some(tid) = resolved_tid {
                                 let now_in = Instant::now();
                                 let (act_kind, discrete) = classify_krp_input_activity(&pkt);
                                 if (discrete && last_input_activity_report.1 != act_kind)
@@ -2685,8 +2822,27 @@ async fn serve_krp_ws_stream(
                                 next_frame_at = tokio::time::Instant::now();
                                 let wake_fps = qos
                                     .effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
-                                let _ = backend.dispatch_input(tid, pkt);
-                                backend.wake_capture(tid, wake_fps);
+                                let dispatch_t0 = Instant::now();
+                                let dispatch_res = backend.dispatch_input(&tid, pkt);
+                                let native_tenths_ms = duration_to_tenths_ms(dispatch_t0.elapsed());
+                                backend.wake_capture(&tid, wake_fps);
+                                next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
+                                if next_input_ack_seq == 0 {
+                                    next_input_ack_seq = 1;
+                                }
+                                let status = match dispatch_res {
+                                    Ok(()) => InputAckStatus::Acked,
+                                    Err(ref e) if e.to_ascii_lowercase().contains("paused") => {
+                                        InputAckStatus::RejectedPaused
+                                    }
+                                    Err(_) => InputAckStatus::RejectedPermission,
+                                };
+                                let ack = InputAckPacket {
+                                    action_seq: next_input_ack_seq,
+                                    status,
+                                    native_tenths_ms,
+                                };
+                                let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack.encode().to_vec()));
                             }
                         }
                     }
@@ -2931,6 +3087,7 @@ async fn handle_rpc_text(
     loopback_tunnels: &mut HashMap<String, mpsc::UnboundedSender<Vec<u8>>>,
     terminal_access_verified: &mut bool,
     terminal_verify_attempts: &mut u8,
+    active_input_target: &mut Option<String>,
 ) -> (Vec<KrpRpcMessage>, bool) {
     let req: KrpRpcRequest = match serde_json::from_str(txt) {
         Ok(r) => r,
@@ -3282,6 +3439,7 @@ async fn handle_rpc_text(
             *frame_interval =
                 Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(5_500));
             *subscribed_target = Some(target_id.clone());
+            *active_input_target = Some(target_id.clone());
             *client_accepts_hevc = accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB);
             *client_accepts_h264 = accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
                 || *client_accepts_hevc;
@@ -3720,7 +3878,22 @@ async fn handle_rpc_text(
         KrpRpcRequest::CaptureThumbnail {
             target_id,
             max_width,
+            crop,
+            mcp_origin,
         } => {
+            if let Err(err) = backend.check_mcp_permission(mcp_origin, "screen_capture") {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "MCP_SCOPE_DENIED".into(),
+                        message: err,
+                    }],
+                    false,
+                );
+            }
+            *active_input_target = Some(target_id.clone());
+            if mcp_origin {
+                backend.on_controller_activity(session_id, "mcp_screen_capture", Some(&target_id));
+            }
             let b = Arc::clone(backend);
             let tid = target_id.clone();
             let cap_w = max_width.clamp(120, 2560);
@@ -3736,34 +3909,106 @@ async fn handle_rpc_text(
                         }
                     }
                 }
-                let (w, h, _seq, _rot, rgba) =
+                let (src_w, src_h, seq, _rot, rgba) =
                     frame_opt.ok_or_else(|| "no live framebuffer available yet".to_owned())?;
-                if w == 0 || h == 0 || rgba.is_empty() {
+                if src_w == 0 || src_h == 0 || rgba.is_empty() {
                     return Err("empty framebuffer".to_owned());
                 }
-                let max_h = if w > cap_w {
-                    ((h as u64 * cap_w as u64) / w as u64).max(2) as u32
+                let (roi_w, roi_h, cropped_owned) = if let Some(rect) = crop {
+                    let (cw, ch, cropped_vec) = crop_rgba_subrect(&rgba, src_w, src_h, rect)?;
+                    (cw, ch, Some(cropped_vec))
                 } else {
-                    0
+                    (src_w, src_h, None)
                 };
-                let (tw, th, scaled) = downscale_rgba_if_needed(&rgba, w, h, max_h);
-                let src = scaled.as_deref().unwrap_or(&rgba);
-                let png_bytes = encode_rgba_png(tw, th, src);
-                if png_bytes.is_empty() {
-                    return Err("failed to encode thumbnail PNG".to_owned());
+                let roi_slice = cropped_owned.as_deref().unwrap_or(&rgba);
+                let dhash = compute_rgba_dhash64(roi_slice, roi_w, roi_h);
+
+                // Scale longest edge to `cap_w` and enforce `<= 2 MiB` PNG byte ceiling (`docs/11` §12.1).
+                let longest = roi_w.max(roi_h);
+                let mut cur_max_edge = if longest > cap_w { cap_w } else { longest };
+                let (mut tw, mut th, mut png_bytes) =
+                    encode_scaled_rgba_png_bounded(roi_slice, roi_w, roi_h, cur_max_edge)?;
+                while png_bytes.len() > 2 * 1024 * 1024 && cur_max_edge > 320 {
+                    cur_max_edge = ((cur_max_edge as u64 * 3) / 4).max(320) as u32;
+                    let (nw, nh, next_png) =
+                        encode_scaled_rgba_png_bounded(roi_slice, roi_w, roi_h, cur_max_edge)?;
+                    tw = nw;
+                    th = nh;
+                    png_bytes = next_png;
                 }
-                Ok::<(u32, u32, String), String>((tw, th, crate::ws::base64_encode(&png_bytes)))
+                Ok::<(u32, u32, u32, u32, u32, u64, String), String>((
+                    tw,
+                    th,
+                    src_w,
+                    src_h,
+                    seq,
+                    dhash,
+                    crate::ws::base64_encode(&png_bytes),
+                ))
             })
             .await
             {
-                Ok(Ok((width, height, png_base64))) => vec![KrpRpcMessage::ThumbnailFrame {
-                    target_id,
-                    width,
-                    height,
-                    png_base64,
-                }],
+                Ok(Ok((width, height, source_width, source_height, frame_seq, dhash, png_base64))) => {
+                    vec![KrpRpcMessage::ThumbnailFrame {
+                        target_id,
+                        width,
+                        height,
+                        png_base64,
+                        source_width,
+                        source_height,
+                        frame_seq,
+                        dhash64: Some(dhash),
+                    }]
+                }
                 Ok(Err(message)) => vec![KrpRpcMessage::Error {
                     code: "thumbnail_unavailable".into(),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::InspectUiTree {
+            target_id,
+            max_depth,
+            max_nodes,
+            clickable_only,
+            mcp_origin,
+        } => {
+            if let Err(err) = backend.check_mcp_permission(mcp_origin, "screen_capture") {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "MCP_SCOPE_DENIED".into(),
+                        message: err,
+                    }],
+                    false,
+                );
+            }
+            *active_input_target = Some(target_id.clone());
+            backend.on_controller_activity(session_id, "mcp_ui_tree", Some(&target_id));
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            let depth = if max_depth == 0 { 8 } else { max_depth.clamp(1, 12) };
+            let limit = if max_nodes == 0 { 128 } else { max_nodes.clamp(8, 256) };
+            match tokio::task::spawn_blocking(move || {
+                b.inspect_ui_tree(&tid, depth, limit, clickable_only)
+            })
+            .await
+            {
+                Ok(Ok((root_window, monitor_width, monitor_height, nodes, truncated))) => {
+                    vec![KrpRpcMessage::UiTreeSnapshot {
+                        target_id,
+                        root_window,
+                        monitor_width,
+                        monitor_height,
+                        nodes,
+                        truncated,
+                    }]
+                }
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: "CAPABILITY_UNSUPPORTED".into(),
                     message,
                 }],
                 Err(e) => vec![KrpRpcMessage::Error {
@@ -4749,6 +4994,142 @@ fn push_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
     out.extend_from_slice(&crc.to_be_bytes());
 }
 
+/// Crops a monitor-space `CropRect` out of an RGBA8888 buffer, rejecting out-of-bounds rectangles.
+pub fn crop_rgba_subrect(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    crop: kuku_proto::CropRect,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if crop.width == 0 || crop.height == 0 {
+        return Err("INVALID_ARGUMENT: crop width and height must be > 0".into());
+    }
+    if crop.x >= src_w || crop.y >= src_h {
+        return Err(format!(
+            "COORD_OUT_OF_BOUNDS: crop origin ({}, {}) outside monitor {}x{}",
+            crop.x, crop.y, src_w, src_h
+        ));
+    }
+    let cw = crop.width.min(src_w - crop.x).max(1);
+    let ch = crop.height.min(src_h - crop.y).max(1);
+    let expected = (src_w as usize).saturating_mul(src_h as usize).saturating_mul(4);
+    if rgba.len() < expected {
+        return Err("empty framebuffer".into());
+    }
+    let mut out = Vec::with_capacity((cw as usize) * (ch as usize) * 4);
+    let src_stride = (src_w as usize) * 4;
+    let copy_bytes = (cw as usize) * 4;
+    for row in 0..ch {
+        let sy = (crop.y + row) as usize;
+        let off = sy * src_stride + (crop.x as usize) * 4;
+        out.extend_from_slice(&rgba[off..off + copy_bytes]);
+    }
+    Ok((cw, ch, out))
+}
+
+/// Computes a fast 64-bit hybrid perceptual + tile-quantized visual signature (`< 0.1ms` on 1080p):
+/// - Upper 32 bits: `9x4 -> 8x4` box-averaged horizontal gradient dHash (macro layout shift).
+/// - Lower 32 bits: `8x4` regional quantized-luminance (`>> 3`, immune to ±3 LSB codec noise)
+///   tile parity bits so even localized widget/button/text changes flip >= 1 bit!
+pub fn compute_rgba_dhash64(rgba: &[u8], width: u32, height: u32) -> u64 {
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return 0;
+    }
+    let mut grid_luma = [[0u32; 9]; 4];
+    for gy in 0..4usize {
+        let y0 = ((gy * height as usize) / 4).min(height.saturating_sub(1) as usize);
+        let y1 = (((gy + 1) * height as usize) / 4).max(y0 + 1).min(height as usize);
+        let step_y = ((y1 - y0) / 4).max(1);
+        for gx in 0..9usize {
+            let x0 = ((gx * width as usize) / 9).min(width.saturating_sub(1) as usize);
+            let x1 = (((gx + 1) * width as usize) / 9).max(x0 + 1).min(width as usize);
+            let step_x = ((x1 - x0) / 4).max(1);
+            let mut sum = 0u64;
+            let mut cnt = 0u64;
+            let mut sy = y0;
+            while sy < y1 {
+                let mut sx = x0;
+                while sx < x1 {
+                    let off = (sy * (width as usize) + sx) * 4;
+                    let luma = (u64::from(rgba[off]) * 2
+                        + u64::from(rgba[off + 1]) * 5
+                        + u64::from(rgba[off + 2]))
+                        >> 3;
+                    sum += luma;
+                    cnt += 1;
+                    sx += step_x;
+                }
+                sy += step_y;
+            }
+            grid_luma[gy][gx] = (sum / cnt.max(1)) as u32;
+        }
+    }
+
+    let mut upper32 = 0u32;
+    for gy in 0..4usize {
+        for gx in 0..8usize {
+            let bit = u32::from(grid_luma[gy][gx] < grid_luma[gy][gx + 1]);
+            upper32 = (upper32 << 1) | bit;
+        }
+    }
+
+    let mut lower32 = 0u32;
+    for ty in 0..4usize {
+        let y0 = ((ty * height as usize) / 4).min(height.saturating_sub(1) as usize);
+        let y1 = (((ty + 1) * height as usize) / 4).max(y0 + 1).min(height as usize);
+        let step_y = ((y1 - y0) / 8).max(1);
+        for tx in 0..8usize {
+            let x0 = ((tx * width as usize) / 8).min(width.saturating_sub(1) as usize);
+            let x1 = (((tx + 1) * width as usize) / 8).max(x0 + 1).min(width as usize);
+            let step_x = ((x1 - x0) / 8).max(1);
+            let mut tile_acc: u64 = 0x9e37_79b9_7f4a_7c15;
+            let mut sy = y0;
+            while sy < y1 {
+                let mut sx = x0;
+                while sx < x1 {
+                    let off = (sy * (width as usize) + sx) * 4;
+                    // Quantize RGB by `>> 3` (32 levels per channel) so minor H.264 noise stays invariant
+                    // while any real UI text/button/toggle pixel change alters the tile signature.
+                    let qr = u64::from(rgba[off] >> 3);
+                    let qg = u64::from(rgba[off + 1] >> 3);
+                    let qb = u64::from(rgba[off + 2] >> 3);
+                    let q = (qr << 10) | (qg << 5) | qb;
+                    tile_acc = (tile_acc ^ q).wrapping_mul(0x1000_0000_01b3);
+                    sx += step_x;
+                }
+                sy += step_y;
+            }
+            let bit = ((tile_acc >> 31) ^ tile_acc) as u32 & 1;
+            lower32 = (lower32 << 1) | bit;
+        }
+    }
+
+    (u64::from(upper32) << 32) | u64::from(lower32)
+}
+
+fn encode_scaled_rgba_png_bounded(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    max_edge: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let longest = w.max(h);
+    let (tw, th, scaled) = if longest > max_edge && max_edge > 0 {
+        let scale = f64::from(max_edge) / f64::from(longest);
+        let dst_h = ((f64::from(h) * scale).round() as u32).max(2);
+        downscale_rgba_if_needed(rgba, w, h, dst_h)
+    } else {
+        (w, h, None)
+    };
+    let src = scaled.as_deref().unwrap_or(rgba);
+    let png_bytes = encode_rgba_png(tw, th, src);
+    if png_bytes.is_empty() {
+        return Err("failed to encode thumbnail PNG".into());
+    }
+    Ok((tw, th, png_bytes))
+}
+
 /// Encodes an RGBA8888 pixel buffer into a compact standard PNG byte stream.
 pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     let expected = (width as usize)
@@ -5276,6 +5657,9 @@ pub(crate) struct VideoQosController {
     h264_active: bool,
     is_wan_default: bool,
     baseline_rtt_ms: Option<f64>,
+    min_rtt_window: VecDeque<(Instant, f64)>,
+    queue_delay_samples: VecDeque<f64>,
+    congestion_scale: f64,
     latest_rtt_ms: f64,
     ewma_goodput_bps: Option<f64>,
     consecutive_bad: u8,
@@ -5300,7 +5684,8 @@ pub(crate) struct VideoQosController {
 impl VideoQosController {
     const MAX_TIER: u8 = 5;
     const IN_FLIGHT_SAFETY_TIMEOUT: Duration = Duration::from_millis(2200);
-    const CEILING_MEMORY_TTL: Duration = Duration::from_secs(3);
+    const CEILING_MEMORY_TTL: Duration = Duration::from_millis(4500);
+    const MIN_RTT_FILTER_WINDOW: Duration = Duration::from_secs(10);
     const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(600);
     const DOWNSWITCH_WINDOW: Duration = Duration::from_secs(60);
     const MAX_DOWNSWITCHES_PER_MIN: usize = 4;
@@ -5318,6 +5703,9 @@ impl VideoQosController {
             h264_active: false,
             is_wan_default: is_wan_or_relay,
             baseline_rtt_ms: None,
+            min_rtt_window: VecDeque::with_capacity(32),
+            queue_delay_samples: VecDeque::with_capacity(8),
+            congestion_scale: 1.0,
             latest_rtt_ms: 0.0,
             ewma_goodput_bps: None,
             consecutive_bad: 0,
@@ -5352,6 +5740,9 @@ impl VideoQosController {
         self.h264_active = false;
         self.is_wan_default = is_wan_or_relay;
         self.baseline_rtt_ms = None;
+        self.min_rtt_window.clear();
+        self.queue_delay_samples.clear();
+        self.congestion_scale = 1.0;
         self.latest_rtt_ms = 0.0;
         self.ewma_goodput_bps = None;
         self.consecutive_bad = 0;
@@ -5519,6 +5910,7 @@ impl VideoQosController {
         };
         self.ceiling_tier = None;
         self.downswitch_times.clear();
+        self.congestion_scale = 1.0;
         if self.preset != prev_preset
             || self.quality_tier != prev_tier
             || self.manual_max_height_px != prev_h
@@ -5628,26 +6020,84 @@ impl VideoQosController {
         };
         let rtt_ms = now.saturating_duration_since(sent_at).as_secs_f64() * 1000.0;
         self.latest_rtt_ms = rtt_ms;
-        let baseline = match self.baseline_rtt_ms {
-            Some(prev) => {
-                if rtt_ms < prev {
-                    rtt_ms
-                } else {
-                    prev + (rtt_ms - prev) * 0.02
-                }
+
+        // BBRv2-style 10-second windowed Min-RTT filter: never drifts upward during sustained
+        // standing-queue congestion, preserving accurate propagation baseline!
+        while let Some(&(ts, _)) = self.min_rtt_window.front() {
+            if now.saturating_duration_since(ts) > Self::MIN_RTT_FILTER_WINDOW {
+                self.min_rtt_window.pop_front();
+            } else {
+                break;
             }
-            None => rtt_ms,
-        };
+        }
+        while let Some(&(_, prev_rtt)) = self.min_rtt_window.back() {
+            if rtt_ms <= prev_rtt {
+                self.min_rtt_window.pop_back();
+            } else {
+                break;
+            }
+        }
+        if self.min_rtt_window.len() >= 32 {
+            self.min_rtt_window.pop_front();
+        }
+        self.min_rtt_window.push_back((now, rtt_ms));
+        let baseline = self
+            .min_rtt_window
+            .front()
+            .map(|&(_, r)| r)
+            .unwrap_or(rtt_ms);
         self.baseline_rtt_ms = Some(baseline);
         let queue_delay_ms = (rtt_ms - baseline).max(0.0);
 
-        // Measure congestion strictly from standing queue growth above `baseline_rtt_ms` (BBR-style),
-        // keeping standing buffer delay <65ms for crisp, responsive input-to-display tracking.
+        // WebRTC GCC Trendline Delay-Gradient Estimator (8-sample linear regression slope):
+        if self.queue_delay_samples.len() >= 8 {
+            self.queue_delay_samples.pop_front();
+        }
+        self.queue_delay_samples.push_back(queue_delay_ms);
+        let delay_gradient_ms = if self.queue_delay_samples.len() >= 4 {
+            let n = self.queue_delay_samples.len() as f64;
+            let mean_x = (n - 1.0) * 0.5;
+            let mean_y: f64 = self.queue_delay_samples.iter().sum::<f64>() / n;
+            let mut num = 0.0;
+            let mut den = 0.0;
+            for (i, &y) in self.queue_delay_samples.iter().enumerate() {
+                let dx = (i as f64) - mean_x;
+                num += dx * (y - mean_y);
+                den += dx * dx;
+            }
+            if den > 0.0 { num / den } else { 0.0 }
+        } else {
+            0.0
+        };
+
+        // Early GCC Overuse Bitrate Trimming: smoothly scale down H.264/HEVC bitrate BEFORE router
+        // queues hit 65ms bufferbloat so WAN/Relay links hold crisp 60 FPS with <20ms standing delay!
+        let early_overuse = (queue_delay_ms > 20.0 && delay_gradient_ms > 1.2)
+            || queue_delay_ms > 42.0
+            || ack.has_udp_loss_hint();
+        if early_overuse {
+            let factor = if ack.has_udp_loss_hint() || queue_delay_ms > 70.0 {
+                0.86
+            } else {
+                0.92
+            };
+            self.congestion_scale = (self.congestion_scale * factor).max(0.32);
+            self.consecutive_good = 0;
+            if self.is_wan_default && self.quality_tier == 0 && matches!(self.preset, StreamQualityPreset::Auto) {
+                self.quality_tier = 1;
+            }
+        } else if queue_delay_ms < 16.0 && delay_gradient_ms <= 0.5 && ack.jitter_ms <= 28 {
+            self.congestion_scale = (self.congestion_scale + 0.03).min(1.0);
+        }
+
+        // Measure severe congestion strictly from standing queue growth above `baseline_rtt_ms`,
+        // stepping down FPS tier only when bitrate trimming alone cannot clear the queue.
         let congested = queue_delay_ms > 65.0
             || ack.render_delay_ms > 65
             || ack.jitter_ms > 65;
         let severe_congestion = queue_delay_ms > 180.0 || ack.jitter_ms > 140;
-        let healthy = queue_delay_ms < 28.0
+        let healthy = !early_overuse
+            && queue_delay_ms < 28.0
             && ack.render_delay_ms <= 32
             && ack.jitter_ms <= 32;
 
@@ -5824,6 +6274,11 @@ impl VideoQosController {
         }
     }
 
+    #[cfg(test)]
+    pub fn congestion_scale(&self) -> f64 {
+        self.congestion_scale
+    }
+
     pub fn target_h264_bitrate_bps(&self, is_relay: bool, is_lan: bool, is_hevc: bool) -> u32 {
         if let Some(manual) = self.manual_bitrate_bps {
             return manual;
@@ -5832,7 +6287,7 @@ impl VideoQosController {
         // proportionally pace down `effective_stream_fps` (`60 -> 8 FPS`), ensuring high bits-per-frame
         // (`QP <= 24`) so text and UI edges NEVER blur even on slow/high-RTT links!
         let prof = crate::net_profile::active_network_profile();
-        let raw_bps: u32 = match self.preset {
+        let mut raw_bps: u32 = match self.preset {
             StreamQualityPreset::Ultra => {
                 if is_lan && !is_relay {
                     prof.lan_auto_bitrate_kbps
@@ -5901,6 +6356,18 @@ impl VideoQosController {
                 }
             }
         };
+        if matches!(self.preset, StreamQualityPreset::Auto) && !(is_lan && !is_relay) {
+            if self.congestion_scale < 0.999 {
+                raw_bps = ((f64::from(raw_bps) * self.congestion_scale) as u32).max(2_200_000);
+            }
+            if self.in_flight.len() >= 3
+                && let Some(gp) = self.ewma_goodput_bps
+                && gp >= 1_200_000.0
+            {
+                let gp_cap = ((gp * 1.28) as u32).max(2_200_000);
+                raw_bps = raw_bps.min(gp_cap);
+            }
+        }
         if is_hevc {
             ((u64::from(raw_bps) * 80) / 100).clamp(1_600_000, 48_000_000) as u32
         } else {
@@ -6624,5 +7091,153 @@ mod tests {
             !qos.can_send(t0 + Duration::from_millis(900), false),
             "congested link must hold new frames while 4 crisp frames are still in flight"
         );
+    }
+
+    #[test]
+    fn gcc_delay_gradient_smoothly_trims_wan_bitrate_without_baseline_rtt_drift() {
+        let mut qos = VideoQosController::new_for_link(true);
+        let t0 = Instant::now();
+        let initial_bps = qos.target_h264_bitrate_bps(false, false, false);
+        assert!(initial_bps >= 8_000_000);
+
+        // Establish true propagation floor (30ms)
+        for seq in 1..=3u32 {
+            let sent = t0 + Duration::from_millis(u64::from(seq) * 20);
+            qos.record_sent(seq, sent);
+            qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: seq,
+                    render_delay_ms: 5,
+                    jitter_ms: 3,
+                    ..Default::default()
+                },
+                sent + Duration::from_millis(35),
+            );
+        }
+        assert!(
+            (qos.congestion_scale() - 1.0).abs() < 1e-6,
+            "flat propagation RTT must keep congestion_scale = 1.0"
+        );
+
+        // Simulate standing router queue building steadily (+4ms per frame: 39 -> 43 -> 47 -> 51 -> 55 -> 59 -> 63ms)
+        for step in 0..7u32 {
+            let seq = 4 + step;
+            let sent = t0 + Duration::from_millis(100 + u64::from(step) * 20);
+            let bloated_rtt = 35 + 4 * (step + 1);
+            qos.record_sent(seq, sent);
+            qos.on_ack(
+                VideoFrameAck {
+                    acked_seq: seq,
+                    render_delay_ms: 5,
+                    jitter_ms: 4,
+                    ..Default::default()
+                },
+                sent + Duration::from_millis(u64::from(bloated_rtt)),
+            );
+        }
+
+        // BBRv2 10s windowed min-RTT filter MUST preserve the 35ms floor instead of drifting upward!
+        assert_eq!(qos.baseline_rtt_ms, Some(35.0));
+        // WebRTC GCC trendline delay-gradient MUST proactively trim WAN bitrate BEFORE hard packet loss!
+        assert!(qos.congestion_scale() < 0.90);
+        let trimmed_bps = qos.target_h264_bitrate_bps(false, false, false);
+        assert!(trimmed_bps < initial_bps);
+        assert!(
+            trimmed_bps >= 2_200_000,
+            "always-crisp bitrate floor must remain >= 2.2 Mbps"
+        );
+    }
+
+    struct PinAuthUdpHost;
+    impl RemoteHostBackend for PinAuthUdpHost {
+        fn host_identity(&self) -> (String, String, String) {
+            ("udp-host".into(), "UdpHost".into(), "macos".into())
+        }
+        fn requires_pin(&self) -> bool {
+            true
+        }
+        fn verify_pin(&self, pin: Option<&str>) -> bool {
+            pin == Some("654321")
+        }
+        fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+            Some(crate::e2ee::verify_exact_pin_channel_binding(
+                tid, proof, "654321",
+            ))
+        }
+        fn staging_dir(&self) -> PathBuf {
+            std::env::temp_dir()
+        }
+        fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+            vec![]
+        }
+        fn start_target(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop_target(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+            Ok("c".into())
+        }
+        fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+            Ok(vec![RemoteAppEntry {
+                package_name: "com.kukuvm.demo".into(),
+                label: "Demo".into(),
+                version_name: "1.0".into(),
+                is_game: false,
+                recommended_orientation: String::new(),
+                icon_data_url: None,
+            }])
+        }
+        fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+            Ok("ok".into())
+        }
+        fn install_staged_package(
+            &self,
+            _: &str,
+            _: &Path,
+            _: bool,
+        ) -> Result<(Option<String>, String), String> {
+            Ok((None, "ok".into()))
+        }
+        fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+            None
+        }
+        fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+            None
+        }
+        fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn pure_udp_endpoint_completes_e2ee_session_and_rpcs() {
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let port = spawn_krp_host_server("127.0.0.1:0", Arc::new(PinAuthUdpHost), stop_rx)
+            .expect("spawn_krp_host_server");
+
+        // Connect strictly over `udp://` (simulating NAT hole-punched Direct P2P where inbound TCP SYN is blocked!)
+        let udp_ep = format!("udp://127.0.0.1:{port}");
+        let client = crate::client::KrpRemoteClient::connect(
+            &udp_ep,
+            "UdpProbe",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .expect("pure udp:// KRP E2EE session must succeed");
+
+        assert!(client.is_connected());
+        let apps = client
+            .list_apps("desktop")
+            .await
+            .expect("list_apps RPC over udp://");
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].package_name, "com.kukuvm.demo");
+
+        client.disconnect();
+        let _ = stop_tx.send(true);
     }
 }

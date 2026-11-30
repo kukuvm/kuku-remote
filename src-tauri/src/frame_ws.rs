@@ -160,7 +160,7 @@ async fn handle_ws_client(
     clients: ClientsMap,
     tickets: FrameWsTicketStore,
 ) -> std::io::Result<()> {
-    let _ = stream.set_nodelay(true);
+    kuku_remote::ws::tune_loopback_frame_socket(&stream);
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
@@ -548,15 +548,20 @@ async fn send_binary_ws_frame<W: AsyncWriteExt + Unpin>(
     let mut h_off = 0usize;
     let mut p_off = 0usize;
     while h_off < hdr_len || p_off < len {
-        let n = if h_off < hdr_len {
-            let slices = [
-                std::io::IoSlice::new(&hdr[h_off..hdr_len]),
-                std::io::IoSlice::new(&payload[p_off..]),
-            ];
-            writer.write_vectored(&slices).await?
-        } else {
-            writer.write(&payload[p_off..]).await?
+        let write_fut = async {
+            if h_off < hdr_len {
+                let slices = [
+                    std::io::IoSlice::new(&hdr[h_off..hdr_len]),
+                    std::io::IoSlice::new(&payload[p_off..]),
+                ];
+                writer.write_vectored(&slices).await
+            } else {
+                writer.write(&payload[p_off..]).await
+            }
         };
+        let n = tokio::time::timeout(Duration::from_secs(4), write_fut)
+            .await
+            .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "ws loopback write timeout"))??;
         if n == 0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::WriteZero,

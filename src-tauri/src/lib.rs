@@ -1098,12 +1098,31 @@ pub fn run() {
     {
         let boot_data_dir = resolve_remote_data_dir();
         #[cfg(target_os = "windows")]
-        if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
-            let wv2_dir = boot_data_dir.join("webview2-elevated");
-            let _ = fs::create_dir_all(&wv2_dir);
+        {
+            if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+                let wv2_dir = boot_data_dir.join("webview2-elevated");
+                let _ = fs::create_dir_all(&wv2_dir);
+                // SAFETY: Executed single-threaded before Tauri/Tokio runtime threads spawn.
+                unsafe {
+                    std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &wv2_dir);
+                }
+            }
+            // Prevent Windows 10/11 Edge WebView2 from throttling VideoDecoder, WebSockets, or
+            // timers under native window occlusion / EcoQoS background power rules.
+            const WV2_PERF_FLAGS: &str = "--disable-renderer-backgrounding --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,ThrottleDisplayNoneAndVisibilityHiddenCrossOriginIframes";
+            let merged_args = match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+                Ok(existing) if !existing.trim().is_empty() => {
+                    if existing.contains("CalculateNativeWinOcclusion") {
+                        existing
+                    } else {
+                        format!("{existing} {WV2_PERF_FLAGS}")
+                    }
+                }
+                _ => WV2_PERF_FLAGS.to_owned(),
+            };
             // SAFETY: Executed single-threaded before Tauri/Tokio runtime threads spawn.
             unsafe {
-                std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &wv2_dir);
+                std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged_args);
             }
         }
         let allow_multi = cli_launch.as_ref().is_some_and(|l| l.standalone);
@@ -1352,6 +1371,7 @@ pub fn run() {
             commands::reconnect_host_via_relay,
             commands::try_silent_upgrade_connection,
             commands::request_remote_keyframe,
+            commands::send_remote_video_ack,
             commands::get_remote_frame_ws_port,
             commands::issue_remote_frame_ws_ticket,
             commands::poll_remote_frame,

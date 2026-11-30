@@ -226,6 +226,7 @@ pub struct SnapshotMeta {
     pub monitor_h: u32,
     pub frame_seq: u32,
     pub refresh_hz: u32,
+    pub dhash64: Option<u64>,
     pub captured_at_ms: u64,
 }
 
@@ -244,6 +245,13 @@ impl McpSnapshotStore {
             }
             q.push_back(meta);
         }
+    }
+
+    pub fn get_by_token(&self, token: &str) -> Option<SnapshotMeta> {
+        self.items
+            .lock()
+            .ok()
+            .and_then(|q| q.iter().find(|m| m.token == token.trim()).cloned())
     }
 
     pub fn validate(
@@ -433,6 +441,7 @@ pub struct McpAdapterEngine {
     host: Arc<dyn McpBackendHost>,
     triads: RwLock<HashMap<String, McpSessionTriad>>,
     last_target_geometry: Mutex<HashMap<(String, String), (u32, u32)>>,
+    last_framebuffer_geometry: Mutex<HashMap<(String, String), (u32, u32)>>,
     allow_agent_operate: AtomicBool,
     snapshots: McpSnapshotStore,
     idem: McpIdemStore,
@@ -447,6 +456,7 @@ impl McpAdapterEngine {
             host,
             triads: RwLock::new(HashMap::new()),
             last_target_geometry: Mutex::new(HashMap::new()),
+            last_framebuffer_geometry: Mutex::new(HashMap::new()),
             allow_agent_operate: AtomicBool::new(true),
             snapshots: McpSnapshotStore::default(),
             idem: McpIdemStore::default(),
@@ -1595,7 +1605,7 @@ impl McpAdapterEngine {
             // ==================== 4. Screen Observation & GUI Computer-Use (9) ====================
             "kuku_screen_capture" => {
                 let (client, target) = self.resolve_client_and_target(args)?;
-                let triad = self.require_not_paused(&client.host_id)?;
+                let _ = self.require_not_paused(&client.host_id)?;
                 if target.capabilities.node_kind == RemoteNodeKind::LinuxServer
                     || target.resolution.0 == 0
                 {
@@ -1612,89 +1622,82 @@ impl McpAdapterEngine {
                     .and_then(|v| v.as_u64())
                     .unwrap_or(1280)
                     .clamp(320, 2560) as u32;
+                let crop_opt = parse_optional_crop_rect(args)?;
+                let wait_change_ms = args
+                    .get("wait_change_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0)
+                    .min(5_000);
+                let baseline_hash_opt = args
+                    .get("baseline_snapshot_token")
+                    .and_then(|v| v.as_str())
+                    .and_then(|tok| self.snapshots.get_by_token(tok))
+                    .and_then(|m| m.dhash64);
 
-                // Primary path: on-demand host-side PNG snapshot (`CaptureThumbnail` 120..=2560),
-                // working natively across macOS VideoToolbox, Windows MediaFoundation, Android, and KuKuVM
-                // with ZERO continuous 60fps video streaming! Fallback to cached RGBA if needed.
-                let (snap_w, snap_h, b64, mon_w, mon_h, frame_seq) =
-                    match client.capture_snapshot_png(&target.id, max_edge).await {
-                        Ok((sw, sh, png_b64)) => (
-                            sw,
-                            sh,
-                            png_b64,
-                            target.resolution.0.max(sw),
-                            target.resolution.1.max(sh),
-                            client.frames.latest_seq().unwrap_or(1),
-                        ),
-                        Err(_) => {
-                            if client.frames.latest().is_none() {
-                                let _ = client.subscribe_stream(&target.id, 15).await;
-                                let deadline = tokio::time::Instant::now()
-                                    + std::time::Duration::from_millis(600);
-                                while client.frames.latest().is_none()
-                                    && tokio::time::Instant::now() < deadline
-                                {
-                                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                                }
-                                let _ = client.unsubscribe_stream().await;
+                let poll_started = Instant::now();
+                let (mut meta, mut b64) = self
+                    .capture_and_issue_snapshot(&client, &target, max_edge, crop_opt)
+                    .await?;
+                let reference_hash = baseline_hash_opt.or(meta.dhash64);
+                let mut changed: Option<bool> = baseline_hash_opt
+                    .zip(meta.dhash64)
+                    .map(|(h0, h1)| h0 != h1);
+                let mut hamming_distance: Option<u32> = baseline_hash_opt
+                    .zip(meta.dhash64)
+                    .map(|(h0, h1)| (h0 ^ h1).count_ones());
+
+                if wait_change_ms > 0 && changed != Some(true) {
+                    let deadline = tokio::time::Instant::now()
+                        + std::time::Duration::from_millis(wait_change_ms);
+                    changed = Some(false);
+                    hamming_distance = Some(0);
+                    while tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+                        let _ = self.require_not_paused(&client.host_id)?;
+                        let (next_meta, next_b64) = self
+                            .capture_and_issue_snapshot(&client, &target, max_edge, crop_opt)
+                            .await?;
+                        meta = next_meta;
+                        b64 = next_b64;
+                        if let (Some(h0), Some(h1)) = (reference_hash, meta.dhash64) {
+                            let dist = (h0 ^ h1).count_ones();
+                            hamming_distance = Some(dist);
+                            if dist >= 1 {
+                                changed = Some(true);
+                                break;
                             }
-                            let frame = client.frames.latest().ok_or_else(|| {
-                                McpStructuredError::new(
-                                    "CAPTURE_UNAVAILABLE",
-                                    "no frame currently available from remote display",
-                                    true,
-                                    false,
-                                )
-                            })?;
-                            let (sw, sh, png_bytes) = encode_downscaled_rgba_png(
-                                &frame.rgba,
-                                frame.width,
-                                frame.height,
-                                max_edge,
-                            )?;
-                            (
-                                sw,
-                                sh,
-                                base64_encode(&png_bytes),
-                                frame.width,
-                                frame.height,
-                                frame.seq,
-                            )
                         }
-                    };
+                    }
+                }
 
-                let seq = self.next_snap_seq.fetch_add(1, Ordering::Relaxed);
-                let token = format!("snap_{}_{}", seq, &uuid::Uuid::new_v4().simple().to_string()[..12]);
-                let meta = SnapshotMeta {
-                    token: token.clone(),
-                    host_id: client.host_id.clone(),
-                    target_id: target.id.clone(),
-                    epoch: triad.epoch,
-                    snapshot_w: snap_w,
-                    snapshot_h: snap_h,
-                    crop_x: 0,
-                    crop_y: 0,
-                    crop_w: mon_w,
-                    crop_h: mon_h,
-                    monitor_w: mon_w,
-                    monitor_h: mon_h,
-                    frame_seq,
-                    refresh_hz: target.refresh_rate.max(30),
-                    captured_at_ms: now_epoch_ms(),
-                };
-                self.snapshots.insert(meta);
-                let structured = json!({
+                let mut structured = json!({
                     "ok": true,
-                    "snapshot_token": token,
-                    "epoch": triad.epoch,
-                    "width": snap_w,
-                    "height": snap_h,
-                    "monitor_width": mon_w,
-                    "monitor_height": mon_h,
-                    "frame_seq": frame_seq,
+                    "snapshot_token": meta.token,
+                    "epoch": meta.epoch,
+                    "width": meta.snapshot_w,
+                    "height": meta.snapshot_h,
+                    "monitor_width": meta.monitor_w,
+                    "monitor_height": meta.monitor_h,
+                    "frame_seq": meta.frame_seq,
+                    "dhash64_hex": meta.dhash64.map(|d| format!("{d:016x}")),
+                    "waited_ms": poll_started.elapsed().as_millis() as u64,
                     "mime_type": "image/png",
                     "image_base64": b64,
                 });
+                if crop_opt.is_some() {
+                    structured["crop_rect"] = json!({
+                        "x": meta.crop_x,
+                        "y": meta.crop_y,
+                        "width": meta.crop_w,
+                        "height": meta.crop_h,
+                    });
+                }
+                if let Some(ch) = changed {
+                    structured["changed"] = json!(ch);
+                }
+                if let Some(hd) = hamming_distance {
+                    structured["hamming_distance"] = json!(hd);
+                }
                 return Ok((structured, IdemDeliveryState::Acked));
             }
             "kuku_pointer_action" => {
@@ -1708,6 +1711,14 @@ impl McpAdapterEngine {
                     .get("action")
                     .and_then(|v| v.as_str())
                     .unwrap_or("click");
+                if !matches!(action, "click" | "double_click" | "drag" | "move" | "down" | "up") {
+                    return Err(McpStructuredError::new(
+                        "INVALID_ARGUMENT",
+                        format!("unsupported pointer action '{action}'"),
+                        false,
+                        false,
+                    ));
+                }
                 let button_mask: u8 = match args.get("button").and_then(|v| v.as_str()).unwrap_or("left") {
                     "right" => 0x02,
                     "middle" => 0x04,
@@ -1722,27 +1733,64 @@ impl McpAdapterEngine {
                     client.frames.frame_age_and_p95_interval_ms(),
                 )?;
                 let (nx, ny, src_x, src_y) = project_snapshot_coord_to_remote_norm(&snap, x, y)?;
-                let prev_ack_seq = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
+                let drag_dest = if action == "drag" {
+                    let tx = required_f64(args, "to_x")?;
+                    let ty = required_f64(args, "to_y")?;
+                    Some(project_snapshot_coord_to_remote_norm(&snap, tx, ty)?)
+                } else {
+                    None
+                };
+                let duration_ms = args
+                    .get("duration_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(220)
+                    .clamp(60, 3_000);
+
                 let inject_start = Instant::now();
-                dispatch_pointer_or_touch_primitive(&client, &target, action, button_mask, nx, ny).await?;
+                let ack_baseline_seq = if let Some((to_nx, to_ny, _, _)) = drag_dest {
+                    self.dispatch_drag_or_swipe_primitive(
+                        &client,
+                        &target,
+                        button_mask,
+                        nx,
+                        ny,
+                        to_nx,
+                        to_ny,
+                        duration_ms,
+                    )
+                    .await?
+                } else {
+                    dispatch_pointer_or_touch_primitive(&client, &target, action, button_mask, nx, ny).await?
+                };
                 let (delivery_state, inject_ms) =
-                    await_optional_input_ack(&client, prev_ack_seq, inject_start).await;
-                Ok((
-                    json!({
-                        "ok": true,
-                        "confirmation": delivery_state,
-                        "screen_changed": "unknown",
-                        "mapped_monitor_px": [src_x, src_y],
-                        "timing_ms": {
-                            "validate": validate_ms,
-                            "ipc": inject_ms,
-                            "inject": inject_ms,
-                            "settle": 0,
-                            "total": t0.elapsed().as_millis() as u64,
-                        }
-                    }),
-                    delivery_state,
-                ))
+                    await_optional_input_ack(&client, ack_baseline_seq, inject_start).await;
+
+                let mut resp = json!({
+                    "ok": true,
+                    "confirmation": delivery_state,
+                    "screen_changed": "unknown",
+                    "mapped_monitor_px": [src_x, src_y],
+                });
+                if let Some((_, _, dst_src_x, dst_src_y)) = drag_dest {
+                    resp["mapped_to_monitor_px"] = json!([dst_src_x, dst_src_y]);
+                }
+                let settle_ms = self
+                    .apply_optional_post_observation(
+                        args,
+                        &client,
+                        &target,
+                        Some(&snap),
+                        &mut resp,
+                    )
+                    .await?;
+                resp["timing_ms"] = json!({
+                    "validate": validate_ms,
+                    "ipc": inject_ms,
+                    "inject": inject_ms,
+                    "settle": settle_ms,
+                    "total": t0.elapsed().as_millis() as u64,
+                });
+                Ok((resp, delivery_state))
             }
             "kuku_scroll" => {
                 let (client, target) = self.resolve_client_and_target(args)?;
@@ -1762,6 +1810,8 @@ impl McpAdapterEngine {
                     client.frames.frame_age_and_p95_interval_ms(),
                 )?;
                 let (nx, ny, _, _) = project_snapshot_coord_to_remote_norm(&snap, x, y)?;
+                let prev_ack_seq = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
+                let inject_start = Instant::now();
                 client
                     .send_input_now(&KrpInputPacket::PointerMouse {
                         relative: false,
@@ -1777,10 +1827,17 @@ impl McpAdapterEngine {
                         dy,
                     })
                     .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
-                Ok((
-                    json!({ "ok": true, "confirmation": "delivered", "screen_changed": "unknown" }),
-                    IdemDeliveryState::Delivered,
-                ))
+                let (delivery_state, _) =
+                    await_optional_input_ack(&client, prev_ack_seq, inject_start).await;
+                let mut resp = json!({
+                    "ok": true,
+                    "confirmation": delivery_state,
+                    "screen_changed": "unknown",
+                });
+                let _ = self
+                    .apply_optional_post_observation(args, &client, &target, Some(&snap), &mut resp)
+                    .await?;
+                Ok((resp, delivery_state))
             }
             "kuku_keyboard_type" => {
                 let (client, target) = self.resolve_client_and_target(args)?;
@@ -1795,27 +1852,50 @@ impl McpAdapterEngine {
                         false,
                     ));
                 }
+                let base_snap = args
+                    .get("snapshot_token")
+                    .and_then(|v| v.as_str())
+                    .and_then(|tok| self.snapshots.get_by_token(tok));
+                let prev_ack_seq = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
+                let inject_start = Instant::now();
                 client
                     .send_text_commit(text)
                     .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
-                Ok((
-                    json!({ "ok": true, "chars_typed": text.chars().count(), "confirmation": "delivered" }),
-                    IdemDeliveryState::Delivered,
-                ))
+                let (delivery_state, _) =
+                    await_optional_input_ack(&client, prev_ack_seq, inject_start).await;
+                let mut resp = json!({
+                    "ok": true,
+                    "chars_typed": text.chars().count(),
+                    "confirmation": delivery_state,
+                });
+                let _ = self
+                    .apply_optional_post_observation(args, &client, &target, base_snap.as_ref(), &mut resp)
+                    .await?;
+                Ok((resp, delivery_state))
             }
             "kuku_keyboard_key" => {
                 let (client, target) = self.resolve_client_and_target(args)?;
                 let _ = self.require_operate_mode(&client.host_id)?;
                 check_gui_input_capable(&target)?;
                 let combo = required_str(args, "key")?;
+                let base_snap = args
+                    .get("snapshot_token")
+                    .and_then(|v| v.as_str())
+                    .and_then(|tok| self.snapshots.get_by_token(tok));
                 let detail = client
                     .send_key_combo(&target.id, combo)
                     .await
                     .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
-                Ok((
-                    json!({ "ok": true, "key": combo, "detail": detail, "confirmation": "acked" }),
-                    IdemDeliveryState::Acked,
-                ))
+                let mut resp = json!({
+                    "ok": true,
+                    "key": combo,
+                    "detail": detail,
+                    "confirmation": "acked",
+                });
+                let _ = self
+                    .apply_optional_post_observation(args, &client, &target, base_snap.as_ref(), &mut resp)
+                    .await?;
+                Ok((resp, IdemDeliveryState::Acked))
             }
             "kuku_action_sequence" => {
                 let (client, target) = self.resolve_client_and_target(args)?;
@@ -1857,7 +1937,10 @@ impl McpAdapterEngine {
                 let mut total_wait_ms = 0u64;
                 for (idx, step) in steps.iter().enumerate() {
                     let kind = step.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-                    if !matches!(kind, "click" | "type" | "key" | "wait") {
+                    if !matches!(
+                        kind,
+                        "click" | "double_click" | "drag" | "scroll" | "type" | "key" | "wait"
+                    ) {
                         return Err(McpStructuredError::new(
                             "ACTION_SEQUENCE_INVALID",
                             format!("step[{idx}] has unsupported or hold-open kind '{kind}'"),
@@ -1865,11 +1948,11 @@ impl McpAdapterEngine {
                             false,
                         ));
                     }
-                    if kind == "click" {
+                    if matches!(kind, "click" | "double_click" | "drag" | "scroll") {
                         let Some(ref snap) = snap_opt else {
                             return Err(McpStructuredError::new(
                                 "SNAPSHOT_REQUIRED",
-                                "click steps inside kuku_action_sequence require snapshot_token",
+                                format!("{kind} steps inside kuku_action_sequence require snapshot_token"),
                                 false,
                                 false,
                             ));
@@ -1877,6 +1960,11 @@ impl McpAdapterEngine {
                         let sx = required_f64(step, "x")?;
                         let sy = required_f64(step, "y")?;
                         let _ = project_snapshot_coord_to_remote_norm(snap, sx, sy)?;
+                        if kind == "drag" {
+                            let tx = required_f64(step, "to_x")?;
+                            let ty = required_f64(step, "to_y")?;
+                            let _ = project_snapshot_coord_to_remote_norm(snap, tx, ty)?;
+                        }
                     } else if kind == "type" {
                         let txt = step.get("text").and_then(|v| v.as_str()).unwrap_or("");
                         total_text_bytes = total_text_bytes.saturating_add(txt.len());
@@ -1915,19 +2003,71 @@ impl McpAdapterEngine {
                     }
                     let kind = step.get("kind").and_then(|v| v.as_str()).unwrap_or("");
                     match kind {
-                        "click" => {
+                        "click" | "double_click" => {
                             let snap = snap_opt.as_ref().unwrap();
                             let (nx, ny, _, _) = project_snapshot_coord_to_remote_norm(
                                 snap,
                                 step["x"].as_f64().unwrap_or(0.0),
                                 step["y"].as_f64().unwrap_or(0.0),
                             )?;
-                            dispatch_pointer_or_touch_primitive(&client, &target, "click", 0x01, nx, ny)
+                            let _ = dispatch_pointer_or_touch_primitive(&client, &target, kind, 0x01, nx, ny)
                                 .await
                                 .map_err(|mut e| {
                                     e.dirty = completed_steps > 0 || e.dirty;
                                     e
                                 })?;
+                        }
+                        "drag" => {
+                            let snap = snap_opt.as_ref().unwrap();
+                            let (nx, ny, _, _) = project_snapshot_coord_to_remote_norm(
+                                snap,
+                                step["x"].as_f64().unwrap_or(0.0),
+                                step["y"].as_f64().unwrap_or(0.0),
+                            )?;
+                            let (to_nx, to_ny, _, _) = project_snapshot_coord_to_remote_norm(
+                                snap,
+                                step["to_x"].as_f64().unwrap_or(0.0),
+                                step["to_y"].as_f64().unwrap_or(0.0),
+                            )?;
+                            let dur = step
+                                .get("ms")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(200)
+                                .clamp(60, 2_000);
+                            let _ = self
+                                .dispatch_drag_or_swipe_primitive(
+                                    &client, &target, 0x01, nx, ny, to_nx, to_ny, dur,
+                                )
+                                .await
+                                .map_err(|mut e| {
+                                    e.dirty = completed_steps > 0 || e.dirty;
+                                    e
+                                })?;
+                        }
+                        "scroll" => {
+                            let snap = snap_opt.as_ref().unwrap();
+                            let (nx, ny, _, _) = project_snapshot_coord_to_remote_norm(
+                                snap,
+                                step["x"].as_f64().unwrap_or(0.0),
+                                step["y"].as_f64().unwrap_or(0.0),
+                            )?;
+                            let dx = step.get("dx").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                            let dy = step.get("dy").and_then(|v| v.as_f64()).unwrap_or(-120.0) as f32;
+                            client
+                                .send_input_now(&KrpInputPacket::PointerMouse {
+                                    relative: false,
+                                    buttons: 0,
+                                    x_or_dx: nx,
+                                    y_or_dy: ny,
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, completed_steps > 0))?;
+                            client
+                                .send_input_now(&KrpInputPacket::WheelScroll {
+                                    line_units: false,
+                                    dx,
+                                    dy,
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
                         }
                         "type" => {
                             let txt = step.get("text").and_then(|v| v.as_str()).unwrap_or("");
@@ -1954,10 +2094,21 @@ impl McpAdapterEngine {
                     }
                     completed_steps += 1;
                 }
-                Ok((
-                    json!({ "ok": true, "completed_steps": completed_steps }),
-                    IdemDeliveryState::Delivered,
-                ))
+                let mut resp = json!({
+                    "ok": true,
+                    "completed_steps": completed_steps,
+                    "screen_changed": "unknown",
+                });
+                let _ = self
+                    .apply_optional_post_observation(
+                        args,
+                        &client,
+                        &target,
+                        snap_opt.as_ref(),
+                        &mut resp,
+                    )
+                    .await?;
+                Ok((resp, IdemDeliveryState::Delivered))
             }
             "kuku_clipboard_get" => {
                 let (client, target) = self.resolve_client_and_target(args)?;
@@ -2022,7 +2173,19 @@ impl McpAdapterEngine {
                 ))
             }
             "kuku_ui_tree" => {
-                let (_, target) = self.resolve_client_and_target(args)?;
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_not_paused(&client.host_id)?;
+                if target.capabilities.node_kind == RemoteNodeKind::LinuxServer
+                    || target.resolution.0 == 0
+                {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "headless server has no GUI semantic tree; use kuku_exec_command or kuku_term_*",
+                        false,
+                        false,
+                    ));
+                }
+                check_target_mcp_scope(&target, "screen_capture")?;
                 let supports_a11y = target
                     .capabilities
                     .mcp
@@ -2037,11 +2200,102 @@ impl McpAdapterEngine {
                         false,
                     ));
                 }
-                Err(McpStructuredError::new(
-                    "CAPABILITY_UNSUPPORTED",
-                    "semantic UI tree provider is not active on this target",
-                    false,
-                    false,
+                let max_depth = args
+                    .get("max_depth")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(8)
+                    .clamp(1, 12) as u8;
+                let max_nodes = args
+                    .get("max_nodes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(128)
+                    .clamp(8, 256) as u16;
+                let clickable_only = args
+                    .get("clickable_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let query_opt = args
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+
+                let (root_window, mon_w, mon_h, raw_nodes, truncated) = client
+                    .inspect_ui_tree(&target.id, max_depth, max_nodes, clickable_only, true)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+
+                let safe_mon_w = mon_w.max(target.resolution.0).max(1);
+                let safe_mon_h = mon_h.max(target.resolution.1).max(1);
+                let triad = self.triad_for(&client.host_id);
+                let seq = self.next_snap_seq.fetch_add(1, Ordering::Relaxed);
+                let token = format!(
+                    "snap_{}_{}",
+                    seq,
+                    &uuid::Uuid::new_v4().simple().to_string()[..12]
+                );
+                let meta = SnapshotMeta {
+                    token: token.clone(),
+                    host_id: client.host_id.clone(),
+                    target_id: target.id.clone(),
+                    epoch: triad.epoch,
+                    snapshot_w: safe_mon_w,
+                    snapshot_h: safe_mon_h,
+                    crop_x: 0,
+                    crop_y: 0,
+                    crop_w: safe_mon_w,
+                    crop_h: safe_mon_h,
+                    monitor_w: safe_mon_w,
+                    monitor_h: safe_mon_h,
+                    frame_seq: client.frames.latest_seq().unwrap_or(1),
+                    refresh_hz: target.refresh_rate.max(30),
+                    dhash64: None,
+                    captured_at_ms: now_epoch_ms(),
+                };
+                self.snapshots.insert(meta);
+
+                let mut enriched_nodes = Vec::with_capacity(raw_nodes.len());
+                for n in raw_nodes {
+                    if let Some(ref q) = query_opt {
+                        let hit = n.title.to_ascii_lowercase().contains(q)
+                            || n.value.to_ascii_lowercase().contains(q)
+                            || n.role.to_ascii_lowercase().contains(q);
+                        if !hit {
+                            continue;
+                        }
+                    }
+                    let [bx, by, bw, bh] = n.bounds;
+                    let cx = (i64::from(bx) + i64::from(bw.max(0)) / 2)
+                        .clamp(0, safe_mon_w.saturating_sub(1) as i64) as u32;
+                    let cy = (i64::from(by) + i64::from(bh.max(0)) / 2)
+                        .clamp(0, safe_mon_h.saturating_sub(1) as i64) as u32;
+                    enriched_nodes.push(json!({
+                        "id": n.id,
+                        "role": n.role,
+                        "title": n.title,
+                        "value": n.value,
+                        "bounds": n.bounds,
+                        "center": [cx, cy],
+                        "enabled": n.enabled,
+                        "focused": n.focused,
+                        "clickable": n.clickable,
+                        "depth": n.depth,
+                    }));
+                }
+
+                Ok((
+                    json!({
+                        "ok": true,
+                        "snapshot_token": token,
+                        "epoch": triad.epoch,
+                        "root_window": root_window,
+                        "monitor_width": safe_mon_w,
+                        "monitor_height": safe_mon_h,
+                        "count": enriched_nodes.len(),
+                        "truncated": truncated,
+                        "nodes": enriched_nodes,
+                    }),
+                    IdemDeliveryState::Acked,
                 ))
             }
             unknown => Err(McpStructuredError::new(
@@ -2084,6 +2338,332 @@ impl McpAdapterEngine {
             );
         }
         Ok(term_num)
+    }
+
+    async fn capture_and_issue_snapshot(
+        &self,
+        client: &Arc<KrpRemoteClient>,
+        target: &RemoteTargetSummary,
+        max_edge: u32,
+        crop_opt: Option<kuku_proto::CropRect>,
+    ) -> Result<(SnapshotMeta, String), McpStructuredError> {
+        let (snap_w, snap_h, b64, mon_w, mon_h, frame_seq, dhash64) = match client
+            .capture_snapshot_png_ex(&target.id, max_edge, crop_opt, true)
+            .await
+        {
+            Ok(cap) => (
+                cap.width,
+                cap.height,
+                cap.png_base64,
+                cap.source_width.max(1),
+                cap.source_height.max(1),
+                if cap.frame_seq > 0 {
+                    cap.frame_seq
+                } else {
+                    client.frames.latest_seq().unwrap_or(1)
+                },
+                cap.dhash64,
+            ),
+            Err(rpc_err)
+                if rpc_err.contains("MCP_SCOPE_DENIED")
+                    || rpc_err.contains("COORD_OUT_OF_BOUNDS")
+                    || rpc_err.contains("INVALID_ARGUMENT") =>
+            {
+                return Err(McpStructuredError::from_backend_err(&rpc_err, false));
+            }
+            Err(_) => {
+                if client.frames.latest().is_none() {
+                    let _ = client.subscribe_stream(&target.id, 15).await;
+                    let deadline =
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(600);
+                    while client.frames.latest().is_none()
+                        && tokio::time::Instant::now() < deadline
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                    let _ = client.unsubscribe_stream().await;
+                }
+                let frame = client.frames.latest().ok_or_else(|| {
+                    McpStructuredError::new(
+                        "CAPTURE_UNAVAILABLE",
+                        "no frame currently available from remote display",
+                        true,
+                        false,
+                    )
+                })?;
+                let (roi_w, roi_h, cropped_owned) = if let Some(rect) = crop_opt {
+                    let (cw, ch, cvec) =
+                        crate::server::crop_rgba_subrect(&frame.rgba, frame.width, frame.height, rect)
+                            .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                    (cw, ch, Some(cvec))
+                } else {
+                    (frame.width, frame.height, None)
+                };
+                let roi_slice = cropped_owned.as_deref().unwrap_or(&frame.rgba);
+                let dhash = crate::server::compute_rgba_dhash64(roi_slice, roi_w, roi_h);
+                let mut cur_edge = max_edge;
+                let (mut sw, mut sh, mut png_bytes) =
+                    encode_downscaled_rgba_png(roi_slice, roi_w, roi_h, cur_edge)?;
+                while png_bytes.len() > 2 * 1024 * 1024 && cur_edge > 320 {
+                    cur_edge = ((cur_edge as u64 * 3) / 4).max(320) as u32;
+                    let (nw, nh, next_png) =
+                        encode_downscaled_rgba_png(roi_slice, roi_w, roi_h, cur_edge)?;
+                    sw = nw;
+                    sh = nh;
+                    png_bytes = next_png;
+                }
+                (
+                    sw,
+                    sh,
+                    base64_encode(&png_bytes),
+                    frame.width,
+                    frame.height,
+                    frame.seq,
+                    Some(dhash),
+                )
+            }
+        };
+
+        if let Ok(mut fb_geom) = self.last_framebuffer_geometry.lock() {
+            let key = (client.host_id.clone(), target.id.clone());
+            if let Some(&prev) = fb_geom.get(&key) {
+                if prev != (mon_w, mon_h) {
+                    fb_geom.insert(key, (mon_w, mon_h));
+                    self.ui_bump_epoch(&client.host_id);
+                }
+            } else {
+                fb_geom.insert(key, (mon_w, mon_h));
+            }
+        }
+
+        let triad = self.triad_for(&client.host_id);
+        let (crop_x, crop_y, crop_w, crop_h) = if let Some(rect) = crop_opt {
+            let cx = rect.x.min(mon_w.saturating_sub(1));
+            let cy = rect.y.min(mon_h.saturating_sub(1));
+            let cw = rect.width.min(mon_w - cx).max(1);
+            let ch = rect.height.min(mon_h - cy).max(1);
+            (cx, cy, cw, ch)
+        } else {
+            (0, 0, mon_w, mon_h)
+        };
+
+        let seq = self.next_snap_seq.fetch_add(1, Ordering::Relaxed);
+        let token = format!(
+            "snap_{}_{}",
+            seq,
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        );
+        let meta = SnapshotMeta {
+            token,
+            host_id: client.host_id.clone(),
+            target_id: target.id.clone(),
+            epoch: triad.epoch,
+            snapshot_w: snap_w,
+            snapshot_h: snap_h,
+            crop_x,
+            crop_y,
+            crop_w,
+            crop_h,
+            monitor_w: mon_w,
+            monitor_h: mon_h,
+            frame_seq,
+            refresh_hz: target.refresh_rate.max(30),
+            dhash64,
+            captured_at_ms: now_epoch_ms(),
+        };
+        self.snapshots.insert(meta.clone());
+        Ok((meta, b64))
+    }
+
+    async fn apply_optional_post_observation(
+        &self,
+        args: &Value,
+        client: &Arc<KrpRemoteClient>,
+        target: &RemoteTargetSummary,
+        base_snap: Option<&SnapshotMeta>,
+        resp: &mut Value,
+    ) -> Result<u64, McpStructuredError> {
+        let observe_opt = args.get("observe_after_ms").and_then(|v| v.as_u64());
+        let return_snapshot = args
+            .get("return_snapshot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if observe_opt.is_none() && !return_snapshot {
+            return Ok(0);
+        }
+        let settle_ms = observe_opt.unwrap_or(160).min(3_000);
+        if settle_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(settle_ms)).await;
+        }
+        let _ = self.require_not_paused(&client.host_id)?;
+        let max_edge = args
+            .get("max_edge")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| {
+                base_snap
+                    .map(|s| u64::from(s.snapshot_w.max(s.snapshot_h).clamp(320, 2560)))
+                    .unwrap_or(1280)
+            })
+            .clamp(320, 2560) as u32;
+        let crop_opt = base_snap.and_then(|s| {
+            if s.crop_x > 0 || s.crop_y > 0 || s.crop_w < s.monitor_w || s.crop_h < s.monitor_h {
+                Some(kuku_proto::CropRect {
+                    x: s.crop_x,
+                    y: s.crop_y,
+                    width: s.crop_w,
+                    height: s.crop_h,
+                })
+            } else {
+                None
+            }
+        });
+
+        let (next_meta, next_b64) = self
+            .capture_and_issue_snapshot(client, target, max_edge, crop_opt)
+            .await?;
+        resp["next_snapshot_token"] = json!(next_meta.token);
+        resp["snapshot_width"] = json!(next_meta.snapshot_w);
+        resp["snapshot_height"] = json!(next_meta.snapshot_h);
+        if let (Some(h0), Some(h1)) = (base_snap.and_then(|s| s.dhash64), next_meta.dhash64) {
+            let dist = (h0 ^ h1).count_ones();
+            resp["screen_changed"] = json!(if dist >= 1 { "changed" } else { "unchanged" });
+            resp["hamming_distance"] = json!(dist);
+        } else if return_snapshot {
+            resp["screen_changed"] = json!("captured");
+        }
+        if return_snapshot {
+            resp["mime_type"] = json!("image/png");
+            resp["image_base64"] = json!(next_b64);
+        }
+        Ok(settle_ms)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_drag_or_swipe_primitive(
+        &self,
+        client: &Arc<KrpRemoteClient>,
+        target: &RemoteTargetSummary,
+        button_mask: u8,
+        nx: i32,
+        ny: i32,
+        to_nx: i32,
+        to_ny: i32,
+        duration_ms: u64,
+    ) -> Result<u64, McpStructuredError> {
+        let steps = (duration_ms / 18).clamp(6, 28) as usize;
+        let step_sleep = std::time::Duration::from_millis((duration_ms / steps as u64).max(5));
+        let use_touch = target.capabilities.input.multitouch_slots > 0
+            && !target.capabilities.input.relative_mouse
+            && target.capabilities.desktop.is_none();
+
+        if use_touch {
+            let ux0 = nx.max(0) as u32;
+            let uy0 = ny.max(0) as u32;
+            client
+                .send_input_now(&KrpInputPacket::Multitouch {
+                    normalized: true,
+                    slots: vec![TouchSlotCommand {
+                        slot: 0,
+                        tracking_id: 102,
+                        x: ux0,
+                        y: uy0,
+                        pressure: 1000,
+                    }],
+                })
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+            for i in 1..=steps {
+                tokio::time::sleep(step_sleep).await;
+                if self.triad_for(&client.host_id).paused {
+                    client.release_held_inputs_now();
+                    return Err(McpStructuredError::new(
+                        "PAUSED_BY_HUMAN",
+                        "human took over mid-drag; pointer immediately released",
+                        false,
+                        true,
+                    ));
+                }
+                let t = (i as f64) / (steps as f64);
+                let cx = ((nx as f64) + ((to_nx - nx) as f64) * t).round().clamp(0.0, 65_535.0) as u32;
+                let cy = ((ny as f64) + ((to_ny - ny) as f64) * t).round().clamp(0.0, 65_535.0) as u32;
+                client
+                    .send_input_now(&KrpInputPacket::Multitouch {
+                        normalized: true,
+                        slots: vec![TouchSlotCommand {
+                            slot: 0,
+                            tracking_id: 102,
+                            x: cx,
+                            y: cy,
+                            pressure: 1000,
+                        }],
+                    })
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+            }
+            let pre_ack = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
+            client
+                .send_input_now(&KrpInputPacket::Multitouch {
+                    normalized: true,
+                    slots: vec![TouchSlotCommand {
+                        slot: 0,
+                        tracking_id: -1,
+                        x: to_nx.max(0) as u32,
+                        y: to_ny.max(0) as u32,
+                        pressure: 0,
+                    }],
+                })
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+            return Ok(pre_ack);
+        }
+
+        // Desktop mouse drag: move -> button down -> interpolated drag moves -> button up
+        client
+            .send_input_now(&KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0,
+                x_or_dx: nx,
+                y_or_dy: ny,
+            })
+            .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+        client
+            .send_input_now(&KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: button_mask,
+                x_or_dx: nx,
+                y_or_dy: ny,
+            })
+            .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+        for i in 1..=steps {
+            tokio::time::sleep(step_sleep).await;
+            if self.triad_for(&client.host_id).paused {
+                client.release_held_inputs_now();
+                return Err(McpStructuredError::new(
+                    "PAUSED_BY_HUMAN",
+                    "human took over mid-drag; mouse button immediately released",
+                    false,
+                    true,
+                ));
+            }
+            let t = (i as f64) / (steps as f64);
+            let cx = ((nx as f64) + ((to_nx - nx) as f64) * t).round().clamp(0.0, 65_535.0) as i32;
+            let cy = ((ny as f64) + ((to_ny - ny) as f64) * t).round().clamp(0.0, 65_535.0) as i32;
+            client
+                .send_input_now(&KrpInputPacket::PointerMouse {
+                    relative: false,
+                    buttons: button_mask,
+                    x_or_dx: cx,
+                    y_or_dy: cy,
+                })
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+        }
+        let pre_ack = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
+        client
+            .send_input_now(&KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0,
+                x_or_dx: to_nx,
+                y_or_dy: to_ny,
+            })
+            .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+        Ok(pre_ack)
     }
 }
 
@@ -2150,6 +2730,51 @@ fn required_f64(args: &Value, key: &str) -> Result<f64, McpStructuredError> {
         })
 }
 
+fn parse_optional_crop_rect(args: &Value) -> Result<Option<kuku_proto::CropRect>, McpStructuredError> {
+    let Some(rect_val) = args.get("rect") else {
+        return Ok(None);
+    };
+    if rect_val.is_null() {
+        return Ok(None);
+    }
+    let obj = rect_val.as_object().ok_or_else(|| {
+        McpStructuredError::new(
+            "INVALID_ARGUMENT",
+            "rect must be an object { x, y, width, height } in monitor pixels",
+            false,
+            false,
+        )
+    })?;
+    let x = obj.get("x").and_then(|v| v.as_u64()).ok_or_else(|| {
+        McpStructuredError::new("INVALID_ARGUMENT", "rect.x must be a non-negative integer", false, false)
+    })? as u32;
+    let y = obj.get("y").and_then(|v| v.as_u64()).ok_or_else(|| {
+        McpStructuredError::new("INVALID_ARGUMENT", "rect.y must be a non-negative integer", false, false)
+    })? as u32;
+    let width = obj
+        .get("width")
+        .or_else(|| obj.get("w"))
+        .and_then(|v| v.as_u64())
+        .filter(|&w| w > 0)
+        .ok_or_else(|| {
+            McpStructuredError::new("INVALID_ARGUMENT", "rect.width must be > 0", false, false)
+        })? as u32;
+    let height = obj
+        .get("height")
+        .or_else(|| obj.get("h"))
+        .and_then(|v| v.as_u64())
+        .filter(|&h| h > 0)
+        .ok_or_else(|| {
+            McpStructuredError::new("INVALID_ARGUMENT", "rect.height must be > 0", false, false)
+        })? as u32;
+    Ok(Some(kuku_proto::CropRect {
+        x,
+        y,
+        width,
+        height,
+    }))
+}
+
 fn check_target_mcp_scope(
     target: &RemoteTargetSummary,
     scope: &str,
@@ -2203,7 +2828,7 @@ async fn dispatch_pointer_or_touch_primitive(
     button_mask: u8,
     nx: i32,
     ny: i32,
-) -> Result<(), McpStructuredError> {
+) -> Result<u64, McpStructuredError> {
     let use_touch = target.capabilities.input.multitouch_slots > 0
         && !target.capabilities.input.relative_mouse
         && target.capabilities.desktop.is_none();
@@ -2224,6 +2849,7 @@ async fn dispatch_pointer_or_touch_primitive(
                 })
                 .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
             tokio::time::sleep(std::time::Duration::from_millis(28)).await;
+            let pre_ack = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
             client
                 .send_input_now(&KrpInputPacket::Multitouch {
                     normalized: true,
@@ -2235,36 +2861,45 @@ async fn dispatch_pointer_or_touch_primitive(
                         pressure: 0,
                     }],
                 })
-                .map_err(|e| McpStructuredError::from_backend_err(&e, true))
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+            Ok::<u64, McpStructuredError>(pre_ack)
         };
         return match action {
-            "move" => Ok(()),
-            "down" => client
-                .send_input_now(&KrpInputPacket::Multitouch {
-                    normalized: true,
-                    slots: vec![TouchSlotCommand {
-                        slot: 0,
-                        tracking_id: 101,
-                        x: ux,
-                        y: uy,
-                        pressure: 1000,
-                    }],
-                })
-                .map_err(|e| McpStructuredError::from_backend_err(&e, true)),
-            "up" => client
-                .send_input_now(&KrpInputPacket::Multitouch {
-                    normalized: true,
-                    slots: vec![TouchSlotCommand {
-                        slot: 0,
-                        tracking_id: -1,
-                        x: ux,
-                        y: uy,
-                        pressure: 0,
-                    }],
-                })
-                .map_err(|e| McpStructuredError::from_backend_err(&e, true)),
+            "move" => Ok(client.latest_input_ack().map(|(s, _)| s).unwrap_or(0)),
+            "down" => {
+                let pre_ack = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
+                client
+                    .send_input_now(&KrpInputPacket::Multitouch {
+                        normalized: true,
+                        slots: vec![TouchSlotCommand {
+                            slot: 0,
+                            tracking_id: 101,
+                            x: ux,
+                            y: uy,
+                            pressure: 1000,
+                        }],
+                    })
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                Ok(pre_ack)
+            }
+            "up" => {
+                let pre_ack = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
+                client
+                    .send_input_now(&KrpInputPacket::Multitouch {
+                        normalized: true,
+                        slots: vec![TouchSlotCommand {
+                            slot: 0,
+                            tracking_id: -1,
+                            x: ux,
+                            y: uy,
+                            pressure: 0,
+                        }],
+                    })
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                Ok(pre_ack)
+            }
             "double_click" => {
-                tap_once().await?;
+                let _ = tap_once().await?;
                 tokio::time::sleep(std::time::Duration::from_millis(45)).await;
                 tap_once().await
             }
@@ -2278,30 +2913,40 @@ async fn dispatch_pointer_or_touch_primitive(
         x_or_dx: nx,
         y_or_dy: ny,
     };
+    let pre_move_ack = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
     client
         .send_input_now(&move_pkt)
         .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
 
     match action {
-        "move" => Ok(()),
-        "down" => client
-            .send_input_now(&KrpInputPacket::PointerMouse {
-                relative: false,
-                buttons: button_mask,
-                x_or_dx: nx,
-                y_or_dy: ny,
-            })
-            .map_err(|e| McpStructuredError::from_backend_err(&e, true)),
-        "up" => client
-            .send_input_now(&KrpInputPacket::PointerMouse {
-                relative: false,
-                buttons: 0,
-                x_or_dx: nx,
-                y_or_dy: ny,
-            })
-            .map_err(|e| McpStructuredError::from_backend_err(&e, true)),
+        "move" => Ok(pre_move_ack),
+        "down" => {
+            let pre_ack = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
+            client
+                .send_input_now(&KrpInputPacket::PointerMouse {
+                    relative: false,
+                    buttons: button_mask,
+                    x_or_dx: nx,
+                    y_or_dy: ny,
+                })
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+            Ok(pre_ack)
+        }
+        "up" => {
+            let pre_ack = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
+            client
+                .send_input_now(&KrpInputPacket::PointerMouse {
+                    relative: false,
+                    buttons: 0,
+                    x_or_dx: nx,
+                    y_or_dy: ny,
+                })
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+            Ok(pre_ack)
+        }
         "double_click" => {
-            for _ in 0..2 {
+            let mut last_pre = pre_move_ack;
+            for idx in 0..2 {
                 client
                     .send_input_now(&KrpInputPacket::PointerMouse {
                         relative: false,
@@ -2311,6 +2956,7 @@ async fn dispatch_pointer_or_touch_primitive(
                     })
                     .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
                 tokio::time::sleep(std::time::Duration::from_millis(24)).await;
+                last_pre = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
                 client
                     .send_input_now(&KrpInputPacket::PointerMouse {
                         relative: false,
@@ -2319,9 +2965,11 @@ async fn dispatch_pointer_or_touch_primitive(
                         y_or_dy: ny,
                     })
                     .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
-                tokio::time::sleep(std::time::Duration::from_millis(36)).await;
+                if idx == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(36)).await;
+                }
             }
-            Ok(())
+            Ok(last_pre)
         }
         _ => {
             client
@@ -2333,6 +2981,7 @@ async fn dispatch_pointer_or_touch_primitive(
                 })
                 .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let pre_ack = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
             client
                 .send_input_now(&KrpInputPacket::PointerMouse {
                     relative: false,
@@ -2340,7 +2989,8 @@ async fn dispatch_pointer_or_touch_primitive(
                     x_or_dx: nx,
                     y_or_dy: ny,
                 })
-                .map_err(|e| McpStructuredError::from_backend_err(&e, true))
+                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+            Ok(pre_ack)
         }
     }
 }
@@ -2802,20 +3452,33 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
         // 20..=28: Screen Observation & GUI Computer-Use
         tool_def(
             "kuku_screen_capture",
-            "Captures an on-demand PNG snapshot of a graphical remote target and issues a 30s snapshot_token for coordinate-verified GUI actions.",
+            "Captures an on-demand PNG snapshot (<= 2 MiB) of a graphical remote target, with optional monitor-space region crop ('rect') and perceptual change polling ('wait_change_ms'), issuing a 30s snapshot_token.",
             true,
             false,
             false,
             json!({
                 "host_id": { "type": "string" },
                 "target_id": { "type": "string" },
-                "max_edge": { "type": "integer", "minimum": 320, "maximum": 2560 }
+                "max_edge": { "type": "integer", "minimum": 320, "maximum": 2560 },
+                "rect": {
+                    "type": "object",
+                    "description": "Optional monitor-pixel region-of-interest crop {x, y, width, height}; coordinates in the returned snapshot still map accurately back to the full monitor.",
+                    "properties": {
+                        "x": { "type": "integer", "minimum": 0 },
+                        "y": { "type": "integer", "minimum": 0 },
+                        "width": { "type": "integer", "minimum": 1 },
+                        "height": { "type": "integer", "minimum": 1 }
+                    },
+                    "required": ["x", "y", "width", "height"]
+                },
+                "wait_change_ms": { "type": "integer", "minimum": 0, "maximum": 5000 },
+                "baseline_snapshot_token": { "type": "string" }
             }),
             &[],
         ),
         tool_def(
             "kuku_pointer_action",
-            "Performs a coordinate-verified mouse action ('click', 'double_click', 'move', 'down', 'up') bound to a fresh snapshot_token.",
+            "Performs a coordinate-verified mouse or touch action ('click', 'double_click', 'drag', 'move', 'down', 'up') bound to a fresh snapshot_token, with optional single-round-trip post-action visual diff ('observe_after_ms' / 'return_snapshot').",
             false,
             true,
             true,
@@ -2825,15 +3488,21 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
                 "snapshot_token": { "type": "string" },
                 "x": { "type": "number" },
                 "y": { "type": "number" },
-                "action": { "type": "string", "enum": ["click", "double_click", "move", "down", "up"] },
+                "to_x": { "type": "number", "description": "Destination snapshot X when action='drag'" },
+                "to_y": { "type": "number", "description": "Destination snapshot Y when action='drag'" },
+                "duration_ms": { "type": "integer", "minimum": 60, "maximum": 3000 },
+                "action": { "type": "string", "enum": ["click", "double_click", "drag", "move", "down", "up"] },
                 "button": { "type": "string", "enum": ["left", "right", "middle"] },
+                "observe_after_ms": { "type": "integer", "minimum": 0, "maximum": 3000 },
+                "return_snapshot": { "type": "boolean" },
+                "max_edge": { "type": "integer", "minimum": 320, "maximum": 2560 },
                 "idem_key": { "type": "string" }
             }),
             &["snapshot_token", "x", "y"],
         ),
         tool_def(
             "kuku_scroll",
-            "Scrolls the mouse wheel at snapshot coordinates (x, y) bound to a fresh snapshot_token.",
+            "Scrolls the mouse wheel at snapshot coordinates (x, y) bound to a fresh snapshot_token, with optional post-scroll observation.",
             false,
             false,
             true,
@@ -2845,6 +3514,9 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
                 "y": { "type": "number" },
                 "dx": { "type": "number" },
                 "dy": { "type": "number" },
+                "observe_after_ms": { "type": "integer", "minimum": 0, "maximum": 3000 },
+                "return_snapshot": { "type": "boolean" },
+                "max_edge": { "type": "integer", "minimum": 320, "maximum": 2560 },
                 "idem_key": { "type": "string" }
             }),
             &["snapshot_token", "x", "y"],
@@ -2859,6 +3531,10 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
                 "host_id": { "type": "string" },
                 "target_id": { "type": "string" },
                 "text": { "type": "string" },
+                "snapshot_token": { "type": "string" },
+                "observe_after_ms": { "type": "integer", "minimum": 0, "maximum": 3000 },
+                "return_snapshot": { "type": "boolean" },
+                "max_edge": { "type": "integer", "minimum": 320, "maximum": 2560 },
                 "idem_key": { "type": "string" }
             }),
             &["text"],
@@ -2873,13 +3549,17 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
                 "host_id": { "type": "string" },
                 "target_id": { "type": "string" },
                 "key": { "type": "string" },
+                "snapshot_token": { "type": "string" },
+                "observe_after_ms": { "type": "integer", "minimum": 0, "maximum": 3000 },
+                "return_snapshot": { "type": "boolean" },
+                "max_edge": { "type": "integer", "minimum": 320, "maximum": 2560 },
                 "idem_key": { "type": "string" }
             }),
             &["key"],
         ),
         tool_def(
             "kuku_action_sequence",
-            "Executes a statically pre-validated micro-batch of 1..=8 GUI steps ('click', 'type', 'key', 'wait'). Stops immediately on error or human pause.",
+            "Executes a statically pre-validated micro-batch of 1..=8 GUI steps ('click', 'double_click', 'drag', 'scroll', 'type', 'key', 'wait'). Stops immediately on error or human pause.",
             false,
             true,
             true,
@@ -2894,9 +3574,13 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
                     "items": {
                         "type": "object",
                         "properties": {
-                            "kind": { "type": "string", "enum": ["click", "type", "key", "wait"] },
+                            "kind": { "type": "string", "enum": ["click", "double_click", "drag", "scroll", "type", "key", "wait"] },
                             "x": { "type": "number" },
                             "y": { "type": "number" },
+                            "to_x": { "type": "number" },
+                            "to_y": { "type": "number" },
+                            "dx": { "type": "number" },
+                            "dy": { "type": "number" },
                             "text": { "type": "string" },
                             "key": { "type": "string" },
                             "ms": { "type": "integer", "minimum": 1, "maximum": 3000 }
@@ -2904,6 +3588,9 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
                         "required": ["kind"]
                     }
                 },
+                "observe_after_ms": { "type": "integer", "minimum": 0, "maximum": 3000 },
+                "return_snapshot": { "type": "boolean" },
+                "max_edge": { "type": "integer", "minimum": 320, "maximum": 2560 },
                 "idem_key": { "type": "string" }
             }),
             &["steps"],
@@ -2936,13 +3623,17 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
         ),
         tool_def(
             "kuku_ui_tree",
-            "Queries the semantic accessibility UI tree when supported by the target OS (returns CAPABILITY_UNSUPPORTED when supports_a11y_tree=false).",
+            "Queries the semantic accessibility / window UI tree (macOS AXUIElement, Windows Win32, KuKuVM Android uiautomator) with password fields redacted, issuing a 30s snapshot_token and element 'center' coordinates ready for kuku_pointer_action.",
             true,
             false,
             false,
             json!({
                 "host_id": { "type": "string" },
-                "target_id": { "type": "string" }
+                "target_id": { "type": "string" },
+                "query": { "type": "string", "description": "Optional case-insensitive filter matching role, title, or value" },
+                "clickable_only": { "type": "boolean" },
+                "max_depth": { "type": "integer", "minimum": 1, "maximum": 12 },
+                "max_nodes": { "type": "integer", "minimum": 8, "maximum": 256 }
             }),
             &[],
         ),
@@ -3061,6 +3752,7 @@ mod tests {
             monitor_h: 1440,
             frame_seq: 10,
             refresh_hz: 60,
+            dhash64: Some(0x1234_5678_9abc_def0),
             captured_at_ms: now_epoch_ms(),
         };
 

@@ -341,6 +341,61 @@ pub fn parse_stun_binding_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Opti
 
 static STUN_CACHE: OnceLock<RwLock<Option<(SocketAddr, Instant)>>> = OnceLock::new();
 
+/// Discovers the real direct ISP public `ip:port` on an EXISTING `tokio::net::UdpSocket`
+/// so controller punch sockets preserve the exact 4-tuple NAT pinhole they just queried!
+pub async fn discover_stun_on_udp_socket(
+    sock: &tokio::net::UdpSocket,
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    let prof = crate::net_profile::active_network_profile();
+    if !prof.enable_stun_discovery || !execute_udp_preflight().allows_wan_punch() {
+        return None;
+    }
+    let txid: [u8; 12] = rand::random();
+    let req = build_stun_binding_request(&txid);
+    let mut dns_set = tokio::task::JoinSet::new();
+    for host in prof.stun_servers.iter().take(4).cloned() {
+        dns_set.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_millis(70),
+                tokio::net::lookup_host(host.as_str()),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|mut it| it.find(|a| a.is_ipv4()))
+        });
+    }
+    let mut sent_any = false;
+    while let Some(res) = dns_set.join_next().await {
+        if let Ok(Some(addr)) = res {
+            if sock.send_to(&req, addr).await.is_ok() {
+                sent_any = true;
+            }
+        }
+    }
+    if !sent_any {
+        return None;
+    }
+    let deadline = tokio::time::Instant::now() + timeout.clamp(Duration::from_millis(55), Duration::from_millis(350));
+    let mut buf = [0u8; 256];
+    loop {
+        let step = tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => None,
+            r = sock.recv_from(&mut buf) => r.ok(),
+        };
+        let Some((n, _)) = step else {
+            break;
+        };
+        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &txid) {
+            if !mapped.ip().is_unspecified() && !mapped.ip().is_loopback() && mapped.port() > 0 {
+                return Some(mapped);
+            }
+        }
+    }
+    None
+}
+
 /// Discovers the real direct ISP public `ip:port` via RFC 5389 UDP STUN,
 /// driven dynamically by `DynamicNetworkProfile` (`stun_servers` + `enable_stun_discovery`).
 pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Option<SocketAddr> {

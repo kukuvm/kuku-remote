@@ -39,6 +39,14 @@ import type {
  */
 const liveFrameSockets = new Map<string, WebSocket>();
 const sessionTrafficBytes = new Map<string, number>();
+const lastFallbackAckAt = new Map<string, number>();
+const reusableAckBuf12 = new ArrayBuffer(12);
+const reusableAckView12 = new DataView(reusableAckBuf12);
+const reusableAckU8_12 = new Uint8Array(reusableAckBuf12);
+const reusableAckU8_8 = new Uint8Array(reusableAckBuf12, 0, 8);
+const reusablePtrBuf11 = new ArrayBuffer(11);
+const reusablePtrView11 = new DataView(reusablePtrBuf11);
+const reusablePtrU8_11 = new Uint8Array(reusablePtrBuf11);
 const textEncoder = new TextEncoder();
 
 function getOpenFrameSocket(hostId: string): WebSocket | null {
@@ -383,19 +391,35 @@ export const remoteApi = {
     jitterMs = 0
   ): void {
     const ws = getOpenFrameSocket(hostId);
-    if (!ws) return;
-    const hasTelemetry = rxKbps > 0 || jitterMs > 0;
-    const buf = new ArrayBuffer(hasTelemetry ? 12 : 8);
-    const dv = new DataView(buf);
-    dv.setUint8(0, 0x11); // OP_VIDEO_ACK
-    dv.setUint32(1, ackedSeq >>> 0, true);
-    dv.setUint8(5, 0x00);
-    dv.setUint16(6, Math.min(65535, Math.max(0, renderDelayMs | 0)), true);
-    if (hasTelemetry) {
-      dv.setUint16(8, Math.min(65535, Math.max(0, Math.round(rxKbps / 8))), true);
-      dv.setUint16(10, Math.min(65535, Math.max(0, Math.round(jitterMs))), true);
+    if (ws) {
+      if (ws.bufferedAmount > 262_144) return;
+      const hasTelemetry = rxKbps > 0 || jitterMs > 0;
+      reusableAckView12.setUint8(0, 0x11); // OP_VIDEO_ACK
+      reusableAckView12.setUint32(1, ackedSeq >>> 0, true);
+      reusableAckView12.setUint8(5, 0x00);
+      reusableAckView12.setUint16(6, Math.min(65535, Math.max(0, renderDelayMs | 0)), true);
+      if (hasTelemetry) {
+        reusableAckView12.setUint16(8, Math.min(65535, Math.max(0, Math.round(rxKbps / 8))), true);
+        reusableAckView12.setUint16(10, Math.min(65535, Math.max(0, Math.round(jitterMs))), true);
+        ws.send(reusableAckU8_12);
+      } else {
+        ws.send(reusableAckU8_8);
+      }
+      return;
     }
-    ws.send(new Uint8Array(buf));
+    // Fallback IPC ACK while localhost `frame_ws` is connecting/reconnecting so host `VideoQosController`
+    // (`peer_supports_ack = true`) NEVER stalls its in-flight window for 2.4s!
+    const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const prev = lastFallbackAckAt.get(hostId) ?? 0;
+    if (now - prev < 45) return;
+    lastFallbackAckAt.set(hostId, now);
+    void invoke<void>("send_remote_video_ack", {
+      hostId,
+      ackedSeq: ackedSeq >>> 0,
+      renderDelayMs: Math.min(65535, Math.max(0, renderDelayMs | 0)),
+      rxKbps: Math.max(0, Math.round(rxKbps)),
+      jitterMs: Math.min(65535, Math.max(0, Math.round(jitterMs))),
+    }).catch(() => {});
   },
 
   getRemoteFrameWsPort(): Promise<number> {
@@ -804,14 +828,15 @@ export const remoteApi = {
   ): Promise<void> {
     const ws = getOpenFrameSocket(hostId);
     if (ws) {
-      const buf = new ArrayBuffer(11);
-      const dv = new DataView(buf);
-      dv.setUint8(0, 0x06); // OP_INPUT_POINTER_MOUSE
-      dv.setUint8(1, relative ? 1 : 0);
-      dv.setUint8(2, buttons & 0xff);
-      dv.setInt32(3, xOrDx | 0, true);
-      dv.setInt32(7, yOrDy | 0, true);
-      ws.send(new Uint8Array(buf));
+      if (buttons === 0 && !relative && ws.bufferedAmount > 131_072) {
+        return Promise.resolve();
+      }
+      reusablePtrView11.setUint8(0, 0x06); // OP_INPUT_POINTER_MOUSE
+      reusablePtrView11.setUint8(1, relative ? 1 : 0);
+      reusablePtrView11.setUint8(2, buttons & 0xff);
+      reusablePtrView11.setInt32(3, xOrDx | 0, true);
+      reusablePtrView11.setInt32(7, yOrDy | 0, true);
+      ws.send(reusablePtrU8_11);
       return Promise.resolve();
     }
     return invoke<void>("send_remote_pointer", {

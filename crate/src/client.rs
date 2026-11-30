@@ -58,6 +58,17 @@ pub struct EncodedH264Frame {
     pub annex_b: Arc<Vec<u8>>,
 }
 
+#[derive(Debug, Clone)]
+pub struct RemoteCapturedSnapshot {
+    pub width: u32,
+    pub height: u32,
+    pub source_width: u32,
+    pub source_height: u32,
+    pub frame_seq: u32,
+    pub dhash64: Option<u64>,
+    pub png_base64: String,
+}
+
 /// Grace window (`160ms`, ~3× typical WAN RTT) allowing an earlier P-frame (`expected_seq`)
 /// traveling on a sibling striped TCP media lane to finish arriving (even across TCP retransmits)
 /// before declaring a genuine sequence gap / requesting an IDR keyframe.
@@ -606,6 +617,7 @@ impl KrpRemoteClient {
         let (stream, leftover, relay_caps) = client_ws_connect_with_caps(endpoint, "/krp")
             .await
             .map_err(|err| format!("failed to connect to {endpoint}: {err}"))?;
+        let shared_udp_transport = stream.shared_client_udp();
         let (mut reader, mut writer) = tokio::io::split(stream);
 
         let mut rx_buf = leftover;
@@ -624,6 +636,7 @@ impl KrpRemoteClient {
                 .trim()
                 .trim_start_matches("ws://")
                 .trim_start_matches("wss://")
+                .trim_start_matches("udp://")
                 .split('/')
                 .next()
                 .unwrap_or("");
@@ -970,10 +983,21 @@ impl KrpRemoteClient {
         };
         let mut udp_used_physical_bind = false;
         let mut udp_initial_allowed = false;
+        let mut shared_udp_fast_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
         if let (Some(uport), Some(ukey_hex)) = (welcome_udp_port.filter(|&p| p > 0), welcome_udp_key.as_deref()) {
             if let Some((ukey, _)) = crate::udp_fast::parse_udp_session_key(ukey_hex) {
                 if let Ok(ucipher) = crate::udp_fast::KrpUdpCipher::new(&ukey) {
-                    if let Some(peer_sock) = crate::udp_fast::resolve_udp_endpoint_addr(endpoint, uport) {
+                    if let Some(ref su) = shared_udp_transport {
+                        udp_initial_allowed = true;
+                        shared_udp_fast_rx = su.take_fast_rx();
+                        let (rebind_tx, _) = watch::channel(0u64);
+                        udp_fast_tx = Some(Arc::new(UdpFastEndpoint {
+                            sock: RwLock::new(Arc::clone(&su.socket)),
+                            cipher: Arc::new(ucipher),
+                            peer_addr: su.peer_addr,
+                            rebind_tx,
+                        }));
+                    } else if let Some(peer_sock) = crate::udp_fast::resolve_udp_endpoint_addr(endpoint, uport) {
                         udp_initial_allowed = crate::preflight::execute_udp_preflight().allows_peer(peer_sock);
                         if let Some((tok_udp, used_phys)) =
                             bind_connected_client_udp_socket_with_mode(peer_sock, !via_relay)
@@ -1172,10 +1196,78 @@ impl KrpRemoteClient {
                 let mut reasm = crate::udp_fast::UdpVideoReassembler::default();
                 let mut last_udp_rx = Instant::now();
                 let mut last_pli_at = Instant::now() - Duration::from_secs(2);
+                let mut tlp_tick = tokio::time::interval(Duration::from_millis(14));
+                tlp_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut cur_sock = match ep_rx.sock.read().ok() {
                     Some(g) => Arc::clone(&g),
                     None => return,
                 };
+                let process_one_fast_pkt = |pkt: &mut [u8],
+                                                reasm: &mut crate::udp_fast::UdpVideoReassembler,
+                                                last_udp_rx: &mut Instant,
+                                                last_pli_at: &mut Instant,
+                                                cur_sock: &Arc<tokio::net::UdpSocket>| {
+                    let n = pkt.len();
+                    if n >= 20
+                        && pkt[0..2] == crate::udp_fast::KRP_UDP_MAGIC
+                        && pkt[2] == crate::udp_fast::UDP_PKT_RELAY_BIND_ACK
+                    {
+                        return;
+                    }
+                    let Some((kind, plain)) =
+                        crate::udp_fast::open_host_datagram_in_place(&ep_rx.cipher, pkt)
+                    else {
+                        return;
+                    };
+                    *last_udp_rx = Instant::now();
+                    cli_udp.udp_active.store(true, Ordering::Relaxed);
+                    match kind {
+                        crate::udp_fast::UDP_PKT_PROBE_ACK if plain.len() >= 8 => {
+                            if let Ok(raw8) = plain[..8].try_into() {
+                                let sent_ms = u64::from_le_bytes(raw8);
+                                let cur_ms = session_started_at.elapsed().as_millis() as u64;
+                                if cur_ms >= sent_ms {
+                                    let rtt = (cur_ms - sent_ms).clamp(1, 5000) as u32;
+                                    cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        crate::udp_fast::UDP_PKT_VIDEO_FRAG
+                        | crate::udp_fast::UDP_PKT_VIDEO_RTX
+                        | crate::udp_fast::UDP_PKT_VIDEO_FEC_PARITY => {
+                            let outcome = reasm.push_datagram(kind, plain, Instant::now());
+                            for (nack_seq, missing_idxs) in outcome.nack_requests {
+                                if let Ok(nack_pkt) = crate::udp_fast::seal_client_video_nack(
+                                    &ep_rx.cipher,
+                                    nack_seq,
+                                    &missing_idxs,
+                                ) {
+                                    let _ = cur_sock.try_send(&nack_pkt);
+                                }
+                            }
+                            if outcome.fec_recovered || outcome.rtx_recovered {
+                                cli_udp.fec_recovered_count.fetch_add(1, Ordering::Relaxed);
+                                cli_udp
+                                    .pending_ack_flags
+                                    .fetch_or(VIDEO_ACK_FLAG_FEC_RECOVERED, Ordering::Relaxed);
+                            }
+                            if outcome.loss_detected {
+                                cli_udp
+                                    .pending_ack_flags
+                                    .fetch_or(VIDEO_ACK_FLAG_UDP_LOSS_HINT, Ordering::Relaxed);
+                                if last_pli_at.elapsed() >= Duration::from_millis(450) {
+                                    *last_pli_at = Instant::now();
+                                    let _ = cli_udp.request_keyframe_with_loss_hint();
+                                }
+                            }
+                            if let Some(full_pkt) = outcome.completed_frame {
+                                ingest_inbound_video_packet(&cli_udp, &full_pkt);
+                            }
+                        }
+                        _ => {}
+                    }
+                };
+
                 loop {
                     tokio::select! {
                         _ = dead_rx_udp.changed() => break,
@@ -1188,7 +1280,39 @@ impl KrpRemoteClient {
                                 cur_sock = Arc::clone(&g);
                             }
                         }
-                        res = tokio::time::timeout(Duration::from_secs(2), cur_sock.recv(&mut buf)) => {
+                        _ = tlp_tick.tick(), if reasm.has_inflight() => {
+                            let rtt = cli_udp.live_rtt_ms.load(Ordering::Relaxed);
+                            let tlp_nacks = reasm.poll_tail_loss_nacks(Instant::now(), rtt);
+                            for (nack_seq, missing_idxs) in tlp_nacks {
+                                if let Ok(nack_pkt) = crate::udp_fast::seal_client_video_nack(
+                                    &ep_rx.cipher,
+                                    nack_seq,
+                                    &missing_idxs,
+                                ) {
+                                    let _ = cur_sock.try_send(&nack_pkt);
+                                }
+                            }
+                        }
+                        shared_pkt = async {
+                            match shared_udp_fast_rx.as_mut() {
+                                Some(rx) => rx.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        }, if shared_udp_fast_rx.is_some() => {
+                            let Some(mut first_pkt) = shared_pkt else {
+                                break;
+                            };
+                            process_one_fast_pkt(&mut first_pkt, &mut reasm, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
+                            if let Some(ref mut rx) = shared_udp_fast_rx {
+                                for _ in 0..31 {
+                                    let Ok(mut next_pkt) = rx.try_recv() else {
+                                        break;
+                                    };
+                                    process_one_fast_pkt(&mut next_pkt, &mut reasm, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
+                                }
+                            }
+                        }
+                        res = tokio::time::timeout(Duration::from_secs(2), cur_sock.recv(&mut buf)), if shared_udp_fast_rx.is_none() => {
                             match res {
                                 Ok(Ok(mut n)) if n > 0 => {
                                     for batch_i in 0..32usize {
@@ -1198,62 +1322,7 @@ impl KrpRemoteClient {
                                                 _ => break,
                                             }
                                         }
-                                        if n >= 20
-                                            && buf[0..2] == crate::udp_fast::KRP_UDP_MAGIC
-                                            && buf[2] == crate::udp_fast::UDP_PKT_RELAY_BIND_ACK
-                                        {
-                                            continue;
-                                        }
-                                        let Some((kind, plain)) = crate::udp_fast::open_host_datagram_in_place(&ep_rx.cipher, &mut buf[..n]) else {
-                                            continue;
-                                        };
-                                        last_udp_rx = Instant::now();
-                                        cli_udp.udp_active.store(true, Ordering::Relaxed);
-                                        match kind {
-                                            crate::udp_fast::UDP_PKT_PROBE_ACK if plain.len() >= 8 => {
-                                                if let Ok(raw8) = plain[..8].try_into() {
-                                                    let sent_ms = u64::from_le_bytes(raw8);
-                                                    let cur_ms = session_started_at.elapsed().as_millis() as u64;
-                                                    if cur_ms >= sent_ms {
-                                                        let rtt = (cur_ms - sent_ms).clamp(1, 5000) as u32;
-                                                        cli_udp.live_rtt_ms.store(rtt, Ordering::Relaxed);
-                                                    }
-                                                }
-                                            }
-                                            crate::udp_fast::UDP_PKT_VIDEO_FRAG
-                                            | crate::udp_fast::UDP_PKT_VIDEO_RTX
-                                            | crate::udp_fast::UDP_PKT_VIDEO_FEC_PARITY => {
-                                                let outcome = reasm.push_datagram(kind, plain, Instant::now());
-                                                for (nack_seq, missing_idxs) in outcome.nack_requests {
-                                                    if let Ok(nack_pkt) = crate::udp_fast::seal_client_video_nack(
-                                                        &ep_rx.cipher,
-                                                        nack_seq,
-                                                        &missing_idxs,
-                                                    ) {
-                                                        let _ = cur_sock.try_send(&nack_pkt);
-                                                    }
-                                                }
-                                                if outcome.fec_recovered || outcome.rtx_recovered {
-                                                    cli_udp.fec_recovered_count.fetch_add(1, Ordering::Relaxed);
-                                                    cli_udp
-                                                        .pending_ack_flags
-                                                        .fetch_or(VIDEO_ACK_FLAG_FEC_RECOVERED, Ordering::Relaxed);
-                                                }
-                                                if outcome.loss_detected {
-                                                    cli_udp
-                                                        .pending_ack_flags
-                                                        .fetch_or(VIDEO_ACK_FLAG_UDP_LOSS_HINT, Ordering::Relaxed);
-                                                    if last_pli_at.elapsed() >= Duration::from_millis(450) {
-                                                        last_pli_at = Instant::now();
-                                                        let _ = cli_udp.request_keyframe_with_loss_hint();
-                                                    }
-                                                }
-                                                if let Some(full_pkt) = outcome.completed_frame {
-                                                    ingest_inbound_video_packet(&cli_udp, &full_pkt);
-                                                }
-                                            }
-                                            _ => {}
-                                        }
+                                        process_one_fast_pkt(&mut buf[..n], &mut reasm, &mut last_udp_rx, &mut last_pli_at, &cur_sock);
                                     }
                                 }
                                 Ok(Err(_)) => {
@@ -1750,6 +1819,10 @@ impl KrpRemoteClient {
         let Some(ref ep) = self.udp_fast_tx else {
             return false;
         };
+        if self.addr.trim().starts_with("udp://") {
+            ep.rebind_tx.send_modify(|v| *v = v.wrapping_add(1));
+            return true;
+        }
         crate::preflight::invalidate_udp_preflight_cache();
         if !crate::preflight::execute_udp_preflight().allows_peer(ep.peer_addr) {
             return false;
@@ -2422,11 +2495,28 @@ impl KrpRemoteClient {
         target_id: &str,
         max_width: u32,
     ) -> Result<(u32, u32, String), String> {
+        let snap = self
+            .capture_snapshot_png_ex(target_id, max_width, None, false)
+            .await?;
+        Ok((snap.width, snap.height, snap.png_base64))
+    }
+
+    /// Extended on-demand snapshot capture supporting region-of-interest `crop`, `mcp_origin` permission
+    /// enforcement, exact `(source_width, source_height)`, `frame_seq`, and 64-bit perceptual `dhash64`.
+    pub async fn capture_snapshot_png_ex(
+        &self,
+        target_id: &str,
+        max_width: u32,
+        crop: Option<kuku_proto::CropRect>,
+        mcp_origin: bool,
+    ) -> Result<RemoteCapturedSnapshot, String> {
         match self
             .call_rpc(
                 KrpRpcRequest::CaptureThumbnail {
                     target_id: target_id.to_owned(),
                     max_width,
+                    crop,
+                    mcp_origin,
                 },
                 8,
             )
@@ -2436,9 +2526,57 @@ impl KrpRemoteClient {
                 width,
                 height,
                 png_base64,
+                source_width,
+                source_height,
+                frame_seq,
+                dhash64,
                 ..
-            } => Ok((width, height, png_base64)),
+            } => Ok(RemoteCapturedSnapshot {
+                width,
+                height,
+                source_width: if source_width > 0 { source_width } else { width },
+                source_height: if source_height > 0 { source_height } else { height },
+                frame_seq,
+                dhash64,
+                png_base64,
+            }),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
             other => Err(format!("unexpected CaptureThumbnail reply: {other:?}")),
+        }
+    }
+
+    /// Queries the semantic accessibility / window UI tree (`kuku_ui_tree`, `docs/11` §10.1 & §14 `T4`).
+    pub async fn inspect_ui_tree(
+        &self,
+        target_id: &str,
+        max_depth: u8,
+        max_nodes: u16,
+        clickable_only: bool,
+        mcp_origin: bool,
+    ) -> Result<(String, u32, u32, Vec<kuku_proto::UiNodeSummary>, bool), String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::InspectUiTree {
+                    target_id: target_id.to_owned(),
+                    max_depth,
+                    max_nodes,
+                    clickable_only,
+                    mcp_origin,
+                },
+                8,
+            )
+            .await?
+        {
+            KrpRpcMessage::UiTreeSnapshot {
+                root_window,
+                monitor_width,
+                monitor_height,
+                nodes,
+                truncated,
+                ..
+            } => Ok((root_window, monitor_width, monitor_height, nodes, truncated)),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected InspectUiTree reply: {other:?}")),
         }
     }
 

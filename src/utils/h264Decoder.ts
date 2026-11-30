@@ -1071,12 +1071,20 @@ export class HardwareH264StreamDecoder {
 
     if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc) || !this.decoder) return true;
 
+    if (this.decoder.decodeQueueSize > 6) {
+      // Self-heal stuck D3D11VA / MediaCodec hardware surface pool immediately (<100ms)
+      this.closeDecoder();
+      this.waitingForKey = true;
+      this.requestKeyframeThrottled();
+      return true;
+    }
+
     if (isKey && this.decoder.decodeQueueSize > 2) {
       this.closeDecoder();
       if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc) || !this.decoder) return true;
     }
 
-    if (this.decoder.decodeQueueSize > 4 && !isKey) {
+    if (this.decoder.decodeQueueSize > 3 && !isKey) {
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;

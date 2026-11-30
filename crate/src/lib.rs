@@ -13,17 +13,19 @@ pub mod e2ee;
 pub mod h264_vt;
 pub mod mcp_core;
 pub mod net_profile;
+pub mod portmap;
 pub mod preflight;
 pub mod pty;
 pub mod server;
 pub mod shortcut;
 pub mod udp_fast;
+pub mod udp_stream;
 pub mod ws;
 
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};
 pub use client::{
     ClientPipelineTelemetry, DecodedRemoteFrame, EncodedH264Frame, KrpRemoteClient,
-    LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore,
+    LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore, RemoteCapturedSnapshot,
 };
 pub use cloud::{
     AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
@@ -1541,6 +1543,448 @@ mod tests {
 
         let after_remove = cli.remove_virtual_display("display-1").await.unwrap();
         assert_eq!(after_remove.len(), 1);
+
+        cli.disconnect();
+        let _ = shutdown_tx.send(true);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn e2e_mcp_screen_vision_crop_drag_perceptual_diff_and_semantic_ui_tree() {
+        use serde_json::{Value, json};
+
+        struct VisionGuiMockBackend {
+            staging: PathBuf,
+            host_key: crate::e2ee::HostIdentityKeypair,
+            fb_rgba: std::sync::Mutex<Vec<u8>>,
+            fb_seq: std::sync::atomic::AtomicU32,
+            recorded_inputs: std::sync::Mutex<Vec<KrpInputPacket>>,
+        }
+
+        impl RemoteHostBackend for VisionGuiMockBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                ("desk-vision-1".into(), "Vision Studio Mac".into(), "macos".into())
+            }
+            fn host_identity_keypair(&self) -> Option<&crate::e2ee::HostIdentityKeypair> {
+                Some(&self.host_key)
+            }
+            fn bound_account_user_id(&self) -> Option<String> {
+                Some("owner-vision".into())
+            }
+            fn requires_pin(&self) -> bool {
+                false
+            }
+            fn verify_pin(&self, _pin: Option<&str>) -> bool {
+                true
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<kuku_proto::RemoteTargetSummary> {
+                let mut caps = kuku_proto::TargetCapabilities::for_desktop_host(
+                    kuku_proto::RemoteNodeKind::MacOsDesktop,
+                    1,
+                    60,
+                );
+                caps.mcp = Some(kuku_proto::McpTargetCapabilities {
+                    mcp_allowed: true,
+                    allow_terminal_exec: true,
+                    allow_file_read: true,
+                    allow_file_write: true,
+                    allow_screen_capture: true,
+                    allow_gui_input: true,
+                    supports_input_ack: true,
+                    supports_a11y_tree: true,
+                    supports_system_lock: true,
+                    supports_unlock_channel: false,
+                    supports_action_sequence: true,
+                    missing_permissions_hint: None,
+                });
+                vec![kuku_proto::RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Display 1 (Primary)".into(),
+                    status: "running".into(),
+                    resolution: (1200, 800),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: caps,
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _id: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _id: &str, _name: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _id: &str) -> Result<Vec<kuku_proto::RemoteAppEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn launch_app(
+                &self,
+                _id: &str,
+                _pkg: &str,
+                _auto: bool,
+                _ori: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _id: &str,
+                _p: &std::path::Path,
+                _a: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _id: &str) -> Option<u32> {
+                Some(self.fb_seq.load(std::sync::atomic::Ordering::SeqCst))
+            }
+            fn latest_rgba_frame(
+                &self,
+                _id: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                let seq = self.fb_seq.load(std::sync::atomic::Ordering::SeqCst);
+                let data = self.fb_rgba.lock().unwrap().clone();
+                Some((1200, 800, seq, 0, Arc::new(data)))
+            }
+            fn inspect_ui_tree(
+                &self,
+                _target_id: &str,
+                _max_depth: u8,
+                _max_nodes: u16,
+                _clickable_only: bool,
+            ) -> Result<(String, u32, u32, Vec<kuku_proto::UiNodeSummary>, bool), String> {
+                Ok((
+                    "Browser — Login".into(),
+                    1200,
+                    800,
+                    vec![
+                        kuku_proto::UiNodeSummary {
+                            id: "ax_0".into(),
+                            role: "AXSecureTextField".into(),
+                            title: "Password".into(),
+                            value: "[REDACTED]".into(),
+                            bounds: [420, 260, 360, 40],
+                            enabled: true,
+                            focused: false,
+                            clickable: true,
+                            depth: 1,
+                        },
+                        kuku_proto::UiNodeSummary {
+                            id: "ax_1".into(),
+                            role: "AXButton".into(),
+                            title: "Submit Deploy".into(),
+                            value: String::new(),
+                            bounds: [500, 360, 200, 60],
+                            enabled: true,
+                            focused: true,
+                            clickable: true,
+                            depth: 1,
+                        },
+                    ],
+                    false,
+                ))
+            }
+            fn dispatch_input(&self, _id: &str, pkt: KrpInputPacket) -> Result<(), String> {
+                // When left mouse button is pressed inside the crop/button area (x >= 500, y >= 350),
+                // paint a bright green confirmation banner on the framebuffer to simulate real UI change!
+                if let KrpInputPacket::PointerMouse {
+                    relative: false,
+                    buttons,
+                    x_or_dx,
+                    y_or_dy,
+                } = &pkt
+                    && (*buttons & 0x01) != 0
+                {
+                    let px = ((*x_or_dx as u64 * 1199) / 65_535) as usize;
+                    let py = ((*y_or_dy as u64 * 799) / 65_535) as usize;
+                    if px >= 480 && py >= 340 {
+                        let mut fb = self.fb_rgba.lock().unwrap();
+                        for ry in 320..560usize {
+                            for rx in 450..850usize {
+                                let off = (ry * 1200 + rx) * 4;
+                                fb[off] = 16;
+                                fb[off + 1] = 220;
+                                fb[off + 2] = 128;
+                                fb[off + 3] = 255;
+                            }
+                        }
+                        self.fb_seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                }
+                self.recorded_inputs.lock().unwrap().push(pkt);
+                Ok(())
+            }
+        }
+
+        struct LiveMcpHostAdapter {
+            dir: PathBuf,
+            cli: Arc<KrpRemoteClient>,
+        }
+
+        impl crate::mcp_core::McpBackendHost for LiveMcpHostAdapter {
+            fn data_dir(&self) -> PathBuf {
+                self.dir.clone()
+            }
+            fn list_known_devices(&self) -> Vec<Value> {
+                vec![json!({ "host_id": "desk-vision-1", "node_kind": "macos_desktop" })]
+            }
+            fn get_connected_client(&self, host_id: &str) -> Option<Arc<KrpRemoteClient>> {
+                if host_id == "desk-vision-1" {
+                    Some(Arc::clone(&self.cli))
+                } else {
+                    None
+                }
+            }
+            fn list_connected_clients(&self) -> Vec<Arc<KrpRemoteClient>> {
+                vec![Arc::clone(&self.cli)]
+            }
+            fn open_trusted_ui_panel(&self, panel: &str, _hid: Option<&str>) -> Result<String, String> {
+                Ok(format!("opened {panel}"))
+            }
+            fn connect_authorized_device(
+                &self,
+                _id: &str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<Arc<KrpRemoteClient>, crate::mcp_core::McpStructuredError>,
+                        > + Send
+                        + '_,
+                >,
+            > {
+                let c = Arc::clone(&self.cli);
+                Box::pin(async move { Ok(c) })
+            }
+            fn disconnect_device(&self, _hid: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let scratch = std::env::temp_dir().join(format!("kuku-vision-mcp-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let host_key = crate::e2ee::HostIdentityKeypair::load_or_generate(&scratch).unwrap();
+
+        // Initialize a 1200x800 dark-navy gradient desktop framebuffer
+        let mut init_rgba = vec![0u8; 1200 * 800 * 4];
+        for y in 0..800usize {
+            for x in 0..1200usize {
+                let off = (y * 1200 + x) * 4;
+                init_rgba[off] = ((x * 90) / 1200) as u8;
+                init_rgba[off + 1] = ((y * 110) / 800) as u8;
+                init_rgba[off + 2] = 64;
+                init_rgba[off + 3] = 255;
+            }
+        }
+        let backend = Arc::new(VisionGuiMockBackend {
+            staging: scratch.join("staging"),
+            host_key,
+            fb_rgba: std::sync::Mutex::new(init_rgba),
+            fb_seq: std::sync::atomic::AtomicU32::new(1),
+            recorded_inputs: std::sync::Mutex::new(Vec::new()),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let port = spawn_krp_host_server("127.0.0.1:0", backend.clone(), shutdown_rx).unwrap();
+
+        // Connect WITHOUT subscribing to 60fps video (`subscribe_stream` is NEVER called!)
+        let cli = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
+            "AI-MCP-Gateway",
+            "macos",
+            None,
+            None,
+            Some("owner-vision".into()),
+        )
+        .await
+        .unwrap();
+
+        let engine = crate::mcp_core::McpAdapterEngine::new(Arc::new(LiveMcpHostAdapter {
+            dir: scratch.clone(),
+            cli: Arc::clone(&cli),
+        }));
+
+        // Switch session into `operate` mode
+        let mode_res = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "kuku_set_mode", "arguments": { "mode": "operate" } }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(mode_res["result"]["isError"], false);
+
+        // 1. Region-of-interest cropped `kuku_screen_capture` (`rect: {x: 400, y: 300, width: 500, height: 300}`)
+        let cap_res = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_screen_capture",
+                    "arguments": {
+                        "max_edge": 800,
+                        "rect": { "x": 400, "y": 300, "width": 500, "height": 300 }
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(cap_res["result"]["isError"], false, "cap_res: {cap_res}");
+        let cap_meta = &cap_res["result"]["structuredContent"];
+        assert_eq!(cap_meta["width"], 500);
+        assert_eq!(cap_meta["height"], 300);
+        assert_eq!(cap_meta["monitor_width"], 1200);
+        assert_eq!(cap_meta["monitor_height"], 800);
+        let crop_tok = cap_meta["snapshot_token"].as_str().unwrap().to_owned();
+
+        // 2. Click inside the cropped snapshot (`x: 200, y: 90` -> monitor `[600, 390]`) with single-round-trip
+        //    `observe_after_ms: 15, return_snapshot: true`:
+        //    - Must deliver input & receive `OP_INPUT_ACK` (`confirmation == "acked"`) even at 0fps video!
+        //    - Must detect real framebuffer mutation (`screen_changed == "changed"`, `hamming_distance >= 1`)!
+        let click_res = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_pointer_action",
+                    "arguments": {
+                        "snapshot_token": crop_tok,
+                        "x": 200,
+                        "y": 90,
+                        "action": "click",
+                        "observe_after_ms": 15,
+                        "return_snapshot": true
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(click_res["result"]["isError"], false, "click_res: {click_res}");
+        let click_sc = &click_res["result"]["structuredContent"];
+        assert_eq!(click_sc["confirmation"], "acked");
+        assert_eq!(click_sc["mapped_monitor_px"], json!([600, 390]));
+        assert_eq!(click_sc["screen_changed"], "changed");
+        assert!(click_sc["hamming_distance"].as_u64().unwrap() >= 1);
+        assert_eq!(click_res["result"]["content"].as_array().unwrap().len(), 2, "must attach inline PNG");
+        let next_tok = click_sc["next_snapshot_token"].as_str().unwrap().to_owned();
+
+        // 3. Clicking top-left of cropped region (`x: 10, y: 10` -> monitor `[410, 310]`, no UI pixel change)
+        //    must report `screen_changed == "unchanged"`!
+        let noop_click = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_pointer_action",
+                    "arguments": {
+                        "snapshot_token": next_tok,
+                        "x": 10,
+                        "y": 10,
+                        "action": "click",
+                        "observe_after_ms": 10
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(noop_click["result"]["structuredContent"]["screen_changed"], "unchanged");
+
+        // 4. Drag action (`action: "drag"`) interpolates smooth drag packets and releases button at destination
+        let drag_tok = noop_click["result"]["structuredContent"]["next_snapshot_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let drag_res = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_pointer_action",
+                    "arguments": {
+                        "snapshot_token": drag_tok,
+                        "x": 20,
+                        "y": 20,
+                        "to_x": 320,
+                        "to_y": 220,
+                        "duration_ms": 70,
+                        "action": "drag"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(drag_res["result"]["isError"], false);
+        assert_eq!(
+            drag_res["result"]["structuredContent"]["mapped_to_monitor_px"],
+            json!([720, 520])
+        );
+
+        // 5. Semantic `kuku_ui_tree` redacts password fields, filters by `query`, and mints a ready-to-click token!
+        let tree_all = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": { "name": "kuku_ui_tree", "arguments": {} }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(tree_all["result"]["isError"], false, "tree_all: {tree_all}");
+        let all_nodes = tree_all["result"]["structuredContent"]["nodes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(all_nodes.len(), 2);
+        assert_eq!(all_nodes[0]["value"], "[REDACTED]");
+
+        let tree_submit = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": { "name": "kuku_ui_tree", "arguments": { "query": "submit", "clickable_only": true } }
+            }))
+            .await
+            .unwrap();
+        let sc_tree = &tree_submit["result"]["structuredContent"];
+        let tree_tok = sc_tree["snapshot_token"].as_str().unwrap();
+        let hit = &sc_tree["nodes"].as_array().unwrap()[0];
+        assert_eq!(hit["center"], json!([600, 390]));
+
+        let sem_click = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_pointer_action",
+                    "arguments": {
+                        "snapshot_token": tree_tok,
+                        "x": hit["center"][0],
+                        "y": hit["center"][1],
+                        "action": "click"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(sem_click["result"]["isError"], false);
+        assert_eq!(
+            sem_click["result"]["structuredContent"]["mapped_monitor_px"],
+            json!([600, 390])
+        );
+        assert!(
+            backend.recorded_inputs.lock().unwrap().len() >= 6,
+            "must record clicks and drag transitions on host backend"
+        );
 
         cli.disconnect();
         let _ = shutdown_tx.send(true);

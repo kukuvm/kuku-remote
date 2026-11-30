@@ -418,7 +418,9 @@ impl LocalAgentHostBackend {
             allow_screen_capture: self.mcp_allow_screen_capture.load(Ordering::SeqCst) && screen_ok,
             allow_gui_input: self.mcp_allow_gui_input.load(Ordering::SeqCst) && input_ok,
             supports_input_ack: true,
-            supports_a11y_tree: false,
+            supports_a11y_tree: matches!(self.os_platform.as_str(), "macos" | "windows")
+                && input_ok
+                && self.mcp_allow_screen_capture.load(Ordering::SeqCst),
             supports_system_lock: matches!(self.os_platform.as_str(), "macos" | "windows" | "android"),
             supports_unlock_channel: false,
             supports_action_sequence: input_ok,
@@ -1589,6 +1591,25 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         Some(collect_host_system_telemetry(self.pty_mgr.active_count(), screen_locked))
     }
 
+    fn inspect_ui_tree(
+        &self,
+        target_id: &str,
+        max_depth: u8,
+        max_nodes: u16,
+        clickable_only: bool,
+    ) -> Result<(String, u32, u32, Vec<kuku_proto::UiNodeSummary>, bool), String> {
+        if self.is_shield_paused() {
+            return Err("AGENT_SHIELD_PAUSED: remote hosting is paused".into());
+        }
+        if !self.is_desktop_host() {
+            return Err("CAPABILITY_UNSUPPORTED: semantic UI tree is disabled on mobile hosts for anti-spy security".into());
+        }
+        let mon = self
+            .resolve_desktop_monitor(target_id)
+            .ok_or_else(|| "CAPABILITY_UNSUPPORTED: no active desktop monitor available".to_owned())?;
+        desktop_host::inspect_ui_tree(&mon, max_depth, max_nodes, clickable_only)
+    }
+
     fn requires_pin(&self) -> bool {
         LocalAgentHostBackend::requires_pin(self)
     }
@@ -2500,12 +2521,17 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             {
                 let _ = mon;
                 let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
-                let prev = self.desktop_last_capture_ms.load(Ordering::Relaxed);
+                let now_us = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_micros() as u64)
+                    .unwrap_or(now * 1000);
+                let prev_us = self.desktop_last_capture_ms.load(Ordering::Relaxed);
                 let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(15, 144);
-                let min_interval_ms = (1000 / fps as u64).max(5);
+                let min_interval_us = (1_000_000u64 / u64::from(fps)).max(4_500);
                 // Never run blocking DXGI staging copies on the Tokio async worker thread;
-                // signal readiness when interval elapses so `spawn_blocking` runs `latest_rgba_frame`.
-                if cur_seq == 0 || now.saturating_sub(prev) >= min_interval_ms {
+                // signal readiness using matching microsecond units (`prev_us`) so `spawn_blocking`
+                // runs `latest_rgba_frame` cleanly on every due frame!
+                if cur_seq == 0 || now_us.saturating_sub(prev_us) >= min_interval_us {
                     return Some(cur_seq.wrapping_add(1).max(1));
                 }
                 return if cur_seq > 0 { Some(cur_seq) } else { None };

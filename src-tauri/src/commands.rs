@@ -1458,7 +1458,7 @@ pub async fn smart_connect_mesh_node(
     state: State<'_, RemoteAppState>,
 ) -> Result<ConnectedHostView, String> {
     if node.device_id.trim() == state.device_id {
-        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+        return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
     let conn_lock = state.connect_lock_for(&node.device_id);
     let _conn_guard = conn_lock.lock().await;
@@ -2334,6 +2334,25 @@ pub fn request_remote_keyframe(
 ) -> Result<(), String> {
     let client = get_client(&state, &host_id)?;
     client.request_keyframe()
+}
+
+#[tauri::command]
+pub fn send_remote_video_ack(
+    host_id: String,
+    acked_seq: u32,
+    render_delay_ms: u16,
+    rx_kbps: u32,
+    jitter_ms: u16,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let client = get_client(&state, &host_id)?;
+    client.send_video_ack(kuku_proto::VideoFrameAck {
+        acked_seq,
+        flags: 0,
+        render_delay_ms,
+        rx_kbps_div8: (rx_kbps / 8).min(u32::from(u16::MAX)) as u16,
+        jitter_ms,
+    })
 }
 
 #[tauri::command]
@@ -3509,7 +3528,13 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
 
     #[cfg(all(
         feature = "role-agent",
-        any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+        any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        )
     ))]
     let (krp_port, lan_addrs, targets, host_backend): (
         u16,
@@ -3528,7 +3553,13 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
     };
     #[cfg(not(all(
         feature = "role-agent",
-        any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+        any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        )
     )))]
     let (krp_port, lan_addrs, targets, host_backend): (
         u16,
