@@ -1,0 +1,2501 @@
+//! Cross-Platform Native PTY & Persistent Multi-Session Multiplexer (`PtySessionManager`, `docs/11` §5–§6).
+//!
+//! Architectural guarantees:
+//! 1. **Zero Idle Auto-Kill**: Persistent sessions (`persistent = true`, up to `MAX_CONCURRENT_TERMINALS = 32`)
+//!    stay alive across controller disconnects, tab switches, and network drops until the session's root
+//!    process naturally exits, the user explicitly calls `close_terminal`, or the host OS reboots.
+//! 2. **Exited Session Tombstones**: Completed sessions transition to `state = "exited"` (retaining final
+//!    screen snapshot, scrollback, and real `exit_code`, up to `MAX_EXITED_TOMBSTONES = 16`) until closed.
+//! 3. **Dual-Track Zero-Garble Hydration**:
+//!    - Fast `"delta"` replay from the `256 KiB` sliding raw byte ring when `known_offset` is still valid;
+//!    - Full `"vt_snapshot"` ANSI state reconstruction from [`VtScreenBuffer`] (`3,000` scrollback lines +
+//!      Alternate Screen `?1049h` + TrueColor grid) when attaching from a new device or after heavy output.
+//! 4. **256 KiB Credit-Based Backpressure**: Prevents `yes` or `50 MB` log bursts from exhausting RAM or
+//!    blocking out-of-band `OP_TERM_SIGNAL` (`SIGINT`), with zero dropped bytes.
+
+pub mod vt;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use kuku_proto::{
+    DEFAULT_TERM_WINDOW_BYTES, MAX_TERM_DATA_CHUNK, RemoteSystemTelemetry, RemoteTerminalSummary,
+    TermSignalCode,
+};
+use tokio::sync::mpsc;
+
+pub use vt::{VtColor, VtFeedEvents, VtScreenBuffer, VtStyle};
+
+pub const MAX_CONCURRENT_TERMINALS: usize = 32;
+pub const MAX_EXITED_TOMBSTONES: usize = 16;
+pub const RAW_DELTA_RING_CAPACITY: usize = 256 * 1024;
+const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
+const MAX_EXEC_TIMEOUT_MS: u64 = 300_000;
+const DEFAULT_EXEC_MAX_BYTES: usize = 256 * 1024;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone)]
+pub enum PtyOutboundEvent {
+    /// Raw PTY output chunk (`OP_TERM_DATA = 0x20`) destined for a specific attached controller viewer.
+    Output {
+        term_id: String,
+        term_num: u16,
+        stream_offset: u64,
+        data: Vec<u8>,
+    },
+    /// OSC 52 clipboard payload emitted by remote TUI (`claude` / `tmux` / `nvim`).
+    OscClipboard {
+        term_id: String,
+        text: String,
+    },
+    /// Session metadata updated (`osc_title`, `cwd`, `bell_pending`, `foreground_cmd`, or `exited`).
+    MetadataChanged {
+        sessions: Vec<RemoteTerminalSummary>,
+    },
+    /// Root process exited (`KrpRpcMessage::TerminalExited`).
+    Exited {
+        term_id: String,
+        term_num: u16,
+        exit_code: Option<i32>,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct OpenPtyRequest {
+    pub custom_title: Option<String>,
+    pub shell: Option<String>,
+    pub cols: u16,
+    pub rows: u16,
+    pub cwd: Option<String>,
+    pub env: HashMap<String, String>,
+    pub persistent: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct HydratedTerminalSession {
+    pub summary: RemoteTerminalSummary,
+    pub term_num: u16,
+    /// `"delta"` | `"vt_snapshot"`
+    pub hydrate_mode: String,
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ExecCommandOutcome {
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+    pub duration_ms: u64,
+}
+
+struct ViewerAttachment {
+    #[allow(dead_code)]
+    viewer_session_id: String,
+    term_num: u16,
+    consumed_offset: u64,
+    window_bytes: u32,
+    tx: mpsc::UnboundedSender<PtyOutboundEvent>,
+    last_ack_at: Instant,
+}
+
+struct FlowGate {
+    state: Mutex<PtyInnerState>,
+    cv: Condvar,
+}
+
+struct PtyInnerState {
+    term_id: String,
+    custom_title: Option<String>,
+    shell_name: String,
+    pid: u32,
+    created_at_ms: u64,
+    persistent: bool,
+    vt: VtScreenBuffer,
+    raw_ring: VecDeque<u8>,
+    ring_start_offset: u64,
+    current_offset: u64,
+    bell_pending: bool,
+    exited: bool,
+    exit_code: Option<i32>,
+    closed_by_user: bool,
+    cached_fg_cmd: String,
+    cached_cwd: String,
+    viewers: HashMap<String, ViewerAttachment>,
+}
+
+impl PtyInnerState {
+    fn summary(&self) -> RemoteTerminalSummary {
+        let (cols, rows) = self.vt.dimensions();
+        let fg = if self.exited {
+            String::new()
+        } else if !self.cached_fg_cmd.is_empty() {
+            self.cached_fg_cmd.clone()
+        } else {
+            probe_foreground_cmd(self.pid, &self.shell_name)
+        };
+        let state = if self.exited {
+            "exited".to_owned()
+        } else if !fg.is_empty() && !is_same_shell_name(&fg, &self.shell_name) {
+            "running_task".to_owned()
+        } else {
+            "idle_shell".to_owned()
+        };
+        let cwd = if !self.vt.osc_cwd.is_empty() {
+            self.vt.osc_cwd.clone()
+        } else if !self.cached_cwd.is_empty() {
+            self.cached_cwd.clone()
+        } else {
+            probe_process_cwd(self.pid).unwrap_or_default()
+        };
+        RemoteTerminalSummary {
+            term_id: self.term_id.clone(),
+            custom_title: self.custom_title.clone(),
+            osc_title: self.vt.osc_title.clone(),
+            shell: self.shell_name.clone(),
+            foreground_cmd: if fg.is_empty() {
+                self.shell_name.clone()
+            } else {
+                fg
+            },
+            cwd,
+            pid: self.pid,
+            cols,
+            rows,
+            state,
+            exit_code: self.exit_code,
+            current_offset: self.current_offset,
+            bell_pending: self.bell_pending,
+            created_at_ms: self.created_at_ms,
+            attached_viewers: self.viewers.len().min(255) as u8,
+        }
+    }
+
+    fn is_credit_blocked(&self) -> bool {
+        if self.closed_by_user || self.viewers.is_empty() {
+            return false;
+        }
+        // Only block reader when ALL live viewers that have ACKed recently (< 6s) have exhausted
+        // their credit window. Stalled/dead sockets (> 6s without ACK) never freeze the child PTY!
+        let now = Instant::now();
+        let mut active_checked = 0usize;
+        for v in self.viewers.values() {
+            if now.saturating_duration_since(v.last_ack_at) > Duration::from_secs(6) {
+                continue;
+            }
+            active_checked += 1;
+            let inflight = self.current_offset.saturating_sub(v.consumed_offset);
+            if inflight < u64::from(v.window_bytes.max(16 * 1024)) {
+                return false;
+            }
+        }
+        active_checked > 0
+    }
+
+    fn append_output(&mut self, chunk: &[u8]) -> (u64, VtFeedEvents) {
+        let start_offset = self.current_offset;
+        let ev = self.vt.feed(chunk);
+        if ev.bell_triggered && self.viewers.is_empty() {
+            // Highlight background tab with `[● 待确认]` when an unattached AI CLI rings BEL!
+            self.bell_pending = true;
+        } else if ev.bell_triggered {
+            self.bell_pending = true;
+        }
+        if let Some(ref cwd) = ev.osc_cwd {
+            self.cached_cwd = cwd.clone();
+        }
+        if self.raw_ring.len() + chunk.len() > RAW_DELTA_RING_CAPACITY {
+            let overflow = (self.raw_ring.len() + chunk.len()) - RAW_DELTA_RING_CAPACITY;
+            let drop_n = overflow.min(self.raw_ring.len());
+            self.raw_ring.drain(..drop_n);
+            self.ring_start_offset = self.ring_start_offset.saturating_add(drop_n as u64);
+        }
+        if chunk.len() >= RAW_DELTA_RING_CAPACITY {
+            let tail = &chunk[chunk.len() - RAW_DELTA_RING_CAPACITY..];
+            self.raw_ring.clear();
+            self.raw_ring.extend(tail.iter().copied());
+            self.ring_start_offset = start_offset
+                .saturating_add(chunk.len() as u64)
+                .saturating_sub(RAW_DELTA_RING_CAPACITY as u64);
+        } else {
+            self.raw_ring.extend(chunk.iter().copied());
+        }
+        self.current_offset = self.current_offset.saturating_add(chunk.len() as u64);
+        (start_offset, ev)
+    }
+}
+
+fn is_same_shell_name(fg: &str, shell: &str) -> bool {
+    let clean_fg = fg.trim().trim_start_matches('-').to_ascii_lowercase();
+    let clean_sh = shell.trim().trim_start_matches('-').to_ascii_lowercase();
+    clean_fg == clean_sh
+        || clean_fg.ends_with(&format!("/{clean_sh}"))
+        || clean_fg.ends_with(&format!("\\{clean_sh}.exe"))
+        || clean_fg == format!("{clean_sh}.exe")
+}
+
+trait NativePtyControl: Send + Sync {
+    fn write_input(&self, data: &[u8]) -> Result<(), String>;
+    fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> Result<(), String>;
+    fn send_signal(&self, sig: TermSignalCode) -> Result<(), String>;
+    fn terminate(&self, force_kill: bool);
+}
+
+struct ManagedPtyEntry {
+    gate: Arc<FlowGate>,
+    ctl: Option<Arc<dyn NativePtyControl>>,
+}
+
+/// Host-wide persistent multi-session PTY multiplexer (`docs/11` §6.5).
+pub struct PtySessionManager {
+    sessions: Arc<Mutex<HashMap<String, ManagedPtyEntry>>>,
+    global_listeners: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<PtyOutboundEvent>>>>,
+}
+
+impl Default for PtySessionManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PtySessionManager {
+    pub fn new() -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            global_listeners: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn active_count(&self) -> u32 {
+        let Ok(map) = self.sessions.lock() else {
+            return 0;
+        };
+        map.values()
+            .filter(|e| e.gate.state.lock().map(|s| !s.exited).unwrap_or(false))
+            .count() as u32
+    }
+
+    /// Registers a controller connection's event channel to receive live `MetadataChanged` snapshots.
+    pub fn register_connection_listener(
+        &self,
+        viewer_session_id: &str,
+        tx: mpsc::UnboundedSender<PtyOutboundEvent>,
+    ) {
+        if let Ok(mut g) = self.global_listeners.lock() {
+            g.insert(viewer_session_id.to_owned(), tx);
+        }
+    }
+
+    /// Detaches all terminal subscriptions held by `viewer_session_id` when a KRP connection drops.
+    /// Persistent sessions keep running uninterrupted; non-persistent (`persistent == false`) sessions close.
+    pub fn on_connection_disconnected(&self, viewer_session_id: &str) {
+        if let Ok(mut g) = self.global_listeners.lock() {
+            g.remove(viewer_session_id);
+        }
+        let mut non_persistent_to_close = Vec::new();
+        if let Ok(map) = self.sessions.lock() {
+            for (tid, entry) in map.iter() {
+                let mut should_close = false;
+                if let Ok(mut st) = entry.gate.state.lock() {
+                    if st.viewers.remove(viewer_session_id).is_some() {
+                        entry.gate.cv.notify_all();
+                        if !st.persistent && st.viewers.is_empty() {
+                            should_close = true;
+                        }
+                    }
+                }
+                if should_close {
+                    non_persistent_to_close.push(tid.clone());
+                }
+            }
+        }
+        for tid in non_persistent_to_close {
+            let _ = self.close_terminal(&tid, true);
+        }
+        self.broadcast_metadata();
+    }
+
+    pub fn list_terminals(&self) -> Vec<RemoteTerminalSummary> {
+        let Ok(map) = self.sessions.lock() else {
+            return Vec::new();
+        };
+        let mut list: Vec<RemoteTerminalSummary> = map
+            .values()
+            .filter_map(|e| e.gate.state.lock().ok().map(|s| s.summary()))
+            .collect();
+        list.sort_by_key(|s| s.created_at_ms);
+        list
+    }
+
+    /// Opens a brand-new PTY session, attaches `(viewer_session_id, term_num)`, and returns initial hydration.
+    pub fn open_terminal(
+        &self,
+        viewer_session_id: &str,
+        term_num: u16,
+        req: OpenPtyRequest,
+        viewer_tx: mpsc::UnboundedSender<PtyOutboundEvent>,
+    ) -> Result<HydratedTerminalSession, String> {
+        self.prune_excess_tombstones();
+        {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "pty lock poisoned".to_owned())?;
+            let running_cnt = map
+                .values()
+                .filter(|e| e.gate.state.lock().map(|s| !s.exited).unwrap_or(false))
+                .count();
+            if running_cnt >= MAX_CONCURRENT_TERMINALS {
+                return Err(format!(
+                    "SESSION_TERMINAL_LIMIT: reached maximum {MAX_CONCURRENT_TERMINALS} concurrent PTY sessions"
+                ));
+            }
+        }
+
+        let cols = req.cols.clamp(20, 400);
+        let rows = req.rows.clamp(6, 200);
+        let term_id = format!("term-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let created_at_ms = now_ms();
+
+        let (shell_name, pid, ctl, reader_handle) = spawn_native_pty(
+            cols,
+            rows,
+            req.shell.as_deref(),
+            req.cwd.as_deref(),
+            &req.env,
+        )?;
+
+        let mut viewers = HashMap::new();
+        viewers.insert(
+            viewer_session_id.to_owned(),
+            ViewerAttachment {
+                viewer_session_id: viewer_session_id.to_owned(),
+                term_num,
+                consumed_offset: 0,
+                window_bytes: DEFAULT_TERM_WINDOW_BYTES,
+                tx: viewer_tx,
+                last_ack_at: Instant::now(),
+            },
+        );
+
+        let gate = Arc::new(FlowGate {
+            state: Mutex::new(PtyInnerState {
+                term_id: term_id.clone(),
+                custom_title: req
+                    .custom_title
+                    .map(|t| t.trim().to_owned())
+                    .filter(|t| !t.is_empty()),
+                shell_name: shell_name.clone(),
+                pid,
+                created_at_ms,
+                persistent: req.persistent,
+                vt: VtScreenBuffer::new(cols, rows),
+                raw_ring: VecDeque::with_capacity(16 * 1024),
+                ring_start_offset: 0,
+                current_offset: 0,
+                bell_pending: false,
+                exited: false,
+                exit_code: None,
+                closed_by_user: false,
+                cached_fg_cmd: String::new(),
+                cached_cwd: req.cwd.unwrap_or_default(),
+                viewers,
+            }),
+            cv: Condvar::new(),
+        });
+
+        let summary = gate
+            .state
+            .lock()
+            .map_err(|_| "pty state lock failed".to_owned())?
+            .summary();
+
+        if let Ok(mut map) = self.sessions.lock() {
+            map.insert(
+                term_id.clone(),
+                ManagedPtyEntry {
+                    gate: Arc::clone(&gate),
+                    ctl: Some(ctl),
+                },
+            );
+        }
+
+        spawn_pty_reader_loop(
+            term_id,
+            gate,
+            reader_handle,
+            Arc::clone(&self.sessions),
+            Arc::clone(&self.global_listeners),
+        );
+        self.broadcast_metadata();
+
+        Ok(HydratedTerminalSession {
+            summary,
+            term_num,
+            hydrate_mode: "delta".to_owned(),
+            payload: Vec::new(),
+        })
+    }
+
+    /// Re-attaches `(viewer_session_id, term_num)` to an existing persistent session (`delta` or `vt_snapshot`).
+    pub fn attach_terminal(
+        &self,
+        viewer_session_id: &str,
+        term_id: &str,
+        term_num: u16,
+        cols: u16,
+        rows: u16,
+        known_offset: Option<u64>,
+        viewer_tx: mpsc::UnboundedSender<PtyOutboundEvent>,
+    ) -> Result<HydratedTerminalSession, String> {
+        let (gate, ctl_opt) = {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "pty lock poisoned".to_owned())?;
+            let entry = map
+                .get(term_id)
+                .ok_or_else(|| format!("terminal session '{term_id}' not found"))?;
+            (Arc::clone(&entry.gate), entry.ctl.clone())
+        };
+
+        let new_c = cols.clamp(20, 400);
+        let new_r = rows.clamp(6, 200);
+        let mut need_pty_resize = false;
+
+        let hydrated = {
+            let mut st = gate
+                .state
+                .lock()
+                .map_err(|_| "pty state lock poisoned".to_owned())?;
+            st.bell_pending = false;
+            let cur_off = st.current_offset;
+            let (old_c, old_r) = st.vt.dimensions();
+            if !st.exited && (old_c != new_c || old_r != new_r) {
+                st.vt.resize(new_c, new_r);
+                need_pty_resize = true;
+            }
+
+            let (hydrate_mode, payload) = match known_offset {
+                Some(off) if off <= cur_off && off >= st.ring_start_offset && !need_pty_resize => {
+                    let skip = (off - st.ring_start_offset) as usize;
+                    let delta: Vec<u8> = st.raw_ring.iter().skip(skip).copied().collect();
+                    ("delta".to_owned(), delta)
+                }
+                _ => ("vt_snapshot".to_owned(), st.vt.serialize_ansi_snapshot()),
+            };
+
+            st.viewers.insert(
+                viewer_session_id.to_owned(),
+                ViewerAttachment {
+                    viewer_session_id: viewer_session_id.to_owned(),
+                    term_num,
+                    consumed_offset: cur_off,
+                    window_bytes: DEFAULT_TERM_WINDOW_BYTES,
+                    tx: viewer_tx,
+                    last_ack_at: Instant::now(),
+                },
+            );
+            gate.cv.notify_all();
+            HydratedTerminalSession {
+                summary: st.summary(),
+                term_num,
+                hydrate_mode,
+                payload,
+            }
+        };
+
+        if need_pty_resize {
+            if let Some(ctl) = ctl_opt {
+                let _ = ctl.resize(new_c, new_r, 0, 0);
+            }
+        }
+        self.broadcast_metadata();
+        Ok(hydrated)
+    }
+
+    /// Detaches `viewer_session_id` from `term_id` without interrupting the running process.
+    pub fn detach_terminal(&self, viewer_session_id: &str, term_id: &str) -> Result<(), String> {
+        if let Ok(map) = self.sessions.lock() {
+            if let Some(entry) = map.get(term_id) {
+                if let Ok(mut st) = entry.gate.state.lock() {
+                    st.viewers.remove(viewer_session_id);
+                    entry.gate.cv.notify_all();
+                }
+            }
+        }
+        self.broadcast_metadata();
+        Ok(())
+    }
+
+    pub fn rename_terminal(
+        &self,
+        term_id: &str,
+        custom_title: Option<String>,
+    ) -> Result<Vec<RemoteTerminalSummary>, String> {
+        {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "pty lock poisoned".to_owned())?;
+            let entry = map
+                .get(term_id)
+                .ok_or_else(|| format!("terminal session '{term_id}' not found"))?;
+            if let Ok(mut st) = entry.gate.state.lock() {
+                st.custom_title = custom_title
+                    .map(|t| t.trim().chars().take(64).collect::<String>())
+                    .filter(|t| !t.is_empty());
+            }
+        }
+        self.broadcast_metadata();
+        Ok(self.list_terminals())
+    }
+
+    /// Explicitly terminates a PTY session's process tree and removes it from the pool.
+    pub fn close_terminal(&self, term_id: &str, force_kill: bool) -> Result<(), String> {
+        let removed = self
+            .sessions
+            .lock()
+            .map_err(|_| "pty lock poisoned".to_owned())?
+            .remove(term_id);
+        if let Some(entry) = removed {
+            if let Ok(mut st) = entry.gate.state.lock() {
+                st.closed_by_user = true;
+                st.viewers.clear();
+            }
+            entry.gate.cv.notify_all();
+            if let Some(ctl) = entry.ctl {
+                ctl.terminate(force_kill);
+            }
+        }
+        self.broadcast_metadata();
+        Ok(())
+    }
+
+    /// Terminates every active or tombstone PTY session (invoked on host emergency kill switch).
+    pub fn close_all_terminals(&self, force_kill: bool) {
+        let drained: Vec<ManagedPtyEntry> = self
+            .sessions
+            .lock()
+            .map(|mut map| map.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for entry in drained {
+            if let Ok(mut st) = entry.gate.state.lock() {
+                st.closed_by_user = true;
+                st.viewers.clear();
+            }
+            entry.gate.cv.notify_all();
+            if let Some(ctl) = entry.ctl {
+                ctl.terminate(force_kill);
+            }
+        }
+        self.broadcast_metadata();
+    }
+
+    /// Writes upstream stdin bytes from `OP_TERM_DATA` (`0x20`) into the session mapped to `(viewer, term_num)`.
+    pub fn write_by_term_num(
+        &self,
+        viewer_session_id: &str,
+        term_num: u16,
+        data: &[u8],
+    ) -> Result<(), String> {
+        let ctl = self.find_control_by_term_num(viewer_session_id, term_num, true)?;
+        ctl.write_input(data)
+    }
+
+    /// Writes input directly by `term_id` (used by local MCP `kuku_terminal_write` or server-side tools).
+    pub fn write_by_term_id(&self, term_id: &str, data: &[u8]) -> Result<(), String> {
+        let ctl = {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "pty lock poisoned".to_owned())?;
+            let entry = map
+                .get(term_id)
+                .ok_or_else(|| format!("terminal '{term_id}' not found"))?;
+            if let Ok(mut st) = entry.gate.state.lock() {
+                if st.exited {
+                    return Err("terminal process has already exited".to_owned());
+                }
+                st.bell_pending = false;
+            }
+            entry
+                .ctl
+                .clone()
+                .ok_or_else(|| "terminal has already exited".to_owned())?
+        };
+        ctl.write_input(data)
+    }
+
+    /// Reads either incremental raw UTF-8 output since `since_offset` or a clean plain-text VT screen snapshot.
+    pub fn read_by_term_id(
+        &self,
+        term_id: &str,
+        screen_snapshot: bool,
+        since_offset: Option<u64>,
+    ) -> Result<(RemoteTerminalSummary, String, u64), String> {
+        let gate = {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "pty lock poisoned".to_owned())?;
+            let entry = map
+                .get(term_id)
+                .ok_or_else(|| format!("terminal '{term_id}' not found"))?;
+            Arc::clone(&entry.gate)
+        };
+        let mut st = gate
+            .state
+            .lock()
+            .map_err(|_| "pty state lock poisoned".to_owned())?;
+        st.bell_pending = false;
+        let cur = st.current_offset;
+        let text = if screen_snapshot {
+            st.vt.render_plain_text(40)
+        } else {
+            let start = since_offset.unwrap_or(st.ring_start_offset).max(st.ring_start_offset);
+            if start >= cur {
+                String::new()
+            } else {
+                let skip = (start - st.ring_start_offset) as usize;
+                let raw: Vec<u8> = st.raw_ring.iter().skip(skip).copied().collect();
+                strip_ansi_for_incremental(&raw)
+            }
+        };
+        Ok((st.summary(), text, cur))
+    }
+
+    pub fn resize_by_term_num(
+        &self,
+        viewer_session_id: &str,
+        term_num: u16,
+        cols: u16,
+        rows: u16,
+        px_w: u16,
+        px_h: u16,
+    ) -> Result<(), String> {
+        let new_c = cols.clamp(10, 500);
+        let new_r = rows.clamp(4, 240);
+        let mut target_ctl = None;
+        if let Ok(map) = self.sessions.lock() {
+            for entry in map.values() {
+                if let Ok(mut st) = entry.gate.state.lock() {
+                    if st
+                        .viewers
+                        .get(viewer_session_id)
+                        .is_some_and(|v| v.term_num == term_num)
+                    {
+                        if !st.exited {
+                            st.vt.resize(new_c, new_r);
+                            target_ctl = entry.ctl.clone();
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(ctl) = target_ctl {
+            ctl.resize(new_c, new_r, px_w, px_h)?;
+        }
+        Ok(())
+    }
+
+    /// Updates credit window for `(viewer_session_id, term_num)` (`OP_TERM_ACK = 0x22`) and wakes paused PTY reader.
+    pub fn ack_by_term_num(
+        &self,
+        viewer_session_id: &str,
+        term_num: u16,
+        consumed_offset: u64,
+        window_bytes: u32,
+    ) {
+        if let Ok(map) = self.sessions.lock() {
+            for entry in map.values() {
+                if let Ok(mut st) = entry.gate.state.lock() {
+                    if let Some(v) = st.viewers.get_mut(viewer_session_id) {
+                        if v.term_num == term_num {
+                            v.consumed_offset = v.consumed_offset.max(consumed_offset);
+                            if window_bytes >= 16 * 1024 {
+                                v.window_bytes = window_bytes;
+                            }
+                            v.last_ack_at = Instant::now();
+                            entry.gate.cv.notify_all();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Delivers an out-of-band priority signal (`OP_TERM_SIGNAL = 0x23`) even when the output window is full!
+    pub fn signal_by_term_num(
+        &self,
+        viewer_session_id: &str,
+        term_num: u16,
+        sig: TermSignalCode,
+    ) -> Result<(), String> {
+        let ctl = self.find_control_by_term_num(viewer_session_id, term_num, false)?;
+        ctl.send_signal(sig)
+    }
+
+    pub fn signal_by_term_id(&self, term_id: &str, sig: TermSignalCode) -> Result<(), String> {
+        let ctl = {
+            let map = self
+                .sessions
+                .lock()
+                .map_err(|_| "pty lock poisoned".to_owned())?;
+            let entry = map
+                .get(term_id)
+                .ok_or_else(|| format!("terminal '{term_id}' not found"))?;
+            entry
+                .ctl
+                .clone()
+                .ok_or_else(|| "terminal has already exited".to_owned())?
+        };
+        ctl.send_signal(sig)
+    }
+
+    fn find_control_by_term_num(
+        &self,
+        viewer_session_id: &str,
+        term_num: u16,
+        clear_bell: bool,
+    ) -> Result<Arc<dyn NativePtyControl>, String> {
+        let map = self
+            .sessions
+            .lock()
+            .map_err(|_| "pty lock poisoned".to_owned())?;
+        for entry in map.values() {
+            if let Ok(mut st) = entry.gate.state.lock() {
+                if st
+                    .viewers
+                    .get(viewer_session_id)
+                    .is_some_and(|v| v.term_num == term_num)
+                {
+                    if clear_bell {
+                        st.bell_pending = false;
+                    }
+                    return entry
+                        .ctl
+                        .clone()
+                        .ok_or_else(|| "terminal session has exited".to_owned());
+                }
+            }
+        }
+        Err(format!("no attached terminal for term_num {term_num}"))
+    }
+
+    fn prune_excess_tombstones(&self) {
+        let Ok(mut map) = self.sessions.lock() else {
+            return;
+        };
+        let mut exited_list: Vec<(String, u64)> = map
+            .iter()
+            .filter_map(|(k, e)| {
+                e.gate
+                    .state
+                    .lock()
+                    .ok()
+                    .filter(|s| s.exited)
+                    .map(|s| (k.clone(), s.created_at_ms))
+            })
+            .collect();
+        if exited_list.len() >= MAX_EXITED_TOMBSTONES {
+            exited_list.sort_by_key(|(_, ts)| *ts);
+            let remove_n = exited_list.len() + 1 - MAX_EXITED_TOMBSTONES;
+            for (k, _) in exited_list.into_iter().take(remove_n) {
+                map.remove(&k);
+            }
+        }
+    }
+
+    fn broadcast_metadata(&self) {
+        let snapshot = self.list_terminals();
+        let Ok(mut listeners) = self.global_listeners.lock() else {
+            return;
+        };
+        listeners.retain(|_, tx| {
+            tx.send(PtyOutboundEvent::MetadataChanged {
+                sessions: snapshot.clone(),
+            })
+            .is_ok()
+        });
+    }
+}
+
+/// Strips CSI/OSC escape codes from raw incremental bytes while preserving UTF-8 & newlines.
+pub fn strip_ansi_for_incremental(raw: &[u8]) -> String {
+    let lossy = String::from_utf8_lossy(raw);
+    let mut out = String::with_capacity(lossy.len());
+    let mut chars = lossy.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    let _ = chars.next();
+                    for nc in chars.by_ref() {
+                        if ('@'..='~').contains(&nc) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    let _ = chars.next();
+                    while let Some(nc) = chars.next() {
+                        if nc == '\x07' {
+                            break;
+                        }
+                        if nc == '\x1b' && chars.peek() == Some(&'\\') {
+                            let _ = chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    let _ = chars.next();
+                }
+                None => {}
+            }
+        } else if c == '\r' {
+            // Normalize CRLF -> LF
+            if chars.peek() != Some(&'\n') {
+                out.push('\n');
+            }
+        } else if !c.is_control() || c == '\n' || c == '\t' {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Executes a stateless login-shell command (`ExecCommand` / `kuku_exec_command`, `docs/11` §6.1.4).
+pub async fn exec_login_shell_command(
+    command: &str,
+    shell_hint: Option<&str>,
+    cwd: Option<&str>,
+    extra_env: &HashMap<String, String>,
+    timeout_ms: Option<u64>,
+    max_output_bytes: Option<u32>,
+) -> Result<ExecCommandOutcome, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (command, shell_hint, cwd, extra_env, timeout_ms, max_output_bytes);
+        return Err("PLATFORM_CAP_UNSUPPORTED: host shell execution unavailable on mobile OS".into());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tokio::io::AsyncReadExt;
+
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return Err("command must not be empty".to_owned());
+        }
+        let dur = Duration::from_millis(
+            timeout_ms
+                .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS)
+                .clamp(200, MAX_EXEC_TIMEOUT_MS),
+        );
+        let cap = (max_output_bytes
+            .map(|v| v as usize)
+            .unwrap_or(DEFAULT_EXEC_MAX_BYTES))
+        .clamp(4096, 2 * 1024 * 1024);
+
+        let mut cmd = build_stateless_login_command(trimmed, shell_hint, cwd, extra_env)?;
+        cmd.stdin(std::process::Stdio::null());
+        cmd.stdout(std::process::Stdio::piped());
+        cmd.stderr(std::process::Stdio::piped());
+
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                let _ = libc::setsid();
+                Ok(())
+            });
+        }
+
+        let t0 = Instant::now();
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to spawn command: {e}"))?;
+        let child_pid = child.id();
+
+        let mut out_pipe = child.stdout.take();
+        let mut err_pipe = child.stderr.take();
+
+        let read_capped = |mut pipe_opt: Option<tokio::process::ChildStdout>, limit: usize| async move {
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            if let Some(ref mut p) = pipe_opt {
+                let mut tmp = [0u8; 8192];
+                while let Ok(n) = p.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < limit {
+                        let rem = limit - buf.len();
+                        let take = rem.min(n);
+                        buf.extend_from_slice(&tmp[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+            (String::from_utf8_lossy(&buf).into_owned(), truncated)
+        };
+        let read_capped_err = |mut pipe_opt: Option<tokio::process::ChildStderr>, limit: usize| async move {
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            if let Some(ref mut p) = pipe_opt {
+                let mut tmp = [0u8; 8192];
+                while let Ok(n) = p.read(&mut tmp).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < limit {
+                        let rem = limit - buf.len();
+                        let take = rem.min(n);
+                        buf.extend_from_slice(&tmp[..take]);
+                        if take < n {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+            (String::from_utf8_lossy(&buf).into_owned(), truncated)
+        };
+
+        let stdout_fut = tokio::spawn(read_capped(out_pipe.take(), cap));
+        let stderr_fut = tokio::spawn(read_capped_err(err_pipe.take(), cap));
+
+        let wait_res = tokio::time::timeout(dur, child.wait()).await;
+        let (exit_code, timed_out) = match wait_res {
+            Ok(Ok(status)) => (status.code(), false),
+            Ok(Err(e)) => return Err(format!("wait error: {e}")),
+            Err(_) => {
+                #[cfg(unix)]
+                if let Some(pid) = child_pid {
+                    unsafe {
+                        let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                }
+                let _ = child.kill().await;
+                (None, true)
+            }
+        };
+
+        let (stdout, out_trunc) = tokio::time::timeout(Duration::from_millis(500), stdout_fut)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+        let (stderr, err_trunc) = tokio::time::timeout(Duration::from_millis(500), stderr_fut)
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_default();
+
+        Ok(ExecCommandOutcome {
+            exit_code,
+            timed_out,
+            stdout,
+            stderr,
+            truncated: out_trunc || err_trunc,
+            duration_ms: t0.elapsed().as_millis() as u64,
+        })
+    }
+}
+
+/// Samples lightweight OS resource metrics (`CPU`, `RAM`, `Disk`, `Uptime`) for server cards & MCP `kuku_system_state`.
+pub fn collect_host_system_telemetry(active_terminals: u32, screen_locked: bool) -> RemoteSystemTelemetry {
+    let os_name = detect_os_pretty_name();
+    let arch = std::env::consts::ARCH.to_owned();
+    let hostname = detect_hostname();
+    let cpu_cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    let (uptime_secs, cpu_usage_pct, mem_total_bytes, mem_used_bytes) = sample_os_mem_and_load(cpu_cores);
+    let (disk_total_bytes, disk_free_bytes) = sample_root_disk_space();
+
+    RemoteSystemTelemetry {
+        os_name,
+        arch,
+        hostname,
+        uptime_secs,
+        cpu_cores,
+        cpu_usage_pct,
+        mem_total_bytes,
+        mem_used_bytes,
+        disk_total_bytes,
+        disk_free_bytes,
+        active_terminals,
+        screen_locked,
+    }
+}
+
+fn detect_hostname() -> String {
+    #[cfg(unix)]
+    {
+        let mut buf = [0u8; 256];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+                let t = s.trim();
+                if !t.is_empty() {
+                    return t.to_owned();
+                }
+            }
+        }
+    }
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .unwrap_or_else(|_| "kuku-host".to_owned())
+}
+
+fn detect_os_pretty_name() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/etc/os-release") {
+            for line in raw.lines() {
+                if let Some(val) = line.strip_prefix("PRETTY_NAME=") {
+                    let clean = val.trim().trim_matches('"');
+                    if !clean.is_empty() {
+                        return clean.to_owned();
+                    }
+                }
+            }
+        }
+        return "Linux".to_owned();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return "macOS".to_owned();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        return "Windows".to_owned();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        std::env::consts::OS.to_owned()
+    }
+}
+
+fn sample_os_mem_and_load(cpu_cores: u32) -> (u64, f32, u64, u64) {
+    #[cfg(target_os = "linux")]
+    {
+        let uptime = std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+            .map(|v| v as u64)
+            .unwrap_or(0);
+        let load1 = std::fs::read_to_string("/proc/loadavg")
+            .ok()
+            .and_then(|s| s.split_whitespace().next()?.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let cpu_pct = ((load1 / (cpu_cores.max(1) as f32)) * 100.0).clamp(0.0, 100.0);
+
+        let mut mem_total_kb = 0u64;
+        let mut mem_avail_kb = 0u64;
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    mem_total_kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                    mem_avail_kb = rest
+                        .split_whitespace()
+                        .next()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                }
+            }
+        }
+        let total = mem_total_kb * 1024;
+        let used = total.saturating_sub(mem_avail_kb * 1024);
+        return (uptime, cpu_pct, total, used);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut load = [0f64; 3];
+        let n = unsafe { libc::getloadavg(load.as_mut_ptr(), 3) };
+        let cpu_pct = if n > 0 {
+            (((load[0] as f32) / (cpu_cores.max(1) as f32)) * 100.0).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let mut memsize: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let name = b"hw.memsize\0";
+        unsafe {
+            let _ = libc::sysctlbyname(
+                name.as_ptr() as *const libc::c_char,
+                &mut memsize as *mut u64 as *mut libc::c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        let mut boottime = libc::timeval {
+            tv_sec: 0,
+            tv_usec: 0,
+        };
+        let mut bt_len = std::mem::size_of::<libc::timeval>();
+        let bt_name = b"kern.boottime\0";
+        let uptime = unsafe {
+            if libc::sysctlbyname(
+                bt_name.as_ptr() as *const libc::c_char,
+                &mut boottime as *mut libc::timeval as *mut libc::c_void,
+                &mut bt_len,
+                std::ptr::null_mut(),
+                0,
+            ) == 0
+                && boottime.tv_sec > 0
+            {
+                (now_ms() / 1000).saturating_sub(boottime.tv_sec as u64)
+            } else {
+                0
+            }
+        };
+        return (uptime, cpu_pct, memsize, memsize / 2);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = cpu_cores;
+        (0, 0.0, 0, 0)
+    }
+}
+
+fn sample_root_disk_space() -> (u64, u64) {
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    {
+        unsafe {
+            let mut st: libc::statvfs = std::mem::zeroed();
+            if libc::statvfs(b"/\0".as_ptr() as *const libc::c_char, &mut st) == 0 {
+                let frsize = if st.f_frsize > 0 {
+                    st.f_frsize as u64
+                } else {
+                    st.f_bsize as u64
+                };
+                let total = (st.f_blocks as u64).saturating_mul(frsize);
+                let free = (st.f_bavail as u64).saturating_mul(frsize);
+                return (total, free);
+            }
+        }
+    }
+    (0, 0)
+}
+
+// ============================================================================
+// Platform-Specific Native PTY Implementation (Unix `openpty` vs Win32 `ConPTY`)
+// ============================================================================
+
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+mod platform_pty {
+    use super::*;
+    use std::ffi::CString;
+    use std::fs::File;
+    use std::io::{Read, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{FromRawFd, RawFd};
+    use std::os::unix::process::CommandExt;
+
+    static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
+
+    pub struct UnixPtyReader {
+        master_read: File,
+        child: std::process::Child,
+    }
+
+    struct UnixPtyControl {
+        master_fd: RawFd,
+        writer: Mutex<File>,
+        child_pid: u32,
+    }
+
+    impl Drop for UnixPtyControl {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = libc::close(self.master_fd);
+            }
+        }
+    }
+
+    impl NativePtyControl for UnixPtyControl {
+        fn write_input(&self, data: &[u8]) -> Result<(), String> {
+            let mut w = self
+                .writer
+                .lock()
+                .map_err(|_| "pty writer lock poisoned".to_owned())?;
+            w.write_all(data)
+                .and_then(|_| w.flush())
+                .map_err(|e| format!("pty write error: {e}"))
+        }
+
+        fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> Result<(), String> {
+            let ws = libc::winsize {
+                ws_row: rows,
+                ws_col: cols,
+                ws_xpixel: px_w,
+                ws_ypixel: px_h,
+            };
+            let rc = unsafe { libc::ioctl(self.master_fd, libc::TIOCSWINSZ, &ws) };
+            if rc < 0 {
+                return Err(format!(
+                    "TIOCSWINSZ failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(())
+        }
+
+        fn send_signal(&self, sig: TermSignalCode) -> Result<(), String> {
+            let signo = match sig {
+                TermSignalCode::SigInt => libc::SIGINT,
+                TermSignalCode::SigTerm => libc::SIGTERM,
+                TermSignalCode::SigKill => libc::SIGKILL,
+                TermSignalCode::SigTstp => libc::SIGTSTP,
+                TermSignalCode::SigHup => libc::SIGHUP,
+            };
+            unsafe {
+                let pgrp = libc::tcgetpgrp(self.master_fd);
+                if pgrp > 0 {
+                    let _ = libc::kill(-pgrp, signo);
+                    return Ok(());
+                }
+                if self.child_pid > 0 {
+                    let _ = libc::kill(-(self.child_pid as i32), signo);
+                }
+            }
+            Ok(())
+        }
+
+        fn terminate(&self, force_kill: bool) {
+            let sig = if force_kill {
+                libc::SIGKILL
+            } else {
+                libc::SIGHUP
+            };
+            unsafe {
+                let pgrp = libc::tcgetpgrp(self.master_fd);
+                if pgrp > 0 {
+                    let _ = libc::kill(-pgrp, sig);
+                }
+                if self.child_pid > 0 {
+                    let _ = libc::kill(-(self.child_pid as i32), sig);
+                    let _ = libc::kill(self.child_pid as i32, libc::SIGKILL);
+                }
+            }
+        }
+    }
+
+    fn resolve_user_home_and_shell(shell_hint: Option<&str>) -> (PathBuf, PathBuf, String) {
+        let mut pw_home: Option<PathBuf> = None;
+        let mut pw_shell: Option<PathBuf> = None;
+        let mut pw_user = std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .unwrap_or_default();
+
+        unsafe {
+            let uid = libc::geteuid();
+            let pwd = libc::getpwuid(uid);
+            if !pwd.is_null() {
+                if !(*pwd).pw_dir.is_null() {
+                    let s = std::ffi::CStr::from_ptr((*pwd).pw_dir).to_string_lossy();
+                    if !s.is_empty() {
+                        pw_home = Some(PathBuf::from(s.into_owned()));
+                    }
+                }
+                if !(*pwd).pw_shell.is_null() {
+                    let s = std::ffi::CStr::from_ptr((*pwd).pw_shell).to_string_lossy();
+                    if !s.is_empty() {
+                        pw_shell = Some(PathBuf::from(s.into_owned()));
+                    }
+                }
+                if pw_user.is_empty() && !(*pwd).pw_name.is_null() {
+                    pw_user = std::ffi::CStr::from_ptr((*pwd).pw_name)
+                        .to_string_lossy()
+                        .into_owned();
+                }
+            }
+        }
+
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or(pw_home)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+
+        let resolve_candidate = |raw: &str| -> Option<PathBuf> {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if trimmed.contains('/') {
+                let p = PathBuf::from(trimmed);
+                if p.is_file() {
+                    return Some(p);
+                }
+            } else {
+                for dir in ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
+                    let p = Path::new(dir).join(trimmed);
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+            None
+        };
+
+        let shell = shell_hint
+            .and_then(resolve_candidate)
+            .or_else(|| std::env::var("SHELL").ok().and_then(|s| resolve_candidate(&s)))
+            .or_else(|| pw_shell.filter(|p| p.is_file()))
+            .or_else(|| {
+                if cfg!(target_os = "macos") {
+                    resolve_candidate("/bin/zsh")
+                } else {
+                    resolve_candidate("/bin/bash")
+                }
+            })
+            .or_else(|| resolve_candidate("/bin/sh"))
+            .unwrap_or_else(|| PathBuf::from("/bin/sh"));
+
+        if pw_user.is_empty() {
+            pw_user = "user".to_owned();
+        }
+        (home, shell, pw_user)
+    }
+
+    /// Hydrates `$PATH` so GUI LaunchAgents / systemd daemons find `claude`, `codex`, `gemini`, `node`, `cargo`, Homebrew, etc.
+    pub fn build_hydrated_path(home: &Path) -> String {
+        let mut entries: Vec<PathBuf> = Vec::new();
+        let candidates = [
+            home.join(".local/bin"),
+            home.join(".cargo/bin"),
+            home.join(".bun/bin"),
+            home.join(".npm-global/bin"),
+            home.join(".volta/bin"),
+            home.join(".fnm/current/bin"),
+            home.join("Library/pnpm"),
+            home.join(".local/share/pnpm"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/opt/homebrew/sbin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/local/sbin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/sbin"),
+        ];
+        for c in candidates {
+            if c.is_dir() && !entries.contains(&c) {
+                entries.push(c);
+            }
+        }
+        // Also scan latest nvm node version if `~/.nvm/versions/node` exists
+        let nvm_versions = home.join(".nvm/versions/node");
+        if let Ok(rd) = std::fs::read_dir(&nvm_versions) {
+            let mut vers: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok().map(|d| d.path()))
+                .filter(|p| p.join("bin").is_dir())
+                .collect();
+            vers.sort();
+            if let Some(latest) = vers.pop() {
+                entries.insert(0, latest.join("bin"));
+            }
+        }
+        if let Ok(existing) = std::env::var("PATH") {
+            for seg in existing.split(':').filter(|s| !s.is_empty()) {
+                let p = PathBuf::from(seg);
+                if !entries.contains(&p) {
+                    entries.push(p);
+                }
+            }
+        }
+        entries
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
+    pub fn ensure_utf8_locale() -> String {
+        if let Ok(lang) = std::env::var("LANG") {
+            let up = lang.to_ascii_uppercase();
+            if up.contains("UTF-8") || up.contains("UTF8") {
+                return lang;
+            }
+        }
+        if cfg!(target_os = "macos") {
+            "en_US.UTF-8".to_owned()
+        } else {
+            "C.UTF-8".to_owned()
+        }
+    }
+
+    pub fn spawn_native_pty(
+        cols: u16,
+        rows: u16,
+        shell_hint: Option<&str>,
+        cwd_hint: Option<&str>,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<(String, u32, Arc<dyn NativePtyControl>, UnixPtyReader), String> {
+        let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        if master_fd < 0 {
+            return Err(format!(
+                "posix_openpt failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        unsafe {
+            let _ = libc::fcntl(master_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            if libc::grantpt(master_fd) != 0 || libc::unlockpt(master_fd) != 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = libc::close(master_fd);
+                return Err(format!("grantpt/unlockpt failed: {err}"));
+            }
+        }
+
+        let slave_cstr = {
+            let _guard = PTSNAME_LOCK
+                .lock()
+                .map_err(|_| "ptsname lock poisoned".to_owned())?;
+            let ptr = unsafe { libc::ptsname(master_fd) };
+            if ptr.is_null() {
+                unsafe {
+                    let _ = libc::close(master_fd);
+                }
+                return Err("ptsname returned null".to_owned());
+            }
+            let cstr = unsafe { std::ffi::CStr::from_ptr(ptr) };
+            CString::new(cstr.to_bytes()).map_err(|e| format!("invalid ptsname: {e}"))?
+        };
+
+        let slave_fd = unsafe { libc::open(slave_cstr.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
+        if slave_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                let _ = libc::close(master_fd);
+            }
+            return Err(format!("open slave pty failed: {err}"));
+        }
+
+        let ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        unsafe {
+            let _ = libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
+        }
+
+        let (home, shell_path, user_name) = resolve_user_home_and_shell(shell_hint);
+        let shell_name = shell_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sh")
+            .to_owned();
+        let work_dir = cwd_hint
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| home.clone());
+
+        let mut cmd = std::process::Command::new(&shell_path);
+        // Login shell argv[0] (`-zsh` / `-bash`) loads ~/.zprofile, ~/.zshrc, ~/.bash_profile!
+        cmd.arg0(format!("-{shell_name}"));
+        cmd.current_dir(&work_dir);
+        cmd.env("HOME", &home);
+        cmd.env("USER", &user_name);
+        cmd.env("LOGNAME", &user_name);
+        cmd.env("SHELL", &shell_path);
+        cmd.env("PATH", build_hydrated_path(&home));
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "KuKuRemote");
+        cmd.env("LANG", ensure_utf8_locale());
+        for (k, v) in extra_env {
+            if !k.trim().is_empty() && !k.contains('=') && !k.contains('\0') {
+                cmd.env(k, v);
+            }
+        }
+
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let _ = libc::ioctl(slave_fd, libc::TIOCSCTTY as _, 0);
+                if libc::dup2(slave_fd, libc::STDIN_FILENO) < 0
+                    || libc::dup2(slave_fd, libc::STDOUT_FILENO) < 0
+                    || libc::dup2(slave_fd, libc::STDERR_FILENO) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if slave_fd > 2 {
+                    let _ = libc::close(slave_fd);
+                }
+                Ok(())
+            });
+        }
+
+        let child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe {
+                    let _ = libc::close(slave_fd);
+                    let _ = libc::close(master_fd);
+                }
+                return Err(format!("failed to spawn shell {}: {e}", shell_path.display()));
+            }
+        };
+        unsafe {
+            let _ = libc::close(slave_fd);
+        }
+
+        let read_fd = unsafe { libc::dup(master_fd) };
+        let write_fd = unsafe { libc::dup(master_fd) };
+        if read_fd < 0 || write_fd < 0 {
+            unsafe {
+                if read_fd >= 0 {
+                    let _ = libc::close(read_fd);
+                }
+                if write_fd >= 0 {
+                    let _ = libc::close(write_fd);
+                }
+                let _ = libc::close(master_fd);
+            }
+            return Err("dup(master_fd) failed".to_owned());
+        }
+
+        let child_pid = child.id();
+        let ctl: Arc<dyn NativePtyControl> = Arc::new(UnixPtyControl {
+            master_fd,
+            writer: Mutex::new(unsafe { File::from_raw_fd(write_fd) }),
+            child_pid,
+        });
+        let reader = UnixPtyReader {
+            master_read: unsafe { File::from_raw_fd(read_fd) },
+            child,
+        };
+        Ok((shell_name, child_pid, ctl, reader))
+    }
+
+    pub fn spawn_pty_reader_loop(
+        term_id: String,
+        gate: Arc<FlowGate>,
+        mut reader: UnixPtyReader,
+        sessions: Arc<Mutex<HashMap<String, ManagedPtyEntry>>>,
+        global_listeners: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<PtyOutboundEvent>>>>,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name(format!("kuku-pty-{term_id}"))
+            .spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    {
+                        let Ok(mut st) = gate.state.lock() else {
+                            break;
+                        };
+                        while st.is_credit_blocked() {
+                            let Ok((next_st, _)) =
+                                gate.cv.wait_timeout(st, Duration::from_millis(250))
+                            else {
+                                return;
+                            };
+                            st = next_st;
+                        }
+                        if st.closed_by_user {
+                            break;
+                        }
+                    }
+
+                    match reader.master_read.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            dispatch_pty_chunk(&term_id, &gate, &global_listeners, &buf[..n]);
+                        }
+                        Err(err) => {
+                            if err.kind() == std::io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                let exit_code = reader.child.wait().ok().and_then(|s| s.code());
+                finalize_exited_session(
+                    &term_id,
+                    &gate,
+                    &sessions,
+                    &global_listeners,
+                    exit_code,
+                );
+            });
+    }
+
+    pub fn build_stateless_login_command(
+        command: &str,
+        shell_hint: Option<&str>,
+        cwd: Option<&str>,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<tokio::process::Command, String> {
+        let (home, shell_path, user_name) = resolve_user_home_and_shell(shell_hint);
+        let work_dir = cwd
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| home.clone());
+        let mut cmd = tokio::process::Command::new(&shell_path);
+        let shell_base = shell_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("sh");
+        if shell_base == "zsh" || shell_base == "bash" {
+            cmd.args(["-lc", command]);
+        } else {
+            cmd.args(["-c", command]);
+        }
+        cmd.current_dir(work_dir);
+        cmd.env("HOME", &home);
+        cmd.env("USER", &user_name);
+        cmd.env("LOGNAME", &user_name);
+        cmd.env("SHELL", &shell_path);
+        cmd.env("PATH", build_hydrated_path(&home));
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("LANG", ensure_utf8_locale());
+        for (k, v) in extra_env {
+            if !k.trim().is_empty() && !k.contains('=') && !k.contains('\0') {
+                cmd.env(k, v);
+            }
+        }
+        let _ = OsStrExt::as_bytes(shell_path.as_os_str());
+        Ok(cmd)
+    }
+
+    pub fn probe_foreground_cmd(pid: u32, fallback: &str) -> String {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                // Field 8 in `/proc/<pid>/stat` (5th field after `(comm)`) is `tpgid`!
+                if let Some((_, after_comm)) = stat.rsplit_once(')') {
+                    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+                    if let Some(tpgid_str) = fields.get(5) {
+                        if let Ok(tpgid) = tpgid_str.parse::<u32>() {
+                            if tpgid > 0 {
+                                if let Ok(comm) =
+                                    std::fs::read_to_string(format!("/proc/{tpgid}/comm"))
+                                {
+                                    let t = comm.trim();
+                                    if !t.is_empty() {
+                                        return t.to_owned();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = pid;
+        fallback.to_owned()
+    }
+
+    pub fn probe_process_cwd(pid: u32) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(link) = std::fs::read_link(format!("/proc/{pid}/cwd")) {
+                return Some(link.to_string_lossy().into_owned());
+            }
+        }
+        let _ = pid;
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform_pty {
+    use super::*;
+    use std::ffi::c_void;
+    use std::io::{Read, Write};
+    use std::os::windows::io::FromRawHandle;
+    use std::ptr;
+
+    type HPCON = *mut c_void;
+    type HANDLE = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct COORD {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    struct SECURITY_ATTRIBUTES {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct STARTUPINFOW {
+        cb: u32,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: u32,
+        dw_y: u32,
+        dw_x_size: u32,
+        dw_y_size: u32,
+        dw_x_count_chars: u32,
+        dw_y_count_chars: u32,
+        dw_fill_attribute: u32,
+        dw_flags: u32,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: HANDLE,
+        h_std_output: HANDLE,
+        h_std_error: HANDLE,
+    }
+
+    #[repr(C)]
+    struct STARTUPINFOEXW {
+        startup_info: STARTUPINFOW,
+        lp_attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct PROCESS_INFORMATION {
+        h_process: HANDLE,
+        h_thread: HANDLE,
+        dw_process_id: u32,
+        dw_thread_id: u32,
+    }
+
+    #[repr(C)]
+    struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct IO_COUNTERS {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+        basic_limit_information: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+        io_info: IO_COUNTERS,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_CLASS: i32 = 9;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreatePseudoConsole(
+            size: COORD,
+            h_input: HANDLE,
+            h_output: HANDLE,
+            dw_flags: u32,
+            ph_pc: *mut HPCON,
+        ) -> i32;
+        fn ResizePseudoConsole(h_pc: HPCON, size: COORD) -> i32;
+        fn ClosePseudoConsole(h_pc: HPCON);
+        fn CreatePipe(
+            h_read_pipe: *mut HANDLE,
+            h_write_pipe: *mut HANDLE,
+            lp_pipe_attributes: *const SECURITY_ATTRIBUTES,
+            n_size: u32,
+        ) -> i32;
+        fn InitializeProcThreadAttributeList(
+            lp_attribute_list: *mut c_void,
+            dw_attribute_count: u32,
+            dw_flags: u32,
+            lp_size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            lp_attribute_list: *mut c_void,
+            dw_flags: u32,
+            attribute: usize,
+            lp_value: *mut c_void,
+            cb_size: usize,
+            lp_previous_value: *mut c_void,
+            lp_return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(lp_attribute_list: *mut c_void);
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const SECURITY_ATTRIBUTES,
+            lp_thread_attributes: *const SECURITY_ATTRIBUTES,
+            b_inherit_handles: i32,
+            dw_creation_flags: u32,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const STARTUPINFOEXW,
+            lp_process_information: *mut PROCESS_INFORMATION,
+        ) -> i32;
+        fn CreateJobObjectW(lp_job_attributes: *const SECURITY_ATTRIBUTES, lp_name: *const u16) -> HANDLE;
+        fn SetInformationJobObject(
+            h_job: HANDLE,
+            job_object_info_class: i32,
+            lp_job_object_info: *const c_void,
+            cb_job_object_info_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: HANDLE, h_process: HANDLE) -> i32;
+        fn TerminateJobObject(h_job: HANDLE, u_exit_code: u32) -> i32;
+        fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
+        fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut u32) -> i32;
+        fn CloseHandle(h_object: HANDLE) -> i32;
+    }
+
+    pub struct WinPtyReader {
+        pipe_read: std::fs::File,
+        h_process: usize,
+    }
+
+    struct WinPtyControl {
+        hpc: Mutex<usize>,
+        h_job: Mutex<usize>,
+        writer: Mutex<std::fs::File>,
+    }
+
+    unsafe impl Send for WinPtyControl {}
+    unsafe impl Sync for WinPtyControl {}
+
+    impl Drop for WinPtyControl {
+        fn drop(&mut self) {
+            self.terminate(true);
+        }
+    }
+
+    impl NativePtyControl for WinPtyControl {
+        fn write_input(&self, data: &[u8]) -> Result<(), String> {
+            let mut w = self
+                .writer
+                .lock()
+                .map_err(|_| "conpty writer lock poisoned".to_owned())?;
+            w.write_all(data)
+                .and_then(|_| w.flush())
+                .map_err(|e| format!("conpty write error: {e}"))
+        }
+
+        fn resize(&self, cols: u16, rows: u16, _px_w: u16, _px_h: u16) -> Result<(), String> {
+            let hpc = *self.hpc.lock().map_err(|_| "conpty lock poisoned".to_owned())?;
+            if hpc != 0 {
+                let sz = COORD {
+                    x: cols as i16,
+                    y: rows as i16,
+                };
+                unsafe {
+                    let _ = ResizePseudoConsole(hpc as HPCON, sz);
+                }
+            }
+            Ok(())
+        }
+
+        fn send_signal(&self, sig: TermSignalCode) -> Result<(), String> {
+            match sig {
+                TermSignalCode::SigInt => self.write_input(&[0x03]),
+                TermSignalCode::SigTstp => self.write_input(&[0x1A]),
+                TermSignalCode::SigKill | TermSignalCode::SigTerm | TermSignalCode::SigHup => {
+                    self.terminate(true);
+                    Ok(())
+                }
+            }
+        }
+
+        fn terminate(&self, _force_kill: bool) {
+            if let Ok(mut hpc) = self.hpc.lock() {
+                if *hpc != 0 {
+                    unsafe { ClosePseudoConsole(*hpc as HPCON) };
+                    *hpc = 0;
+                }
+            }
+            if let Ok(mut job) = self.h_job.lock() {
+                if *job != 0 {
+                    unsafe {
+                        let _ = TerminateJobObject(*job as HANDLE, 1);
+                        let _ = CloseHandle(*job as HANDLE);
+                    }
+                    *job = 0;
+                }
+            }
+        }
+    }
+
+    fn resolve_win_shell(shell_hint: Option<&str>) -> (String, String) {
+        let hint = shell_hint.unwrap_or("powershell").trim().to_ascii_lowercase();
+        match hint.as_str() {
+            "cmd" | "cmd.exe" => ("cmd".to_owned(), "cmd.exe".to_owned()),
+            "wsl" | "wsl.exe" => ("wsl".to_owned(), "wsl.exe".to_owned()),
+            "pwsh" | "pwsh.exe" => ("pwsh".to_owned(), "pwsh.exe -NoLogo".to_owned()),
+            _ => ("powershell".to_owned(), "powershell.exe -NoLogo".to_owned()),
+        }
+    }
+
+    pub fn spawn_native_pty(
+        cols: u16,
+        rows: u16,
+        shell_hint: Option<&str>,
+        cwd_hint: Option<&str>,
+        _extra_env: &HashMap<String, String>,
+    ) -> Result<(String, u32, Arc<dyn NativePtyControl>, WinPtyReader), String> {
+        unsafe {
+            let mut in_read: HANDLE = ptr::null_mut();
+            let mut in_write: HANDLE = ptr::null_mut();
+            let mut out_read: HANDLE = ptr::null_mut();
+            let mut out_write: HANDLE = ptr::null_mut();
+            if CreatePipe(&mut in_read, &mut in_write, ptr::null(), 0) == 0
+                || CreatePipe(&mut out_read, &mut out_write, ptr::null(), 0) == 0
+            {
+                return Err("CreatePipe for ConPTY failed".into());
+            }
+
+            let mut hpc: HPCON = ptr::null_mut();
+            let hr = CreatePseudoConsole(
+                COORD {
+                    x: cols as i16,
+                    y: rows as i16,
+                },
+                in_read,
+                out_write,
+                0,
+                &mut hpc,
+            );
+            let _ = CloseHandle(in_read);
+            let _ = CloseHandle(out_write);
+            if hr != 0 || hpc.is_null() {
+                let _ = CloseHandle(in_write);
+                let _ = CloseHandle(out_read);
+                return Err(format!("CreatePseudoConsole failed (HRESULT 0x{hr:08x})"));
+            }
+
+            let mut attr_size: usize = 0;
+            let _ = InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut attr_size);
+            let mut attr_buf = vec![0u8; attr_size.max(64)];
+            let attr_ptr = attr_buf.as_mut_ptr() as *mut c_void;
+            if InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) == 0 {
+                ClosePseudoConsole(hpc);
+                let _ = CloseHandle(in_write);
+                let _ = CloseHandle(out_read);
+                return Err("InitializeProcThreadAttributeList failed".into());
+            }
+            if UpdateProcThreadAttribute(
+                attr_ptr,
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                hpc,
+                std::mem::size_of::<HPCON>(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ) == 0
+            {
+                DeleteProcThreadAttributeList(attr_ptr);
+                ClosePseudoConsole(hpc);
+                let _ = CloseHandle(in_write);
+                let _ = CloseHandle(out_read);
+                return Err("UpdateProcThreadAttribute(PSEUDOCONSOLE) failed".into());
+            }
+
+            let (shell_name, cmd_str) = resolve_win_shell(shell_hint);
+            let mut cmd_wide: Vec<u16> = cmd_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let home_dir = cwd_hint
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from(r"C:\"));
+            let cwd_wide: Vec<u16> = home_dir
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+
+            let mut si: STARTUPINFOEXW = std::mem::zeroed();
+            si.startup_info.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+            si.lp_attribute_list = attr_ptr;
+            let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+
+            let ok = CreateProcessW(
+                ptr::null(),
+                cmd_wide.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT,
+                ptr::null(),
+                cwd_wide.as_ptr(),
+                &si,
+                &mut pi,
+            );
+            DeleteProcThreadAttributeList(attr_ptr);
+            if ok == 0 {
+                ClosePseudoConsole(hpc);
+                let _ = CloseHandle(in_write);
+                let _ = CloseHandle(out_read);
+                return Err("CreateProcessW for ConPTY shell failed".into());
+            }
+            let _ = CloseHandle(pi.h_thread);
+
+            let h_job = CreateJobObjectW(ptr::null(), ptr::null());
+            if !h_job.is_null() {
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = SetInformationJobObject(
+                    h_job,
+                    JOB_OBJECT_EXTENDED_LIMIT_CLASS,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                let _ = AssignProcessToJobObject(h_job, pi.h_process);
+            }
+
+            let ctl: Arc<dyn NativePtyControl> = Arc::new(WinPtyControl {
+                hpc: Mutex::new(hpc as usize),
+                h_job: Mutex::new(h_job as usize),
+                writer: Mutex::new(std::fs::File::from_raw_handle(in_write as _)),
+            });
+            let reader = WinPtyReader {
+                pipe_read: std::fs::File::from_raw_handle(out_read as _),
+                h_process: pi.h_process as usize,
+            };
+            Ok((shell_name, pi.dw_process_id, ctl, reader))
+        }
+    }
+
+    pub fn spawn_pty_reader_loop(
+        term_id: String,
+        gate: Arc<FlowGate>,
+        mut reader: WinPtyReader,
+        sessions: Arc<Mutex<HashMap<String, ManagedPtyEntry>>>,
+        global_listeners: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<PtyOutboundEvent>>>>,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name(format!("kuku-conpty-{term_id}"))
+            .spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    {
+                        let Ok(mut st) = gate.state.lock() else {
+                            break;
+                        };
+                        while st.is_credit_blocked() {
+                            let Ok((next_st, _)) =
+                                gate.cv.wait_timeout(st, Duration::from_millis(250))
+                            else {
+                                return;
+                            };
+                            st = next_st;
+                        }
+                        if st.closed_by_user {
+                            break;
+                        }
+                    }
+                    match reader.pipe_read.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            dispatch_pty_chunk(&term_id, &gate, &global_listeners, &buf[..n]);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let exit_code = unsafe {
+                    let h = reader.h_process as HANDLE;
+                    let _ = WaitForSingleObject(h, 500);
+                    let mut code: u32 = 0;
+                    let got = if GetExitCodeProcess(h, &mut code) != 0 && code != 259 {
+                        Some(code as i32)
+                    } else {
+                        None
+                    };
+                    let _ = CloseHandle(h);
+                    got
+                };
+                finalize_exited_session(&term_id, &gate, &sessions, &global_listeners, exit_code);
+            });
+    }
+
+    pub fn build_stateless_login_command(
+        command: &str,
+        shell_hint: Option<&str>,
+        cwd: Option<&str>,
+        extra_env: &HashMap<String, String>,
+    ) -> Result<tokio::process::Command, String> {
+        let hint = shell_hint.unwrap_or("powershell").trim().to_ascii_lowercase();
+        let mut cmd = if hint == "cmd" || hint == "cmd.exe" {
+            let mut c = tokio::process::Command::new("cmd.exe");
+            c.args(["/C", command]);
+            c
+        } else {
+            let mut c = tokio::process::Command::new("powershell.exe");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c
+        };
+        if let Some(dir) = cwd.map(PathBuf::from).filter(|p| p.is_dir()) {
+            cmd.current_dir(dir);
+        } else if let Some(home) = std::env::var_os("USERPROFILE") {
+            cmd.current_dir(home);
+        }
+        for (k, v) in extra_env {
+            if !k.trim().is_empty() && !k.contains('=') && !k.contains('\0') {
+                cmd.env(k, v);
+            }
+        }
+        Ok(cmd)
+    }
+
+    pub fn probe_foreground_cmd(_pid: u32, fallback: &str) -> String {
+        fallback.to_owned()
+    }
+
+    pub fn probe_process_cwd(_pid: u32) -> Option<String> {
+        None
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+mod platform_pty {
+    use super::*;
+
+    pub struct MobileStubReader;
+
+    pub fn spawn_native_pty(
+        _cols: u16,
+        _rows: u16,
+        _shell_hint: Option<&str>,
+        _cwd_hint: Option<&str>,
+        _extra_env: &HashMap<String, String>,
+    ) -> Result<(String, u32, Arc<dyn NativePtyControl>, MobileStubReader), String> {
+        Err("PLATFORM_CAP_UNSUPPORTED: interactive PTY server is not supported on mobile sandbox".into())
+    }
+
+    pub fn spawn_pty_reader_loop(
+        _term_id: String,
+        _gate: Arc<FlowGate>,
+        _reader: MobileStubReader,
+        _sessions: Arc<Mutex<HashMap<String, ManagedPtyEntry>>>,
+        _global_listeners: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<PtyOutboundEvent>>>>,
+    ) {
+    }
+
+    pub fn probe_foreground_cmd(_pid: u32, fallback: &str) -> String {
+        fallback.to_owned()
+    }
+
+    pub fn probe_process_cwd(_pid: u32) -> Option<String> {
+        None
+    }
+}
+
+use platform_pty::{
+    probe_foreground_cmd, probe_process_cwd, spawn_native_pty, spawn_pty_reader_loop,
+};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use platform_pty::build_stateless_login_command;
+
+fn dispatch_pty_chunk(
+    term_id: &str,
+    gate: &Arc<FlowGate>,
+    global_listeners: &Arc<Mutex<HashMap<String, mpsc::UnboundedSender<PtyOutboundEvent>>>>,
+    raw: &[u8],
+) {
+    let mut notify_meta = false;
+    let mut osc_clip_txt: Option<String> = None;
+    let mut targets: Vec<(u16, u64, mpsc::UnboundedSender<PtyOutboundEvent>)> = Vec::new();
+    let mut meta_snapshot = Vec::new();
+
+    if let Ok(mut st) = gate.state.lock() {
+        let (start_off, ev) = st.append_output(raw);
+        if ev.bell_triggered || ev.osc_title.is_some() || ev.osc_cwd.is_some() {
+            notify_meta = true;
+        }
+        if let Some(b64) = ev.osc_clipboard_b64 {
+            if let Some(decoded) = crate::ws::base64_decode(&b64) {
+                if let Ok(txt) = String::from_utf8(decoded) {
+                    osc_clip_txt = Some(txt);
+                }
+            }
+        }
+        st.viewers.retain(|_, v| !v.tx.is_closed());
+        for v in st.viewers.values() {
+            targets.push((v.term_num, start_off, v.tx.clone()));
+        }
+        if notify_meta {
+            meta_snapshot.push(st.summary());
+        }
+    }
+
+    for (term_num, base_off, tx) in targets {
+        let mut cursor = 0usize;
+        while cursor < raw.len() {
+            let end = (cursor + MAX_TERM_DATA_CHUNK).min(raw.len());
+            let _ = tx.send(PtyOutboundEvent::Output {
+                term_id: term_id.to_owned(),
+                term_num,
+                stream_offset: base_off + (cursor as u64),
+                data: raw[cursor..end].to_vec(),
+            });
+            cursor = end;
+        }
+        if let Some(ref clip) = osc_clip_txt {
+            let _ = tx.send(PtyOutboundEvent::OscClipboard {
+                term_id: term_id.to_owned(),
+                text: clip.clone(),
+            });
+        }
+    }
+
+    if notify_meta && !meta_snapshot.is_empty() {
+        if let Ok(mut listeners) = global_listeners.lock() {
+            listeners.retain(|_, tx| !tx.is_closed());
+        }
+    }
+}
+
+fn finalize_exited_session(
+    term_id: &str,
+    gate: &Arc<FlowGate>,
+    sessions: &Arc<Mutex<HashMap<String, ManagedPtyEntry>>>,
+    global_listeners: &Arc<Mutex<HashMap<String, mpsc::UnboundedSender<PtyOutboundEvent>>>>,
+    exit_code: Option<i32>,
+) {
+    let mut attached = Vec::new();
+    let mut closed_by_user = false;
+    if let Ok(mut st) = gate.state.lock() {
+        st.exited = true;
+        st.exit_code = exit_code;
+        closed_by_user = st.closed_by_user;
+        for v in st.viewers.values() {
+            attached.push((v.term_num, v.tx.clone()));
+        }
+    }
+    gate.cv.notify_all();
+
+    if !closed_by_user {
+        if let Ok(mut map) = sessions.lock() {
+            if let Some(entry) = map.get_mut(term_id) {
+                entry.ctl = None;
+            }
+        }
+    }
+
+    let reason = match exit_code {
+        Some(0) => "exited_ok".to_owned(),
+        Some(code) => format!("exited_code_{code}"),
+        None => "terminated".to_owned(),
+    };
+    for (term_num, tx) in attached {
+        let _ = tx.send(PtyOutboundEvent::Exited {
+            term_id: term_id.to_owned(),
+            term_num,
+            exit_code,
+            reason: reason.clone(),
+        });
+    }
+
+    let all_summaries: Vec<RemoteTerminalSummary> = sessions
+        .lock()
+        .ok()
+        .map(|m| {
+            let mut v: Vec<_> = m
+                .values()
+                .filter_map(|e| e.gate.state.lock().ok().map(|s| s.summary()))
+                .collect();
+            v.sort_by_key(|s| s.created_at_ms);
+            v
+        })
+        .unwrap_or_default();
+
+    if let Ok(mut listeners) = global_listeners.lock() {
+        listeners.retain(|_, tx| {
+            tx.send(PtyOutboundEvent::MetadataChanged {
+                sessions: all_summaries.clone(),
+            })
+            .is_ok()
+        });
+    }
+}
+
+#[cfg(all(test, unix, not(any(target_os = "android", target_os = "ios"))))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn multi_session_pty_survives_detach_reattaches_both_delta_and_snapshot_and_keeps_tombstone() {
+        let mgr = PtySessionManager::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let opened1 = mgr
+            .open_terminal(
+                "viewer-a",
+                1,
+                OpenPtyRequest {
+                    custom_title: Some("Claude-Task-1".into()),
+                    shell: Some("/bin/sh".into()),
+                    cols: 80,
+                    rows: 24,
+                    cwd: None,
+                    env: HashMap::new(),
+                    persistent: true,
+                },
+                tx1.clone(),
+            )
+            .expect("open session 1");
+
+        let opened2 = mgr
+            .open_terminal(
+                "viewer-a",
+                2,
+                OpenPtyRequest {
+                    custom_title: Some("Codex-Task-2".into()),
+                    shell: Some("/bin/sh".into()),
+                    cols: 80,
+                    rows: 24,
+                    cwd: None,
+                    env: HashMap::new(),
+                    persistent: true,
+                },
+                tx1,
+            )
+            .expect("open session 2");
+
+        assert_eq!(mgr.list_terminals().len(), 2);
+
+        mgr.write_by_term_num("viewer-a", 1, b"echo KUKU_MULTI_SESS_ONE\n")
+            .unwrap();
+        mgr.write_by_term_num(
+            "viewer-a",
+            2,
+            b"printf '\\033[?1049h\\033[2;2HTUI_ALT_ALIVE\\007'\n",
+        )
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut got1 = Vec::new();
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(60), rx1.recv()).await {
+                if let PtyOutboundEvent::Output { term_num: 1, data, .. } = ev {
+                    got1.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&got1).contains("KUKU_MULTI_SESS_ONE") {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(String::from_utf8_lossy(&got1).contains("KUKU_MULTI_SESS_ONE"));
+
+        // Disconnect viewer-a completely -> BOTH persistent sessions MUST stay alive!
+        mgr.on_connection_disconnected("viewer-a");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let list_after_drop = mgr.list_terminals();
+        assert_eq!(list_after_drop.len(), 2);
+        assert!(list_after_drop.iter().all(|s| s.state != "exited"));
+
+        // Reconnect from a brand-new viewer-b (e.g. mobile phone) with `known_offset = None` -> `vt_snapshot`!
+        let (tx2, _rx2) = mpsc::unbounded_channel();
+        let reattached_tui = mgr
+            .attach_terminal("viewer-b", &opened2.summary.term_id, 5, 80, 24, None, tx2.clone())
+            .expect("reattach session 2 via vt_snapshot");
+        assert_eq!(reattached_tui.hydrate_mode, "vt_snapshot");
+        let (_, plain_snap, _) = mgr
+            .read_by_term_id(&opened2.summary.term_id, true, None)
+            .unwrap();
+        assert!(
+            plain_snap.contains("TUI_ALT_ALIVE"),
+            "alternate screen TUI must reconstruct cleanly without garbling: {plain_snap}"
+        );
+
+        // Exit session 1 naturally (`exit 0`) while detached -> must remain as `exited` tombstone with exit_code 0!
+        mgr.write_by_term_id(&opened1.summary.term_id, b"exit 0\n")
+            .unwrap();
+        let mut saw_tombstone = false;
+        for _ in 0..40 {
+            let list = mgr.list_terminals();
+            if let Some(s1) = list.iter().find(|s| s.term_id == opened1.summary.term_id) {
+                if s1.state == "exited" && s1.exit_code == Some(0) {
+                    saw_tombstone = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(saw_tombstone, "completed task must retain exited tombstone with exit_code=0");
+
+        mgr.close_terminal(&opened1.summary.term_id, true).unwrap();
+        mgr.close_terminal(&opened2.summary.term_id, true).unwrap();
+        assert!(mgr.list_terminals().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stateless_exec_command_hydrates_env_and_enforces_timeout() {
+        let mut env = HashMap::new();
+        env.insert("KUKU_TEST_VAR".into(), "ok_2026".into());
+        let res = exec_login_shell_command(
+            "printf \"%s\" \"$KUKU_TEST_VAR\"",
+            Some("/bin/sh"),
+            None,
+            &env,
+            Some(5_000),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, Some(0));
+        assert!(!res.timed_out);
+        assert_eq!(res.stdout.trim(), "ok_2026");
+
+        let timed_out = exec_login_shell_command(
+            "sleep 5",
+            Some("/bin/sh"),
+            None,
+            &HashMap::new(),
+            Some(250),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(timed_out.timed_out);
+    }
+}

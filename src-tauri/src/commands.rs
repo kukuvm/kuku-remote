@@ -170,7 +170,12 @@ pub async fn sign_in_pioneer_account(
 
         #[cfg(all(
             feature = "role-agent",
-            any(target_os = "android", target_os = "macos", target_os = "windows")
+            any(
+                target_os = "android",
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            )
         ))]
         let (krp_port, lan_addrs, targets, host_backend): (
             u16,
@@ -199,7 +204,12 @@ pub async fn sign_in_pioneer_account(
         };
         #[cfg(not(all(
             feature = "role-agent",
-            any(target_os = "android", target_os = "macos", target_os = "windows")
+            any(
+                target_os = "android",
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            )
         )))]
         let (krp_port, lan_addrs, targets, host_backend): (
             u16,
@@ -328,7 +338,13 @@ pub(crate) fn activate_logged_in_session(
 
         #[cfg(all(
             feature = "role-agent",
-            any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+            any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            )
         ))]
         let (krp_port, lan_addrs, targets, host_backend): (
             u16,
@@ -357,7 +373,13 @@ pub(crate) fn activate_logged_in_session(
         };
         #[cfg(not(all(
             feature = "role-agent",
-            any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+            any(
+                target_os = "android",
+                target_os = "ios",
+                target_os = "macos",
+                target_os = "windows",
+                target_os = "linux"
+            )
         )))]
         let (krp_port, lan_addrs, targets, host_backend): (
             u16,
@@ -1678,19 +1700,64 @@ pub async fn connect_remote_host(
             })
     });
 
+    let mut transient_pin = security_pin;
+    let clean_pin = transient_pin
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let pinned_pubkey_before: Option<String> = state.bookmarks.read().ok().and_then(|bms| {
+        bms.iter()
+            .find(|b| b.addr == clean_addr)
+            .and_then(|b| b.host_identity_pubkey_hex.clone())
+    });
+
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
-    let client = KrpRemoteClient::connect_with_account(
+    let connect_res = KrpRemoteClient::connect_with_account(
         &clean_addr,
         &local_client_name,
         current_os_label(),
-        security_pin.clone().filter(|s| !s.trim().is_empty()),
+        clean_pin.clone(),
         token_opt,
         uid_opt,
     )
-    .await?;
+    .await;
+    if let Some(ref mut raw_pin) = transient_pin {
+        kuku_remote::zeroize_string(raw_pin);
+    }
+    let client = match connect_res {
+        Ok(c) => c,
+        Err(err) => {
+            if let Some(mut p) = clean_pin {
+                kuku_remote::zeroize_string(&mut p);
+            }
+            return Err(err);
+        }
+    };
     if client.host_id == state.device_id {
         client.disconnect();
+        if let Some(mut p) = clean_pin {
+            kuku_remote::zeroize_string(&mut p);
+        }
         return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+
+    // TOFU / Pinned Ed25519 Host Identity check (`docs/11` §4.1)
+    let expected_pk = pinned_pubkey_before.or_else(|| {
+        state.bookmarks.read().ok().and_then(|bms| {
+            bms.iter()
+                .find(|b| b.host_id == client.host_id)
+                .and_then(|b| b.host_identity_pubkey_hex.clone())
+        })
+    });
+    if let Some(ref expected) = expected_pk {
+        if let Err(err) = client.verify_pinned_host_identity(expected) {
+            client.disconnect();
+            if let Some(mut p) = clean_pin {
+                kuku_remote::zeroize_string(&mut p);
+            }
+            return Err(err);
+        }
     }
 
     let view = ConnectedHostView {
@@ -1711,6 +1778,7 @@ pub async fn connect_remote_host(
         }
     }
 
+    // Persist bookmark ONLY after handshake & identity verification succeed (`docs/11` §8.4)
     if remember {
         if let Ok(mut bms) = state.bookmarks.write() {
             bms.retain(|b| b.host_id != view.host_id && b.addr != clean_addr);
@@ -1718,10 +1786,13 @@ pub async fn connect_remote_host(
                 host_id: view.host_id.clone(),
                 host_name: view.host_name.clone(),
                 addr: clean_addr,
-                security_pin: security_pin.filter(|s| !s.trim().is_empty()),
+                security_pin: clean_pin,
+                host_identity_pubkey_hex: client.host_identity_pubkey_hex.clone(),
             });
             save_bookmarks(&state.data_dir, &bms);
         }
+    } else if let Some(mut p) = clean_pin {
+        kuku_remote::zeroize_string(&mut p);
     }
 
     Ok(view)
@@ -2273,7 +2344,10 @@ pub fn get_remote_frame_ws_port(state: State<'_, RemoteAppState>) -> u16 {
     if existing != 0 {
         return existing;
     }
-    let port = crate::frame_ws::spawn_frame_ws_server(Arc::clone(&state.clients));
+    let port = crate::frame_ws::spawn_frame_ws_server(
+        Arc::clone(&state.clients),
+        state.frame_ws_tickets.clone(),
+    );
     if port != 0 {
         state
             .frame_ws_port
@@ -3272,6 +3346,15 @@ pub(crate) fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostSt
             last_disconnect_reason: None,
             input_events_received: 0,
             launched_packages: Vec::new(),
+            allow_remote_terminal: false,
+            mcp_allowed: false,
+            mcp_allow_terminal_exec: false,
+            mcp_allow_file_read: false,
+            mcp_allow_file_write: false,
+            mcp_allow_screen_capture: false,
+            mcp_allow_gui_input: false,
+            active_pty_sessions: 0,
+            host_identity_pubkey_hex: None,
         }
     }
 }
@@ -3532,6 +3615,15 @@ pub(crate) fn stop_all_agent_sessions_inner(
             last_disconnect_reason: None,
             input_events_received: 0,
             launched_packages: Vec::new(),
+            allow_remote_terminal: false,
+            mcp_allowed: false,
+            mcp_allow_terminal_exec: false,
+            mcp_allow_file_read: false,
+            mcp_allow_file_write: false,
+            mcp_allow_screen_capture: false,
+            mcp_allow_gui_input: false,
+            active_pty_sessions: 0,
+            host_identity_pubkey_hex: None,
         }
     }
 }
@@ -3571,11 +3663,22 @@ pub(crate) fn resume_agent_hosting_inner(
     }
     #[cfg(all(
         feature = "role-agent",
-        any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+        any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        )
     ))]
     {
         let (screen_ok, input_ok) = state.agent_backend.permission_grants();
-        crate::agent_host::validate_host_permissions(current_os_label(), screen_ok, input_ok)?;
+        let os_lbl = current_os_label();
+        let desktop_terminal_ready = matches!(os_lbl, "macos" | "windows" | "linux")
+            && state.agent_backend.status_view().allow_remote_terminal;
+        if !desktop_terminal_ready {
+            crate::agent_host::validate_host_permissions(os_lbl, screen_ok, input_ok)?;
+        }
 
         let has_standby_cfg = state
             .standby_sh_config
@@ -3612,7 +3715,13 @@ pub(crate) fn resume_agent_hosting_inner(
     }
     #[cfg(all(
         feature = "role-agent",
-        not(any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows"))
+        not(any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        ))
     ))]
     {
         let _ = state;
@@ -4251,4 +4360,372 @@ pub async fn fetch_official_announcements(
     CloudClient::new(&base)
         .fetch_public_announcements("kuku-remote")
         .await
+}
+
+#[tauri::command]
+pub fn issue_remote_frame_ws_ticket(
+    host_id: String,
+    state: State<'_, RemoteAppState>,
+) -> crate::FrameWsTicketView {
+    let mut port = state
+        .frame_ws_port
+        .load(std::sync::atomic::Ordering::SeqCst);
+    if port == 0 {
+        port = crate::frame_ws::spawn_frame_ws_server(
+            Arc::clone(&state.clients),
+            state.frame_ws_tickets.clone(),
+        );
+        if port != 0 {
+            state
+                .frame_ws_port
+                .store(port, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let ticket = if port > 0 && !host_id.trim().is_empty() {
+        state.frame_ws_tickets.issue(host_id.trim())
+    } else {
+        String::new()
+    };
+    crate::FrameWsTicketView { port, ticket }
+}
+
+#[tauri::command]
+pub async fn list_remote_terminals(
+    host_id: String,
+    target_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<kuku_proto::RemoteTerminalSummary>, String> {
+    let client = get_client(&state, &host_id)?;
+    client.list_terminals(&target_id).await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn open_remote_terminal(
+    host_id: String,
+    target_id: String,
+    custom_title: Option<String>,
+    shell: Option<String>,
+    cols: u16,
+    rows: u16,
+    cwd: Option<String>,
+    persistent: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::RemoteTerminalAttachedView, String> {
+    let client = get_client(&state, &host_id)?;
+    let (summary, term_num, hydrate_mode, payload) = client
+        .open_terminal(
+            &target_id,
+            custom_title,
+            shell,
+            cols.clamp(20, 400),
+            rows.clamp(6, 200),
+            cwd,
+            persistent.unwrap_or(true),
+            false,
+        )
+        .await?;
+    Ok(crate::RemoteTerminalAttachedView {
+        summary,
+        term_num,
+        hydrate_mode,
+        payload_base64: base64_encode(&payload),
+    })
+}
+
+#[tauri::command]
+pub async fn attach_remote_terminal(
+    host_id: String,
+    target_id: String,
+    term_id: String,
+    cols: u16,
+    rows: u16,
+    known_offset: Option<u64>,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::RemoteTerminalAttachedView, String> {
+    let client = get_client(&state, &host_id)?;
+    let (summary, term_num, hydrate_mode, payload) = client
+        .attach_terminal(
+            &target_id,
+            &term_id,
+            cols.clamp(20, 400),
+            rows.clamp(6, 200),
+            known_offset,
+        )
+        .await?;
+    Ok(crate::RemoteTerminalAttachedView {
+        summary,
+        term_num,
+        hydrate_mode,
+        payload_base64: base64_encode(&payload),
+    })
+}
+
+#[tauri::command]
+pub async fn detach_remote_terminal(
+    host_id: String,
+    target_id: String,
+    term_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<kuku_proto::RemoteTerminalSummary>, String> {
+    let client = get_client(&state, &host_id)?;
+    client.detach_terminal(&target_id, &term_id).await
+}
+
+#[tauri::command]
+pub async fn rename_remote_terminal(
+    host_id: String,
+    target_id: String,
+    term_id: String,
+    custom_title: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<kuku_proto::RemoteTerminalSummary>, String> {
+    let client = get_client(&state, &host_id)?;
+    client.rename_terminal(&target_id, &term_id, custom_title).await
+}
+
+#[tauri::command]
+pub async fn close_remote_terminal(
+    host_id: String,
+    target_id: String,
+    term_id: String,
+    force_kill: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<kuku_proto::RemoteTerminalSummary>, String> {
+    let client = get_client(&state, &host_id)?;
+    client
+        .close_terminal(&target_id, &term_id, force_kill.unwrap_or(true))
+        .await
+}
+
+#[tauri::command]
+pub fn write_remote_terminal(
+    host_id: String,
+    term_num: u16,
+    data_base64: Option<String>,
+    text: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let client = get_client(&state, &host_id)?;
+    if let Some(b64) = data_base64 {
+        let raw = kuku_remote::base64_decode(&b64)
+            .ok_or_else(|| "invalid base64 terminal input".to_owned())?;
+        if !raw.is_empty() {
+            client.send_terminal_input(term_num, &raw)?;
+        }
+        return Ok(());
+    }
+    if let Some(txt) = text {
+        if !txt.is_empty() {
+            client.send_terminal_input(term_num, txt.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn resize_remote_terminal(
+    host_id: String,
+    term_num: u16,
+    cols: u16,
+    rows: u16,
+    pixel_width: Option<u16>,
+    pixel_height: Option<u16>,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let client = get_client(&state, &host_id)?;
+    client.send_terminal_resize(
+        term_num,
+        cols.clamp(20, 400),
+        rows.clamp(6, 200),
+        pixel_width.unwrap_or(0),
+        pixel_height.unwrap_or(0),
+    )
+}
+
+#[tauri::command]
+pub fn signal_remote_terminal(
+    host_id: String,
+    term_num: u16,
+    signal: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let client = get_client(&state, &host_id)?;
+    let clean = signal.trim().to_ascii_lowercase();
+    if clean == "eof" || clean == "ctrl_d" {
+        return client.send_terminal_input(term_num, &[0x04]);
+    }
+    if clean == "quit" || clean == "sigquit" {
+        return client.send_terminal_input(term_num, &[0x1c]);
+    }
+    let sig = kuku_proto::TermSignalCode::from_name(&clean)
+        .ok_or_else(|| format!("unsupported terminal signal '{clean}'"))?;
+    client.send_terminal_signal(term_num, sig)
+}
+
+#[tauri::command]
+pub fn poll_remote_terminal_output(
+    host_id: String,
+    term_num: u16,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::RemoteTerminalPollView, String> {
+    let client = get_client(&state, &host_id)?;
+    let (bytes, latest_offset, exit_info) = client.drain_terminal_output(term_num);
+    let (exit_code, exit_reason) = match exit_info {
+        Some((code, reason)) => (code, Some(reason)),
+        None => (None, None),
+    };
+    Ok(crate::RemoteTerminalPollView {
+        data_base64: if bytes.is_empty() {
+            String::new()
+        } else {
+            base64_encode(&bytes)
+        },
+        latest_offset,
+        exit_code,
+        exit_reason,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn exec_remote_command(
+    host_id: String,
+    target_id: String,
+    command: String,
+    shell: Option<String>,
+    cwd: Option<String>,
+    timeout_ms: Option<u64>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::ExecCommandOutcome, String> {
+    let client = get_client(&state, &host_id)?;
+    client
+        .exec_command(
+            &target_id,
+            &command,
+            shell,
+            cwd,
+            std::collections::HashMap::new(),
+            timeout_ms,
+            None,
+            false,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn get_remote_system_telemetry(
+    host_id: String,
+    target_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::RemoteSystemTelemetry, String> {
+    let client = get_client(&state, &host_id)?;
+    client.get_system_telemetry(&target_id).await
+}
+
+#[tauri::command]
+pub async fn bridge_remote_oauth_callback(
+    host_id: String,
+    target_id: String,
+    callback_url: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    let client = get_client(&state, &host_id)?;
+    let trimmed = callback_url.trim();
+    let rest = trimmed
+        .strip_prefix("http://localhost:")
+        .or_else(|| trimmed.strip_prefix("http://127.0.0.1:"))
+        .ok_or_else(|| "callback URL must start with http://localhost:<port> or http://127.0.0.1:<port>".to_owned())?;
+    let (port_str, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "invalid loopback port in callback URL".to_owned())?;
+    if port < 1024 {
+        return Err("privileged loopback port (< 1024) is forbidden".into());
+    }
+    let http_req = format!(
+        "GET {path_and_query} HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\nUser-Agent: KuKuRemote-OAuthBridge/1.0\r\n\r\n"
+    );
+    let resp_bytes = client
+        .forward_oauth_callback_once(&target_id, port, http_req.as_bytes())
+        .await?;
+    Ok(String::from_utf8_lossy(&resp_bytes).into_owned())
+}
+
+#[tauri::command]
+pub async fn paste_image_to_remote_terminal(
+    host_id: String,
+    target_id: String,
+    file_name: Option<String>,
+    image_base64: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    let client = get_client(&state, &host_id)?;
+    let bytes = kuku_remote::base64_decode(&image_base64)
+        .ok_or_else(|| "invalid base64 image data".to_owned())?;
+    if bytes.is_empty() || bytes.len() > 24 * 1024 * 1024 {
+        return Err("pasted image must be between 1 B and 24 MiB".into());
+    }
+    let ext = file_name
+        .as_deref()
+        .and_then(|n| std::path::Path::new(n).extension().and_then(|e| e.to_str()))
+        .filter(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+        .unwrap_or("png");
+    let stamp = kuku_remote::now_epoch_ms();
+    let clean_name = format!("kuku-paste-{stamp}.{ext}");
+    let temp_dir = state.data_dir.join("staging").join("paste_tmp");
+    let _ = std::fs::create_dir_all(&temp_dir);
+    let local_tmp = temp_dir.join(&clean_name);
+    std::fs::write(&local_tmp, &bytes).map_err(|e| format!("unable to stage pasted image: {e}"))?;
+    let push_res = client
+        .upload_and_push_file_to(&local_tmp, &target_id, Some("/Downloads/KuKuShare/.kuku-paste"))
+        .await;
+    let _ = std::fs::remove_file(&local_tmp);
+    let (remote_display_path, _) = push_res?;
+    Ok(remote_display_path)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn set_agent_terminal_and_mcp_options(
+    allow_remote_terminal: Option<bool>,
+    mcp_allowed: Option<bool>,
+    mcp_allow_terminal_exec: Option<bool>,
+    mcp_allow_file_read: Option<bool>,
+    mcp_allow_file_write: Option<bool>,
+    mcp_allow_screen_capture: Option<bool>,
+    mcp_allow_gui_input: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<AgentHostStatusView, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (
+            allow_remote_terminal,
+            mcp_allowed,
+            mcp_allow_terminal_exec,
+            mcp_allow_file_read,
+            mcp_allow_file_write,
+            mcp_allow_screen_capture,
+            mcp_allow_gui_input,
+            state,
+        );
+        return Err("agent host role is not enabled in this edition".into());
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.set_terminal_and_mcp_options(
+            allow_remote_terminal,
+            mcp_allowed,
+            mcp_allow_terminal_exec,
+            mcp_allow_file_read,
+            mcp_allow_file_write,
+            mcp_allow_screen_capture,
+            mcp_allow_gui_input,
+        );
+        sync_cloud_mesh_registration_inner(&state);
+        Ok(state.agent_backend.status_view())
+    }
 }

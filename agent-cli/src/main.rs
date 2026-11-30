@@ -1,0 +1,1435 @@
+//! `kuku-remote-agent`: Standalone Headless Linux Server & Cross-Platform CLI Daemon (`docs/11` §7).
+//!
+//! Architectural Guarantees:
+//! - **Zero SSH / Zero GUI / Zero X11 / Zero OpenSSL**: Pure Rust (`rustls` + `ring` + `ed25519-dalek`
+//!   + `argon2`), single static-friendly binary for headless Linux servers (`Ubuntu`, `Debian`,
+//!   `Rocky`, `Alpine`, `Arch`, ARM64 SBCs, Docker/VM nodes).
+//! - **Mandatory E2EE + Ed25519 Host Identity**: Every LAN, Cloud Relay, and Self-Hosted Relay
+//!   connection negotiates X25519 + ChaCha20-Poly1305 E2EE and signs the session transcript with
+//!   `host_ed25519.key` (`0600`).
+//! - **Zero Plaintext PIN at Rest**: Verifies credentials via Argon2id (`pin_argon2_hash`) and a
+//!   host-key-sealed ChaCha20-Poly1305 verifier (`sealed_pin_verifier_b64`) wiped immediately
+//!   after constant-time channel-binding verification (`zeroize`).
+//! - **Persistent Multi-Session PTY Multiplexer**: Up to 32 concurrent login-shell PTY sessions
+//!   surviving network drops and device switches until natural exit or host reboot.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::Argon2;
+use kuku_proto::{
+    CloudLoginRequest, CloudQrCreateRequest, DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_KRP_PORT,
+    DEFAULT_OFFICIAL_CLOUD_URL, EntitlementPolicy, KrpInputPacket, LanDiscoveryBeacon,
+    McpTargetCapabilities, MeshDeviceRegistration, RemoteAppEntry, RemoteFileEntry, RemoteNodeKind,
+    RemoteSystemTelemetry, RemoteTargetSummary, TargetCapabilities, account_hint_for_user,
+    derive_peer_code, percent_encode, private_node_scope_id,
+};
+use kuku_remote::{
+    CloudClient, HostIdentityKeypair, PersistedCloudSession, PrivateNodeAnnounceMeta,
+    PtySessionManager, RemoteHostBackend, StandbySelfHostedConfig, base64_decode, base64_encode,
+    collect_host_system_telemetry, detect_local_lan_ips, load_cloud_session,
+    load_standby_self_hosted, now_epoch_ms, rotate_host_reconnect_secret_epoch,
+    save_cloud_session, save_standby_self_hosted, spawn_cloud_mesh_agent,
+    spawn_krp_host_server, spawn_lan_discovery_responder, spawn_private_node_standby_worker,
+    verify_exact_pin_channel_binding, zeroize_bytes, zeroize_string,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+
+fn default_krp_port() -> u16 {
+    DEFAULT_KRP_PORT
+}
+
+fn default_fs_scope() -> String {
+    "user_home".to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentDaemonConfig {
+    pub device_id: String,
+    pub host_name: String,
+    #[serde(default = "default_krp_port")]
+    pub krp_port: u16,
+    /// `"user_home"` | `"full_filesystem"`
+    #[serde(default = "default_fs_scope")]
+    pub filesystem_scope: String,
+    #[serde(default)]
+    pub pin_argon2_hash: Option<String>,
+    #[serde(default)]
+    pub sealed_pin_verifier_b64: Option<String>,
+    #[serde(default)]
+    pub bound_user_id: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_remote_terminal: bool,
+    #[serde(default)]
+    pub mcp_allowed: bool,
+    #[serde(default = "default_true")]
+    pub mcp_allow_terminal_exec: bool,
+    #[serde(default = "default_true")]
+    pub mcp_allow_file_read: bool,
+    #[serde(default)]
+    pub mcp_allow_file_write: bool,
+}
+
+fn ensure_dir_0700(data_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(data_dir)
+        .map_err(|e| format!("unable to create data directory {}: {e}", data_dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+impl AgentDaemonConfig {
+    pub fn load_or_init(data_dir: &Path) -> Result<Self, String> {
+        ensure_dir_0700(data_dir)?;
+        let cfg_path = data_dir.join("agent_config.json");
+        if let Ok(raw) = fs::read_to_string(&cfg_path) {
+            if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
+                return Ok(parsed);
+            }
+        }
+        let fresh = Self {
+            device_id: format!("kcsrv-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+            host_name: detect_server_hostname(),
+            krp_port: DEFAULT_KRP_PORT,
+            filesystem_scope: "user_home".to_owned(),
+            pin_argon2_hash: None,
+            sealed_pin_verifier_b64: None,
+            bound_user_id: None,
+            allow_remote_terminal: true,
+            mcp_allowed: false,
+            mcp_allow_terminal_exec: true,
+            mcp_allow_file_read: true,
+            mcp_allow_file_write: false,
+        };
+        fresh.save_atomic(data_dir)?;
+        Ok(fresh)
+    }
+
+    pub fn save_atomic(&self, data_dir: &Path) -> Result<(), String> {
+        ensure_dir_0700(data_dir)?;
+        let json =
+            serde_json::to_string_pretty(self).map_err(|e| format!("serialize config: {e}"))?;
+        write_file_0600_atomic(&data_dir.join("agent_config.json"), json.as_bytes())
+    }
+}
+
+fn write_file_0600_atomic(dest: &Path, contents: &[u8]) -> Result<(), String> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}",
+        dest.file_name().and_then(|s| s.to_str()).unwrap_or("cfg"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("unable to create {}: {e}", tmp.display()))?;
+        f.write_all(contents)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                format!("unable to write {}: {e}", tmp.display())
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(&tmp, contents).map_err(|e| format!("unable to write {}: {e}", tmp.display()))?;
+    }
+    fs::rename(&tmp, dest).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("unable to finalize {}: {e}", dest.display())
+    })
+}
+
+fn detect_server_hostname() -> String {
+    if let Ok(h) = fs::read_to_string("/etc/hostname") {
+        let t = h.trim();
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+    }
+    if let Ok(h) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
+        let t = h.trim();
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+    }
+    "kuku-linux-server".to_owned()
+}
+
+fn resolve_default_data_dir() -> PathBuf {
+    if let Ok(custom) = std::env::var("KUKU_AGENT_DATA_DIR") {
+        let t = custom.trim();
+        if !t.is_empty() {
+            return PathBuf::from(t);
+        }
+    }
+    #[cfg(unix)]
+    {
+        // System service running as root with explicit system dir present
+        let sys_dir = PathBuf::from("/etc/kuku-remote-agent");
+        if unsafe { libc::geteuid() } == 0 && sys_dir.is_dir() {
+            return sys_dir;
+        }
+    }
+    if let Some(cfg_home) = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        return cfg_home.join("kuku-remote-agent");
+    }
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        return home.join(".config").join("kuku-remote-agent");
+    }
+    std::env::temp_dir().join("kuku-remote-agent")
+}
+
+/// Derives a 256-bit ChaCha20-Poly1305 sealing key from the host's `host_ed25519.key` file so the
+/// channel-binding verifier secret is never stored in plaintext inside `agent_config.json`.
+fn derive_pin_sealing_key(data_dir: &Path) -> Result<[u8; 32], String> {
+    let mut raw_key = fs::read(data_dir.join("host_ed25519.key"))
+        .map_err(|e| format!("host_ed25519.key missing: {e}"))?;
+    let mut hasher = Sha256::new();
+    hasher.update(b"kuku-agent-pin-seal-v1:");
+    hasher.update(&raw_key);
+    zeroize_bytes(&mut raw_key);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+pub fn hash_and_seal_pin(data_dir: &Path, raw_pin: &str) -> Result<(String, String), String> {
+    use ring::aead::{LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+    let clean = raw_pin.trim();
+    if clean.len() < 4 || clean.len() > 32 {
+        return Err("PIN length must be between 4 and 32 characters".to_owned());
+    }
+    let _ = HostIdentityKeypair::load_or_generate(data_dir)?;
+    let mut salt_bytes = [0u8; 16];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt_bytes);
+    let salt = SaltString::encode_b64(&salt_bytes)
+        .map_err(|e| format!("SaltString encode failed: {e}"))?;
+    let phc = Argon2::default()
+        .hash_password(clean.as_bytes(), &salt)
+        .map_err(|e| format!("Argon2id hash failed: {e}"))?
+        .to_string();
+
+    let mut seal_key_bytes = derive_pin_sealing_key(data_dir)?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &seal_key_bytes)
+        .map_err(|_| "AEAD key init failed".to_owned())?;
+    zeroize_bytes(&mut seal_key_bytes);
+    let aead_key = LessSafeKey::new(unbound);
+
+    let mut nonce_bytes = [0u8; 12];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut nonce_bytes);
+    let mut in_out = clean.as_bytes().to_vec();
+    aead_key
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            ring::aead::Aad::from(b"kuku-pin-v1"),
+            &mut in_out,
+        )
+        .map_err(|_| "AEAD seal failed".to_owned())?;
+
+    let mut combined = Vec::with_capacity(12 + in_out.len());
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&in_out);
+    zeroize_bytes(&mut in_out);
+    Ok((phc, base64_encode(&combined)))
+}
+
+fn unseal_pin_for_channel_binding(data_dir: &Path, sealed_b64: &str) -> Option<String> {
+    use ring::aead::{LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+    let raw = base64_decode(sealed_b64.trim())?;
+    if raw.len() < 12 + 16 {
+        return None;
+    }
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&raw[..12]);
+    let mut ct = raw[12..].to_vec();
+
+    let mut seal_key_bytes = derive_pin_sealing_key(data_dir).ok()?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, &seal_key_bytes).ok()?;
+    zeroize_bytes(&mut seal_key_bytes);
+    let aead_key = LessSafeKey::new(unbound);
+    let plain = aead_key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            ring::aead::Aad::from(b"kuku-pin-v1"),
+            &mut ct,
+        )
+        .ok()?;
+    let s = std::str::from_utf8(plain).ok()?.to_owned();
+    zeroize_bytes(&mut ct);
+    Some(s)
+}
+
+pub fn verify_argon2_pin(phc_hash: &str, candidate: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(phc_hash.trim()) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(candidate.trim().as_bytes(), &parsed)
+        .is_ok()
+}
+
+/// Scrubs sensitive patterns before writing a single-line JSON event to `audit.jsonl` (`docs/11` §11).
+pub fn append_audit_event(
+    data_dir: &Path,
+    event_kind: &str,
+    session_id: &str,
+    detail: Option<&str>,
+) {
+    let clean_detail = detail.map(|d| {
+        let mut s: String = d.chars().filter(|c| !c.is_control()).take(240).collect();
+        for marker in ["pin=", "password=", "token=", "secret=", "Bearer "] {
+            if let Some(pos) = s.find(marker) {
+                s.replace_range(pos + marker.len().., "[REDACTED]");
+            }
+        }
+        s
+    });
+    let line_obj = serde_json::json!({
+        "ts_ms": now_epoch_ms(),
+        "event": event_kind,
+        "session_id": session_id,
+        "detail": clean_detail,
+    });
+    let Ok(mut line) = serde_json::to_string(&line_obj) else {
+        return;
+    };
+    line.push('\n');
+    let audit_path = data_dir.join("audit.jsonl");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&audit_path)
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&audit_path) {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
+pub struct HeadlessServerBackend {
+    data_dir: PathBuf,
+    staging_dir: PathBuf,
+    cfg: RwLock<AgentDaemonConfig>,
+    host_key: HostIdentityKeypair,
+    pty_mgr: PtySessionManager,
+    kick_epoch: AtomicU64,
+    active_sessions: Mutex<Vec<String>>,
+}
+
+impl HeadlessServerBackend {
+    pub fn new(data_dir: PathBuf, cfg: AgentDaemonConfig) -> Result<Self, String> {
+        let staging_dir = data_dir.join("staging");
+        let _ = fs::create_dir_all(&staging_dir);
+        let host_key = HostIdentityKeypair::load_or_generate(&data_dir)?;
+        Ok(Self {
+            data_dir,
+            staging_dir,
+            cfg: RwLock::new(cfg),
+            host_key,
+            pty_mgr: PtySessionManager::new(),
+            kick_epoch: AtomicU64::new(0),
+            active_sessions: Mutex::new(Vec::new()),
+        })
+    }
+
+    pub fn kick_all_controllers(&self, reason: &str) {
+        rotate_host_reconnect_secret_epoch();
+        self.kick_epoch.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.active_sessions.lock() {
+            g.clear();
+        }
+        append_audit_event(&self.data_dir, "kick_all_controllers", "local_cli", Some(reason));
+    }
+
+    pub fn set_bound_user_id(&self, uid: Option<String>) {
+        if let Ok(mut g) = self.cfg.write() {
+            g.bound_user_id = uid;
+            let _ = g.save_atomic(&self.data_dir);
+        }
+    }
+
+    fn fs_root_for_scope(scope: &str) -> PathBuf {
+        if scope == "full_filesystem" {
+            #[cfg(windows)]
+            {
+                return PathBuf::from("C:\\");
+            }
+            #[cfg(not(windows))]
+            {
+                return PathBuf::from("/");
+            }
+        }
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    pub fn resolve_scoped_path(
+        &self,
+        raw_path: Option<&str>,
+    ) -> Result<(PathBuf, String, Option<String>), String> {
+        let scope = self
+            .cfg
+            .read()
+            .map(|c| c.filesystem_scope.clone())
+            .unwrap_or_else(|_| "user_home".to_owned());
+        let root = Self::fs_root_for_scope(&scope);
+        let trimmed = raw_path.unwrap_or("").trim();
+
+        let mut rel_parts: Vec<String> = Vec::new();
+        for comp in Path::new(trimmed).components() {
+            match comp {
+                Component::Normal(os) => {
+                    let s = os.to_string_lossy();
+                    if !s.is_empty() {
+                        rel_parts.push(s.into_owned());
+                    }
+                }
+                Component::ParentDir => {
+                    return Err("PATH_TRAVERSAL_FORBIDDEN: '..' is not allowed".to_owned());
+                }
+                _ => {}
+            }
+        }
+
+        let mut fs_path = root.clone();
+        for p in &rel_parts {
+            fs_path.push(p);
+        }
+
+        // Prevent symlink escape when scoped to `user_home`
+        if scope != "full_filesystem" {
+            if let (Ok(canon_root), Ok(canon_target)) =
+                (fs::canonicalize(&root), fs::canonicalize(&fs_path))
+            {
+                if !canon_target.starts_with(&canon_root) {
+                    return Err("FILESYSTEM_SCOPE_DENIED: symlink points outside user_home".to_owned());
+                }
+            }
+        }
+
+        let display_path = if rel_parts.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", rel_parts.join("/"))
+        };
+        let parent_path = if rel_parts.is_empty() {
+            None
+        } else if rel_parts.len() == 1 {
+            Some("/".to_owned())
+        } else {
+            Some(format!("/{}", rel_parts[..rel_parts.len() - 1].join("/")))
+        };
+        Ok((fs_path, display_path, parent_path))
+    }
+}
+
+impl RemoteHostBackend for HeadlessServerBackend {
+    fn host_identity(&self) -> (String, String, String) {
+        let cfg = self.cfg.read().unwrap();
+        (cfg.device_id.clone(), cfg.host_name.clone(), "linux".to_owned())
+    }
+
+    fn host_identity_keypair(&self) -> Option<&HostIdentityKeypair> {
+        Some(&self.host_key)
+    }
+
+    fn pty_manager(&self) -> Option<&PtySessionManager> {
+        Some(&self.pty_mgr)
+    }
+
+    fn allows_remote_terminal(&self) -> bool {
+        self.cfg
+            .read()
+            .map(|c| c.allow_remote_terminal)
+            .unwrap_or(true)
+    }
+
+    fn check_mcp_permission(&self, mcp_origin: bool, scope: &str) -> Result<(), String> {
+        if !mcp_origin {
+            return Ok(());
+        }
+        let cfg = self
+            .cfg
+            .read()
+            .map_err(|_| "MCP_SCOPE_DENIED: config lock poisoned".to_owned())?;
+        if !cfg.mcp_allowed {
+            return Err(
+                "MCP_SCOPE_DENIED: headless server has not enabled --allow-mcp in agent_config.json"
+                    .to_owned(),
+            );
+        }
+        let ok = match scope {
+            "terminal" | "terminal_exec" => cfg.mcp_allow_terminal_exec,
+            "file_read" => cfg.mcp_allow_file_read,
+            "file_write" => cfg.mcp_allow_file_write,
+            "screen_capture" | "gui_input" => false,
+            _ => false,
+        };
+        if !ok {
+            return Err(format!("MCP_SCOPE_DENIED: scope '{scope}' is disabled on this server"));
+        }
+        Ok(())
+    }
+
+    fn system_telemetry(&self, _target_id: &str) -> Option<RemoteSystemTelemetry> {
+        Some(collect_host_system_telemetry(self.pty_mgr.active_count(), false))
+    }
+
+    fn requires_pin(&self) -> bool {
+        self.cfg
+            .read()
+            .map(|c| c.pin_argon2_hash.is_some() || c.sealed_pin_verifier_b64.is_some())
+            .unwrap_or(true)
+    }
+
+    fn verify_pin(&self, pin: Option<&str>) -> bool {
+        let Some(candidate) = pin.map(str::trim).filter(|s| !s.is_empty()) else {
+            return !self.requires_pin();
+        };
+        let hash_opt = self
+            .cfg
+            .read()
+            .ok()
+            .and_then(|c| c.pin_argon2_hash.clone());
+        match hash_opt {
+            Some(phc) => verify_argon2_pin(&phc, candidate),
+            None => false,
+        }
+    }
+
+    fn verify_pin_channel_bound(&self, transcript_id: &[u8; 32], proof: &str) -> Option<bool> {
+        let sealed_opt = self
+            .cfg
+            .read()
+            .ok()
+            .and_then(|c| c.sealed_pin_verifier_b64.clone())?;
+        let mut plain_pin = unseal_pin_for_channel_binding(&self.data_dir, &sealed_opt)?;
+        let ok = verify_exact_pin_channel_binding(transcript_id, proof, &plain_pin);
+        zeroize_string(&mut plain_pin);
+        Some(ok)
+    }
+
+    fn bound_account_user_id(&self) -> Option<String> {
+        self.cfg.read().ok().and_then(|c| c.bound_user_id.clone())
+    }
+
+    fn session_kick_epoch(&self) -> u64 {
+        self.kick_epoch.load(Ordering::SeqCst)
+    }
+
+    fn session_kick_message(&self) -> (String, String) {
+        (
+            "kicked_by_host_user".to_owned(),
+            "Server administrator terminated active remote sessions".to_owned(),
+        )
+    }
+
+    fn on_controller_connected(
+        &self,
+        session_id: &str,
+        client_name: &str,
+        client_platform: &str,
+        peer_desc: &str,
+        is_relay: bool,
+    ) {
+        if let Ok(mut list) = self.active_sessions.lock() {
+            list.push(session_id.to_owned());
+        }
+        append_audit_event(
+            &self.data_dir,
+            "controller_connected",
+            session_id,
+            Some(&format!(
+                "client={client_name} platform={client_platform} peer={peer_desc} relay={is_relay}"
+            )),
+        );
+    }
+
+    fn on_controller_activity(
+        &self,
+        session_id: &str,
+        activity_kind: &str,
+        detail: Option<&str>,
+    ) {
+        if matches!(
+            activity_kind,
+            "terminal_session"
+                | "terminal_open"
+                | "mcp_terminal_open"
+                | "terminal_attach"
+                | "terminal_close"
+                | "exec_command"
+                | "mcp_exec_command"
+                | "mcp_command"
+                | "file_upload"
+                | "file_download"
+        ) {
+            append_audit_event(&self.data_dir, activity_kind, session_id, detail);
+        }
+    }
+
+    fn on_controller_disconnected(&self, session_id: &str) {
+        if let Ok(mut list) = self.active_sessions.lock() {
+            list.retain(|s| s != session_id);
+        }
+        append_audit_event(&self.data_dir, "controller_disconnected", session_id, None);
+    }
+
+    fn staging_dir(&self) -> PathBuf {
+        self.staging_dir.clone()
+    }
+
+    fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+        let cfg = self.cfg.read().unwrap();
+        let mcp = McpTargetCapabilities {
+            mcp_allowed: cfg.mcp_allowed,
+            allow_terminal_exec: cfg.mcp_allow_terminal_exec,
+            allow_file_read: cfg.mcp_allow_file_read,
+            allow_file_write: cfg.mcp_allow_file_write,
+            allow_screen_capture: false,
+            allow_gui_input: false,
+            ..Default::default()
+        };
+        vec![RemoteTargetSummary {
+            id: "primary".to_owned(),
+            name: cfg.host_name.clone(),
+            status: "online".to_owned(),
+            resolution: (0, 0),
+            refresh_rate: 0,
+            android_api: None,
+            capabilities: TargetCapabilities::for_linux_server(&cfg.filesystem_scope, mcp),
+            battery_percent: None,
+        }]
+    }
+
+    fn start_target(&self, _target_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn stop_target(&self, _target_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn clone_target(&self, _target_id: &str, _new_name: Option<&str>) -> Result<String, String> {
+        Err("CAPABILITY_UNSUPPORTED: headless server cannot be cloned".to_owned())
+    }
+
+    fn list_apps(&self, _target_id: &str) -> Result<Vec<RemoteAppEntry>, String> {
+        Ok(Vec::new())
+    }
+
+    fn launch_app(
+        &self,
+        _target_id: &str,
+        _package_name: &str,
+        _auto_start: bool,
+        _orientation: Option<&str>,
+    ) -> Result<String, String> {
+        Err("CAPABILITY_UNSUPPORTED: headless Linux server has no GUI applications".to_owned())
+    }
+
+    fn install_staged_package(
+        &self,
+        _target_id: &str,
+        _package_path: &Path,
+        _auto_launch: bool,
+    ) -> Result<(Option<String>, String), String> {
+        Err("CAPABILITY_UNSUPPORTED: APK installation requires Android target".to_owned())
+    }
+
+    fn list_remote_files(
+        &self,
+        _target_id: &str,
+        path: Option<&str>,
+    ) -> Result<(String, Option<String>, Vec<RemoteFileEntry>), String> {
+        let (fs_dir, display_dir, parent) = self.resolve_scoped_path(path)?;
+        let rd = fs::read_dir(&fs_dir)
+            .map_err(|e| format!("unable to read directory {display_dir}: {e}"))?;
+        let mut entries = Vec::new();
+        for item in rd.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+            let size_bytes = if is_dir { 0 } else { meta.len() };
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let child_path = if display_dir == "/" {
+                format!("/{name}")
+            } else {
+                format!("{display_dir}/{name}")
+            };
+            entries.push(RemoteFileEntry {
+                name,
+                path: child_path,
+                is_dir,
+                size_bytes,
+                modified_ms,
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.is_dir
+                .cmp(&a.is_dir)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok((display_dir, parent, entries))
+    }
+
+    fn create_remote_dir(&self, _target_id: &str, path: &str) -> Result<(), String> {
+        let (fs_dir, display_dir, _) = self.resolve_scoped_path(Some(path))?;
+        if display_dir == "/" {
+            return Err("cannot recreate root directory".to_owned());
+        }
+        fs::create_dir_all(&fs_dir).map_err(|e| format!("create_dir failed: {e}"))
+    }
+
+    fn delete_remote_file(&self, _target_id: &str, path: &str) -> Result<(), String> {
+        let (fs_path, display_path, _) = self.resolve_scoped_path(Some(path))?;
+        if display_path == "/" {
+            return Err("cannot delete root directory".to_owned());
+        }
+        let meta = fs::metadata(&fs_path).map_err(|e| format!("not found: {e}"))?;
+        if meta.is_dir() {
+            fs::remove_dir_all(&fs_path).map_err(|e| format!("delete dir failed: {e}"))
+        } else {
+            fs::remove_file(&fs_path).map_err(|e| format!("delete file failed: {e}"))
+        }
+    }
+
+    fn push_staged_file_to(
+        &self,
+        _target_id: &str,
+        staged_path: &Path,
+        original_name: &str,
+        dest_dir: Option<&str>,
+    ) -> Result<String, String> {
+        let target_dir_str = dest_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("/Downloads/KuKuShare");
+        let (fs_dir, display_dir, _) = self.resolve_scoped_path(Some(target_dir_str))?;
+        fs::create_dir_all(&fs_dir).map_err(|e| format!("unable to create destination dir: {e}"))?;
+        let clean_name = Path::new(original_name)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("uploaded.bin");
+        let dest = fs_dir.join(clean_name);
+        fs::copy(staged_path, &dest).map_err(|e| format!("copy failed: {e}"))?;
+        if display_dir == "/" {
+            Ok(format!("/{clean_name}"))
+        } else {
+            Ok(format!("{display_dir}/{clean_name}"))
+        }
+    }
+
+    fn stage_remote_file_for_download(
+        &self,
+        _target_id: &str,
+        remote_path: &str,
+    ) -> Result<(PathBuf, String, bool), String> {
+        let (fs_path, display_path, _) = self.resolve_scoped_path(Some(remote_path))?;
+        if display_path == "/" || !fs_path.is_file() {
+            return Err("target path is not a regular file".to_owned());
+        }
+        let name = fs_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("download.bin")
+            .to_owned();
+        Ok((fs_path, name, false))
+    }
+
+    fn latest_frame_seq(&self, _target_id: &str) -> Option<u32> {
+        None
+    }
+
+    fn latest_rgba_frame(&self, _target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+        None
+    }
+
+    fn set_clipboard(&self, _target_id: &str, _text: &str) -> Result<(), String> {
+        Err("CAPABILITY_UNSUPPORTED: headless Linux server has no GUI clipboard".to_owned())
+    }
+
+    fn get_clipboard(&self, _target_id: &str) -> Result<String, String> {
+        Err("CAPABILITY_UNSUPPORTED: headless Linux server has no GUI clipboard".to_owned())
+    }
+
+    fn dispatch_input(&self, _target_id: &str, _packet: KrpInputPacket) -> Result<(), String> {
+        Err("CAPABILITY_UNSUPPORTED: headless Linux server has no GUI display input".to_owned())
+    }
+}
+
+fn build_systemd_unit(exe_path: &Path, data_dir: &Path) -> String {
+    format!(
+        "[Unit]\n\
+         Description=KuKu Remote Headless Server Agent (Zero-SSH E2EE PTY & MCP Host)\n\
+         After=network-online.target\n\
+         Wants=network-online.target\n\n\
+         [Service]\n\
+         Type=simple\n\
+         ExecStart=\"{}\" daemon --data-dir \"{}\"\n\
+         Restart=always\n\
+         RestartSec=3\n\
+         UMask=0077\n\
+         OOMScoreAdjust=-500\n\
+         KillMode=process\n\n\
+         [Install]\n\
+         WantedBy=multi-user.target\n",
+        exe_path.display(),
+        data_dir.display()
+    )
+}
+
+fn compute_sas_code_6(pubkey_hex: &str, qr_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"kuku-qr-sas-v1:");
+    hasher.update(pubkey_hex.as_bytes());
+    hasher.update(b":");
+    hasher.update(qr_id.as_bytes());
+    let digest = hasher.finalize();
+    let num = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) % 1_000_000;
+    format!("{num:06}")
+}
+
+fn print_usage() {
+    eprintln!(
+        "kuku-remote-agent v{} — Headless E2EE Remote Terminal & MCP Server Agent\n\n\
+         USAGE:\n\
+           kuku-remote-agent daemon [--data-dir <dir>] [--name <name>] [--port <u16>] [--fs-scope user_home|full_filesystem] [--allow-mcp]\n\
+           kuku-remote-agent set-pin [--data-dir <dir>] [--stdin | --pin <code> | --clear]\n\
+           kuku-remote-agent bind [--data-dir <dir>] [--name <name>] [--cloud-url <url>] [--email <email> [--password-stdin]]\n\
+           kuku-remote-agent private-relay [--data-dir <dir>] --ws-url <ws://host:port> [--key <access_key>]\n\
+           kuku-remote-agent status [--data-dir <dir>] [--json]\n\
+           kuku-remote-agent audit [--data-dir <dir>] [--tail <lines>]\n\
+           kuku-remote-agent kick-all [--data-dir <dir>]\n\
+           kuku-remote-agent systemd-install [--data-dir <dir>] [--write <unit_path>]\n",
+        kuku_proto::KUKU_APP_DISPLAY_VERSION
+    );
+}
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let subcmd = args.first().map(String::as_str).unwrap_or("help");
+
+    let mut data_dir = resolve_default_data_dir();
+    let mut i = 1usize;
+    while i < args.len() {
+        if args[i] == "--data-dir" && i + 1 < args.len() {
+            data_dir = PathBuf::from(&args[i + 1]);
+            break;
+        }
+        i += 1;
+    }
+
+    if let Err(err) = run_cli(subcmd, &args[1..], &data_dir).await {
+        eprintln!("error: {err}");
+        std::process::exit(1);
+    }
+}
+
+async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), String> {
+    match subcmd {
+        "set-pin" => {
+            let mut cfg = AgentDaemonConfig::load_or_init(data_dir)?;
+            if rest.iter().any(|a| a == "--clear") {
+                cfg.pin_argon2_hash = None;
+                cfg.sealed_pin_verifier_b64 = None;
+                cfg.save_atomic(data_dir)?;
+                append_audit_event(data_dir, "pin_cleared", "local_cli", None);
+                println!("PIN cleared.");
+                return Ok(());
+            }
+            let mut raw_pin = String::new();
+            if let Some(pos) = rest.iter().position(|a| a == "--pin") {
+                raw_pin = rest.get(pos + 1).cloned().unwrap_or_default();
+            } else {
+                if !rest.iter().any(|a| a == "--stdin") {
+                    eprint!("Enter new Security PIN (4-32 chars): ");
+                    let _ = std::io::stderr().flush();
+                }
+                std::io::stdin()
+                    .read_line(&mut raw_pin)
+                    .map_err(|e| format!("failed reading PIN from stdin: {e}"))?;
+            }
+            let res = hash_and_seal_pin(data_dir, &raw_pin);
+            zeroize_string(&mut raw_pin);
+            let (phc, sealed) = res?;
+            cfg.pin_argon2_hash = Some(phc);
+            cfg.sealed_pin_verifier_b64 = Some(sealed);
+            cfg.save_atomic(data_dir)?;
+            append_audit_event(data_dir, "pin_updated_argon2id", "local_cli", None);
+            println!("Security PIN updated (Argon2id + ChaCha20-Poly1305 sealed).");
+            Ok(())
+        }
+        "bind" => {
+            let mut cfg = AgentDaemonConfig::load_or_init(data_dir)?;
+            let host_key = HostIdentityKeypair::load_or_generate(data_dir)?;
+            let mut cloud_url = DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
+            let mut email = String::new();
+            let mut custom_name: Option<String> = None;
+            let mut j = 0usize;
+            while j < rest.len() {
+                match rest[j].as_str() {
+                    "--cloud-url" if j + 1 < rest.len() => {
+                        cloud_url = rest[j + 1].trim().trim_end_matches('/').to_owned();
+                        j += 2;
+                    }
+                    "--name" if j + 1 < rest.len() => {
+                        let nm = rest[j + 1].trim();
+                        if !nm.is_empty() {
+                            custom_name = Some(nm.chars().take(64).collect());
+                        }
+                        j += 2;
+                    }
+                    "--email" if j + 1 < rest.len() => {
+                        email = rest[j + 1].trim().to_owned();
+                        j += 2;
+                    }
+                    _ => j += 1,
+                }
+            }
+            if let Some(nm) = custom_name {
+                cfg.host_name = nm;
+                cfg.save_atomic(data_dir)?;
+            }
+
+            let cli = CloudClient::new(&cloud_url);
+
+            // Default Mode A (`docs/11` §4.2): Zero-password Cloud QR / Shortcode Pairing!
+            if email.is_empty() {
+                let create_req = CloudQrCreateRequest {
+                    device_id: cfg.device_id.clone(),
+                    device_name: cfg.host_name.clone(),
+                    os_platform: "linux_server".to_owned(),
+                    node_kind: RemoteNodeKind::LinuxServer,
+                    apk_flavor: None,
+                    public_key_hex: host_key.pubkey_hex(),
+                };
+                let created = cli.qr_create(&create_req).await?;
+                let nonce = uuid::Uuid::new_v4().simple().to_string();
+                let qr_uri = format!(
+                    "kukuremote://qrlogin?v=1&id={}&n={}&dev={}&name={}&os=linux_server&pk={}&lan=&cid={}&cloud={}",
+                    percent_encode(&created.qr_id),
+                    percent_encode(&nonce),
+                    percent_encode(&cfg.device_id),
+                    percent_encode(&cfg.host_name),
+                    percent_encode(&host_key.pubkey_hex()),
+                    percent_encode(&created.qr_id),
+                    percent_encode(&cloud_url),
+                );
+                let sas = compute_sas_code_6(&host_key.pubkey_hex(), &created.qr_id);
+                println!("╭────────────────────────────────────────────────────────────────────╮");
+                println!("│  KuKu Remote Headless Server Zero-Password Cloud Pairing           │");
+                println!("╰────────────────────────────────────────────────────────────────────╯");
+                println!("  Server Name : {}", cfg.host_name);
+                println!("  Device ID   : {} (Peer ID: {})", cfg.device_id, derive_peer_code(&cfg.device_id));
+                println!("  SAS Code    : {}-{}  (verify on your phone / PC)", &sas[..3], &sas[3..]);
+                println!("  Pairing ID  : {}", created.qr_id);
+                println!("  Pairing URI : {qr_uri}");
+                println!("\nOpen KuKu Remote on your signed-in phone or PC -> Scan / Paste Pairing URI to authorize (valid 3m)...");
+
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+                let mut announced_scan = false;
+                while tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    if let Ok(st) = cli.qr_status(&created.qr_id, &created.secret).await {
+                        if st.status == "scanned" && !announced_scan {
+                            announced_scan = true;
+                            println!(
+                                "  [Scanned] {} — please tap Confirm on your device...",
+                                st.scanner_email.as_deref().unwrap_or("authorized device")
+                            );
+                        }
+                        if let Some(resp) = st.login {
+                            save_cloud_session(
+                                data_dir,
+                                &PersistedCloudSession {
+                                    cloud_base_url: cloud_url.clone(),
+                                    access_token: resp.access_token,
+                                    refresh_token: resp.refresh_token,
+                                    lease: resp.lease.clone(),
+                                },
+                            )?;
+                            cfg.bound_user_id = Some(resp.lease.user_id.clone());
+                            cfg.save_atomic(data_dir)?;
+                            append_audit_event(
+                                data_dir,
+                                "cloud_qr_bound",
+                                "local_cli",
+                                Some(&format!("user_id={}", resp.lease.user_id)),
+                            );
+                            println!(
+                                "  [Confirmed] Bound {} ({}) to KuKu Cloud account {}.",
+                                cfg.host_name, cfg.device_id, resp.lease.email
+                            );
+                            return Ok(());
+                        }
+                        if st.status == "expired" {
+                            break;
+                        }
+                    }
+                }
+                return Err("QR pairing challenge expired before confirmation; re-run 'kuku-remote-agent bind'".to_owned());
+            }
+
+            let mut password = String::new();
+            if !rest.iter().any(|a| a == "--password-stdin") {
+                eprint!("Enter KuKu Cloud password for {email}: ");
+                let _ = std::io::stderr().flush();
+            }
+            std::io::stdin()
+                .read_line(&mut password)
+                .map_err(|e| format!("failed reading password: {e}"))?;
+            let clean_pw = password.trim().to_owned();
+            zeroize_string(&mut password);
+
+            let login_req = CloudLoginRequest {
+                email: email.clone(),
+                password: clean_pw,
+                device_id: cfg.device_id.clone(),
+                device_name: cfg.host_name.clone(),
+                os_platform: "linux".to_owned(),
+                node_kind: RemoteNodeKind::LinuxServer,
+                apk_flavor: None,
+                public_key_hex: host_key.pubkey_hex(),
+            };
+            let resp = cli.login(&login_req).await?;
+            save_cloud_session(
+                data_dir,
+                &PersistedCloudSession {
+                    cloud_base_url: cloud_url.clone(),
+                    access_token: resp.access_token,
+                    refresh_token: resp.refresh_token,
+                    lease: resp.lease.clone(),
+                },
+            )?;
+            cfg.bound_user_id = Some(resp.lease.user_id.clone());
+            cfg.save_atomic(data_dir)?;
+            append_audit_event(
+                data_dir,
+                "cloud_account_bound",
+                "local_cli",
+                Some(&format!("user_id={}", resp.lease.user_id)),
+            );
+            println!(
+                "Bound {} ({}) to KuKu Cloud user {}.",
+                cfg.host_name, cfg.device_id, resp.lease.email
+            );
+            Ok(())
+        }
+        "private-relay" => {
+            let mut cfg = AgentDaemonConfig::load_or_init(data_dir)?;
+            let mut ws_url = String::new();
+            let mut access_key: Option<String> = None;
+            let mut j = 0usize;
+            while j < rest.len() {
+                match rest[j].as_str() {
+                    "--ws-url" if j + 1 < rest.len() => {
+                        ws_url = rest[j + 1].trim().to_owned();
+                        j += 2;
+                    }
+                    "--key" if j + 1 < rest.len() => {
+                        access_key = Some(rest[j + 1].trim().to_owned());
+                        j += 2;
+                    }
+                    _ => j += 1,
+                }
+            }
+            if ws_url.is_empty() {
+                return Err("--ws-url <ws://relay-host:port> is required".to_owned());
+            }
+            let peer_code = derive_peer_code(&cfg.device_id);
+            let sh_cfg = StandbySelfHostedConfig {
+                ws_url: ws_url.clone(),
+                room_id: peer_code.clone(),
+                access_token: access_key.clone(),
+            };
+            save_standby_self_hosted(data_dir, &sh_cfg)?;
+            if cfg.bound_user_id.is_none() {
+                if let Some(ref k) = access_key {
+                    cfg.bound_user_id = Some(private_node_scope_id(Some(k)));
+                    cfg.save_atomic(data_dir)?;
+                }
+            }
+            println!(
+                "Configured Private Self-Hosted Relay ({ws_url}) · Peer ID: {peer_code}"
+            );
+            Ok(())
+        }
+        "status" => {
+            let cfg = AgentDaemonConfig::load_or_init(data_dir)?;
+            let host_key = HostIdentityKeypair::load_or_generate(data_dir)?;
+            let cloud = load_cloud_session(data_dir);
+            let sh = load_standby_self_hosted(data_dir);
+            let peer_code = derive_peer_code(&cfg.device_id);
+            let status_json = serde_json::json!({
+                "version": kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                "device_id": cfg.device_id,
+                "peer_code": peer_code,
+                "host_name": cfg.host_name,
+                "ed25519_pubkey_hex": host_key.pubkey_hex(),
+                "krp_port": cfg.krp_port,
+                "filesystem_scope": cfg.filesystem_scope,
+                "pin_configured": cfg.pin_argon2_hash.is_some(),
+                "allow_remote_terminal": cfg.allow_remote_terminal,
+                "mcp_allowed": cfg.mcp_allowed,
+                "cloud_bound_email": cloud.as_ref().map(|c| c.lease.email.clone()),
+                "private_relay_ws": sh.as_ref().map(|s| s.ws_url.clone()),
+                "data_dir": data_dir.display().to_string(),
+            });
+            if rest.iter().any(|a| a == "--json") {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&status_json).unwrap_or_default()
+                );
+            } else {
+                println!("KuKu Remote Headless Agent v{}", kuku_proto::KUKU_APP_DISPLAY_VERSION);
+                println!("  Device ID      : {} (Peer ID: {})", cfg.device_id, peer_code);
+                println!("  Hostname       : {}", cfg.host_name);
+                println!("  Ed25519 PubKey : {}", host_key.pubkey_hex());
+                println!("  LAN KRP Port   : {}", cfg.krp_port);
+                println!("  FS Scope       : {}", cfg.filesystem_scope);
+                println!("  Security PIN   : {}", if cfg.pin_argon2_hash.is_some() { "enabled (Argon2id)" } else { "not set" });
+                println!("  MCP Automation : {}", if cfg.mcp_allowed { "enabled" } else { "disabled" });
+                println!(
+                    "  Cloud Binding  : {}",
+                    cloud
+                        .as_ref()
+                        .map(|c| format!("{} ({})", c.lease.email, c.cloud_base_url))
+                        .unwrap_or_else(|| "unbound".to_owned())
+                );
+                println!(
+                    "  Private Relay  : {}",
+                    sh.as_ref()
+                        .map(|s| s.ws_url.clone())
+                        .unwrap_or_else(|| "not configured".to_owned())
+                );
+            }
+            Ok(())
+        }
+        "audit" => {
+            let mut tail_lines = 50usize;
+            let mut j = 0usize;
+            while j < rest.len() {
+                if rest[j] == "--tail" && j + 1 < rest.len() {
+                    tail_lines = rest[j + 1].parse::<usize>().unwrap_or(50).clamp(1, 5000);
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            let audit_path = data_dir.join("audit.jsonl");
+            if !audit_path.is_file() {
+                println!("No audit entries recorded yet at {}", audit_path.display());
+                return Ok(());
+            }
+            let raw = fs::read_to_string(&audit_path)
+                .map_err(|e| format!("unable to read {}: {e}", audit_path.display()))?;
+            let all_lines: Vec<&str> = raw.lines().collect();
+            let start = all_lines.len().saturating_sub(tail_lines);
+            for line in &all_lines[start..] {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        "kick-all" => {
+            ensure_dir_0700(data_dir)?;
+            write_file_0600_atomic(&data_dir.join("kick.signal"), b"kick\n")?;
+            println!("Dispatched kick-all signal to running kuku-remote-agent daemon.");
+            Ok(())
+        }
+        "systemd-install" => {
+            let exe = std::env::current_exe()
+                .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/kuku-remote-agent"));
+            let unit = build_systemd_unit(&exe, data_dir);
+            if let Some(pos) = rest.iter().position(|a| a == "--write") {
+                if let Some(dest) = rest.get(pos + 1) {
+                    fs::write(dest, unit.as_bytes())
+                        .map_err(|e| format!("unable to write systemd unit {dest}: {e}"))?;
+                    println!("Wrote systemd unit to {dest}");
+                    return Ok(());
+                }
+            }
+            print!("{unit}");
+            Ok(())
+        }
+        "daemon" => run_daemon(rest, data_dir).await,
+        _ => {
+            print_usage();
+            Ok(())
+        }
+    }
+}
+
+async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
+    let mut cfg = AgentDaemonConfig::load_or_init(data_dir)?;
+    let mut changed = false;
+    let mut j = 0usize;
+    while j < rest.len() {
+        match rest[j].as_str() {
+            "--name" if j + 1 < rest.len() => {
+                let nm = rest[j + 1].trim();
+                if !nm.is_empty() {
+                    cfg.host_name = nm.chars().take(64).collect();
+                    changed = true;
+                }
+                j += 2;
+            }
+            "--port" if j + 1 < rest.len() => {
+                cfg.krp_port = rest[j + 1]
+                    .parse::<u16>()
+                    .map_err(|_| "invalid --port value".to_owned())?;
+                changed = true;
+                j += 2;
+            }
+            "--fs-scope" if j + 1 < rest.len() => {
+                let sc = rest[j + 1].trim();
+                if !matches!(sc, "user_home" | "full_filesystem") {
+                    return Err("--fs-scope must be 'user_home' or 'full_filesystem'".to_owned());
+                }
+                cfg.filesystem_scope = sc.to_owned();
+                changed = true;
+                j += 2;
+            }
+            "--allow-mcp" => {
+                cfg.mcp_allowed = true;
+                changed = true;
+                j += 1;
+            }
+            "--allow-mcp-write" => {
+                cfg.mcp_allowed = true;
+                cfg.mcp_allow_file_write = true;
+                changed = true;
+                j += 1;
+            }
+            _ => j += 1,
+        }
+    }
+    if changed {
+        cfg.save_atomic(data_dir)?;
+    }
+
+    let cloud_sess = load_cloud_session(data_dir);
+    let standby_sh = load_standby_self_hosted(data_dir);
+    if cloud_sess.is_none() && standby_sh.is_none() && cfg.pin_argon2_hash.is_none() {
+        return Err(
+            "refusing to start unauthenticated daemon: set a PIN ('kuku-remote-agent set-pin'), bind a Cloud account ('bind'), or configure a Private Relay ('private-relay')"
+                .to_owned(),
+        );
+    }
+
+    let preferred_port = cfg.krp_port;
+    let device_id = cfg.device_id.clone();
+    let host_name = cfg.host_name.clone();
+    let backend = Arc::new(HeadlessServerBackend::new(data_dir.to_path_buf(), cfg)?);
+    if let Some(ref cs) = cloud_sess {
+        backend.set_bound_user_id(Some(cs.lease.user_id.clone()));
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let backend_dyn: Arc<dyn RemoteHostBackend> = Arc::clone(&backend) as Arc<dyn RemoteHostBackend>;
+
+    let bound_port = if preferred_port > 0 {
+        let p = spawn_krp_host_server(
+            &format!("0.0.0.0:{preferred_port}"),
+            Arc::clone(&backend_dyn),
+            shutdown_rx.clone(),
+        )
+        .or_else(|_| spawn_krp_host_server("0.0.0.0:0", Arc::clone(&backend_dyn), shutdown_rx.clone()))?;
+        let beacon_backend = Arc::clone(&backend);
+        spawn_lan_discovery_responder(
+            DEFAULT_DISCOVERY_UDP_PORT,
+            Arc::new(move || {
+                let (hid, hname, _) = beacon_backend.host_identity();
+                LanDiscoveryBeacon {
+                    protocol_version: 1,
+                    host_id: hid,
+                    host_name: hname,
+                    platform: "linux".to_owned(),
+                    krp_port: p,
+                    requires_pin: beacon_backend.requires_pin(),
+                    target_count: 1,
+                    running_count: 1,
+                    account_id_hint: beacon_backend
+                        .bound_account_user_id()
+                        .map(|u| account_hint_for_user(&u)),
+                }
+            }),
+            shutdown_rx.clone(),
+        );
+        p
+    } else {
+        0
+    };
+
+    let _cloud_handle = cloud_sess.map(|cs| {
+        let lan_addrs = if bound_port > 0 {
+            detect_local_lan_ips(bound_port)
+        } else {
+            Vec::new()
+        };
+        let reg = MeshDeviceRegistration {
+            device_id: device_id.clone(),
+            display_name: host_name.clone(),
+            os_platform: "linux".to_owned(),
+            node_kind: RemoteNodeKind::LinuxServer,
+            apk_flavor: None,
+            public_key_hex: backend.host_key.pubkey_hex(),
+            krp_port: bound_port,
+            lan_addrs,
+            wan_addrs: Vec::new(),
+            requires_pin: backend.requires_pin(),
+            targets: backend.list_targets(),
+        };
+        spawn_cloud_mesh_agent(
+            cs.cloud_base_url,
+            cs.access_token,
+            reg,
+            cs.lease.policy.clone(),
+            Some(Arc::clone(&backend_dyn)),
+        )
+    });
+
+    let _private_sh_tx = standby_sh.map(|sh_cfg| {
+        spawn_private_node_standby_worker(
+            sh_cfg,
+            PrivateNodeAnnounceMeta {
+                node_kind: RemoteNodeKind::LinuxServer,
+                apk_flavor: None,
+                krp_port: bound_port,
+            },
+            Arc::clone(&backend_dyn),
+        )
+    });
+
+    append_audit_event(
+        data_dir,
+        "daemon_started",
+        "system",
+        Some(&format!("port={bound_port} peer_code={}", derive_peer_code(&device_id))),
+    );
+    eprintln!(
+        "kuku-remote-agent online · host={} · id={} (Peer ID: {}) · port={} · pubkey={}",
+        host_name,
+        device_id,
+        derive_peer_code(&device_id),
+        bound_port,
+        backend.host_key.pubkey_hex()
+    );
+
+    let kick_file = data_dir.join("kick.signal");
+    let mut ticker = tokio::time::interval(Duration::from_millis(800));
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                break;
+            }
+            _ = ticker.tick() => {
+                if kick_file.exists() {
+                    let _ = fs::remove_file(&kick_file);
+                    backend.kick_all_controllers("cli_kick_signal");
+                }
+            }
+        }
+    }
+
+    let _ = shutdown_tx.send(true);
+    let _ = EntitlementPolicy::default();
+    let _ = std::io::stdin().bytes();
+    append_audit_event(data_dir, "daemon_stopped", "system", None);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kuku_remote::compute_pin_channel_binding;
+
+    #[test]
+    fn argon2id_and_sealed_channel_binding_pin_roundtrip_without_plaintext_storage() {
+        let dir = std::env::temp_dir().join(format!("kuku-agent-cli-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let cfg = AgentDaemonConfig::load_or_init(&dir).unwrap();
+        let (phc, sealed) = hash_and_seal_pin(&dir, "Secret#9876").unwrap();
+        assert!(phc.starts_with("$argon2id$"));
+        assert!(!phc.contains("Secret#9876"));
+        assert!(!sealed.contains("Secret#9876"));
+
+        let mut updated = cfg;
+        updated.pin_argon2_hash = Some(phc);
+        updated.sealed_pin_verifier_b64 = Some(sealed);
+        updated.save_atomic(&dir).unwrap();
+
+        let raw_on_disk = fs::read_to_string(dir.join("agent_config.json")).unwrap();
+        assert!(
+            !raw_on_disk.contains("Secret#9876"),
+            "agent_config.json MUST NEVER store plaintext PIN!"
+        );
+
+        let backend = HeadlessServerBackend::new(dir.clone(), updated).unwrap();
+        assert!(backend.requires_pin());
+        assert!(backend.verify_pin(Some("Secret#9876")));
+        assert!(!backend.verify_pin(Some("WrongPin")));
+
+        let tid = [0x42u8; 32];
+        let good_proof = compute_pin_channel_binding(&tid, "Secret#9876");
+        let bad_proof = compute_pin_channel_binding(&tid, "WrongPin");
+        assert_eq!(backend.verify_pin_channel_bound(&tid, &good_proof), Some(true));
+        assert_eq!(backend.verify_pin_channel_bound(&tid, &bad_proof), Some(false));
+
+        // Verify path traversal is blocked and audit log scrubs secrets
+        assert!(backend.resolve_scoped_path(Some("../../etc/shadow")).is_err());
+        append_audit_event(&dir, "auth_attempt", "s1", Some("user=root password=supersecret"));
+        let audit_raw = fs::read_to_string(dir.join("audit.jsonl")).unwrap();
+        assert!(!audit_raw.contains("supersecret"));
+        assert!(audit_raw.contains("[REDACTED]"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

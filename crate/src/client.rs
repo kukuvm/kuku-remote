@@ -17,12 +17,14 @@ use flate2::read::ZlibDecoder;
 use kuku_apk::sha256_file_hex;
 use kuku_core::TouchSlotCommand;
 use kuku_proto::{
-    APK_UPLOAD_CHUNK_BYTES, CursorShapeSync, EntitlementPolicy, KrpInputPacket, KrpRpcMessage,
-    KrpRpcRequest, NavActionCode, OP_CURSOR_SHAPE_SYNC, OP_INPUT_POINTER_MOUSE, OP_QOS_TELEMETRY,
-    OP_VIDEO_FRAME, QosPipelineTelemetry, RemoteAppEntry, RemoteFilesListing, RemoteTargetSummary,
-    StreamQualityPreset, TransportPathKind, VIDEO_ACK_FLAG_FEC_RECOVERED,
-    VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT, VideoFrameAck, VideoFrameCodec,
-    VideoFrameHeader,
+    APK_UPLOAD_CHUNK_BYTES, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES, EntitlementPolicy,
+    InputAckPacket, KrpInputPacket, KrpRpcMessage, KrpRpcRequest, NavActionCode,
+    OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK, OP_INPUT_POINTER_MOUSE, OP_QOS_TELEMETRY, OP_TERM_DATA,
+    OP_VIDEO_FRAME, QosPipelineTelemetry, RemoteAppEntry, RemoteFilesListing,
+    RemoteSystemTelemetry, RemoteTargetSummary, RemoteTerminalSummary, StreamQualityPreset,
+    TermAckPacket, TermResizePacket, TermSignalCode, TermSignalPacket, TransportPathKind,
+    VIDEO_ACK_FLAG_FEC_RECOVERED, VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT,
+    VideoFrameAck, VideoFrameCodec, VideoFrameHeader, decode_term_data, encode_term_data,
 };
 use tokio::io::AsyncReadExt;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -70,6 +72,8 @@ pub struct LatestRemoteFrameStore {
     h264_queue: Mutex<VecDeque<(EncodedH264Frame, Instant)>>,
     last_delivered_h264_seq: AtomicU32,
     last_pli_gap_seq: AtomicU32,
+    last_arrival_ms: AtomicU64,
+    recent_intervals_ms: Mutex<VecDeque<u64>>,
     seq_tx: tokio::sync::watch::Sender<u32>,
 }
 
@@ -81,17 +85,62 @@ impl Default for LatestRemoteFrameStore {
             h264_queue: Mutex::new(VecDeque::with_capacity(64)),
             last_delivered_h264_seq: AtomicU32::new(0),
             last_pli_gap_seq: AtomicU32::new(0),
+            last_arrival_ms: AtomicU64::new(0),
+            recent_intervals_ms: Mutex::new(VecDeque::with_capacity(32)),
             seq_tx,
         }
     }
 }
 
 impl LatestRemoteFrameStore {
+    fn record_arrival_now(&self) {
+        let now_ms = crate::cloud::now_epoch_ms();
+        let prev_ms = self.last_arrival_ms.swap(now_ms, Ordering::Relaxed);
+        if prev_ms > 0 && now_ms > prev_ms {
+            let dt = now_ms - prev_ms;
+            if dt <= 10_000 {
+                if let Ok(mut q) = self.recent_intervals_ms.lock() {
+                    if q.len() >= 32 {
+                        q.pop_front();
+                    }
+                    q.push_back(dt);
+                }
+            }
+        }
+    }
+
+    /// Returns `(current_frame_age_ms, p95_inter_frame_interval_ms)` when at least one video frame
+    /// has arrived on this stream (`docs/11` §8.1.4 adaptive `FRAME_STALE` gate).
+    pub fn frame_age_and_p95_interval_ms(&self) -> Option<(u64, u64)> {
+        let last_ms = self.last_arrival_ms.load(Ordering::Relaxed);
+        if last_ms == 0 {
+            return None;
+        }
+        let age_ms = crate::cloud::now_epoch_ms().saturating_sub(last_ms);
+        let p95 = self
+            .recent_intervals_ms
+            .lock()
+            .ok()
+            .and_then(|q| {
+                if q.is_empty() {
+                    None
+                } else {
+                    let mut sorted: Vec<u64> = q.iter().copied().collect();
+                    sorted.sort_unstable();
+                    let idx = ((sorted.len() * 95) / 100).min(sorted.len() - 1);
+                    Some(sorted[idx])
+                }
+            })
+            .unwrap_or(33);
+        Some((age_ms, p95))
+    }
+
     pub fn subscribe_seq(&self) -> tokio::sync::watch::Receiver<u32> {
         self.seq_tx.subscribe()
     }
 
     pub fn store(&self, frame: DecodedRemoteFrame) {
+        self.record_arrival_now();
         if let Ok(mut hq) = self.h264_queue.lock() {
             hq.clear();
         }
@@ -104,6 +153,7 @@ impl LatestRemoteFrameStore {
     }
 
     pub fn store_h264(&self, frame: EncodedH264Frame) {
+        self.record_arrival_now();
         let delivered = self.last_delivered_h264_seq.load(Ordering::Relaxed);
         if delivered > 0 && frame.seq <= delivered && !frame.keyframe {
             return;
@@ -373,8 +423,15 @@ pub struct KrpRemoteClient {
     pub host_id: String,
     pub host_name: String,
     pub host_platform: String,
+    pub host_identity_pubkey_hex: Option<String>,
     pub policy: RwLock<EntitlementPolicy>,
     pub targets: RwLock<Vec<RemoteTargetSummary>>,
+    pub terminals: RwLock<Vec<RemoteTerminalSummary>>,
+    term_rx_buffers: Mutex<HashMap<u16, VecDeque<(u64, Vec<u8>)>>>,
+    term_exits: Mutex<HashMap<u16, (Option<i32>, String)>>,
+    term_notify: watch::Sender<u64>,
+    loopback_tunnel_rx: Mutex<HashMap<String, Vec<u8>>>,
+    last_input_ack: RwLock<Option<(u64, InputAckPacket)>>,
     pub frames: Arc<LatestRemoteFrameStore>,
     latest_cursor: RwLock<CursorShapeSync>,
     pushed_clipboard: RwLock<(u64, String)>,
@@ -435,6 +492,43 @@ impl KrpRemoteClient {
             account_user_id,
         )
         .await
+    }
+
+    pub async fn connect_with_pinned_host_key(
+        addr: &str,
+        client_name: &str,
+        client_platform: &str,
+        security_pin: Option<String>,
+        account_token: Option<String>,
+        expected_host_pubkey_hex: Option<&str>,
+    ) -> Result<Arc<Self>, String> {
+        let cli = Self::connect(addr, client_name, client_platform, security_pin, account_token).await?;
+        if let Some(expected) = expected_host_pubkey_hex {
+            let trimmed = expected.trim();
+            if !trimmed.is_empty() {
+                if let Err(err) = cli.verify_pinned_host_identity(trimmed) {
+                    cli.disconnect();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(cli)
+    }
+
+    pub fn verify_pinned_host_identity(&self, expected_pubkey_hex: &str) -> Result<(), String> {
+        let expected = expected_pubkey_hex.trim().to_ascii_lowercase();
+        if expected.is_empty() {
+            return Ok(());
+        }
+        match self.host_identity_pubkey_hex.as_deref() {
+            Some(actual) if actual.trim().eq_ignore_ascii_case(&expected) => Ok(()),
+            Some(actual) => Err(format!(
+                "HOST_IDENTITY_MISMATCH: expected pinned host key {expected}, got {actual}"
+            )),
+            None => Err(
+                "HOST_IDENTITY_MISMATCH: host did not present an Ed25519 identity signature".into(),
+            ),
+        }
     }
 
     /// Connects through a `KuKu Cloud` or self-hosted relay WebSocket URL (`ws://host:port/v1/relay/{id}?role=controller&token=...`).
@@ -517,9 +611,11 @@ impl KrpRemoteClient {
         let mut rx_buf = leftover;
         let mut rx_frag: Option<(u8, Vec<u8>)> = None;
         let mut chunk = vec![0u8; 65_536];
+        let mut security_pin = security_pin;
         let t_hello = std::time::Instant::now();
 
-        let (mut e2ee_tx, mut e2ee_rx, e2ee_tid) = if via_relay {
+        // Mandatory E2EE (`X25519 + HKDF-SHA256 + ChaCha20-Poly1305`) on BOTH DirectP2p and Relay (`docs/11` §4.1)!
+        let (mut e2ee_tx, mut e2ee_rx, e2ee_tid) = {
             let (hs, init_frame) = crate::e2ee::E2eeClientHandshake::start()?;
             write_ws_frame(&mut writer, 0x2, &init_frame, true)
                 .await
@@ -535,7 +631,7 @@ impl KrpRemoteClient {
                                 let _ = write_ws_frame(&mut writer, 0xA, &p, true).await;
                             }
                             WsFrame::Close => {
-                                return Err("relay closed before E2EE handshake completed".into());
+                                return Err("peer closed before E2EE handshake completed".into());
                             }
                             _ => {}
                         }
@@ -548,11 +644,9 @@ impl KrpRemoteClient {
                 }
             })
             .await
-            .map_err(|_| "E2EE relay handshake timed out".to_owned())??;
+            .map_err(|_| "E2EE handshake timed out".to_owned())??;
             let (tx_c, rx_c, tid) = hs.finish(&host_accept)?;
             (Some(tx_c), Some(rx_c), Some(tid))
-        } else {
-            (None, None, None)
         };
 
         let wire_account_token = if !via_relay && endpoint.trim().starts_with("wss://") {
@@ -567,6 +661,9 @@ impl KrpRemoteClient {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(|s| crate::e2ee::compute_pin_channel_binding(tid, s));
+            if let Some(ref mut raw_secret) = security_pin {
+                crate::e2ee::zeroize_string(raw_secret);
+            }
             (None, bound)
         } else {
             (security_pin, None)
@@ -660,6 +757,8 @@ impl KrpRemoteClient {
             welcome_udp_key,
             welcome_reconn_ticket,
             welcome_net_profile,
+            welcome_host_pubkey,
+            welcome_host_sig,
         ) = match welcome_msg {
             KrpRpcMessage::Welcome {
                 host_id,
@@ -671,6 +770,8 @@ impl KrpRemoteClient {
                 udp_key_hex,
                 reconnect_ticket,
                 network_profile,
+                host_identity_pubkey_hex,
+                host_transcript_sig_hex,
                 ..
             } => (
                 host_id,
@@ -682,10 +783,24 @@ impl KrpRemoteClient {
                 udp_key_hex,
                 reconnect_ticket,
                 network_profile,
+                host_identity_pubkey_hex,
+                host_transcript_sig_hex,
             ),
             KrpRpcMessage::Error { message, .. } => return Err(message),
             other => return Err(format!("unexpected handshake message: {other:?}")),
         };
+        if let (Some(tid), Some(pk_hex), Some(sig_hex)) = (
+            e2ee_tid.as_ref(),
+            welcome_host_pubkey.as_deref(),
+            welcome_host_sig.as_deref(),
+        ) {
+            if !crate::e2ee::verify_host_transcript_signature(pk_hex, tid, sig_hex) {
+                return Err(
+                    "AUTH_HOST_KEY_MISMATCH: Ed25519 host transcript signature verification failed"
+                        .to_owned(),
+                );
+            }
+        }
         if let Some(prof) = welcome_net_profile {
             let _ = crate::net_profile::apply_network_profile(prof, false);
         }
@@ -839,6 +954,7 @@ impl KrpRemoteClient {
             }
         }
 
+        let (term_notify_tx, _) = watch::channel(0u64);
         let client = Arc::new(Self {
             addr: endpoint.to_owned(),
             via_relay,
@@ -851,8 +967,15 @@ impl KrpRemoteClient {
             host_id,
             host_name,
             host_platform,
+            host_identity_pubkey_hex: welcome_host_pubkey,
             policy: RwLock::new(policy),
             targets: RwLock::new(targets),
+            terminals: RwLock::new(Vec::new()),
+            term_rx_buffers: Mutex::new(HashMap::new()),
+            term_exits: Mutex::new(HashMap::new()),
+            term_notify: term_notify_tx,
+            loopback_tunnel_rx: Mutex::new(HashMap::new()),
+            last_input_ack: RwLock::new(None),
             frames: Arc::clone(&frames),
             latest_cursor: RwLock::new(CursorShapeSync::default()),
             pushed_clipboard: RwLock::new((0, String::new())),
@@ -1311,6 +1434,26 @@ impl KrpRemoteClient {
                                         *g = cur;
                                     }
                                 }
+                            } else if bin.first() == Some(&OP_INPUT_ACK) {
+                                if let Ok(ack) = InputAckPacket::decode(&bin) {
+                                    if let Ok(mut g) = client_reader.last_input_ack.write() {
+                                        let next_gen = g.map(|(n, _)| n + 1).unwrap_or(1);
+                                        *g = Some((next_gen, ack));
+                                    }
+                                }
+                            } else if bin.first() == Some(&OP_TERM_DATA) {
+                                if let Ok((term_num, stream_offset, raw)) = decode_term_data(&bin) {
+                                    if let Ok(mut map) = client_reader.term_rx_buffers.lock() {
+                                        let q = map.entry(term_num).or_default();
+                                        if q.len() >= 1024 {
+                                            q.pop_front();
+                                        }
+                                        q.push_back((stream_offset, raw.to_vec()));
+                                    }
+                                    client_reader
+                                        .term_notify
+                                        .send_modify(|v| *v = v.wrapping_add(1));
+                                }
                             } else if bin.first() == Some(&OP_QOS_TELEMETRY) {
                                 if let Ok(telem) = QosPipelineTelemetry::decode(&bin) {
                                     if let Ok(mut g) = client_reader.latest_qos_telemetry.write() {
@@ -1347,7 +1490,55 @@ impl KrpRemoteClient {
                                         *g = targets.clone();
                                     }
                                 }
+                                if let KrpRpcMessage::TerminalsSnapshot { ref sessions, .. } = msg {
+                                    if let Ok(mut g) = client_reader.terminals.write() {
+                                        *g = sessions.clone();
+                                    }
+                                    client_reader
+                                        .term_notify
+                                        .send_modify(|v| *v = v.wrapping_add(1));
+                                }
+                                if let KrpRpcMessage::TerminalExited {
+                                    term_num,
+                                    exit_code,
+                                    ref reason,
+                                    ..
+                                } = msg
+                                {
+                                    if let Ok(mut g) = client_reader.term_exits.lock() {
+                                        g.insert(term_num, (exit_code, reason.clone()));
+                                    }
+                                    client_reader
+                                        .term_notify
+                                        .send_modify(|v| *v = v.wrapping_add(1));
+                                }
+                                if let KrpRpcMessage::LoopbackTunnelData {
+                                    ref tunnel_id,
+                                    ref data_base64,
+                                    ..
+                                } = msg
+                                {
+                                    if let Some(bytes) = base64_decode(data_base64) {
+                                        if !bytes.is_empty() {
+                                            if let Ok(mut g) = client_reader.loopback_tunnel_rx.lock() {
+                                                let entry = g.entry(tunnel_id.clone()).or_default();
+                                                if entry.len() + bytes.len() <= 1024 * 1024 {
+                                                    entry.extend_from_slice(&bytes);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 if resp_id.is_none() {
+                                    if matches!(
+                                        msg,
+                                        KrpRpcMessage::TerminalsSnapshot { .. }
+                                            | KrpRpcMessage::TerminalExited { .. }
+                                            | KrpRpcMessage::LoopbackTunnelData { .. }
+                                            | KrpRpcMessage::LoopbackTunnelClosed { .. }
+                                    ) {
+                                        continue;
+                                    }
                                     if let KrpRpcMessage::ClipboardData { ref text, .. } = msg {
                                         if let Ok(mut g) = client_reader.pushed_clipboard.write() {
                                             if g.1 != *text {
@@ -2182,21 +2373,66 @@ impl KrpRemoteClient {
     }
 
     pub async fn capture_thumbnail(&self, target_id: &str, max_width: u32) -> Result<String, String> {
+        let (_, _, png_base64) = self.capture_snapshot_png(target_id, max_width).await?;
+        Ok(format!("data:image/png;base64,{png_base64}"))
+    }
+
+    /// Captures an on-demand PNG snapshot directly on the remote host (`120..=2560` px width) and
+    /// returns `(snapshot_width, snapshot_height, png_base64)` without starting continuous 60fps streaming.
+    pub async fn capture_snapshot_png(
+        &self,
+        target_id: &str,
+        max_width: u32,
+    ) -> Result<(u32, u32, String), String> {
         match self
             .call_rpc(
                 KrpRpcRequest::CaptureThumbnail {
                     target_id: target_id.to_owned(),
                     max_width,
                 },
-                5,
+                8,
             )
             .await?
         {
-            KrpRpcMessage::ThumbnailFrame { png_base64, .. } => {
-                Ok(format!("data:image/png;base64,{png_base64}"))
-            }
+            KrpRpcMessage::ThumbnailFrame {
+                width,
+                height,
+                png_base64,
+                ..
+            } => Ok((width, height, png_base64)),
             other => Err(format!("unexpected CaptureThumbnail reply: {other:?}")),
         }
+    }
+
+    /// Releases any pressed mouse buttons, modifier keys, and touch slots immediately (`docs/11` §8.4).
+    pub fn release_held_inputs_now(&self) {
+        let _ = self.send_input_now(&KrpInputPacket::PointerMouse {
+            relative: true,
+            buttons: 0,
+            x_or_dx: 0,
+            y_or_dy: 0,
+        });
+        for modifier_usage in [0xE0u16, 0xE1, 0xE2, 0xE3, 0xE4, 0xE5, 0xE6, 0xE7] {
+            let _ = self.send_input_now(&KrpInputPacket::HidKey {
+                usb_hid_usage: modifier_usage,
+                pressed: false,
+                modifiers: 0,
+            });
+        }
+        let mut release_slots = Vec::with_capacity(10);
+        for slot in 0..10u32 {
+            release_slots.push(TouchSlotCommand {
+                slot,
+                tracking_id: -1,
+                x: 0,
+                y: 0,
+                pressure: 0,
+            });
+        }
+        let _ = self.send_input_now(&KrpInputPacket::Multitouch {
+            normalized: true,
+            slots: release_slots,
+        });
     }
 
     pub async fn list_files(
@@ -2378,6 +2614,445 @@ impl KrpRemoteClient {
             .call_rpc(KrpRpcRequest::DownloadFileClose { transfer_id }, 5)
             .await;
         res
+    }
+
+    pub fn cached_terminals(&self) -> Vec<RemoteTerminalSummary> {
+        self.terminals
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn subscribe_terminal_events(&self) -> watch::Receiver<u64> {
+        self.term_notify.subscribe()
+    }
+
+    pub fn latest_input_ack(&self) -> Option<(u64, InputAckPacket)> {
+        self.last_input_ack.read().ok().and_then(|g| *g)
+    }
+
+    pub async fn list_terminals(&self, target_id: &str) -> Result<Vec<RemoteTerminalSummary>, String> {
+        let resp = self
+            .call_rpc(
+                KrpRpcRequest::ListTerminals {
+                    target_id: target_id.to_owned(),
+                },
+                10,
+            )
+            .await?;
+        match resp {
+            KrpRpcMessage::TerminalsSnapshot { sessions, .. } => {
+                if let Ok(mut g) = self.terminals.write() {
+                    *g = sessions.clone();
+                }
+                Ok(sessions)
+            }
+            KrpRpcMessage::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected list_terminals reply: {other:?}")),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_terminal(
+        &self,
+        target_id: &str,
+        custom_title: Option<String>,
+        shell: Option<String>,
+        cols: u16,
+        rows: u16,
+        cwd: Option<String>,
+        persistent: bool,
+        mcp_origin: bool,
+    ) -> Result<(RemoteTerminalSummary, u16, String, Vec<u8>), String> {
+        let resp = self
+            .call_rpc(
+                KrpRpcRequest::OpenTerminal {
+                    target_id: target_id.to_owned(),
+                    custom_title,
+                    shell,
+                    cols,
+                    rows,
+                    cwd,
+                    env: HashMap::new(),
+                    persistent,
+                    mcp_origin,
+                },
+                15,
+            )
+            .await?;
+        match resp {
+            KrpRpcMessage::TerminalAttached {
+                summary,
+                term_num,
+                hydrate_mode,
+                payload_base64,
+                ..
+            } => {
+                let payload = base64_decode(&payload_base64).unwrap_or_default();
+                if let Ok(mut g) = self.terminals.write() {
+                    if let Some(existing) = g.iter_mut().find(|s| s.term_id == summary.term_id) {
+                        *existing = summary.clone();
+                    } else {
+                        g.push(summary.clone());
+                    }
+                }
+                Ok((summary, term_num, hydrate_mode, payload))
+            }
+            KrpRpcMessage::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected open_terminal reply: {other:?}")),
+        }
+    }
+
+    pub async fn attach_terminal(
+        &self,
+        target_id: &str,
+        term_id: &str,
+        cols: u16,
+        rows: u16,
+        known_offset: Option<u64>,
+    ) -> Result<(RemoteTerminalSummary, u16, String, Vec<u8>), String> {
+        let resp = self
+            .call_rpc(
+                KrpRpcRequest::AttachTerminal {
+                    target_id: target_id.to_owned(),
+                    term_id: term_id.to_owned(),
+                    cols,
+                    rows,
+                    known_offset,
+                },
+                15,
+            )
+            .await?;
+        match resp {
+            KrpRpcMessage::TerminalAttached {
+                summary,
+                term_num,
+                hydrate_mode,
+                payload_base64,
+                ..
+            } => {
+                let payload = base64_decode(&payload_base64).unwrap_or_default();
+                if let Ok(mut g) = self.terminals.write() {
+                    if let Some(existing) = g.iter_mut().find(|s| s.term_id == summary.term_id) {
+                        *existing = summary.clone();
+                    } else {
+                        g.push(summary.clone());
+                    }
+                }
+                Ok((summary, term_num, hydrate_mode, payload))
+            }
+            KrpRpcMessage::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected attach_terminal reply: {other:?}")),
+        }
+    }
+
+    pub async fn detach_terminal(
+        &self,
+        target_id: &str,
+        term_id: &str,
+    ) -> Result<Vec<RemoteTerminalSummary>, String> {
+        let resp = self
+            .call_rpc(
+                KrpRpcRequest::DetachTerminal {
+                    target_id: target_id.to_owned(),
+                    term_id: term_id.to_owned(),
+                },
+                10,
+            )
+            .await?;
+        match resp {
+            KrpRpcMessage::TerminalsSnapshot { sessions, .. } => {
+                if let Ok(mut g) = self.terminals.write() {
+                    *g = sessions.clone();
+                }
+                Ok(sessions)
+            }
+            KrpRpcMessage::ActionOk { .. } => Ok(self.cached_terminals()),
+            KrpRpcMessage::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected detach_terminal reply: {other:?}")),
+        }
+    }
+
+    pub async fn rename_terminal(
+        &self,
+        target_id: &str,
+        term_id: &str,
+        custom_title: Option<String>,
+    ) -> Result<Vec<RemoteTerminalSummary>, String> {
+        let resp = self
+            .call_rpc(
+                KrpRpcRequest::RenameTerminal {
+                    target_id: target_id.to_owned(),
+                    term_id: term_id.to_owned(),
+                    custom_title,
+                },
+                10,
+            )
+            .await?;
+        match resp {
+            KrpRpcMessage::TerminalsSnapshot { sessions, .. } => {
+                if let Ok(mut g) = self.terminals.write() {
+                    *g = sessions.clone();
+                }
+                Ok(sessions)
+            }
+            KrpRpcMessage::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected rename_terminal reply: {other:?}")),
+        }
+    }
+
+    pub async fn close_terminal(
+        &self,
+        target_id: &str,
+        term_id: &str,
+        force_kill: bool,
+    ) -> Result<Vec<RemoteTerminalSummary>, String> {
+        let resp = self
+            .call_rpc(
+                KrpRpcRequest::CloseTerminal {
+                    target_id: target_id.to_owned(),
+                    term_id: term_id.to_owned(),
+                    force_kill,
+                },
+                10,
+            )
+            .await?;
+        match resp {
+            KrpRpcMessage::TerminalsSnapshot { sessions, .. } => {
+                if let Ok(mut g) = self.terminals.write() {
+                    *g = sessions.clone();
+                }
+                Ok(sessions)
+            }
+            KrpRpcMessage::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected close_terminal reply: {other:?}")),
+        }
+    }
+
+    pub fn send_terminal_input(&self, term_num: u16, data: &[u8]) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("disconnected".into());
+        }
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let end = (offset + kuku_proto::MAX_TERM_DATA_CHUNK).min(data.len());
+            let pkt = encode_term_data(term_num, 0, &data[offset..end]);
+            self.high_tx
+                .send(OutboundItem::Binary(pkt))
+                .map_err(|_| "disconnected".to_owned())?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    pub fn send_terminal_resize(
+        &self,
+        term_num: u16,
+        cols: u16,
+        rows: u16,
+        pixel_width: u16,
+        pixel_height: u16,
+    ) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("disconnected".into());
+        }
+        let pkt = TermResizePacket {
+            term_num,
+            cols,
+            rows,
+            pixel_width,
+            pixel_height,
+        };
+        self.high_tx
+            .send(OutboundItem::Binary(pkt.encode().to_vec()))
+            .map_err(|_| "disconnected".to_owned())
+    }
+
+    pub fn send_terminal_ack(
+        &self,
+        term_num: u16,
+        consumed_offset: u64,
+        window_bytes: u32,
+    ) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("disconnected".into());
+        }
+        let pkt = TermAckPacket {
+            term_num,
+            consumed_offset,
+            window_bytes,
+        };
+        self.high_tx
+            .send(OutboundItem::Binary(pkt.encode().to_vec()))
+            .map_err(|_| "disconnected".to_owned())
+    }
+
+    pub fn send_terminal_signal(&self, term_num: u16, signal: TermSignalCode) -> Result<(), String> {
+        if !self.is_connected() {
+            return Err("disconnected".into());
+        }
+        let pkt = TermSignalPacket { term_num, signal };
+        self.high_tx
+            .send(OutboundItem::Binary(pkt.encode().to_vec()))
+            .map_err(|_| "disconnected".to_owned())
+    }
+
+    /// Drains queued PTY output for `term_num`, automatically emitting an `OP_TERM_ACK` (`256 KiB` window)
+    /// when bytes are consumed so credit-based flow control stays smooth!
+    pub fn drain_terminal_output(
+        &self,
+        term_num: u16,
+    ) -> (Vec<u8>, Option<u64>, Option<(Option<i32>, String)>) {
+        let mut combined = Vec::new();
+        let mut latest_end_offset = None;
+        if let Ok(mut map) = self.term_rx_buffers.lock() {
+            if let Some(q) = map.get_mut(&term_num) {
+                while let Some((off, bytes)) = q.pop_front() {
+                    latest_end_offset = Some(off.saturating_add(bytes.len() as u64));
+                    combined.extend_from_slice(&bytes);
+                }
+            }
+        }
+        if let Some(consumed) = latest_end_offset {
+            let _ = self.send_terminal_ack(term_num, consumed, DEFAULT_TERM_WINDOW_BYTES);
+        }
+        let exit_info = self
+            .term_exits
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&term_num));
+        (combined, latest_end_offset, exit_info)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_command(
+        &self,
+        target_id: &str,
+        command: &str,
+        shell: Option<String>,
+        cwd: Option<String>,
+        env: HashMap<String, String>,
+        timeout_ms: Option<u64>,
+        max_output_bytes: Option<u32>,
+        mcp_origin: bool,
+    ) -> Result<crate::pty::ExecCommandOutcome, String> {
+        let req_tag = uuid::Uuid::new_v4().simple().to_string();
+        let wait_secs = (timeout_ms.unwrap_or(30_000) / 1000).saturating_add(8).clamp(10, 310);
+        let resp = self
+            .call_rpc(
+                KrpRpcRequest::ExecCommand {
+                    req_tag,
+                    target_id: target_id.to_owned(),
+                    command: command.to_owned(),
+                    shell,
+                    cwd,
+                    env,
+                    timeout_ms,
+                    max_output_bytes,
+                    mcp_origin,
+                },
+                wait_secs,
+            )
+            .await?;
+        match resp {
+            KrpRpcMessage::ExecCommandResult {
+                exit_code,
+                timed_out,
+                stdout,
+                stderr,
+                truncated,
+                duration_ms,
+                ..
+            } => Ok(crate::pty::ExecCommandOutcome {
+                exit_code,
+                timed_out,
+                stdout,
+                stderr,
+                truncated,
+                duration_ms,
+            }),
+            KrpRpcMessage::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected exec_command reply: {other:?}")),
+        }
+    }
+
+    pub async fn get_system_telemetry(&self, target_id: &str) -> Result<RemoteSystemTelemetry, String> {
+        let resp = self
+            .call_rpc(
+                KrpRpcRequest::GetSystemTelemetry {
+                    target_id: target_id.to_owned(),
+                },
+                10,
+            )
+            .await?;
+        match resp {
+            KrpRpcMessage::SystemTelemetry { telemetry, .. } => Ok(telemetry),
+            KrpRpcMessage::Error { message, .. } => Err(message),
+            other => Err(format!("unexpected telemetry reply: {other:?}")),
+        }
+    }
+
+    /// Forwards an OAuth browser callback request (`http://localhost:<port>/callback?...`) across the E2EE KRP tunnel
+    /// into the remote host's `127.0.0.1:<port>` listener and returns the HTTP response bytes (`docs/11` §6.4.1).
+    pub async fn forward_oauth_callback_once(
+        &self,
+        target_id: &str,
+        remote_loopback_port: u16,
+        http_request_bytes: &[u8],
+    ) -> Result<Vec<u8>, String> {
+        let tunnel_id = format!("tun-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+        let open_resp = self
+            .call_rpc(
+                KrpRpcRequest::OpenLoopbackTunnel {
+                    tunnel_id: tunnel_id.clone(),
+                    target_id: target_id.to_owned(),
+                    remote_loopback_port,
+                    ttl_secs: Some(30),
+                },
+                8,
+            )
+            .await?;
+        if let KrpRpcMessage::Error { message, .. } = open_resp {
+            return Err(message);
+        }
+        let _ = self
+            .call_rpc(
+                KrpRpcRequest::LoopbackTunnelWrite {
+                    tunnel_id: tunnel_id.clone(),
+                    data_base64: base64_encode(http_request_bytes),
+                    eof: true,
+                },
+                8,
+            )
+            .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1200);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(g) = self.loopback_tunnel_rx.lock() {
+                if let Some(buf) = g.get(&tunnel_id) {
+                    if !buf.is_empty() {
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let resp_bytes = self
+            .loopback_tunnel_rx
+            .lock()
+            .ok()
+            .and_then(|mut g| g.remove(&tunnel_id))
+            .unwrap_or_else(|| {
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 32\r\n\r\nKuKu Remote OAuth callback sent.".to_vec()
+            });
+        let _ = self
+            .call_rpc(
+                KrpRpcRequest::CloseLoopbackTunnel {
+                    tunnel_id,
+                },
+                4,
+            )
+            .await;
+        Ok(resp_bytes)
     }
 }
 

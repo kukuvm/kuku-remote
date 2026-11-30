@@ -6,12 +6,12 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use kuku_proto::{
     CursorShapeSync, DEFAULT_DISCOVERY_UDP_PORT, KrpInputPacket, LanDiscoveryBeacon,
-    RemoteAppEntry, RemoteFileEntry, RemoteNodeKind, RemoteTargetSummary, TargetCapabilities,
-    account_hint_for_user,
+    McpTargetCapabilities, RemoteAppEntry, RemoteFileEntry, RemoteNodeKind, RemoteSystemTelemetry,
+    RemoteTargetSummary, TargetCapabilities, TerminalTargetCapabilities, account_hint_for_user,
 };
 use kuku_remote::{
-    RemoteHostBackend, detect_local_lan_ips, now_epoch_ms, spawn_krp_host_server,
-    spawn_lan_discovery_responder,
+    HostIdentityKeypair, PtySessionManager, RemoteHostBackend, collect_host_system_telemetry,
+    detect_local_lan_ips, now_epoch_ms, spawn_krp_host_server, spawn_lan_discovery_responder,
 };
 use tokio::sync::watch;
 
@@ -44,6 +44,20 @@ pub struct PersistedHostSecuritySettings {
     pub close_to_tray: bool,
     #[serde(default = "default_true")]
     pub silent_autostart: bool,
+    #[serde(default = "default_true")]
+    pub allow_remote_terminal: bool,
+    #[serde(default)]
+    pub mcp_allowed: bool,
+    #[serde(default = "default_true")]
+    pub mcp_allow_terminal_exec: bool,
+    #[serde(default = "default_true")]
+    pub mcp_allow_file_read: bool,
+    #[serde(default)]
+    pub mcp_allow_file_write: bool,
+    #[serde(default)]
+    pub mcp_allow_screen_capture: bool,
+    #[serde(default)]
+    pub mcp_allow_gui_input: bool,
 }
 
 impl Default for PersistedHostSecuritySettings {
@@ -58,6 +72,13 @@ impl Default for PersistedHostSecuritySettings {
             remember_hosting_state: true,
             close_to_tray: true,
             silent_autostart: true,
+            allow_remote_terminal: true,
+            mcp_allowed: false,
+            mcp_allow_terminal_exec: true,
+            mcp_allow_file_read: true,
+            mcp_allow_file_write: false,
+            mcp_allow_screen_capture: false,
+            mcp_allow_gui_input: false,
         }
     }
 }
@@ -197,6 +218,17 @@ pub struct LocalAgentHostBackend {
     remember_hosting_state: AtomicBool,
     close_to_tray: AtomicBool,
     silent_autostart: AtomicBool,
+    allow_remote_terminal: AtomicBool,
+    mcp_allowed: AtomicBool,
+    mcp_allow_terminal_exec: AtomicBool,
+    mcp_allow_file_read: AtomicBool,
+    mcp_allow_file_write: AtomicBool,
+    mcp_allow_screen_capture: AtomicBool,
+    mcp_allow_gui_input: AtomicBool,
+    host_identity_key: Option<HostIdentityKeypair>,
+    pty_mgr: PtySessionManager,
+    held_hid_keys: Mutex<std::collections::BTreeSet<u16>>,
+    last_desktop_input_ms: AtomicU64,
     session_kick_epoch: AtomicU64,
     active_controllers: RwLock<Vec<ActiveControllerSessionView>>,
     last_guard_push_ms: AtomicU64,
@@ -272,14 +304,15 @@ impl LocalAgentHostBackend {
         ];
 
         let is_desktop = matches!(os_platform.as_str(), "macos" | "windows" | "linux");
-        let security_config_file = staging_dir
-            .parent()
-            .unwrap_or(&staging_dir)
-            .join("host_security.json");
+        let host_data_dir = staging_dir.parent().unwrap_or(&staging_dir).to_path_buf();
+        let security_config_file = host_data_dir.join("host_security.json");
         let saved_sec: PersistedHostSecuritySettings = fs::read_to_string(&security_config_file)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+        let host_identity_key = HostIdentityKeypair::load_or_generate(&host_data_dir)
+            .or_else(|_| Ok::<_, String>(HostIdentityKeypair::generate_ephemeral()))
+            .ok();
         let initial_host_name = saved_sec
             .custom_device_name
             .as_deref()
@@ -304,6 +337,17 @@ impl LocalAgentHostBackend {
             remember_hosting_state: AtomicBool::new(saved_sec.remember_hosting_state),
             close_to_tray: AtomicBool::new(saved_sec.close_to_tray),
             silent_autostart: AtomicBool::new(saved_sec.silent_autostart),
+            allow_remote_terminal: AtomicBool::new(saved_sec.allow_remote_terminal),
+            mcp_allowed: AtomicBool::new(saved_sec.mcp_allowed),
+            mcp_allow_terminal_exec: AtomicBool::new(saved_sec.mcp_allow_terminal_exec),
+            mcp_allow_file_read: AtomicBool::new(saved_sec.mcp_allow_file_read),
+            mcp_allow_file_write: AtomicBool::new(saved_sec.mcp_allow_file_write),
+            mcp_allow_screen_capture: AtomicBool::new(saved_sec.mcp_allow_screen_capture),
+            mcp_allow_gui_input: AtomicBool::new(saved_sec.mcp_allow_gui_input),
+            host_identity_key,
+            pty_mgr: PtySessionManager::new(),
+            held_hid_keys: Mutex::new(std::collections::BTreeSet::new()),
+            last_desktop_input_ms: AtomicU64::new(0),
             session_kick_epoch: AtomicU64::new(0),
             active_controllers: RwLock::new(Vec::new()),
             last_guard_push_ms: AtomicU64::new(0),
@@ -341,15 +385,90 @@ impl LocalAgentHostBackend {
     }
 
     fn is_desktop_host(&self) -> bool {
-        matches!(self.os_platform.as_str(), "macos" | "windows")
+        matches!(self.os_platform.as_str(), "macos" | "windows" | "linux")
     }
 
     fn desktop_node_kind(&self) -> RemoteNodeKind {
-        if self.os_platform == "macos" {
-            RemoteNodeKind::MacOsDesktop
-        } else {
-            RemoteNodeKind::WindowsDesktop
+        match self.os_platform.as_str() {
+            "macos" => RemoteNodeKind::MacOsDesktop,
+            "linux" => RemoteNodeKind::LinuxDesktop,
+            _ => RemoteNodeKind::WindowsDesktop,
         }
+    }
+
+    pub fn current_mcp_capabilities(&self) -> McpTargetCapabilities {
+        let (screen_ok, input_ok) = self.permission_grants();
+        let missing_hint = match self.os_platform.as_str() {
+            "macos" if !screen_ok || !input_ok => Some(
+                "macOS System Settings -> Privacy & Security: grant Screen Recording and Accessibility for GUI screen/input control (Remote Terminal & File Transfer remain available)".into(),
+            ),
+            "linux" if !screen_ok => Some(
+                "Linux desktop currently exposes Remote Terminal & File Transfer (PipeWire screen capture inactive)".into(),
+            ),
+            _ if !screen_ok || !input_ok => {
+                Some("OS screen capture or input permission not granted".into())
+            }
+            _ => None,
+        };
+        McpTargetCapabilities {
+            mcp_allowed: self.mcp_allowed.load(Ordering::SeqCst),
+            allow_terminal_exec: self.mcp_allow_terminal_exec.load(Ordering::SeqCst),
+            allow_file_read: self.mcp_allow_file_read.load(Ordering::SeqCst),
+            allow_file_write: self.mcp_allow_file_write.load(Ordering::SeqCst),
+            allow_screen_capture: self.mcp_allow_screen_capture.load(Ordering::SeqCst) && screen_ok,
+            allow_gui_input: self.mcp_allow_gui_input.load(Ordering::SeqCst) && input_ok,
+            supports_input_ack: true,
+            supports_a11y_tree: false,
+            supports_system_lock: matches!(self.os_platform.as_str(), "macos" | "windows" | "android"),
+            supports_unlock_channel: false,
+            supports_action_sequence: input_ok,
+            missing_permissions_hint: missing_hint,
+        }
+    }
+
+    /// 15-second held-input watchdog & disconnect cleanup (`docs/11` §8.4): releases any held
+    /// HID keys or mouse buttons so a stalled client or human takeover never leaves Shift/Ctrl stuck.
+    pub fn release_all_held_desktop_inputs(&self) {
+        if !self.is_desktop_host() {
+            return;
+        }
+        let keys_to_release: Vec<u16> = self
+            .held_hid_keys
+            .lock()
+            .map(|mut set| {
+                let v: Vec<u16> = set.iter().copied().collect();
+                set.clear();
+                v
+            })
+            .unwrap_or_default();
+        if let Some(mon) = self.resolve_desktop_monitor("display-0") {
+            if let Ok(mut st) = self.desktop_input_state.lock() {
+                for usb_hid_usage in keys_to_release {
+                    let _ = desktop_host::dispatch_input(
+                        &mon,
+                        &mut st,
+                        &KrpInputPacket::HidKey {
+                            usb_hid_usage,
+                            pressed: false,
+                            modifiers: 0,
+                        },
+                    );
+                }
+                if st.last_buttons != 0 {
+                    let _ = desktop_host::dispatch_input(
+                        &mon,
+                        &mut st,
+                        &KrpInputPacket::PointerMouse {
+                            relative: true,
+                            buttons: 0,
+                            x_or_dx: 0,
+                            y_or_dy: 0,
+                        },
+                    );
+                }
+            }
+        }
+        self.last_desktop_input_ms.store(0, Ordering::Relaxed);
     }
 
     fn resolve_desktop_monitor(&self, target_id: &str) -> Option<DesktopMonitorInfo> {
@@ -505,23 +624,29 @@ impl LocalAgentHostBackend {
         #[cfg(not(target_os = "android"))]
         {
             let _ = app;
-            #[cfg(target_os = "macos")]
-            {
-                let backend = Arc::clone(self);
-                tauri::async_runtime::spawn(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                        let last = backend.desktop_last_poll_ms.load(Ordering::Relaxed);
-                        if last > 0 && now_epoch_ms().saturating_sub(last) > 6_000 {
+            let watchdog_backend = Arc::clone(self);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let now = now_epoch_ms();
+                    #[cfg(target_os = "macos")]
+                    {
+                        let last = watchdog_backend.desktop_last_poll_ms.load(Ordering::Relaxed);
+                        if last > 0 && now.saturating_sub(last) > 6_000 {
                             desktop_host::stop_capture();
-                            backend.desktop_last_poll_ms.store(0, Ordering::Relaxed);
-                            if let Ok(mut g) = backend.desktop_active_display.write() {
+                            watchdog_backend.desktop_last_poll_ms.store(0, Ordering::Relaxed);
+                            if let Ok(mut g) = watchdog_backend.desktop_active_display.write() {
                                 *g = None;
                             }
                         }
                     }
-                });
-            }
+                    // 15s held-input watchdog (`docs/11` §8.4)
+                    let last_in = watchdog_backend.last_desktop_input_ms.load(Ordering::Relaxed);
+                    if last_in > 0 && now.saturating_sub(last_in) > 15_000 {
+                        watchdog_backend.release_all_held_desktop_inputs();
+                    }
+                }
+            });
         }
     }
 
@@ -580,10 +705,53 @@ impl LocalAgentHostBackend {
             remember_hosting_state: self.remember_hosting_state.load(Ordering::SeqCst),
             close_to_tray: self.close_to_tray.load(Ordering::SeqCst),
             silent_autostart: self.silent_autostart.load(Ordering::SeqCst),
+            allow_remote_terminal: self.allow_remote_terminal.load(Ordering::SeqCst),
+            mcp_allowed: self.mcp_allowed.load(Ordering::SeqCst),
+            mcp_allow_terminal_exec: self.mcp_allow_terminal_exec.load(Ordering::SeqCst),
+            mcp_allow_file_read: self.mcp_allow_file_read.load(Ordering::SeqCst),
+            mcp_allow_file_write: self.mcp_allow_file_write.load(Ordering::SeqCst),
+            mcp_allow_screen_capture: self.mcp_allow_screen_capture.load(Ordering::SeqCst),
+            mcp_allow_gui_input: self.mcp_allow_gui_input.load(Ordering::SeqCst),
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
             let _ = fs::write(&self.security_config_file, json);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_terminal_and_mcp_options(
+        &self,
+        allow_remote_terminal: Option<bool>,
+        mcp_allowed: Option<bool>,
+        mcp_allow_terminal_exec: Option<bool>,
+        mcp_allow_file_read: Option<bool>,
+        mcp_allow_file_write: Option<bool>,
+        mcp_allow_screen_capture: Option<bool>,
+        mcp_allow_gui_input: Option<bool>,
+    ) {
+        if let Some(v) = allow_remote_terminal {
+            self.allow_remote_terminal.store(v, Ordering::SeqCst);
+        }
+        if let Some(v) = mcp_allowed {
+            self.mcp_allowed.store(v, Ordering::SeqCst);
+        }
+        if let Some(v) = mcp_allow_terminal_exec {
+            self.mcp_allow_terminal_exec.store(v, Ordering::SeqCst);
+        }
+        if let Some(v) = mcp_allow_file_read {
+            self.mcp_allow_file_read.store(v, Ordering::SeqCst);
+        }
+        if let Some(v) = mcp_allow_file_write {
+            self.mcp_allow_file_write.store(v, Ordering::SeqCst);
+        }
+        if let Some(v) = mcp_allow_screen_capture {
+            self.mcp_allow_screen_capture.store(v, Ordering::SeqCst);
+        }
+        if let Some(v) = mcp_allow_gui_input {
+            self.mcp_allow_gui_input.store(v, Ordering::SeqCst);
+        }
+        self.persist_security_settings();
+        self.notify_guard_ui_changed();
     }
 
     pub fn mark_hosting_remembered(&self, remembered: bool) {
@@ -677,6 +845,8 @@ impl LocalAgentHostBackend {
                 None => "正在启动本机应用".to_owned(),
             },
             "privacy_blackout" => "已开启防窥黑屏托管".to_owned(),
+            "terminal_session" => "远程终端交互中".to_owned(),
+            "mcp_command" => "AI MCP 指令执行中".to_owned(),
             _ => "正在实时观看屏幕".to_owned(),
         }
     }
@@ -983,6 +1153,7 @@ impl LocalAgentHostBackend {
         #[cfg(target_os = "android")]
         self.sync_android_blackout(false);
         if self.is_desktop_host() {
+            self.release_all_held_desktop_inputs();
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             desktop_host::stop_capture();
@@ -1001,6 +1172,7 @@ impl LocalAgentHostBackend {
         self.shield_paused.store(true, Ordering::SeqCst);
         self.blackout_enabled.store(false, Ordering::SeqCst);
         self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
+        self.pty_mgr.close_all_terminals(true);
         if let Ok(mut g) = self.last_disconnect_reason.write() {
             *g = Some(reason.to_owned());
         }
@@ -1013,6 +1185,7 @@ impl LocalAgentHostBackend {
         #[cfg(target_os = "android")]
         self.sync_android_blackout(false);
         if self.is_desktop_host() {
+            self.release_all_held_desktop_inputs();
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             desktop_host::stop_capture();
@@ -1257,7 +1430,8 @@ impl LocalAgentHostBackend {
                 target_os = "android",
                 target_os = "ios",
                 target_os = "macos",
-                target_os = "windows"
+                target_os = "windows",
+                target_os = "linux"
             )),
             host_id: self.host_id.clone(),
             host_name: self.current_host_name(),
@@ -1302,6 +1476,15 @@ impl LocalAgentHostBackend {
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default(),
+            allow_remote_terminal: self.allow_remote_terminal.load(Ordering::SeqCst),
+            mcp_allowed: self.mcp_allowed.load(Ordering::SeqCst),
+            mcp_allow_terminal_exec: self.mcp_allow_terminal_exec.load(Ordering::SeqCst),
+            mcp_allow_file_read: self.mcp_allow_file_read.load(Ordering::SeqCst),
+            mcp_allow_file_write: self.mcp_allow_file_write.load(Ordering::SeqCst),
+            mcp_allow_screen_capture: self.mcp_allow_screen_capture.load(Ordering::SeqCst),
+            mcp_allow_gui_input: self.mcp_allow_gui_input.load(Ordering::SeqCst),
+            active_pty_sessions: self.pty_mgr.active_count(),
+            host_identity_pubkey_hex: self.host_identity_key.as_ref().map(|k| k.pubkey_hex()),
         }
     }
 
@@ -1321,6 +1504,57 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             self.current_host_name(),
             self.os_platform.clone(),
         )
+    }
+
+    fn host_identity_keypair(&self) -> Option<&HostIdentityKeypair> {
+        self.host_identity_key.as_ref()
+    }
+
+    fn pty_manager(&self) -> Option<&PtySessionManager> {
+        if self.is_desktop_host() {
+            Some(&self.pty_mgr)
+        } else {
+            None
+        }
+    }
+
+    fn allows_remote_terminal(&self) -> bool {
+        !self.is_shield_paused()
+            && self.is_desktop_host()
+            && self.allow_remote_terminal.load(Ordering::SeqCst)
+    }
+
+    fn check_mcp_permission(&self, mcp_origin: bool, scope: &str) -> Result<(), String> {
+        if self.is_shield_paused() {
+            return Err("AGENT_SHIELD_PAUSED: 被控端当前未开启远程被控".into());
+        }
+        if !mcp_origin {
+            return Ok(());
+        }
+        if !self.mcp_allowed.load(Ordering::SeqCst) {
+            return Err(
+                "MCP_SCOPE_DENIED: 被控端尚未在安全中心开启「允许 AI MCP 控制」".into(),
+            );
+        }
+        let allowed = match scope {
+            "terminal" | "terminal_exec" => self.mcp_allow_terminal_exec.load(Ordering::SeqCst),
+            "file_read" => self.mcp_allow_file_read.load(Ordering::SeqCst),
+            "file_write" => self.mcp_allow_file_write.load(Ordering::SeqCst),
+            "screen_capture" => self.mcp_allow_screen_capture.load(Ordering::SeqCst),
+            "gui_input" => self.mcp_allow_gui_input.load(Ordering::SeqCst),
+            _ => false,
+        };
+        if !allowed {
+            return Err(format!("MCP_SCOPE_DENIED: 被控端未授权 MCP 权限项: {scope}"));
+        }
+        Ok(())
+    }
+
+    fn system_telemetry(&self, _target_id: &str) -> Option<RemoteSystemTelemetry> {
+        if self.is_shield_paused() {
+            return None;
+        }
+        Some(collect_host_system_telemetry(self.pty_mgr.active_count(), false))
     }
 
     fn requires_pin(&self) -> bool {
@@ -1623,6 +1857,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             #[cfg(target_os = "android")]
             self.sync_android_blackout(false);
             if self.is_desktop_host() {
+                self.release_all_held_desktop_inputs();
                 desktop_host::set_privacy_blackout(false);
                 desktop_host::restore_all_display_resolutions();
             }
@@ -1648,29 +1883,58 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             } else {
                 "online".to_owned()
             };
+            let term_caps = if self.allow_remote_terminal.load(Ordering::SeqCst) {
+                Some(TerminalTargetCapabilities::for_node_kind(kind, "user_home"))
+            } else {
+                None
+            };
+            let mcp_caps = Some(self.current_mcp_capabilities());
             if monitors.is_empty() {
+                let (screen_ok, _) = self.permission_grants();
+                let mut caps = TargetCapabilities::for_desktop_host(kind, 1, 60);
+                let (res, hz) = if kind == RemoteNodeKind::LinuxDesktop && !screen_ok {
+                    caps.media.codecs.clear();
+                    caps.media.max_refresh_rate = 0;
+                    caps.input = kuku_proto::InputCapabilities {
+                        multitouch_slots: 0,
+                        hid_keyboard: false,
+                        gamepad: false,
+                        relative_mouse: false,
+                        cursor_shape_sync: false,
+                    };
+                    ((0, 0), 0)
+                } else {
+                    ((1920, 1080), 60)
+                };
+                caps.terminal = term_caps;
+                caps.mcp = mcp_caps;
                 return vec![RemoteTargetSummary {
                     id: "display-0".into(),
                     name: format!("{} · Display 1", self.current_host_name()),
                     status,
-                    resolution: (1920, 1080),
-                    refresh_rate: 60,
+                    resolution: res,
+                    refresh_rate: hz,
                     android_api: None,
-                    capabilities: TargetCapabilities::for_desktop_host(kind, 1, 60),
+                    capabilities: caps,
                     battery_percent: None,
                 }];
             }
             return monitors
                 .into_iter()
-                .map(|m| RemoteTargetSummary {
-                    id: m.id,
-                    name: m.name,
-                    status: status.clone(),
-                    resolution: (m.width, m.height),
-                    refresh_rate: m.refresh_rate,
-                    android_api: None,
-                    capabilities: TargetCapabilities::for_desktop_host(kind, count, m.refresh_rate),
-                    battery_percent: None,
+                .map(|m| {
+                    let mut caps = TargetCapabilities::for_desktop_host(kind, count, m.refresh_rate);
+                    caps.terminal = term_caps.clone();
+                    caps.mcp = mcp_caps.clone();
+                    RemoteTargetSummary {
+                        id: m.id,
+                        name: m.name,
+                        status: status.clone(),
+                        resolution: (m.width, m.height),
+                        refresh_rate: m.refresh_rate,
+                        android_api: None,
+                        capabilities: caps,
+                        battery_percent: None,
+                    }
                 })
                 .collect();
         }
@@ -1926,7 +2190,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let mut entries = Vec::new();
         for item in rd.flatten() {
             let name = item.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+            if !self.is_desktop_host() && name.starts_with('.') {
                 continue;
             }
             let Ok(meta) = item.metadata() else {
@@ -2554,6 +2818,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return Err("agent_shield_paused".into());
         }
         if self.is_desktop_host() {
+            self.last_desktop_input_ms.store(now_epoch_ms(), Ordering::Relaxed);
+            if let KrpInputPacket::HidKey { usb_hid_usage, pressed, .. } = &packet {
+                if let Ok(mut keys) = self.held_hid_keys.lock() {
+                    if *pressed {
+                        keys.insert(*usb_hid_usage);
+                    } else {
+                        keys.remove(usb_hid_usage);
+                    }
+                }
+            }
             if let Some(mon) = self.resolve_desktop_monitor(target_id) {
                 if let Ok(mut st) = self.desktop_input_state.lock() {
                     desktop_host::dispatch_input(&mon, &mut st, &packet)?;

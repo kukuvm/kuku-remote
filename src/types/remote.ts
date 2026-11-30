@@ -40,7 +40,8 @@ export type RemoteNodeKind =
   | "android_device"
   | "windows_desktop"
   | "mac_os_desktop"
-  | "linux_desktop";
+  | "linux_desktop"
+  | "linux_server";
 
 export interface EntitlementPolicy {
   plan_id: string;
@@ -173,6 +174,92 @@ export interface DesktopTargetCapabilities {
   supports_uac_elevation: boolean;
 }
 
+export interface TerminalTargetCapabilities {
+  pty_backend: string;
+  available_shells: string[];
+  default_shell: string;
+  supports_session_persistence: boolean;
+  supports_exec_command: boolean;
+  supports_loopback_tunnel: boolean;
+  filesystem_scope: string;
+}
+
+export interface McpTargetCapabilities {
+  mcp_allowed: boolean;
+  allow_terminal_exec: boolean;
+  allow_file_read: boolean;
+  allow_file_write: boolean;
+  allow_screen_capture: boolean;
+  allow_gui_input: boolean;
+  supports_input_ack?: boolean;
+  supports_a11y_tree?: boolean;
+  supports_system_lock?: boolean;
+  supports_unlock_channel?: boolean;
+  supports_action_sequence?: boolean;
+  missing_permissions_hint?: string | null;
+}
+
+export interface RemoteTerminalSummary {
+  term_id: string;
+  custom_title?: string | null;
+  osc_title: string;
+  shell: string;
+  foreground_cmd: string;
+  cwd: string;
+  pid: number;
+  cols: number;
+  rows: number;
+  state: "running_task" | "idle_shell" | "exited" | string;
+  exit_code?: number | null;
+  current_offset: number;
+  bell_pending: boolean;
+  created_at_ms: number;
+  attached_viewers: number;
+}
+
+export interface RemoteTerminalAttachedView {
+  summary: RemoteTerminalSummary;
+  term_num: number;
+  hydrate_mode: "delta" | "vt_snapshot" | string;
+  payload_base64: string;
+}
+
+export interface RemoteTerminalPollView {
+  data_base64: string;
+  latest_offset?: number | null;
+  exit_code?: number | null;
+  exit_reason?: string | null;
+}
+
+export interface ExecCommandOutcome {
+  exit_code?: number | null;
+  timed_out: boolean;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  duration_ms: number;
+}
+
+export interface RemoteSystemTelemetry {
+  os_name: string;
+  arch: string;
+  hostname: string;
+  uptime_secs: number;
+  cpu_cores: number;
+  cpu_usage_pct: number;
+  mem_total_bytes: number;
+  mem_used_bytes: number;
+  disk_total_bytes: number;
+  disk_free_bytes: number;
+  active_terminals: number;
+  screen_locked: boolean;
+}
+
+export interface FrameWsTicketView {
+  port: number;
+  ticket: string;
+}
+
 export interface DesktopPermissionStatus {
   supported: boolean;
   platform: string;
@@ -203,6 +290,8 @@ export interface TargetCapabilities {
   };
   android: AndroidTargetCapabilities | null;
   desktop?: DesktopTargetCapabilities | null;
+  terminal?: TerminalTargetCapabilities | null;
+  mcp?: McpTargetCapabilities | null;
 }
 
 export interface RemoteTargetSummary {
@@ -424,6 +513,15 @@ export interface AgentHostStatusView {
   last_disconnect_reason: string | null;
   input_events_received: number;
   launched_packages: string[];
+  allow_remote_terminal?: boolean;
+  mcp_allowed?: boolean;
+  mcp_allow_terminal_exec?: boolean;
+  mcp_allow_file_read?: boolean;
+  mcp_allow_file_write?: boolean;
+  mcp_allow_screen_capture?: boolean;
+  mcp_allow_gui_input?: boolean;
+  active_pty_sessions?: number;
+  host_identity_pubkey_hex?: string | null;
 }
 
 export interface PublicChangelogEntry {
@@ -538,6 +636,25 @@ export interface AppUpdateCheckView {
   sha256: string;
   download_url: string;
   published_at: string;
+}
+
+export interface RemoteMcpGatewayStatus {
+  running: boolean;
+  port: number;
+  http_url: string;
+  protocol_version: string;
+  tool_count: number;
+  allow_agent_operate: boolean;
+  stdio_config_json: string;
+  http_config_json: string;
+}
+
+export interface RemoteMcpControlState {
+  host_id: string;
+  mode: "view" | "operate";
+  paused: boolean;
+  holder: "none" | "agent" | "human";
+  epoch: number;
 }
 
 export interface ClientAnnouncementItem {

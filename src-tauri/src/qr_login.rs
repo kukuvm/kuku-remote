@@ -163,6 +163,7 @@ pub fn parse_qr_login_uri(raw: &str) -> Result<(ScannedQrLoginInfo, String, Stri
 fn node_kind_from_os(os: &str) -> RemoteNodeKind {
     match os.trim().to_ascii_lowercase().as_str() {
         "macos" => RemoteNodeKind::MacOsDesktop,
+        "linux_server" => RemoteNodeKind::LinuxServer,
         "linux" => RemoteNodeKind::LinuxDesktop,
         "windows" => RemoteNodeKind::WindowsDesktop,
         _ => RemoteNodeKind::MacOsDesktop,

@@ -16,11 +16,13 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use kuku_apk::sha256_file_hex;
 use kuku_proto::{
-    CursorShapeSync, DirtyRect, EntitlementPolicy, KRP_PROTOCOL_VERSION, KrpInputPacket,
-    KrpRpcMessage, KrpRpcRequest, OP_VIDEO_ACK, QOS_TELEMETRY_FLAG_DEGRADED,
+    CursorShapeSync, DirtyRect, EntitlementPolicy, InputAckPacket, InputAckStatus,
+    KRP_PROTOCOL_VERSION, KrpInputPacket, KrpRpcMessage, KrpRpcRequest, OP_TERM_ACK, OP_TERM_DATA,
+    OP_TERM_RESIZE, OP_TERM_SIGNAL, OP_VIDEO_ACK, QOS_TELEMETRY_FLAG_DEGRADED,
     QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE, QosPipelineTelemetry,
-    RemoteAppEntry, RemoteFileEntry, RemoteTargetSummary, StreamQualityPreset, VideoFrameAck,
-    VideoFrameCodec, VideoFrameHeader,
+    RemoteAppEntry, RemoteFileEntry, RemoteTargetSummary, StreamQualityPreset, TermAckPacket,
+    TermResizePacket, TermSignalPacket, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
+    decode_term_data, encode_term_data,
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -41,6 +43,12 @@ fn host_reconnect_secret() -> &'static [u8; 32] {
         rand::RngCore::fill_bytes(&mut rand::rng(), &mut s);
         s
     })
+}
+
+fn fallback_host_identity_keypair() -> &'static crate::e2ee::HostIdentityKeypair {
+    static KEYPAIR: std::sync::OnceLock<crate::e2ee::HostIdentityKeypair> =
+        std::sync::OnceLock::new();
+    KEYPAIR.get_or_init(crate::e2ee::HostIdentityKeypair::generate_ephemeral)
 }
 
 const HOST_RECONNECT_TICKET_TTL_SECS: u64 = 15 * 60;
@@ -445,6 +453,30 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     }
     /// Lifecycle hook fired unconditionally when the controller's KRP session disconnects.
     fn on_controller_disconnected(&self, _session_id: &str) {}
+    /// Optional persistent `Ed25519` host identity keypair (`docs/11` §4.1).
+    fn host_identity_keypair(&self) -> Option<&crate::e2ee::HostIdentityKeypair> {
+        None
+    }
+    /// Optional persistent multi-session PTY multiplexer (`docs/11` §6.5).
+    fn pty_manager(&self) -> Option<&crate::pty::PtySessionManager> {
+        None
+    }
+    /// Whether interactive PTY & stateless `ExecCommand` are enabled on this host.
+    fn allows_remote_terminal(&self) -> bool {
+        self.pty_manager().is_some()
+    }
+    /// Enforces host-side zero-trust MCP scope gates (`"terminal"`, `"file_write"`, `"screen"`, `"gui_input"`).
+    fn check_mcp_permission(&self, mcp_origin: bool, _scope: &str) -> Result<(), String> {
+        if !mcp_origin {
+            return Ok(());
+        }
+        Ok(())
+    }
+    /// Optional structured host telemetry (`CPU`, `RAM`, `Disk`, `Uptime`, `active_terminals`).
+    fn system_telemetry(&self, _target_id: &str) -> Option<kuku_proto::RemoteSystemTelemetry> {
+        let active = self.pty_manager().map(|m| m.active_count()).unwrap_or(0);
+        Some(crate::pty::collect_host_system_telemetry(active, false))
+    }
     /// Wakes an idle (`still_fps`) capture/encoder pipeline immediately (`0ms`) when user input arrives.
     fn wake_capture(&self, _target_id: &str, _moving_fps: u32) {}
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String>;
@@ -458,6 +490,9 @@ struct ActiveControllerDisconnectGuard {
 
 impl Drop for ActiveControllerDisconnectGuard {
     fn drop(&mut self) {
+        if let Some(mgr) = self.backend.pty_manager() {
+            mgr.on_connection_disconnected(&self.session_id);
+        }
         if self.active {
             self.backend.on_controller_disconnected(&self.session_id);
         }
@@ -1356,7 +1391,8 @@ async fn serve_krp_ws_stream(
 
     let is_loopback = peer_ip.is_some_and(|ip| ip.is_loopback());
     let is_self_hosted_relay = mask_outbound && policy_override.is_none();
-    let require_e2ee = mask_outbound;
+    // Mandatory E2EE across ALL KRP transports (Direct LAN + WAN P2P + SelfHosted + Official Relay, `docs/11` §4.1)!
+    let require_e2ee = true;
     let mut rx_cipher: Option<crate::e2ee::KrpE2eeHalfCipher> = None;
     let mut e2ee_transcript_id: Option<[u8; 32]> = None;
     let mut authenticated = false;
@@ -1364,6 +1400,9 @@ async fn serve_krp_ws_stream(
     let mut authenticated_client_platform = String::new();
     let mut failed_auth_attempts: u8 = 0;
     let mut subscribed_target: Option<String> = None;
+    let mut next_term_num: u16 = 1;
+    let (pty_ev_tx, mut pty_ev_rx) = mpsc::unbounded_channel::<crate::pty::PtyOutboundEvent>();
+    let mut loopback_tunnels: HashMap<String, mpsc::UnboundedSender<Vec<u8>>> = HashMap::new();
     let mut client_accepts_h264 = false;
     let mut client_accepts_hevc = false;
     let mut target_stream_fps: u32 = 60;
@@ -1834,6 +1873,51 @@ async fn serve_krp_ws_stream(
                                 }
                                 qos.on_ack(ack, now_ack);
                             }
+                        } else if matches!(
+                            bin.first().copied(),
+                            Some(OP_TERM_DATA | OP_TERM_RESIZE | OP_TERM_ACK | OP_TERM_SIGNAL)
+                        ) {
+                            if let Some(pty_mgr) = backend.pty_manager() {
+                                match bin.first().copied().unwrap_or(0) {
+                                    OP_TERM_DATA => {
+                                        if let Ok((term_num, _off, raw)) = decode_term_data(&bin) {
+                                            let _ = pty_mgr.write_by_term_num(&session_id, term_num, raw);
+                                        }
+                                    }
+                                    OP_TERM_RESIZE => {
+                                        if let Ok(rsz) = TermResizePacket::decode(&bin) {
+                                            let _ = pty_mgr.resize_by_term_num(
+                                                &session_id,
+                                                rsz.term_num,
+                                                rsz.cols,
+                                                rsz.rows,
+                                                rsz.pixel_width,
+                                                rsz.pixel_height,
+                                            );
+                                        }
+                                    }
+                                    OP_TERM_ACK => {
+                                        if let Ok(ack) = TermAckPacket::decode(&bin) {
+                                            pty_mgr.ack_by_term_num(
+                                                &session_id,
+                                                ack.term_num,
+                                                ack.consumed_offset,
+                                                ack.window_bytes,
+                                            );
+                                        }
+                                    }
+                                    OP_TERM_SIGNAL => {
+                                        if let Ok(sig) = TermSignalPacket::decode(&bin) {
+                                            let _ = pty_mgr.signal_by_term_num(
+                                                &session_id,
+                                                sig.term_num,
+                                                sig.signal,
+                                            );
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         } else if let Some(ref tid) = subscribed_target {
                             if let Ok(pkt) = KrpInputPacket::decode(&bin) {
                                 let now_in = Instant::now();
@@ -1850,8 +1934,18 @@ async fn serve_krp_ws_stream(
                                 next_frame_at = tokio::time::Instant::now();
                                 let wake_fps = qos
                                     .effective_stream_fps(target_stream_fps, mask_outbound || !is_lan);
-                                let _ = backend.dispatch_input(tid, pkt);
+                                let ok = backend.dispatch_input(tid, pkt).is_ok();
                                 backend.wake_capture(tid, wake_fps);
+                                let ack = InputAckPacket {
+                                    action_seq: 0,
+                                    status: if ok {
+                                        InputAckStatus::Acked
+                                    } else {
+                                        InputAckStatus::RejectedPermission
+                                    },
+                                    native_tenths_ms: duration_to_tenths_ms(now_in.elapsed()),
+                                };
+                                let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack.encode().to_vec()));
                             }
                         }
                     }
@@ -1891,10 +1985,16 @@ async fn serve_krp_ws_stream(
                         &mut uploads,
                         &mut downloads,
                         &async_rpc_tx,
+                        &mut next_term_num,
+                        &pty_ev_tx,
+                        &mut loopback_tunnels,
                     )
                     .await;
                     if !was_auth && authenticated {
                         session_disconnect_guard.active = true;
+                        if let Some(pty_mgr) = backend.pty_manager() {
+                            pty_mgr.register_connection_listener(&session_id, pty_ev_tx.clone());
+                        }
                         let peer_desc = peer_ip.map(|ip| ip.to_string()).unwrap_or_else(|| {
                             if is_self_hosted_relay {
                                 "self-hosted-relay".into()
@@ -2545,6 +2645,62 @@ async fn serve_krp_ws_stream(
                     }
                 }
             }
+            pty_ev = pty_ev_rx.recv() => {
+                if let Some(ev) = pty_ev {
+                    match ev {
+                        crate::pty::PtyOutboundEvent::Output {
+                            term_num,
+                            stream_offset,
+                            data,
+                            ..
+                        } => {
+                            let pkt = encode_term_data(term_num, stream_offset, &data);
+                            send_ctrl!(ServerCtrlOutbound::Binary(pkt));
+                        }
+                        crate::pty::PtyOutboundEvent::OscClipboard { term_id, text } => {
+                            if let Ok(json) = serialize_rpc_reply(
+                                &KrpRpcMessage::ClipboardData {
+                                    target_id: term_id,
+                                    text,
+                                },
+                                None,
+                            ) {
+                                send_ctrl!(ServerCtrlOutbound::Text(json));
+                            }
+                        }
+                        crate::pty::PtyOutboundEvent::MetadataChanged { sessions } => {
+                            if let Ok(json) = serialize_rpc_reply(
+                                &KrpRpcMessage::TerminalsSnapshot {
+                                    target_id: "host".into(),
+                                    sessions,
+                                },
+                                None,
+                            ) {
+                                send_ctrl!(ServerCtrlOutbound::Text(json));
+                            }
+                        }
+                        crate::pty::PtyOutboundEvent::Exited {
+                            term_id,
+                            term_num,
+                            exit_code,
+                            reason,
+                        } => {
+                            if let Ok(json) = serialize_rpc_reply(
+                                &KrpRpcMessage::TerminalExited {
+                                    target_id: "host".into(),
+                                    term_id,
+                                    term_num,
+                                    exit_code,
+                                    reason,
+                                },
+                                None,
+                            ) {
+                                send_ctrl!(ServerCtrlOutbound::Text(json));
+                            }
+                        }
+                    }
+                }
+            }
             sent_ev = video_sent_rx.recv() => {
                 match sent_ev {
                     Some((sent_seq, sent_bytes, send_dur)) => {
@@ -2703,6 +2859,9 @@ async fn handle_rpc_text(
     uploads: &mut HashMap<String, InFlightUpload>,
     downloads: &mut HashMap<String, InFlightDownload>,
     async_rpc_tx: &mpsc::UnboundedSender<(Option<u64>, Vec<KrpRpcMessage>)>,
+    next_term_num: &mut u16,
+    pty_ev_tx: &mpsc::UnboundedSender<crate::pty::PtyOutboundEvent>,
+    loopback_tunnels: &mut HashMap<String, mpsc::UnboundedSender<Vec<u8>>>,
 ) -> (Vec<KrpRpcMessage>, bool) {
     let req: KrpRpcRequest = match serde_json::from_str(txt) {
         Ok(r) => r,
@@ -2925,6 +3084,11 @@ async fn handle_rpc_text(
         clear_peer_auth_failures(auth_failures, peer_ip);
         let (host_id, host_name, host_platform) = backend.host_identity();
         let reconn = mint_host_reconnect_ticket(&host_id, account_user_id.as_deref());
+        let id_kp = backend
+            .host_identity_keypair()
+            .unwrap_or_else(|| fallback_host_identity_keypair());
+        let host_identity_pubkey_hex = Some(id_kp.pubkey_hex());
+        let host_transcript_sig_hex = e2ee_transcript_id.map(|tid| id_kp.sign_transcript(tid));
         return (
             vec![KrpRpcMessage::Welcome {
                 host_id,
@@ -2937,6 +3101,8 @@ async fn handle_rpc_text(
                 udp_key_hex: None,
                 reconnect_ticket: Some(reconn),
                 network_profile: Some(crate::net_profile::active_network_profile()),
+                host_identity_pubkey_hex,
+                host_transcript_sig_hex,
             }],
             false,
         );
@@ -3459,11 +3625,21 @@ async fn handle_rpc_text(
         } => {
             let b = Arc::clone(backend);
             let tid = target_id.clone();
-            let cap_w = max_width.clamp(120, 640);
+            let cap_w = max_width.clamp(120, 2560);
             match tokio::task::spawn_blocking(move || {
-                let (w, h, _seq, _rot, rgba) = b
-                    .latest_rgba_frame(&tid)
-                    .ok_or_else(|| "no live framebuffer available yet".to_owned())?;
+                let mut frame_opt = b.latest_rgba_frame(&tid);
+                if frame_opt.is_none() {
+                    b.wake_capture(&tid, 15);
+                    for _ in 0..12 {
+                        std::thread::sleep(Duration::from_millis(25));
+                        frame_opt = b.latest_rgba_frame(&tid);
+                        if frame_opt.is_some() {
+                            break;
+                        }
+                    }
+                }
+                let (w, h, _seq, _rot, rgba) =
+                    frame_opt.ok_or_else(|| "no live framebuffer available yet".to_owned())?;
                 if w == 0 || h == 0 || rgba.is_empty() {
                     return Err("empty framebuffer".to_owned());
                 }
@@ -3845,6 +4021,405 @@ async fn handle_rpc_text(
                     message: e.to_string(),
                 }],
             }
+        }
+        KrpRpcRequest::ListTerminals { target_id } => {
+            if !backend.allows_remote_terminal() {
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_TERMINAL_DISABLED".into(),
+                    message: "被控端未开启远程终端服务".into(),
+                }]
+            } else {
+                let sessions = backend
+                    .pty_manager()
+                    .map(|m| m.list_terminals())
+                    .unwrap_or_default();
+                vec![KrpRpcMessage::TerminalsSnapshot {
+                    target_id,
+                    sessions,
+                }]
+            }
+        }
+        KrpRpcRequest::OpenTerminal {
+            target_id,
+            custom_title,
+            shell,
+            cols,
+            rows,
+            cwd,
+            env,
+            persistent,
+            mcp_origin,
+        } => {
+            if let Err(err) = backend.check_mcp_permission(mcp_origin, "terminal_exec") {
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_MCP_DISABLED".into(),
+                    message: err,
+                }]
+            } else if !backend.allows_remote_terminal() {
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_TERMINAL_DISABLED".into(),
+                    message: "被控端未开启远程终端服务".into(),
+                }]
+            } else if let Some(mgr) = backend.pty_manager() {
+                let allocated_num = *next_term_num;
+                *next_term_num = next_term_num.wrapping_add(1).max(1);
+                let act = if mcp_origin { "mcp_terminal_open" } else { "terminal_open" };
+                backend.on_controller_activity(session_id, act, custom_title.as_deref());
+                match mgr.open_terminal(
+                    session_id,
+                    allocated_num,
+                    crate::pty::OpenPtyRequest {
+                        custom_title,
+                        shell,
+                        cols,
+                        rows,
+                        cwd,
+                        env,
+                        persistent,
+                    },
+                    pty_ev_tx.clone(),
+                ) {
+                    Ok(hyd) => vec![KrpRpcMessage::TerminalAttached {
+                        target_id,
+                        summary: hyd.summary,
+                        term_num: hyd.term_num,
+                        hydrate_mode: hyd.hydrate_mode,
+                        payload_base64: crate::ws::base64_encode(&hyd.payload),
+                    }],
+                    Err(message) => vec![KrpRpcMessage::Error {
+                        code: "terminal_open_failed".into(),
+                        message,
+                    }],
+                }
+            } else {
+                vec![KrpRpcMessage::Error {
+                    code: "PLATFORM_CAP_UNSUPPORTED".into(),
+                    message: "当前被控端不支持远程终端".into(),
+                }]
+            }
+        }
+        KrpRpcRequest::AttachTerminal {
+            target_id,
+            term_id,
+            cols,
+            rows,
+            known_offset,
+        } => {
+            if !backend.allows_remote_terminal() {
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_TERMINAL_DISABLED".into(),
+                    message: "被控端未开启远程终端服务".into(),
+                }]
+            } else if let Some(mgr) = backend.pty_manager() {
+                let allocated_num = *next_term_num;
+                *next_term_num = next_term_num.wrapping_add(1).max(1);
+                backend.on_controller_activity(session_id, "terminal_attach", Some(&term_id));
+                match mgr.attach_terminal(
+                    session_id,
+                    &term_id,
+                    allocated_num,
+                    cols,
+                    rows,
+                    known_offset,
+                    pty_ev_tx.clone(),
+                ) {
+                    Ok(hyd) => vec![KrpRpcMessage::TerminalAttached {
+                        target_id,
+                        summary: hyd.summary,
+                        term_num: hyd.term_num,
+                        hydrate_mode: hyd.hydrate_mode,
+                        payload_base64: crate::ws::base64_encode(&hyd.payload),
+                    }],
+                    Err(message) => vec![KrpRpcMessage::Error {
+                        code: "terminal_attach_failed".into(),
+                        message,
+                    }],
+                }
+            } else {
+                vec![KrpRpcMessage::Error {
+                    code: "PLATFORM_CAP_UNSUPPORTED".into(),
+                    message: "当前被控端不支持远程终端".into(),
+                }]
+            }
+        }
+        KrpRpcRequest::DetachTerminal { target_id, term_id } => {
+            if let Some(mgr) = backend.pty_manager() {
+                let _ = mgr.detach_terminal(session_id, &term_id);
+                vec![KrpRpcMessage::TerminalsSnapshot {
+                    target_id,
+                    sessions: mgr.list_terminals(),
+                }]
+            } else {
+                vec![KrpRpcMessage::ActionOk {
+                    action: "detach_terminal".into(),
+                    detail: term_id,
+                }]
+            }
+        }
+        KrpRpcRequest::RenameTerminal {
+            target_id,
+            term_id,
+            custom_title,
+        } => {
+            if let Some(mgr) = backend.pty_manager() {
+                match mgr.rename_terminal(&term_id, custom_title) {
+                    Ok(sessions) => vec![KrpRpcMessage::TerminalsSnapshot {
+                        target_id,
+                        sessions,
+                    }],
+                    Err(message) => vec![KrpRpcMessage::Error {
+                        code: "terminal_rename_failed".into(),
+                        message,
+                    }],
+                }
+            } else {
+                vec![KrpRpcMessage::Error {
+                    code: "PLATFORM_CAP_UNSUPPORTED".into(),
+                    message: "当前被控端不支持远程终端".into(),
+                }]
+            }
+        }
+        KrpRpcRequest::CloseTerminal {
+            target_id,
+            term_id,
+            force_kill,
+        } => {
+            if let Some(mgr) = backend.pty_manager() {
+                backend.on_controller_activity(session_id, "terminal_close", Some(&term_id));
+                match mgr.close_terminal(&term_id, force_kill) {
+                    Ok(()) => vec![KrpRpcMessage::TerminalsSnapshot {
+                        target_id,
+                        sessions: mgr.list_terminals(),
+                    }],
+                    Err(message) => vec![KrpRpcMessage::Error {
+                        code: "terminal_close_failed".into(),
+                        message,
+                    }],
+                }
+            } else {
+                vec![KrpRpcMessage::Error {
+                    code: "PLATFORM_CAP_UNSUPPORTED".into(),
+                    message: "当前被控端不支持远程终端".into(),
+                }]
+            }
+        }
+        KrpRpcRequest::ExecCommand {
+            req_tag,
+            target_id: _,
+            command,
+            shell,
+            cwd,
+            env,
+            timeout_ms,
+            max_output_bytes,
+            mcp_origin,
+        } => {
+            if let Err(err) = backend.check_mcp_permission(mcp_origin, "terminal_exec") {
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_MCP_DISABLED".into(),
+                    message: err,
+                }]
+            } else if !backend.allows_remote_terminal() {
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_TERMINAL_DISABLED".into(),
+                    message: "被控端未开启远程命令执行".into(),
+                }]
+            } else {
+                let act = if mcp_origin { "mcp_exec_command" } else { "exec_command" };
+                backend.on_controller_activity(session_id, act, None);
+                let tx = async_rpc_tx.clone();
+                tokio::spawn(async move {
+                    let msg = match crate::pty::exec_login_shell_command(
+                        &command,
+                        shell.as_deref(),
+                        cwd.as_deref(),
+                        &env,
+                        timeout_ms,
+                        max_output_bytes,
+                    )
+                    .await
+                    {
+                        Ok(out) => KrpRpcMessage::ExecCommandResult {
+                            req_tag,
+                            exit_code: out.exit_code,
+                            timed_out: out.timed_out,
+                            stdout: out.stdout,
+                            stderr: out.stderr,
+                            truncated: out.truncated,
+                            duration_ms: out.duration_ms,
+                        },
+                        Err(message) => KrpRpcMessage::Error {
+                            code: "exec_command_failed".into(),
+                            message,
+                        },
+                    };
+                    let _ = tx.send((req_id, vec![msg]));
+                });
+                Vec::new()
+            }
+        }
+        KrpRpcRequest::GetSystemTelemetry { target_id } => match backend.system_telemetry(&target_id)
+        {
+            Some(telemetry) => vec![KrpRpcMessage::SystemTelemetry {
+                target_id,
+                telemetry,
+            }],
+            None => vec![KrpRpcMessage::Error {
+                code: "telemetry_unavailable".into(),
+                message: "telemetry unavailable".into(),
+            }],
+        },
+        KrpRpcRequest::OpenLoopbackTunnel {
+            tunnel_id,
+            target_id: _,
+            remote_loopback_port,
+            ttl_secs,
+        } => {
+            if remote_loopback_port < 1024 {
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_PRIVILEGED_PORT_BLOCKED".into(),
+                    message: "仅允许转发本机 1024..=65535 非特权本地回调端口".into(),
+                }]
+            } else if loopback_tunnels.len() >= 8 {
+                vec![KrpRpcMessage::Error {
+                    code: "SESSION_LIMIT".into(),
+                    message: "并发本地回调隧道已达上限".into(),
+                }]
+            } else {
+                let target_addr = format!("127.0.0.1:{remote_loopback_port}");
+                match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    TcpStream::connect(&target_addr),
+                )
+                .await
+                {
+                    Ok(Ok(tcp)) => {
+                        let (mut r_half, mut w_half) = tokio::io::split(tcp);
+                        let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                        loopback_tunnels.insert(tunnel_id.clone(), in_tx);
+                        let ttl = Duration::from_secs(
+                            u64::from(ttl_secs.unwrap_or(180)).clamp(5, 180),
+                        );
+                        let tid_r = tunnel_id.clone();
+                        let out_tx = async_rpc_tx.clone();
+                        tokio::spawn(async move {
+                            use tokio::io::AsyncWriteExt;
+                            let deadline = tokio::time::Instant::now() + ttl;
+                            loop {
+                                tokio::select! {
+                                    _ = tokio::time::sleep_until(deadline) => break,
+                                    item = in_rx.recv() => match item {
+                                        Some(bytes) if !bytes.is_empty() => {
+                                            if w_half.write_all(&bytes).await.is_err() {
+                                                break;
+                                            }
+                                            let _ = w_half.flush().await;
+                                        }
+                                        _ => {
+                                            let _ = w_half.shutdown().await;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        tokio::spawn(async move {
+                            let mut buf = [0u8; 16 * 1024];
+                            let deadline = tokio::time::Instant::now() + ttl;
+                            loop {
+                                tokio::select! {
+                                    _ = tokio::time::sleep_until(deadline) => {
+                                        let _ = out_tx.send((
+                                            None,
+                                            vec![KrpRpcMessage::LoopbackTunnelClosed {
+                                                tunnel_id: tid_r,
+                                                reason: "ttl_expired".into(),
+                                            }],
+                                        ));
+                                        break;
+                                    }
+                                    res = r_half.read(&mut buf) => match res {
+                                        Ok(0) => {
+                                            let _ = out_tx.send((
+                                                None,
+                                                vec![KrpRpcMessage::LoopbackTunnelData {
+                                                    tunnel_id: tid_r.clone(),
+                                                    data_base64: String::new(),
+                                                    eof: true,
+                                                }],
+                                            ));
+                                            break;
+                                        }
+                                        Ok(n) => {
+                                            let _ = out_tx.send((
+                                                None,
+                                                vec![KrpRpcMessage::LoopbackTunnelData {
+                                                    tunnel_id: tid_r.clone(),
+                                                    data_base64: crate::ws::base64_encode(&buf[..n]),
+                                                    eof: false,
+                                                }],
+                                            ));
+                                        }
+                                        Err(e) => {
+                                            let _ = out_tx.send((
+                                                None,
+                                                vec![KrpRpcMessage::LoopbackTunnelClosed {
+                                                    tunnel_id: tid_r,
+                                                    reason: e.to_string(),
+                                                }],
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        vec![KrpRpcMessage::LoopbackTunnelOpened {
+                            tunnel_id,
+                            remote_loopback_port,
+                        }]
+                    }
+                    _ => vec![KrpRpcMessage::Error {
+                        code: "tunnel_connect_failed".into(),
+                        message: format!("远端本机 127.0.0.1:{remote_loopback_port} 未监听"),
+                    }],
+                }
+            }
+        }
+        KrpRpcRequest::LoopbackTunnelWrite {
+            tunnel_id,
+            data_base64,
+            eof,
+        } => {
+            if let Some(tx) = loopback_tunnels.get(&tunnel_id) {
+                if let Some(bytes) = base64_decode(&data_base64) {
+                    if !bytes.is_empty() {
+                        let _ = tx.send(bytes);
+                    }
+                }
+                if eof {
+                    let _ = tx.send(Vec::new());
+                    loopback_tunnels.remove(&tunnel_id);
+                }
+                vec![KrpRpcMessage::ActionOk {
+                    action: "loopback_tunnel_write".into(),
+                    detail: tunnel_id,
+                }]
+            } else {
+                vec![KrpRpcMessage::Error {
+                    code: "unknown_tunnel".into(),
+                    message: "loopback tunnel not found".into(),
+                }]
+            }
+        }
+        KrpRpcRequest::CloseLoopbackTunnel { tunnel_id } => {
+            if let Some(tx) = loopback_tunnels.remove(&tunnel_id) {
+                let _ = tx.send(Vec::new());
+            }
+            vec![KrpRpcMessage::LoopbackTunnelClosed {
+                tunnel_id,
+                reason: "closed_by_client".into(),
+            }]
         }
     };
     (replies, false)

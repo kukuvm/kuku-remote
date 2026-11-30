@@ -11,8 +11,10 @@ pub mod cloud;
 pub mod discovery;
 pub mod e2ee;
 pub mod h264_vt;
+pub mod mcp_core;
 pub mod net_profile;
 pub mod preflight;
+pub mod pty;
 pub mod server;
 pub mod shortcut;
 pub mod udp_fast;
@@ -39,9 +41,21 @@ pub use discovery::{
 };
 pub use e2ee::{
     E2EE_HANDSHAKE_LEN, E2EE_INNER_BINARY, E2EE_INNER_TEXT, E2eeClientHandshake,
-    KrpE2eeHalfCipher, accept_client_e2ee_init, compute_pin_channel_binding,
+    HostIdentityKeypair, KrpE2eeHalfCipher, accept_client_e2ee_init, compute_pin_channel_binding,
     is_client_e2ee_init_frame, transcript_sas_code, verify_dynamic_token_channel_binding,
-    verify_exact_pin_channel_binding,
+    verify_exact_pin_channel_binding, verify_host_transcript_signature, zeroize_bytes,
+    zeroize_string,
+};
+pub use pty::{
+    ExecCommandOutcome, HydratedTerminalSession, MAX_CONCURRENT_TERMINALS, OpenPtyRequest,
+    PtyOutboundEvent, PtySessionManager, VtScreenBuffer, collect_host_system_telemetry,
+    exec_login_shell_command, strip_ansi_for_incremental,
+};
+pub use mcp_core::{
+    DEFAULT_REMOTE_MCP_PORT, MAX_MCP_IN_FLIGHT, MAX_MCP_JSON_DEPTH, MAX_MCP_REQUEST_BYTES,
+    MCP_PROTOCOL_VERSION, MCP_SESSION_INSTRUCTIONS, McpAdapterEngine, McpBackendHost,
+    McpControlHolder, McpControlMode, McpSessionTriad, McpStructuredError,
+    build_mcp_tool_definitions, check_json_depth, project_snapshot_coord_to_remote_norm,
 };
 pub use net_profile::{
     active_network_profile, apply_network_profile, init_network_profile_cache,
@@ -637,6 +651,661 @@ mod tests {
             "wiretapping relay MUST NOT observe PIN, clipboard, or host metadata in plaintext!"
         );
 
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    struct FakeLinuxServerBackend {
+        staging: PathBuf,
+        pty_mgr: crate::pty::PtySessionManager,
+        host_key: crate::e2ee::HostIdentityKeypair,
+    }
+
+    impl RemoteHostBackend for FakeLinuxServerBackend {
+        fn host_identity(&self) -> (String, String, String) {
+            (
+                "linux-srv-01".into(),
+                "prod-ai-worker-01".into(),
+                "linux".into(),
+            )
+        }
+        fn requires_pin(&self) -> bool {
+            true
+        }
+        fn verify_pin(&self, pin: Option<&str>) -> bool {
+            pin == Some("888999")
+        }
+        fn host_identity_keypair(&self) -> Option<&crate::e2ee::HostIdentityKeypair> {
+            Some(&self.host_key)
+        }
+        fn pty_manager(&self) -> Option<&crate::pty::PtySessionManager> {
+            Some(&self.pty_mgr)
+        }
+        fn allows_remote_terminal(&self) -> bool {
+            true
+        }
+        fn verify_pin_channel_bound(&self, transcript_id: &[u8; 32], proof: &str) -> Option<bool> {
+            Some(crate::e2ee::verify_exact_pin_channel_binding(
+                transcript_id,
+                proof,
+                "888999",
+            ))
+        }
+        fn staging_dir(&self) -> PathBuf {
+            self.staging.clone()
+        }
+        fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+            vec![RemoteTargetSummary {
+                id: "primary".into(),
+                name: "prod-ai-worker-01".into(),
+                status: "online".into(),
+                resolution: (0, 0),
+                refresh_rate: 0,
+                android_api: None,
+                capabilities: TargetCapabilities::for_linux_server(
+                    "user_home",
+                    kuku_proto::McpTargetCapabilities {
+                        mcp_allowed: true,
+                        allow_terminal_exec: true,
+                        allow_file_read: true,
+                        allow_file_write: true,
+                        ..Default::default()
+                    },
+                ),
+                battery_percent: None,
+            }]
+        }
+        fn start_target(&self, _target_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn stop_target(&self, _target_id: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn clone_target(&self, _target_id: &str, _new_name: Option<&str>) -> Result<String, String> {
+            Err("unsupported".into())
+        }
+        fn list_apps(&self, _target_id: &str) -> Result<Vec<RemoteAppEntry>, String> {
+            Ok(vec![])
+        }
+        fn launch_app(
+            &self,
+            _target_id: &str,
+            _package_name: &str,
+            _auto_start: bool,
+            _orientation: Option<&str>,
+        ) -> Result<String, String> {
+            Err("headless server".into())
+        }
+        fn install_staged_package(
+            &self,
+            _target_id: &str,
+            _package_path: &Path,
+            _auto_launch: bool,
+        ) -> Result<(Option<String>, String), String> {
+            Err("headless server".into())
+        }
+        fn latest_frame_seq(&self, _target_id: &str) -> Option<u32> {
+            None
+        }
+        fn latest_rgba_frame(&self, _target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+            None
+        }
+        fn set_clipboard(&self, _target_id: &str, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn get_clipboard(&self, _target_id: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn dispatch_input(&self, _target_id: &str, _packet: KrpInputPacket) -> Result<(), String> {
+            Err("headless server".into())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_only_multisession_persistence_reattach_and_ed25519_host_pinning_roundtrip() {
+        let scratch =
+            std::env::temp_dir().join(format!("kuku-remote-term-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let host_key = crate::e2ee::HostIdentityKeypair::load_or_generate(&scratch).unwrap();
+        let expected_pubkey = host_key.pubkey_hex();
+        let pty_mgr = crate::pty::PtySessionManager::new();
+
+        let backend = Arc::new(FakeLinuxServerBackend {
+            staging: scratch.join("staging"),
+            pty_mgr,
+            host_key,
+        });
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let port = spawn_krp_host_server("127.0.0.1:0", backend, shutdown_rx).unwrap();
+        let addr = format!("127.0.0.1:{port}");
+
+        // 1. Wrong pinned Ed25519 host identity MUST be rejected with HOST_IDENTITY_MISMATCH!
+        let wrong_pin_res = KrpRemoteClient::connect_with_pinned_host_key(
+            &addr,
+            "DesktopCtrl",
+            "macos",
+            Some("888999".into()),
+            None,
+            Some(&"aa".repeat(32)),
+        )
+        .await;
+        match wrong_pin_res {
+            Ok(_) => panic!("wrong pinned Ed25519 host key must fail"),
+            Err(err) => assert!(
+                err.contains("HOST_IDENTITY_MISMATCH"),
+                "unexpected error: {err}"
+            ),
+        }
+
+        // 2. Connect with pinned Ed25519 host identity in Terminal-Only mode (never subscribing video stream!)
+        let client1 = KrpRemoteClient::connect_with_pinned_host_key(
+            &addr,
+            "DesktopCtrl-1",
+            "macos",
+            Some("888999".into()),
+            None,
+            Some(&expected_pubkey),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            client1.host_identity_pubkey_hex.as_deref(),
+            Some(expected_pubkey.as_str())
+        );
+        assert!(
+            client1.frames.latest().is_none(),
+            "terminal-only session must never capture or stream video frames"
+        );
+
+        // 3. Open two concurrent persistent PTY sessions (s1 stays interactive; s2 runs & exits -> tombstone)
+        let (s1, tnum1, _, _) = client1
+            .open_terminal(
+                "primary",
+                Some("Claude Task".into()),
+                Some("/bin/sh".into()),
+                80,
+                24,
+                None,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+        let (s2, tnum2, _, _) = client1
+            .open_terminal(
+                "primary",
+                Some("One-shot Build".into()),
+                Some("/bin/sh".into()),
+                80,
+                24,
+                None,
+                true,
+                false,
+            )
+            .await
+            .unwrap();
+
+        client1
+            .send_terminal_input(tnum1, b"printf 'KUKU_S1_ALIVE\\a\\n'\n")
+            .unwrap();
+        client1
+            .send_terminal_input(tnum2, b"printf 'KUKU_S2_DONE\\n'; exit 7\n")
+            .unwrap();
+
+        // Wait until s1 emits output and s2 transitions to `exited` with exit_code == 7
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let mut s1_out = Vec::new();
+        let mut s2_exit_code = None;
+        while tokio::time::Instant::now() < deadline {
+            let (chunk, _, _) = client1.drain_terminal_output(tnum1);
+            if !chunk.is_empty() {
+                s1_out.extend_from_slice(&chunk);
+            }
+            let list = client1.list_terminals("primary").await.unwrap();
+            if let Some(found2) = list.iter().find(|t| t.term_id == s2.term_id) {
+                if found2.state == "exited" {
+                    s2_exit_code = found2.exit_code;
+                }
+            }
+            if String::from_utf8_lossy(&s1_out).contains("KUKU_S1_ALIVE")
+                && s2_exit_code == Some(7)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert!(
+            String::from_utf8_lossy(&s1_out).contains("KUKU_S1_ALIVE"),
+            "s1 output missing: {:?}",
+            String::from_utf8_lossy(&s1_out)
+        );
+        assert_eq!(s2_exit_code, Some(7));
+
+        // 4. Disconnect client1 abruptly -> background session s1 MUST keep running!
+        client1.disconnect();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // 5. Reconnect from a second device ("MobileCtrl") and attach via both `delta` (known_offset=Some(0)) & `vt_snapshot` (known_offset=None)!
+        let client2 = KrpRemoteClient::connect_with_pinned_host_key(
+            &addr,
+            "MobileCtrl-2",
+            "ios",
+            Some("888999".into()),
+            None,
+            Some(&expected_pubkey),
+        )
+        .await
+        .unwrap();
+
+        let (reattached, _tnum2_attach, mode, hydration) = client2
+            .attach_terminal("primary", &s1.term_id, 100, 30, None)
+            .await
+            .unwrap();
+        assert_eq!(reattached.term_id, s1.term_id);
+        assert_ne!(reattached.state, "exited");
+        assert_eq!(mode, "vt_snapshot");
+        assert!(
+            String::from_utf8_lossy(&hydration).contains("KUKU_S1_ALIVE"),
+            "re-attached VT snapshot hydration must preserve prior terminal screen!"
+        );
+
+        // 6. Verify structured `exec_command` & `get_system_telemetry`
+        let exec_res = client2
+            .exec_command(
+                "primary",
+                "printf 'MCP_EXEC_OK'",
+                None,
+                None,
+                std::collections::HashMap::new(),
+                Some(5_000),
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(exec_res.exit_code, Some(0));
+        assert_eq!(exec_res.stdout, "MCP_EXEC_OK");
+        assert!(!exec_res.truncated);
+
+        let telemetry = client2.get_system_telemetry("primary").await.unwrap();
+        assert!(telemetry.mem_total_bytes > 0);
+        assert!(telemetry.active_terminals >= 1);
+
+        // Explicit close cleans up s1 and tombstone s2
+        client2
+            .close_terminal("primary", &s1.term_id, true)
+            .await
+            .unwrap();
+        client2
+            .close_terminal("primary", &s2.term_id, false)
+            .await
+            .unwrap();
+
+        let _ = shutdown_tx.send(true);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn end_to_end_mcp_gateway_exec_idem_dedup_pty_and_capability_matrix_over_krp() {
+        use crate::mcp_core::{McpAdapterEngine, McpBackendHost, McpStructuredError};
+        use serde_json::{Value, json};
+
+        struct LiveMcpHost {
+            dir: PathBuf,
+            client: Arc<KrpRemoteClient>,
+        }
+        impl McpBackendHost for LiveMcpHost {
+            fn data_dir(&self) -> PathBuf {
+                self.dir.clone()
+            }
+            fn list_known_devices(&self) -> Vec<Value> {
+                vec![json!({
+                    "host_id": self.client.host_id,
+                    "host_name": self.client.host_name,
+                    "platform": self.client.host_platform,
+                    "connected": self.client.is_connected(),
+                    "targets": self.client.cached_targets(),
+                })]
+            }
+            fn get_connected_client(&self, host_id: &str) -> Option<Arc<KrpRemoteClient>> {
+                if host_id == self.client.host_id {
+                    Some(Arc::clone(&self.client))
+                } else {
+                    None
+                }
+            }
+            fn list_connected_clients(&self) -> Vec<Arc<KrpRemoteClient>> {
+                vec![Arc::clone(&self.client)]
+            }
+            fn open_trusted_ui_panel(
+                &self,
+                panel: &str,
+                _host_id: Option<&str>,
+            ) -> Result<String, String> {
+                Ok(format!("opened {panel}"))
+            }
+            fn connect_authorized_device(
+                &self,
+                _host_id_or_addr: &str,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<Output = Result<Arc<KrpRemoteClient>, McpStructuredError>>
+                        + Send
+                        + '_,
+                >,
+            > {
+                let c = Arc::clone(&self.client);
+                Box::pin(async move { Ok(c) })
+            }
+            fn disconnect_device(&self, _host_id: &str) -> Result<(), String> {
+                self.client.disconnect();
+                Ok(())
+            }
+        }
+
+        let scratch =
+            std::env::temp_dir().join(format!("kuku-mcp-live-e2e-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        let host_key = crate::e2ee::HostIdentityKeypair::load_or_generate(&scratch).unwrap();
+        let expected_pubkey = host_key.pubkey_hex();
+        let pty_mgr = crate::pty::PtySessionManager::new();
+        let backend = Arc::new(FakeLinuxServerBackend {
+            staging: scratch.join("staging"),
+            pty_mgr,
+            host_key,
+        });
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let port = spawn_krp_host_server("127.0.0.1:0", backend, shutdown_rx).unwrap();
+        let addr = format!("127.0.0.1:{port}");
+
+        let client = KrpRemoteClient::connect_with_pinned_host_key(
+            &addr,
+            "McpController",
+            "macos",
+            Some("888999".into()),
+            None,
+            Some(&expected_pubkey),
+        )
+        .await
+        .unwrap();
+
+        let engine = McpAdapterEngine::new(Arc::new(LiveMcpHost {
+            dir: scratch.join("mcp_data"),
+            client: Arc::clone(&client),
+        }));
+
+        // 1. Default mode is `view`: side-effect `kuku_exec_command` MUST fail with `MODE_VIEW_ONLY`.
+        let denied = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_exec_command",
+                    "arguments": { "host_id": "linux-srv-01", "command": "echo SHOULD_NOT_RUN" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(denied["result"]["isError"], true);
+        assert_eq!(
+            denied["result"]["structuredContent"]["error"]["code"],
+            "MODE_VIEW_ONLY"
+        );
+
+        // 2. Elevate to `operate` mode and verify `idem_key` deduplicates side-effect execution!
+        let mode_ok = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_set_mode",
+                    "arguments": { "host_id": "linux-srv-01", "mode": "operate" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(mode_ok["result"]["isError"], false);
+
+        let marker_file = scratch.join("idem_counter.txt");
+        let cmd_str = format!("printf '1\\n' >> '{}'; wc -l < '{}'", marker_file.display(), marker_file.display());
+        let exec1 = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_exec_command",
+                    "arguments": {
+                        "host_id": "linux-srv-01",
+                        "command": cmd_str,
+                        "idem_key": "deploy-step-001"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(exec1["result"]["isError"], false);
+        assert_eq!(
+            exec1["result"]["structuredContent"]["stdout"].as_str().unwrap().trim(),
+            "1"
+        );
+
+        let exec2 = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_exec_command",
+                    "arguments": {
+                        "host_id": "linux-srv-01",
+                        "command": cmd_str,
+                        "idem_key": "deploy-step-001"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(exec2["result"]["isError"], false);
+        assert_eq!(exec2["result"]["structuredContent"]["replayed"], true);
+        let actual_lines = std::fs::read_to_string(&marker_file).unwrap().lines().count();
+        assert_eq!(actual_lines, 1, "IdemStore must prevent duplicate command execution!");
+
+        // Reusing same `idem_key` with different arguments MUST trigger `IDEM_CONFLICT`!
+        let conflict = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 401,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_exec_command",
+                    "arguments": {
+                        "host_id": "linux-srv-01",
+                        "command": "echo DIFFERENT_COMMAND",
+                        "idem_key": "deploy-step-001"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            conflict["result"]["structuredContent"]["error"]["code"],
+            "IDEM_CONFLICT"
+        );
+
+        // 3. Interactive PTY lifecycle via MCP (`kuku_term_open` -> `kuku_term_write` -> `kuku_term_read` -> `kuku_term_close`)
+        let opened = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_term_open",
+                    "arguments": { "host_id": "linux-srv-01", "title": "MCP Agent PTY", "shell": "/bin/sh" }
+                }
+            }))
+            .await
+            .unwrap();
+        let term_id = opened["result"]["structuredContent"]["session"]["term_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let write_resp = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_term_write",
+                    "arguments": {
+                        "host_id": "linux-srv-01",
+                        "term_id": term_id,
+                        "input": "printf 'MCP_PTY_STREAM_OK\\n'\n"
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(write_resp["result"]["isError"], false);
+
+        let mut acc_text = String::new();
+        for req_id in 7..25 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let read_resp = engine
+                .handle_jsonrpc_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "kuku_term_read",
+                        "arguments": { "host_id": "linux-srv-01", "term_id": term_id, "incremental": true }
+                    }
+                }))
+                .await
+                .unwrap();
+            if let Some(chunk) = read_resp["result"]["structuredContent"]["text"].as_str() {
+                acc_text.push_str(chunk);
+                if acc_text.contains("MCP_PTY_STREAM_OK") {
+                    break;
+                }
+            }
+        }
+        assert!(
+            acc_text.contains("MCP_PTY_STREAM_OK"),
+            "MCP PTY incremental read did not observe output: {acc_text:?}"
+        );
+
+        let snap_read = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 26,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_term_read",
+                    "arguments": {
+                        "host_id": "linux-srv-01",
+                        "term_id": term_id,
+                        "screen_snapshot": true,
+                        "wait_ms": 0
+                    }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(snap_read["result"]["structuredContent"]["mode"], "vt_snapshot");
+        assert!(
+            snap_read["result"]["structuredContent"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("MCP_PTY_STREAM_OK")
+        );
+
+        // 4. Headless capability matrix: `kuku_screen_capture` on `LinuxServer` returns `CAPABILITY_UNSUPPORTED`.
+        let cap_err = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_screen_capture",
+                    "arguments": { "host_id": "linux-srv-01" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            cap_err["result"]["structuredContent"]["error"]["code"],
+            "CAPABILITY_UNSUPPORTED"
+        );
+
+        // 5. Human pause immediately blocks subsequent MCP writes (`PAUSED_BY_HUMAN`) and cannot be resumed by MCP!
+        engine.ui_set_human_pause("linux-srv-01", true);
+        let paused_err = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_term_close",
+                    "arguments": { "host_id": "linux-srv-01", "term_id": term_id }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            paused_err["result"]["structuredContent"]["error"]["code"],
+            "PAUSED_BY_HUMAN"
+        );
+
+        engine.ui_set_human_pause("linux-srv-01", false);
+        let closed = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 32,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_term_close",
+                    "arguments": { "host_id": "linux-srv-01", "term_id": term_id }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(closed["result"]["isError"], false);
+
+        // 6. Controller View-Only lock (`ui_set_allow_agent_operate(false)`) prevents agent self-elevation!
+        engine.ui_set_allow_agent_operate(false);
+        let locked_err = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 33,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_set_mode",
+                    "arguments": { "host_id": "linux-srv-01", "mode": "operate" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            locked_err["result"]["structuredContent"]["error"]["code"],
+            "PERM_VIEW_ONLY"
+        );
+
+        // Verify mcp_audit.jsonl exists and contains zero PIN material
+        let audit_raw =
+            std::fs::read_to_string(scratch.join("mcp_data").join("mcp_audit.jsonl")).unwrap();
+        assert!(audit_raw.contains("kuku_exec_command"));
+        assert!(!audit_raw.contains("888999"));
+
+        let _ = shutdown_tx.send(true);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

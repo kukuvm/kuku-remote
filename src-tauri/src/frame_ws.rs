@@ -1,17 +1,17 @@
-//! Localhost full-duplex RFC 6455 binary WebSocket channel for `KuKu Remote`.
+//! Localhost full-duplex RFC 6455 binary WebSocket channel for `KuKu Remote` (`docs/11` §8.6).
 //!
-//! - **Downstream (`Rust -> WebView`)**:
-//!   - `[width_le, height_le, seq_le, rgba...]` or `["H264", w, h, seq, flags, annex_b...]` video frames,
-//!   - 7-byte `OP_CURSOR_SHAPE_SYNC` (`0x08`) packets pushed immediately whenever remote desktop cursor changes.
-//! - **Upstream (`WebView -> Rust`, Zero-JSON / Zero-IPC)**:
-//!   - Decodes masked binary `KrpInputPacket` frames (`PointerMouse`, `WheelScroll`, `HidKey`,
-//!     `Gamepad`, `Multitouch`, `NavAction`, `TextCommit`) and 8-byte `OP_VIDEO_ACK` keyframe requests
-//!     directly onto the session's `Arc<KrpRemoteClient>` priority lane (`< 0.05ms` dispatch,
-//!     bypassing Tauri main-thread JSON IPC completely).
+//! Security & Backpressure Guarantees:
+//! - **Loopback DNS-Rebinding & CSWSH Defense**: Validates `Host: 127.0.0.1(:port)` and restricts
+//!   `Origin` to trusted local Tauri/loopback origins (`403 Forbidden` on external web origins).
+//! - **Zero-URL-Secret Single-Use Ticket**: WebView obtains a 24-byte (`32`-char `base64url`),
+//!   15-second single-use ticket via Tauri IPC (`issue_remote_frame_ws_ticket`) and sends it as
+//!   the **first WebSocket text message** (`{"op":"auth","ticket":"..."}`) within 5 seconds.
+//! - **Viewer Backpressure Cap**: Caps per-burst H.264 drain to `<= 8 frames / <= 1 MiB` and jumps
+//!   to newest IDR (`encode_next_h264_packet`) when a slow viewer falls behind.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kuku_proto::{CursorShapeSync, KrpInputPacket, OP_VIDEO_ACK, VideoFrameAck};
 use kuku_remote::KrpRemoteClient;
@@ -20,11 +20,108 @@ use tokio::net::{TcpListener, TcpStream};
 
 const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_CLIENT_FRAME_BYTES: usize = 256 * 1024;
+const TICKET_TTL: Duration = Duration::from_secs(15);
+const MAX_ACTIVE_TICKETS: usize = 64;
+const MAX_DOWNSTREAM_BURST_FRAMES: usize = 8;
+const MAX_DOWNSTREAM_BURST_BYTES: usize = 1024 * 1024;
 
 pub type ClientsMap = Arc<Mutex<HashMap<String, Arc<KrpRemoteClient>>>>;
 
+#[derive(Clone, Default)]
+pub struct FrameWsTicketStore {
+    inner: Arc<Mutex<HashMap<String, (String, Instant)>>>,
+}
+
+impl FrameWsTicketStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Issues a 24-byte (`32`-char URL-safe `base64url`, no padding) single-use ticket valid for 15s.
+    pub fn issue(&self, host_id: &str) -> String {
+        let mut raw = [0u8; 24];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut raw);
+        let ticket = base64url_encode_24(&raw);
+        let now = Instant::now();
+        if let Ok(mut map) = self.inner.lock() {
+            map.retain(|_, (_, exp)| *exp > now);
+            if map.len() >= MAX_ACTIVE_TICKETS {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, (_, exp))| *exp)
+                    .map(|(k, _)| k.clone())
+                {
+                    map.remove(&oldest_key);
+                }
+            }
+            map.insert(ticket.clone(), (host_id.to_owned(), now + TICKET_TTL));
+        }
+        ticket
+    }
+
+    /// Atomically consumes a single-use ticket and returns its bound `host_id` if valid and unexpired.
+    pub fn consume(&self, ticket: &str) -> Option<String> {
+        let trimmed = ticket.trim();
+        if trimmed.len() != 32 {
+            return None;
+        }
+        let mut map = self.inner.lock().ok()?;
+        let now = Instant::now();
+        map.retain(|_, (_, exp)| *exp > now);
+        let (host_id, expires_at) = map.remove(trimmed)?;
+        if expires_at > now {
+            Some(host_id)
+        } else {
+            None
+        }
+    }
+}
+
+fn base64url_encode_24(bytes: &[u8; 24]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(32);
+    for chunk in bytes.chunks_exact(3) {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn is_valid_loopback_host_header(host_hdr: Option<&str>, expected_port: u16) -> bool {
+    let Some(raw) = host_hdr.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower == "127.0.0.1" || lower == "localhost" {
+        return true;
+    }
+    if expected_port > 0 {
+        return lower == format!("127.0.0.1:{expected_port}")
+            || lower == format!("localhost:{expected_port}");
+    }
+    lower.starts_with("127.0.0.1:") || lower.starts_with("localhost:")
+}
+
+pub(crate) fn is_trusted_local_origin(origin_hdr: Option<&str>) -> bool {
+    let Some(raw) = origin_hdr.map(str::trim).filter(|s| !s.is_empty()) else {
+        // Non-browser native clients may omit Origin; browser cross-site WebSockets ALWAYS send Origin.
+        return true;
+    };
+    let lower = raw.to_ascii_lowercase();
+    lower == "tauri://localhost"
+        || lower == "http://tauri.localhost"
+        || lower == "https://tauri.localhost"
+        || lower == "http://127.0.0.1"
+        || lower.starts_with("http://127.0.0.1:")
+        || lower == "http://localhost"
+        || lower.starts_with("http://localhost:")
+}
+
 /// Spawns the localhost binary WebSocket frame & input server on `127.0.0.1:0` and returns the bound port.
-pub fn spawn_frame_ws_server(clients: ClientsMap) -> u16 {
+pub fn spawn_frame_ws_server(clients: ClientsMap, tickets: FrameWsTicketStore) -> u16 {
     let Ok(std_listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
         return 0;
     };
@@ -39,10 +136,14 @@ pub fn spawn_frame_ws_server(clients: ClientsMap) -> u16 {
         };
         loop {
             match listener.accept().await {
-                Ok((stream, _addr)) => {
+                Ok((stream, peer_addr)) => {
+                    if !peer_addr.ip().is_loopback() {
+                        continue;
+                    }
                     let map = Arc::clone(&clients);
+                    let ticket_store = tickets.clone();
                     tauri::async_runtime::spawn(async move {
-                        let _ = handle_ws_client(stream, map).await;
+                        let _ = handle_ws_client(stream, port, map, ticket_store).await;
                     });
                 }
                 Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
@@ -53,7 +154,12 @@ pub fn spawn_frame_ws_server(clients: ClientsMap) -> u16 {
     port
 }
 
-async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Result<()> {
+async fn handle_ws_client(
+    stream: TcpStream,
+    bound_port: u16,
+    clients: ClientsMap,
+    tickets: FrameWsTicketStore,
+) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -63,9 +169,16 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
         return Ok(());
     }
     let target_path = request_line.split_whitespace().nth(1).unwrap_or("/");
-    let host_id = parse_host_param(target_path);
+    if target_path.contains("ticket=") || target_path.contains("token=") {
+        write_half
+            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Ok(());
+    }
 
     let mut ws_key: Option<String> = None;
+    let mut host_hdr: Option<String> = None;
+    let mut origin_hdr: Option<String> = None;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line).await?;
@@ -73,13 +186,28 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
             break;
         }
         if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("sec-websocket-key") {
-                ws_key = Some(value.trim().to_owned());
+            let trimmed_name = name.trim();
+            let trimmed_val = value.trim();
+            if trimmed_name.eq_ignore_ascii_case("sec-websocket-key") {
+                ws_key = Some(trimmed_val.to_owned());
+            } else if trimmed_name.eq_ignore_ascii_case("host") {
+                host_hdr = Some(trimmed_val.to_owned());
+            } else if trimmed_name.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(trimmed_val.to_owned());
             }
         }
     }
 
-    let (Some(host_id), Some(key)) = (host_id, ws_key) else {
+    if !is_valid_loopback_host_header(host_hdr.as_deref(), bound_port)
+        || !is_trusted_local_origin(origin_hdr.as_deref())
+    {
+        write_half
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            .await?;
+        return Ok(());
+    }
+
+    let Some(key) = ws_key else {
         write_half
             .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
             .await?;
@@ -96,6 +224,18 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
     write_half.write_all(resp.as_bytes()).await?;
     write_half.flush().await?;
 
+    let mut raw_read = reader.into_inner();
+    let mut rx_buf = Vec::with_capacity(4096);
+
+    // First WebSocket message within 5s MUST be `{"op":"auth","ticket":"<32-char-base64url>"}`.
+    let host_id = match authenticate_first_ws_message(&mut raw_read, &mut rx_buf, &tickets).await {
+        Some(hid) => hid,
+        None => {
+            let _ = write_half.write_all(&[0x88, 0x00]).await;
+            return Ok(());
+        }
+    };
+
     let client = {
         let Ok(guard) = clients.lock() else {
             return Ok(());
@@ -107,7 +247,6 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
         return Ok(());
     };
 
-    let mut raw_read = reader.into_inner();
     let (ctrl_frame_tx, mut ctrl_frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
     let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
 
@@ -118,9 +257,15 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
     let reader_host_id = host_id.clone();
     let mut reader_client = Arc::clone(&client);
     let reader_task = tokio::spawn(async move {
-        let mut rx_buf = Vec::with_capacity(4096);
         let mut chunk_buf = [0u8; 2048];
         let mut swap_counter = 0u8;
+        // Drain any frames already buffered right behind the initial auth frame
+        if !rx_buf.is_empty()
+            && !drain_decoded_client_frames(&mut rx_buf, &reader_client, &ctrl_frame_tx)
+        {
+            let _ = close_tx.send(true);
+            return;
+        }
         loop {
             match raw_read.read(&mut chunk_buf).await {
                 Ok(0) | Err(_) => break,
@@ -137,38 +282,9 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
                         }
                     }
                     rx_buf.extend_from_slice(&chunk_buf[..n]);
-                    let mut should_close = false;
-                    while let Some((opcode, payload)) = try_decode_client_ws_frame(&mut rx_buf) {
-                        match opcode {
-                            0x2 => {
-                                if payload.first() == Some(&OP_VIDEO_ACK) {
-                                    if let Ok(ack) = VideoFrameAck::decode(&payload) {
-                                        let _ = reader_client.send_video_ack(ack);
-                                    }
-                                } else if let Ok(input_pkt) = KrpInputPacket::decode(&payload) {
-                                    let _ = reader_client.send_input_now(&input_pkt);
-                                }
-                            }
-                            0x8 => {
-                                let _ = ctrl_frame_tx.send(vec![0x88, 0x00]);
-                                should_close = true;
-                                break;
-                            }
-                            0x9 => {
-                                let pong_len = payload.len().min(125);
-                                let mut pong = Vec::with_capacity(2 + pong_len);
-                                pong.push(0x8A);
-                                pong.push(pong_len as u8);
-                                pong.extend_from_slice(&payload[..pong_len]);
-                                if ctrl_frame_tx.send(pong).is_err() {
-                                    should_close = true;
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if should_close || rx_buf.len() > MAX_CLIENT_FRAME_BYTES * 2 {
+                    if !drain_decoded_client_frames(&mut rx_buf, &reader_client, &ctrl_frame_tx)
+                        || rx_buf.len() > MAX_CLIENT_FRAME_BYTES * 2
+                    {
                         break;
                     }
                 }
@@ -220,7 +336,8 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
 
         if client.frames.has_h264_frames() {
             let mut write_failed = false;
-            for _ in 0..16 {
+            let mut burst_bytes = 0usize;
+            for _ in 0..MAX_DOWNSTREAM_BURST_FRAMES {
                 let (pkt, next_seq, needs_kf) = client.frames.encode_next_h264_packet(last_seq);
                 if needs_kf {
                     if last_kf_req.elapsed() >= Duration::from_millis(500) {
@@ -232,11 +349,15 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
                 if pkt.is_empty() {
                     break;
                 }
+                burst_bytes = burst_bytes.saturating_add(pkt.len());
                 if send_binary_ws_frame(&mut write_half, &pkt).await.is_err() {
                     write_failed = true;
                     break;
                 }
                 last_seq = next_seq;
+                if burst_bytes >= MAX_DOWNSTREAM_BURST_BYTES {
+                    break;
+                }
             }
             if write_failed {
                 break;
@@ -271,6 +392,72 @@ async fn handle_ws_client(stream: TcpStream, clients: ClientsMap) -> std::io::Re
     reader_task.abort();
     let _ = WS_MAGIC_GUID;
     Ok(())
+}
+
+async fn authenticate_first_ws_message<R: AsyncReadExt + Unpin>(
+    reader: &mut R,
+    rx_buf: &mut Vec<u8>,
+    tickets: &FrameWsTicketStore,
+) -> Option<String> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some((opcode, payload)) = try_decode_client_ws_frame(rx_buf) {
+            if opcode != 0x1 || payload.len() > 512 {
+                return None;
+            }
+            let parsed: serde_json::Value = serde_json::from_slice(&payload).ok()?;
+            if parsed.get("op").and_then(|v| v.as_str()) != Some("auth") {
+                return None;
+            }
+            let ticket = parsed.get("ticket").and_then(|v| v.as_str())?;
+            return tickets.consume(ticket);
+        }
+        if rx_buf.len() > 2048 || tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(rem, reader.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => rx_buf.extend_from_slice(&chunk[..n]),
+            _ => return None,
+        }
+    }
+}
+
+fn drain_decoded_client_frames(
+    rx_buf: &mut Vec<u8>,
+    reader_client: &Arc<KrpRemoteClient>,
+    ctrl_frame_tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) -> bool {
+    while let Some((opcode, payload)) = try_decode_client_ws_frame(rx_buf) {
+        match opcode {
+            0x2 => {
+                if payload.first() == Some(&OP_VIDEO_ACK) {
+                    if let Ok(ack) = VideoFrameAck::decode(&payload) {
+                        let _ = reader_client.send_video_ack(ack);
+                    }
+                } else if let Ok(input_pkt) = KrpInputPacket::decode(&payload) {
+                    let _ = reader_client.send_input_now(&input_pkt);
+                }
+            }
+            0x8 => {
+                let _ = ctrl_frame_tx.send(vec![0x88, 0x00]);
+                return false;
+            }
+            0x9 => {
+                let pong_len = payload.len().min(125);
+                let mut pong = Vec::with_capacity(2 + pong_len);
+                pong.push(0x8A);
+                pong.push(pong_len as u8);
+                pong.extend_from_slice(&payload[..pong_len]);
+                if ctrl_frame_tx.send(pong).is_err() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 pub(crate) fn try_decode_client_ws_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
@@ -337,39 +524,6 @@ pub(crate) fn try_decode_client_ws_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u
     Some((opcode, payload))
 }
 
-fn parse_host_param(path_and_query: &str) -> Option<String> {
-    let (_, query) = path_and_query.split_once('?')?;
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k == "host" && !v.trim().is_empty() {
-                return Some(percent_decode_simple(v));
-            }
-        }
-    }
-    None
-}
-
-fn percent_decode_simple(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| raw.to_owned())
-}
-
 async fn send_binary_ws_frame<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     payload: &[u8],
@@ -391,7 +545,6 @@ async fn send_binary_ws_frame<W: AsyncWriteExt + Unpin>(
         hdr[2..10].copy_from_slice(&(len as u64).to_be_bytes());
         10
     };
-    // Zero-allocation scatter-gather `writev` loop (`[ws_hdr, payload]`)
     let mut h_off = 0usize;
     let mut p_off = 0usize;
     while h_off < hdr_len || p_off < len {
@@ -453,5 +606,21 @@ mod tests {
                 y_or_dy: 16_384,
             }
         );
+    }
+
+    #[test]
+    fn ticket_store_enforces_single_use_and_loopback_origin_validation() {
+        let store = FrameWsTicketStore::new();
+        let t1 = store.issue("host-alpha");
+        assert_eq!(t1.len(), 32);
+        assert!(!t1.contains('=') && !t1.contains('+') && !t1.contains('/'));
+        assert_eq!(store.consume(&t1).as_deref(), Some("host-alpha"));
+        assert!(store.consume(&t1).is_none(), "replayed ticket MUST be rejected");
+
+        assert!(is_valid_loopback_host_header(Some("127.0.0.1:51234"), 51234));
+        assert!(!is_valid_loopback_host_header(Some("evil-rebind.example:51234"), 51234));
+        assert!(is_trusted_local_origin(Some("tauri://localhost")));
+        assert!(is_trusted_local_origin(Some("http://localhost:1420")));
+        assert!(!is_trusted_local_origin(Some("https://evil.example")));
     }
 }

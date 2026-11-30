@@ -11,6 +11,7 @@ import type {
   MeshNodeSummary,
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
+  RemoteMcpGatewayStatus,
   SelfHostedRelayNode,
 } from "../types/remote";
 import type { AppLockConfig } from "./MobileAppLockOverlay";
@@ -92,6 +93,15 @@ interface SettingsCenterViewProps {
     dynamicTokenEnabled?: boolean;
     manualApprovalEnabled?: boolean;
     requireVerifyForSameAccount?: boolean;
+  }) => void;
+  onUpdateTerminalAndMcpOptions?: (opts: {
+    allowRemoteTerminal?: boolean;
+    mcpAllowed?: boolean;
+    mcpAllowTerminalExec?: boolean;
+    mcpAllowFileRead?: boolean;
+    mcpAllowFileWrite?: boolean;
+    mcpAllowScreenCapture?: boolean;
+    mcpAllowGuiInput?: boolean;
   }) => void;
   onRotateDynamicToken: () => void;
   onCopyDynamicToken: (token: string) => void;
@@ -195,13 +205,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [confirmSignOutDeviceId, setConfirmSignOutDeviceId] = useState<string | null>(null);
   const [dynNetProfile, setDynNetProfile] = useState<DynamicNetworkProfile | null>(null);
   const [syncingNetProfile, setSyncingNetProfile] = useState(false);
+  const [mcpGateway, setMcpGateway] = useState<RemoteMcpGatewayStatus | null>(null);
+  const [mcpCopiedNotice, setMcpCopiedNotice] = useState(false);
 
   useEffect(() => {
     void remoteApi
       .getDynamicNetworkProfile()
       .then((prof) => setDynNetProfile(prof))
       .catch(() => {});
-  }, [activeMenu]);
+    if (!isMobile && activeMenu === "security") {
+      void remoteApi
+        .getMcpGatewayStatus()
+        .then((st) => setMcpGateway(st))
+        .catch(() => {});
+    }
+  }, [activeMenu, isMobile]);
 
   const handleSyncDynamicNetworkProfile = async () => {
     if (syncingNetProfile) return;
@@ -1072,7 +1090,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   const missingPerms: string[] = [];
                   if (!screenGranted) missingPerms.push(screenPermLabel);
                   if (!inputGranted) missingPerms.push(inputPermLabel);
-                  const permissionsReady = missingPerms.length === 0;
+                  const desktopTerminalReady =
+                    !isMobile && agentHostStatus.allow_remote_terminal !== false;
+                  const permissionsReady = missingPerms.length === 0 || desktopTerminalReady;
                   const missingSeparator = language.startsWith("zh") ? "\u3001" : ", ";
 
                   return (
@@ -1139,11 +1159,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </div>
                       )}
 
-                      {!agentHostStatus.listening && !permissionsReady && (
+                      {!agentHostStatus.listening && missingPerms.length > 0 && (
                         <div style={{ fontSize: 11.5, color: "#d97706", lineHeight: 1.45 }}>
-                          {t("agentShield.permGateHint", {
-                            missing: missingPerms.join(missingSeparator),
-                          })}
+                          {t(
+                            desktopTerminalReady
+                              ? "mcpHost.terminalOnlyPermHint"
+                              : "agentShield.permGateHint",
+                            {
+                              missing: missingPerms.join(missingSeparator),
+                            }
+                          )}
                         </div>
                       )}
 
@@ -1518,6 +1543,154 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         />
                       </label>
 
+                      {!isMobile && props.onUpdateTerminalAndMcpOptions && (
+                        <div
+                          style={{
+                            borderTop: "1px solid var(--border-subtle)",
+                            paddingTop: 9,
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 8,
+                          }}
+                        >
+                          <div style={{ fontSize: 12, fontWeight: 700, color: "var(--text-secondary)" }}>
+                            {t("mcpHost.sectionTitle")}
+                          </div>
+
+                          <label
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                {t("mcpHost.allowRemoteTerminalTitle")}
+                              </div>
+                              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                {t("mcpHost.allowRemoteTerminalDesc")}
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={agentHostStatus.allow_remote_terminal !== false}
+                              onChange={(e) =>
+                                props.onUpdateTerminalAndMcpOptions?.({
+                                  allowRemoteTerminal: e.target.checked,
+                                })
+                              }
+                            />
+                          </label>
+
+                          <label
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                {t("mcpHost.allowMcpTitle")}
+                              </div>
+                              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                {t("mcpHost.allowMcpDesc")}
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(agentHostStatus.mcp_allowed)}
+                              onChange={(e) =>
+                                props.onUpdateTerminalAndMcpOptions?.({
+                                  mcpAllowed: e.target.checked,
+                                })
+                              }
+                            />
+                          </label>
+
+                          {agentHostStatus.mcp_allowed && (
+                            <div
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns: "1fr 1fr",
+                                gap: 8,
+                                padding: "8px 10px",
+                                borderRadius: 8,
+                                background: "var(--bg-elevated)",
+                                border: "1px solid var(--border-subtle)",
+                                fontSize: 11.5,
+                              }}
+                            >
+                              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={agentHostStatus.mcp_allow_terminal_exec !== false}
+                                  onChange={(e) =>
+                                    props.onUpdateTerminalAndMcpOptions?.({
+                                      mcpAllowTerminalExec: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>{t("mcpHost.scopeTerminal")}</span>
+                              </label>
+                              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={agentHostStatus.mcp_allow_file_read !== false}
+                                  onChange={(e) =>
+                                    props.onUpdateTerminalAndMcpOptions?.({
+                                      mcpAllowFileRead: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>{t("mcpHost.scopeFileRead")}</span>
+                              </label>
+                              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(agentHostStatus.mcp_allow_file_write)}
+                                  onChange={(e) =>
+                                    props.onUpdateTerminalAndMcpOptions?.({
+                                      mcpAllowFileWrite: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>{t("mcpHost.scopeFileWrite")}</span>
+                              </label>
+                              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(agentHostStatus.mcp_allow_screen_capture)}
+                                  onChange={(e) =>
+                                    props.onUpdateTerminalAndMcpOptions?.({
+                                      mcpAllowScreenCapture: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>{t("mcpHost.scopeScreenObserve")}</span>
+                              </label>
+                              <label style={{ display: "flex", alignItems: "center", gap: 6, cursor: "pointer" }}>
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(agentHostStatus.mcp_allow_gui_input)}
+                                  onChange={(e) =>
+                                    props.onUpdateTerminalAndMcpOptions?.({
+                                      mcpAllowGuiInput: e.target.checked,
+                                    })
+                                  }
+                                />
+                                <span>{t("mcpHost.scopeGuiInput")}</span>
+                              </label>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
                       <div
                         style={{
                           borderTop: "1px solid var(--border-subtle)",
@@ -1684,6 +1857,105 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                   );
                 })()}
+
+              {!isMobile && mcpGateway && (
+                <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <span style={{ fontSize: 14.5, fontWeight: 700 }}>
+                      {t("mcpHost.gatewayCardTitle")}
+                    </span>
+                    {mcpGateway.running && (
+                      <span className="kr-status-pill online">
+                        {t("mcpHost.gatewayOnlineBadge", { count: mcpGateway.tool_count })}
+                      </span>
+                    )}
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+                    {t("mcpHost.gatewayDesc")}
+                  </div>
+                  <div
+                    style={{
+                      padding: "6px 9px",
+                      borderRadius: 7,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                      fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                      fontSize: 11.5,
+                      color: "var(--text-secondary)",
+                      wordBreak: "break-all",
+                    }}
+                  >
+                    {mcpGateway.http_url}
+                  </div>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("mcpHost.gatewayAllowOperateTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("mcpHost.gatewayAllowOperateDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={mcpGateway.allow_agent_operate}
+                      onChange={(e) => {
+                        void remoteApi
+                          .setMcpAllowOperate(e.target.checked)
+                          .then((next) => setMcpGateway(next))
+                          .catch(() => {});
+                      }}
+                    />
+                  </label>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <button
+                      type="button"
+                      className="kr-btn primary"
+                      style={{ flex: 1 }}
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(mcpGateway.stdio_config_json)
+                          .then(() => {
+                            setMcpCopiedNotice(true);
+                            window.setTimeout(() => setMcpCopiedNotice(false), 2200);
+                          })
+                          .catch(() => {});
+                      }}
+                    >
+                      {t("mcpHost.gatewayCopyStdio")}
+                    </button>
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ flex: 1 }}
+                      onClick={() => {
+                        void navigator.clipboard
+                          ?.writeText(mcpGateway.http_config_json)
+                          .then(() => {
+                            setMcpCopiedNotice(true);
+                            window.setTimeout(() => setMcpCopiedNotice(false), 2200);
+                          })
+                          .catch(() => {});
+                      }}
+                    >
+                      {t("mcpHost.gatewayCopyHttp")}
+                    </button>
+                  </div>
+                  {mcpCopiedNotice && (
+                    <div style={{ fontSize: 11.5, color: "var(--online-text)" }}>
+                      {t("mcpHost.gatewayCopiedToast")}
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           )}
 
