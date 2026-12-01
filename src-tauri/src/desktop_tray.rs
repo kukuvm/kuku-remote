@@ -235,8 +235,8 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                 _ => {}
             })
             .on_tray_icon_event(|tray, event| {
-                if !cfg!(target_os = "macos") {
-                    if let TrayIconEvent::Click {
+                if !cfg!(target_os = "macos")
+                    && let TrayIconEvent::Click {
                         button: MouseButton::Left,
                         button_state: MouseButtonState::Up,
                         ..
@@ -244,7 +244,6 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                     {
                         show_main_window(tray.app_handle(), None);
                     }
-                }
             });
 
         if let Some(icon) = app.default_window_icon().cloned() {
@@ -263,12 +262,11 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
     {
         let app_clone = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if let Some(tray) = app_clone.tray_by_id(MAIN_TRAY_ID) {
-                if let Ok((menu, tooltip)) = build_tray_menu(&app_clone) {
+            if let Some(tray) = app_clone.tray_by_id(MAIN_TRAY_ID)
+                && let Ok((menu, tooltip)) = build_tray_menu(&app_clone) {
                     let _ = tray.set_menu(Some(menu));
                     let _ = tray.set_tooltip(Some(tooltip));
                 }
-            }
 
             let (listening, active_count) = app_clone
                 .try_state::<crate::RemoteAppState>()

@@ -19,6 +19,16 @@ export default defineConfig(async () => ({
           if (id.includes("/src/i18n/")) {
             return "i18n-catalog";
           }
+          if (
+            id.includes("/src/components/SettingsCenterView") ||
+            id.includes("/src/components/AboutAndFeedbackModal") ||
+            id.includes("/src/components/CrashReportDialog")
+          ) {
+            return "remote-modals";
+          }
+          if (id.includes("/src/utils/")) {
+            return "remote-utils";
+          }
         },
       },
     },

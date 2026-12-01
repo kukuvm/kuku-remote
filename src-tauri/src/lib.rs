@@ -406,6 +406,17 @@ impl Default for RemoteAppState {
 
 impl RemoteAppState {
     pub fn with_data_dir(data_dir: PathBuf) -> Self {
+        Self::with_data_dir_opts(data_dir, true)
+    }
+
+    /// Headless `--mcp` constructor: loads saved account/bookmarks without registering a duplicate
+    /// controller-only Cloud Mesh node (`krp_port: 0, targets: []`) that would overwrite the GUI's
+    /// live host presence.
+    pub fn with_data_dir_headless_mcp(data_dir: PathBuf) -> Self {
+        Self::with_data_dir_opts(data_dir, false)
+    }
+
+    fn with_data_dir_opts(data_dir: PathBuf, publish_cloud_mesh: bool) -> Self {
         let _ = fs::create_dir_all(&data_dir);
         kuku_remote::init_network_profile_cache(&data_dir);
         let device_id = load_or_init_device_id(&data_dir);
@@ -489,13 +500,15 @@ impl RemoteAppState {
                     },
                     targets: Vec::new(),
                 };
-                cloud_handle = Some(spawn_cloud_mesh_agent(
-                    persisted.cloud_base_url,
-                    persisted.access_token,
-                    reg,
-                    account.policy.clone(),
-                    None,
-                ));
+                if publish_cloud_mesh {
+                    cloud_handle = Some(spawn_cloud_mesh_agent(
+                        persisted.cloud_base_url,
+                        persisted.access_token,
+                        reg,
+                        account.policy.clone(),
+                        None,
+                    ));
+                }
             } else if refresh_opt.is_some() {
                 // Keep URL + refresh_token so client can refresh expired lease automatically.
                 account.signed_in = false;
@@ -507,14 +520,13 @@ impl RemoteAppState {
         }
 
         #[cfg(feature = "role-agent")]
-        if account.lease.is_none() {
-            if let Some(ref sh_cfg) = standby_sh_config {
+        if account.lease.is_none()
+            && let Some(ref sh_cfg) = standby_sh_config {
                 let key = sh_cfg.access_token.as_deref().map(str::trim).unwrap_or("");
                 if !key.is_empty() {
                     agent_backend.set_bound_user_id(Some(kuku_proto::private_node_scope_id(Some(key))));
                 }
             }
-        }
 
         Self {
             data_dir,
@@ -618,11 +630,10 @@ pub(crate) fn sanitize_custom_device_name(raw: Option<&str>) -> Option<String> {
 
 pub(crate) fn resolve_local_device_name(data_dir: &Path) -> String {
     let custom_file = data_dir.join("device-name.txt");
-    if let Ok(raw) = fs::read_to_string(&custom_file) {
-        if let Some(custom) = sanitize_custom_device_name(Some(&raw)) {
+    if let Ok(raw) = fs::read_to_string(&custom_file)
+        && let Some(custom) = sanitize_custom_device_name(Some(&raw)) {
             return custom;
         }
-    }
     detect_local_device_name()
 }
 
@@ -893,7 +904,7 @@ pub(crate) fn spawn_standalone_remote_window(
     #[cfg(mobile)]
     {
         let _ = app.emit("remote-launch-uri", launch);
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(mobile))]
     {
@@ -964,7 +975,7 @@ pub(crate) fn spawn_settings_window(app: &AppHandle, title: &str) -> Result<(), 
     #[cfg(mobile)]
     {
         let _ = (app, title);
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(mobile))]
     {
@@ -975,8 +986,8 @@ pub(crate) fn spawn_settings_window(app: &AppHandle, title: &str) -> Result<(), 
             if guard.1 {
                 return Ok(());
             }
-            if let Some(existing_lbl) = guard.0.clone() {
-                if let Some(win) = app.get_webview_window(&existing_lbl) {
+            if let Some(existing_lbl) = guard.0.clone()
+                && let Some(win) = app.get_webview_window(&existing_lbl) {
                     drop(guard);
                     let _ = win.set_title(title);
                     let _ = win.show();
@@ -984,7 +995,6 @@ pub(crate) fn spawn_settings_window(app: &AppHandle, title: &str) -> Result<(), 
                     let _ = win.set_focus();
                     return Ok(());
                 }
-            }
             let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let next_lbl = format!("settings-{seq}");
             *guard = (Some(next_lbl.clone()), true);
@@ -1025,7 +1035,7 @@ pub(crate) fn spawn_vm_remote_window(
     #[cfg(mobile)]
     {
         let _ = (app, host_id, target_id, title, width, height);
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(mobile))]
     {
@@ -1184,11 +1194,10 @@ pub fn run() {
     {
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
         if let Some(pos) = raw_args.iter().position(|a| a == "--crash-watchdog") {
-            if let (Some(pid_s), Some(dir_s)) = (raw_args.get(pos + 1), raw_args.get(pos + 2)) {
-                if let Ok(parent_pid) = pid_s.parse::<u32>() {
+            if let (Some(pid_s), Some(dir_s)) = (raw_args.get(pos + 1), raw_args.get(pos + 2))
+                && let Ok(parent_pid) = pid_s.parse::<u32>() {
                     kuku_proto::run_crash_watchdog_blocking(parent_pid, Path::new(dir_s));
                 }
-            }
             return;
         }
     }
@@ -1250,6 +1259,26 @@ pub fn run() {
     }
     #[cfg(not(mobile))]
     {
+        #[cfg(target_os = "linux")]
+        {
+            let allow_dmabuf = std::env::var("KUKU_ALLOW_WEBKIT_DMABUF")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if !allow_dmabuf && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none() {
+                let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+                    || std::env::var("XDG_SESSION_TYPE")
+                        .map(|s| s.eq_ignore_ascii_case("wayland"))
+                        .unwrap_or(false);
+                let has_nvidia = Path::new("/sys/module/nvidia").exists()
+                    || Path::new("/proc/driver/nvidia/version").exists();
+                if is_wayland || has_nvidia {
+                    // SAFETY: Single-threaded before GTK / WebKitGTK / Tokio initialization.
+                    unsafe {
+                        std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+                    }
+                }
+            }
+        }
         let boot_data_dir = resolve_remote_data_dir();
         #[cfg(target_os = "windows")]
         {
@@ -1290,6 +1319,16 @@ pub fn run() {
                 &boot_data_dir,
                 allow_multi,
             ) {
+                if cli_launch.is_some() || !cli_pkgs.is_empty() {
+                    let payload = serde_json::json!({
+                        "launch": cli_launch,
+                        "packages": cli_pkgs,
+                    });
+                    if let Ok(bytes) = serde_json::to_vec(&payload) {
+                        let _ = fs::write(boot_data_dir.join("wake_args.json"), bytes);
+                    }
+                    let _ = fs::write(boot_data_dir.join("wake.signal"), b"wake");
+                }
                 return;
             }
             if !cli_loginwindow_agent {
@@ -1357,14 +1396,20 @@ pub fn run() {
                             if should_hide_to_tray {
                                 api.prevent_close();
                                 let _ = window.hide();
+                            } else {
+                                desktop_tray::mark_quitting();
+                                if let Some(st) = window.app_handle().try_state::<RemoteAppState>()
+                                {
+                                    kuku_proto::mark_clean_process_exit(&st.data_dir);
+                                }
+                                window.app_handle().exit(0);
                             }
                             return;
                         }
                         if window.label().starts_with("remote-vm-") {
                             #[cfg(target_os = "macos")]
                             if let Some(wv) = window.app_handle().get_webview_window(window.label())
-                            {
-                                if wv.is_fullscreen().unwrap_or(false) {
+                                && wv.is_fullscreen().unwrap_or(false) {
                                     api.prevent_close();
                                     on_remote_vm_window_user_closed(
                                         window.app_handle(),
@@ -1373,7 +1418,6 @@ pub fn run() {
                                     safely_close_webview_window(wv);
                                     return;
                                 }
-                            }
                             on_remote_vm_window_user_closed(window.app_handle(), window.label());
                         }
                     }
@@ -1496,11 +1540,10 @@ pub fn run() {
             #[cfg(feature = "role-agent")]
             state.agent_backend.attach_app_handle(app.handle().clone());
 
-            if !cli_pkgs.is_empty() {
-                if let Ok(mut q) = state.pending_packages.lock() {
+            if !cli_pkgs.is_empty()
+                && let Ok(mut q) = state.pending_packages.lock() {
                     q.extend(cli_pkgs);
                 }
-            }
             if let Some(req) = cli_launch {
                 if req.standalone {
                     #[cfg(not(mobile))]
@@ -1522,19 +1565,18 @@ pub fn run() {
                         cli_loginwindow_agent || state.agent_backend.silent_autostart();
                     #[cfg(not(feature = "role-agent"))]
                     let hide_on_boot = true;
-                    if hide_on_boot {
-                        if let Some(main_win) = app.get_webview_window("main") {
+                    if hide_on_boot
+                        && let Some(main_win) = app.get_webview_window("main") {
                             let _ = main_win.hide();
                         }
-                    }
                 }
                 #[cfg(mobile)]
                 let _ = (cli_autostart, cli_loginwindow_agent);
             }
             app.manage(state);
             #[cfg(not(mobile))]
-            if !cli_loginwindow_agent {
-                if let Some(st) = app.try_state::<RemoteAppState>() {
+            if !cli_loginwindow_agent
+                && let Some(st) = app.try_state::<RemoteAppState>() {
                     let eng = mcp::create_gui_mcp_engine(app.handle().clone());
                     let mcp_port = mcp::spawn_mcp_http_server(
                         Arc::clone(&eng),
@@ -1547,7 +1589,6 @@ pub fn run() {
                         *g = Some(eng);
                     }
                 }
-            }
             if let Some(st) = app.try_state::<RemoteAppState>() {
                 if cli_loginwindow_agent {
                     commands::force_start_loginwindow_hosting(&st);
@@ -1570,10 +1611,47 @@ pub fn run() {
                         let wake_file = st.data_dir.join("wake.signal");
                         if wake_file.exists() {
                             let _ = fs::remove_file(&wake_file);
+                            let wake_args_file = st.data_dir.join("wake_args.json");
+                            if let Ok(raw) = fs::read_to_string(&wake_args_file) {
+                                let _ = fs::remove_file(&wake_args_file);
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                                    if let Some(launch_val) = v.get("launch")
+                                        && let Ok(req) = serde_json::from_value::<RemoteAppLaunchUri>(
+                                            launch_val.clone(),
+                                        )
+                                    {
+                                        if req.standalone {
+                                            let _ = spawn_standalone_remote_window(
+                                                &watcher_app,
+                                                &req,
+                                            );
+                                        } else {
+                                            if let Ok(mut slot) = st.pending_launch.lock() {
+                                                *slot = Some(req.clone());
+                                            }
+                                            let _ = watcher_app.emit("remote-launch-uri", &req);
+                                        }
+                                    }
+                                    if let Some(pkgs) = v.get("packages").and_then(|p| p.as_array())
+                                    {
+                                        for item in pkgs {
+                                            if let Some(p) = item.as_str() {
+                                                if let Ok(mut q) = st.pending_packages.lock() {
+                                                    q.push(p.to_owned());
+                                                }
+                                                let _ = watcher_app.emit(
+                                                    "remote-package-opened",
+                                                    p.to_owned(),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             desktop_tray::show_main_window(&watcher_app, None);
                         }
                     }
-                    if tick % 4 == 0 {
+                    if tick.is_multiple_of(4) {
                         let expired = watcher_app
                             .try_state::<RemoteAppState>()
                             .and_then(|st| {

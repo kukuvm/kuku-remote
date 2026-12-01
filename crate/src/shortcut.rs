@@ -81,36 +81,36 @@ pub fn create_native_remote_shortcut(req: &RemoteShortcutRequest) -> Result<Crea
     {
         let out_dir = resolve_target_dir(&req.destination, "Applications/KuKu Remote Apps")?;
         let app_bundle = create_macos_remote_wrapper(&out_dir, &display_name, &aumid, &scheme_url, png_bytes.as_deref())?;
-        return Ok(CreatedShortcutArtifact {
+        Ok(CreatedShortcutArtifact {
             platform: "macos".into(),
             path: app_bundle.to_string_lossy().into_owned(),
             launch_url: scheme_url,
             app_user_model_id: aumid,
-        });
+        })
     }
 
     #[cfg(target_os = "windows")]
     {
         let out_dir = resolve_target_dir(&req.destination, "AppData/Roaming/Microsoft/Windows/Start Menu/Programs/KuKu Remote Apps")?;
         let shortcut_path = create_windows_remote_shortcut(&out_dir, &display_name, &slug, &scheme_url, png_bytes.as_deref())?;
-        return Ok(CreatedShortcutArtifact {
+        Ok(CreatedShortcutArtifact {
             platform: "windows".into(),
             path: shortcut_path.to_string_lossy().into_owned(),
             launch_url: scheme_url,
             app_user_model_id: aumid,
-        });
+        })
     }
 
     #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     {
         let out_dir = resolve_target_dir(&req.destination, ".local/share/applications")?;
         let desktop_file = create_linux_xdg_shortcut(&out_dir, &display_name, &slug, &scheme_url, png_bytes.as_deref())?;
-        return Ok(CreatedShortcutArtifact {
+        Ok(CreatedShortcutArtifact {
             platform: "linux".into(),
             path: desktop_file.to_string_lossy().into_owned(),
             launch_url: scheme_url,
             app_user_model_id: aumid,
-        });
+        })
     }
 
     #[cfg(target_env = "ohos")]
@@ -262,8 +262,8 @@ pub fn create_linux_xdg_shortcut(
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let mut icon_ref = "kuku-remote".to_owned();
-    if let Some(png) = png_bytes {
-        if let Ok(home) = home_dir() {
+    if let Some(png) = png_bytes
+        && let Ok(home) = home_dir() {
             let icon_dir = home.join(".local/share/icons/hicolor/256x256/apps");
             if fs::create_dir_all(&icon_dir).is_ok() {
                 let icon_file = icon_dir.join(format!("kuku-remote-{slug}.png"));
@@ -272,7 +272,6 @@ pub fn create_linux_xdg_shortcut(
                 }
             }
         }
-    }
 
     let desktop_content = format!(
         "[Desktop Entry]\n\

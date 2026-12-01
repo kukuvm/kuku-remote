@@ -9,6 +9,9 @@ export class CrispFrameRenderer {
   private canvas: HTMLCanvasElement;
   private gl: WebGLRenderingContext | null = null;
   private ctx2d: CanvasRenderingContext2D | null = null;
+  private offscreen2dCanvas: HTMLCanvasElement | null = null;
+  private offscreen2dCtx: CanvasRenderingContext2D | null = null;
+  private webglVideoFrameUnsupported = false;
   private isWindows: boolean;
   private isAndroid: boolean;
   private preferDirect2dVideo: boolean;
@@ -452,27 +455,47 @@ export class CrispFrameRenderer {
     }
 
     gl.bindTexture(gl.TEXTURE_2D, this.texture);
-    if (this.texW === w && this.texH === h) {
-      gl.texSubImage2D(
-        gl.TEXTURE_2D,
-        0,
-        0,
-        0,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        frame as unknown as TexImageSource
-      );
-    } else {
-      gl.texImage2D(
-        gl.TEXTURE_2D,
-        0,
-        gl.RGBA,
-        gl.RGBA,
-        gl.UNSIGNED_BYTE,
-        frame as unknown as TexImageSource
-      );
-      this.texW = w;
-      this.texH = h;
+    let uploadSource: TexImageSource = frame as unknown as TexImageSource;
+    if (this.webglVideoFrameUnsupported) {
+      if (!this.offscreen2dCanvas) {
+        this.offscreen2dCanvas = document.createElement("canvas");
+        this.offscreen2dCtx = this.offscreen2dCanvas.getContext("2d", { alpha: false });
+      }
+      if (this.offscreen2dCanvas.width !== w || this.offscreen2dCanvas.height !== h) {
+        this.offscreen2dCanvas.width = w;
+        this.offscreen2dCanvas.height = h;
+      }
+      if (this.offscreen2dCtx) {
+        this.offscreen2dCtx.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h);
+        uploadSource = this.offscreen2dCanvas;
+      }
+    }
+    try {
+      if (this.texW === w && this.texH === h) {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
+      } else {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, uploadSource);
+        this.texW = w;
+        this.texH = h;
+      }
+    } catch {
+      // WebKitGTK 2.42–2.46 WebGL1 may reject VideoFrame directly in texImage2D:
+      // fall back permanently to an offscreen 2D staging canvas uploaded to WebGL!
+      this.webglVideoFrameUnsupported = true;
+      if (!this.offscreen2dCanvas) {
+        this.offscreen2dCanvas = document.createElement("canvas");
+        this.offscreen2dCtx = this.offscreen2dCanvas.getContext("2d", { alpha: false });
+      }
+      if (this.offscreen2dCanvas.width !== w || this.offscreen2dCanvas.height !== h) {
+        this.offscreen2dCanvas.width = w;
+        this.offscreen2dCanvas.height = h;
+      }
+      if (this.offscreen2dCtx) {
+        this.offscreen2dCtx.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, this.offscreen2dCanvas);
+        this.texW = w;
+        this.texH = h;
+      }
     }
 
     if (vx > 0 || vy > 0) {

@@ -71,9 +71,8 @@ hdiutil create \
 
 hdiutil verify "$OUT_DMG"
 
-TMP_BASE="${TMPDIR:-/tmp}"
-mkdir -p "$TMP_BASE"
-VERIFY_MNT="$(mktemp -d "${TMP_BASE%/}/kuku-remote-dmg-verify.XXXXXX")"
+# Mountpoints must live under /tmp (macOS refuses hdiutil -mountpoint on external volumes like /workspace)
+VERIFY_MNT="$(mktemp -d "/tmp/kuku-remote-dmg-verify.XXXXXX")"
 hdiutil attach -readonly -nobrowse -mountpoint "$VERIFY_MNT" "$OUT_DMG" >/dev/null
 codesign --verify --deep --strict --verbose=2 "$VERIFY_MNT/KuKu Remote.app"
 MNT_CS_INFO="$(codesign -dvvv "$VERIFY_MNT/KuKu Remote.app" 2>&1)"

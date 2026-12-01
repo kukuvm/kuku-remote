@@ -69,16 +69,14 @@ const PREFLIGHT_CACHE_TTL: Duration = Duration::from_secs(90);
 
 /// Invalidates the cached UDP preflight report and STUN reflex mapping (called on Wi-Fi <-> cellular network transitions).
 pub fn invalidate_udp_preflight_cache() {
-    if let Some(lock) = PREFLIGHT_CACHE.get() {
-        if let Ok(mut guard) = lock.write() {
+    if let Some(lock) = PREFLIGHT_CACHE.get()
+        && let Ok(mut guard) = lock.write() {
             *guard = None;
         }
-    }
-    if let Some(lock) = STUN_CACHE.get() {
-        if let Ok(mut guard) = lock.write() {
+    if let Some(lock) = STUN_CACHE.get()
+        && let Ok(mut guard) = lock.write() {
             *guard = None;
         }
-    }
 }
 
 /// Runs (or returns cached) sub-25ms local UDP capability & route preflight.
@@ -89,13 +87,11 @@ pub fn invalidate_udp_preflight_cache() {
 ///    via UDP `connect()` + `local_addr()` (a pure local routing-table lookup with 0 wire packets).
 pub fn execute_udp_preflight() -> UdpPreflightReport {
     let cache = PREFLIGHT_CACHE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = cache.read() {
-        if let Some((report, ts)) = *guard {
-            if ts.elapsed() < PREFLIGHT_CACHE_TTL {
+    if let Ok(guard) = cache.read()
+        && let Some((report, ts)) = *guard
+            && ts.elapsed() < PREFLIGHT_CACHE_TTL {
                 return report;
             }
-        }
-    }
 
     let report = run_udp_preflight_uncached();
     if let Ok(mut guard) = cache.write() {
@@ -198,6 +194,7 @@ pub async fn probe_multi_edge_udp_and_nat(
     let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await else {
         return (Vec::new(), LocalNatKind::Blocked);
     };
+    crate::discovery::disable_windows_udp_connreset_tokio(&sock);
     let t0 = Instant::now();
     let mut pending: Vec<(u64, String, SocketAddr, Instant)> = Vec::new();
     for (idx, url) in ws_urls.iter().take(5).enumerate() {
@@ -232,10 +229,18 @@ pub async fn probe_multi_edge_udp_and_nat(
     while rtts.len() < pending.len() {
         let step = tokio::select! {
             _ = tokio::time::sleep_until(deadline) => None,
-            r = sock.recv_from(&mut buf) => r.ok(),
+            r = sock.recv_from(&mut buf) => Some(r),
         };
-        let Some((n, peer)) = step else {
-            break;
+        let (n, peer) = match step {
+            None => break,
+            Some(Ok(pair)) => pair,
+            Some(Err(e))
+                if e.kind() == std::io::ErrorKind::ConnectionReset
+                    || e.raw_os_error() == Some(10054) =>
+            {
+                continue;
+            }
+            Some(Err(_)) => break,
         };
         for &(nonce, ref url, target_addr, sent_at) in &pending {
             if rtts.iter().any(|(u, _)| u == url) {
@@ -246,11 +251,10 @@ pub async fn probe_multi_edge_udp_and_nat(
             {
                 let rtt_ms = sent_at.elapsed().as_millis().clamp(1, 5000) as u32;
                 rtts.push((url.clone(), rtt_ms));
-                if let Some(reflex) = reflex_opt {
-                    if !reflex_addrs.iter().any(|(rip, _)| *rip == target_addr.ip() || *rip == peer.ip()) {
+                if let Some(reflex) = reflex_opt
+                    && !reflex_addrs.iter().any(|(rip, _)| *rip == target_addr.ip() || *rip == peer.ip()) {
                         reflex_addrs.push((target_addr.ip(), reflex));
                     }
-                }
                 break;
             }
         }
@@ -354,7 +358,7 @@ pub async fn discover_stun_on_udp_socket(
     let txid: [u8; 12] = rand::random();
     let req = build_stun_binding_request(&txid);
     let mut dns_set = tokio::task::JoinSet::new();
-    for host in prof.stun_servers.iter().take(4).cloned() {
+    for host in prof.stun_servers.into_iter().take(4) {
         dns_set.spawn(async move {
             tokio::time::timeout(
                 Duration::from_millis(70),
@@ -368,11 +372,10 @@ pub async fn discover_stun_on_udp_socket(
     }
     let mut sent_any = false;
     while let Some(res) = dns_set.join_next().await {
-        if let Ok(Some(addr)) = res {
-            if sock.send_to(&req, addr).await.is_ok() {
+        if let Ok(Some(addr)) = res
+            && sock.send_to(&req, addr).await.is_ok() {
                 sent_any = true;
             }
-        }
     }
     if !sent_any {
         return None;
@@ -382,16 +385,23 @@ pub async fn discover_stun_on_udp_socket(
     loop {
         let step = tokio::select! {
             _ = tokio::time::sleep_until(deadline) => None,
-            r = sock.recv_from(&mut buf) => r.ok(),
+            r = sock.recv_from(&mut buf) => Some(r),
         };
-        let Some((n, _)) = step else {
-            break;
+        let (n, _) = match step {
+            None => break,
+            Some(Ok(pair)) => pair,
+            Some(Err(e))
+                if e.kind() == std::io::ErrorKind::ConnectionReset
+                    || e.raw_os_error() == Some(10054) =>
+            {
+                continue;
+            }
+            Some(Err(_)) => break,
         };
-        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &txid) {
-            if !mapped.ip().is_unspecified() && !mapped.ip().is_loopback() && mapped.port() > 0 {
+        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &txid)
+            && !mapped.ip().is_unspecified() && !mapped.ip().is_loopback() && mapped.port() > 0 {
                 return Some(mapped);
             }
-        }
     }
     None
 }
@@ -403,21 +413,17 @@ pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Op
     if !prof.enable_stun_discovery || !execute_udp_preflight().allows_wan_punch() {
         return None;
     }
-    if local_port == 0 {
-        if let Some(lock) = STUN_CACHE.get() {
-            if let Ok(g) = lock.read() {
-                if let Some((cached, ts)) = *g {
-                    if ts.elapsed() < Duration::from_secs(45) {
+    if local_port == 0
+        && let Some(lock) = STUN_CACHE.get()
+            && let Ok(g) = lock.read()
+                && let Some((cached, ts)) = *g
+                    && ts.elapsed() < Duration::from_secs(45) {
                         return Some(cached);
                     }
-                }
-            }
-        }
-    }
 
     let std_sock = (|| -> Option<std::net::UdpSocket> {
-        if local_port > 0 {
-            if let Ok(s) = socket2::Socket::new(
+        if local_port > 0
+            && let Ok(s) = socket2::Socket::new(
                 socket2::Domain::IPV4,
                 socket2::Type::DGRAM,
                 Some(socket2::Protocol::UDP),
@@ -430,17 +436,17 @@ pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Op
                     return Some(std_s);
                 }
             }
-        }
         let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
         let _ = s.set_nonblocking(true);
         Some(s)
     })()?;
     let sock = tokio::net::UdpSocket::from_std(std_sock).ok()?;
+    crate::discovery::disable_windows_udp_connreset_tokio(&sock);
 
     let txid: [u8; 12] = rand::random();
     let req = build_stun_binding_request(&txid);
     let mut dns_set = tokio::task::JoinSet::new();
-    for host in prof.stun_servers.iter().take(4).cloned() {
+    for host in prof.stun_servers.into_iter().take(4) {
         dns_set.spawn(async move {
             tokio::time::timeout(
                 Duration::from_millis(70),
@@ -454,11 +460,10 @@ pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Op
     }
     let mut sent_any = false;
     while let Some(res) = dns_set.join_next().await {
-        if let Ok(Some(addr)) = res {
-            if sock.send_to(&req, addr).await.is_ok() {
+        if let Ok(Some(addr)) = res
+            && sock.send_to(&req, addr).await.is_ok() {
                 sent_any = true;
             }
-        }
     }
     if !sent_any {
         return None;
@@ -475,13 +480,21 @@ pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Op
     loop {
         let step = tokio::select! {
             _ = tokio::time::sleep_until(deadline) => None,
-            r = sock.recv_from(&mut buf) => r.ok(),
+            r = sock.recv_from(&mut buf) => Some(r),
         };
-        let Some((n, _)) = step else {
-            break;
+        let (n, _) = match step {
+            None => break,
+            Some(Ok(pair)) => pair,
+            Some(Err(e))
+                if e.kind() == std::io::ErrorKind::ConnectionReset
+                    || e.raw_os_error() == Some(10054) =>
+            {
+                continue;
+            }
+            Some(Err(_)) => break,
         };
-        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &txid) {
-            if !mapped.ip().is_unspecified() && !mapped.ip().is_loopback() && mapped.port() > 0 {
+        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &txid)
+            && !mapped.ip().is_unspecified() && !mapped.ip().is_loopback() && mapped.port() > 0 {
                 if local_port == 0 {
                     let lock = STUN_CACHE.get_or_init(|| RwLock::new(None));
                     if let Ok(mut g) = lock.write() {
@@ -490,7 +503,6 @@ pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Op
                 }
                 return Some(mapped);
             }
-        }
     }
     None
 }

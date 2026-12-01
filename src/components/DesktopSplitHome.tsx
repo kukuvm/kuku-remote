@@ -1465,6 +1465,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           type="button"
                           className="kr-pro-tool-btn"
                           disabled={
+                            connecting ||
                             !selectedItem.online ||
                             (selectedItem.kind === "cloud" && selectedItem.hostDisabled)
                           }

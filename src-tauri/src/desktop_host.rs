@@ -703,6 +703,7 @@ mod platform {
         std::sync::Mutex<std::collections::HashMap<u32, MacSavedDisplayMode>>,
     > = std::sync::OnceLock::new();
 
+    #[allow(clippy::type_complexity)]
     pub fn list_monitor_display_modes(
         monitor: &DesktopMonitorInfo,
     ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
@@ -788,25 +789,21 @@ mod platform {
         }
 
         // Save original mode before first switch
-        if let Ok(mut guard) = saved_lock.lock() {
-            if !guard.contains_key(&did) {
+        if let Ok(mut guard) = saved_lock.lock()
+            && let std::collections::hash_map::Entry::Vacant(e) = guard.entry(did) {
                 unsafe {
                     let cur_mode = CGDisplayCopyDisplayMode(did);
                     if !cur_mode.is_null() {
                         let cw = CGDisplayModeGetWidth(cur_mode) as u32;
                         let ch = CGDisplayModeGetHeight(cur_mode) as u32;
-                        guard.insert(
-                            did,
-                            MacSavedDisplayMode {
+                        e.insert(MacSavedDisplayMode {
                                 mode_ref: cur_mode as usize,
                                 width: cw,
                                 height: ch,
-                            },
-                        );
+                            });
                     }
                 }
             }
-        }
 
         unsafe {
             let arr = CGDisplayCopyAllDisplayModes(did, ptr::null());
@@ -955,15 +952,13 @@ mod platform {
             fn flock(fd: i32, operation: i32) -> i32;
         }
         const LOCK_UN: i32 = 8;
-        if let Some(store) = MAC_SINGLE_INSTANCE_LOCK.get() {
-            if let Ok(mut g) = store.lock() {
-                if let Some(file) = g.take() {
+        if let Some(store) = MAC_SINGLE_INSTANCE_LOCK.get()
+            && let Ok(mut g) = store.lock()
+                && let Some(file) = g.take() {
                     unsafe {
                         let _ = flock(file.as_raw_fd(), LOCK_UN);
                     }
                 }
-            }
-        }
     }
 
     pub fn permission_status() -> DesktopPermissionStatus {
@@ -1710,6 +1705,7 @@ mod platform {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
+    #[allow(clippy::upper_case_acronyms)]
     struct RECT {
         left: i32,
         top: i32,
@@ -1718,6 +1714,7 @@ mod platform {
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct MONITORINFOEXW {
         cb_size: u32,
         rc_monitor: RECT,
@@ -1727,6 +1724,7 @@ mod platform {
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct BITMAPINFOHEADER {
         bi_size: u32,
         bi_width: i32,
@@ -1742,6 +1740,7 @@ mod platform {
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct BITMAPINFO {
         bmi_header: BITMAPINFOHEADER,
         bmi_colors: [u32; 1],
@@ -1749,6 +1748,7 @@ mod platform {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(clippy::upper_case_acronyms)]
     struct MOUSEINPUT {
         dx: i32,
         dy: i32,
@@ -1760,6 +1760,7 @@ mod platform {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(clippy::upper_case_acronyms)]
     struct KEYBDINPUT {
         w_vk: u16,
         w_scan: u16,
@@ -1777,6 +1778,7 @@ mod platform {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(clippy::upper_case_acronyms)]
     struct INPUT {
         r#type: u32,
         u: INPUT_UNION,
@@ -1801,12 +1803,14 @@ mod platform {
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
+    #[allow(clippy::upper_case_acronyms)]
     struct POINT {
         x: i32,
         y: i32,
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct CURSORINFO {
         cb_size: u32,
         flags: u32,
@@ -1815,6 +1819,7 @@ mod platform {
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct ICONINFO {
         f_icon: i32,
         x_hotspot: u32,
@@ -1995,11 +2000,12 @@ mod platform {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+        fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
         fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(h_mem: *mut c_void) -> i32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
         fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
-        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const std::ffi::c_char) -> *const c_void;
         fn GetCurrentProcess() -> *mut c_void;
         fn GetCurrentThreadId() -> u32;
         fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
@@ -2594,8 +2600,10 @@ mod platform {
             let mut oy = info.rc_monitor.top;
             let mut hz = 60u32;
             unsafe {
-                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
-                dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                    dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                    ..Default::default()
+                };
                 if windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
                     windows::core::PCWSTR(info.sz_device.as_ptr()),
                     windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS,
@@ -2648,18 +2656,18 @@ mod platform {
         1
     }
 
-    static WIN_MONITOR_CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Option<(std::time::Instant, Vec<DesktopMonitorInfo>)>>,
-    > = std::sync::OnceLock::new();
+    type WinMonitorCacheEntry = Option<(std::time::Instant, Vec<DesktopMonitorInfo>)>;
+    static WIN_MONITOR_CACHE: std::sync::OnceLock<std::sync::Mutex<WinMonitorCacheEntry>> =
+        std::sync::OnceLock::new();
 
     pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
         let cache = WIN_MONITOR_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-        if let Ok(guard) = cache.lock() {
-            if let Some((ref ts, ref cached)) = *guard {
-                if ts.elapsed() < std::time::Duration::from_millis(1000) && !cached.is_empty() {
-                    return cached.clone();
-                }
-            }
+        if let Ok(guard) = cache.lock()
+            && let Some((ref ts, ref cached)) = *guard
+            && ts.elapsed() < std::time::Duration::from_millis(1000)
+            && !cached.is_empty()
+        {
+            return cached.clone();
         }
         let mut list: Vec<DesktopMonitorInfo> = Vec::new();
         unsafe {
@@ -2751,8 +2759,10 @@ mod platform {
 
         unsafe {
             for dev_idx in 0..32u32 {
-                let mut dd = DISPLAY_DEVICEW::default();
-                dd.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+                let mut dd = DISPLAY_DEVICEW {
+                    cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                    ..Default::default()
+                };
                 if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() {
                     break;
                 }
@@ -2771,17 +2781,23 @@ mod platform {
                     continue;
                 }
 
-                let mut dm = DEVMODEW::default();
-                dm.dmSize = size_of::<DEVMODEW>() as u16;
-                dm.dmBitsPerPel = 32;
-                dm.dmPelsWidth = target_w;
-                dm.dmPelsHeight = target_h;
-                dm.dmDisplayFrequency = target_hz;
+                let mut dm = DEVMODEW {
+                    dmSize: size_of::<DEVMODEW>() as u16,
+                    dmBitsPerPel: 32,
+                    dmPelsWidth: target_w,
+                    dmPelsHeight: target_h,
+                    dmDisplayFrequency: target_hz,
+                    dmFields: DEVMODE_FIELD_FLAGS(
+                        DM_POSITION
+                            | DM_PELSWIDTH
+                            | DM_PELSHEIGHT
+                            | DM_BITSPERPEL
+                            | DM_DISPLAYFREQUENCY,
+                    ),
+                    ..Default::default()
+                };
                 dm.Anonymous1.Anonymous2.dmPosition.x = right_edge;
                 dm.Anonymous1.Anonymous2.dmPosition.y = 0;
-                dm.dmFields = DEVMODE_FIELD_FLAGS(
-                    DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY,
-                );
 
                 let staged = ChangeDisplaySettingsExW(
                     dd.DeviceName.as_ptr(),
@@ -2845,10 +2861,10 @@ mod platform {
                 .ok_or_else(|| "VIRTUAL_DISPLAY_NOT_FOUND: no virtual display found".to_owned())?;
             let (_, dev_key) = resolve_win_monitor_device(mon)
                 .ok_or_else(|| "VIRTUAL_DISPLAY_REMOVE_FAILED: unable to resolve virtual display device".to_owned())?;
-            if let Some(lk) = WIN_ATTACHED_VIRTUAL_OUTPUTS.get() {
-                if let Ok(mut g) = lk.lock() {
-                    g.remove(&dev_key);
-                }
+            if let Some(lk) = WIN_ATTACHED_VIRTUAL_OUTPUTS.get()
+                && let Ok(mut g) = lk.lock()
+            {
+                g.remove(&dev_key);
             }
             vec![dev_key]
         };
@@ -2859,13 +2875,15 @@ mod platform {
         unsafe {
             for dev in &to_detach {
                 let dev_w = wide_z(dev);
-                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
-                dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
-                dm.dmPelsWidth = 0;
-                dm.dmPelsHeight = 0;
-                dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
-                    DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT,
-                );
+                let dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                    dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                    dmPelsWidth: 0,
+                    dmPelsHeight: 0,
+                    dmFields: windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
+                        DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT,
+                    ),
+                    ..Default::default()
+                };
                 let _ = ChangeDisplaySettingsExW(
                     dev_w.as_ptr(),
                     &dm,
@@ -3082,21 +3100,21 @@ mod platform {
     }
 
     fn reset_win_capture_caches() {
-        if let Some(mc) = WIN_MONITOR_CACHE.get() {
-            if let Ok(mut g) = mc.lock() {
-                *g = None;
-            }
+        if let Some(mc) = WIN_MONITOR_CACHE.get()
+            && let Ok(mut g) = mc.lock()
+        {
+            *g = None;
         }
-        if let Some(dxgi) = WIN_DXGI_CACHE.get() {
-            if let Ok(mut g) = dxgi.lock() {
-                g.duplicator = None;
-                g.last_init_fail = None;
-            }
+        if let Some(dxgi) = WIN_DXGI_CACHE.get()
+            && let Ok(mut g) = dxgi.lock()
+        {
+            g.duplicator = None;
+            g.last_init_fail = None;
         }
-        if let Some(gdi) = WIN_GDI_CACHE.get() {
-            if let Ok(mut g) = gdi.lock() {
-                g.release_resources();
-            }
+        if let Some(gdi) = WIN_GDI_CACHE.get()
+            && let Ok(mut g) = gdi.lock()
+        {
+            g.release_resources();
         }
     }
 
@@ -3118,6 +3136,7 @@ mod platform {
         None
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn list_monitor_display_modes(
         monitor: &DesktopMonitorInfo,
     ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
@@ -3136,8 +3155,10 @@ mod platform {
 
         let mut cur = (monitor.width, monitor.height);
         unsafe {
-            let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
-            dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+            let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                ..Default::default()
+            };
             if windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
                 windows::core::PCWSTR(sz_dev.as_ptr()),
                 windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS,
@@ -3161,8 +3182,10 @@ mod platform {
         let mut unique: Vec<(u32, u32)> = Vec::new();
         unsafe {
             for idx in 0..2048u32 {
-                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
-                dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                    dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                    ..Default::default()
+                };
                 if !windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
                     windows::core::PCWSTR(sz_dev.as_ptr()),
                     windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
@@ -3218,14 +3241,16 @@ mod platform {
             let saved_opt = saved_lock.lock().ok().and_then(|mut g| g.remove(&dev_key));
             unsafe {
                 if let Some(saved) = saved_opt {
-                    let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
-                    dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
-                    dm.dmPelsWidth = saved.width;
-                    dm.dmPelsHeight = saved.height;
-                    dm.dmDisplayFrequency = saved.frequency;
-                    dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
-                        DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
-                    );
+                    let dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                        dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                        dmPelsWidth: saved.width,
+                        dmPelsHeight: saved.height,
+                        dmDisplayFrequency: saved.frequency,
+                        dmFields: windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
+                            DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
+                        ),
+                        ..Default::default()
+                    };
                     let rc = ChangeDisplaySettingsExW(
                         saved.device_w.as_ptr(),
                         &dm,
@@ -3258,30 +3283,32 @@ mod platform {
         }
 
         // Save current native mode before first resolution change
-        if let Ok(mut guard) = saved_lock.lock() {
-            if !guard.contains_key(&dev_key) {
-                unsafe {
-                    let mut cur_dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
-                    cur_dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
-                    if windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
-                        windows::core::PCWSTR(sz_dev.as_ptr()),
-                        windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS,
-                        &mut cur_dm,
-                    )
-                    .as_bool()
-                        && cur_dm.dmPelsWidth >= 320
-                        && cur_dm.dmPelsHeight >= 240
-                    {
-                        guard.insert(
-                            dev_key.clone(),
-                            WinSavedDisplayMode {
-                                device_w: sz_dev,
-                                width: cur_dm.dmPelsWidth,
-                                height: cur_dm.dmPelsHeight,
-                                frequency: cur_dm.dmDisplayFrequency.max(60),
-                            },
-                        );
-                    }
+        if let Ok(mut guard) = saved_lock.lock()
+            && !guard.contains_key(&dev_key)
+        {
+            unsafe {
+                let mut cur_dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                    dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                    ..Default::default()
+                };
+                if windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
+                    windows::core::PCWSTR(sz_dev.as_ptr()),
+                    windows::Win32::Graphics::Gdi::ENUM_CURRENT_SETTINGS,
+                    &mut cur_dm,
+                )
+                .as_bool()
+                    && cur_dm.dmPelsWidth >= 320
+                    && cur_dm.dmPelsHeight >= 240
+                {
+                    guard.insert(
+                        dev_key.clone(),
+                        WinSavedDisplayMode {
+                            device_w: sz_dev,
+                            width: cur_dm.dmPelsWidth,
+                            height: cur_dm.dmPelsHeight,
+                            frequency: cur_dm.dmDisplayFrequency.max(60),
+                        },
+                    );
                 }
             }
         }
@@ -3290,8 +3317,10 @@ mod platform {
         unsafe {
             let mut best_hz: u32 = 0;
             for idx in 0..2048u32 {
-                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
-                dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
+                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                    dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                    ..Default::default()
+                };
                 if !windows::Win32::Graphics::Gdi::EnumDisplaySettingsW(
                     windows::core::PCWSTR(sz_dev.as_ptr()),
                     windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(idx),
@@ -3306,16 +3335,19 @@ mod platform {
                 }
             }
 
-            let mut target_dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
-            target_dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
-            target_dm.dmPelsWidth = width;
-            target_dm.dmPelsHeight = height;
-            let mut fields = DM_PELSWIDTH | DM_PELSHEIGHT;
-            if best_hz >= 50 {
-                target_dm.dmDisplayFrequency = best_hz;
-                fields |= DM_DISPLAYFREQUENCY;
-            }
-            target_dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(fields);
+            let (freq, fields) = if best_hz >= 50 {
+                (best_hz, DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY)
+            } else {
+                (0, DM_PELSWIDTH | DM_PELSHEIGHT)
+            };
+            let mut target_dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                dmPelsWidth: width,
+                dmPelsHeight: height,
+                dmDisplayFrequency: freq,
+                dmFields: windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(fields),
+                ..Default::default()
+            };
 
             let mut rc = ChangeDisplaySettingsExW(
                 sz_dev.as_ptr(),
@@ -3365,14 +3397,16 @@ mod platform {
         }
         unsafe {
             for (_, saved) in drained {
-                let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW::default();
-                dm.dmSize = size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16;
-                dm.dmPelsWidth = saved.width;
-                dm.dmPelsHeight = saved.height;
-                dm.dmDisplayFrequency = saved.frequency;
-                dm.dmFields = windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
-                    DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
-                );
+                let dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+                    dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+                    dmPelsWidth: saved.width,
+                    dmPelsHeight: saved.height,
+                    dmDisplayFrequency: saved.frequency,
+                    dmFields: windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
+                        DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY,
+                    ),
+                    ..Default::default()
+                };
                 let rc = ChangeDisplaySettingsExW(
                     saved.device_w.as_ptr(),
                     &dm,
@@ -3414,7 +3448,7 @@ mod platform {
             let k32 = wide_z("kernel32.dll");
             let hk32 = GetModuleHandleW(k32.as_ptr());
             if !hk32.is_null() {
-                let proc = GetProcAddress(hk32, b"SetProcessInformation\0".as_ptr());
+                let proc = GetProcAddress(hk32, c"SetProcessInformation".as_ptr());
                 if !proc.is_null() {
                     let set_info: unsafe extern "system" fn(
                         *mut c_void,
@@ -3444,7 +3478,7 @@ mod platform {
             let user32 = wide_z("user32.dll");
             let hmod = GetModuleHandleW(user32.as_ptr());
             if !hmod.is_null() {
-                let proc = GetProcAddress(hmod, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                let proc = GetProcAddress(hmod, c"SetProcessDpiAwarenessContext".as_ptr());
                 if !proc.is_null() {
                     let set_ctx: unsafe extern "system" fn(isize) -> i32 =
                         std::mem::transmute(proc);
@@ -3689,18 +3723,17 @@ mod platform {
 
     fn probe_screen_capture_win32(force: bool) -> bool {
         let lock = WIN_SCREEN_PROBE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-        if !force {
-            if let Ok(g) = lock.lock() {
-                if let Some((val, ts)) = *g {
-                    let ttl = if val {
-                        std::time::Duration::from_secs(60)
-                    } else {
-                        std::time::Duration::from_secs(5)
-                    };
-                    if ts.elapsed() < ttl {
-                        return val && probe_input_desktop_win32();
-                    }
-                }
+        if !force
+            && let Ok(g) = lock.lock()
+            && let Some((val, ts)) = *g
+        {
+            let ttl = if val {
+                std::time::Duration::from_secs(60)
+            } else {
+                std::time::Duration::from_secs(5)
+            };
+            if ts.elapsed() < ttl {
+                return val && probe_input_desktop_win32();
             }
         }
         let val = probe_screen_capture_raw();
@@ -3793,18 +3826,17 @@ mod platform {
 
     fn check_firewall_ready(force: bool) -> bool {
         let lock = WIN_FIREWALL_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-        if !force {
-            if let Ok(g) = lock.lock() {
-                if let Some((val, ts)) = *g {
-                    let ttl = if val {
-                        std::time::Duration::from_secs(300)
-                    } else {
-                        std::time::Duration::from_secs(60)
-                    };
-                    if ts.elapsed() < ttl {
-                        return val;
-                    }
-                }
+        if !force
+            && let Ok(g) = lock.lock()
+            && let Some((val, ts)) = *g
+        {
+            let ttl = if val {
+                std::time::Duration::from_secs(300)
+            } else {
+                std::time::Duration::from_secs(60)
+            };
+            if ts.elapsed() < ttl {
+                return val;
             }
         }
         let val = query_firewall_rule_in_registry();
@@ -3875,12 +3907,11 @@ mod platform {
         if elevated
             && !fw_ready
             && !WIN_FIREWALL_AUTO_APPLIED.swap(true, std::sync::atomic::Ordering::Relaxed)
+            && let Some(exe) = current_windows_exe_clean()
         {
-            if let Some(exe) = current_windows_exe_clean() {
-                std::thread::spawn(move || {
-                    apply_firewall_rules_elevated_direct(&exe);
-                });
-            }
+            std::thread::spawn(move || {
+                apply_firewall_rules_elevated_direct(&exe);
+            });
         }
         DesktopPermissionStatus {
             supported: true,
@@ -3949,16 +3980,16 @@ mod platform {
     }
 
     pub fn stop_capture() {
-        if let Some(lock) = WIN_DXGI_CACHE.get() {
-            if let Ok(mut dxgi) = lock.lock() {
-                dxgi.duplicator = None;
-                dxgi.last_init_fail = None;
-            }
+        if let Some(lock) = WIN_DXGI_CACHE.get()
+            && let Ok(mut dxgi) = lock.lock()
+        {
+            dxgi.duplicator = None;
+            dxgi.last_init_fail = None;
         }
-        if let Some(lock) = WIN_GDI_CACHE.get() {
-            if let Ok(mut cache) = lock.lock() {
-                cache.release_resources();
-            }
+        if let Some(lock) = WIN_GDI_CACHE.get()
+            && let Ok(mut cache) = lock.lock()
+        {
+            cache.release_resources();
         }
     }
 
@@ -3980,9 +4011,9 @@ mod platform {
         std::sync::atomic::AtomicU64::new(0);
     static WIN_AUDIO_WORKER_STARTED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
-    static WIN_AUDIO_RING: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::VecDeque<(u32, std::sync::Arc<Vec<u8>>)>>,
-    > = std::sync::OnceLock::new();
+    type WinAudioRingBuf = std::collections::VecDeque<(u32, std::sync::Arc<Vec<u8>>)>;
+    static WIN_AUDIO_RING: std::sync::OnceLock<std::sync::Mutex<WinAudioRingBuf>> =
+        std::sync::OnceLock::new();
 
     fn win_monotonic_ms() -> u64 {
         static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -4381,8 +4412,9 @@ mod platform {
                     let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f64;
                     let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }).max(1) as f64;
                     let vh = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }).max(1) as f64;
-                    let ax = (((gx - vx) * 65_535.0) / vw).round().clamp(0.0, 65_535.0) as i32;
-                    let ay = (((gy - vy) * 65_535.0) / vh).round().clamp(0.0, 65_535.0) as i32;
+                    // Pixel-center mapping ensures rightmost/bottommost pixels reach 65535 accurately
+                    let ax = (((gx - vx + 0.5) * 65_536.0) / vw).floor().clamp(0.0, 65_535.0) as i32;
+                    let ay = (((gy - vy + 0.5) * 65_536.0) / vh).floor().clamp(0.0, 65_535.0) as i32;
                     flags |= MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
                     (ax, ay)
                 };
@@ -4527,32 +4559,46 @@ mod platform {
                 }
             }
             KrpInputPacket::TextCommit(text) => {
+                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
                 let mut batch = Vec::new();
-                for u in text.encode_utf16() {
-                    batch.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        u: INPUT_UNION {
-                            ki: KEYBDINPUT {
-                                w_vk: 0,
-                                w_scan: u,
-                                dw_flags: KEYEVENTF_UNICODE,
-                                time: 0,
-                                dw_extra_info: 0,
+                for ch in normalized.chars() {
+                    if ch == '\n' {
+                        batch.push(make_vk_input(0x0D, 0x28, true)); // VK_RETURN
+                        batch.push(make_vk_input(0x0D, 0x28, false));
+                        continue;
+                    }
+                    if ch == '\t' {
+                        batch.push(make_vk_input(0x09, 0x2B, true)); // VK_TAB
+                        batch.push(make_vk_input(0x09, 0x2B, false));
+                        continue;
+                    }
+                    let mut u16_buf = [0u16; 2];
+                    for u in ch.encode_utf16(&mut u16_buf).iter().copied() {
+                        batch.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            u: INPUT_UNION {
+                                ki: KEYBDINPUT {
+                                    w_vk: 0,
+                                    w_scan: u,
+                                    dw_flags: KEYEVENTF_UNICODE,
+                                    time: 0,
+                                    dw_extra_info: 0,
+                                },
                             },
-                        },
-                    });
-                    batch.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        u: INPUT_UNION {
-                            ki: KEYBDINPUT {
-                                w_vk: 0,
-                                w_scan: u,
-                                dw_flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                time: 0,
-                                dw_extra_info: 0,
+                        });
+                        batch.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            u: INPUT_UNION {
+                                ki: KEYBDINPUT {
+                                    w_vk: 0,
+                                    w_scan: u,
+                                    dw_flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                                    time: 0,
+                                    dw_extra_info: 0,
+                                },
                             },
-                        },
-                    });
+                        });
+                    }
                 }
                 send_inputs(&batch);
             }
@@ -4633,10 +4679,12 @@ mod platform {
             let hc_key = hc as usize;
             let cache =
                 WIN_LAST_CURSOR_CACHE.get_or_init(|| std::sync::Mutex::new((0, 0, CursorShapeSync::default())));
-            if let Ok(g) = cache.lock() {
-                if g.0 == hc_key && g.1 == ci.flags && hc_key != 0 {
-                    return g.2;
-                }
+            if let Ok(g) = cache.lock()
+                && g.0 == hc_key
+                && g.1 == ci.flags
+                && hc_key != 0
+            {
+                return g.2;
             }
             let std_table = WIN_STD_CURSORS.get_or_init(|| {
                 [
@@ -4695,7 +4743,7 @@ mod platform {
                     let sas_dll = wide_z("sas.dll");
                     let hmod = LoadLibraryW(sas_dll.as_ptr());
                     if !hmod.is_null() {
-                        let proc = GetProcAddress(hmod, b"SendSAS\0".as_ptr());
+                        let proc = GetProcAddress(hmod, c"SendSAS".as_ptr());
                         if !proc.is_null() {
                             let send_sas: unsafe extern "system" fn(i32) =
                                 std::mem::transmute(proc);
@@ -4779,9 +4827,21 @@ mod platform {
         }
     }
 
+    fn open_clipboard_with_retry() -> bool {
+        for attempt in 0..5 {
+            if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
+                return true;
+            }
+            if attempt < 4 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        false
+    }
+
     pub fn get_clipboard() -> Result<String, String> {
         unsafe {
-            if OpenClipboard(ptr::null_mut()) == 0 {
+            if !open_clipboard_with_retry() {
                 return Ok(String::new());
             }
             let h = GetClipboardData(CF_UNICODETEXT);
@@ -4804,6 +4864,7 @@ mod platform {
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct WNDCLASSEXW {
         cb_size: u32,
         style: u32,
@@ -4820,6 +4881,7 @@ mod platform {
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct WINMSG {
         hwnd: *mut c_void,
         message: u32,
@@ -4834,7 +4896,7 @@ mod platform {
         utf16.push(0);
         let bytes = utf16.len() * 2;
         unsafe {
-            if OpenClipboard(ptr::null_mut()) == 0 {
+            if !open_clipboard_with_retry() {
                 return Err("OpenClipboard failed".into());
             }
             EmptyClipboard();
@@ -4844,7 +4906,11 @@ mod platform {
                 if !dst.is_null() {
                     ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
                     GlobalUnlock(h);
-                    SetClipboardData(CF_UNICODETEXT, h);
+                    if SetClipboardData(CF_UNICODETEXT, h).is_null() {
+                        GlobalFree(h);
+                    }
+                } else {
+                    GlobalFree(h);
                 }
             }
             CloseClipboard();
@@ -4991,7 +5057,7 @@ mod platform {
                         break;
                     }
                     tick = tick.wrapping_add(1);
-                    if tick % 20 == 0 {
+                    if tick.is_multiple_of(20) {
                         let nx = GetSystemMetrics(SM_XVIRTUALSCREEN);
                         let ny = GetSystemMetrics(SM_YVIRTUALSCREEN);
                         let nw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(640);
@@ -5096,13 +5162,12 @@ mod platform {
             fn flock(fd: i32, operation: i32) -> i32;
         }
         const LOCK_UN: i32 = 8;
-        if let Some(store) = LINUX_SINGLE_INSTANCE_LOCK.get() {
-            if let Ok(mut g) = store.lock() {
-                if let Some(file) = g.take() {
-                    unsafe {
-                        let _ = flock(file.as_raw_fd(), LOCK_UN);
-                    }
-                }
+        if let Some(store) = LINUX_SINGLE_INSTANCE_LOCK.get()
+            && let Ok(mut g) = store.lock()
+            && let Some(file) = g.take()
+        {
+            unsafe {
+                let _ = flock(file.as_raw_fd(), LOCK_UN);
             }
         }
     }
@@ -5166,15 +5231,79 @@ mod platform {
         _state: &mut DesktopInputState,
         _packet: &KrpInputPacket,
     ) -> Result<(), String> {
-        Ok(())
+        Err("CAPABILITY_UNSUPPORTED: Linux desktop GUI input injection unavailable; use Remote Terminal".into())
     }
 
     pub fn get_clipboard() -> Result<String, String> {
+        #[cfg(target_os = "linux")]
+        {
+            let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                &[
+                    ("wl-paste", &["--no-newline"]),
+                    ("xclip", &["-selection", "clipboard", "-o"]),
+                    ("xsel", &["--clipboard", "--output"]),
+                ]
+            } else {
+                &[
+                    ("xclip", &["-selection", "clipboard", "-o"]),
+                    ("xsel", &["--clipboard", "--output"]),
+                    ("wl-paste", &["--no-newline"]),
+                ]
+            };
+            for &(bin, args) in candidates {
+                if let Ok(out) = std::process::Command::new(bin).args(args).output()
+                    && out.status.success()
+                {
+                    return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
+                }
+            }
+            Err("CAPABILITY_UNSUPPORTED: install wl-clipboard or xclip to read Linux clipboard".into())
+        }
+        #[cfg(not(target_os = "linux"))]
         Ok(String::new())
     }
 
-    pub fn set_clipboard(_text: &str) -> Result<(), String> {
-        Ok(())
+    pub fn set_clipboard(text: &str) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write;
+            use std::process::Stdio;
+            let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                &[
+                    ("wl-copy", &[]),
+                    ("xclip", &["-selection", "clipboard", "-i"]),
+                    ("xsel", &["--clipboard", "--input"]),
+                ]
+            } else {
+                &[
+                    ("xclip", &["-selection", "clipboard", "-i"]),
+                    ("xsel", &["--clipboard", "--input"]),
+                    ("wl-copy", &[]),
+                ]
+            };
+            for &(bin, args) in candidates {
+                if let Ok(mut child) = std::process::Command::new(bin)
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    if let Some(mut stdin) = child.stdin.take() {
+                        let _ = stdin.write_all(text.as_bytes());
+                    }
+                    if child.wait().is_ok_and(|s| s.success()) {
+                        return Ok(());
+                    }
+                }
+            }
+            Err("CAPABILITY_UNSUPPORTED: install wl-clipboard or xclip to write Linux clipboard".into())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = text;
+            Ok(())
+        }
     }
 
     pub fn current_cursor_shape() -> CursorShapeSync {
@@ -5185,6 +5314,7 @@ mod platform {
         Err("desktop_key_combo_unsupported".into())
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn list_monitor_display_modes(
         monitor: &DesktopMonitorInfo,
     ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
@@ -5222,6 +5352,9 @@ mod platform {
         _hi_dpi: bool,
         _name: Option<&str>,
     ) -> Result<String, String> {
+        if list_monitors().is_empty() {
+            return Err("CAPABILITY_UNSUPPORTED: Linux desktop screen capture is inactive".into());
+        }
         let w = width.clamp(800, 3840);
         let h = height.clamp(600, 2160);
         let hz = refresh_rate.clamp(30, 144);
@@ -5238,15 +5371,14 @@ mod platform {
             let trimmed = line.trim();
             if trimmed.contains(" connected") && primary_out.is_none() {
                 primary_out = trimmed.split_whitespace().next().map(str::to_owned);
-            } else if trimmed.contains(" disconnected") {
-                if let Some(name) = trimmed.split_whitespace().next() {
+            } else if trimmed.contains(" disconnected")
+                && let Some(name) = trimmed.split_whitespace().next() {
                     let up = name.to_ascii_uppercase();
                     if up.starts_with("VIRTUAL") || up.starts_with("DUMMY") || up.starts_with("HEADLESS") {
                         disconnected_virt = Some(name.to_owned());
                         break;
                     }
                 }
-            }
         }
         let Some(vout) = disconnected_virt else {
             return Err("VIRTUAL_DISPLAY_NO_FREE_OUTPUT: no disconnected VIRTUAL output exposed by X11 driver".into());
@@ -5311,14 +5443,12 @@ mod platform {
         if let Ok(out) = std::process::Command::new("loginctl")
             .args(["show-session", "auto", "-p", "LockedHint", "--value"])
             .output()
-        {
-            if out.status.success() {
+            && out.status.success() {
                 let locked = String::from_utf8_lossy(&out.stdout)
                     .trim()
                     .eq_ignore_ascii_case("yes");
                 return (true, locked);
             }
-        }
         (true, false)
     }
 
@@ -5341,27 +5471,28 @@ mod platform {
         if cfg!(test) {
             return;
         }
+        // Never dim physical monitors when Linux screen capture is inactive (prevents blinding user).
+        if enabled && list_monitors().is_empty() {
+            return;
+        }
         let store = LINUX_DIMMED_OUTPUTS.get_or_init(|| std::sync::Mutex::new(Vec::new()));
         if enabled {
             let mut dimmed = Vec::new();
-            if let Ok(out) = std::process::Command::new("xrandr").arg("--query").output() {
-                if out.status.success() {
+            if let Ok(out) = std::process::Command::new("xrandr").arg("--query").output()
+                && out.status.success() {
                     let txt = String::from_utf8_lossy(&out.stdout);
                     for line in txt.lines() {
-                        if line.contains(" connected") {
-                            if let Some(name) = line.split_whitespace().next() {
-                                if std::process::Command::new("xrandr")
+                        if line.contains(" connected")
+                            && let Some(name) = line.split_whitespace().next()
+                                && std::process::Command::new("xrandr")
                                     .args(["--output", name, "--brightness", "0.0"])
                                     .status()
                                     .is_ok_and(|s| s.success())
                                 {
                                     dimmed.push(name.to_owned());
                                 }
-                            }
-                        }
                     }
                 }
-            }
             if let Ok(mut g) = store.lock() {
                 *g = dimmed;
             }
@@ -5377,20 +5508,18 @@ mod platform {
                         .args(["--output", &name, "--brightness", "1.0"])
                         .status();
                 }
-            } else if let Ok(out) = std::process::Command::new("xrandr").arg("--query").output() {
-                if out.status.success() {
+            } else if let Ok(out) = std::process::Command::new("xrandr").arg("--query").output()
+                && out.status.success() {
                     let txt = String::from_utf8_lossy(&out.stdout);
                     for line in txt.lines() {
-                        if line.contains(" connected") {
-                            if let Some(name) = line.split_whitespace().next() {
+                        if line.contains(" connected")
+                            && let Some(name) = line.split_whitespace().next() {
                                 let _ = std::process::Command::new("xrandr")
                                     .args(["--output", name, "--brightness", "1.0"])
                                     .status();
                             }
-                        }
                     }
                 }
-            }
         }
     }
 }

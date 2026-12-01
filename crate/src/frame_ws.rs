@@ -48,15 +48,14 @@ impl FrameWsTicketStore {
         let now = Instant::now();
         if let Ok(mut map) = self.inner.lock() {
             map.retain(|_, (_, exp)| *exp > now);
-            if map.len() >= MAX_ACTIVE_TICKETS {
-                if let Some(oldest_key) = map
+            if map.len() >= MAX_ACTIVE_TICKETS
+                && let Some(oldest_key) = map
                     .iter()
                     .min_by_key(|(_, (_, exp))| *exp)
                     .map(|(k, _)| k.clone())
                 {
                     map.remove(&oldest_key);
                 }
-            }
             map.insert(ticket.clone(), (host_id.to_owned(), now + TICKET_TTL));
         }
         ticket
@@ -283,16 +282,14 @@ async fn handle_ws_client(
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     swap_counter = swap_counter.wrapping_add(1);
-                    if !reader_client.is_connected() || swap_counter.is_multiple_of(8) {
-                        if let Ok(guard) = reader_clients.lock() {
-                            if let Some(newer) = guard
+                    if (!reader_client.is_connected() || swap_counter.is_multiple_of(8))
+                        && let Ok(guard) = reader_clients.lock()
+                            && let Some(newer) = guard
                                 .get(&reader_host_id)
                                 .filter(|c| !Arc::ptr_eq(c, &reader_client) && c.is_connected())
                             {
                                 reader_client = Arc::clone(newer);
                             }
-                        }
-                    }
                     rx_buf.extend_from_slice(&chunk_buf[..n]);
                     if !drain_decoded_client_frames(&mut rx_buf, &reader_client, &ctrl_frame_tx)
                         || rx_buf.len() > MAX_CLIENT_FRAME_BYTES * 2
@@ -324,9 +321,9 @@ async fn handle_ws_client(
             }
         }
         writer_swap_ticks = writer_swap_ticks.wrapping_add(1);
-        if !client.is_connected() || writer_swap_ticks.is_multiple_of(8) {
-            if let Ok(guard) = clients.lock() {
-                if let Some(newer) = guard
+        if (!client.is_connected() || writer_swap_ticks.is_multiple_of(8))
+            && let Ok(guard) = clients.lock()
+                && let Some(newer) = guard
                     .get(&host_id)
                     .filter(|c| !Arc::ptr_eq(c, &client) && c.is_connected())
                 {
@@ -337,8 +334,6 @@ async fn handle_ws_client(
                     last_audio_seq = 0;
                     last_sent_cursor = None;
                 }
-            }
-        }
 
         {
             let (next_aseq, audio_pkts) = client.drain_audio_packets(last_audio_seq);

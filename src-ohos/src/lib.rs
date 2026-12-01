@@ -227,13 +227,11 @@ fn hex_encode(bytes: &[u8]) -> String {
 fn load_or_create_device_identity(dir: &Path) -> (String, String) {
     let _ = fs::create_dir_all(dir);
     let path = dir.join(DEVICE_KEY_FILE);
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(parsed) = serde_json::from_str::<PersistedDeviceKey>(&raw) {
-            if !parsed.device_id.is_empty() && parsed.pubkey_hex.len() == 64 {
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(parsed) = serde_json::from_str::<PersistedDeviceKey>(&raw)
+            && !parsed.device_id.is_empty() && parsed.pubkey_hex.len() == 64 {
                 return (parsed.device_id, parsed.pubkey_hex);
             }
-        }
-    }
     let mut secret = [0u8; 32];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut secret);
     let signing = ed25519_dalek::SigningKey::from_bytes(&secret);
@@ -411,11 +409,10 @@ impl OhosRemoteRuntime {
     }
 
     fn respawn_cloud_mesh_if_signed_in(&self) {
-        if let Ok(mut prev) = self.cloud_handle.lock() {
-            if let Some(h) = prev.take() {
+        if let Ok(mut prev) = self.cloud_handle.lock()
+            && let Some(h) = prev.take() {
                 h.shutdown();
             }
-        }
         let (token_opt, cloud_url, dev_id, pubkey, dev_name, kind, os_tag, initial_policy) = {
             let Ok(acc) = self.account.read() else {
                 return;
@@ -580,13 +577,12 @@ impl OhosRemoteRuntime {
                     .read()
                     .map(|g| g.clone())
                     .unwrap_or_default();
-                if let Ok(ch) = self.cloud_handle.lock() {
-                    if let Some(ref h) = *ch {
+                if let Ok(ch) = self.cloud_handle.lock()
+                    && let Some(ref h) = *ch {
                         snap.cloud_online = h.is_online();
                         snap.cloud_error = h.last_error();
                         snap.policy = h.current_policy();
                     }
-                }
                 Ok(serde_json::to_value(snap).map_err(|e| e.to_string())?)
             }
             "sign_in_pioneer_account" => {
@@ -700,11 +696,10 @@ impl OhosRemoteRuntime {
                 Ok(serde_json::to_value(view).map_err(|e| e.to_string())?)
             }
             "sign_out_account" => {
-                if let Ok(mut prev) = self.cloud_handle.lock() {
-                    if let Some(h) = prev.take() {
+                if let Ok(mut prev) = self.cloud_handle.lock()
+                    && let Some(h) = prev.take() {
                         h.shutdown();
                     }
-                }
                 let files_dir = self
                     .meta
                     .read()
@@ -742,14 +737,13 @@ impl OhosRemoteRuntime {
                 Ok(json!({ "port": port, "ticket": ticket }))
             }
             "list_cloud_mesh_nodes" => {
-                if let Ok(ch) = self.cloud_handle.lock() {
-                    if let Some(ref h) = *ch {
+                if let Ok(ch) = self.cloud_handle.lock()
+                    && let Some(ref h) = *ch {
                         let snap = h.snapshot_nodes();
                         if !snap.is_empty() {
                             return serde_json::to_value(snap).map_err(|e| e.to_string());
                         }
                     }
-                }
                 let (tok_opt, url) = {
                     let Ok(acc) = self.account.read() else {
                         return Ok(json!([]));
@@ -927,11 +921,10 @@ impl OhosRemoteRuntime {
             }
             "disconnect_remote_host" => {
                 let host_id = args.get("hostId").and_then(Value::as_str).unwrap_or("");
-                if let Ok(mut map) = self.clients.lock() {
-                    if let Some(cli) = map.remove(host_id) {
+                if let Ok(mut map) = self.clients.lock()
+                    && let Some(cli) = map.remove(host_id) {
                         cli.disconnect();
                     }
-                }
                 Ok(Value::Null)
             }
             "refresh_host_targets" => {
@@ -1288,13 +1281,12 @@ impl OhosRemoteRuntime {
                 let clean_pk = server_pubkey_hex
                     .map(|s| s.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty());
-                if let Some(ref pk) = clean_pk {
-                    if pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit()) {
+                if let Some(ref pk) = clean_pk
+                    && (pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit())) {
                         return Err(
                             "server_pubkey_hex must be 64 hex chars (Ed25519 public key)".into(),
                         );
                     }
-                }
                 let label = if name.trim().is_empty() {
                     clean_ws.clone()
                 } else {

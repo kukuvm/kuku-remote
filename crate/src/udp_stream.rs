@@ -70,6 +70,7 @@ pub fn build_hole_punch_probe(nonce: u64) -> [u8; 20] {
 /// When `cloud.rs` punches a NAT pinhole from `ctrl_punch_sock` towards `host_pub_ip:host_pub_port`
 /// and then `KrpRemoteClient::connect("udp://host_pub_ip:host_pub_port")` dials, it claims that
 /// exact `ctrl_punch_sock` so Port-Restricted / Symmetric NAT pinholes match 100% of the 4-tuple!
+#[allow(clippy::type_complexity)]
 static PUNCHED_CLIENT_SOCKETS: OnceLock<Mutex<Vec<(SocketAddr, Arc<UdpSocket>, Instant)>>> =
     OnceLock::new();
 
@@ -409,11 +410,10 @@ fn spawn_stream_driver(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let send_raw = |bytes: &[u8], peer_st: &Mutex<SocketAddr>| {
-            if let Ok(g) = peer_st.lock() {
-                if sock.try_send_to(bytes, *g).is_err() {
+            if let Ok(g) = peer_st.lock()
+                && sock.try_send_to(bytes, *g).is_err() {
                     let _ = sock.try_send(bytes);
                 }
-            }
         };
 
         let apply_ack = |ack: u32,
@@ -452,7 +452,7 @@ fn spawn_stream_driver(
                                 conn_id,
                                 seg.seq,
                                 rcv_nxt,
-                                compute_sack_bits(rcv_nxt, &ooo),
+                                compute_sack_bits(rcv_nxt, ooo),
                                 &seg.payload,
                             );
                             send_raw(&dgram, &peer_state);
@@ -492,11 +492,10 @@ fn spawn_stream_driver(
                             sacked_after_count: 0,
                         });
                     }
-                    if woke_writer {
-                        if let Some(w) = g.write_waker.take() {
+                    if woke_writer
+                        && let Some(w) = g.write_waker.take() {
                             w.wake();
                         }
-                    }
                     if g.local_fin && g.tx_buf.is_empty() && unacked.is_empty() && !fin_sent {
                         fin_sent = true;
                         let fin_pkt = encode_fin_packet(outbound_dir, conn_id, snd_nxt);
@@ -560,14 +559,13 @@ fn spawn_stream_driver(
                         InboundSegEvent::Fin { fin_seq } => {
                             peer_fin_seq = Some(fin_seq);
                             dirty_ack = true;
-                            if rcv_nxt >= fin_seq {
-                                if let Ok(mut g) = io.lock() {
+                            if rcv_nxt >= fin_seq
+                                && let Ok(mut g) = io.lock() {
                                     g.peer_eof = true;
                                     if let Some(w) = g.read_waker.take() {
                                         w.wake();
                                     }
                                 }
-                            }
                         }
                     }
                 }
@@ -861,8 +859,15 @@ pub async fn connect_udp_reliable_stream(
         let step_end = tokio::time::Instant::now() + step_wait;
         while tokio::time::Instant::now() < step_end {
             let rem = step_end.saturating_duration_since(tokio::time::Instant::now());
-            let Ok(Ok((n, src))) = tokio::time::timeout(rem, sock.recv_from(&mut buf)).await else {
-                break;
+            let (n, src) = match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e))
+                    if e.kind() == std::io::ErrorKind::ConnectionReset
+                        || e.raw_os_error() == Some(10054) =>
+                {
+                    continue;
+                }
+                _ => break,
             };
             if src.ip() != peer_addr.ip() || n < FIN_WIRE_LEN || buf[0..2] != KRP_UDP_MAGIC {
                 continue;

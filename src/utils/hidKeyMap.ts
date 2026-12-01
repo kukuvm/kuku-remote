@@ -42,7 +42,7 @@ const CODE_TO_HID: Record<string, number> = {
   Digit9: 0x26,
   Digit0: 0x27,
   Enter: 0x28,
-  NumpadEnter: 0x28,
+  NumpadEnter: 0x58,
   Escape: 0x29,
   Backspace: 0x2a,
   Tab: 0x2b,
@@ -84,21 +84,24 @@ const CODE_TO_HID: Record<string, number> = {
   ArrowLeft: 0x50,
   ArrowDown: 0x51,
   ArrowUp: 0x52,
-  NumpadDivide: 0x38,
+  NumLock: 0x53,
+  NumpadDivide: 0x54,
   NumpadMultiply: 0x55,
-  NumpadSubtract: 0x2d,
+  NumpadSubtract: 0x56,
   NumpadAdd: 0x57,
-  Numpad1: 0x1e,
-  Numpad2: 0x1f,
-  Numpad3: 0x20,
-  Numpad4: 0x21,
-  Numpad5: 0x22,
-  Numpad6: 0x23,
-  Numpad7: 0x24,
-  Numpad8: 0x25,
-  Numpad9: 0x26,
-  Numpad0: 0x27,
-  NumpadDecimal: 0x37,
+  Numpad1: 0x59,
+  Numpad2: 0x5a,
+  Numpad3: 0x5b,
+  Numpad4: 0x5c,
+  Numpad5: 0x5d,
+  Numpad6: 0x5e,
+  Numpad7: 0x5f,
+  Numpad8: 0x60,
+  Numpad9: 0x61,
+  Numpad0: 0x62,
+  NumpadDecimal: 0x63,
+  IntlBackslash: 0x64,
+  ContextMenu: 0x65,
   ControlLeft: 0xe0,
   ShiftLeft: 0xe1,
   AltLeft: 0xe2,
@@ -141,7 +144,7 @@ export function adaptHidForTargetDesktop(
   if (!smartMacWinMap) return { usage, modifiers };
   const localMac = isLocalMacClient();
   const shouldSwapCtrlMeta =
-    (localMac && targetKind === "windows_desktop") ||
+    (localMac && (targetKind === "windows_desktop" || targetKind === "linux_desktop")) ||
     (!localMac && targetKind === "mac_os_desktop");
   if (!shouldSwapCtrlMeta) return { usage, modifiers };
 

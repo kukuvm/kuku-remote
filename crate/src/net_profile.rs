@@ -47,11 +47,10 @@ pub fn init_network_profile_cache(data_dir: &Path) -> DynamicNetworkProfile {
 
     if let Ok(mut g) = slot().write() {
         g.cache_path = Some(path);
-        if let Some(p) = loaded {
-            if p.revision >= g.profile.revision {
+        if let Some(p) = loaded
+            && p.revision >= g.profile.revision {
                 g.profile = p;
             }
-        }
         return g.profile.clone();
     }
     DynamicNetworkProfile::default()
@@ -65,11 +64,10 @@ pub fn apply_network_profile(incoming: DynamicNetworkProfile, force: bool) -> Dy
     let current = if let Ok(mut g) = slot().write() {
         if force || clean.revision >= g.profile.revision {
             g.profile = clean;
-            if let Some(ref p) = g.cache_path {
-                if let Ok(json) = serde_json::to_string_pretty(&g.profile) {
+            if let Some(ref p) = g.cache_path
+                && let Ok(json) = serde_json::to_string_pretty(&g.profile) {
                     persist_target = Some((p.clone(), json));
                 }
-            }
         }
         g.profile.clone()
     } else {
@@ -123,11 +121,13 @@ mod tests {
 
     #[test]
     fn sanitizes_bounds_and_persists_higher_revisions() {
-        let mut raw = DynamicNetworkProfile::default();
-        raw.revision = 5;
-        raw.stun_servers = vec!["".into(), "stun.qq.com:3478".into()];
-        raw.lan_probe_timeout_ms = 10; // clamped -> 150
-        raw.wan_max_inflight_kb = 99_999; // clamped -> 8192
+        let raw = DynamicNetworkProfile {
+            revision: 5,
+            stun_servers: vec!["".into(), "stun.qq.com:3478".into()],
+            lan_probe_timeout_ms: 10, // clamped -> 150
+            wan_max_inflight_kb: 99_999, // clamped -> 8192
+            ..Default::default()
+        };
         let applied = apply_network_profile(raw, true);
         assert_eq!(applied.revision, 5);
         assert_eq!(applied.lan_probe_timeout_ms, 150);
@@ -135,9 +135,11 @@ mod tests {
         assert_eq!(applied.stun_servers, vec!["stun.qq.com:3478".to_owned()]);
 
         // Stale lower revision from peer handshake must NOT downgrade active profile
-        let mut stale = DynamicNetworkProfile::default();
-        stale.revision = 2;
-        stale.lan_default_fps = 30;
+        let stale = DynamicNetworkProfile {
+            revision: 2,
+            lan_default_fps: 30,
+            ..Default::default()
+        };
         let after = apply_network_profile(stale, false);
         assert_eq!(after.revision, 5);
         assert_eq!(after.lan_default_fps, 60);

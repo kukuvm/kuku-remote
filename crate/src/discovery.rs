@@ -21,6 +21,52 @@ pub struct DiscoveredPeer {
     pub beacon: LanDiscoveryBeacon,
 }
 
+/// Disables Windows Winsock `SIO_UDP_CONNRESET` so ICMP `Port Unreachable` packets never queue
+/// spurious `WSAECONNRESET` (`10054`) errors on unconnected UDP sockets.
+pub fn disable_windows_udp_connreset_raw(sock_ref: &socket2::SockRef<'_>) {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawSocket;
+        #[link(name = "ws2_32")]
+        unsafe extern "system" {
+            fn WSAIoctl(
+                s: usize,
+                dw_io_control_code: u32,
+                lpv_in_buffer: *const c_void,
+                cb_in_buffer: u32,
+                lpv_out_buffer: *mut c_void,
+                cb_out_buffer: u32,
+                lpcb_bytes_returned: *mut u32,
+                lp_overlapped: *mut c_void,
+                lp_completion_routine: *const c_void,
+            ) -> i32;
+        }
+        const SIO_UDP_CONNRESET_CODE: u32 = 0x9800_000C;
+        let enable: u32 = 0;
+        let mut bytes_returned: u32 = 0;
+        let _ = WSAIoctl(
+            sock_ref.as_raw_socket() as usize,
+            SIO_UDP_CONNRESET_CODE,
+            (&enable as *const u32).cast(),
+            std::mem::size_of::<u32>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = sock_ref;
+}
+
+/// Convenience wrapper applying [`disable_windows_udp_connreset_raw`] to a `tokio::net::UdpSocket`.
+pub fn disable_windows_udp_connreset_tokio(sock: &UdpSocket) {
+    let sock_ref = socket2::SockRef::from(sock);
+    disable_windows_udp_connreset_raw(&sock_ref);
+}
+
 fn bind_reusable_lan_udp_listener(port: u16) -> Option<UdpSocket> {
     for candidate in [port, port.saturating_add(1)] {
         let Ok(sock) = socket2::Socket::new(
@@ -30,6 +76,8 @@ fn bind_reusable_lan_udp_listener(port: u16) -> Option<UdpSocket> {
         ) else {
             continue;
         };
+        let sock_ref = socket2::SockRef::from(&sock);
+        disable_windows_udp_connreset_raw(&sock_ref);
         let _ = sock.set_reuse_address(true);
         #[cfg(unix)]
         let _ = sock.set_reuse_port(true);
@@ -49,44 +97,51 @@ fn bind_reusable_lan_udp_listener(port: u16) -> Option<UdpSocket> {
 /// Applies OS-native kernel outbound NIC pinning (`IP_BOUND_IF` on macOS/iOS, `IP_UNICAST_IF` on
 /// Windows and Linux/Android — neither of which requires root/Administrator privileges!) plus
 /// source IPv4 binding so LAN TCP/UDP traffic bypasses userspace proxy TUNs (`utun`/`Wintun`/`tun0`)
-/// directly onto the hardware wire.
+/// directly onto the hardware wire. Passing `None` or `Some(0)` clears any prior interface pin.
 pub fn bind_ipv4_socket_to_interface(
     sock_ref: &socket2::SockRef<'_>,
     if_idx: Option<u32>,
 ) {
-    if let Some(idx) = if_idx.filter(|&i| i > 0) {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if let Some(nz) = std::num::NonZeroU32::new(idx) {
-            let _ = sock_ref.bind_device_by_index_v4(Some(nz));
-        }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        unsafe {
-            use std::os::fd::AsRawFd;
-            const LINUX_IP_UNICAST_IF: libc::c_int = 50;
-            let idx_be = idx.to_be();
-            let _ = libc::setsockopt(
-                sock_ref.as_raw_fd(),
-                libc::IPPROTO_IP,
-                LINUX_IP_UNICAST_IF,
-                (&idx_be as *const u32).cast::<libc::c_void>(),
-                std::mem::size_of::<u32>() as libc::socklen_t,
-            );
-        }
-        #[cfg(target_os = "windows")]
-        unsafe {
-            use std::os::windows::io::AsRawSocket;
-            use windows::Win32::Networking::WinSock::{
-                IP_UNICAST_IF, IPPROTO_IP, SOCKET, setsockopt,
-            };
-            let idx_be = idx.to_be_bytes();
-            let _ = setsockopt(
-                SOCKET(sock_ref.as_raw_socket() as usize),
-                IPPROTO_IP.0,
-                IP_UNICAST_IF,
-                Some(&idx_be),
-            );
-        }
+    let idx = if_idx.unwrap_or(0);
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let _ = sock_ref.bind_device_by_index_v4(std::num::NonZeroU32::new(idx));
     }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        const LINUX_IP_UNICAST_IF: libc::c_int = 50;
+        let idx_be = idx.to_be();
+        let _ = libc::setsockopt(
+            sock_ref.as_raw_fd(),
+            libc::IPPROTO_IP,
+            LINUX_IP_UNICAST_IF,
+            (&idx_be as *const u32).cast::<libc::c_void>(),
+            std::mem::size_of::<u32>() as libc::socklen_t,
+        );
+    }
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use std::os::windows::io::AsRawSocket;
+        use windows::Win32::Networking::WinSock::{
+            IP_UNICAST_IF, IPPROTO_IP, SOCKET, setsockopt,
+        };
+        let idx_be = idx.to_be_bytes();
+        let _ = setsockopt(
+            SOCKET(sock_ref.as_raw_socket() as usize),
+            IPPROTO_IP.0,
+            IP_UNICAST_IF,
+            Some(&idx_be),
+        );
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "android",
+        target_os = "windows"
+    )))]
+    let _ = (sock_ref, idx);
 }
 
 fn bind_physical_lan_probe_udp(peer_hint: Option<std::net::Ipv4Addr>) -> Option<UdpSocket> {
@@ -108,6 +163,7 @@ fn bind_physical_lan_probe_udp(peer_hint: Option<std::net::Ipv4Addr>) -> Option<
     let _ = sock.set_broadcast(true);
     let _ = sock.set_nonblocking(true);
     let sock_ref = socket2::SockRef::from(&sock);
+    disable_windows_udp_connreset_raw(&sock_ref);
     bind_ipv4_socket_to_interface(&sock_ref, if_idx);
     let bind_sa = SocketAddr::from((local_v4, 0));
     sock.bind(&bind_sa.into()).ok()?;
@@ -138,14 +194,13 @@ pub fn spawn_lan_discovery_responder(
                     }
                 }
                 recv = sock.recv_from(&mut buf) => {
-                    if let Ok((len, peer)) = recv {
-                        if buf[..len].starts_with(DISCOVERY_PROBE_MAGIC) {
+                    if let Ok((len, peer)) = recv
+                        && buf[..len].starts_with(DISCOVERY_PROBE_MAGIC) {
                             let beacon = beacon_provider();
                             if let Ok(json) = serde_json::to_vec(&beacon) {
                                 let _ = sock.send_to(&json, peer).await;
                             }
                         }
-                    }
                 }
                 _ = tokio::time::sleep(Duration::from_secs(5)) => {
                     let beacon = beacon_provider();
@@ -169,6 +224,7 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
         return Vec::new();
     };
+    disable_windows_udp_connreset_tokio(&sock);
     let _ = sock.set_broadcast(true);
 
     for target_port in [port, port.saturating_add(1)] {
@@ -179,13 +235,12 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
             .send_to(DISCOVERY_PROBE_MAGIC, ("255.255.255.255", target_port))
             .await;
         for lan_addr in detect_local_lan_ips(target_port) {
-            if let Some((ip_part, _)) = lan_addr.rsplit_once(':') {
-                if let Ok(std::net::IpAddr::V4(v4)) = ip_part.parse::<std::net::IpAddr>() {
+            if let Some((ip_part, _)) = lan_addr.rsplit_once(':')
+                && let Ok(std::net::IpAddr::V4(v4)) = ip_part.parse::<std::net::IpAddr>() {
                     let o = v4.octets();
                     let bcast = format!("{}.{}.{}.255:{target_port}", o[0], o[1], o[2]);
                     let _ = sock.send_to(DISCOVERY_PROBE_MAGIC, &bcast).await;
                 }
-            }
         }
     }
 
@@ -252,6 +307,7 @@ pub async fn probe_lan_peer_instant(
     }
     let port = DEFAULT_DISCOVERY_UDP_PORT;
     let sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    disable_windows_udp_connreset_tokio(&sock);
     let _ = sock.set_broadcast(true);
     let first_hint_v4 = hint_lan_addrs.iter().find_map(|h| {
         match h.parse::<SocketAddr>().ok()?.ip() {
@@ -267,21 +323,19 @@ pub async fn probe_lan_peer_instant(
             .send_to(DISCOVERY_PROBE_MAGIC, ("127.0.0.1", target_port))
             .await;
         for hint in hint_lan_addrs {
-            if let Ok(sa) = hint.parse::<SocketAddr>() {
-                if let std::net::IpAddr::V4(v4) = sa.ip() {
-                    if v4.is_private() || v4.is_loopback() {
+            if let Ok(sa) = hint.parse::<SocketAddr>()
+                && let std::net::IpAddr::V4(v4) = sa.ip()
+                    && (v4.is_private() || v4.is_loopback()) {
                         if let Some(ref ps) = phys_sock {
                             let _ = ps.send_to(DISCOVERY_PROBE_MAGIC, (v4, target_port)).await;
                         }
                         let _ = sock.send_to(DISCOVERY_PROBE_MAGIC, (v4, target_port)).await;
                     }
-                }
-            }
         }
         // 2. Local subnet broadcasts on physical NIC + wildcard socket
         for lan_addr in detect_local_lan_ips(target_port) {
-            if let Some((ip_part, _)) = lan_addr.rsplit_once(':') {
-                if let Ok(std::net::IpAddr::V4(v4)) = ip_part.parse::<std::net::IpAddr>() {
+            if let Some((ip_part, _)) = lan_addr.rsplit_once(':')
+                && let Ok(std::net::IpAddr::V4(v4)) = ip_part.parse::<std::net::IpAddr>() {
                     let o = v4.octets();
                     let bcast = format!("{}.{}.{}.255:{target_port}", o[0], o[1], o[2]);
                     if let Some(ref ps) = phys_sock {
@@ -289,7 +343,6 @@ pub async fn probe_lan_peer_instant(
                     }
                     let _ = sock.send_to(DISCOVERY_PROBE_MAGIC, &bcast).await;
                 }
-            }
         }
         let _ = sock
             .send_to(DISCOVERY_PROBE_MAGIC, ("255.255.255.255", target_port))
@@ -319,8 +372,8 @@ pub async fn probe_lan_peer_instant(
         .await;
         match recv_res {
             Ok(Ok((payload, src_addr))) => {
-                if let Ok(beacon) = serde_json::from_slice::<LanDiscoveryBeacon>(&payload) {
-                    if beacon.host_id.trim() == clean_target && beacon.krp_port > 0 {
+                if let Ok(beacon) = serde_json::from_slice::<LanDiscoveryBeacon>(&payload)
+                    && beacon.host_id.trim() == clean_target && beacon.krp_port > 0 {
                         let ip = if src_addr.ip().is_loopback() {
                             first_hint_v4
                                 .map(std::net::IpAddr::V4)
@@ -330,7 +383,6 @@ pub async fn probe_lan_peer_instant(
                         };
                         return Some(SocketAddr::new(ip, beacon.krp_port).to_string());
                     }
-                }
             }
             Ok(Err(_)) => continue,
             Err(_) => break,
@@ -344,8 +396,9 @@ fn is_virtual_unix_iface_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [
         "utun", "tun", "tap", "wg", "tailscale", "zt", "mihomo", "clash", "meta", "sing",
-        "nekobox", "docker", "veth", "br-", "virbr", "vmnet", "vmenet", "vboxnet", "bridge",
-        "awdl", "llw", "anpi",
+        "nekobox", "docker", "podman", "veth", "br-", "virbr", "lxdbr", "lxcbr", "incusbr",
+        "cni", "flannel", "cali", "cilium", "vmnet", "vmenet", "vboxnet", "bridge", "awdl",
+        "llw", "anpi",
     ]
     .iter()
     .any(|pfx| lower.starts_with(pfx))
@@ -456,24 +509,25 @@ fn collect_windows_ipv4_adapters() -> Vec<WinIpv4AdapterEntry> {
                 ip_guard += 1;
                 let ip_s = c_char_array_to_string(&node.IpAddress.String);
                 let mask_s = c_char_array_to_string(&node.IpMask.String);
-                if let Ok(ip) = ip_s.parse::<std::net::Ipv4Addr>() {
-                    if !ip.is_unspecified() && !ip.is_loopback() {
-                        let mask = mask_s
-                            .parse::<std::net::Ipv4Addr>()
-                            .ok()
-                            .filter(|m| !m.is_unspecified())
-                            .unwrap_or_else(|| std::net::Ipv4Addr::new(255, 255, 255, 0));
-                        let o = ip.octets();
-                        let fake_tun = o[0] == 198 && (o[1] == 18 || o[1] == 19);
-                        out.push(WinIpv4AdapterEntry {
-                            if_index: ad.Index,
-                            ip,
-                            mask,
-                            has_gateway,
-                            is_virtual: is_virtual || fake_tun || is_cgnat_or_sdwan_ipv4(ip),
-                            is_tun_proxy: is_tun_proxy || fake_tun,
-                        });
-                    }
+                if let Ok(ip) = ip_s.parse::<std::net::Ipv4Addr>()
+                    && !ip.is_unspecified()
+                    && !ip.is_loopback()
+                {
+                    let mask = mask_s
+                        .parse::<std::net::Ipv4Addr>()
+                        .ok()
+                        .filter(|m| !m.is_unspecified())
+                        .unwrap_or_else(|| std::net::Ipv4Addr::new(255, 255, 255, 0));
+                    let o = ip.octets();
+                    let fake_tun = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+                    out.push(WinIpv4AdapterEntry {
+                        if_index: ad.Index,
+                        ip,
+                        mask,
+                        has_gateway,
+                        is_virtual: is_virtual || fake_tun || is_cgnat_or_sdwan_ipv4(ip),
+                        is_tun_proxy: is_tun_proxy || fake_tun,
+                    });
                 }
                 let next_ptr = node.Next.cast_const();
                 let next_addr = next_ptr as usize;
@@ -597,9 +651,9 @@ fn collect_unix_ipv4_ifaces_and_tun_state() -> (Vec<UnixIpv4IfaceEntry>, bool) {
                         continue;
                     }
                     let flags = i16::from_ne_bytes([ifr_flags[16], ifr_flags[17]]) as i32;
-                    let is_up = (flags & (libc::IFF_UP as i32)) != 0;
-                    let is_loopback = (flags & (libc::IFF_LOOPBACK as i32)) != 0;
-                    let is_p2p = (flags & (libc::IFF_POINTOPOINT as i32)) != 0;
+                    let is_up = (flags & libc::IFF_UP) != 0;
+                    let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+                    let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
                     if !is_up || is_loopback {
                         continue;
                     }
@@ -689,7 +743,7 @@ pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4
                 }
             }
         }
-        return best_phys.map(|(_, ip, idx)| (ip, idx));
+        best_phys.map(|(_, ip, idx)| (ip, idx))
     }
     #[cfg(target_os = "windows")]
     {
@@ -698,11 +752,11 @@ pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4
         if !tun_detected {
             return None;
         }
-        return adapters
+        adapters
             .into_iter()
             .filter(|a| !a.is_virtual && is_usable_lan_ipv4(a.ip) && !is_cgnat_or_sdwan_ipv4(a.ip))
             .min_by_key(|a| if a.has_gateway { 0u8 } else { 1u8 })
-            .map(|a| (a.ip, (a.if_index > 0).then_some(a.if_index)));
+            .map(|a| (a.ip, (a.if_index > 0).then_some(a.if_index)))
     }
     #[cfg(all(not(unix), not(target_os = "windows")))]
     {
@@ -744,7 +798,7 @@ pub fn find_local_physical_lan_bind_v4(
                 }
             }
         }
-        return found.map(|(_, ip, idx)| (ip, idx));
+        found.map(|(_, ip, idx)| (ip, idx))
     }
     #[cfg(target_os = "windows")]
     {
@@ -797,7 +851,7 @@ pub fn find_local_virtual_nic_bind_v4(
                 }
             }
         }
-        return None;
+        None
     }
     #[cfg(target_os = "windows")]
     {
@@ -969,29 +1023,29 @@ pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
         }
         if let Ok(host) = std::env::var("COMPUTERNAME") {
             let clean = host.trim();
-            if !clean.is_empty() {
-                if let Ok(resolved) = (clean, krp_port).to_socket_addrs() {
-                    for sa in resolved {
-                        match sa.ip() {
-                            std::net::IpAddr::V4(v4) if is_usable_lan_ipv4(v4) => {
-                                let o = v4.octets();
-                                let is_virtual_bridge =
-                                    o[0] == 172 && (16..=31).contains(&o[1]) && o[3] == 1;
-                                let prio = match (o[0], is_virtual_bridge) {
-                                    (192, false) => 1,
-                                    (10, false) => 2,
-                                    (172, false) => 3,
-                                    (100, false) if is_cgnat_or_sdwan_ipv4(v4) => 2,
-                                    (_, true) => 4,
-                                    _ => 3,
-                                };
-                                win_candidates.push((prio, format!("{v4}:{krp_port}")));
-                            }
-                            std::net::IpAddr::V6(v6) if is_usable_direct_ipv6(v6) => {
-                                win_candidates.push((2, format!("[{v6}]:{krp_port}")));
-                            }
-                            _ => {}
+            if !clean.is_empty()
+                && let Ok(resolved) = (clean, krp_port).to_socket_addrs()
+            {
+                for sa in resolved {
+                    match sa.ip() {
+                        std::net::IpAddr::V4(v4) if is_usable_lan_ipv4(v4) => {
+                            let o = v4.octets();
+                            let is_virtual_bridge =
+                                o[0] == 172 && (16..=31).contains(&o[1]) && o[3] == 1;
+                            let prio = match (o[0], is_virtual_bridge) {
+                                (192, false) => 1,
+                                (10, false) => 2,
+                                (172, false) => 3,
+                                (100, false) if is_cgnat_or_sdwan_ipv4(v4) => 2,
+                                (_, true) => 4,
+                                _ => 3,
+                            };
+                            win_candidates.push((prio, format!("{v4}:{krp_port}")));
                         }
+                        std::net::IpAddr::V6(v6) if is_usable_direct_ipv6(v6) => {
+                            win_candidates.push((2, format!("[{v6}]:{krp_port}")));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -1007,37 +1061,29 @@ pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
     };
 
     for probe in ["192.168.255.254:1", "10.255.255.254:1", "223.5.5.5:80", "8.8.8.8:80"] {
-        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
-            if sock.connect(probe).is_ok() {
-                if let Ok(local) = sock.local_addr() {
-                    if let std::net::IpAddr::V4(v4) = local.ip() {
-                        if is_usable_lan_ipv4(v4) {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0")
+            && sock.connect(probe).is_ok()
+                && let Ok(local) = sock.local_addr()
+                    && let std::net::IpAddr::V4(v4) = local.ip()
+                        && is_usable_lan_ipv4(v4) {
                             let s = format!("{v4}:{krp_port}");
                             if !addrs.contains(&s) {
                                 addrs.push(s);
                             }
                         }
-                    }
-                }
-            }
-        }
     }
 
     for v6_probe in ["[2400:3200::1]:53", "[2606:4700:4700::1111]:53"] {
-        if let Ok(sock) = std::net::UdpSocket::bind("[::]:0") {
-            if sock.connect(v6_probe).is_ok() {
-                if let Ok(local) = sock.local_addr() {
-                    if let std::net::IpAddr::V6(v6) = local.ip() {
-                        if is_usable_direct_ipv6(v6) {
+        if let Ok(sock) = std::net::UdpSocket::bind("[::]:0")
+            && sock.connect(v6_probe).is_ok()
+                && let Ok(local) = sock.local_addr()
+                    && let std::net::IpAddr::V6(v6) = local.ip()
+                        && is_usable_direct_ipv6(v6) {
                             let s = format!("[{v6}]:{krp_port}");
                             if !addrs.contains(&s) {
                                 addrs.push(s);
                             }
                         }
-                    }
-                }
-            }
-        }
     }
     addrs
 }

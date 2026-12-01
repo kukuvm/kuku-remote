@@ -870,11 +870,10 @@ mod tests {
                 s1_out.extend_from_slice(&chunk);
             }
             let list = client1.list_terminals("primary").await.unwrap();
-            if let Some(found2) = list.iter().find(|t| t.term_id == s2.term_id) {
-                if found2.state == "exited" {
+            if let Some(found2) = list.iter().find(|t| t.term_id == s2.term_id)
+                && found2.state == "exited" {
                     s2_exit_code = found2.exit_code;
                 }
-            }
             if String::from_utf8_lossy(&s1_out).contains("KUKU_S1_ALIVE")
                 && s2_exit_code == Some(7)
             {
@@ -1053,7 +1052,7 @@ mod tests {
                 "method": "tools/call",
                 "params": {
                     "name": "kuku_exec_command",
-                    "arguments": { "host_id": "linux-srv-01", "command": "echo SHOULD_NOT_RUN" }
+                    "arguments": { "host_id": "linux-srv-01", "command": "echo SHOULD_NOT_RUN", "idem_key": "view-denied-1" }
                 }
             }))
             .await
@@ -1174,7 +1173,8 @@ mod tests {
                     "arguments": {
                         "host_id": "linux-srv-01",
                         "term_id": term_id,
-                        "input": "printf 'MCP_PTY_STREAM_OK\\n'\n"
+                        "input": "printf 'MCP_PTY_STREAM_OK\\n'\n",
+                        "idem_key": "pty-write-1"
                     }
                 }
             }))
@@ -1861,7 +1861,8 @@ mod tests {
                         "y": 90,
                         "action": "click",
                         "observe_after_ms": 15,
-                        "return_snapshot": true
+                        "return_snapshot": true,
+                        "idem_key": "vision-click-1"
                     }
                 }
             }))
@@ -1890,7 +1891,8 @@ mod tests {
                         "x": 10,
                         "y": 10,
                         "action": "click",
-                        "observe_after_ms": 10
+                        "observe_after_ms": 10,
+                        "idem_key": "vision-click-2"
                     }
                 }
             }))
@@ -1917,7 +1919,8 @@ mod tests {
                         "to_x": 320,
                         "to_y": 220,
                         "duration_ms": 70,
-                        "action": "drag"
+                        "action": "drag",
+                        "idem_key": "vision-drag-1"
                     }
                 }
             }))
@@ -1971,7 +1974,8 @@ mod tests {
                         "snapshot_token": tree_tok,
                         "x": hit["center"][0],
                         "y": hit["center"][1],
-                        "action": "click"
+                        "action": "click",
+                        "idem_key": "vision-click-3"
                     }
                 }
             }))

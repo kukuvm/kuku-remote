@@ -787,6 +787,8 @@ export class HardwareH264StreamDecoder {
   private hevcErrorCount = 0;
   private hevcDisabled = false;
   private hasDecodedAnyFrame = false;
+  private fedChunksWithoutOutput = 0;
+  private firstChunkFedAt = 0;
   private lastOutputAt = 0;
   private queueHighSince = 0;
   private disposed = false;
@@ -1145,10 +1147,32 @@ export class HardwareH264StreamDecoder {
         "video.decoder",
         `decoder stall reset qSize=${qSize} droughtMs=${this.lastOutputAt > 0 ? Math.round(nowFeed - this.lastOutputAt) : -1} ${w}x${h}`
       );
+      if (!this.hasDecodedAnyFrame) {
+        this.closeDecoder();
+        this.onFatalFallback();
+        return false;
+      }
       this.closeDecoder();
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;
+    }
+
+    if (!this.hasDecodedAnyFrame) {
+      if (this.firstChunkFedAt === 0) {
+        this.firstChunkFedAt = nowFeed;
+      }
+      this.fedChunksWithoutOutput += 1;
+      if (this.fedChunksWithoutOutput >= 24 && nowFeed - this.firstChunkFedAt >= 1500) {
+        logDiag(
+          "warn",
+          "video.decoder",
+          `zero-output WebCodecs watchdog triggered after ${this.fedChunksWithoutOutput} chunks (${Math.round(nowFeed - this.firstChunkFedAt)}ms); falling back to RGB565`
+        );
+        this.closeDecoder();
+        this.onFatalFallback();
+        return false;
+      }
     }
 
     if (qSize > 24 && !isKey) {

@@ -217,6 +217,7 @@ pub async fn probe_private_node_connection(
     Ok(())
 }
 
+#[allow(clippy::type_complexity)]
 static PRIVATE_PEERS_CACHE: OnceLock<RwLock<HashMap<(String, String), (Vec<MeshNodeSummary>, Instant)>>> =
     OnceLock::new();
 
@@ -536,9 +537,11 @@ static SHARED_HTTP_CLIENT: OnceLock<RwLock<reqwest::Client>> = OnceLock::new();
 static DIRECT_HTTP_CLIENT: OnceLock<RwLock<reqwest::Client>> = OnceLock::new();
 static PREFER_DIRECT_HTTP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WHOAMI_CACHE: OnceLock<RwLock<Option<(String, String, Instant)>>> = OnceLock::new();
+#[allow(clippy::type_complexity)]
 static NEAREST_RELAY_CACHE: OnceLock<
     RwLock<Option<(String, OfficialRelayNodeCert, u32, Instant)>>,
 > = OnceLock::new();
+#[allow(clippy::type_complexity)]
 static CACHED_OFFICIAL_RELAY_CERTS: OnceLock<
     RwLock<Option<(String, Option<String>, Vec<OfficialRelayNodeCert>, Instant)>>,
 > = OnceLock::new();
@@ -665,46 +668,38 @@ fn build_cloud_http_client(_timeout: Duration) -> reqwest::Client {
 /// attempts dial over the newly active interface without hanging on blackholed sockets.
 pub fn reset_network_transports() {
     PREFER_DIRECT_HTTP.store(false, std::sync::atomic::Ordering::Relaxed);
-    if let Some(lock) = SHARED_HTTP_CLIENT.get() {
-        if let Ok(mut g) = lock.write() {
+    if let Some(lock) = SHARED_HTTP_CLIENT.get()
+        && let Ok(mut g) = lock.write() {
             *g = make_fresh_http_client();
         }
-    }
-    if let Some(lock) = DIRECT_HTTP_CLIENT.get() {
-        if let Ok(mut g) = lock.write() {
+    if let Some(lock) = DIRECT_HTTP_CLIENT.get()
+        && let Ok(mut g) = lock.write() {
             *g = make_fresh_direct_http_client();
         }
-    }
-    if let Some(w) = WHOAMI_CACHE.get() {
-        if let Ok(mut g) = w.write() {
+    if let Some(w) = WHOAMI_CACHE.get()
+        && let Ok(mut g) = w.write() {
             *g = None;
         }
-    }
-    if let Some(n) = NEAREST_RELAY_CACHE.get() {
-        if let Ok(mut g) = n.write() {
+    if let Some(n) = NEAREST_RELAY_CACHE.get()
+        && let Ok(mut g) = n.write() {
             *g = None;
         }
-    }
-    if let Some(ne) = NEAREST_RELAY_EMPTY_CACHE.get() {
-        if let Ok(mut g) = ne.write() {
+    if let Some(ne) = NEAREST_RELAY_EMPTY_CACHE.get()
+        && let Ok(mut g) = ne.write() {
             *g = None;
         }
-    }
-    if let Some(rt) = RELAY_RTT_TABLE_CACHE.get() {
-        if let Ok(mut g) = rt.write() {
+    if let Some(rt) = RELAY_RTT_TABLE_CACHE.get()
+        && let Ok(mut g) = rt.write() {
             *g = None;
         }
-    }
-    if let Some(rc) = CACHED_OFFICIAL_RELAY_CERTS.get() {
-        if let Ok(mut g) = rc.write() {
+    if let Some(rc) = CACHED_OFFICIAL_RELAY_CERTS.get()
+        && let Ok(mut g) = rc.write() {
             *g = None;
         }
-    }
-    if let Some(br) = ACTIVE_SIGNAL_BROKERS.get() {
-        if let Ok(mut g) = br.write() {
+    if let Some(br) = ACTIVE_SIGNAL_BROKERS.get()
+        && let Ok(mut g) = br.write() {
             g.clear();
         }
-    }
     crate::preflight::invalidate_udp_preflight_cache();
 }
 
@@ -769,13 +764,11 @@ impl CloudClient {
     }
 
     fn extract_err_message(status: reqwest::StatusCode, text: &str) -> String {
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text) {
-            if let Some(m) = v.get("error").or_else(|| v.get("message")).and_then(|s| s.as_str()) {
-                if !m.trim().is_empty() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(text)
+            && let Some(m) = v.get("error").or_else(|| v.get("message")).and_then(|s| s.as_str())
+                && !m.trim().is_empty() {
                     return m.to_owned();
                 }
-            }
-        }
         if text.trim().is_empty() {
             format!("HTTP {status}")
         } else {
@@ -1196,16 +1189,14 @@ impl CloudClient {
     pub fn cached_whoami_nonblocking(&self) -> Option<String> {
         let cache = WHOAMI_CACHE.get_or_init(|| RwLock::new(None));
         let mut stale_ip: Option<String> = None;
-        if let Ok(guard) = cache.read() {
-            if let Some((ref base, ref ip, ts)) = *guard {
-                if base == &self.base_url {
+        if let Ok(guard) = cache.read()
+            && let Some((ref base, ref ip, ts)) = *guard
+                && base == &self.base_url {
                     if ts.elapsed() < Duration::from_secs(300) {
                         return Some(ip.clone());
                     }
                     stale_ip = Some(ip.clone());
                 }
-            }
-        }
         let refresher = self.clone();
         crate::spawn_detached("kuku-whoami-refresh", async move {
             let _ = refresher.whoami().await;
@@ -1216,13 +1207,11 @@ impl CloudClient {
     /// Queries `KuKu Cloud` `/v1/rendezvous/whoami` to discover this host/controller's observed public WAN IP (cached 5m).
     pub async fn whoami(&self) -> Result<String, String> {
         let cache = WHOAMI_CACHE.get_or_init(|| RwLock::new(None));
-        if let Ok(guard) = cache.read() {
-            if let Some((ref base, ref ip, ts)) = *guard {
-                if base == &self.base_url && ts.elapsed() < Duration::from_secs(300) {
+        if let Ok(guard) = cache.read()
+            && let Some((ref base, ref ip, ts)) = *guard
+                && base == &self.base_url && ts.elapsed() < Duration::from_secs(300) {
                     return Ok(ip.clone());
                 }
-            }
-        }
         #[derive(Deserialize)]
         struct WhoAmIBody {
             #[serde(default)]
@@ -1414,6 +1403,7 @@ enum SignalBrokerCmd {
     },
 }
 
+#[allow(clippy::type_complexity)]
 static ACTIVE_SIGNAL_BROKERS: OnceLock<
     RwLock<HashMap<(String, String), mpsc::UnboundedSender<SignalBrokerCmd>>>,
 > = OnceLock::new();
@@ -1608,15 +1598,14 @@ impl CloudClient {
                 .map_err(|e| format!("无法创建更新缓存目录: {e}"))?;
         }
         let expected = expected_sha256.trim().to_ascii_lowercase();
-        if dest_path.is_file() && expected.len() == 64 {
-            if let Ok(existing_bytes) = std::fs::read(dest_path) {
+        if dest_path.is_file() && expected.len() == 64
+            && let Ok(existing_bytes) = std::fs::read(dest_path) {
                 let d = ring::digest::digest(&ring::digest::SHA256, &existing_bytes);
                 let hex: String = d.as_ref().iter().map(|b| format!("{b:02x}")).collect();
                 if hex == expected {
                     return Ok(dest_path.to_path_buf());
                 }
             }
-        }
 
         let mut builder = reqwest::Client::builder()
             .timeout(Duration::from_secs(300))
@@ -1719,13 +1708,11 @@ impl CloudClient {
                     reply_tx: tx,
                 })
                 .is_ok()
-            {
-                if let Ok(Ok(res)) =
+                && let Ok(Ok(res)) =
                     tokio::time::timeout(Duration::from_millis(450), rx).await
                 {
                     return res;
                 }
-            }
         }
 
         let sig_url = http_base_to_ws_signal(&self.base_url);
@@ -1777,13 +1764,11 @@ impl CloudClient {
                     reply_tx: tx,
                 })
                 .is_ok()
-            {
-                if let Ok(Ok(res)) =
+                && let Ok(Ok(res)) =
                     tokio::time::timeout(Duration::from_millis(450), rx).await
                 {
                     return res;
                 }
-            }
         }
 
         let sig_url = http_base_to_ws_signal(&self.base_url);
@@ -1813,8 +1798,8 @@ impl CloudClient {
         let res = tokio::time::timeout(Duration::from_millis(500), async {
             loop {
                 while let Some(frame) = try_pop_ws_frame(&mut rx_buf).map_err(|e| e.to_string())? {
-                    if let WsFrame::Text(t) = frame {
-                        if let Ok(env) = serde_json::from_str::<SignalEnvelope>(&t) {
+                    if let WsFrame::Text(t) = frame
+                        && let Ok(env) = serde_json::from_str::<SignalEnvelope>(&t) {
                             match env {
                                 SignalEnvelope::PunchHoleReady { host_addrs, .. } => {
                                     return Ok::<Vec<String>, String>(host_addrs);
@@ -1825,7 +1810,6 @@ impl CloudClient {
                                 _ => {}
                             }
                         }
-                    }
                 }
                 let n = stream.read(&mut chunk).await.map_err(|e| e.to_string())?;
                 if n == 0 {
@@ -1856,21 +1840,19 @@ async fn verify_self_hosted_pubkey_if_pinned(sh: &SelfHostedRelayNode) -> Result
         .replacen("wss://", "https://", 1)
         .replacen("ws://", "http://", 1);
     let cache = SELF_HOSTED_PUBKEY_CACHE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = cache.read() {
-        if let Some((ref base, ref pin_hex, ts)) = *guard {
-            if base == &http_base
+    if let Ok(guard) = cache.read()
+        && let Some((ref base, ref pin_hex, ts)) = *guard
+            && base == &http_base
                 && pin_hex == &clean_expected
                 && ts.elapsed() < Duration::from_secs(60)
             {
                 return Ok(());
             }
-        }
-    }
     let mut req = shared_http_client()
         .get(format!("{http_base}/v1/rendezvous/whoami"))
         .timeout(Duration::from_millis(2500));
-    if let Some(ref tok) = sh.access_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        req = req.header("x-kuku-relay-key", *tok);
+    if let Some(tok) = sh.access_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        req = req.header("x-kuku-relay-key", tok);
     }
     let resp = req
         .send()
@@ -1953,13 +1935,11 @@ pub async fn warmup_nearest_official_relay_nodes(
         return;
     }
     let cache = NEAREST_RELAY_CACHE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = cache.read() {
-        if let Some((ref base, _, _, ts)) = *guard {
-            if base == &clean_base && ts.elapsed() < Duration::from_secs(90) {
+    if let Ok(guard) = cache.read()
+        && let Some((ref base, _, _, ts)) = *guard
+            && base == &clean_base && ts.elapsed() < Duration::from_secs(90) {
                 return;
             }
-        }
-    }
     let mut probes = tokio::task::JoinSet::new();
     for cert in certs {
         probes.spawn(async move {
@@ -1974,20 +1954,18 @@ pub async fn warmup_nearest_official_relay_nodes(
             _ = tokio::time::sleep_until(deadline) => break,
             res = probes.join_next() => {
                 let Some(res) = res else { break; };
-                if let Ok(Some((cert, rtt))) = res {
-                    if best.as_ref().is_none_or(|(_, b)| rtt < *b) {
+                if let Ok(Some((cert, rtt))) = res
+                    && best.as_ref().is_none_or(|(_, b)| rtt < *b) {
                         best = Some((cert, rtt));
                     }
-                }
             }
         }
     }
     probes.abort_all();
-    if let Some((cert, rtt)) = best {
-        if let Ok(mut guard) = cache.write() {
+    if let Some((cert, rtt)) = best
+        && let Ok(mut guard) = cache.write() {
             *guard = Some((clean_base, cert, rtt, Instant::now()));
         }
-    }
 }
 
 /// Fetches all verified official relay nodes from `KuKu Cloud`, probes them concurrently (cached 120s),
@@ -1997,23 +1975,18 @@ pub async fn select_nearest_official_relay_node(
     access_token: &str,
 ) -> Option<(OfficialRelayNodeCert, u32)> {
     let cache = NEAREST_RELAY_CACHE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = cache.read() {
-        if let Some((ref base, ref cert, rtt, ts)) = *guard {
-            if base == &cloud.base_url && ts.elapsed() < Duration::from_secs(120) {
+    if let Ok(guard) = cache.read()
+        && let Some((ref base, ref cert, rtt, ts)) = *guard
+            && base == &cloud.base_url && ts.elapsed() < Duration::from_secs(120) {
                 return Some((cert.clone(), rtt));
             }
-        }
-    }
     if let Ok(guard) = NEAREST_RELAY_EMPTY_CACHE
         .get_or_init(|| RwLock::new(None))
         .read()
-    {
-        if let Some((ref base, ts)) = *guard {
-            if base == &cloud.base_url && ts.elapsed() < Duration::from_secs(60) {
+        && let Some((ref base, ts)) = *guard
+            && base == &cloud.base_url && ts.elapsed() < Duration::from_secs(60) {
                 return None;
             }
-        }
-    }
     let (_auth, certs) = cloud.list_official_relay_nodes(access_token).await.ok()?;
     if certs.is_empty() {
         if let Ok(mut guard) = NEAREST_RELAY_EMPTY_CACHE
@@ -2047,8 +2020,8 @@ pub async fn select_nearest_official_relay_node(
                     }
                     // If a healthy sub-50ms node responded, wait at most 60ms for any closer peer rather than
                     // blocking on dead/cross-ocean endpoints for the entire deadline.
-                    if let Some((_, b_rtt)) = best.as_ref() {
-                        if *b_rtt < 50 {
+                    if let Some((_, b_rtt)) = best.as_ref()
+                        && *b_rtt < 50 {
                             let short_grace = tokio::time::sleep(Duration::from_millis(60));
                             tokio::pin!(short_grace);
                             loop {
@@ -2056,30 +2029,28 @@ pub async fn select_nearest_official_relay_node(
                                     _ = &mut short_grace => break,
                                     extra = probes.join_next() => {
                                         let Some(extra) = extra else { break; };
-                                        if let Ok(Some((c2, r2))) = extra {
-                                            if best.as_ref().is_none_or(|(_, b)| r2 < *b) {
+                                        if let Ok(Some((c2, r2))) = extra
+                                            && best.as_ref().is_none_or(|(_, b)| r2 < *b) {
                                                 best = Some((c2, r2));
                                             }
-                                        }
                                     }
                                 }
                             }
                             break;
                         }
-                    }
                 }
             }
         }
     }
     probes.abort_all();
-    if let Some((ref cert, rtt)) = best {
-        if let Ok(mut guard) = cache.write() {
+    if let Some((ref cert, rtt)) = best
+        && let Ok(mut guard) = cache.write() {
             *guard = Some((cloud.base_url.clone(), cert.clone(), rtt, Instant::now()));
         }
-    }
     best
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_via_relay_paths(
     cloud: Option<&CloudClient>,
     access_token: Option<&str>,
@@ -2220,6 +2191,7 @@ async fn connect_via_relay_paths(
     Err(last_err)
 }
 
+#[allow(clippy::type_complexity)]
 static RELAY_RTT_TABLE_CACHE: OnceLock<
     RwLock<Option<(String, Vec<RelayNodeRttProbe>, Instant)>>,
 > = OnceLock::new();
@@ -2231,13 +2203,11 @@ pub fn peek_or_warm_official_relay_rtts(
     access_token: &str,
 ) -> Vec<RelayNodeRttProbe> {
     let cache = RELAY_RTT_TABLE_CACHE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = cache.read() {
-        if let Some((ref base, ref list, ts)) = *guard {
-            if base == &cloud.base_url && ts.elapsed() < Duration::from_secs(180) {
+    if let Ok(guard) = cache.read()
+        && let Some((ref base, ref list, ts)) = *guard
+            && base == &cloud.base_url && ts.elapsed() < Duration::from_secs(180) {
                 return list.clone();
             }
-        }
-    }
     let c_bg = cloud.clone();
     let tok_bg = access_token.to_owned();
     crate::spawn_detached("kuku-relay-rtt-warm", async move {
@@ -2265,13 +2235,11 @@ pub async fn probe_official_relay_rtts(
     access_token: &str,
 ) -> Vec<RelayNodeRttProbe> {
     let cache = RELAY_RTT_TABLE_CACHE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = cache.read() {
-        if let Some((ref base, ref list, ts)) = *guard {
-            if base == &cloud.base_url && ts.elapsed() < Duration::from_secs(120) {
+    if let Ok(guard) = cache.read()
+        && let Some((ref base, ref list, ts)) = *guard
+            && base == &cloud.base_url && ts.elapsed() < Duration::from_secs(120) {
                 return list.clone();
             }
-        }
-    }
     let certs = match cached_official_relay_certs(&cloud.base_url, Duration::from_secs(300)) {
         Some(cached) => cached,
         None => {
@@ -2327,11 +2295,10 @@ pub async fn probe_official_relay_rtts(
         }
     }
     out.sort_by_key(|p| p.rtt_ms);
-    if !out.is_empty() {
-        if let Ok(mut guard) = cache.write() {
+    if !out.is_empty()
+        && let Ok(mut guard) = cache.write() {
             *guard = Some((cloud.base_url.clone(), out.clone(), Instant::now()));
         }
-    }
     out
 }
 
@@ -2342,13 +2309,11 @@ async fn probe_official_relay_rtts_fast(
     access_token: &str,
 ) -> Vec<RelayNodeRttProbe> {
     let cache = RELAY_RTT_TABLE_CACHE.get_or_init(|| RwLock::new(None));
-    if let Ok(guard) = cache.read() {
-        if let Some((ref base, ref list, ts)) = *guard {
-            if base == &cloud.base_url && !list.is_empty() && ts.elapsed() < Duration::from_secs(180) {
+    if let Ok(guard) = cache.read()
+        && let Some((ref base, ref list, ts)) = *guard
+            && base == &cloud.base_url && !list.is_empty() && ts.elapsed() < Duration::from_secs(180) {
                 return list.clone();
             }
-        }
-    }
     let certs = match cached_official_relay_certs(&cloud.base_url, Duration::from_secs(300)) {
         Some(cached) => cached,
         None => {
@@ -2422,11 +2387,10 @@ async fn probe_official_relay_rtts_fast(
     }
     probes.abort_all();
     out.sort_by_key(|p| p.rtt_ms);
-    if !out.is_empty() {
-        if let Ok(mut guard) = cache.write() {
+    if !out.is_empty()
+        && let Ok(mut guard) = cache.write() {
             *guard = Some((cloud.base_url.clone(), out.clone(), Instant::now()));
         }
-    }
     out
 }
 
@@ -2436,6 +2400,7 @@ async fn probe_official_relay_rtts_fast(
 ///    WAN punch-hole candidates -> `TransportPathKind::DirectP2p` (`0 B` relay).
 /// 2. After a brief 160ms P2P head-start (or immediately if direct dials fail fast), races Relay
 ///    (Self-Hosted `kuku-relay` or nearest Official Relay) concurrently with any remaining P2P probes.
+///
 /// Silently probes ONLY Direct P2P paths (same-subnet physical-NIC LAN, UDP LAN beacon, Global IPv6,
 /// CGNAT/SD-WAN, and STUN/TCP WAN hole-punching) WITHOUT touching any Relay servers.
 /// Used to silently upgrade live Relay sessions to zero-cost Direct P2P / LAN whenever a direct route opens!
@@ -2513,14 +2478,13 @@ async fn smart_connect_mesh_node_internal(
     if !self_device_id.trim().is_empty() && self_device_id.trim() == node.device_id.trim() {
         return Err("self_connection_forbidden: 不能远程连接本机自身".into());
     }
-    if let Some(caller_uid) = self_user_id {
-        if !node.user_id.is_empty() && caller_uid != node.user_id {
+    if let Some(caller_uid) = self_user_id
+        && !node.user_id.is_empty() && caller_uid != node.user_id {
             return Err(
                 "cross-account control is disabled: target device belongs to another KuKu account"
                     .into(),
             );
         }
-    }
 
     let net_prof = crate::net_profile::active_network_profile();
     let has_cloud_token = cloud.is_some()
@@ -2630,15 +2594,14 @@ async fn smart_connect_mesh_node_internal(
             if !lan_only_direct.contains(a) {
                 lan_only_direct.push(a.clone());
             }
-            if let Ok(sa) = a.parse::<std::net::SocketAddr>() {
-                if sa.port() != kuku_proto::DEFAULT_KRP_PORT {
+            if let Ok(sa) = a.parse::<std::net::SocketAddr>()
+                && sa.port() != kuku_proto::DEFAULT_KRP_PORT {
                     let std_port_cand =
                         std::net::SocketAddr::new(sa.ip(), kuku_proto::DEFAULT_KRP_PORT).to_string();
                     if !lan_only_direct.contains(&std_port_cand) {
                         lan_only_direct.push(std_port_cand);
                     }
                 }
-            }
         } else if !wan_direct.contains(a) {
             wan_direct.push(a.clone());
         }
@@ -2822,14 +2785,13 @@ async fn smart_connect_mesh_node_internal(
                             }
                         }
                     }
-                    if let Some(ip_str) = c.cached_whoami_nonblocking() {
-                        if let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
+                    if let Some(ip_str) = c.cached_whoami_nonblocking()
+                        && let Ok(ip) = ip_str.parse::<std::net::IpAddr>() {
                             let cand = std::net::SocketAddr::new(ip, ctrl_punch_port).to_string();
                             if !controller_addrs.contains(&cand) {
                                 controller_addrs.push(cand);
                             }
                         }
-                    }
                 }
                 let extra = match tokio::time::timeout(
                     Duration::from_millis(850),
@@ -2851,9 +2813,9 @@ async fn smart_connect_mesh_node_internal(
                     let mut stashed = false;
                     let probe_pkt = crate::udp_stream::build_hole_punch_probe(rand::random());
                     for cand in &extra {
-                        if let Some(body) = cand.strip_prefix("udp://") {
-                            if let Ok(host_udp_sa) = body.parse::<std::net::SocketAddr>() {
-                                if host_udp_sa.is_ipv4() && host_udp_sa.port() > 0 {
+                        if let Some(body) = cand.strip_prefix("udp://")
+                            && let Ok(host_udp_sa) = body.parse::<std::net::SocketAddr>()
+                                && host_udp_sa.is_ipv4() && host_udp_sa.port() > 0 {
                                     let _ = psock.send_to(&probe_pkt, host_udp_sa).await;
                                     if !stashed {
                                         stashed = true;
@@ -2863,8 +2825,6 @@ async fn smart_connect_mesh_node_internal(
                                         );
                                     }
                                 }
-                            }
-                        }
                     }
                 }
                 extra
@@ -2903,14 +2863,13 @@ async fn smart_connect_mesh_node_internal(
                 }
                 found_lan = &mut lan_beacon_fut, if lan_beacon_pending => {
                     lan_beacon_pending = false;
-                    if let Some(live_lan_addr) = found_lan {
-                        if !live_lan_addr.is_empty()
+                    if let Some(live_lan_addr) = found_lan
+                        && !live_lan_addr.is_empty()
                             && !live_lan_addr.ends_with(":0")
                             && tried.insert(live_lan_addr.clone())
                         {
                             spawn_probe(&mut set, live_lan_addr);
                         }
-                    }
                 }
                 extra = &mut punch_fut, if punch_pending => {
                     punch_pending = false;
@@ -3047,8 +3006,8 @@ async fn smart_connect_mesh_node_internal(
                     // Dual-negotiate tie-breaker: when WAN Relay finishes just ahead of an in-flight
                     // direct P2P / hole-punch handshake, give P2P a bounded grace window (`relay_tiebreak`,
                     // 120ms default) to win zero-relay bandwidth & lower RTT cleanly.
-                    if !relay_tiebreak.is_zero() {
-                        if let Ok(Ok((p2p_client, p2p_kind))) =
+                    if !relay_tiebreak.is_zero()
+                        && let Ok(Ok((p2p_client, p2p_kind))) =
                             tokio::time::timeout(relay_tiebreak, &mut direct_p2p_fut).await
                         {
                             relay_client.disconnect();
@@ -3062,7 +3021,6 @@ async fn smart_connect_mesh_node_internal(
                             );
                             return Ok((p2p_client, p2p_kind));
                         }
-                    }
                     if same_lan_subnet {
                         kuku_proto::record_diag(
                             kuku_proto::DiagLevel::Warn,
@@ -3264,15 +3222,14 @@ pub fn spawn_cloud_mesh_agent(
                     access_token: access_token.clone(),
                     registration: reg_now.clone(),
                 };
-                if let Ok(json) = serde_json::to_string(&reg_msg) {
-                    if write_ws_frame(&mut writer, 0x1, json.as_bytes(), true)
+                if let Ok(json) = serde_json::to_string(&reg_msg)
+                    && write_ws_frame(&mut writer, 0x1, json.as_bytes(), true)
                         .await
                         .is_err()
                     {
                         tokio::time::sleep(Duration::from_secs(2)).await;
                         continue;
                     }
-                }
 
                 let mut chunk = [0u8; 8192];
                 let mut rx_frag: Option<(u8, Vec<u8>)> = None;
@@ -3438,8 +3395,8 @@ pub fn spawn_cloud_mesh_agent(
                                                 || cloud_base_url.contains("[::1]");
                                             let target_blocked = !cloud_is_local
                                                 && is_ssrf_internal_ws_target(&relay_ws_url, is_self_hosted);
-                                            if scheme_ok && host_tok_ok && !target_blocked {
-                                                if let Some(ref b) = host_backend {
+                                            if scheme_ok && host_tok_ok && !target_blocked
+                                                && let Some(ref b) = host_backend {
                                                     let sep = if relay_ws_url.contains('?') { '&' } else { '?' };
                                                     let host_url = format!("{relay_ws_url}{sep}role=host&token={host_token}");
                                                     let backend_clone = Arc::clone(b);
@@ -3457,7 +3414,6 @@ pub fn spawn_cloud_mesh_agent(
                                                         .await;
                                                     });
                                                 }
-                                            }
                                         }
                                         SignalEnvelope::PunchHoleOffer {
                                             session_id,
@@ -3690,12 +3646,11 @@ pub fn spawn_cloud_mesh_agent(
                                 lan_addrs: hb_lan,
                                 wan_addrs: hb_wan,
                             };
-                            if let Ok(json) = serde_json::to_string(&hb) {
-                                if write_ws_frame(&mut writer, 0x1, json.as_bytes(), true).await.is_err() {
+                            if let Ok(json) = serde_json::to_string(&hb)
+                                && write_ws_frame(&mut writer, 0x1, json.as_bytes(), true).await.is_err() {
                                     connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
                                     break;
                                 }
-                            }
                         }
                         read_res = reader.read(&mut chunk) => {
                             match read_res {
