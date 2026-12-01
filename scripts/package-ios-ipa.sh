@@ -4,8 +4,9 @@ set -euo pipefail
 # Packages KuKu Remote iOS ARM64 (`aarch64-apple-ios`) static library + main.mm + Info.plist + icons
 # into a valid Apple ARM64 `.ipa` bundle (for AltStore, SideStore, TrollStore, Sideloadly, or Xcode signing).
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-OUT_IPA="${1:-$ROOT_DIR/target/aarch64-apple-ios/release/KuKu-Remote-ios-arm64-unsigned.ipa}"
-STATIC_LIB="$ROOT_DIR/target/aarch64-apple-ios/release/libkuku_remote_app_lib.a"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
+OUT_IPA="${1:-$TARGET_ROOT/aarch64-apple-ios/release/KuKu-Remote-ios-arm64-unsigned.ipa}"
+STATIC_LIB="$TARGET_ROOT/aarch64-apple-ios/release/libkuku_remote_app_lib.a"
 APPLE_GEN="$ROOT_DIR/kuku-remote/src-tauri/gen/apple"
 
 if [ ! -f "$STATIC_LIB" ]; then
@@ -16,7 +17,9 @@ fi
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 DEV_DIR="$(xcode-select -p)"
 SWIFT_TOOLCHAIN_LIB="$DEV_DIR/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/iphoneos"
-STAGE_DIR="$(mktemp -d /tmp/kuku-ios-ipa-XXXXXX)"
+TMP_BASE="${TMPDIR:-/tmp}"
+mkdir -p "$TMP_BASE"
+STAGE_DIR="$(mktemp -d "${TMP_BASE%/}/kuku-ios-ipa.XXXXXX")"
 trap 'rm -rf "$STAGE_DIR"' EXIT
 
 APP_DIR="$STAGE_DIR/Payload/KuKu Remote.app"
