@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { remoteApi } from "../api/remote";
+import { copyTextSafe, isIosClient, remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -225,6 +225,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const isWinDesktop =
     !isMobile &&
     (desktopPermissions?.platform === "windows" || flavorInfo?.os_platform === "windows");
+  const isIosMobile = isMobile && (flavorInfo?.os_platform === "ios" || isIosClient());
 
   useEffect(() => {
     void remoteApi
@@ -343,7 +344,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       onCopyPeerId(code);
       return;
     }
-    void navigator.clipboard?.writeText(code).catch(() => {});
+    void copyTextSafe(code);
   };
 
   const [remoteChangelogs, setRemoteChangelogs] = useState<PublicChangelogEntry[] | null>(null);
@@ -1270,25 +1271,48 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             screenGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
                           )}`}
                         </button>
-                        <button
-                          className="kr-btn"
-                          disabled={inputGranted}
-                          style={{
-                            flex: 1,
-                            borderColor: inputGranted ? "var(--online-border)" : undefined,
-                            color: inputGranted ? "var(--online-text)" : undefined,
-                            opacity: inputGranted ? 0.92 : undefined,
-                            cursor: inputGranted ? "default" : "pointer",
-                          }}
-                          onClick={() => {
-                            if (!inputGranted) onOpenA11yWizard();
-                          }}
-                        >
-                          {`${inputPermLabel} · ${t(
-                            inputGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
-                          )}`}
-                        </button>
+                        {!isIosMobile ? (
+                          <button
+                            className="kr-btn"
+                            disabled={inputGranted}
+                            style={{
+                              flex: 1,
+                              borderColor: inputGranted ? "var(--online-border)" : undefined,
+                              color: inputGranted ? "var(--online-text)" : undefined,
+                              opacity: inputGranted ? 0.92 : undefined,
+                              cursor: inputGranted ? "default" : "pointer",
+                            }}
+                            onClick={() => {
+                              if (!inputGranted) onOpenA11yWizard();
+                            }}
+                          >
+                            {`${inputPermLabel} · ${t(
+                              inputGranted ? "agentShield.permGrantedTag" : "agentShield.permMissingTag"
+                            )}`}
+                          </button>
+                        ) : (
+                          <div
+                            style={{
+                              flex: 1,
+                              padding: "8px 10px",
+                              borderRadius: 9,
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--border-subtle)",
+                              fontSize: 11.5,
+                              color: "var(--text-secondary)",
+                              display: "flex",
+                              alignItems: "center",
+                            }}
+                          >
+                            {t("agentShield.iosScreenShareOnlyTag")}
+                          </div>
+                        )}
                       </div>
+                      {isIosMobile && (
+                        <div style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                          {t("agentShield.iosFilesAppTip")}
+                        </div>
+                      )}
 
                       {desktopPermissions?.platform === "windows" && (
                         <div
@@ -1390,7 +1414,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </div>
                       )}
 
-                      {!isDesktopPerms && !inputGranted && (
+                      {!isDesktopPerms && !isIosMobile && !inputGranted && (
                         <div
                           style={{
                             padding: "8px 10px",
@@ -2211,6 +2235,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           </>
                         ) : (
                           !isDesktopPerms &&
+                          !isIosMobile &&
                           onOpenMobileAutostartWizard && (
                             <button
                               type="button"

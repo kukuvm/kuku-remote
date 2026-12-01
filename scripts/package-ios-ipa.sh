@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Packages KuKu Remote iOS ARM64 (`aarch64-apple-ios`) static library + main.mm + Info.plist + icons
-# into a valid Apple ARM64 `.ipa` bundle (for AltStore, SideStore, TrollStore, Sideloadly, or Xcode signing).
+# Packages KuKu Remote iOS ARM64 (`aarch64-apple-ios`) static library + main.mm + compiled
+# LaunchScreen.storyboardc + Assets.car + Info.plist + web assets into a valid unsigned Apple ARM64
+# `.ipa` bundle (for Sideloadly, AltStore, SideStore, Feather, ESign, 爱思助手, TrollStore, or Xcode).
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET_ROOT="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
 OUT_IPA="${1:-$TARGET_ROOT/aarch64-apple-ios/release/KuKu-Remote-ios-arm64-unsigned.ipa}"
@@ -12,6 +13,11 @@ APPLE_GEN="$ROOT_DIR/kuku-remote/src-tauri/gen/apple"
 if [ ! -f "$STATIC_LIB" ]; then
   echo "ERROR: Missing $STATIC_LIB — run: cargo build --release --target aarch64-apple-ios --lib -p kuku-remote-app" >&2
   exit 1
+fi
+
+if [ ! -f "$ROOT_DIR/kuku-remote/dist/index.html" ]; then
+  echo "==> Building kuku-remote frontend dist/..."
+  pnpm --dir "$ROOT_DIR/kuku-remote" build
 fi
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -51,6 +57,8 @@ xcrun --sdk iphoneos clang++ \
   -framework CoreText \
   -framework CoreImage \
   -framework AVFoundation \
+  -framework AudioToolbox \
+  -framework VideoToolbox \
   -framework CoreMedia \
   -framework CoreVideo \
   -framework LocalAuthentication \
@@ -61,37 +69,122 @@ xcrun --sdk iphoneos clang++ \
   -lc++ \
   -o "$APP_DIR/KuKu Remote"
 
-echo "==> Installing Info.plist, icons, and assets..."
-APP_VER="$(cat "$ROOT_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "0.1.0")"
+echo "==> Compiling LaunchScreen.storyboardc & Assets.car..."
+APP_VER="$(cat "$ROOT_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "0.1.0.0001")"
 SHORT_VER="$(echo "$APP_VER" | awk -F. '{print $1"."$2"."$3}')"
+BUILD_NUM_RAW="$(echo "$APP_VER" | awk -F. '{print $4}')"
+if [[ "$BUILD_NUM_RAW" =~ ^[0-9]+$ ]]; then
+  BUILD_CODE="$((1000 + 10#$BUILD_NUM_RAW))"
+else
+  BUILD_CODE="1001"
+fi
+
+plist_set() {
+  local key="$1"
+  local type="$2"
+  local val="$3"
+  /usr/libexec/PlistBuddy -c "Set :$key $val" "$APP_DIR/Info.plist" 2>/dev/null || \
+    /usr/libexec/PlistBuddy -c "Add :$key $type $val" "$APP_DIR/Info.plist"
+}
 
 cp "$APPLE_GEN/kuku-remote-app_iOS/Info.plist" "$APP_DIR/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleExecutable KuKu Remote" "$APP_DIR/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier com.kukuvm.remote" "$APP_DIR/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleName KuKu Remote" "$APP_DIR/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName KuKu Remote" "$APP_DIR/Info.plist" 2>/dev/null || \
-  /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string KuKu Remote" "$APP_DIR/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $SHORT_VER" "$APP_DIR/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $APP_VER" "$APP_DIR/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :MinimumOSVersion 15.0" "$APP_DIR/Info.plist" 2>/dev/null || \
-  /usr/libexec/PlistBuddy -c "Add :MinimumOSVersion string 15.0" "$APP_DIR/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :DTPlatformName iphoneos" "$APP_DIR/Info.plist" 2>/dev/null || \
-  /usr/libexec/PlistBuddy -c "Add :DTPlatformName string iphoneos" "$APP_DIR/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :NSCameraUsageDescription KuKu Remote uses the camera to scan QR login and device pairing codes." "$APP_DIR/Info.plist" 2>/dev/null || \
-  /usr/libexec/PlistBuddy -c "Add :NSCameraUsageDescription string KuKu Remote uses the camera to scan QR login and device pairing codes." "$APP_DIR/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :NSFaceIDUsageDescription KuKu Remote uses Face ID to unlock your security lock." "$APP_DIR/Info.plist" 2>/dev/null || \
-  /usr/libexec/PlistBuddy -c "Add :NSFaceIDUsageDescription string KuKu Remote uses Face ID to unlock your security lock." "$APP_DIR/Info.plist"
+plist_set CFBundleDevelopmentRegion string "zh-CN"
+plist_set CFBundleAllowMixedLocalizations bool true
+plist_set CFBundleExecutable string "KuKu Remote"
+plist_set CFBundleIdentifier string "com.kukuvm.remote"
+plist_set CFBundleName string "KuKu Remote"
+plist_set CFBundleDisplayName string "KuKu Remote"
+plist_set CFBundleShortVersionString string "$SHORT_VER"
+plist_set CFBundleVersion string "$BUILD_CODE"
+plist_set KukuDisplayVersion string "$APP_VER"
+plist_set MinimumOSVersion string "15.0"
+plist_set DTPlatformName string "iphoneos"
+plist_set UIFileSharingEnabled bool true
+plist_set LSSupportsOpeningDocumentsInPlace bool true
+plist_set UIViewControllerBasedStatusBarAppearance bool false
+plist_set UIStatusBarStyle string "UIStatusBarStyleLightContent"
+plist_set UIUserInterfaceStyle string "Dark"
+plist_set NSCameraUsageDescription string "KuKu Remote uses the camera to scan QR login and device pairing codes."
+plist_set NSFaceIDUsageDescription string "KuKu Remote uses Face ID to unlock your security lock."
+plist_set NSPhotoLibraryUsageDescription string "KuKu Remote reads QR images when you choose a QR screenshot from Photos to sign in or pair devices."
 
+# Compile LaunchScreen.storyboard -> LaunchScreen.storyboardc when ibtool is initialized;
+# otherwise switch to Apple's official iOS 14+ UILaunchScreen dict (eliminates UIKit missing-NIB crash!).
+LAUNCH_COMPILED=0
+if [ -f "$APPLE_GEN/LaunchScreen.storyboard" ]; then
+  if xcrun ibtool \
+    --errors --warnings --notices \
+    --output-format human-readable-text \
+    --compile "$APP_DIR/LaunchScreen.storyboardc" \
+    "$APPLE_GEN/LaunchScreen.storyboard" >/dev/null 2>&1 && [ -d "$APP_DIR/LaunchScreen.storyboardc" ]; then
+    LAUNCH_COMPILED=1
+  fi
+fi
+if [ "$LAUNCH_COMPILED" -eq 0 ]; then
+  echo "    (ibtool unavailable — using native iOS 15+ UILaunchScreen + Dark appearance in Info.plist)"
+  rm -rf "$APP_DIR/LaunchScreen.storyboardc"
+  /usr/libexec/PlistBuddy -c "Delete :UILaunchStoryboardName" "$APP_DIR/Info.plist" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Delete :UILaunchScreen" "$APP_DIR/Info.plist" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :UILaunchScreen dict" "$APP_DIR/Info.plist"
+fi
+
+# Always copy standard loose AppIcon PNGs into the .app bundle so iOS SpringBoard & sideload tools
+# (Sideloadly, AltStore, SideStore, Feather, ESign, TrollStore) always resolve the app icon.
 if [ -d "$APPLE_GEN/Assets.xcassets/AppIcon.appiconset" ]; then
   cp "$APPLE_GEN/Assets.xcassets/AppIcon.appiconset/AppIcon-60x60@2x.png" "$APP_DIR/AppIcon60x60@2x.png" 2>/dev/null || true
   cp "$APPLE_GEN/Assets.xcassets/AppIcon.appiconset/AppIcon-60x60@3x.png" "$APP_DIR/AppIcon60x60@3x.png" 2>/dev/null || true
+  cp "$APPLE_GEN/Assets.xcassets/AppIcon.appiconset/AppIcon-76x76@1x.png" "$APP_DIR/AppIcon76x76~ipad.png" 2>/dev/null || true
   cp "$APPLE_GEN/Assets.xcassets/AppIcon.appiconset/AppIcon-76x76@2x.png" "$APP_DIR/AppIcon76x76@2x~ipad.png" 2>/dev/null || true
+  cp "$APPLE_GEN/Assets.xcassets/AppIcon.appiconset/AppIcon-83.5x83.5@2x.png" "$APP_DIR/AppIcon83.5x83.5@2x~ipad.png" 2>/dev/null || true
   cp "$APPLE_GEN/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png" "$APP_DIR/AppIcon1024x1024.png" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons dict" "$APP_DIR/Info.plist" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" "$APP_DIR/Info.plist" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" "$APP_DIR/Info.plist" 2>/dev/null || true
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" "$APP_DIR/Info.plist" 2>/dev/null || true
 fi
+
+# Compile Assets.xcassets -> Assets.car when actool is initialized; otherwise write standard CFBundleIcons dicts.
+ASSETS_COMPILED=0
+if [ -d "$APPLE_GEN/Assets.xcassets" ]; then
+  if xcrun actool \
+    --output-format human-readable-text \
+    --notices --warnings \
+    --platform iphoneos \
+    --minimum-deployment-target 15.0 \
+    --target-device iphone \
+    --target-device ipad \
+    --app-icon AppIcon \
+    --output-partial-info-plist "$STAGE_DIR/assetcatalog_info.plist" \
+    --compile "$APP_DIR" \
+    "$APPLE_GEN/Assets.xcassets" >/dev/null 2>&1 && [ -f "$APP_DIR/Assets.car" ]; then
+    ASSETS_COMPILED=1
+    if [ -f "$STAGE_DIR/assetcatalog_info.plist" ]; then
+      /usr/libexec/PlistBuddy -c "Delete :CFBundleIcons" "$APP_DIR/Info.plist" 2>/dev/null || true
+      /usr/libexec/PlistBuddy -c "Delete :CFBundleIcons~ipad" "$APP_DIR/Info.plist" 2>/dev/null || true
+      /usr/libexec/PlistBuddy -c "Merge $STAGE_DIR/assetcatalog_info.plist" "$APP_DIR/Info.plist"
+    fi
+  fi
+fi
+if [ "$ASSETS_COMPILED" -eq 0 ]; then
+  echo "    (actool unavailable — writing standard CFBundleIcons / CFBundleIcons~ipad PNG entries)"
+  /usr/libexec/PlistBuddy -c "Delete :CFBundleIcons" "$APP_DIR/Info.plist" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons dict" "$APP_DIR/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon dict" "$APP_DIR/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles array" "$APP_DIR/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" "$APP_DIR/Info.plist"
+  /usr/libexec/PlistBuddy -c "Delete :CFBundleIcons~ipad" "$APP_DIR/Info.plist" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons~ipad dict" "$APP_DIR/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon dict" "$APP_DIR/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles array" "$APP_DIR/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:0 string AppIcon60x60" "$APP_DIR/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:1 string AppIcon76x76" "$APP_DIR/Info.plist"
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIcons~ipad:CFBundlePrimaryIcon:CFBundleIconFiles:2 string AppIcon83.5x83.5" "$APP_DIR/Info.plist"
+fi
+
+# Verify no unexpanded $(...) Xcode placeholders remain in Info.plist
+if grep -q '\$(' "$APP_DIR/Info.plist"; then
+  echo "ERROR: Unexpanded Xcode placeholder found in $APP_DIR/Info.plist:" >&2
+  grep '\$(' "$APP_DIR/Info.plist" >&2
+  exit 1
+fi
+plutil -lint "$APP_DIR/Info.plist"
+plutil -convert binary1 "$APP_DIR/Info.plist"
 
 if [ -d "$ROOT_DIR/kuku-remote/dist" ]; then
   rm -rf "$APPLE_GEN/assets"
@@ -103,7 +196,7 @@ if [ -d "$APPLE_GEN/assets" ]; then
 fi
 printf 'APPL????' > "$APP_DIR/PkgInfo"
 
-echo "==> Verifying ARM64 Mach-O binary..."
+echo "==> Verifying ARM64 Mach-O binary & bundle contents..."
 file "$APP_DIR/KuKu Remote"
 lipo -info "$APP_DIR/KuKu Remote"
 

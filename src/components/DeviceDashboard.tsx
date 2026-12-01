@@ -57,7 +57,7 @@ interface DeviceDashboardProps {
   onEnterCloudTarget: (
     node: MeshNodeSummary,
     targetId: string,
-    dest: "window" | "wall" | "terminal",
+    dest: "window" | "wall" | "transfer" | "terminal",
     viewOnly?: boolean
   ) => void;
   onToggleWallTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
@@ -1365,7 +1365,11 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     if (d.kind === "connected") {
                       onSelectConnectedTarget(d.host, d.target, "transfer");
                     } else {
-                      onConnectCloudNode(d.node, d.node.targets[0]?.id, false);
+                      onEnterCloudTarget(
+                        d.node,
+                        d.node.targets[0]?.id ?? "primary",
+                        "transfer"
+                      );
                     }
                   }}
                 >

@@ -1585,4 +1585,89 @@ export const remoteApi = {
     }
     return stagedPath;
   },
+
+  readLocalClipboardText(): Promise<string> {
+    return invoke<string>("read_local_clipboard_text");
+  },
+
+  writeLocalClipboardText(text: string): Promise<void> {
+    return invoke<void>("write_local_clipboard_text", { text });
+  },
+
+  setMobileKeepScreenAwake(enabled: boolean): Promise<void> {
+    return invoke<void>("set_mobile_keep_screen_awake", { enabled });
+  },
+
+  triggerMobileHaptic(kind: "light" | "medium" | "rigid" = "light"): Promise<void> {
+    return invoke<void>("trigger_mobile_haptic", { kind });
+  },
+
+  decodeQrRgbaFrame(width: number, height: number, rgbaBase64: string): Promise<string | null> {
+    return invoke<string | null>("decode_qr_rgba_frame", { width, height, rgbaBase64 });
+  },
 };
+
+export function isIosClient(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return /iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
+}
+
+export async function copyTextSafe(text: string): Promise<boolean> {
+  if (!text) return false;
+  if (isIosClient()) {
+    try {
+      await remoteApi.writeLocalClipboardText(text);
+      return true;
+    } catch {
+      // fall through to browser clipboard
+    }
+  }
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // fall back to native command
+  }
+  try {
+    await remoteApi.writeLocalClipboardText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function pasteTextSafe(): Promise<string> {
+  if (isIosClient()) {
+    try {
+      const nativeTxt = await remoteApi.readLocalClipboardText();
+      if (nativeTxt) return nativeTxt;
+    } catch {
+      // fall through
+    }
+  }
+  try {
+    if (navigator.clipboard?.readText) {
+      const txt = await navigator.clipboard.readText();
+      if (txt) return txt;
+    }
+  } catch {
+    // fall back to native command
+  }
+  try {
+    return await remoteApi.readLocalClipboardText();
+  } catch {
+    return "";
+  }
+}
+
+export function triggerHapticSafe(kind: "light" | "medium" | "rigid" = "light"): void {
+  if (isIosClient()) {
+    void remoteApi.triggerMobileHaptic(kind).catch(() => {});
+    return;
+  }
+  const ms = kind === "rigid" ? 12 : kind === "medium" ? 9 : 6;
+  navigator.vibrate?.(ms);
+}

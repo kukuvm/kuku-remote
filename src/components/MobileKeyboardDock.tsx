@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { triggerHapticSafe } from "../api/remote";
 
 interface MobileKeyboardDockProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -244,7 +245,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   };
 
   const triggerPcKey = (usage: number) => {
-    navigator.vibrate?.(6);
+    triggerHapticSafe("light");
     const activeMods = comboMode ? stickyModifiers : 0;
     onTapHidKey(usage, activeMods);
     // Single-use Combo Mode: automatically exit comboMode & clear modifiers right after 1 chord
@@ -256,7 +257,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   };
 
   const handleModifierClick = (bit: number, standaloneHidUsage: number) => {
-    navigator.vibrate?.(8);
+    triggerHapticSafe("medium");
     if (!comboMode) {
       // When Combo Mode is NOT checked, tapping a modifier sends its standalone key tap
       // (e.g. Win/Cmd opens Start Menu, Shift switches IME) without sticky-latching!

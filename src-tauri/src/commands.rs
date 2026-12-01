@@ -2968,25 +2968,41 @@ pub async fn push_local_file_to_remote(
 }
 
 fn default_local_home_dir(state: &RemoteAppState) -> PathBuf {
-    #[cfg(target_os = "android")]
+    #[cfg(target_os = "ios")]
     {
-        for candidate in [
-            "/storage/emulated/0/Download",
-            "/storage/emulated/0",
-            "/sdcard/Download",
-            "/sdcard",
-        ] {
-            let p = PathBuf::from(candidate);
-            if p.is_dir() && std::fs::read_dir(&p).is_ok() {
-                return p;
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let docs = home.join("Documents");
+            let _ = std::fs::create_dir_all(docs.join("Downloads"));
+            if docs.is_dir() {
+                return docs;
             }
         }
+        let fallback = state.data_dir.join("Documents");
+        let _ = std::fs::create_dir_all(fallback.join("Downloads"));
+        fallback
     }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(|| state.data_dir.clone())
+    #[cfg(not(target_os = "ios"))]
+    {
+        #[cfg(target_os = "android")]
+        {
+            for candidate in [
+                "/storage/emulated/0/Download",
+                "/storage/emulated/0",
+                "/sdcard/Download",
+                "/sdcard",
+            ] {
+                let p = PathBuf::from(candidate);
+                if p.is_dir() && std::fs::read_dir(&p).is_ok() {
+                    return p;
+                }
+            }
+        }
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| state.data_dir.clone())
+    }
 }
 
 fn resolve_local_browse_dir(path: Option<&str>, state: &RemoteAppState) -> PathBuf {
@@ -4023,7 +4039,7 @@ pub async fn request_mobile_screen_capture(app: AppHandle) -> Result<serde_json:
         unsafe extern "C" {
             fn kuku_ios_start_screen_capture() -> i32;
         }
-        return tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let ok = unsafe { kuku_ios_start_screen_capture() != 0 };
             if ok {
                 Ok(serde_json::json!({ "capturing": true }))
@@ -4032,7 +4048,7 @@ pub async fn request_mobile_screen_capture(app: AppHandle) -> Result<serde_json:
             }
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
     }
     #[cfg(not(any(all(target_os = "android", feature = "role-agent"), target_os = "ios")))]
     {
@@ -4130,7 +4146,7 @@ pub fn check_mobile_biometric(app: AppHandle) -> bool {
         unsafe extern "C" {
             fn kuku_ios_biometric_available() -> i32;
         }
-        return unsafe { kuku_ios_biometric_available() != 0 };
+        unsafe { kuku_ios_biometric_available() != 0 }
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -4190,7 +4206,7 @@ pub async fn authenticate_mobile_biometric(
     {
         let _ = (title, cancel_text, app);
         let reason = subtitle.unwrap_or_else(|| "验证面容 ID 或触控 ID 以解锁 KuKu 远程".into());
-        return tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             unsafe extern "C" {
                 fn kuku_ios_authenticate_biometric(reason_utf8: *const std::ffi::c_char) -> i32;
             }
@@ -4198,7 +4214,7 @@ pub async fn authenticate_mobile_biometric(
             Ok(unsafe { kuku_ios_authenticate_biometric(cstr.as_ptr()) != 0 })
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
@@ -4239,19 +4255,203 @@ pub async fn ensure_mobile_camera_permission(app: AppHandle) -> bool {
     #[cfg(target_os = "ios")]
     {
         let _ = app;
-        return tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             unsafe extern "C" {
                 fn kuku_ios_ensure_camera_permission() -> i32;
             }
             unsafe { kuku_ios_ensure_camera_permission() != 0 }
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or(false)
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = app;
         true
+    }
+}
+
+#[tauri::command]
+pub async fn read_local_clipboard_text(app: AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        tokio::task::spawn_blocking(move || {
+            unsafe extern "C" {
+                fn kuku_ios_get_clipboard() -> *mut std::ffi::c_char;
+                fn kuku_ios_free_str(ptr: *mut std::ffi::c_char);
+            }
+            let raw = unsafe { kuku_ios_get_clipboard() };
+            if raw.is_null() {
+                return Ok(String::new());
+            }
+            let txt = unsafe { std::ffi::CStr::from_ptr(raw) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { kuku_ios_free_str(raw) };
+            Ok(txt)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        #[cfg(feature = "role-agent")]
+        {
+            use tauri::Manager;
+            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+                && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+                    "getSystemClipboard",
+                    serde_json::json!({}),
+                )
+                && let Some(txt) = res.get("text").and_then(|v| v.as_str())
+            {
+                return Ok(txt.to_owned());
+            }
+        }
+        Err("clipboard_fallback".into())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = app;
+        tokio::task::spawn_blocking(crate::desktop_host::get_clipboard)
+            .await
+            .map_err(|e| e.to_string())?
+    }
+}
+
+#[tauri::command]
+pub async fn write_local_clipboard_text(text: String, app: AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        tokio::task::spawn_blocking(move || {
+            unsafe extern "C" {
+                fn kuku_ios_set_clipboard(utf8: *const std::ffi::c_char) -> i32;
+            }
+            let cstr = std::ffi::CString::new(text).map_err(|e| e.to_string())?;
+            if unsafe { kuku_ios_set_clipboard(cstr.as_ptr()) } != 0 {
+                Ok(())
+            } else {
+                Err("UIPasteboard write failed".into())
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(target_os = "android")]
+    {
+        let _ = (&text, &app);
+        #[cfg(feature = "role-agent")]
+        {
+            use tauri::Manager;
+            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+                && handle
+                    .0
+                    .run_mobile_plugin::<serde_json::Value>(
+                        "setSystemClipboard",
+                        serde_json::json!({ "text": text }),
+                    )
+                    .is_ok()
+            {
+                return Ok(());
+            }
+        }
+        Err("clipboard_fallback".into())
+    }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    {
+        let _ = app;
+        tokio::task::spawn_blocking(move || crate::desktop_host::set_clipboard(&text))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+}
+
+#[tauri::command]
+pub fn set_mobile_keep_screen_awake(enabled: bool) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn kuku_ios_set_keep_screen_awake(enabled: i32);
+        }
+        unsafe {
+            kuku_ios_set_keep_screen_awake(if enabled { 1 } else { 0 });
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = enabled;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn trigger_mobile_haptic(kind: Option<String>) -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        let style = match kind.as_deref() {
+            Some("medium") => 1,
+            Some("rigid") | Some("heavy") => 2,
+            _ => 0,
+        };
+        unsafe extern "C" {
+            fn kuku_ios_haptic_tap(style: i32);
+        }
+        unsafe {
+            kuku_ios_haptic_tap(style);
+        }
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = kind;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn decode_qr_rgba_frame(
+    width: u32,
+    height: u32,
+    rgba_base64: String,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "ios")]
+    {
+        if width == 0 || height == 0 || width > 4096 || height > 4096 {
+            return Ok(None);
+        }
+        let bytes = kuku_remote::base64_decode(&rgba_base64)
+            .ok_or_else(|| "invalid base64 QR frame".to_owned())?;
+        let expected = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if bytes.len() < expected {
+            return Ok(None);
+        }
+        tokio::task::spawn_blocking(move || {
+            unsafe extern "C" {
+                fn kuku_ios_decode_qr_rgba(
+                    rgba: *const u8,
+                    width: u32,
+                    height: u32,
+                ) -> *mut std::ffi::c_char;
+                fn kuku_ios_free_str(ptr: *mut std::ffi::c_char);
+            }
+            let raw = unsafe { kuku_ios_decode_qr_rgba(bytes.as_ptr(), width, height) };
+            if raw.is_null() {
+                return Ok(None);
+            }
+            let txt = unsafe { std::ffi::CStr::from_ptr(raw) }
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            unsafe { kuku_ios_free_str(raw) };
+            Ok((!txt.is_empty()).then_some(txt))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (width, height, rgba_base64);
+        Ok(None)
     }
 }
 
@@ -4475,8 +4675,16 @@ fn open_platform_external_url(app: &AppHandle, clean: &str) -> Result<(), String
     }
     #[cfg(target_os = "ios")]
     {
-        let _ = (app, clean);
-        Ok(())
+        let _ = app;
+        unsafe extern "C" {
+            fn kuku_ios_open_external_url(url_utf8: *const std::ffi::c_char) -> i32;
+        }
+        let cstr = std::ffi::CString::new(clean).map_err(|e| e.to_string())?;
+        if unsafe { kuku_ios_open_external_url(cstr.as_ptr()) } != 0 {
+            Ok(())
+        } else {
+            Err("无法拉起 iOS Safari 浏览器".into())
+        }
     }
 }
 
@@ -4505,8 +4713,8 @@ pub async fn download_and_install_app_update(
 
     #[cfg(target_os = "ios")]
     {
-        let _ = app;
-        Ok(format!("external:{}", info.download_url))
+        open_platform_external_url(&app, info.download_url.trim())?;
+        Ok(format!("external_opened:{}", info.download_url.trim()))
     }
 
     #[cfg(all(target_os = "android", not(feature = "role-agent")))]

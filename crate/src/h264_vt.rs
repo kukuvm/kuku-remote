@@ -303,7 +303,7 @@ pub(crate) fn normalize_mf_h264_annex_b(
     Some((out, is_idr))
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 mod macos_vt {
     use std::ffi::c_void;
     use std::ptr;
@@ -383,6 +383,7 @@ mod macos_vt {
         fn CFBooleanGetValue(boolean: CFBooleanRef) -> u8;
     }
 
+    #[cfg(target_os = "macos")]
     #[link(name = "IOSurface", kind = "framework")]
     unsafe extern "C" {
         fn IOSurfaceLookup(csid: u32) -> *mut c_void;
@@ -400,6 +401,7 @@ mod macos_vt {
             pixel_buffer_attributes: CFDictionaryRef,
             pixel_buffer_out: *mut CVPixelBufferRef,
         ) -> OSStatus;
+        #[cfg(target_os = "macos")]
         fn CVPixelBufferCreateWithIOSurface(
             allocator: CFAllocatorRef,
             surface: *mut c_void,
@@ -718,7 +720,9 @@ mod macos_vt {
         }
     }
 
+    #[cfg(target_os = "macos")]
     struct CfRefGuard(*const c_void);
+    #[cfg(target_os = "macos")]
     impl Drop for CfRefGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
@@ -727,7 +731,9 @@ mod macos_vt {
         }
     }
 
+    #[cfg(target_os = "macos")]
     struct CvPixelBufGuard(CVPixelBufferRef);
+    #[cfg(target_os = "macos")]
     impl Drop for CvPixelBufGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
@@ -1103,35 +1109,43 @@ mod macos_vt {
             max_short_edge_px: u32,
             force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
-            if surface_id == 0 {
-                return Err("IOSurface ID is 0".into());
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (surface_id, max_short_edge_px, force_keyframe);
+                Err("IOSurface zero-copy encode is macOS-only".into())
             }
-            let surf = unsafe { IOSurfaceLookup(surface_id) };
-            if surf.is_null() {
-                return Err(format!("IOSurfaceLookup({surface_id}) returned null"));
-            }
-            let _surf_guard = CfRefGuard(surf as *const c_void);
+            #[cfg(target_os = "macos")]
+            {
+                if surface_id == 0 {
+                    return Err("IOSurface ID is 0".into());
+                }
+                let surf = unsafe { IOSurfaceLookup(surface_id) };
+                if surf.is_null() {
+                    return Err(format!("IOSurfaceLookup({surface_id}) returned null"));
+                }
+                let _surf_guard = CfRefGuard(surf as *const c_void);
 
-            let sw = unsafe { IOSurfaceGetWidth(surf) } as u32;
-            let sh = unsafe { IOSurfaceGetHeight(surf) } as u32;
-            if sw < 16 || sh < 16 || (sw & 1) != 0 || (sh & 1) != 0 {
-                return Err(format!("IOSurface {sw}x{sh} requires even >=16 dimensions"));
-            }
-            let (dst_w, dst_h) = super::compute_scaled_even_dims(sw, sh, max_short_edge_px);
-            if dst_w != self.width || dst_h != self.height {
-                *self = Self::new_with_codec(dst_w, dst_h, self.fps, self.bitrate_bps, self.is_hevc)?;
-            }
+                let sw = unsafe { IOSurfaceGetWidth(surf) } as u32;
+                let sh = unsafe { IOSurfaceGetHeight(surf) } as u32;
+                if sw < 16 || sh < 16 || (sw & 1) != 0 || (sh & 1) != 0 {
+                    return Err(format!("IOSurface {sw}x{sh} requires even >=16 dimensions"));
+                }
+                let (dst_w, dst_h) = super::compute_scaled_even_dims(sw, sh, max_short_edge_px);
+                if dst_w != self.width || dst_h != self.height {
+                    *self = Self::new_with_codec(dst_w, dst_h, self.fps, self.bitrate_bps, self.is_hevc)?;
+                }
 
-            let mut io_pb: CVPixelBufferRef = ptr::null_mut();
-            let pb_st = unsafe {
-                CVPixelBufferCreateWithIOSurface(ptr::null(), surf, ptr::null(), &mut io_pb)
-            };
-            if pb_st != 0 || io_pb.is_null() {
-                return Err(format!("CVPixelBufferCreateWithIOSurface failed: {pb_st}"));
-            }
-            let _pb_guard = CvPixelBufGuard(io_pb);
+                let mut io_pb: CVPixelBufferRef = ptr::null_mut();
+                let pb_st = unsafe {
+                    CVPixelBufferCreateWithIOSurface(ptr::null(), surf, ptr::null(), &mut io_pb)
+                };
+                if pb_st != 0 || io_pb.is_null() {
+                    return Err(format!("CVPixelBufferCreateWithIOSurface failed: {pb_st}"));
+                }
+                let _pb_guard = CvPixelBufGuard(io_pb);
 
-            self.submit_image_buffer(io_pb as CVImageBufferRef, force_keyframe)
+                self.submit_image_buffer(io_pb as CVImageBufferRef, force_keyframe)
+            }
         }
 
         /// Hardware-encodes an RGBA8888 frame into Annex-B H.264/HEVC bytes (`(annex_b, is_keyframe)`).
@@ -1950,7 +1964,7 @@ mod win_mf {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 mod stub_vt {
     pub struct VideoToolboxH264Encoder;
 
@@ -2025,11 +2039,11 @@ mod stub_vt {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use macos_vt::VideoToolboxH264Encoder;
 #[cfg(target_os = "windows")]
 pub use win_mf::VideoToolboxH264Encoder;
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
 pub use stub_vt::VideoToolboxH264Encoder;
 
 #[cfg(test)]
