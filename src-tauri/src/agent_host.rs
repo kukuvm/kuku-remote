@@ -145,13 +145,11 @@ impl DynamicTokenState {
         if normalized == self.current_token {
             return true;
         }
-        if now_ms <= self.prev_grace_until_ms {
-            if let Some(ref prev) = self.prev_token {
-                if &normalized == prev {
+        if now_ms <= self.prev_grace_until_ms
+            && let Some(ref prev) = self.prev_token
+                && &normalized == prev {
                     return true;
                 }
-            }
-        }
         false
     }
 }
@@ -251,6 +249,7 @@ pub struct LocalAgentHostBackend {
     last_disconnect_reason: RwLock<Option<String>>,
     last_frame_seq: AtomicU32,
     video_dimensions: RwLock<(u32, u32)>,
+    #[allow(clippy::type_complexity)]
     latest_frame: RwLock<(u32, u32, u32, u16, Arc<Vec<u8>>)>,
     h264_queue: Mutex<VecDeque<QueuedH264Unit>>,
     frame_notify: tokio::sync::Notify,
@@ -471,8 +470,8 @@ impl LocalAgentHostBackend {
                 v
             })
             .unwrap_or_default();
-        if let Some(mon) = self.resolve_desktop_monitor("display-0") {
-            if let Ok(mut st) = self.desktop_input_state.lock() {
+        if let Some(mon) = self.resolve_desktop_monitor("display-0")
+            && let Ok(mut st) = self.desktop_input_state.lock() {
                 for usb_hid_usage in keys_to_release {
                     let _ = desktop_host::dispatch_input(
                         &mon,
@@ -497,7 +496,6 @@ impl LocalAgentHostBackend {
                     );
                 }
             }
-        }
         self.last_desktop_input_ms.store(0, Ordering::Relaxed);
     }
 
@@ -546,16 +544,15 @@ impl LocalAgentHostBackend {
                     };
 
                     status_tick = status_tick.wrapping_add(1);
-                    if (jni_direct && want_h264) || status_tick % 32 == 1 {
-                        if let Ok(st) = handle
+                    if ((jni_direct && want_h264) || status_tick % 32 == 1)
+                        && let Ok(st) = handle
                             .0
                             .run_mobile_plugin::<serde_json::Value>("getAgentStatus", serde_json::json!({}))
                         {
-                            if let Some(pct) = st.get("batteryPercent").and_then(|v| v.as_u64()) {
-                                if pct <= 100 {
+                            if let Some(pct) = st.get("batteryPercent").and_then(|v| v.as_u64())
+                                && pct <= 100 {
                                     backend.battery_percent.store(pct as u8, Ordering::Relaxed);
                                 }
-                            }
                             if let Some(cap) = st.get("mediaProjectionActive").and_then(|v| v.as_bool()) {
                                 backend.android_capturing.store(cap, Ordering::Relaxed);
                                 backend.android_status_synced.store(true, Ordering::Relaxed);
@@ -587,7 +584,6 @@ impl LocalAgentHostBackend {
                                 continue;
                             }
                         }
-                    }
 
                     if jni_direct && want_h264 {
                         continue;
@@ -669,11 +665,10 @@ impl LocalAgentHostBackend {
                             res.get("width").and_then(|v| v.as_u64()),
                             res.get("height").and_then(|v| v.as_u64()),
                             res.get("rgbaBase64").and_then(|v| v.as_str()),
-                        ) {
-                            if let Some(rgba) = decode_base64_bytes(b64) {
+                        )
+                            && let Some(rgba) = decode_base64_bytes(b64) {
                                 backend.push_frame_rgba(w as u32, h as u32, 0, Arc::new(rgba));
                             }
-                        }
                     }
                 }
             });
@@ -971,11 +966,10 @@ impl LocalAgentHostBackend {
     ) {
         if let Some(v) = dynamic_token_enabled {
             self.dynamic_token_enabled.store(v, Ordering::SeqCst);
-            if v {
-                if let Ok(mut st) = self.dynamic_token_state.lock() {
+            if v
+                && let Ok(mut st) = self.dynamic_token_state.lock() {
                     st.ensure_current(now_epoch_ms());
                 }
-            }
         }
         if let Some(v) = manual_approval_enabled {
             self.manual_approval_enabled.store(v, Ordering::SeqCst);
@@ -1021,14 +1015,12 @@ impl LocalAgentHostBackend {
     }
 
     pub fn resolve_manual_approval(&self, request_id: &str, approved: bool) -> bool {
-        if let Ok(mut slot) = self.pending_approval.lock() {
-            if slot.as_ref().is_some_and(|s| s.view.request_id == request_id) {
-                if let Some(taken) = slot.take() {
+        if let Ok(mut slot) = self.pending_approval.lock()
+            && slot.as_ref().is_some_and(|s| s.view.request_id == request_id)
+                && let Some(taken) = slot.take() {
                     let _ = taken.tx.send(approved);
                     return true;
                 }
-            }
-        }
         false
     }
 
@@ -1207,11 +1199,10 @@ impl LocalAgentHostBackend {
     }
 
     pub fn stop_lan_listener(&self) {
-        if let Ok(mut g) = self.krp_shutdown_tx.lock() {
-            if let Some(tx) = g.take() {
+        if let Ok(mut g) = self.krp_shutdown_tx.lock()
+            && let Some(tx) = g.take() {
                 let _ = tx.send(true);
             }
-        }
         self.krp_port.store(0, Ordering::SeqCst);
         if self.is_desktop_host() {
             desktop_host::set_privacy_blackout(false);
@@ -1293,14 +1284,13 @@ impl LocalAgentHostBackend {
     #[cfg(target_os = "android")]
     fn sync_android_blackout(&self, enabled: bool) {
         use tauri::Manager;
-        if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+        if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+            && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                 let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                     "setBlackoutKeepAwake",
                     serde_json::json!({ "enabled": enabled }),
                 );
             }
-        }
     }
 
     fn shared_storage_root(&self) -> PathBuf {
@@ -1313,15 +1303,14 @@ impl LocalAgentHostBackend {
                 }
             }
         }
-        if self.is_desktop_host() {
-            if let Some(home) = std::env::var_os("HOME")
+        if self.is_desktop_host()
+            && let Some(home) = std::env::var_os("HOME")
                 .or_else(|| std::env::var_os("USERPROFILE"))
                 .map(PathBuf::from)
                 .filter(|p| p.is_dir())
             {
                 return home;
             }
-        }
         let fallback = self.staging_dir.join("shared_files");
         let _ = fs::create_dir_all(&fallback);
         fallback
@@ -1423,14 +1412,14 @@ impl LocalAgentHostBackend {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             let perms = desktop_host::permission_status();
-            return (perms.screen_capture_granted, perms.input_control_granted);
+            (perms.screen_capture_granted, perms.input_control_granted)
         }
         #[cfg(target_os = "android")]
         {
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
-                    if let Ok(st) = handle
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+                    && let Ok(st) = handle
                         .0
                         .run_mobile_plugin::<serde_json::Value>("getAgentStatus", serde_json::json!({}))
                     {
@@ -1444,9 +1433,7 @@ impl LocalAgentHostBackend {
                             .unwrap_or(false);
                         return (screen_ok, input_ok);
                     }
-                }
-            }
-            return (false, false);
+            (false, false)
         }
         #[cfg(target_os = "ios")]
         {
@@ -1754,24 +1741,20 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return !self.has_any_active_verification()
                 && !self.self_hosted_enforced.load(Ordering::SeqCst);
         };
-        if let Ok(guard) = self.security_pin.read() {
-            if let Some(ref expected) = *guard {
-                if !expected.trim().is_empty() && given == expected.trim() {
+        if let Ok(guard) = self.security_pin.read()
+            && let Some(ref expected) = *guard
+                && !expected.trim().is_empty() && given == expected.trim() {
                     return true;
                 }
-            }
-        }
         let dyn_on = self.dynamic_token_enabled.load(Ordering::SeqCst)
             || (self.self_hosted_enforced.load(Ordering::SeqCst)
                 && !self.has_static_pin()
                 && !self.manual_approval_enabled.load(Ordering::SeqCst));
-        if dyn_on {
-            if let Ok(mut st) = self.dynamic_token_state.lock() {
-                if st.matches(given, now_epoch_ms()) {
+        if dyn_on
+            && let Ok(mut st) = self.dynamic_token_state.lock()
+                && st.matches(given, now_epoch_ms()) {
                     return true;
                 }
-            }
-        }
         false
     }
 
@@ -1780,21 +1763,19 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if clean.is_empty() {
             return Some(false);
         }
-        if let Ok(guard) = self.security_pin.read() {
-            if let Some(ref expected) = *guard {
-                if !expected.trim().is_empty()
+        if let Ok(guard) = self.security_pin.read()
+            && let Some(ref expected) = *guard
+                && !expected.trim().is_empty()
                     && kuku_remote::verify_exact_pin_channel_binding(transcript_id, clean, expected)
                 {
                     return Some(true);
                 }
-            }
-        }
         let dyn_on = self.dynamic_token_enabled.load(Ordering::SeqCst)
             || (self.self_hosted_enforced.load(Ordering::SeqCst)
                 && !self.has_static_pin()
                 && !self.manual_approval_enabled.load(Ordering::SeqCst));
-        if dyn_on {
-            if let Ok(mut st) = self.dynamic_token_state.lock() {
+        if dyn_on
+            && let Ok(mut st) = self.dynamic_token_state.lock() {
                 let now = now_epoch_ms();
                 st.ensure_current(now);
                 if kuku_remote::verify_dynamic_token_channel_binding(
@@ -1804,19 +1785,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 ) {
                     return Some(true);
                 }
-                if now <= st.prev_grace_until_ms {
-                    if let Some(ref prev) = st.prev_token {
-                        if kuku_remote::verify_dynamic_token_channel_binding(
+                if now <= st.prev_grace_until_ms
+                    && let Some(ref prev) = st.prev_token
+                        && kuku_remote::verify_dynamic_token_channel_binding(
                             transcript_id,
                             clean,
                             prev,
                         ) {
                             return Some(true);
                         }
-                    }
-                }
             }
-        }
         Some(false)
     }
 
@@ -2036,8 +2014,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     ) {
         let now = now_epoch_ms();
         let mut kind_changed = false;
-        if let Ok(mut list) = self.active_controllers.write() {
-            if let Some(sess) = list.iter_mut().find(|s| s.session_id == session_id) {
+        if let Ok(mut list) = self.active_controllers.write()
+            && let Some(sess) = list.iter_mut().find(|s| s.session_id == session_id) {
                 let next_detail = detail.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
                 if sess.last_activity_kind != activity_kind || sess.last_activity_detail != next_detail {
                     kind_changed = true;
@@ -2046,7 +2024,6 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 }
                 sess.last_activity_at_ms = now;
             }
-        }
         let prev_push = self.last_guard_push_ms.load(Ordering::Relaxed);
         if kind_changed || now.saturating_sub(prev_push) >= 5_000 {
             self.last_guard_push_ms.store(now, Ordering::Relaxed);
@@ -2235,13 +2212,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         #[cfg(target_os = "android")]
         {
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
-                    if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+                    && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "listInstalledApps",
                         serde_json::json!({}),
-                    ) {
-                        if let Some(arr) = res.get("apps").and_then(|v| v.as_array()) {
+                    )
+                        && let Some(arr) = res.get("apps").and_then(|v| v.as_array()) {
                             let mut parsed = Vec::with_capacity(arr.len());
                             for item in arr {
                                 let Some(pkg) = item.get("packageName").and_then(|v| v.as_str()) else {
@@ -2283,9 +2260,6 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                                 return Ok(parsed);
                             }
                         }
-                    }
-                }
-            }
         }
         Ok(self
             .apps_catalog
@@ -2310,8 +2284,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         #[cfg(target_os = "android")]
         {
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                     let res = handle
                         .0
                         .run_mobile_plugin::<serde_json::Value>(
@@ -2325,7 +2299,6 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         .unwrap_or("launched")
                         .to_owned());
                 }
-            }
         }
         Ok(format!("agent queued launch for {package_name}"))
     }
@@ -2343,8 +2316,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if let Ok(mut g) = self.installed_packages.lock() {
             g.push(meta.package_name.clone());
         }
-        if let Ok(mut catalog) = self.apps_catalog.write() {
-            if !catalog.iter().any(|a| a.package_name == meta.package_name) {
+        if let Ok(mut catalog) = self.apps_catalog.write()
+            && !catalog.iter().any(|a| a.package_name == meta.package_name) {
                 catalog.push(RemoteAppEntry {
                     package_name: meta.package_name.clone(),
                     label: meta.app_label.clone(),
@@ -2354,12 +2327,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     icon_data_url: None,
                 });
             }
-        }
         #[cfg(target_os = "android")]
         {
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                     let res = handle
                         .0
                         .run_mobile_plugin::<serde_json::Value>(
@@ -2384,7 +2356,6 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     }
                     return Ok((Some(meta.package_name), detail));
                 }
-            }
         }
         if auto_launch {
             let _ = self.launch_app(
@@ -2570,32 +2541,28 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
         }
-        if self.is_desktop_host() {
-            if let Ok(txt) = desktop_host::get_clipboard() {
+        if self.is_desktop_host()
+            && let Ok(txt) = desktop_host::get_clipboard() {
                 if let Ok(mut g) = self.clipboard.write() {
                     *g = txt.clone();
                 }
                 return Ok(txt);
             }
-        }
         #[cfg(target_os = "android")]
         {
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
-                    if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+                    && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "getSystemClipboard",
                         serde_json::json!({}),
-                    ) {
-                        if let Some(txt) = res.get("text").and_then(|v| v.as_str()) {
+                    )
+                        && let Some(txt) = res.get("text").and_then(|v| v.as_str()) {
                             if let Ok(mut g) = self.clipboard.write() {
                                 *g = txt.to_owned();
                             }
                             return Ok(txt.to_owned());
                         }
-                    }
-                }
-            }
         }
         Ok(self.clipboard.read().map(|g| g.clone()).unwrap_or_default())
     }
@@ -2613,14 +2580,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         #[cfg(target_os = "android")]
         {
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                     let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "setSystemClipboard",
                         serde_json::json!({ "text": text }),
                     );
                 }
-            }
         }
         Ok(())
     }
@@ -2649,11 +2615,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 if need_start
                     && desktop_host::permission_status().screen_capture_granted
                     && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
-                {
-                    if let Ok(mut g) = self.desktop_active_display.write() {
+                    && let Ok(mut g) = self.desktop_active_display.write() {
                         *g = Some(mon.id.clone());
                     }
-                }
                 let seq = desktop_host::latest_capture_seq();
                 return if seq > 0 { Some(seq) } else { None };
             }
@@ -2705,11 +2669,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 if need_start
                     && desktop_host::permission_status().screen_capture_granted
                     && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
-                {
-                    if let Ok(mut g) = self.desktop_active_display.write() {
+                    && let Ok(mut g) = self.desktop_active_display.write() {
                         *g = Some(mon.id.clone());
                     }
-                }
                 let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
                 if let Some((w, h, seq, rgba)) = desktop_host::take_captured_rgba(cur_seq) {
                     let frame = (w, h, seq, 0u16, Arc::new(rgba));
@@ -2738,18 +2700,18 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 // AND only advance `desktop_last_capture_ms` AFTER an actual frame is captured so a
                 // sub-millisecond poll before DWM VBlank (`DXGI_ERROR_WAIT_TIMEOUT`) never burns a cooldown!
                 let min_interval_us = (1_000_000u64 / u64::from(fps)).max(4_500);
-                if cur_seq == 0 || now_us.saturating_sub(prev_us) >= min_interval_us {
-                    if let Some((w, h, seq, rgba)) = desktop_host::capture_monitor_rgba_now(&mon) {
-                        self.desktop_last_capture_ms.store(now_us, Ordering::Relaxed);
-                        // Store crisp native resolution in `latest_frame`; stream downscaling is
-                        // unified in the shared encoder so multi-controller QoS never ping-pongs dimensions!
-                        let frame = (w, h, seq, 0u16, Arc::new(rgba));
-                        if let Ok(mut g) = self.latest_frame.write() {
-                            *g = frame.clone();
-                        }
-                        self.last_frame_seq.store(seq, Ordering::SeqCst);
-                        return Some(frame);
+                if (cur_seq == 0 || now_us.saturating_sub(prev_us) >= min_interval_us)
+                    && let Some((w, h, seq, rgba)) = desktop_host::capture_monitor_rgba_now(&mon)
+                {
+                    self.desktop_last_capture_ms.store(now_us, Ordering::Relaxed);
+                    // Store crisp native resolution in `latest_frame`; stream downscaling is
+                    // unified in the shared encoder so multi-controller QoS never ping-pongs dimensions!
+                    let frame = (w, h, seq, 0u16, Arc::new(rgba));
+                    if let Ok(mut g) = self.latest_frame.write() {
+                        *g = frame.clone();
                     }
+                    self.last_frame_seq.store(seq, Ordering::SeqCst);
+                    return Some(frame);
                 }
                 if self.last_frame_seq.load(Ordering::SeqCst) == 0 {
                     return None;
@@ -2826,11 +2788,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             if need_start
                 && desktop_host::permission_status().screen_capture_granted
                 && desktop_host::ensure_capture_started(&mon, mon.refresh_rate.clamp(30, 144))
-            {
-                if let Ok(mut g) = self.desktop_active_display.write() {
+                && let Ok(mut g) = self.desktop_active_display.write() {
                     *g = Some(mon.id.clone());
                 }
-            }
             if let Some((is_hevc, w, h, seq, is_key, annex_b)) =
                 desktop_host::take_captured_video(after_seq)
             {
@@ -2881,11 +2841,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn has_native_h264_ring(&self, _target_id: &str) -> bool {
         #[cfg(target_os = "macos")]
         {
-            return self.is_desktop_host();
+            self.is_desktop_host()
         }
         #[cfg(target_os = "android")]
         {
-            return self.h264_queue.lock().ok().is_some_and(|q| !q.is_empty());
+            self.h264_queue.lock().ok().is_some_and(|q| !q.is_empty())
         }
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
         {
@@ -2905,14 +2865,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 return;
             }
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                     let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "requestH264Keyframe",
                         serde_json::json!({}),
                     );
                 }
-            }
         }
     }
 
@@ -2927,14 +2886,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 return;
             }
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                     let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "setH264Bitrate",
                         serde_json::json!({ "bitrateBps": bitrate_bps }),
                     );
                 }
-            }
         }
         #[cfg(not(any(target_os = "android", target_os = "macos")))]
         let _ = bitrate_bps;
@@ -2954,14 +2912,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 return;
             }
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                     let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "setStreamShape",
                         serde_json::json!({ "fps": fps.clamp(15, 60) }),
                     );
                 }
-            }
         }
         #[cfg(not(any(target_os = "android", target_os = "macos")))]
         let _ = fps;
@@ -2980,14 +2937,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 return;
             }
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                     let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "setStreamShape",
                         serde_json::json!({ "maxShortEdge": max_height_px }),
                     );
                 }
-            }
         }
     }
 
@@ -3000,14 +2956,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         #[cfg(target_os = "android")]
         {
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                     let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "setCaptureMode",
                         serde_json::json!({ "h264": prefer_h264 }),
                     );
                 }
-            }
         }
     }
 
@@ -3023,14 +2978,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 return;
             }
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                     let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "setStreamShape",
                         serde_json::json!({ "hevc": prefer_hevc }),
                     );
                 }
-            }
         }
     }
 
@@ -3081,15 +3035,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 if android_jni_bridge::try_perform_nav_jni(code).is_some() {
                     return Ok(format!("performed Android global action {act}"));
                 }
-                if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                    if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
+                    && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                         let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                             "performGlobalNav",
                             serde_json::json!({ "action": act }),
                         );
                         return Ok(format!("performed Android global action {act}"));
                     }
-                }
             }
         }
         Err(format!("unsupported key combo '{combo}'"))
@@ -3111,20 +3064,18 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         if self.is_desktop_host() {
             self.last_desktop_input_ms.store(now_epoch_ms(), Ordering::Relaxed);
-            if let KrpInputPacket::HidKey { usb_hid_usage, pressed, .. } = &packet {
-                if let Ok(mut keys) = self.held_hid_keys.lock() {
+            if let KrpInputPacket::HidKey { usb_hid_usage, pressed, .. } = &packet
+                && let Ok(mut keys) = self.held_hid_keys.lock() {
                     if *pressed {
                         keys.insert(*usb_hid_usage);
                     } else {
                         keys.remove(usb_hid_usage);
                     }
                 }
-            }
-            if let Some(mon) = self.resolve_desktop_monitor(target_id) {
-                if let Ok(mut st) = self.desktop_input_state.lock() {
+            if let Some(mon) = self.resolve_desktop_monitor(target_id)
+                && let Ok(mut st) = self.desktop_input_state.lock() {
                     desktop_host::dispatch_input(&mon, &mut st, &packet)?;
                 }
-            }
             self.input_events_received.fetch_add(1, Ordering::SeqCst);
             return Ok(());
         }
@@ -3160,8 +3111,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 {
                     return;
                 }
-                if let Some(ref app) = app_opt {
-                    if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                if let Some(ref app) = app_opt
+                    && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                         let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                             "dispatchTouch",
                             serde_json::json!({
@@ -3172,21 +3123,19 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                             }),
                         );
                     }
-                }
             };
 
             let send_nav = |act: &str, code: i32| {
                 if android_jni_bridge::try_perform_nav_jni(code).is_some() {
                     return;
                 }
-                if let Some(ref app) = app_opt {
-                    if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                if let Some(ref app) = app_opt
+                    && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                         let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                             "performGlobalNav",
                             serde_json::json!({ "action": act }),
                         );
                     }
-                }
             };
 
             match &packet {
@@ -3229,34 +3178,31 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     NavActionCode::Back => send_nav("back", 0),
                     NavActionCode::LockScreen => send_nav("lock", 3),
                     NavActionCode::VolumeUp => {
-                        if let Some(ref app) = app_opt {
-                            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                        if let Some(ref app) = app_opt
+                            && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                                 let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                                     "adjustVolume",
                                     serde_json::json!({ "direction": 1 }),
                                 );
                             }
-                        }
                     }
                     NavActionCode::VolumeDown => {
-                        if let Some(ref app) = app_opt {
-                            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                        if let Some(ref app) = app_opt
+                            && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                                 let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                                     "adjustVolume",
                                     serde_json::json!({ "direction": -1 }),
                                 );
                             }
-                        }
                     }
                     NavActionCode::WakeScreen => {
-                        if let Some(ref app) = app_opt {
-                            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                        if let Some(ref app) = app_opt
+                            && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                                 let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                                     "wakeScreen",
                                     serde_json::json!({}),
                                 );
                             }
-                        }
                     }
                     NavActionCode::RotateScreen => {}
                 },
@@ -3264,14 +3210,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     if let Ok(mut g) = self.clipboard.write() {
                         *g = text.clone();
                     }
-                    if let Some(ref app) = app_opt {
-                        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                    if let Some(ref app) = app_opt
+                        && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                             let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                                 "setSystemClipboard",
                                 serde_json::json!({ "text": text }),
                             );
                         }
-                    }
                 }
                 KrpInputPacket::HidKey {
                     usb_hid_usage,
@@ -3311,8 +3256,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     }
                 }
                 KrpInputPacket::WheelScroll { dx, dy, .. } => {
-                    let step_y = (dy.clamp(-120.0, 120.0) / 520.0) as f32;
-                    let step_x = (dx.clamp(-120.0, 120.0) / 520.0) as f32;
+                    let step_y = dy.clamp(-120.0, 120.0) / 520.0;
+                    let step_x = dx.clamp(-120.0, 120.0) / 520.0;
                     let end_x = (0.5_f32 + step_x).clamp(0.15, 0.85);
                     let end_y = (0.5_f32 + step_y).clamp(0.15, 0.85);
                     send_touch(7, "down", 0.5, 0.5);

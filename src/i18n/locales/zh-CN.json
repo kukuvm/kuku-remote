@@ -1045,7 +1045,9 @@
     "errVerifyRateLimited": "密码验证错误次数已达上限，请重新建立连接后再试",
     "errVerifyFailed": "系统账户密码或安全码错误，请重试",
     "errPlatformUnsupported": "当前被控设备平台暂不支持交互式远程终端",
-    "errSessionLimit": "被控端并发终端会话数量已达上限（最多 32 个）"
+    "errSessionLimit": "被控端并发终端会话数量已达上限（最多 32 个）",
+    "readyForLinuxHint": "当前 Linux 桌面暂未启用录屏采集，远程终端与文件传输已就绪可用。",
+    "retryConnect": "立即重连"
   },
   "mcpHost": {
     "sectionTitle": "远程终端与 AI MCP 受控授权",

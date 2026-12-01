@@ -17,7 +17,7 @@ use kuku_remote::{
     CloudClient, DEFAULT_REMOTE_MCP_PORT, KrpRemoteClient, MAX_MCP_REQUEST_BYTES,
     MCP_PROTOCOL_VERSION, McpAdapterEngine, McpBackendHost, McpSessionTriad, McpStructuredError,
     build_mcp_tool_definitions, load_self_hosted_relays, load_standby_self_hosted,
-    smart_connect_mesh_node, zeroize_bytes, zeroize_string,
+    smart_connect_mesh_node, zeroize_string,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -103,22 +103,19 @@ fn consume_ephemeral_cred_fd_once() {
     let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
     let _ = (&mut file).take(4096).read_to_end(&mut raw);
     drop(file);
-    if let Ok(val) = serde_json::from_slice::<Value>(&raw) {
-        if let Some(map) = EPHEMERAL_FD_PINS
+    if let Ok(val) = serde_json::from_slice::<Value>(&raw)
+        && let Some(map) = EPHEMERAL_FD_PINS
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
             .lock()
             .ok()
             .as_mut()
-        {
-            if let (Some(h), Some(p)) = (
+            && let (Some(h), Some(p)) = (
                 val.get("host_id").and_then(|v| v.as_str()),
                 val.get("pin").and_then(|v| v.as_str()),
             ) {
                 map.insert(h.trim().to_owned(), p.trim().to_owned());
             }
-        }
-    }
-    zeroize_bytes(&mut raw);
+    kuku_remote::zeroize_bytes(&mut raw);
 }
 
 #[cfg(not(unix))]
@@ -193,6 +190,34 @@ impl McpBackendHost for TauriMcpBackendHost {
                         "source": "saved_bookmark",
                         "has_saved_credential": bm.security_pin.is_some(),
                         "has_pinned_host_key": bm.host_identity_pubkey_hex.is_some(),
+                    }));
+                }
+            }
+        }
+
+        // Also surface cached Cloud Mesh / Private Cloud peers (including headless Linux agents)
+        let mesh_cache_path = st.data_dir.join("mesh_peers_cache.json");
+        if let Ok(raw) = std::fs::read_to_string(&mesh_cache_path)
+            && let Ok(peers) = serde_json::from_str::<Vec<Value>>(&raw)
+        {
+            for peer in peers {
+                let Some(hid) = peer
+                    .get("device_id")
+                    .or_else(|| peer.get("host_id"))
+                    .and_then(|v| v.as_str())
+                else {
+                    continue;
+                };
+                if seen.insert(hid.to_owned()) {
+                    out.push(json!({
+                        "host_id": hid,
+                        "host_name": peer.get("display_name").or_else(|| peer.get("host_name")).and_then(|v| v.as_str()).unwrap_or(hid),
+                        "platform": peer.get("os_platform").or_else(|| peer.get("platform")).and_then(|v| v.as_str()).unwrap_or("unknown"),
+                        "online": peer.get("online").and_then(|v| v.as_bool()).unwrap_or(false),
+                        "connected": false,
+                        "source": "cloud_mesh_cache",
+                        "lan_addrs": peer.get("lan_addrs").cloned().unwrap_or_else(|| json!([])),
+                        "requires_pin": peer.get("requires_pin").and_then(|v| v.as_bool()).unwrap_or(false),
                     }));
                 }
             }
@@ -311,8 +336,8 @@ impl McpBackendHost for TauriMcpBackendHost {
                     zeroize_string(p);
                 }
                 let cli = cli_res.map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
-                if let Some(ref pinned_pk) = bm.host_identity_pubkey_hex {
-                    if let Err(err) = cli.verify_pinned_host_identity(pinned_pk) {
+                if let Some(ref pinned_pk) = bm.host_identity_pubkey_hex
+                    && let Err(err) = cli.verify_pinned_host_identity(pinned_pk) {
                         cli.disconnect();
                         return Err(McpStructuredError::new(
                             "HOST_IDENTITY_MISMATCH",
@@ -321,7 +346,6 @@ impl McpBackendHost for TauriMcpBackendHost {
                             false,
                         ));
                     }
-                }
                 if let Ok(mut map) = st.clients.lock() {
                     map.insert(cli.host_id.clone(), Arc::clone(&cli));
                 }
@@ -331,8 +355,8 @@ impl McpBackendHost for TauriMcpBackendHost {
             // 2. Check Cloud Mesh devices bound to the signed-in account
             if let (Some(url), Some(tok)) = (cloud_url_opt, token_opt.clone()) {
                 let cloud_cli = CloudClient::new(&url);
-                if let Ok(nodes) = cloud_cli.list_nodes(&tok).await {
-                    if let Some(node) = nodes.into_iter().find(|n| n.device_id == target_ref) {
+                if let Ok(nodes) = cloud_cli.list_nodes(&tok).await
+                    && let Some(node) = nodes.into_iter().find(|n| n.device_id == target_ref) {
                         if node.requires_pin {
                             return Err(McpStructuredError::new(
                                 "CREDENTIAL_REQUIRED",
@@ -371,7 +395,6 @@ impl McpBackendHost for TauriMcpBackendHost {
                         }
                         return Ok(cli);
                     }
-                }
             }
 
             Err(McpStructuredError::new(
@@ -387,11 +410,10 @@ impl McpBackendHost for TauriMcpBackendHost {
 
     fn disconnect_device(&self, host_id: &str) -> Result<(), String> {
         let st = self.ctx.app_state();
-        if let Ok(mut map) = st.clients.lock() {
-            if let Some(prev) = map.remove(host_id) {
+        if let Ok(mut map) = st.clients.lock()
+            && let Some(prev) = map.remove(host_id) {
                 prev.disconnect();
             }
-        }
         Ok(())
     }
 }
@@ -407,12 +429,11 @@ pub fn spawn_mcp_http_server(engine: Arc<McpAdapterEngine>, data_dir: &Path, pre
     let token = Arc::new(resolve_or_create_mcp_token(data_dir));
     let mut std_listener_opt = None;
     for candidate in [preferred_port, preferred_port.saturating_add(1), 0] {
-        if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", candidate)) {
-            if l.set_nonblocking(true).is_ok() {
+        if let Ok(l) = std::net::TcpListener::bind(("127.0.0.1", candidate))
+            && l.set_nonblocking(true).is_ok() {
                 std_listener_opt = Some(l);
                 break;
             }
-        }
     }
     let Some(std_listener) = std_listener_opt else {
         return 0;
@@ -420,6 +441,13 @@ pub fn spawn_mcp_http_server(engine: Arc<McpAdapterEngine>, data_dir: &Path, pre
     let bound_port = std_listener.local_addr().map(|a| a.port()).unwrap_or(0);
     if bound_port == 0 {
         return 0;
+    }
+    let port_file = data_dir.join(".mcp_port");
+    let _ = std::fs::write(&port_file, bound_port.to_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&port_file, std::fs::Permissions::from_mode(0o600));
     }
 
     tauri::async_runtime::spawn(async move {
@@ -484,11 +512,10 @@ async fn handle_mcp_http_conn(
                 host_hdr = Some(vn.to_owned());
             } else if kn.eq_ignore_ascii_case("origin") {
                 origin_hdr = Some(vn.to_owned());
-            } else if kn.eq_ignore_ascii_case("authorization") {
-                if let Some(rest) = vn.strip_prefix("Bearer ").or_else(|| vn.strip_prefix("bearer ")) {
+            } else if kn.eq_ignore_ascii_case("authorization")
+                && let Some(rest) = vn.strip_prefix("Bearer ").or_else(|| vn.strip_prefix("bearer ")) {
                     bearer_tok = Some(rest.trim().to_owned());
                 }
-            }
         }
     }
 
@@ -507,6 +534,14 @@ async fn handle_mcp_http_conn(
         .await;
     }
 
+    if method == "OPTIONS" && path.starts_with("/mcp") {
+        return w
+            .write_all(
+                b"HTTP/1.1 204 No Content\r\nAllow: POST, OPTIONS\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+    }
+
     let authed = bearer_tok
         .as_deref()
         .is_some_and(|given| ct_eq_ascii(given, &expected_token));
@@ -514,8 +549,22 @@ async fn handle_mcp_http_conn(
         return write_http_json(&mut w, "401 Unauthorized", &json!({ "error": "UNAUTHORIZED" })).await;
     }
 
-    if method != "POST" || !path.starts_with("/mcp") {
+    if !path.starts_with("/mcp") {
         return write_http_json(&mut w, "404 Not Found", &json!({ "error": "NOT_FOUND" })).await;
+    }
+
+    // Per MCP 2025-03-26 Streamable HTTP spec, GET/DELETE on /mcp when standalone SSE is not
+    // offered MUST return 405 Method Not Allowed (not 404).
+    if method != "POST" {
+        let body = serde_json::to_vec(&json!({ "error": "METHOD_NOT_ALLOWED" }))
+            .unwrap_or_else(|_| b"{}".to_vec());
+        let hdr = format!(
+            "HTTP/1.1 405 Method Not Allowed\r\nAllow: POST, OPTIONS\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        w.write_all(hdr.as_bytes()).await?;
+        w.write_all(&body).await?;
+        return w.flush().await;
     }
 
     if content_len > MAX_MCP_REQUEST_BYTES {
@@ -567,12 +616,32 @@ pub fn run_mcp_stdio_bridge(data_dir: &Path) {
     let data_dir_buf = data_dir.to_path_buf();
 
     rt.block_on(async move {
+        let bound_port = std::fs::read_to_string(data_dir_buf.join(".mcp_port"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u16>().ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(DEFAULT_REMOTE_MCP_PORT);
         let http_client = reqwest::Client::builder()
             .no_proxy()
+            .connect_timeout(Duration::from_millis(200))
             .timeout(Duration::from_secs(310))
             .build()
             .ok();
-        let gui_url = format!("http://127.0.0.1:{DEFAULT_REMOTE_MCP_PORT}/mcp");
+        let gui_url = format!("http://127.0.0.1:{bound_port}/mcp");
+        let health_url = format!("http://127.0.0.1:{bound_port}/healthz");
+        // Probe live GUI once at startup so offline sessions lock cleanly to standalone
+        // `fallback_engine` (avoiding 1–2s Windows loopback WSAECONNREFUSED stalls and
+        // preventing mid-session split-brain state loss if GUI opens later).
+        let use_gui_proxy = if let Some(ref hc) = http_client {
+            hc.get(&health_url)
+                .header("Host", format!("127.0.0.1:{bound_port}"))
+                .timeout(Duration::from_millis(180))
+                .send()
+                .await
+                .is_ok_and(|r| r.status().is_success())
+        } else {
+            false
+        };
         let mut fallback_engine: Option<Arc<McpAdapterEngine>> = None;
 
         let stdin = std::io::stdin();
@@ -604,17 +673,19 @@ pub fn run_mcp_stdio_bridge(data_dir: &Path) {
             }
 
             // Fail-closed check: any malformed JSON line terminates immediately (`docs/11` §4.3)!
-            if serde_json::from_str::<Value>(trimmed).is_err() {
+            let Ok(parsed_val) = serde_json::from_str::<Value>(trimmed) else {
                 eprintln!("kuku-remote --mcp: fatal JSON parse error on stdin; failing closed (SESSION_LOST)");
                 std::process::exit(1);
-            }
+            };
+            let req_id_for_err = parsed_val.get("id").cloned().unwrap_or(Value::Null);
 
-            // Prefer proxying to live GUI so `kuku_open_panel` and live GUI sessions share state
+            // Prefer proxying to live GUI when GUI was active at session start
             let mut proxied_ok = false;
-            if let Some(ref hc) = http_client {
-                if let Ok(resp) = hc
+            if use_gui_proxy
+                && let Some(ref hc) = http_client
+                && let Ok(resp) = hc
                     .post(&gui_url)
-                    .header("Host", format!("127.0.0.1:{DEFAULT_REMOTE_MCP_PORT}"))
+                    .header("Host", format!("127.0.0.1:{bound_port}"))
                     .bearer_auth(&token)
                     .header("Content-Type", "application/json")
                     .body(trimmed.as_bytes().to_vec())
@@ -623,8 +694,8 @@ pub fn run_mcp_stdio_bridge(data_dir: &Path) {
                 {
                     if resp.status().as_u16() == 202 {
                         proxied_ok = true;
-                    } else if resp.status().is_success() {
-                        if let Ok(txt) = resp.text().await {
+                    } else if resp.status().is_success()
+                        && let Ok(txt) = resp.text().await {
                             let clean = txt.trim();
                             if !clean.is_empty() {
                                 let _ = writeln!(stdout, "{clean}");
@@ -632,15 +703,15 @@ pub fn run_mcp_stdio_bridge(data_dir: &Path) {
                             }
                             proxied_ok = true;
                         }
-                    }
                 }
-            }
             if proxied_ok {
                 continue;
             }
 
             let eng = fallback_engine.get_or_insert_with(|| {
-                let st = Arc::new(RemoteAppState::with_data_dir(data_dir_buf.clone()));
+                let st = Arc::new(RemoteAppState::with_data_dir_headless_mcp(
+                    data_dir_buf.clone(),
+                ));
                 McpAdapterEngine::new(Arc::new(TauriMcpBackendHost {
                     ctx: McpRuntimeContext::Headless(st),
                 }))
@@ -658,9 +729,19 @@ pub fn run_mcp_stdio_bridge(data_dir: &Path) {
                     std::process::exit(1);
                 }
                 Err(err) => {
-                    let out = serde_json::to_string(&err.to_mcp_tool_result()).unwrap_or_default();
-                    let _ = writeln!(stdout, "{out}");
-                    let _ = stdout.flush();
+                    let rpc_err = json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id_for_err,
+                        "error": {
+                            "code": -32600,
+                            "message": format!("{}: {}", err.code, err.message),
+                            "data": err,
+                        }
+                    });
+                    if let Ok(out) = serde_json::to_string(&rpc_err) {
+                        let _ = writeln!(stdout, "{out}");
+                        let _ = stdout.flush();
+                    }
                 }
             }
         }
@@ -719,11 +800,10 @@ pub fn get_mcp_gateway_status(state: State<'_, RemoteAppState>) -> RemoteMcpGate
 
 #[tauri::command]
 pub fn get_mcp_control_states(state: State<'_, RemoteAppState>) -> Vec<Value> {
-    if let Ok(guard) = state.mcp_engine.lock() {
-        if let Some(ref eng) = *guard {
+    if let Ok(guard) = state.mcp_engine.lock()
+        && let Some(ref eng) = *guard {
             return eng.ui_list_control_states();
         }
-    }
     Vec::new()
 }
 
@@ -732,11 +812,10 @@ pub fn set_mcp_allow_operate(
     allow: bool,
     state: State<'_, RemoteAppState>,
 ) -> RemoteMcpGatewayStatus {
-    if let Ok(guard) = state.mcp_engine.lock() {
-        if let Some(ref eng) = *guard {
+    if let Ok(guard) = state.mcp_engine.lock()
+        && let Some(ref eng) = *guard {
             eng.ui_set_allow_agent_operate(allow);
         }
-    }
     get_mcp_gateway_status(state)
 }
 
@@ -746,11 +825,10 @@ pub fn set_mcp_human_pause(
     paused: bool,
     state: State<'_, RemoteAppState>,
 ) -> McpSessionTriad {
-    if let Ok(guard) = state.mcp_engine.lock() {
-        if let Some(ref eng) = *guard {
+    if let Ok(guard) = state.mcp_engine.lock()
+        && let Some(ref eng) = *guard {
             return eng.ui_set_human_pause(host_id.trim(), paused);
         }
-    }
     McpSessionTriad {
         paused,
         ..Default::default()

@@ -109,6 +109,7 @@ pub struct ExecCommandOutcome {
 struct ViewerAttachment {
     #[allow(dead_code)]
     viewer_session_id: String,
+    #[cfg_attr(any(target_os = "android", target_os = "ios", target_env = "ohos"), allow(dead_code))]
     term_num: u16,
     consumed_offset: u64,
     window_bytes: u32,
@@ -139,7 +140,7 @@ struct PtyInnerState {
     closed_by_user: bool,
     cached_fg_cmd: String,
     cached_cwd: String,
-    viewers: HashMap<String, ViewerAttachment>,
+    viewers: HashMap<(String, u16), ViewerAttachment>,
 }
 
 impl PtyInnerState {
@@ -275,7 +276,7 @@ pub fn resolve_default_mux_dir(data_dir_hint: Option<&Path>) -> PathBuf {
             return home.join(".kukuvm").join("kuku-mux");
         }
         let uid = unsafe { libc::geteuid() };
-        return std::env::temp_dir().join(format!("kuku-mux-{uid}"));
+        std::env::temp_dir().join(format!("kuku-mux-{uid}"))
     }
     #[cfg(not(unix))]
     {
@@ -314,6 +315,8 @@ pub struct PtySessionManager {
     mux_dir: PathBuf,
     sessions: Arc<Mutex<HashMap<String, ManagedPtyEntry>>>,
     global_listeners: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<PtyOutboundEvent>>>>,
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
+    last_orphan_scan_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Default for PtySessionManager {
@@ -353,6 +356,8 @@ impl PtySessionManager {
             mux_dir,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             global_listeners: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
+            last_orphan_scan_ms: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -411,7 +416,9 @@ impl PtySessionManager {
             for (tid, entry) in map.iter() {
                 let mut should_close = false;
                 if let Ok(mut st) = entry.gate.state.lock() {
-                    if st.viewers.remove(viewer_session_id).is_some() {
+                    let before = st.viewers.len();
+                    st.viewers.retain(|(vid, _), _| vid != viewer_session_id);
+                    if st.viewers.len() < before {
                         entry.gate.cv.notify_all();
                         if !st.persistent && st.viewers.is_empty() {
                             should_close = true;
@@ -434,6 +441,15 @@ impl PtySessionManager {
     fn adopt_orphan_mux_sessions(&self) {
         #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
         {
+            let now = crate::cloud::now_epoch_ms();
+            let prev = self
+                .last_orphan_scan_ms
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if prev > 0 && now.saturating_sub(prev) < 5_000 {
+                return;
+            }
+            self.last_orphan_scan_ms
+                .store(now, std::sync::atomic::Ordering::Relaxed);
             let orphans = platform_pty::discover_live_mux_sessions(&self.mux_dir);
             if orphans.is_empty() {
                 return;
@@ -482,8 +498,8 @@ impl PtySessionManager {
                     cv: Condvar::new(),
                 });
                 let mut inserted = false;
-                if let Ok(mut map) = self.sessions.lock() {
-                    if !map.contains_key(&item.term_id) {
+                if let Ok(mut map) = self.sessions.lock()
+                    && !map.contains_key(&item.term_id) {
                         map.insert(
                             item.term_id.clone(),
                             ManagedPtyEntry {
@@ -493,7 +509,6 @@ impl PtySessionManager {
                         );
                         inserted = true;
                     }
-                }
                 if inserted {
                     spawn_pty_reader_loop(
                         item.term_id,
@@ -572,7 +587,7 @@ impl PtySessionManager {
 
         let mut viewers = HashMap::new();
         viewers.insert(
-            viewer_session_id.to_owned(),
+            (viewer_session_id.to_owned(), term_num),
             ViewerAttachment {
                 viewer_session_id: viewer_session_id.to_owned(),
                 term_num,
@@ -640,6 +655,7 @@ impl PtySessionManager {
     }
 
     /// Re-attaches `(viewer_session_id, term_num)` to an existing persistent session (`delta` or `vt_snapshot`).
+    #[allow(clippy::too_many_arguments)]
     pub fn attach_terminal(
         &self,
         viewer_session_id: &str,
@@ -662,6 +678,7 @@ impl PtySessionManager {
             (Arc::clone(&entry.gate), entry.ctl.clone())
         };
 
+        let preserve_size = cols == 0 || rows == 0;
         let new_c = cols.clamp(20, 400);
         let new_r = rows.clamp(6, 200);
         let mut need_pty_resize = false;
@@ -674,7 +691,7 @@ impl PtySessionManager {
             st.bell_pending = false;
             let cur_off = st.current_offset;
             let (old_c, old_r) = st.vt.dimensions();
-            if !st.exited && (old_c != new_c || old_r != new_r) {
+            if !preserve_size && !st.exited && (old_c != new_c || old_r != new_r) {
                 st.vt.resize(new_c, new_r);
                 need_pty_resize = true;
             }
@@ -689,7 +706,7 @@ impl PtySessionManager {
             };
 
             st.viewers.insert(
-                viewer_session_id.to_owned(),
+                (viewer_session_id.to_owned(), term_num),
                 ViewerAttachment {
                     viewer_session_id: viewer_session_id.to_owned(),
                     term_num,
@@ -708,25 +725,22 @@ impl PtySessionManager {
             }
         };
 
-        if need_pty_resize {
-            if let Some(ctl) = ctl_opt {
+        if need_pty_resize
+            && let Some(ctl) = ctl_opt {
                 let _ = ctl.resize(new_c, new_r, 0, 0);
             }
-        }
         self.broadcast_metadata();
         Ok(hydrated)
     }
 
     /// Detaches `viewer_session_id` from `term_id` without interrupting the running process.
     pub fn detach_terminal(&self, viewer_session_id: &str, term_id: &str) -> Result<(), String> {
-        if let Ok(map) = self.sessions.lock() {
-            if let Some(entry) = map.get(term_id) {
-                if let Ok(mut st) = entry.gate.state.lock() {
-                    st.viewers.remove(viewer_session_id);
+        if let Ok(map) = self.sessions.lock()
+            && let Some(entry) = map.get(term_id)
+                && let Ok(mut st) = entry.gate.state.lock() {
+                    st.viewers.retain(|(vid, _), _| vid != viewer_session_id);
                     entry.gate.cv.notify_all();
                 }
-            }
-        }
         self.broadcast_metadata();
         Ok(())
     }
@@ -886,19 +900,16 @@ impl PtySessionManager {
         let new_r = rows.clamp(4, 240);
         let mut target_ctl = None;
         if let Ok(map) = self.sessions.lock() {
+            let key = (viewer_session_id.to_owned(), term_num);
             for entry in map.values() {
-                if let Ok(mut st) = entry.gate.state.lock() {
-                    if st
-                        .viewers
-                        .get(viewer_session_id)
-                        .is_some_and(|v| v.term_num == term_num)
-                    {
-                        if !st.exited {
-                            st.vt.resize(new_c, new_r);
-                            target_ctl = entry.ctl.clone();
-                        }
-                        break;
+                if let Ok(mut st) = entry.gate.state.lock()
+                    && st.viewers.contains_key(&key)
+                {
+                    if !st.exited {
+                        st.vt.resize(new_c, new_r);
+                        target_ctl = entry.ctl.clone();
                     }
+                    break;
                 }
             }
         }
@@ -917,19 +928,18 @@ impl PtySessionManager {
         window_bytes: u32,
     ) {
         if let Ok(map) = self.sessions.lock() {
+            let key = (viewer_session_id.to_owned(), term_num);
             for entry in map.values() {
-                if let Ok(mut st) = entry.gate.state.lock() {
-                    if let Some(v) = st.viewers.get_mut(viewer_session_id) {
-                        if v.term_num == term_num {
-                            v.consumed_offset = v.consumed_offset.max(consumed_offset);
-                            if window_bytes >= 16 * 1024 {
-                                v.window_bytes = window_bytes;
-                            }
-                            v.last_ack_at = Instant::now();
-                            entry.gate.cv.notify_all();
-                            break;
-                        }
+                if let Ok(mut st) = entry.gate.state.lock()
+                    && let Some(v) = st.viewers.get_mut(&key)
+                {
+                    v.consumed_offset = v.consumed_offset.max(consumed_offset);
+                    if window_bytes >= 16 * 1024 {
+                        v.window_bytes = window_bytes;
                     }
+                    v.last_ack_at = Instant::now();
+                    entry.gate.cv.notify_all();
+                    break;
                 }
             }
         }
@@ -973,21 +983,18 @@ impl PtySessionManager {
             .sessions
             .lock()
             .map_err(|_| "pty lock poisoned".to_owned())?;
+        let key = (viewer_session_id.to_owned(), term_num);
         for entry in map.values() {
-            if let Ok(mut st) = entry.gate.state.lock() {
-                if st
-                    .viewers
-                    .get(viewer_session_id)
-                    .is_some_and(|v| v.term_num == term_num)
-                {
-                    if clear_bell {
-                        st.bell_pending = false;
-                    }
-                    return entry
-                        .ctl
-                        .clone()
-                        .ok_or_else(|| "terminal session has exited".to_owned());
+            if let Ok(mut st) = entry.gate.state.lock()
+                && st.viewers.contains_key(&key)
+            {
+                if clear_bell {
+                    st.bell_pending = false;
                 }
+                return entry
+                    .ctl
+                    .clone()
+                    .ok_or_else(|| "terminal session has exited".to_owned());
             }
         }
         Err(format!("no attached terminal for term_num {term_num}"))
@@ -1088,7 +1095,7 @@ pub async fn exec_login_shell_command(
     #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
     {
         let _ = (command, shell_hint, cwd, extra_env, timeout_ms, max_output_bytes);
-        return Err("PLATFORM_CAP_UNSUPPORTED: host shell execution unavailable on mobile OS".into());
+        Err("PLATFORM_CAP_UNSUPPORTED: host shell execution unavailable on mobile OS".into())
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
@@ -1192,6 +1199,14 @@ pub async fn exec_login_shell_command(
                         let _ = libc::kill(-(pid as i32), libc::SIGKILL);
                     }
                 }
+                #[cfg(target_os = "windows")]
+                if let Some(pid) = child_pid {
+                    let _ = std::process::Command::new("taskkill")
+                        .args(["/T", "/F", "/PID", &pid.to_string()])
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                }
                 let _ = child.kill().await;
                 (None, true)
             }
@@ -1283,15 +1298,15 @@ fn detect_os_pretty_name() -> String {
                 }
             }
         }
-        return "Linux".to_owned();
+        "Linux".to_owned()
     }
     #[cfg(target_os = "macos")]
     {
-        return "macOS".to_owned();
+        "macOS".to_owned()
     }
     #[cfg(target_os = "windows")]
     {
-        return "Windows".to_owned();
+        "Windows".to_owned()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -1334,7 +1349,7 @@ fn sample_os_mem_and_load(cpu_cores: u32) -> (u64, f32, u64, u64) {
         }
         let total = mem_total_kb * 1024;
         let used = total.saturating_sub(mem_avail_kb * 1024);
-        return (uptime, cpu_pct, total, used);
+        (uptime, cpu_pct, total, used)
     }
     #[cfg(target_os = "macos")]
     {
@@ -1378,9 +1393,47 @@ fn sample_os_mem_and_load(cpu_cores: u32) -> (u64, f32, u64, u64) {
                 0
             }
         };
-        return (uptime, cpu_pct, memsize, memsize / 2);
+        (uptime, cpu_pct, memsize, memsize / 2)
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(target_os = "windows")]
+    {
+        let _ = cpu_cores;
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+            fn GetTickCount64() -> u64;
+        }
+        let uptime = unsafe { GetTickCount64() / 1000 };
+        let mut st = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 {
+            (uptime, 0.0, st.ull_total_phys, st.ull_avail_phys)
+        } else {
+            (uptime, 0.0, 0, 0)
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
         let _ = cpu_cores;
         (0, 0.0, 0, 0)
@@ -1392,16 +1445,44 @@ fn sample_root_disk_space() -> (u64, u64) {
     {
         unsafe {
             let mut st: libc::statvfs = std::mem::zeroed();
-            if libc::statvfs(b"/\0".as_ptr() as *const libc::c_char, &mut st) == 0 {
+            if libc::statvfs(c"/".as_ptr(), &mut st) == 0 {
+                #[allow(clippy::unnecessary_cast)]
                 let frsize = if st.f_frsize > 0 {
                     st.f_frsize as u64
                 } else {
                     st.f_bsize as u64
                 };
+                #[allow(clippy::unnecessary_cast)]
                 let total = (st.f_blocks as u64).saturating_mul(frsize);
+                #[allow(clippy::unnecessary_cast)]
                 let free = (st.f_bavail as u64).saturating_mul(frsize);
                 return (total, free);
             }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
+        let root_w: Vec<u16> = format!("{drive}\\")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut free_total = 0u64;
+        if unsafe { GetDiskFreeSpaceExW(root_w.as_ptr(), &mut avail, &mut total, &mut free_total) }
+            != 0
+        {
+            return (total, avail);
         }
     }
     (0, 0)
@@ -1603,8 +1684,8 @@ mod platform_pty {
                 candidates.push(PathBuf::from(t));
             }
         }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(exe_dir) = exe.parent() {
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent() {
                 candidates.push(exe_dir.join("kuku-mux").join("kuku-mux"));
                 candidates.push(exe_dir.join("kuku-mux"));
                 if let Some(contents_dir) = exe_dir.parent() {
@@ -1612,7 +1693,6 @@ mod platform_pty {
                     candidates.push(contents_dir.join("Resources").join("kuku-mux").join("kuku-mux"));
                 }
             }
-        }
         for sys in [
             "/usr/local/bin/kuku-mux",
             "/opt/homebrew/bin/tmux",
@@ -1667,13 +1747,12 @@ mod platform_pty {
     }
 
     fn has_tmux_256color_terminfo(bundled_terminfo: Option<&Path>) -> bool {
-        if let Some(dir) = bundled_terminfo {
-            if dir.join("74").join("tmux-256color").is_file()
-                || dir.join("t").join("tmux-256color").is_file()
+        if let Some(dir) = bundled_terminfo
+            && (dir.join("74").join("tmux-256color").is_file()
+                || dir.join("t").join("tmux-256color").is_file())
             {
                 return true;
             }
-        }
         for p in [
             "/usr/share/terminfo/74/tmux-256color",
             "/usr/share/terminfo/t/tmux-256color",
@@ -1997,6 +2076,7 @@ mod platform_pty {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_attach_client_on_pty(
         mux_bin: &Path,
         bundled_terminfo: Option<&Path>,
@@ -2531,22 +2611,18 @@ mod platform_pty {
     pub fn probe_foreground_cmd(pid: u32, fallback: &str) -> String {
         #[cfg(target_os = "linux")]
         {
-            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-                if let Some((_, after_comm)) = stat.rsplit_once(')') {
-                    let fields: Vec<&str> = after_comm.split_whitespace().collect();
-                    if let Some(tpgid_str) = fields.get(5) {
-                        if let Ok(tpgid) = tpgid_str.parse::<u32>() {
-                            if tpgid > 0 {
-                                if let Ok(comm) =
-                                    std::fs::read_to_string(format!("/proc/{tpgid}/comm"))
-                                {
-                                    let t = comm.trim();
-                                    if !t.is_empty() {
-                                        return t.to_owned();
-                                    }
-                                }
-                            }
-                        }
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some((_, after_comm)) = stat.rsplit_once(')')
+            {
+                let fields: Vec<&str> = after_comm.split_whitespace().collect();
+                if let Some(tpgid_str) = fields.get(5)
+                    && let Ok(tpgid) = tpgid_str.parse::<u32>()
+                    && tpgid > 0
+                    && let Ok(comm) = std::fs::read_to_string(format!("/proc/{tpgid}/comm"))
+                {
+                    let t = comm.trim();
+                    if !t.is_empty() {
+                        return t.to_owned();
                     }
                 }
             }
@@ -2580,13 +2656,13 @@ mod platform_pty {
             if user.is_empty() {
                 return false;
             }
-            return std::process::Command::new("/usr/bin/dscl")
+            std::process::Command::new("/usr/bin/dscl")
                 .args([".", "-authonly", user, password])
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
-                .is_ok_and(|s| s.success());
+                .is_ok_and(|s| s.success())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2633,7 +2709,7 @@ mod platform_pty {
                     String::from_utf8_lossy(&out.stderr).trim()
                 ));
             }
-            return Ok("Terminal.app".to_owned());
+            Ok("Terminal.app".to_owned())
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -2672,11 +2748,14 @@ mod platform_pty {
     use std::os::windows::io::FromRawHandle;
     use std::ptr;
 
+    #[allow(clippy::upper_case_acronyms)]
     type HPCON = *mut c_void;
+    #[allow(clippy::upper_case_acronyms)]
     type HANDLE = *mut c_void;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(clippy::upper_case_acronyms)]
     struct COORD {
         x: i16,
         y: i16,
@@ -2690,6 +2769,7 @@ mod platform_pty {
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct STARTUPINFOW {
         cb: u32,
         lp_reserved: *mut u16,
@@ -2712,6 +2792,7 @@ mod platform_pty {
     }
 
     #[repr(C)]
+    #[allow(clippy::upper_case_acronyms)]
     struct STARTUPINFOEXW {
         startup_info: STARTUPINFOW,
         lp_attribute_list: *mut c_void,
@@ -2894,20 +2975,20 @@ mod platform_pty {
         }
 
         fn terminate(&self, _force_kill: bool) {
-            if let Ok(mut hpc) = self.hpc.lock() {
-                if *hpc != 0 {
-                    unsafe { ClosePseudoConsole(*hpc as HPCON) };
-                    *hpc = 0;
-                }
+            if let Ok(mut hpc) = self.hpc.lock()
+                && *hpc != 0
+            {
+                unsafe { ClosePseudoConsole(*hpc as HPCON) };
+                *hpc = 0;
             }
-            if let Ok(mut job) = self.h_job.lock() {
-                if *job != 0 {
-                    unsafe {
-                        let _ = TerminateJobObject(*job as HANDLE, 1);
-                        let _ = CloseHandle(*job as HANDLE);
-                    }
-                    *job = 0;
+            if let Ok(mut job) = self.h_job.lock()
+                && *job != 0
+            {
+                unsafe {
+                    let _ = TerminateJobObject(*job as HANDLE, 1);
+                    let _ = CloseHandle(*job as HANDLE);
                 }
+                *job = 0;
             }
         }
     }
@@ -2922,15 +3003,152 @@ mod platform_pty {
         }
     }
 
+    fn win_exe_exists(exe_name: &str) -> bool {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                if dir.join(exe_name).is_file() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn list_available_shells() -> (Vec<String>, String) {
-        (
-            vec![
-                "powershell".to_owned(),
-                "cmd".to_owned(),
-                "wsl".to_owned(),
-            ],
-            "powershell".to_owned(),
-        )
+        let mut shells = Vec::new();
+        if win_exe_exists("pwsh.exe") {
+            shells.push("pwsh".to_owned());
+        }
+        shells.push("powershell".to_owned());
+        shells.push("cmd".to_owned());
+        if win_exe_exists("wsl.exe") {
+            shells.push("wsl".to_owned());
+        }
+        let default_shell = if shells.first().is_some_and(|s| s == "pwsh") {
+            "pwsh".to_owned()
+        } else {
+            "powershell".to_owned()
+        };
+        (shells, default_shell)
+    }
+
+    fn read_win_registry_env_path() -> Option<String> {
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn RegOpenKeyExW(
+                h_key: isize,
+                lp_sub_key: *const u16,
+                ul_options: u32,
+                sam_desired: u32,
+                phk_result: *mut isize,
+            ) -> i32;
+            fn RegQueryValueExW(
+                h_key: isize,
+                lp_value_name: *const u16,
+                lp_reserved: *mut u32,
+                lp_type: *mut u32,
+                lp_data: *mut u8,
+                lpcb_data: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(h_key: isize) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn ExpandEnvironmentStringsW(lp_src: *const u16, lp_dst: *mut u16, n_size: u32) -> u32;
+        }
+        const HKEY_CURRENT_USER: isize = -2147483647isize;
+        const HKEY_LOCAL_MACHINE: isize = -2147483646isize;
+        const KEY_READ: u32 = 0x20019;
+
+        let read_one = |root: isize, sub: &str| -> Option<String> {
+            let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
+            let val_w: Vec<u16> = "Path".encode_utf16().chain(std::iter::once(0)).collect();
+            let mut hkey: isize = 0;
+            if unsafe { RegOpenKeyExW(root, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+                return None;
+            }
+            let mut ty: u32 = 0;
+            let mut bytes_len: u32 = 0;
+            let rc = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    ptr::null_mut(),
+                    &mut ty,
+                    ptr::null_mut(),
+                    &mut bytes_len,
+                )
+            };
+            if rc != 0 || bytes_len == 0 || bytes_len > 128 * 1024 {
+                unsafe {
+                    let _ = RegCloseKey(hkey);
+                }
+                return None;
+            }
+            let mut buf = vec![0u8; bytes_len as usize];
+            let rc2 = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    val_w.as_ptr(),
+                    ptr::null_mut(),
+                    &mut ty,
+                    buf.as_mut_ptr(),
+                    &mut bytes_len,
+                )
+            };
+            unsafe {
+                let _ = RegCloseKey(hkey);
+            }
+            if rc2 != 0 {
+                return None;
+            }
+            let mut wide: Vec<u16> = buf
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            while wide.last() == Some(&0) {
+                wide.pop();
+            }
+            wide.push(0);
+            let mut expanded = vec![0u16; (wide.len() * 2).clamp(1024, 32_768)];
+            let n = unsafe {
+                ExpandEnvironmentStringsW(wide.as_ptr(), expanded.as_mut_ptr(), expanded.len() as u32)
+            };
+            let s = if n > 1 && (n as usize) <= expanded.len() {
+                String::from_utf16_lossy(&expanded[..(n as usize - 1)])
+            } else {
+                String::from_utf16_lossy(&wide[..wide.len().saturating_sub(1)])
+            };
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_owned())
+            }
+        };
+
+        let mut parts: Vec<String> = Vec::new();
+        for p in [
+            read_one(
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            ),
+            read_one(HKEY_CURRENT_USER, "Environment"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for seg in p.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                if !parts.iter().any(|existing| existing.eq_ignore_ascii_case(seg)) {
+                    parts.push(seg.to_owned());
+                }
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join(";"))
+        }
     }
 
     fn build_win32_unicode_env_block(extra_env: &HashMap<String, String>) -> Vec<u16> {
@@ -2940,6 +3158,22 @@ mod platform_pty {
             if !k.is_empty() && !k.contains('\0') && !v.contains('\0') {
                 merged.insert(k.to_ascii_uppercase(), (k, v));
             }
+        }
+        if let Some(reg_path) = read_win_registry_env_path() {
+            let mut combined: Vec<String> = reg_path
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if let Some((_, cur_path)) = merged.get("PATH") {
+                for seg in cur_path.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !combined.iter().any(|e| e.eq_ignore_ascii_case(seg)) {
+                        combined.push(seg.to_owned());
+                    }
+                }
+            }
+            merged.insert("PATH".to_owned(), ("Path".to_owned(), combined.join(";")));
         }
         merged.remove("TMUX");
         merged.remove("TMUX_PANE");
@@ -3166,11 +3400,34 @@ mod platform_pty {
             let mut c = tokio::process::Command::new("cmd.exe");
             c.args(["/C", command]);
             c
+        } else if hint == "pwsh" || hint == "pwsh.exe" {
+            let mut c = tokio::process::Command::new("pwsh.exe");
+            c.args(["-NoLogo", "-NonInteractive", "-Command", command]);
+            c
+        } else if hint == "wsl" || hint == "wsl.exe" {
+            let mut c = tokio::process::Command::new("wsl.exe");
+            c.args(["--", "sh", "-lc", command]);
+            c
         } else {
             let mut c = tokio::process::Command::new("powershell.exe");
-            c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+            c.args(["-NoLogo", "-NonInteractive", "-Command", command]);
             c
         };
+        if let Some(reg_path) = read_win_registry_env_path() {
+            let cur = std::env::var("PATH").unwrap_or_default();
+            let mut merged_parts: Vec<String> = reg_path
+                .split(';')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            for seg in cur.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                if !merged_parts.iter().any(|e| e.eq_ignore_ascii_case(seg)) {
+                    merged_parts.push(seg.to_owned());
+                }
+            }
+            cmd.env("Path", merged_parts.join(";"));
+        }
         if let Some(dir) = cwd.map(PathBuf::from).filter(|p| p.is_dir()) {
             cmd.current_dir(dir);
         } else if let Some(home) = std::env::var_os("USERPROFILE") {
@@ -3331,7 +3588,7 @@ pub fn probe_terminal_mux_info(mux_dir_opt: Option<&Path>) -> KukuMuxProbeInfo {
                     || std::env::var_os("WAYLAND_DISPLAY").is_some(),
             };
         }
-        return KukuMuxProbeInfo {
+        KukuMuxProbeInfo {
             mux_backend: "native-pty".to_owned(),
             mux_version: None,
             binary_path: None,
@@ -3339,20 +3596,20 @@ pub fn probe_terminal_mux_info(mux_dir_opt: Option<&Path>) -> KukuMuxProbeInfo {
             available_shells,
             default_shell,
             supports_local_co_view: false,
-        };
+        }
     }
     #[cfg(target_os = "windows")]
     {
         let (available_shells, default_shell) = platform_pty::list_available_shells();
-        return KukuMuxProbeInfo {
+        KukuMuxProbeInfo {
             mux_backend: "conpty".to_owned(),
             mux_version: Some("ConPTY".to_owned()),
             binary_path: None,
             socket_path,
             available_shells,
             default_shell,
-            supports_local_co_view: true,
-        };
+            supports_local_co_view: false,
+        }
     }
     #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
     {
@@ -3385,7 +3642,7 @@ pub fn cli_local_mux_list(mux_dir: &Path) -> Result<Vec<RemoteTerminalSummary>, 
     #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
     {
         let items = platform_pty::discover_live_mux_sessions(mux_dir);
-        return Ok(items
+        Ok(items
             .into_iter()
             .map(|it| RemoteTerminalSummary {
                 term_id: it.term_id,
@@ -3404,7 +3661,7 @@ pub fn cli_local_mux_list(mux_dir: &Path) -> Result<Vec<RemoteTerminalSummary>, 
                 created_at_ms: it.created_at_ms,
                 attached_viewers: 0,
             })
-            .collect());
+            .collect())
     }
     #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos")))))]
     {
@@ -3458,7 +3715,7 @@ pub fn cli_local_mux_kill(mux_dir: &Path, term_id: &str) -> Result<(), String> {
         if !st.status.success() {
             return Err(String::from_utf8_lossy(&st.stderr).trim().to_owned());
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos")))))]
     {
@@ -3486,7 +3743,7 @@ pub fn cli_local_mux_rename(mux_dir: &Path, term_id: &str, title: &str) -> Resul
         if !st.status.success() {
             return Err(String::from_utf8_lossy(&st.stderr).trim().to_owned());
         }
-        return Ok(());
+        Ok(())
     }
     #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos")))))]
     {
@@ -3568,7 +3825,7 @@ pub fn cli_local_mux_new_or_attach(
             }
             let _ = att.status();
         }
-        return Ok(term_id);
+        Ok(term_id)
     }
     #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos")))))]
     {
@@ -3594,13 +3851,11 @@ fn dispatch_pty_chunk(
         if ev.bell_triggered || ev.osc_title.is_some() || ev.osc_cwd.is_some() {
             notify_meta = true;
         }
-        if let Some(b64) = ev.osc_clipboard_b64 {
-            if let Some(decoded) = crate::ws::base64_decode(&b64) {
-                if let Ok(txt) = String::from_utf8(decoded) {
+        if let Some(b64) = ev.osc_clipboard_b64
+            && let Some(decoded) = crate::ws::base64_decode(&b64)
+                && let Ok(txt) = String::from_utf8(decoded) {
                     osc_clip_txt = Some(txt);
                 }
-            }
-        }
         st.viewers.retain(|_, v| !v.tx.is_closed());
         for v in st.viewers.values() {
             targets.push((v.term_num, start_off, v.tx.clone()));
@@ -3640,8 +3895,8 @@ fn dispatch_pty_chunk(
                 v
             })
             .unwrap_or_default();
-        if !all_summaries.is_empty() {
-            if let Ok(mut listeners) = global_listeners.lock() {
+        if !all_summaries.is_empty()
+            && let Ok(mut listeners) = global_listeners.lock() {
                 listeners.retain(|_, tx| {
                     tx.send(PtyOutboundEvent::MetadataChanged {
                         sessions: all_summaries.clone(),
@@ -3649,7 +3904,6 @@ fn dispatch_pty_chunk(
                     .is_ok()
                 });
             }
-        }
     }
 }
 
@@ -3673,13 +3927,11 @@ fn finalize_exited_session(
     }
     gate.cv.notify_all();
 
-    if !closed_by_user {
-        if let Ok(mut map) = sessions.lock() {
-            if let Some(entry) = map.get_mut(term_id) {
+    if !closed_by_user
+        && let Ok(mut map) = sessions.lock()
+            && let Some(entry) = map.get_mut(term_id) {
                 entry.ctl = None;
             }
-        }
-    }
 
     let reason = match exit_code {
         Some(0) => "exited_ok".to_owned(),
@@ -3774,14 +4026,13 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let mut got1 = Vec::new();
         while tokio::time::Instant::now() < deadline {
-            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(60), rx1.recv()).await {
-                if let PtyOutboundEvent::Output { term_num: 1, data, .. } = ev {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(60), rx1.recv()).await
+                && let PtyOutboundEvent::Output { term_num: 1, data, .. } = ev {
                     got1.extend_from_slice(&data);
                     if String::from_utf8_lossy(&got1).contains("KUKU_MULTI_SESS_ONE") {
                         break;
                     }
                 }
-            }
         }
         assert!(String::from_utf8_lossy(&got1).contains("KUKU_MULTI_SESS_ONE"));
 
@@ -3812,12 +4063,11 @@ mod tests {
         let mut saw_tombstone = false;
         for _ in 0..40 {
             let list = mgr.list_terminals();
-            if let Some(s1) = list.iter().find(|s| s.term_id == opened1.summary.term_id) {
-                if s1.state == "exited" && s1.exit_code == Some(0) {
+            if let Some(s1) = list.iter().find(|s| s.term_id == opened1.summary.term_id)
+                && s1.state == "exited" && s1.exit_code == Some(0) {
                     saw_tombstone = true;
                     break;
                 }
-            }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
         assert!(saw_tombstone, "completed task must retain exited tombstone with exit_code=0");
@@ -3891,17 +4141,14 @@ mod tests {
         while tokio::time::Instant::now() < deadline {
             if let Ok(Some(ev)) =
                 tokio::time::timeout(Duration::from_millis(80), global_rx.recv()).await
-            {
-                if let PtyOutboundEvent::MetadataChanged { sessions } = ev {
-                    if sessions
+                && let PtyOutboundEvent::MetadataChanged { sessions } = ev
+                    && sessions
                         .iter()
                         .any(|s| s.term_id == opened.summary.term_id && s.bell_pending)
                     {
                         saw_bell_meta = true;
                         break;
                     }
-                }
-            }
         }
         assert!(
             saw_bell_meta,
@@ -3928,15 +4175,14 @@ mod tests {
         while let Ok(Some(ev)) =
             tokio::time::timeout(Duration::from_millis(120), global_rx.recv()).await
         {
-            if let PtyOutboundEvent::MetadataChanged { sessions } = ev {
-                if sessions
+            if let PtyOutboundEvent::MetadataChanged { sessions } = ev
+                && sessions
                     .iter()
                     .any(|s| s.term_id == opened.summary.term_id && s.osc_title == "LiveTitle123")
                 {
                     saw_live_title = true;
                     break;
                 }
-            }
         }
         assert!(
             saw_live_title,

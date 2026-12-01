@@ -1045,7 +1045,9 @@
     "errVerifyRateLimited": "Too many failed verification attempts. Please reconnect and try again.",
     "errVerifyFailed": "Incorrect system account password or Security Code. Please try again.",
     "errPlatformUnsupported": "Interactive remote terminal is not supported on this target platform",
-    "errSessionLimit": "Maximum concurrent terminal sessions (32) reached on host"
+    "errSessionLimit": "Maximum concurrent terminal sessions (32) reached on host",
+    "readyForLinuxHint": "Linux desktop screen capture is currently unavailable; Remote Terminal & File Transfer are ready.",
+    "retryConnect": "Reconnect Now"
   },
   "mcpHost": {
     "sectionTitle": "Remote Terminal & AI MCP Control",

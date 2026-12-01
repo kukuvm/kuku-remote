@@ -6,6 +6,7 @@
 //! - L2 Multi-Instance Cross-Resolution Synchronizer (`SyncGroup` / `broadcast_multitouch_batch`),
 //! - L3 7-type Keymap Profiles (`Tap`, `RapidTap`, `Joystick`, `CameraLook`, `AimedSkill`),
 //! - L4 Macro Recording & Playback (`EventRecorder` / `PlaybackScheduler`),
+//!
 //! while strictly rejecting VM-only hardware operations (`balloon`, `set_network_link`, Root).
 
 use std::sync::Arc;

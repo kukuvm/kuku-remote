@@ -297,12 +297,11 @@ pub fn parse_relay_ws_info(relay_ws_url: &str) -> Option<(String, u16, String)> 
         .to_owned();
     let mut token = String::new();
     for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            if k.trim() == "token" {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.trim() == "token" {
                 token = kuku_proto::percent_decode(v.trim());
                 break;
             }
-        }
     }
     Some((sid, port, token))
 }
@@ -474,11 +473,10 @@ impl KrpUdpCipher {
             .open_in_place(nonce, Aad::from(&hdr), &mut packet[WIRE_HDR_LEN..])
             .ok()?
             .len();
-        if let Ok(mut rw) = self.replay_guard.lock() {
-            if !rw.check_and_accept(seq) {
+        if let Ok(mut rw) = self.replay_guard.lock()
+            && !rw.check_and_accept(seq) {
                 return None;
             }
-        }
         Some((kind, &packet[WIRE_HDR_LEN..WIRE_HDR_LEN + plain_len]))
     }
 }
@@ -676,14 +674,13 @@ impl PartialUdpFrame {
         }
         let mut recovered = p.xor_payload.clone();
         for idx in g_start..g_end {
-            if idx != target_idx {
-                if let Some(ref data) = self.chunks[idx] {
+            if idx != target_idx
+                && let Some(ref data) = self.chunks[idx] {
                     let n = data.len().min(recovered.len());
                     for (dst, &src) in recovered[..n].iter_mut().zip(data[..n].iter()) {
                         *dst ^= src;
                     }
                 }
-            }
         }
         recovered.truncate(recovered_len);
         self.chunks[target_idx] = Some(recovered);
@@ -779,12 +776,11 @@ impl UdpVideoReassembler {
             }
             !expired
         });
-        if self.in_flight.len() >= 16 && !self.in_flight.contains_key(&frame_seq) {
-            if let Some(&oldest_seq) = self.in_flight.keys().min() {
+        if self.in_flight.len() >= 16 && !self.in_flight.contains_key(&frame_seq)
+            && let Some(&oldest_seq) = self.in_flight.keys().min() {
                 self.in_flight.remove(&oldest_seq);
                 loss_detected = true;
             }
-        }
         loss_detected
     }
 
@@ -859,8 +855,8 @@ impl UdpVideoReassembler {
         if frag_total == 1 {
             let mut nack_requests = Vec::new();
             let prev_seq = frame_seq.wrapping_sub(1);
-            if let Some(prev_entry) = self.in_flight.get_mut(&prev_seq) {
-                if now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
+            if let Some(prev_entry) = self.in_flight.get_mut(&prev_seq)
+                && now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
                     && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 24
                 {
                     let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total, now);
@@ -868,7 +864,6 @@ impl UdpVideoReassembler {
                         nack_requests.push((prev_seq, missing));
                     }
                 }
-            }
             let mut expired_older_loss = false;
             self.in_flight.retain(|&s, f| {
                 if s >= frame_seq {
@@ -905,9 +900,9 @@ impl UdpVideoReassembler {
         let loss_detected = self.evict_stale(frame_seq, now);
         let mut nack_requests: Vec<(u32, Vec<u16>)> = Vec::new();
         let prev_seq = frame_seq.wrapping_sub(1);
-        if !is_rtx {
-            if let Some(prev_entry) = self.in_flight.get_mut(&prev_seq) {
-                if now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
+        if !is_rtx
+            && let Some(prev_entry) = self.in_flight.get_mut(&prev_seq)
+                && now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
                     && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 24
                 {
                     let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total, now);
@@ -915,8 +910,6 @@ impl UdpVideoReassembler {
                         nack_requests.push((prev_seq, missing));
                     }
                 }
-            }
-        }
 
         let entry = self
             .in_flight
@@ -986,10 +979,8 @@ impl UdpVideoReassembler {
         let len_xor = u16::from_le_bytes([plain[10], plain[11]]);
         let xor_payload = &plain[12..];
 
-        if frag_total < 2
-            || frag_total > MAX_VIDEO_FRAGS_PER_FRAME
-            || group_count < 2
-            || group_count > 8
+        if !(2..=MAX_VIDEO_FRAGS_PER_FRAME).contains(&frag_total)
+            || !(2..=8).contains(&group_count)
             || group_start.saturating_add(u16::from(group_count)) > frag_total
             || xor_payload.len() > MAX_UDP_VIDEO_CHUNK
             || (self.last_completed_seq > 0 && frame_seq <= self.last_completed_seq)
@@ -1344,6 +1335,7 @@ impl HostUdpSessionHandle {
 
 pub(crate) fn tune_udp_socket_buffers(sock: &std::net::UdpSocket) {
     let sock_ref = socket2::SockRef::from(sock);
+    crate::discovery::disable_windows_udp_connreset_raw(&sock_ref);
     let _ = sock_ref.set_send_buffer_size(4 * 1024 * 1024);
     let _ = sock_ref.set_recv_buffer_size(4 * 1024 * 1024);
     // Mark DSCP AF41 (`0x88`) so OS & Wi-Fi 802.11e WMM place KuKu media in the low-latency `AC_VI` queue
@@ -1386,6 +1378,7 @@ impl HostUdpMux {
         Self::bind_matching_with_streams(tcp_bind_ip, preferred_port).map(|(m, _)| m)
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn bind_matching_with_streams(
         tcp_bind_ip: std::net::IpAddr,
         preferred_port: u16,
@@ -1453,18 +1446,15 @@ impl HostUdpMux {
         if !prof.enable_stun_discovery || !crate::preflight::execute_udp_preflight().allows_wan_punch() {
             return Vec::new();
         }
-        if !force_fresh {
-            if let Ok(g) = self.cached_wan_udp.lock() {
-                if let Some((ref list, ts)) = *g {
-                    if ts.elapsed() < Duration::from_secs(20) && !list.is_empty() {
+        if !force_fresh
+            && let Ok(g) = self.cached_wan_udp.lock()
+                && let Some((ref list, ts)) = *g
+                    && ts.elapsed() < Duration::from_secs(20) && !list.is_empty() {
                         return list.clone();
                     }
-                }
-            }
-        }
 
         let mut dns_set = tokio::task::JoinSet::new();
-        for host in prof.stun_servers.iter().take(3).cloned() {
+        for host in prof.stun_servers.into_iter().take(3) {
             dns_set.spawn(async move {
                 tokio::time::timeout(
                     Duration::from_millis(65),
@@ -1478,11 +1468,10 @@ impl HostUdpMux {
         }
         let mut stun_targets: Vec<SocketAddr> = Vec::new();
         while let Some(res) = dns_set.join_next().await {
-            if let Ok(Some(addr)) = res {
-                if !stun_targets.iter().any(|a| a.ip() == addr.ip()) {
+            if let Ok(Some(addr)) = res
+                && !stun_targets.iter().any(|a| a.ip() == addr.ip()) {
                     stun_targets.push(addr);
                 }
-            }
         }
         if stun_targets.is_empty() {
             return Vec::new();
@@ -1511,13 +1500,11 @@ impl HostUdpMux {
         }
         let mut observed: Vec<SocketAddr> = Vec::new();
         while let Some(joined) = waiter_set.join_next().await {
-            if let Ok(Some(mapped)) = joined {
-                if let std::net::IpAddr::V4(v4) = mapped.ip() {
-                    if crate::portmap::is_routable_wan_ipv4(v4) && mapped.port() > 0 {
+            if let Ok(Some(mapped)) = joined
+                && let std::net::IpAddr::V4(v4) = mapped.ip()
+                    && crate::portmap::is_routable_wan_ipv4(v4) && mapped.port() > 0 {
                         observed.push(mapped);
                     }
-                }
-            }
         }
         if let Ok(mut w) = self.stun_waiters.lock() {
             w.retain(|(_, tx)| !tx.is_closed());
@@ -1575,8 +1562,8 @@ impl HostUdpMux {
                 targets.push(sa);
             }
             // Also probe immediate neighbor ports (`+1, -1, +2`) for sequential-stride Symmetric NAT peers!
-            if let std::net::IpAddr::V4(v4) = sa.ip() {
-                if crate::portmap::is_routable_wan_ipv4(v4) {
+            if let std::net::IpAddr::V4(v4) = sa.ip()
+                && crate::portmap::is_routable_wan_ipv4(v4) {
                     for delta in [1i32, -1i32, 2i32] {
                         let p = i32::from(sa.port()) + delta;
                         if (1024..=65535).contains(&p) {
@@ -1587,7 +1574,6 @@ impl HostUdpMux {
                         }
                     }
                 }
-            }
         }
         if targets.is_empty() {
             return;
@@ -1695,9 +1681,18 @@ impl HostUdpMux {
         tokio::spawn(async move {
             let mut buf = vec![0u8; 2048];
             loop {
-                let Ok((mut n, mut peer)) = rx_sock.recv_from(&mut buf).await else {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    continue;
+                let (mut n, mut peer) = match rx_sock.recv_from(&mut buf).await {
+                    Ok(pair) => pair,
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::ConnectionReset
+                            || e.raw_os_error() == Some(10054) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
                 };
                 for batch_i in 0..32usize {
                     if batch_i > 0 {
@@ -1720,13 +1715,12 @@ impl HostUdpMux {
                                 let pos = w.iter().position(|(id, _)| *id == txid)?;
                                 Some(w.remove(pos).1)
                             });
-                            if let Some(tx) = waiter_opt {
-                                if let Some(mapped) =
+                            if let Some(tx) = waiter_opt
+                                && let Some(mapped) =
                                     crate::preflight::parse_stun_binding_response(pkt, &txid)
                                 {
                                     let _ = tx.send(mapped);
                                 }
-                            }
                         }
                         continue;
                     }
@@ -1776,11 +1770,9 @@ impl HostUdpMux {
                             if let Ok(ack) = slot
                                 .cipher
                                 .seal_datagram(UDP_PKT_PROBE_ACK, DIR_HOST_TO_CLIENT, plain)
-                            {
-                                if rx_sock.try_send_to(&ack, peer).is_err() {
+                                && rx_sock.try_send_to(&ack, peer).is_err() {
                                     let _ = rx_sock.send_to(&ack, peer).await;
                                 }
-                            }
                         }
                         UDP_PKT_CTRL_INPUT => {
                             slot.rx_confirmed.store(true, Ordering::Relaxed);
@@ -1794,15 +1786,13 @@ impl HostUdpMux {
                                 if let Ok(mut cache) = slot.rtx_cache.lock() {
                                     for idx in indices {
                                         if let Some(frag_plain) = cache.fetch_for_rtx(fseq, idx, now)
-                                        {
-                                            if let Ok(dgram) = slot.cipher.seal_datagram(
+                                            && let Ok(dgram) = slot.cipher.seal_datagram(
                                                 UDP_PKT_VIDEO_RTX,
                                                 DIR_HOST_TO_CLIENT,
                                                 &frag_plain,
                                             ) {
                                                 rtx_pkts.push(dgram);
                                             }
-                                        }
                                     }
                                 }
                                 for dgram in rtx_pkts {

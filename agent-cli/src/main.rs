@@ -2,7 +2,7 @@
 //!
 //! Architectural Guarantees:
 //! - **Zero SSH / Zero GUI / Zero X11 / Zero OpenSSL**: Pure Rust (`rustls` + `ring` + `ed25519-dalek`
-//!   + `argon2`), single static-friendly binary for headless Linux servers (`Ubuntu`, `Debian`,
+//!   and `argon2`), single static-friendly binary for headless Linux servers (`Ubuntu`, `Debian`,
 //!   `Rocky`, `Alpine`, `Arch`, ARM64 SBCs, Docker/VM nodes).
 //! - **Mandatory E2EE + Ed25519 Host Identity**: Every LAN, Cloud Relay, and Self-Hosted Relay
 //!   connection negotiates X25519 + ChaCha20-Poly1305 E2EE and signs the session transcript with
@@ -98,11 +98,10 @@ impl AgentDaemonConfig {
     pub fn load_or_init(data_dir: &Path) -> Result<Self, String> {
         ensure_dir_0700(data_dir)?;
         let cfg_path = data_dir.join("agent_config.json");
-        if let Ok(raw) = fs::read_to_string(&cfg_path) {
-            if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
+        if let Ok(raw) = fs::read_to_string(&cfg_path)
+            && let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
                 return Ok(parsed);
             }
-        }
         let fresh = Self {
             device_id: format!("kcsrv-{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
             host_name: detect_server_hostname(),
@@ -187,9 +186,16 @@ fn resolve_default_data_dir() -> PathBuf {
     }
     #[cfg(unix)]
     {
-        // System service running as root with explicit system dir present
-        let sys_dir = PathBuf::from("/etc/kuku-remote-agent");
-        if unsafe { libc::geteuid() } == 0 && sys_dir.is_dir() {
+        // System service / sudo commands running as root share `/etc/kuku-remote-agent` consistently
+        // unless a legacy `/root/.config/kuku-remote-agent/agent_config.json` already exists.
+        if unsafe { libc::geteuid() } == 0 {
+            let sys_dir = PathBuf::from("/etc/kuku-remote-agent");
+            let legacy_root = PathBuf::from("/root/.config/kuku-remote-agent");
+            if !sys_dir.join("agent_config.json").is_file()
+                && legacy_root.join("agent_config.json").is_file()
+            {
+                return legacy_root;
+            }
             return sys_dir;
         }
     }
@@ -396,11 +402,36 @@ impl HeadlessServerBackend {
                 return PathBuf::from("/");
             }
         }
-        std::env::var_os("HOME")
+        if let Some(env_home) = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
-            .unwrap_or_else(std::env::temp_dir)
+        {
+            return env_home;
+        }
+        #[cfg(unix)]
+        {
+            let euid = unsafe { libc::geteuid() };
+            let pw = unsafe { libc::getpwuid(euid) };
+            if !pw.is_null() {
+                let dir_ptr = unsafe { (*pw).pw_dir };
+                if !dir_ptr.is_null()
+                    && let Ok(s) = unsafe { std::ffi::CStr::from_ptr(dir_ptr) }.to_str()
+                {
+                    let p = PathBuf::from(s);
+                    if p.is_dir() {
+                        return p;
+                    }
+                }
+            }
+            if euid == 0 {
+                let root_dir = PathBuf::from("/root");
+                if root_dir.is_dir() {
+                    return root_dir;
+                }
+            }
+        }
+        std::env::temp_dir()
     }
 
     pub fn resolve_scoped_path(
@@ -437,15 +468,12 @@ impl HeadlessServerBackend {
         }
 
         // Prevent symlink escape when scoped to `user_home`
-        if scope != "full_filesystem" {
-            if let (Ok(canon_root), Ok(canon_target)) =
+        if scope != "full_filesystem"
+            && let (Ok(canon_root), Ok(canon_target)) =
                 (fs::canonicalize(&root), fs::canonicalize(&fs_path))
-            {
-                if !canon_target.starts_with(&canon_root) {
+                && !canon_target.starts_with(&canon_root) {
                     return Err("FILESYSTEM_SCOPE_DENIED: symlink points outside user_home".to_owned());
                 }
-            }
-        }
 
         let display_path = if rel_parts.is_empty() {
             "/".to_owned()
@@ -806,7 +834,17 @@ impl RemoteHostBackend for HeadlessServerBackend {
     }
 }
 
-fn build_systemd_unit(exe_path: &Path, data_dir: &Path) -> String {
+fn build_systemd_unit(exe_path: &Path, data_dir: &Path, user_mode: bool) -> String {
+    let wanted_by = if user_mode {
+        "default.target"
+    } else {
+        "multi-user.target"
+    };
+    let oom_line = if user_mode {
+        ""
+    } else {
+        "OOMScoreAdjust=-500\n"
+    };
     format!(
         "[Unit]\n\
          Description=KuKu Remote Headless Server Agent (Zero-SSH E2EE PTY & MCP Host)\n\
@@ -818,10 +856,10 @@ fn build_systemd_unit(exe_path: &Path, data_dir: &Path) -> String {
          Restart=always\n\
          RestartSec=3\n\
          UMask=0077\n\
-         OOMScoreAdjust=-500\n\
+         {oom_line}\
          KillMode=process\n\n\
          [Install]\n\
-         WantedBy=multi-user.target\n",
+         WantedBy={wanted_by}\n",
         exe_path.display(),
         data_dir.display()
     )
@@ -1095,12 +1133,11 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                 access_token: access_key.clone(),
             };
             save_standby_self_hosted(data_dir, &sh_cfg)?;
-            if cfg.bound_user_id.is_none() {
-                if let Some(ref k) = access_key {
+            if cfg.bound_user_id.is_none()
+                && let Some(ref k) = access_key {
                     cfg.bound_user_id = Some(private_node_scope_id(Some(k)));
                     cfg.save_atomic(data_dir)?;
                 }
-            }
             println!(
                 "Configured Private Self-Hosted Relay ({ws_url}) · Peer ID: {peer_code}"
             );
@@ -1191,15 +1228,18 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
         "systemd-install" => {
             let exe = std::env::current_exe()
                 .unwrap_or_else(|_| PathBuf::from("/usr/local/bin/kuku-remote-agent"));
-            let unit = build_systemd_unit(&exe, data_dir);
-            if let Some(pos) = rest.iter().position(|a| a == "--write") {
-                if let Some(dest) = rest.get(pos + 1) {
+            let user_mode = rest.iter().any(|a| a == "--user");
+            let unit = build_systemd_unit(&exe, data_dir, user_mode);
+            if let Some(pos) = rest.iter().position(|a| a == "--write")
+                && let Some(dest) = rest.get(pos + 1) {
+                    if let Some(parent) = Path::new(dest).parent() {
+                        let _ = fs::create_dir_all(parent);
+                    }
                     fs::write(dest, unit.as_bytes())
                         .map_err(|e| format!("unable to write systemd unit {dest}: {e}"))?;
                     println!("Wrote systemd unit to {dest}");
                     return Ok(());
                 }
-            }
             print!("{unit}");
             Ok(())
         }
@@ -1677,7 +1717,7 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
 
     let _ = shutdown_tx.send(true);
     let _ = EntitlementPolicy::default();
-    let _ = std::io::stdin().bytes();
+    let _ = std::io::BufReader::new(std::io::stdin()).bytes();
     append_audit_event(data_dir, "daemon_stopped", "system", None);
     Ok(())
 }

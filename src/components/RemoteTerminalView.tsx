@@ -57,9 +57,33 @@ function formatBytesCompact(bytes: number): string {
   return `${mib.toFixed(0)} MB`;
 }
 
-function shellEscapePath(p: string): string {
-  if (/^[A-Za-z0-9_./:-]+$/.test(p)) return p;
+function shellEscapePath(p: string, isWindowsHost = false): string {
+  if (isWindowsHost) {
+    if (/^[A-Za-z0-9_.\\%:-]+$/.test(p)) return p;
+    return `"${p.replace(/"/g, '\\"')}"`;
+  }
+  if (/^[A-Za-z0-9_./:~-]+$/.test(p)) return p;
   return `'${p.replace(/'/g, "'\\''")}'`;
+}
+
+const TERM_FONT_STACK =
+  "'JetBrains Mono', 'Cascadia Mono', 'SF Mono', Consolas, Menlo, Monaco, 'DejaVu Sans Mono', 'Noto Sans Mono CJK SC', 'Liberation Mono', monospace";
+
+function measureMonoCharWidth(fontSizePx: number): number {
+  try {
+    const c = document.createElement("canvas");
+    const ctx = c.getContext("2d");
+    if (ctx) {
+      ctx.font = `${fontSizePx}px ${TERM_FONT_STACK}`;
+      const m = ctx.measureText("MMMMMMMMMM");
+      if (m.width > 0) {
+        return Math.max(5.5, m.width / 10);
+      }
+    }
+  } catch {
+    // Fallback to heuristic glyph width
+  }
+  return fontSizePx * 0.61;
 }
 
 export function RemoteTerminalView(props: RemoteTerminalViewProps) {
@@ -83,7 +107,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const [hintErrorMsg, setHintErrorMsg] = useState<string>("");
   const [unlockPassword, setUnlockPassword] = useState<string>("");
   const [unlockBusy, setUnlockBusy] = useState(false);
-  const [unlockAutoTrying, setUnlockAutoTrying] = useState(false);
+  const unlockAutoTrying = false;
   const [unlockAttempts, setUnlockAttempts] = useState<{ used: number; max: number }>({
     used: 0,
     max: 5,
@@ -141,7 +165,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         return isMobile ? { cols: 56, rows: 22 } : { cols: 110, rows: 32 };
       }
       const rect = box.getBoundingClientRect();
-      const charW = isMobile ? 7.4 : 8.4;
+      const fontSizePx = isMobile ? 12.5 : 13.5;
+      const charW = measureMonoCharWidth(fontSizePx);
       const lineH = isMobile ? 17 : 19;
       const usableW = Math.max(220, (splitActive ? rect.width / 2 - 12 : rect.width) - 24);
       const usableH = Math.max(140, rect.height - 20);
@@ -374,36 +399,6 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             return;
           }
           if (env.screen_locked && !env.access_verified) {
-            let savedPwd = "";
-            try {
-              savedPwd =
-                window.localStorage.getItem(`kuku.remote.unlockPwd.${host.host_id}`) ?? "";
-            } catch {
-              savedPwd = "";
-            }
-            if (savedPwd.trim()) {
-              setLifecycleStage("unlock");
-              setUnlockAutoTrying(true);
-              try {
-                const autoRes = await remoteApi.verifyRemoteTerminalAccess(
-                  host.host_id,
-                  target.id,
-                  savedPwd.trim(),
-                  false
-                );
-                if (cancelled) return;
-                setUnlockAutoTrying(false);
-                if (autoRes.verified) {
-                  setEnvInfo((prev) =>
-                    prev ? { ...prev, access_verified: true } : prev
-                  );
-                  await connectOrAttachSessions();
-                  return;
-                }
-              } catch {
-                if (!cancelled) setUnlockAutoTrying(false);
-              }
-            }
             setLifecycleStage("unlock");
             return;
           }
@@ -646,6 +641,37 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       const rt = tid ? runtimesRef.current.get(tid) : undefined;
       if (!rt) return;
 
+      // Local scrollback shortcuts: Shift+PageUp / Shift+PageDown
+      if (e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === "PageUp" || e.key === "PageDown")) {
+        if (!rt.engine.isAlternateScreen()) {
+          e.preventDefault();
+          const pageLines = Math.max(4, Math.floor(rt.engine.rows * 0.75));
+          const delta = e.key === "PageUp" ? pageLines : -pageLines;
+          const next = Math.max(0, Math.min(rt.engine.scrollbackLength(), rt.scrollOffset + delta));
+          if (next !== rt.scrollOffset) {
+            rt.scrollOffset = next;
+            setRenderTick((n) => (n + 1) & 0xfffffff);
+          }
+          return;
+        }
+      }
+
+      // Explicit Ctrl+Shift+V paste for Windows WebView2 & Linux WebKitGTK (which do not fire native onPaste)
+      if (e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === "v" || e.key === "V")) {
+        e.preventDefault();
+        if (navigator.clipboard?.readText) {
+          void navigator.clipboard
+            .readText()
+            .then((txt) => {
+              if (txt) {
+                sendTextToPane(pane, rt.engine.encodePastePayload(txt));
+              }
+            })
+            .catch(() => {});
+        }
+        return;
+      }
+
       const effectiveCtrl = e.ctrlKey || ctrlArmed;
       const effectiveAlt = e.altKey || altArmed;
       const seq = encodeTerminalKeyEvent(
@@ -693,7 +719,10 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
               btoa(bin),
               file.name || "clipboard.png"
             );
-            const injected = `${shellEscapePath(remotePath)} `;
+            const injected = `${shellEscapePath(
+              remotePath,
+              /win/i.test(host.host_platform || "")
+            )} `;
             sendTextToPane(pane, rt.engine.encodePastePayload(injected));
             onShowToast(t("terminal.imageUploadedAndInserted", { path: remotePath }));
           } catch (err) {
@@ -817,11 +846,38 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const splitRuntime = splitTermId ? runtimesRef.current.get(splitTermId) : undefined;
   const focusedRuntime = focusedPane === "split" && splitRuntime ? splitRuntime : activeRuntime;
 
-  const focusTerminalInput = (pane: "primary" | "split") => {
+  const focusTerminalInput = (pane: "primary" | "split", force = false) => {
     setFocusedPane(pane);
+    if (!force) {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().length > 0) {
+        return;
+      }
+    }
     const ref = pane === "split" ? splitInputRef.current : primaryInputRef.current;
     ref?.focus({ preventScroll: true });
   };
+
+  // Auto-focus active terminal input when entering ready state or switching tabs
+  useEffect(() => {
+    if (lifecycleStage !== "ready" || !activeTermId) return;
+    const timer = window.setTimeout(() => {
+      focusTerminalInput(focusedPane, true);
+    }, 30);
+    return () => window.clearTimeout(timer);
+  }, [lifecycleStage, activeTermId, focusedPane]);
+
+  // Cleanly detach active panes on unmount so unpolled term_nums never stall host PTY flow control
+  useEffect(() => {
+    const hostId = host.host_id;
+    const targetId = target.id;
+    const runtimes = runtimesRef.current;
+    return () => {
+      for (const tid of Array.from(runtimes.keys())) {
+        void remoteApi.detachRemoteTerminal(hostId, targetId, tid).catch(() => {});
+      }
+    };
+  }, [host.host_id, target.id]);
 
   const renderLifecycleGate = () => {
     if (lifecycleStage === "system" || lifecycleStage === "connection") {
@@ -1066,6 +1122,26 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       <div
         key={pane}
         onClick={() => focusTerminalInput(pane)}
+        onContextMenu={(ev) => {
+          ev.preventDefault();
+          const sel = window.getSelection()?.toString() ?? "";
+          if (sel && navigator.clipboard?.writeText) {
+            void navigator.clipboard.writeText(sel).catch(() => {});
+            window.getSelection()?.removeAllRanges();
+            onShowToast(t("terminal.copiedSelection"));
+            return;
+          }
+          if (rt && navigator.clipboard?.readText) {
+            void navigator.clipboard
+              .readText()
+              .then((txt) => {
+                if (txt) {
+                  sendTextToPane(pane, rt.engine.encodePastePayload(txt));
+                }
+              })
+              .catch(() => {});
+          }
+        }}
         style={{
           flex: 1,
           minWidth: 0,
@@ -1228,17 +1304,25 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             opacity: 0,
             width: 1,
             height: 1,
-            left: 8,
-            top: 36,
+            left: Math.max(8, 12 + (rt ? rt.engine.cursorCol * measureMonoCharWidth(isMobile ? 12.5 : 13.5) : 0)),
+            top: Math.max(36, 40 + (rt ? rt.engine.cursorRow * (isMobile ? 17 : 19) : 0)),
             pointerEvents: "none",
           }}
         />
 
-        {/* VT Grid with 1-line fine scroll step */}
+        {/* VT Grid with proportional scroll & Alternate-Screen wheel forwarding */}
         <div
           onWheel={(ev) => {
-            if (!rt || rt.engine.isAlternateScreen()) return;
-            const deltaLines = ev.deltaY < 0 ? 1 : -1;
+            if (!rt) return;
+            const rawLines = Math.max(1, Math.min(6, Math.round(Math.abs(ev.deltaY) / 36)));
+            if (rt.engine.isAlternateScreen()) {
+              const seq = ev.deltaY < 0
+                ? (rt.engine.appCursorKeys ? "\x1bOA" : "\x1b[A")
+                : (rt.engine.appCursorKeys ? "\x1bOB" : "\x1b[B");
+              sendTextToPane(pane, seq.repeat(Math.min(3, rawLines)));
+              return;
+            }
+            const deltaLines = ev.deltaY < 0 ? rawLines : -rawLines;
             const next = Math.max(
               0,
               Math.min(rt.engine.scrollbackLength(), rt.scrollOffset + deltaLines)
@@ -1252,8 +1336,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             flex: 1,
             padding: "8px 12px",
             overflow: "hidden",
-            fontFamily:
-              "'JetBrains Mono', 'SF Mono', Menlo, Monaco, Consolas, 'Liberation Mono', monospace",
+            fontFamily: TERM_FONT_STACK,
             fontSize: isMobile ? 12.5 : 13.5,
             lineHeight: isMobile ? "17px" : "19px",
             color: "#e2e8f0",
@@ -1602,6 +1685,10 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       {lifecycleStage === "resume" ? (
         <div
           style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
             padding: "6px 14px",
             background: "rgba(245, 158, 11, 0.18)",
             borderBottom: "1px solid rgba(245, 158, 11, 0.35)",
@@ -1610,7 +1697,23 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             fontWeight: 600,
           }}
         >
-          {t("terminal.stageResumingBanner")}
+          <span>{t("terminal.stageResumingBanner")}</span>
+          <button
+            type="button"
+            onClick={() => setBootNonce((n) => n + 1)}
+            style={{
+              padding: "3px 10px",
+              borderRadius: 6,
+              border: "1px solid rgba(251, 191, 36, 0.55)",
+              background: "rgba(245, 158, 11, 0.25)",
+              color: "#fef3c7",
+              fontSize: 11.5,
+              fontWeight: 600,
+              cursor: "pointer",
+            }}
+          >
+            {t("terminal.retryConnect", { defaultValue: "Reconnect Now" })}
+          </button>
         </div>
       ) : null}
 
@@ -1693,7 +1796,12 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
               return (
                 <div
                   key={sess.term_id}
-                  onClick={() => void handleAttachExisting(sess.term_id, false)}
+                  onClick={() => {
+                    if (activeTermId && activeTermId !== sess.term_id && activeTermId !== splitTermId) {
+                      void remoteApi.detachRemoteTerminal(host.host_id, target.id, activeTermId).catch(() => {});
+                    }
+                    void handleAttachExisting(sess.term_id, false);
+                  }}
                   onDoubleClick={() => {
                     setRenamingTermId(sess.term_id);
                     setRenameDraft(sess.custom_title ?? label);

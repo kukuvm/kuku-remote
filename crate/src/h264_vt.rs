@@ -193,8 +193,8 @@ pub(crate) fn rgba_to_nv12_scaled_into_slice(
 }
 
 /// Fast integer BT.601 studio-swing RGBA8888 -> NV12 (`Y` plane + interleaved `UV` plane) converter
-/// used by the Windows Media Foundation H.264 encoder.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+/// used by unit tests to validate the NV12 conversion path.
+#[cfg(test)]
 pub(crate) fn rgba_to_nv12(
     rgba: &[u8],
     src_w: u32,
@@ -234,24 +234,22 @@ pub(crate) fn normalize_mf_h264_annex_b(
             0
         };
         if sc_len > 0 {
-            if let Some(s) = cur_start {
-                if s < i {
+            if let Some(s) = cur_start
+                && s < i {
                     let nal_type = raw[s] & 0x1f;
                     nal_spans.push((s, i, nal_type));
                 }
-            }
             cur_start = Some(i + sc_len);
             i += sc_len;
         } else {
             i += 1;
         }
     }
-    if let Some(s) = cur_start {
-        if s < len {
+    if let Some(s) = cur_start
+        && s < len {
             let nal_type = raw[s] & 0x1f;
             nal_spans.push((s, len, nal_type));
         }
-    }
     if nal_spans.is_empty() {
         return None;
     }
@@ -521,6 +519,7 @@ mod macos_vt {
 
     struct CallbackSlot {
         is_hevc: bool,
+        #[allow(clippy::type_complexity)]
         output: Mutex<Option<Result<(Vec<u8>, bool), String>>>,
     }
 
@@ -947,7 +946,7 @@ mod macos_vt {
                 )
             };
             if !n_bytes.is_null() && !n_secs.is_null() {
-                let vals = [n_bytes as *const c_void, n_secs as *const c_void];
+                let vals = [n_bytes, n_secs];
                 let arr = unsafe { CFArrayCreate(ptr::null(), vals.as_ptr(), 2, &kCFTypeArrayCallBacks) };
                 if !arr.is_null() {
                     let _ = unsafe {
@@ -1036,8 +1035,8 @@ mod macos_vt {
 
             let frame_props = if force_keyframe || self.frame_index == 1 {
                 unsafe {
-                    let keys = [kVTEncodeFrameOptionKey_ForceKeyFrame as *const c_void];
-                    let vals = [kCFBooleanTrue as *const c_void];
+                    let keys = [kVTEncodeFrameOptionKey_ForceKeyFrame];
+                    let vals = [kCFBooleanTrue];
                     CFDictionaryCreate(
                         ptr::null(),
                         keys.as_ptr(),
@@ -1300,7 +1299,6 @@ mod win_mf {
         event_gen: Option<windows::Win32::Media::MediaFoundation::IMFMediaEventGenerator>,
         is_async_mft: bool,
         provides_output_samples: bool,
-        output_buf_size: u32,
         input_ring: [(IMFSample, windows::Win32::Media::MediaFoundation::IMFMediaBuffer); 2],
         reusable_out_sample: Option<IMFSample>,
         cached_sps: Vec<u8>,
@@ -1544,7 +1542,6 @@ mod win_mf {
                     event_gen,
                     is_async_mft,
                     provides_output_samples,
-                    output_buf_size,
                     input_ring,
                     reusable_out_sample,
                     cached_sps: Vec::new(),
@@ -1593,18 +1590,17 @@ mod win_mf {
                 let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
                 let mut found: Option<(IMFTransform, bool)> = None;
                 for item in slice.iter_mut() {
-                    if let Some(act) = item.take() {
-                        if found.is_none() {
-                            if let Ok(mft) = act.ActivateObject::<IMFTransform>() {
-                                let is_async = mft
-                                    .GetAttributes()
-                                    .ok()
-                                    .and_then(|a| a.GetUINT32(&MF_TRANSFORM_ASYNC).ok())
-                                    .unwrap_or(0)
-                                    != 0;
-                                found = Some((mft, is_async));
-                            }
-                        }
+                    if let Some(act) = item.take()
+                        && found.is_none()
+                        && let Ok(mft) = act.ActivateObject::<IMFTransform>()
+                    {
+                        let is_async = mft
+                            .GetAttributes()
+                            .ok()
+                            .and_then(|a| a.GetUINT32(&MF_TRANSFORM_ASYNC).ok())
+                            .unwrap_or(0)
+                            != 0;
+                        found = Some((mft, is_async));
                     }
                 }
                 CoTaskMemFree(Some(activates_ptr.cast_const().cast()));
@@ -1688,11 +1684,11 @@ mod win_mf {
 
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                if force_keyframe || self.frame_index == 0 {
-                    if let Some(ref api) = self.codec_api {
-                        let v_kf = make_variant_u32(1);
-                        let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_kf);
-                    }
+                if (force_keyframe || self.frame_index == 0)
+                    && let Some(ref api) = self.codec_api
+                {
+                    let v_kf = make_variant_u32(1);
+                    let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_kf);
                 }
 
                 // Zero-intermediate-buffer BT.709 NV12 conversion + downscale directly into `IMFMediaBuffer`!

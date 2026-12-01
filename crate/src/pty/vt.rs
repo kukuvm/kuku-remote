@@ -259,7 +259,7 @@ impl VtScreenBuffer {
                     let next_tab = ((self.cursor_col / 8) + 1) * 8;
                     self.cursor_col = next_tab.min(self.cols - 1);
                 }
-                0x0A | 0x0B | 0x0C => {
+                0x0A..=0x0C => {
                     // LF / VT / FF
                     self.pending_wrap = false;
                     self.line_feed();
@@ -573,9 +573,7 @@ impl VtScreenBuffer {
                 let grid = self.active_grid_mut();
                 match mode {
                     0 => {
-                        for x in c..cols {
-                            grid[r][x] = blank;
-                        }
+                        grid[r][c..cols].fill(blank);
                         for row in grid.iter_mut().take(rows).skip(r + 1) {
                             row.fill(blank);
                         }
@@ -584,9 +582,8 @@ impl VtScreenBuffer {
                         for row in grid.iter_mut().take(r) {
                             row.fill(blank);
                         }
-                        for x in 0..=c.min(cols - 1) {
-                            grid[r][x] = blank;
-                        }
+                        let end = c.min(cols - 1);
+                        grid[r][..=end].fill(blank);
                     }
                     2 | 3 => {
                         for row in grid.iter_mut() {

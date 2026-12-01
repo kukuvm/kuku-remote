@@ -151,11 +151,10 @@ fn record_peer_auth_failure(map: &PeerAuthFailureMap, ip: Option<IpAddr>) {
 }
 
 fn clear_peer_auth_failures(map: &PeerAuthFailureMap, ip: Option<IpAddr>) {
-    if let Some(ip) = ip {
-        if let Ok(mut guard) = map.lock() {
+    if let Some(ip) = ip
+        && let Ok(mut guard) = map.lock() {
             guard.remove(&ip);
         }
-    }
 }
 
 /// Pluggable backend implemented by `KuKuVM` (wrapping `VmManager` + `AdbClient`) or by an
@@ -288,6 +287,7 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     }
     fn latest_frame_seq(&self, target_id: &str) -> Option<u32>;
     /// Returns `(width, height, seq, rotation_deg, shared_rgba)` only when a new frame is due.
+    #[allow(clippy::type_complexity)]
     fn latest_rgba_frame(&self, target_id: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)>;
     /// Returns `true` when this backend runs its own hardware H.264 ring encoder (`latest_h264_frame`)
     /// so `serve_krp_ws_stream` never interleaves a second software/RGBA `VTCompressionSession` stream!
@@ -296,6 +296,7 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     }
     /// Optional pre-encoded hardware H.264 Annex-B source (e.g. Android `MediaCodec` Surface encoder).
     /// Returns `(width, height, seq, rotation_deg, is_keyframe, annex_b_bytes)` strictly after `after_seq`.
+    #[allow(clippy::type_complexity)]
     fn latest_h264_frame(
         &self,
         _target_id: &str,
@@ -321,6 +322,7 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
         None
     }
     /// Optional codec-tagged pre-encoded hardware frame (`H264AnnexB` or `HevcAnnexB`).
+    #[allow(clippy::type_complexity)]
     fn latest_video_frame(
         &self,
         target_id: &str,
@@ -413,6 +415,7 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
         )
     }
     /// Queries supported OS display modes `(current, original, modes)` for `target_id`.
+    #[allow(clippy::type_complexity)]
     fn list_display_modes(
         &self,
         target_id: &str,
@@ -896,7 +899,7 @@ async fn handle_krp_connection(
     shutdown_rx: watch::Receiver<bool>,
     udp_mux: Option<Arc<crate::udp_fast::HostUdpMux>>,
 ) -> std::io::Result<()> {
-    let _ = crate::ws::configure_low_latency_tcp(&stream);
+    crate::ws::configure_low_latency_tcp(&stream);
     let (_path, raw_stream) = accept_ws_upgrade(stream).await?;
     serve_krp_ws_stream(
         WsStream::Plain(raw_stream),
@@ -961,6 +964,7 @@ pub async fn connect_host_to_relay_ws_with_paired_notify(
     .map_err(|e| format!("relay KRP session ended: {e}"))
 }
 
+#[allow(clippy::large_enum_variant)]
 enum ServerCtrlOutbound {
     EnableE2ee {
         handshake_reply: [u8; crate::e2ee::E2EE_HANDSHAKE_LEN],
@@ -1039,11 +1043,10 @@ impl SharedStreamHub {
         let key = Arc::as_ptr(backend) as *const () as usize;
         let map_mutex = GLOBAL_STREAM_HUBS.get_or_init(|| Mutex::new(HashMap::new()));
         let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&key) {
-            if existing.backend_weak.strong_count() > 0 {
+        if let Some(existing) = map.get(&key)
+            && existing.backend_weak.strong_count() > 0 {
                 return Arc::clone(existing);
             }
-        }
         let hub = Arc::new(Self {
             backend_key: key,
             backend_weak: Arc::downgrade(backend),
@@ -1433,10 +1436,10 @@ impl SharedStreamHub {
                 empty_hub = true;
             }
         }
-        if empty_hub {
-            if let Some(map_mutex) = GLOBAL_STREAM_HUBS.get() {
-                if let Ok(mut map) = map_mutex.lock() {
-                    if self
+        if empty_hub
+            && let Some(map_mutex) = GLOBAL_STREAM_HUBS.get()
+                && let Ok(mut map) = map_mutex.lock()
+                    && self
                         .targets
                         .lock()
                         .map(|g| g.is_empty())
@@ -1444,9 +1447,6 @@ impl SharedStreamHub {
                     {
                         map.remove(&self.backend_key);
                     }
-                }
-            }
-        }
     }
 }
 
@@ -1587,6 +1587,7 @@ async fn serve_krp_ws_stream(
         let mut video_ready_at = tokio::time::Instant::now();
         let mut sealed_scratch: Vec<u8> = Vec::with_capacity(96 * 1024);
         loop {
+            #[allow(clippy::large_enum_variant)]
             enum WriterAction {
                 Ctrl(ServerCtrlOutbound),
                 WritePendingVideo,
@@ -1838,12 +1839,11 @@ async fn serve_krp_ws_stream(
         if writer_handle.is_finished() {
             break;
         }
-        if let Some(ref rx) = shutdown_rx {
-            if *rx.borrow() {
+        if let Some(ref rx) = shutdown_rx
+            && *rx.borrow() {
                 let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
                 break;
             }
-        }
         if backend.session_kick_epoch() != initial_kick_epoch {
             if authenticated {
                 let (reason_code, message) = backend.session_kick_message();
@@ -1952,11 +1952,10 @@ async fn serve_krp_ws_stream(
         }
         while let Ok((req_id, replies)) = async_rpc_rx.try_recv() {
             for msg in replies {
-                if let Ok(json) = serialize_rpc_reply(&msg, req_id) {
-                    if ctrl_tx.send(ServerCtrlOutbound::Text(json)).is_err() {
+                if let Ok(json) = serialize_rpc_reply(&msg, req_id)
+                    && ctrl_tx.send(ServerCtrlOutbound::Text(json)).is_err() {
                         break;
                     }
-                }
             }
         }
         let mut should_close = false;
@@ -2448,13 +2447,12 @@ async fn serve_krp_ws_stream(
 
         if authenticated {
             if let Some(ref tid) = subscribed_target {
-                if let Some(cur_shape) = backend.latest_cursor_shape(tid) {
-                    if last_sent_cursor != Some(cur_shape) {
+                if let Some(cur_shape) = backend.latest_cursor_shape(tid)
+                    && last_sent_cursor != Some(cur_shape) {
                         let pkt = cur_shape.encode().to_vec();
                         send_ctrl!(ServerCtrlOutbound::Binary(pkt));
                         last_sent_cursor = Some(cur_shape);
                     }
-                }
                 for _ in 0..6 {
                     let Some((aseq, apkt)) = backend.next_audio_frame(tid, last_sent_audio_seq)
                     else {
@@ -2470,8 +2468,8 @@ async fn serve_krp_ws_stream(
                     let clip_cache = Arc::clone(&last_pushed_clipboard);
                     let tx = async_rpc_tx.clone();
                     tokio::spawn(async move {
-                        if let Ok(Ok(text)) = tokio::task::spawn_blocking(move || b.get_clipboard(&tid_clone)).await {
-                            if !text.is_empty() && text.len() <= 256 * 1024 {
+                        if let Ok(Ok(text)) = tokio::task::spawn_blocking(move || b.get_clipboard(&tid_clone)).await
+                            && !text.is_empty() && text.len() <= 256 * 1024 {
                                 let should_push = clip_cache
                                     .lock()
                                     .map(|mut g| {
@@ -2493,7 +2491,6 @@ async fn serve_krp_ws_stream(
                                     ));
                                 }
                             }
-                        }
                     });
                 }
                 let now = tokio::time::Instant::now();
@@ -2690,9 +2687,8 @@ async fn serve_krp_ws_stream(
                     && video_tx.capacity() > 0
                     && (last_sent_seq == 0 || force_kf_pending || now >= next_frame_at)
                     && qos.can_send(wall_now, is_lan_direct)
-                {
-                    if let Some(seq) = backend.latest_frame_seq(tid) {
-                        if seq != last_sent_seq || force_kf_pending {
+                    && let Some(seq) = backend.latest_frame_seq(tid)
+                        && (seq != last_sent_seq || force_kf_pending) {
                             if seq != last_sent_seq {
                                 cadence.on_frame_activity(true, wall_now);
                             }
@@ -2784,8 +2780,6 @@ async fn serve_krp_ws_stream(
                                 }
                             }
                         }
-                    }
-                }
             } else {
                 if let Some(h) = encode_task.take() {
                     h.abort();
@@ -2834,8 +2828,8 @@ async fn serve_krp_ws_stream(
                     None => std::future::pending().await,
                 }
             }, if udp_inbound_rx.is_some() => {
-                if let Some(bin) = udp_msg {
-                    if authenticated {
+                if let Some(bin) = udp_msg
+                    && authenticated {
                         if bin.first() == Some(&OP_VIDEO_ACK) {
                             if let Ok(ack) = VideoFrameAck::decode(&bin) {
                                 qos.on_ack(ack, Instant::now());
@@ -2890,7 +2884,6 @@ async fn serve_krp_ws_stream(
                             }
                         }
                     }
-                }
             }
             read_res = reader.read(&mut chunk) => {
                 match read_res {
@@ -3009,17 +3002,16 @@ async fn serve_krp_ws_stream(
                             prev_rgb565 = next_prev;
                             qos.record_stage_timings(capture_tenths_ms, encode_tenths_ms);
                             cadence.on_frame_activity(!unchanged, Instant::now());
-                            if unchanged {
-                                last_sent_seq = seq;
-                            } else if !encoded.is_empty()
-                                && video_tx
-                                    .try_send(ServerVideoOutbound {
-                                        payload: encoded,
-                                        seq,
-                                        fec_group_size: fec_grp,
-                                        target_bps: cur_bps,
-                                    })
-                                    .is_ok()
+                            if unchanged
+                                || (!encoded.is_empty()
+                                    && video_tx
+                                        .try_send(ServerVideoOutbound {
+                                            payload: encoded,
+                                            seq,
+                                            fec_group_size: fec_grp,
+                                            target_bps: cur_bps,
+                                        })
+                                        .is_ok())
                             {
                                 last_sent_seq = seq;
                             }
@@ -3217,8 +3209,8 @@ async fn handle_rpc_text(
                 true,
             );
         }
-        if let Some(host_uid) = backend.bound_account_user_id() {
-            if account_user_id.as_deref() != Some(host_uid.as_str()) {
+        if let Some(host_uid) = backend.bound_account_user_id()
+            && account_user_id.as_deref() != Some(host_uid.as_str()) {
                 *authenticated = false;
                 *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
                 record_peer_auth_failure(auth_failures, peer_ip);
@@ -3231,7 +3223,6 @@ async fn handle_rpc_text(
                     fatal,
                 );
             }
-        }
 
         let needs_verify = backend.requires_verification_for(
             account_user_id.as_deref(),
@@ -4257,11 +4248,10 @@ async fn handle_rpc_text(
             }
         }
         KrpRpcRequest::DownloadFileClose { transfer_id } => {
-            if let Some(dl) = downloads.remove(&transfer_id) {
-                if dl.delete_on_close {
+            if let Some(dl) = downloads.remove(&transfer_id)
+                && dl.delete_on_close {
                     let _ = fs::remove_file(&dl.file_path);
                 }
-            }
             vec![KrpRpcMessage::ActionOk {
                 action: "download_close".into(),
                 detail: transfer_id,
@@ -4311,15 +4301,12 @@ async fn handle_rpc_text(
         }
         KrpRpcRequest::SetAutoClipboard { enabled } => {
             *auto_clipboard_enabled = enabled;
-            if enabled {
-                if let Some(ref tid) = *subscribed_target {
-                    if let Ok(cur) = backend.get_clipboard(tid) {
-                        if let Ok(mut g) = last_pushed_clipboard.lock() {
+            if enabled
+                && let Some(ref tid) = *subscribed_target
+                    && let Ok(cur) = backend.get_clipboard(tid)
+                        && let Ok(mut g) = last_pushed_clipboard.lock() {
                             *g = cur;
                         }
-                    }
-                }
-            }
             vec![KrpRpcMessage::ActionOk {
                 action: "set_auto_clipboard".into(),
                 detail: if enabled { "enabled" } else { "disabled" }.into(),
@@ -4636,7 +4623,7 @@ async fn handle_rpc_text(
                     code: "HOST_USER_NOT_LOGGED_IN".into(),
                     message: "HOST_USER_NOT_LOGGED_IN: no active user session on controlled host".into(),
                 }]
-            } else if screen_locked && !*terminal_access_verified && !mcp_origin {
+            } else if screen_locked && !*terminal_access_verified {
                 vec![KrpRpcMessage::Error {
                     code: "HOST_SCREEN_LOCKED".into(),
                     message: "HOST_SCREEN_LOCKED: verify system password or security code first".into(),
@@ -4797,7 +4784,7 @@ async fn handle_rpc_text(
         }
         KrpRpcRequest::ExecCommand {
             req_tag,
-            target_id: _,
+            target_id,
             command,
             shell,
             cwd,
@@ -4806,6 +4793,7 @@ async fn handle_rpc_text(
             max_output_bytes,
             mcp_origin,
         } => {
+            let (user_logged_in, screen_locked) = backend.query_host_lock_state(&target_id);
             if let Err(err) = backend.check_mcp_permission(mcp_origin, "terminal_exec") {
                 vec![KrpRpcMessage::Error {
                     code: "PERM_MCP_DISABLED".into(),
@@ -4815,6 +4803,11 @@ async fn handle_rpc_text(
                 vec![KrpRpcMessage::Error {
                     code: "PERM_TERMINAL_DISABLED".into(),
                     message: "被控端未开启远程命令执行".into(),
+                }]
+            } else if !user_logged_in || (screen_locked && !*terminal_access_verified) {
+                vec![KrpRpcMessage::Error {
+                    code: "HOST_SCREEN_LOCKED".into(),
+                    message: "HOST_SCREEN_LOCKED: verify system password or security code first".into(),
                 }]
             } else {
                 let act = if mcp_origin { "mcp_exec_command" } else { "exec_command" };
@@ -4984,11 +4977,10 @@ async fn handle_rpc_text(
             eof,
         } => {
             if let Some(tx) = loopback_tunnels.get(&tunnel_id) {
-                if let Some(bytes) = base64_decode(&data_base64) {
-                    if !bytes.is_empty() {
+                if let Some(bytes) = base64_decode(&data_base64)
+                    && !bytes.is_empty() {
                         let _ = tx.send(bytes);
                     }
-                }
                 if eof {
                     let _ = tx.send(Vec::new());
                     loopback_tunnels.remove(&tunnel_id);
@@ -5087,11 +5079,11 @@ pub fn compute_rgba_dhash64(rgba: &[u8], width: u32, height: u32) -> u64 {
         return 0;
     }
     let mut grid_luma = [[0u32; 9]; 4];
-    for gy in 0..4usize {
+    for (gy, row) in grid_luma.iter_mut().enumerate() {
         let y0 = ((gy * height as usize) / 4).min(height.saturating_sub(1) as usize);
         let y1 = (((gy + 1) * height as usize) / 4).max(y0 + 1).min(height as usize);
         let step_y = ((y1 - y0) / 4).max(1);
-        for gx in 0..9usize {
+        for (gx, cell) in row.iter_mut().enumerate() {
             let x0 = ((gx * width as usize) / 9).min(width.saturating_sub(1) as usize);
             let x1 = (((gx + 1) * width as usize) / 9).max(x0 + 1).min(width as usize);
             let step_x = ((x1 - x0) / 4).max(1);
@@ -5112,14 +5104,14 @@ pub fn compute_rgba_dhash64(rgba: &[u8], width: u32, height: u32) -> u64 {
                 }
                 sy += step_y;
             }
-            grid_luma[gy][gx] = (sum / cnt.max(1)) as u32;
+            *cell = (sum / cnt.max(1)) as u32;
         }
     }
 
     let mut upper32 = 0u32;
-    for gy in 0..4usize {
+    for row in &grid_luma {
         for gx in 0..8usize {
-            let bit = u32::from(grid_luma[gy][gx] < grid_luma[gy][gx + 1]);
+            let bit = u32::from(row[gx] < row[gx + 1]);
             upper32 = (upper32 << 1) | bit;
         }
     }
@@ -5477,6 +5469,7 @@ pub fn compute_dirty_rect_rgb565(
 /// `RGB444`/`RGB454` bit-plane quantization + dirty-rect XOR delta + Deflate).
 /// Returns `(packet, next_prev_rgb565, unchanged_skip)`.
 #[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::type_complexity)]
 fn encode_wan_rgb565_packet(
     rgba: &[u8],
     width: u32,
@@ -5489,7 +5482,7 @@ fn encode_wan_rgb565_packet(
     encode_wan_rgb565_packet_quantized(rgba, width, height, seq, rotation_deg, max_height_px, 0, prev_opt)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn encode_wan_rgb565_packet_quantized(
     rgba: &[u8],
     width: u32,
@@ -6329,9 +6322,7 @@ impl VideoQosController {
         _is_h264: bool,
     ) -> u32 {
         let wan_cap = crate::net_profile::active_network_profile().wan_max_height_px;
-        let tier_cap = if !is_wan_or_relay {
-            0
-        } else if wan_cap == 0 {
+        let tier_cap = if !is_wan_or_relay || wan_cap == 0 {
             0
         } else {
             wan_cap.clamp(720, 2160)
@@ -6448,7 +6439,7 @@ impl VideoQosController {
                 }
             }
         };
-        if matches!(self.preset, StreamQualityPreset::Auto) && !(is_lan && !is_relay) {
+        if matches!(self.preset, StreamQualityPreset::Auto) && (!is_lan || is_relay) {
             if self.congestion_scale < 0.999 {
                 raw_bps = ((f64::from(raw_bps) * self.congestion_scale) as u32).max(2_200_000);
             }
@@ -6911,7 +6902,8 @@ mod tests {
                 let s = self.seq.load(std::sync::atomic::Ordering::Relaxed);
                 Some((640, 360, s, 0, Arc::clone(&self.frame)))
             }
-            fn latest_h264_frame(
+            #[allow(clippy::type_complexity)]
+    fn latest_h264_frame(
                 &self,
                 _: &str,
                 after_seq: u32,

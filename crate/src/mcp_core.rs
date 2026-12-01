@@ -374,6 +374,7 @@ impl McpStructuredError {
 
     pub fn from_backend_err(raw: &str, dirty: bool) -> Self {
         let trimmed = raw.trim();
+        let upper = trimmed.to_ascii_uppercase();
         for known in [
             "MCP_SCOPE_DENIED",
             "CAPABILITY_UNSUPPORTED",
@@ -381,8 +382,9 @@ impl McpStructuredError {
             "AGENT_SHIELD_PAUSED",
             "PATH_TRAVERSAL_FORBIDDEN",
             "FILESYSTEM_SCOPE_DENIED",
+            "HOST_SCREEN_LOCKED",
         ] {
-            if trimmed.starts_with(known) {
+            if upper.starts_with(known) {
                 return Self::new(known, trimmed, false, dirty);
             }
         }
@@ -485,11 +487,10 @@ impl McpAdapterEngine {
             }
             entry.clone()
         };
-        if paused {
-            if let Some(cli) = self.host.get_connected_client(host_id) {
+        if paused
+            && let Some(cli) = self.host.get_connected_client(host_id) {
                 cli.release_held_inputs_now();
             }
-        }
         self.append_audit("ui_set_human_pause", Some(host_id), json!({ "paused": paused }));
         snap
     }
@@ -497,8 +498,8 @@ impl McpAdapterEngine {
     /// App-only (`ui_*`) policy hook: locks or unlocks whether MCP agents may enter `operate` mode.
     pub fn ui_set_allow_agent_operate(&self, allow: bool) {
         self.allow_agent_operate.store(allow, Ordering::SeqCst);
-        if !allow {
-            if let Ok(mut map) = self.triads.write() {
+        if !allow
+            && let Ok(mut map) = self.triads.write() {
                 for (_, entry) in map.iter_mut() {
                     if entry.mode == McpControlMode::Operate {
                         entry.mode = McpControlMode::View;
@@ -509,7 +510,6 @@ impl McpAdapterEngine {
                     }
                 }
             }
-        }
         self.append_audit("ui_set_allow_agent_operate", None, json!({ "allow": allow }));
     }
 
@@ -771,10 +771,21 @@ impl McpAdapterEngine {
                 true,
                 false,
             );
+            if method == "tools/call" {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": busy.to_mcp_tool_result(),
+                }));
+            }
             return Some(json!({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": busy.to_mcp_tool_result(),
+                "error": {
+                    "code": -32000,
+                    "message": format!("{}: {}", busy.code, busy.message),
+                    "data": busy,
+                },
             }));
         }
 
@@ -854,6 +865,15 @@ impl McpAdapterEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| format!("{name}:{s}"));
+        if is_mutating_mcp_tool(name) && idem_key.is_none() {
+            return McpStructuredError::new(
+                "INVALID_ARGUMENT",
+                format!("tool '{name}' requires a non-empty 'idem_key' string for idempotent execution"),
+                false,
+                false,
+            )
+            .to_mcp_tool_result();
+        }
         let args_digest = compute_canonical_args_digest(name, &args);
 
         if let Some(ref ik) = idem_key {
@@ -1279,17 +1299,22 @@ impl McpAdapterEngine {
                 if post_wait_ms > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(post_wait_ms)).await;
                     let (chunk, _, _) = client.drain_terminal_output(term_num);
-                    if !chunk.is_empty() {
-                        if let Ok(mut map) = self.attached_terms.lock() {
-                            if let Some(entry) =
+                    if !chunk.is_empty()
+                        && let Ok(mut map) = self.attached_terms.lock()
+                            && let Some(entry) =
                                 map.get_mut(&(client.host_id.clone(), term_id.to_owned()))
                             {
                                 entry.vt.feed(&chunk);
                                 entry.raw_accum.extend_from_slice(&chunk);
                                 if entry.raw_accum.len() > 256 * 1024 {
                                     let drop_n = entry.raw_accum.len() - 256 * 1024;
+                                    let dropped_chars =
+                                        strip_ansi_for_incremental(&entry.raw_accum[..drop_n])
+                                            .chars()
+                                            .count();
                                     entry.raw_accum.drain(..drop_n);
-                                    entry.read_cursor_chars = 0;
+                                    entry.read_cursor_chars =
+                                        entry.read_cursor_chars.saturating_sub(dropped_chars);
                                 }
                                 let stripped = strip_ansi_for_incremental(&entry.raw_accum);
                                 let chars: Vec<char> = stripped.chars().collect();
@@ -1297,8 +1322,6 @@ impl McpAdapterEngine {
                                 observed_output = chars[start..].iter().collect();
                                 entry.read_cursor_chars = chars.len();
                             }
-                        }
-                    }
                 }
                 self.append_audit(
                     "kuku_term_write",
@@ -1355,15 +1378,20 @@ impl McpAdapterEngine {
                 }
                 let (chunk, latest_offset, exit_info) = client.drain_terminal_output(term_num);
                 let mut plain_out = String::new();
-                if let Ok(mut map) = self.attached_terms.lock() {
-                    if let Some(entry) = map.get_mut(&(client.host_id.clone(), term_id.to_owned())) {
+                if let Ok(mut map) = self.attached_terms.lock()
+                    && let Some(entry) = map.get_mut(&(client.host_id.clone(), term_id.to_owned())) {
                         if !chunk.is_empty() {
                             entry.vt.feed(&chunk);
                             entry.raw_accum.extend_from_slice(&chunk);
                             if entry.raw_accum.len() > 256 * 1024 {
                                 let drop_n = entry.raw_accum.len() - 256 * 1024;
+                                let dropped_chars =
+                                    strip_ansi_for_incremental(&entry.raw_accum[..drop_n])
+                                        .chars()
+                                        .count();
                                 entry.raw_accum.drain(..drop_n);
-                                entry.read_cursor_chars = 0;
+                                entry.read_cursor_chars =
+                                    entry.read_cursor_chars.saturating_sub(dropped_chars);
                             }
                         }
                         if screen_snapshot {
@@ -1380,7 +1408,6 @@ impl McpAdapterEngine {
                             }
                         }
                     }
-                }
                 Ok((
                     json!({
                         "ok": true,
@@ -1518,7 +1545,8 @@ impl McpAdapterEngine {
                         false,
                     ));
                 }
-                let p = Path::new(remote_path);
+                let normalized_remote = remote_path.replace('\\', "/");
+                let p = Path::new(&normalized_remote);
                 let fname = p
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -1698,7 +1726,7 @@ impl McpAdapterEngine {
                 if let Some(hd) = hamming_distance {
                     structured["hamming_distance"] = json!(hd);
                 }
-                return Ok((structured, IdemDeliveryState::Acked));
+                Ok((structured, IdemDeliveryState::Acked))
             }
             "kuku_pointer_action" => {
                 let (client, target) = self.resolve_client_and_target(args)?;
@@ -1730,7 +1758,7 @@ impl McpAdapterEngine {
                     &target.id,
                     triad.epoch,
                     now_epoch_ms(),
-                    client.frames.frame_age_and_p95_interval_ms(),
+                    client.live_stream_frame_age_and_p95_ms(),
                 )?;
                 let (nx, ny, src_x, src_y) = project_snapshot_coord_to_remote_norm(&snap, x, y)?;
                 let drag_dest = if action == "drag" {
@@ -1763,7 +1791,7 @@ impl McpAdapterEngine {
                     dispatch_pointer_or_touch_primitive(&client, &target, action, button_mask, nx, ny).await?
                 };
                 let (delivery_state, inject_ms) =
-                    await_optional_input_ack(&client, ack_baseline_seq, inject_start).await;
+                    await_optional_input_ack(&client, ack_baseline_seq, inject_start).await?;
 
                 let mut resp = json!({
                     "ok": true,
@@ -1807,7 +1835,7 @@ impl McpAdapterEngine {
                     &target.id,
                     triad.epoch,
                     now_epoch_ms(),
-                    client.frames.frame_age_and_p95_interval_ms(),
+                    client.live_stream_frame_age_and_p95_ms(),
                 )?;
                 let (nx, ny, _, _) = project_snapshot_coord_to_remote_norm(&snap, x, y)?;
                 let prev_ack_seq = client.latest_input_ack().map(|(s, _)| s).unwrap_or(0);
@@ -1828,7 +1856,7 @@ impl McpAdapterEngine {
                     })
                     .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
                 let (delivery_state, _) =
-                    await_optional_input_ack(&client, prev_ack_seq, inject_start).await;
+                    await_optional_input_ack(&client, prev_ack_seq, inject_start).await?;
                 let mut resp = json!({
                     "ok": true,
                     "confirmation": delivery_state,
@@ -1862,7 +1890,7 @@ impl McpAdapterEngine {
                     .send_text_commit(text)
                     .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
                 let (delivery_state, _) =
-                    await_optional_input_ack(&client, prev_ack_seq, inject_start).await;
+                    await_optional_input_ack(&client, prev_ack_seq, inject_start).await?;
                 let mut resp = json!({
                     "ok": true,
                     "chars_typed": text.chars().count(),
@@ -1927,7 +1955,7 @@ impl McpAdapterEngine {
                         &target.id,
                         triad.epoch,
                         now_epoch_ms(),
-                        client.frames.frame_age_and_p95_interval_ms(),
+                        client.live_stream_frame_age_and_p95_ms(),
                     )?)
                 } else {
                     None
@@ -2313,17 +2341,17 @@ impl McpAdapterEngine {
         target_id: &str,
         term_id: &str,
     ) -> Result<u16, McpStructuredError> {
-        if let Ok(map) = self.attached_terms.lock() {
-            if let Some(existing) = map.get(&(client.host_id.clone(), term_id.to_owned())) {
+        if let Ok(map) = self.attached_terms.lock()
+            && let Some(existing) = map.get(&(client.host_id.clone(), term_id.to_owned())) {
                 return Ok(existing.term_num);
             }
-        }
-        let (_, term_num, _, initial) = client
-            .attach_terminal(target_id, term_id, 120, 36, None)
+        // Pass `cols = 0, rows = 0` so MCP co-attaching preserves the human GUI's PTY geometry!
+        let (summary, term_num, _, initial) = client
+            .attach_terminal(target_id, term_id, 0, 0, None)
             .await
             .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
         if let Ok(mut map) = self.attached_terms.lock() {
-            let mut vt = VtScreenBuffer::new(120, 36);
+            let mut vt = VtScreenBuffer::new(summary.cols.max(20), summary.rows.max(6));
             if !initial.is_empty() {
                 vt.feed(&initial);
             }
@@ -2999,22 +3027,42 @@ async fn await_optional_input_ack(
     client: &Arc<KrpRemoteClient>,
     prev_seq: u64,
     started: Instant,
-) -> (IdemDeliveryState, u64) {
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(65);
+) -> Result<(IdemDeliveryState, u64), McpStructuredError> {
+    let wait_ms = (u64::from(client.handshake_rtt_ms).saturating_mul(2) + 80).clamp(100, 750);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
     while tokio::time::Instant::now() < deadline {
-        if let Some((seq, pkt)) = client.latest_input_ack() {
-            if seq > prev_seq {
-                let st = if pkt.status == InputAckStatus::Acked {
-                    IdemDeliveryState::Acked
-                } else {
-                    IdemDeliveryState::NotDelivered
-                };
-                return (st, started.elapsed().as_millis() as u64);
-            }
+        if let Some((seq, pkt)) = client.latest_input_ack()
+            && seq > prev_seq
+        {
+            return match pkt.status {
+                InputAckStatus::Acked => Ok((
+                    IdemDeliveryState::Acked,
+                    started.elapsed().as_millis() as u64,
+                )),
+                InputAckStatus::RejectedPaused => Err(McpStructuredError::new(
+                    "AGENT_SHIELD_PAUSED",
+                    "remote host paused input injection",
+                    false,
+                    false,
+                )),
+                InputAckStatus::RejectedPermission => Err(McpStructuredError::new(
+                    "PERM_ELEVATED_BLOCKED",
+                    "remote OS blocked input injection (UAC secure desktop or missing accessibility permission)",
+                    false,
+                    false,
+                )),
+                InputAckStatus::Unsupported => Ok((
+                    IdemDeliveryState::NotDelivered,
+                    started.elapsed().as_millis() as u64,
+                )),
+            };
         }
         tokio::time::sleep(std::time::Duration::from_millis(8)).await;
     }
-    (IdemDeliveryState::Delivered, started.elapsed().as_millis() as u64)
+    Ok((
+        IdemDeliveryState::Delivered,
+        started.elapsed().as_millis() as u64,
+    ))
 }
 
 fn validate_local_mcp_transfer_path(raw: &str, must_exist_file: bool) -> Result<PathBuf, McpStructuredError> {
@@ -3040,6 +3088,7 @@ fn validate_local_mcp_transfer_path(raw: &str, must_exist_file: bool) -> Result<
     Ok(p)
 }
 
+#[allow(clippy::result_unit_err)]
 pub fn check_json_depth(bytes: &[u8], max_depth: usize) -> Result<(), ()> {
     let mut depth = 0usize;
     let mut in_str = false;
@@ -3148,6 +3197,23 @@ fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&(!crc).to_be_bytes());
 }
 
+fn is_mutating_mcp_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "kuku_exec_command"
+            | "kuku_term_write"
+            | "kuku_term_signal"
+            | "kuku_fs_write_text"
+            | "kuku_fs_upload"
+            | "kuku_clipboard_set"
+            | "kuku_pointer_action"
+            | "kuku_scroll"
+            | "kuku_keyboard_type"
+            | "kuku_keyboard_key"
+            | "kuku_action_sequence"
+    )
+}
+
 fn tool_def(
     name: &str,
     description: &str,
@@ -3157,6 +3223,10 @@ fn tool_def(
     properties: Value,
     required: &[&str],
 ) -> Value {
+    let mut req_vec: Vec<&str> = required.to_vec();
+    if is_mutating_mcp_tool(name) && !req_vec.contains(&"idem_key") {
+        req_vec.push("idem_key");
+    }
     json!({
         "name": name,
         "description": description,
@@ -3168,7 +3238,7 @@ fn tool_def(
         "inputSchema": {
             "type": "object",
             "properties": properties,
-            "required": required,
+            "required": req_vec,
             "additionalProperties": false,
         }
     })
@@ -3817,6 +3887,562 @@ mod tests {
         assert!(idem.lookup("kuku_exec_command:k1", &d1, now_epoch_ms()).unwrap().is_some());
         assert!(idem.lookup("kuku_exec_command:k1", &d2, now_epoch_ms()).is_err(), "mismatched args must trigger IDEM_CONFLICT");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mutating_tools_require_idem_key_and_backend_errors_normalize_case() {
+        let dir = std::env::temp_dir().join(format!("kuku-mcp-idem-req-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let engine = McpAdapterEngine::new(Arc::new(DummyMcpHost { dir: dir.clone() }));
+
+        // Mutating tool without `idem_key` MUST fail with INVALID_ARGUMENT before reaching host!
+        let missing = engine
+            .handle_jsonrpc_value(json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "kuku_exec_command",
+                    "arguments": { "host_id": "srv-1", "command": "echo hi" }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(missing["result"]["isError"], true);
+        assert_eq!(
+            missing["result"]["structuredContent"]["error"]["code"],
+            "INVALID_ARGUMENT"
+        );
+
+        // Schema MUST list `idem_key` in `required` for mutating tools
+        let tools = build_mcp_tool_definitions();
+        let exec_def = tools
+            .iter()
+            .find(|t| t["name"] == "kuku_exec_command")
+            .expect("kuku_exec_command present");
+        let reqs = exec_def["inputSchema"]["required"].as_array().unwrap();
+        assert!(reqs.iter().any(|v| v == "idem_key"));
+
+        // Lowercase host shield error MUST map to structured `AGENT_SHIELD_PAUSED`
+        let err = McpStructuredError::from_backend_err("agent_shield_paused: local user paused", false);
+        assert_eq!(err.code, "AGENT_SHIELD_PAUSED");
+
+        // Zero-stream on-demand snapshot validation (`None` live stream age) MUST NOT false-trigger FRAME_STALE
+        let store = McpSnapshotStore::default();
+        store.insert(SnapshotMeta {
+            token: "snap_zero_stream".into(),
+            host_id: "h1".into(),
+            target_id: "display-0".into(),
+            epoch: 1,
+            snapshot_w: 1280,
+            snapshot_h: 720,
+            crop_x: 0,
+            crop_y: 0,
+            crop_w: 1280,
+            crop_h: 720,
+            monitor_w: 1280,
+            monitor_h: 720,
+            frame_seq: 1,
+            refresh_hz: 60,
+            dhash64: None,
+            captured_at_ms: now_epoch_ms().saturating_sub(2_000),
+        });
+        assert!(
+            store
+                .validate("snap_zero_stream", "h1", "display-0", 1, now_epoch_ms(), None)
+                .is_ok(),
+            "zero-stream snapshot 2s old must remain valid within 30s TTL"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_end_to_end_mcp_full_operational_capabilities() {
+        use crate::pty::PtySessionManager;
+        use crate::server::{RemoteHostBackend, spawn_krp_host_server};
+        use kuku_proto::{
+            McpTargetCapabilities, RemoteAppEntry, TargetCapabilities,
+            TerminalTargetCapabilities, UiNodeSummary,
+        };
+        use tokio::sync::watch;
+
+        struct LiveMcpE2eBackend {
+            root: PathBuf,
+            pty: PtySessionManager,
+            clipboard: Mutex<String>,
+            received_inputs: Mutex<Vec<String>>,
+        }
+
+        impl RemoteHostBackend for LiveMcpE2eBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                ("mcp-e2e-host".into(), "McpE2eHost".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "654321",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.root.join("staging")
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                let mut caps = TargetCapabilities::for_desktop_host(
+                    kuku_proto::RemoteNodeKind::MacOsDesktop,
+                    1,
+                    60,
+                );
+                caps.terminal = Some(TerminalTargetCapabilities {
+                    pty_backend: "unix_pty".into(),
+                    default_shell: "sh".into(),
+                    available_shells: vec!["sh".into()],
+                    supports_session_persistence: true,
+                    supports_exec_command: true,
+                    supports_loopback_tunnel: false,
+                    filesystem_scope: "user_home".into(),
+                    mux_available: false,
+                    mux_version: None,
+                    supports_local_co_view: false,
+                });
+                caps.mcp = Some(McpTargetCapabilities {
+                    mcp_allowed: true,
+                    allow_terminal_exec: true,
+                    allow_file_read: true,
+                    allow_file_write: true,
+                    allow_screen_capture: true,
+                    allow_gui_input: true,
+                    supports_a11y_tree: true,
+                    supports_input_ack: true,
+                    supports_system_lock: false,
+                    supports_action_sequence: true,
+                    supports_unlock_channel: false,
+                    missing_permissions_hint: None,
+                });
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Primary Display".into(),
+                    status: "online".into(),
+                    resolution: (1280, 720),
+                    refresh_rate: 60,
+                    android_api: None,
+                    battery_percent: None,
+                    capabilities: caps,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(Vec::new())
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                Some(42)
+            }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                let w = 640u32;
+                let h = 360u32;
+                let mut buf = vec![0u8; (w * h * 4) as usize];
+                for y in 0..h {
+                    for x in 0..w {
+                        let idx = ((y * w + x) * 4) as usize;
+                        buf[idx] = (x & 0xff) as u8;
+                        buf[idx + 1] = (y & 0xff) as u8;
+                        buf[idx + 2] = 0x80;
+                        buf[idx + 3] = 0xff;
+                    }
+                }
+                Some((w, h, 42, 60, Arc::new(buf)))
+            }
+            fn dispatch_input(&self, _: &str, pkt: KrpInputPacket) -> Result<(), String> {
+                if let Ok(mut g) = self.received_inputs.lock() {
+                    g.push(format!("{pkt:?}"));
+                }
+                Ok(())
+            }
+            fn pty_manager(&self) -> Option<&PtySessionManager> {
+                Some(&self.pty)
+            }
+            fn allows_remote_terminal(&self) -> bool {
+                true
+            }
+            fn check_mcp_permission(&self, _mcp_origin: bool, _scope: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn get_clipboard(&self, _: &str) -> Result<String, String> {
+                Ok(self.clipboard.lock().map(|g| g.clone()).unwrap_or_default())
+            }
+            fn set_clipboard(&self, _: &str, text: &str) -> Result<(), String> {
+                if let Ok(mut g) = self.clipboard.lock() {
+                    *g = text.to_owned();
+                }
+                Ok(())
+            }
+            fn inspect_ui_tree(
+                &self,
+                _: &str,
+                _: u8,
+                _: u16,
+                _: bool,
+            ) -> Result<(String, u32, u32, Vec<UiNodeSummary>, bool), String> {
+                Ok((
+                    "DemoApp".into(),
+                    640,
+                    360,
+                    vec![UiNodeSummary {
+                        id: "btn-ok".into(),
+                        role: "button".into(),
+                        title: "Confirm".into(),
+                        value: String::new(),
+                        bounds: [100, 120, 80, 32],
+                        enabled: true,
+                        focused: false,
+                        clickable: true,
+                        depth: 1,
+                    }],
+                    false,
+                ))
+            }
+        }
+
+        struct LiveMcpHost {
+            dir: PathBuf,
+            client: Mutex<Option<Arc<KrpRemoteClient>>>,
+        }
+
+        impl McpBackendHost for LiveMcpHost {
+            fn data_dir(&self) -> PathBuf {
+                self.dir.clone()
+            }
+            fn list_known_devices(&self) -> Vec<Value> {
+                self.list_connected_clients()
+                    .into_iter()
+                    .map(|c| json!({ "host_id": c.host_id, "host_name": c.host_name, "connected": true }))
+                    .collect()
+            }
+            fn get_connected_client(&self, host_id: &str) -> Option<Arc<KrpRemoteClient>> {
+                self.client
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .filter(|c| c.host_id == host_id && c.is_connected())
+            }
+            fn list_connected_clients(&self) -> Vec<Arc<KrpRemoteClient>> {
+                self.client
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .filter(|c| c.is_connected())
+                    .into_iter()
+                    .collect()
+            }
+            fn open_trusted_ui_panel(&self, panel: &str, _: Option<&str>) -> Result<String, String> {
+                Ok(format!("opened {panel}"))
+            }
+            fn connect_authorized_device(
+                &self,
+                _: &str,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<Arc<KrpRemoteClient>, McpStructuredError>> + Send + '_>,
+            > {
+                Box::pin(async {
+                    self.client.lock().ok().and_then(|g| g.clone()).ok_or_else(|| {
+                        McpStructuredError::new("HOST_NOT_FOUND", "not connected", false, false)
+                    })
+                })
+            }
+            fn disconnect_device(&self, _host_id: &str) -> Result<(), String> {
+                if let Ok(mut g) = self.client.lock()
+                    && let Some(c) = g.take()
+                {
+                    c.disconnect();
+                }
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("kuku-mcp-e2e-{}", uuid::Uuid::new_v4()));
+        let _ = std::fs::create_dir_all(dir.join("staging"));
+        let pty = PtySessionManager::with_mux_dir(dir.join("mux"));
+        let backend = Arc::new(LiveMcpE2eBackend {
+            root: dir.clone(),
+            pty,
+            clipboard: Mutex::new(String::new()),
+            received_inputs: Mutex::new(Vec::new()),
+        });
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let port = spawn_krp_host_server("127.0.0.1:0", Arc::clone(&backend) as Arc<dyn RemoteHostBackend>, stop_rx)
+            .expect("spawn_krp_host_server");
+        let client = KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "McpE2eClient",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .expect("connect loopback KRP host");
+
+        let engine = McpAdapterEngine::new(Arc::new(LiveMcpHost {
+            dir: dir.clone(),
+            client: Mutex::new(Some(Arc::clone(&client))),
+        }));
+
+        let call = |id: u64, name: &str, arguments: Value| {
+            let eng = Arc::clone(&engine);
+            let name_owned = name.to_owned();
+            async move {
+                eng.handle_jsonrpc_value(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "method": "tools/call",
+                    "params": { "name": name_owned, "arguments": arguments }
+                }))
+                .await
+                .expect("jsonrpc response")
+            }
+        };
+
+        // 1. initialize + notifications/initialized + tools/list
+        let init = engine
+            .handle_jsonrpc_value(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}))
+            .await
+            .unwrap();
+        assert_eq!(init["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+        assert!(
+            engine
+                .handle_jsonrpc_value(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))
+                .await
+                .is_none()
+        );
+        let listed = engine
+            .handle_jsonrpc_value(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .await
+            .unwrap();
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 28);
+
+        // 2. list_devices & capabilities
+        let devs = call(3, "kuku_list_devices", json!({})).await;
+        assert_eq!(devs["result"]["isError"], false);
+        assert_eq!(devs["result"]["structuredContent"]["devices"][0]["host_id"], "mcp-e2e-host");
+
+        // 3. View-Only gate blocks mutating exec -> switch to Operate -> exec succeeds + idem replay + conflict
+        let blocked = call(
+            4,
+            "kuku_exec_command",
+            json!({"host_id":"mcp-e2e-host","command":"echo hi","idem_key":"exec-view-1"}),
+        )
+        .await;
+        assert_eq!(blocked["result"]["isError"], true);
+        assert_eq!(blocked["result"]["structuredContent"]["error"]["code"], "MODE_VIEW_ONLY");
+
+        let op_mode = call(5, "kuku_set_mode", json!({"host_id":"mcp-e2e-host","mode":"operate"})).await;
+        assert_eq!(op_mode["result"]["isError"], false);
+
+        let exec_ok = call(
+            6,
+            "kuku_exec_command",
+            json!({"host_id":"mcp-e2e-host","command":"echo KUKU_MCP_E2E_OK","idem_key":"exec-1"}),
+        )
+        .await;
+        assert_eq!(exec_ok["result"]["isError"], false);
+        assert!(
+            exec_ok["result"]["structuredContent"]["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("KUKU_MCP_E2E_OK")
+        );
+        // Same idem_key + same args -> cached replay
+        let exec_replay = call(
+            7,
+            "kuku_exec_command",
+            json!({"host_id":"mcp-e2e-host","command":"echo KUKU_MCP_E2E_OK","idem_key":"exec-1"}),
+        )
+        .await;
+        assert_eq!(exec_replay["result"]["structuredContent"]["replayed"], true);
+        // Same idem_key + different args -> IDEM_CONFLICT
+        let exec_conflict = call(
+            8,
+            "kuku_exec_command",
+            json!({"host_id":"mcp-e2e-host","command":"echo DIFFERENT","idem_key":"exec-1"}),
+        )
+        .await;
+        assert_eq!(exec_conflict["result"]["isError"], true);
+        assert_eq!(exec_conflict["result"]["structuredContent"]["error"]["code"], "IDEM_CONFLICT");
+
+        // 4. Terminal open + GUI co-attach (90x28) + MCP write/read (must preserve 90x28 & GUI term_num!)
+        let opened = call(
+            9,
+            "kuku_term_open",
+            json!({"host_id":"mcp-e2e-host","cols":90,"rows":28,"custom_title":"e2e-pty"}),
+        )
+        .await;
+        assert_eq!(opened["result"]["isError"], false);
+        let term_id = opened["result"]["structuredContent"]["session"]["term_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (gui_sum, gui_term_num, _, _) = client
+            .attach_terminal("display-0", &term_id, 90, 28, None)
+            .await
+            .expect("GUI co-attach");
+        assert_eq!((gui_sum.cols, gui_sum.rows), (90, 28));
+
+        let term_w = call(
+            10,
+            "kuku_term_write",
+            json!({"host_id":"mcp-e2e-host","term_id":term_id,"input":"echo TERM_E2E_42\n","wait_ms":250,"idem_key":"tw-1"}),
+        )
+        .await;
+        assert_eq!(term_w["result"]["isError"], false);
+        let term_r = call(
+            11,
+            "kuku_term_read",
+            json!({"host_id":"mcp-e2e-host","term_id":term_id,"screen_snapshot":true,"wait_ms":150}),
+        )
+        .await;
+        assert_eq!(term_r["result"]["isError"], false);
+        assert!(
+            term_r["result"]["structuredContent"]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("TERM_E2E_42")
+        );
+        // Verify GUI viewer's term_num still works (was not overwritten by MCP!) and size stayed 90x28
+        assert!(client.send_terminal_input(gui_term_num, b"").is_ok());
+        let terms_now = client.list_terminals("display-0").await.unwrap();
+        let cur_term = terms_now.iter().find(|s| s.term_id == term_id).unwrap();
+        assert_eq!((cur_term.cols, cur_term.rows), (90, 28));
+        let _ = call(
+            12,
+            "kuku_term_signal",
+            json!({"host_id":"mcp-e2e-host","term_id":term_id,"signal":"sigint","idem_key":"ts-1"}),
+        )
+        .await;
+        let closed = call(
+            13,
+            "kuku_term_close",
+            json!({"host_id":"mcp-e2e-host","term_id":term_id,"force_kill":true}),
+        )
+        .await;
+        assert_eq!(closed["result"]["isError"], false);
+
+        // 5. Filesystem write (with Windows backslash path!), read & list
+        let fs_w = call(
+            14,
+            "kuku_fs_write_text",
+            json!({"host_id":"mcp-e2e-host","path":"sub\\mcp_test.txt","content":"hello-mcp-fs","idem_key":"fw-1"}),
+        )
+        .await;
+        assert_eq!(fs_w["result"]["isError"], false);
+        let fs_r = call(
+            15,
+            "kuku_fs_read_text",
+            json!({"host_id":"mcp-e2e-host","path":"/sub/mcp_test.txt"}),
+        )
+        .await;
+        assert_eq!(fs_r["result"]["isError"], false);
+        assert_eq!(fs_r["result"]["structuredContent"]["content"], "hello-mcp-fs");
+        let fs_l = call(
+            16,
+            "kuku_fs_list",
+            json!({"host_id":"mcp-e2e-host","path":"/sub"}),
+        )
+        .await;
+        assert_eq!(fs_l["result"]["isError"], false);
+
+        // 6. Clipboard set & get
+        let cb_s = call(
+            17,
+            "kuku_clipboard_set",
+            json!({"host_id":"mcp-e2e-host","text":"kuku-clip-e2e","idem_key":"cb-1"}),
+        )
+        .await;
+        assert_eq!(cb_s["result"]["isError"], false);
+        let cb_g = call(18, "kuku_clipboard_get", json!({"host_id":"mcp-e2e-host"})).await;
+        assert_eq!(cb_g["result"]["structuredContent"]["text"], "kuku-clip-e2e");
+
+        // 7. Screen capture (full + cropped ROI) + unsubscribe_stream() + 1.15s wait -> ZERO FRAME_STALE deadlock!
+        client.subscribe_stream("display-0", 15).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        client.unsubscribe_stream().await.unwrap();
+        let cap = call(
+            19,
+            "kuku_screen_capture",
+            json!({"host_id":"mcp-e2e-host","max_edge":640,"rect":{"x":10,"y":10,"width":300,"height":200}}),
+        )
+        .await;
+        assert_eq!(cap["result"]["isError"], false);
+        let snap_tok = cap["result"]["structuredContent"]["snapshot_token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        tokio::time::sleep(std::time::Duration::from_millis(1150)).await;
+
+        let ui = call(20, "kuku_ui_tree", json!({"host_id":"mcp-e2e-host"})).await;
+        assert_eq!(ui["result"]["isError"], false);
+        assert_eq!(ui["result"]["structuredContent"]["nodes"][0]["title"], "Confirm");
+
+        let click = call(
+            21,
+            "kuku_pointer_action",
+            json!({"host_id":"mcp-e2e-host","snapshot_token":snap_tok,"action":"click","x":50,"y":50,"idem_key":"ptr-1"}),
+        )
+        .await;
+        assert_eq!(click["result"]["isError"], false, "zero-stream click must NOT deadlock with FRAME_STALE: {click}");
+        assert_eq!(click["result"]["structuredContent"]["confirmation"], "acked");
+
+        let kb = call(
+            22,
+            "kuku_keyboard_type",
+            json!({"host_id":"mcp-e2e-host","text":"hello","idem_key":"kb-1"}),
+        )
+        .await;
+        assert_eq!(kb["result"]["isError"], false);
+
+        let seq = call(
+            23,
+            "kuku_action_sequence",
+            json!({
+                "host_id":"mcp-e2e-host",
+                "snapshot_token":snap_tok,
+                "idem_key":"seq-1",
+                "steps":[
+                    {"kind":"click","x":20,"y":20},
+                    {"kind":"type","text":"ok"}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(seq["result"]["isError"], false);
+
+        let disc = call(24, "kuku_disconnect", json!({"host_id":"mcp-e2e-host"})).await;
+        assert_eq!(disc["result"]["isError"], false);
+
+        let _ = stop_tx.send(true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

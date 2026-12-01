@@ -204,13 +204,14 @@ fn discover_candidate_gateways_and_local_v4() -> (Option<Ipv4Addr>, Vec<Ipv4Addr
     if let Ok(routes) = std::fs::read_to_string("/proc/net/route") {
         for line in routes.lines().skip(1) {
             let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() >= 3 && cols[1] == "00000000" {
-                if let Ok(gw_le) = u32::from_str_radix(cols[2], 16) {
-                    let b = gw_le.to_le_bytes();
-                    let gw = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
-                    if is_strict_private_gateway_v4(gw) && !gateways.contains(&gw) {
-                        gateways.push(gw);
-                    }
+            if cols.len() >= 3
+                && cols[1] == "00000000"
+                && let Ok(gw_le) = u32::from_str_radix(cols[2], 16)
+            {
+                let b = gw_le.to_le_bytes();
+                let gw = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+                if is_strict_private_gateway_v4(gw) && !gateways.contains(&gw) {
+                    gateways.push(gw);
                 }
             }
         }
@@ -250,9 +251,9 @@ fn try_nat_pmp_or_pcp(local_v4: Ipv4Addr, gateway: Ipv4Addr, krp_port: u16) -> O
     // 1. Try NAT-PMP (RFC 6886)
     let _ = sock.send_to(&[0u8, 0u8], gw_addr);
     let mut buf = [0u8; 128];
-    if let Ok((n, src)) = sock.recv_from(&mut buf) {
-        if src.ip() == IpAddr::V4(gateway) {
-            if let Some(ext_ip) = parse_nat_pmp_external_ip_response(&buf[..n]) {
+    if let Ok((n, src)) = sock.recv_from(&mut buf)
+        && src.ip() == IpAddr::V4(gateway)
+            && let Some(ext_ip) = parse_nat_pmp_external_ip_response(&buf[..n]) {
                 let udp_req = encode_nat_pmp_map_request(false, krp_port, krp_port, LEASE_LIFETIME_SECS);
                 let _ = sock.send_to(&udp_req, gw_addr);
                 let ext_udp = sock
@@ -277,8 +278,6 @@ fn try_nat_pmp_or_pcp(local_v4: Ipv4Addr, gateway: Ipv4Addr, krp_port: u16) -> O
                     });
                 }
             }
-        }
-    }
 
     // 2. Try PCP v2 (RFC 6887)
     let nonce_udp: [u8; 12] = rand::random();
@@ -286,26 +285,22 @@ fn try_nat_pmp_or_pcp(local_v4: Ipv4Addr, gateway: Ipv4Addr, krp_port: u16) -> O
     let _ = sock.send_to(&pcp_udp, gw_addr);
     let mut pcp_ip: Option<Ipv4Addr> = None;
     let mut pcp_ext_udp: Option<u16> = None;
-    if let Ok((n, src)) = sock.recv_from(&mut buf) {
-        if src.ip() == IpAddr::V4(gateway) {
-            if let Some((ip, port)) = parse_pcp_map_response(&buf[..n], &nonce_udp, false, krp_port) {
+    if let Ok((n, src)) = sock.recv_from(&mut buf)
+        && src.ip() == IpAddr::V4(gateway)
+            && let Some((ip, port)) = parse_pcp_map_response(&buf[..n], &nonce_udp, false, krp_port) {
                 pcp_ip = Some(ip);
                 pcp_ext_udp = Some(port);
             }
-        }
-    }
     let nonce_tcp: [u8; 12] = rand::random();
     let pcp_tcp = encode_pcp_map_request(local_v4, &nonce_tcp, true, krp_port, krp_port, LEASE_LIFETIME_SECS);
     let _ = sock.send_to(&pcp_tcp, gw_addr);
     let mut pcp_ext_tcp: Option<u16> = None;
-    if let Ok((n, src)) = sock.recv_from(&mut buf) {
-        if src.ip() == IpAddr::V4(gateway) {
-            if let Some((ip, port)) = parse_pcp_map_response(&buf[..n], &nonce_tcp, true, krp_port) {
+    if let Ok((n, src)) = sock.recv_from(&mut buf)
+        && src.ip() == IpAddr::V4(gateway)
+            && let Some((ip, port)) = parse_pcp_map_response(&buf[..n], &nonce_tcp, true, krp_port) {
                 pcp_ip = pcp_ip.or(Some(ip));
                 pcp_ext_tcp = Some(port);
             }
-        }
-    }
     if let Some(ext_ip) = pcp_ip.filter(|_| pcp_ext_tcp.is_some() || pcp_ext_udp.is_some()) {
         return Some(PortMapSnapshot {
             external_ip: Some(ext_ip),
@@ -479,12 +474,11 @@ fn try_upnp_igd(local_v4: Ipv4Addr, krp_port: u16) -> Option<PortMapSnapshot> {
         }
         let resp = String::from_utf8_lossy(&buf[..n]);
         for line in resp.lines() {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("location") {
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("location") {
                     location_url = Some(v.trim().to_owned());
                     break;
                 }
-            }
         }
         if location_url.is_some() {
             break;

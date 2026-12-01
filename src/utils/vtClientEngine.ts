@@ -113,11 +113,7 @@ function blankCell(style: VtCellStyle = DEFAULT_STYLE): VtCell {
 }
 
 function blankRow(cols: number, style: VtCellStyle = DEFAULT_STYLE): VtCell[] {
-  const row: VtCell[] = new Array(cols);
-  for (let i = 0; i < cols; i++) {
-    row[i] = blankCell(style);
-  }
-  return row;
+  return Array.from({ length: cols }, () => blankCell(style));
 }
 
 function stylesEqual(a: VtCellStyle, b: VtCellStyle): boolean {
@@ -928,10 +924,18 @@ export function encodeTerminalKeyEvent(
   },
   appCursorKeys: boolean
 ): string | null {
-  // Reserve Cmd+C / Cmd+V / Ctrl+Shift+C / Ctrl+Shift+V for clipboard shortcuts handled by UI
+  // Reserve Cmd+C/V, Ctrl+Shift+C/V, and plain Ctrl+V (without Alt) for clipboard shortcuts
+  // so WebView2 / WebKitGTK fires native `onPaste` (supporting both text and image paste!).
+  // Use Ctrl+Alt+V if literal SYN (\x16) is ever needed.
   if (e.metaKey) return null;
   if (e.ctrlKey && e.shiftKey && (e.key === "C" || e.key === "V" || e.key === "c" || e.key === "v")) {
     return null;
+  }
+  if (e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "v" || e.key === "V")) {
+    return null;
+  }
+  if (e.ctrlKey && e.altKey && !e.shiftKey && (e.key === "v" || e.key === "V")) {
+    return "\x16";
   }
 
   if (e.key === "Enter") {
@@ -989,6 +993,28 @@ export function encodeTerminalKeyEvent(
   }
   if (e.key === "PageDown") {
     return modParam > 1 ? `\x1b[6;${modParam}~` : "\x1b[6~";
+  }
+
+  // Standard xterm F1–F12 function keys (essential for htop / btop / mc / tmux)
+  const fnKeyMap: Record<string, [string, string]> = {
+    F1: ["\x1bOP", "1;P"],
+    F2: ["\x1bOQ", "1;Q"],
+    F3: ["\x1bOR", "1;R"],
+    F4: ["\x1bOS", "1;S"],
+    F5: ["\x1b[15~", "15;~"],
+    F6: ["\x1b[17~", "17;~"],
+    F7: ["\x1b[18~", "18;~"],
+    F8: ["\x1b[19~", "19;~"],
+    F9: ["\x1b[20~", "20;~"],
+    F10: ["\x1b[21~", "21;~"],
+    F11: ["\x1b[23~", "23;~"],
+    F12: ["\x1b[24~", "24;~"],
+  };
+  if (fnKeyMap[e.key]) {
+    const [base, modSpec] = fnKeyMap[e.key];
+    if (modParam <= 1) return base;
+    const [prefix, suffix] = modSpec.split(";");
+    return `\x1b[${prefix};${modParam}${suffix}`;
   }
 
   // Ctrl + A..Z / [ \ ] ^ _

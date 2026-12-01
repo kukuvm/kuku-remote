@@ -194,11 +194,10 @@ pub async fn start_desktop_qr_challenge(
     cloud_url: Option<String>,
 ) -> Result<DesktopQrLoginChallengeView, String> {
     // Shut down any previous QR challenge listener
-    if let Ok(mut slot) = state.qr_challenge.lock() {
-        if let Some(prev) = slot.take() {
+    if let Ok(mut slot) = state.qr_challenge.lock()
+        && let Some(prev) = slot.take() {
             let _ = prev.shutdown_tx.send(true);
         }
-    }
 
     let resolved_cloud = cloud_url
         .map(|s| s.trim().trim_end_matches('/').to_owned())
@@ -309,27 +308,24 @@ pub async fn start_desktop_qr_challenge(
                                     break;
                                 }
                                 read_len += n;
-                                if header_end.is_none() {
-                                    if let Some(pos) = buf[..read_len]
+                                if header_end.is_none()
+                                    && let Some(pos) = buf[..read_len]
                                         .windows(4)
                                         .position(|w| w == b"\r\n\r\n")
                                     {
                                         let hdr_str = String::from_utf8_lossy(&buf[..pos]);
                                         for line in hdr_str.lines() {
-                                            if let Some((k, v)) = line.split_once(':') {
-                                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                            if let Some((k, v)) = line.split_once(':')
+                                                && k.trim().eq_ignore_ascii_case("content-length") {
                                                     content_len = v.trim().parse::<usize>().unwrap_or(0);
                                                 }
-                                            }
                                         }
                                         header_end = Some(pos + 4);
                                     }
-                                }
-                                if let Some(he) = header_end {
-                                    if read_len >= he + content_len || read_len >= buf.len() {
+                                if let Some(he) = header_end
+                                    && (read_len >= he + content_len || read_len >= buf.len()) {
                                         break;
                                     }
-                                }
                             }
                             Some(())
                         }).await;
@@ -353,15 +349,13 @@ pub async fn start_desktop_qr_challenge(
                                 write_http_json(&mut sock, 401, r#"{"error":"invalid qr nonce"}"#).await;
                                 return;
                             }
-                            if let Ok(mut g) = slot_conn.lock() {
-                                if let Some(ref mut ch) = *g {
-                                    if ch.qr_id == exp_id && ch.status == "pending" {
+                            if let Ok(mut g) = slot_conn.lock()
+                                && let Some(ref mut ch) = *g
+                                    && ch.qr_id == exp_id && ch.status == "pending" {
                                         ch.status = "scanned".into();
                                         ch.scanner_email = parsed.scanner_email;
                                         ch.scanner_name = parsed.scanner_name;
                                     }
-                                }
-                            }
                             write_http_json(&mut sock, 200, r#"{"ok":true}"#).await;
                         } else if first_line.starts_with("POST /qr/confirm") {
                             let Ok(parsed) = serde_json::from_slice::<LanQrConfirmBody>(body_slice) else {
@@ -373,17 +367,15 @@ pub async fn start_desktop_qr_challenge(
                                 return;
                             }
                             let mut accepted = false;
-                            if let Ok(mut g) = slot_conn.lock() {
-                                if let Some(ref mut ch) = *g {
-                                    if ch.qr_id == exp_id && ch.expires_at_ms > now_epoch_ms() {
+                            if let Ok(mut g) = slot_conn.lock()
+                                && let Some(ref mut ch) = *g
+                                    && ch.qr_id == exp_id && ch.expires_at_ms > now_epoch_ms() {
                                         ch.status = "confirmed".into();
                                         ch.trust_mode = parsed.trust_mode;
                                         ch.idle_timeout_mins = parsed.idle_timeout_mins.clamp(5, 720);
                                         ch.confirmed_login = Some((parsed.login, parsed.cloud_url));
                                         accepted = true;
                                     }
-                                }
-                            }
                             if accepted {
                                 write_http_json(&mut sock, 200, r#"{"ok":true}"#).await;
                             } else {
@@ -481,9 +473,9 @@ pub async fn poll_desktop_qr_challenge(
         )
     };
 
-    if ready_login.is_none() {
-        if let Some((c_url, cid, csec)) = cloud_poll_info {
-            if let Ok(Ok(CloudQrStatusResponse {
+    if ready_login.is_none()
+        && let Some((c_url, cid, csec)) = cloud_poll_info
+            && let Ok(Ok(CloudQrStatusResponse {
                 status: c_st,
                 scanner_email: c_em,
                 scanner_name: c_nm,
@@ -500,26 +492,21 @@ pub async fn poll_desktop_qr_challenge(
                     status = "scanned".into();
                     scanner_email = c_em.clone();
                     scanner_name = c_nm.clone();
-                    if let Ok(mut g) = state.qr_challenge.lock() {
-                        if let Some(ref mut ch) = *g {
-                            if ch.qr_id == qr_id {
+                    if let Ok(mut g) = state.qr_challenge.lock()
+                        && let Some(ref mut ch) = *g
+                            && ch.qr_id == qr_id {
                                 ch.status = "scanned".into();
                                 ch.scanner_email = c_em;
                                 ch.scanner_name = c_nm;
                             }
-                        }
-                    }
-                } else if c_st == "confirmed" {
-                    if let Some(lg) = c_login {
+                } else if c_st == "confirmed"
+                    && let Some(lg) = c_login {
                         status = "confirmed".into();
                         trust_mode = c_tm;
                         idle_timeout_mins = c_idle.clamp(5, 720);
                         ready_login = Some((lg, Some(c_url)));
                     }
-                }
             }
-        }
-    }
 
     let tm_str = match trust_mode {
         DeviceTrustMode::Temporary => "temporary",
@@ -528,11 +515,10 @@ pub async fn poll_desktop_qr_challenge(
     .to_owned();
 
     if let Some((login_resp, login_cloud_url)) = ready_login {
-        if let Ok(mut g) = state.qr_challenge.lock() {
-            if let Some(prev) = g.take() {
+        if let Ok(mut g) = state.qr_challenge.lock()
+            && let Some(prev) = g.take() {
                 let _ = prev.shutdown_tx.send(true);
             }
-        }
         let session = crate::commands::activate_logged_in_session(
             state,
             login_resp,

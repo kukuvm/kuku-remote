@@ -60,6 +60,15 @@ export function formatControllerActivityText(
         : t("kuku.guardActLaunchApp");
     case "privacy_blackout":
       return t("kuku.guardActBlackout");
+    case "terminal_open":
+    case "mcp_terminal_open":
+      return t("terminal.toolRemoteTerminal");
+    case "exec_command":
+    case "mcp_exec_command":
+      return shortDetail ? `CLI: ${shortDetail}` : "CLI";
+    case "mcp_screen_capture":
+    case "mcp_ui_tree":
+      return "MCP";
     default:
       return t("kuku.guardActViewing");
   }

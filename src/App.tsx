@@ -1256,8 +1256,13 @@ export default function App() {
       manualDisconnectIdsRef.current.delete(view.host_id);
       pendingReconnectRef.current.delete(view.host_id);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-      await refreshHosts();
       setSelectedHostId(view.host_id);
+      if (dest === "terminal") {
+        // Switch straight into Remote Terminal without blocking on a redundant host-list IPC round-trip.
+        void refreshHosts();
+      } else {
+        await refreshHosts();
+      }
       if (view.targets.length > 0) {
         const chosen =
           (preferredTargetId
@@ -4944,7 +4949,7 @@ export default function App() {
               }
             })
             .catch((e) => showToast(String(e)));
-        } else {
+        } else if (isMobileClient()) {
           void remoteApi
             .requestAndroidCapturePermission()
             .then(() => {
@@ -4956,6 +4961,8 @@ export default function App() {
               }
             })
             .catch((e) => showToast(String(e)));
+        } else {
+          showToast(t("terminal.readyForLinuxHint", { defaultValue: "Linux desktop screen capture is currently unavailable; Remote Terminal & File Transfer are ready." }));
         }
       }}
       onOpenA11yWizard={() => {

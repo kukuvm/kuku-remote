@@ -30,6 +30,13 @@ use crate::{
     spawn_standalone_remote_window, spawn_vm_remote_window, untrack_remote_vm_window,
 };
 
+type HostRegistrationTuple = (
+    u16,
+    Vec<String>,
+    Vec<RemoteTargetSummary>,
+    Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
+);
+
 #[tauri::command]
 pub fn get_build_flavor_info(state: State<'_, RemoteAppState>) -> BuildFlavorInfo {
     let flavor = active_apk_flavor();
@@ -177,12 +184,7 @@ pub async fn sign_in_pioneer_account(
                 target_os = "linux"
             )
         ))]
-        let (krp_port, lan_addrs, targets, host_backend): (
-            u16,
-            Vec<String>,
-            Vec<RemoteTargetSummary>,
-            Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
-        ) = {
+        let (krp_port, lan_addrs, targets, host_backend): HostRegistrationTuple = {
             state
                 .agent_backend
                 .set_bound_user_id(Some(res.lease.user_id.clone()));
@@ -211,12 +213,7 @@ pub async fn sign_in_pioneer_account(
                 target_os = "linux"
             )
         )))]
-        let (krp_port, lan_addrs, targets, host_backend): (
-            u16,
-            Vec<String>,
-            Vec<RemoteTargetSummary>,
-            Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
-        ) = (0, Vec::new(), Vec::new(), None);
+        let (krp_port, lan_addrs, targets, host_backend): HostRegistrationTuple = (0, Vec::new(), Vec::new(), None);
 
         let reg = MeshDeviceRegistration {
             device_id: state.device_id.clone(),
@@ -231,14 +228,24 @@ pub async fn sign_in_pioneer_account(
             requires_pin: {
                 #[cfg(all(
                     feature = "role-agent",
-                    any(target_os = "android", target_os = "macos", target_os = "windows")
+                    any(
+                        target_os = "android",
+                        target_os = "macos",
+                        target_os = "windows",
+                        target_os = "linux"
+                    )
                 ))]
                 {
                     state.agent_backend.requires_pin()
                 }
                 #[cfg(not(all(
                     feature = "role-agent",
-                    any(target_os = "android", target_os = "macos", target_os = "windows")
+                    any(
+                        target_os = "android",
+                        target_os = "macos",
+                        target_os = "windows",
+                        target_os = "linux"
+                    )
                 )))]
                 {
                     false
@@ -346,12 +353,7 @@ pub(crate) fn activate_logged_in_session(
                 target_os = "linux"
             )
         ))]
-        let (krp_port, lan_addrs, targets, host_backend): (
-            u16,
-            Vec<String>,
-            Vec<RemoteTargetSummary>,
-            Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
-        ) = {
+        let (krp_port, lan_addrs, targets, host_backend): HostRegistrationTuple = {
             state
                 .agent_backend
                 .set_bound_user_id(Some(res.lease.user_id.clone()));
@@ -381,12 +383,7 @@ pub(crate) fn activate_logged_in_session(
                 target_os = "linux"
             )
         )))]
-        let (krp_port, lan_addrs, targets, host_backend): (
-            u16,
-            Vec<String>,
-            Vec<RemoteTargetSummary>,
-            Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
-        ) = (0, Vec::new(), Vec::new(), None);
+        let (krp_port, lan_addrs, targets, host_backend): HostRegistrationTuple = (0, Vec::new(), Vec::new(), None);
 
         if !res.access_token.is_empty() {
             let reg = MeshDeviceRegistration {
@@ -465,11 +462,10 @@ pub(crate) fn activate_logged_in_session(
 }
 
 pub(crate) fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> AccountSessionView {
-    if let Ok(mut ch) = state.cloud_handle.lock() {
-        if let Some(prev) = ch.take() {
+    if let Ok(mut ch) = state.cloud_handle.lock()
+        && let Some(prev) = ch.take() {
             prev.shutdown();
         }
-    }
     #[cfg(feature = "role-agent")]
     {
         state.agent_backend.set_bound_user_id(None);
@@ -605,8 +601,8 @@ pub async fn remote_sign_out_desktop_device(
         })
         .unwrap_or((None, None, None));
 
-    if !succeeded {
-        if let Some(addrs) = lan_addrs {
+    if !succeeded
+        && let Some(addrs) = lan_addrs {
             for addr in addrs {
                 if addr.trim().is_empty() || addr.ends_with(":0") {
                     continue;
@@ -633,7 +629,6 @@ pub async fn remote_sign_out_desktop_device(
                 }
             }
         }
-    }
 
     // 3. Revoke on KuKu Cloud & push `RemoteAccountSignOut` over `/v1/signal`
     if let (Some(url), Some(tok)) = (acc_url, acc_tok) {
@@ -670,7 +665,11 @@ pub async fn list_cloud_mesh_nodes(state: State<'_, RemoteAppState>) -> Result<V
     let (Some(url), Some(tok)) = (url_opt, token_opt) else {
         return Ok(Vec::new());
     };
-    CloudClient::new(&url).list_nodes(&tok).await
+    let nodes = CloudClient::new(&url).list_nodes(&tok).await?;
+    if let Ok(bytes) = serde_json::to_vec(&nodes) {
+        let _ = std::fs::write(state.data_dir.join("mesh_peers_cache.json"), bytes);
+    }
+    Ok(nodes)
 }
 
 #[tauri::command]
@@ -970,11 +969,10 @@ pub async fn connect_cloud_relay_node(
         policy: ticket.policy,
         targets: client.cached_targets(),
     };
-    if let Ok(mut map) = state.clients.lock() {
-        if let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
+    if let Ok(mut map) = state.clients.lock()
+        && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
             prev.disconnect();
         }
-    }
     Ok(view)
 }
 
@@ -1017,11 +1015,10 @@ pub fn add_self_hosted_relay(
     let clean_pk = server_pubkey_hex
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
-    if let Some(ref pk) = clean_pk {
-        if pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit()) {
+    if let Some(ref pk) = clean_pk
+        && (pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit())) {
             return Err("server_pubkey_hex must be 64 hex chars (Ed25519 public key)".into());
         }
-    }
     let label = if name.trim().is_empty() {
         clean_ws.clone()
     } else {
@@ -1100,11 +1097,10 @@ pub async fn connect_self_hosted_room_node(
         policy: client.cached_policy(),
         targets: client.cached_targets(),
     };
-    if let Ok(mut map) = state.clients.lock() {
-        if let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
+    if let Ok(mut map) = state.clients.lock()
+        && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
             prev.disconnect();
         }
-    }
     Ok(view)
 }
 
@@ -1137,11 +1133,10 @@ fn current_private_cloud_status(state: &RemoteAppState) -> PrivateCloudStatusVie
 }
 
 fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
-    if let Ok(mut guard) = state.standby_sh_shutdown.lock() {
-        if let Some(prev) = guard.take() {
+    if let Ok(mut guard) = state.standby_sh_shutdown.lock()
+        && let Some(prev) = guard.take() {
             let _ = prev.send(true);
         }
-    }
     #[cfg(feature = "role-agent")]
     {
         let standby_active = state
@@ -1293,8 +1288,8 @@ pub async fn connect_private_cloud_peer_id(
     let _conn_guard = conn_lock.lock().await;
 
     // 0. 0ms instant reuse if this host is already connected in `state.clients`.
-    if let Ok(map) = state.clients.lock() {
-        if let Some(c) = map.values().find(|c| {
+    if let Ok(map) = state.clients.lock()
+        && let Some(c) = map.values().find(|c| {
             c.is_connected()
                 && (kuku_proto::derive_peer_code(&c.host_id) == clean_code
                     || c.host_id == clean_code)
@@ -1311,7 +1306,6 @@ pub async fn connect_private_cloud_peer_id(
                 targets: c.cached_targets(),
             });
         }
-    }
 
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
 
@@ -1355,11 +1349,10 @@ pub async fn connect_private_cloud_peer_id(
             policy: client.cached_policy(),
             targets: client.cached_targets(),
         };
-        if let Ok(mut map) = state.clients.lock() {
-            if let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
+        if let Ok(mut map) = state.clients.lock()
+            && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
                 prev.disconnect();
             }
-        }
         return Ok(view);
     }
 
@@ -1440,11 +1433,10 @@ pub async fn connect_private_cloud_peer_id(
         policy: client.cached_policy(),
         targets: client.cached_targets(),
     };
-    if let Ok(mut map) = state.clients.lock() {
-        if let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
+    if let Ok(mut map) = state.clients.lock()
+        && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
             prev.disconnect();
         }
-    }
     Ok(view)
 }
 
@@ -1463,14 +1455,13 @@ pub async fn smart_connect_mesh_node(
     let conn_lock = state.connect_lock_for(&node.device_id);
     let _conn_guard = conn_lock.lock().await;
     if force_reconnect.unwrap_or(false) {
-        if let Ok(mut map) = state.clients.lock() {
-            if let Some(stale) = map.remove(&node.device_id) {
+        if let Ok(mut map) = state.clients.lock()
+            && let Some(stale) = map.remove(&node.device_id) {
                 stale.disconnect();
             }
-        }
-    } else if let Ok(map) = state.clients.lock() {
-        if let Some(existing) = map.get(&node.device_id) {
-            if existing.is_connected() {
+    } else if let Ok(map) = state.clients.lock()
+        && let Some(existing) = map.get(&node.device_id)
+            && existing.is_connected() {
                 return Ok(ConnectedHostView {
                     host_id: existing.host_id.clone(),
                     host_name: existing.host_name.clone(),
@@ -1483,8 +1474,6 @@ pub async fn smart_connect_mesh_node(
                     targets: existing.cached_targets(),
                 });
             }
-        }
-    }
     let (url_opt, token_opt, self_uid_opt) = state
         .account
         .read()
@@ -1548,11 +1537,10 @@ pub async fn smart_connect_mesh_node(
         policy: client.cached_policy(),
         targets: client.cached_targets(),
     };
-    if let Ok(mut map) = state.clients.lock() {
-        if let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
+    if let Ok(mut map) = state.clients.lock()
+        && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
             prev.disconnect();
         }
-    }
     Ok(view)
 }
 
@@ -1562,11 +1550,10 @@ pub async fn reset_remote_network_stack(
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
     if let Ok(mut map) = state.clients.lock() {
-        if let Some(hid) = evict_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(prev) = map.remove(hid) {
+        if let Some(hid) = evict_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Some(prev) = map.remove(hid) {
                 prev.disconnect();
             }
-        }
         map.retain(|_, c| {
             if c.is_connected() {
                 let _ = c.rebind_udp_fast_path();
@@ -1578,11 +1565,10 @@ pub async fn reset_remote_network_stack(
         });
     }
     kuku_remote::reset_network_transports();
-    if let Ok(g) = state.cloud_handle.lock() {
-        if let Some(h) = g.as_ref() {
+    if let Ok(g) = state.cloud_handle.lock()
+        && let Some(h) = g.as_ref() {
             h.reconnect_now();
         }
-    }
     Ok(())
 }
 
@@ -1663,8 +1649,8 @@ pub async fn connect_remote_host(
     state: State<'_, RemoteAppState>,
 ) -> Result<ConnectedHostView, String> {
     let clean_addr = format_host_port(&addr, kuku_proto::DEFAULT_KRP_PORT);
-    if let Ok(map) = state.clients.lock() {
-        if let Some(existing) = map.values().find(|c| c.is_connected() && c.addr == clean_addr) {
+    if let Ok(map) = state.clients.lock()
+        && let Some(existing) = map.values().find(|c| c.is_connected() && c.addr == clean_addr) {
             return Ok(ConnectedHostView {
                 host_id: existing.host_id.clone(),
                 host_name: existing.host_name.clone(),
@@ -1677,7 +1663,6 @@ pub async fn connect_remote_host(
                 targets: existing.cached_targets(),
             });
         }
-    }
     let (token_opt, acc_uid_opt) = state
         .account
         .read()
@@ -1750,15 +1735,14 @@ pub async fn connect_remote_host(
                 .and_then(|b| b.host_identity_pubkey_hex.clone())
         })
     });
-    if let Some(ref expected) = expected_pk {
-        if let Err(err) = client.verify_pinned_host_identity(expected) {
+    if let Some(ref expected) = expected_pk
+        && let Err(err) = client.verify_pinned_host_identity(expected) {
             client.disconnect();
             if let Some(mut p) = clean_pin {
                 kuku_remote::zeroize_string(&mut p);
             }
             return Err(err);
         }
-    }
 
     let view = ConnectedHostView {
         host_id: client.host_id.clone(),
@@ -1772,11 +1756,10 @@ pub async fn connect_remote_host(
         targets: client.cached_targets(),
     };
 
-    if let Ok(mut map) = state.clients.lock() {
-        if let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
+    if let Ok(mut map) = state.clients.lock()
+        && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
             prev.disconnect();
         }
-    }
 
     // Persist bookmark ONLY after handshake & identity verification succeed (`docs/11` §8.4)
     if remember {
@@ -1804,11 +1787,10 @@ pub fn disconnect_remote_host(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) {
-    if let Ok(mut map) = state.clients.lock() {
-        if let Some(c) = map.remove(&host_id) {
+    if let Ok(mut map) = state.clients.lock()
+        && let Some(c) = map.remove(&host_id) {
             c.disconnect();
         }
-    }
     close_remote_windows_for_host(&app, &host_id);
     let _ = app.emit(
         "remote-host-manually-disconnected",
@@ -1983,9 +1965,9 @@ pub async fn reconnect_host_via_relay(
     // Strict Direct-P2P Cost Protection Policy:
     // Whenever Direct P2P (physical NIC or virtual NIC) is active, manually switching to paid
     // Official Relay is strictly forbidden! Only a user-owned Private Self-Hosted Relay is allowed.
-    if let Ok(map) = state.clients.lock() {
-        if let Some(existing) = map.get(&host_id) {
-            if existing.is_connected() && existing.transport_kind == TransportPathKind::DirectP2p {
+    if let Ok(map) = state.clients.lock()
+        && let Some(existing) = map.get(&host_id)
+            && existing.is_connected() && existing.transport_kind == TransportPathKind::DirectP2p {
                 let has_private_sh = state
                     .standby_sh_config
                     .read()
@@ -1997,8 +1979,6 @@ pub async fn reconnect_host_via_relay(
                     return Err("当前已建立 P2P 高速直连通道，系统禁止手动切换至官方中继".into());
                 }
             }
-        }
-    }
 
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
 
@@ -2031,11 +2011,10 @@ pub async fn reconnect_host_via_relay(
             policy: client.cached_policy(),
             targets: client.cached_targets(),
         };
-        if let Ok(mut map) = state.clients.lock() {
-            if let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
+        if let Ok(mut map) = state.clients.lock()
+            && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
                 prev.disconnect();
             }
-        }
         return Ok(view);
     }
 
@@ -2070,11 +2049,10 @@ fn compute_local_nic_hash_cached() -> u64 {
             0,
         ))
     });
-    if let Ok(g) = cell.lock() {
-        if g.0.elapsed() < std::time::Duration::from_millis(1500) && g.1 != 0 {
+    if let Ok(g) = cell.lock()
+        && g.0.elapsed() < std::time::Duration::from_millis(1500) && g.1 != 0 {
             return g.1;
         }
-    }
     let mut ips = kuku_remote::detect_local_lan_ips(0);
     ips.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2177,8 +2155,7 @@ pub async fn try_silent_upgrade_connection(
             kuku_remote::invalidate_udp_preflight_cache();
             if let Some(lan_addr) =
                 kuku_remote::discovery::probe_lan_peer_instant(clean_hid, &[], 180).await
-            {
-                if let Ok(Ok(lan_client)) = tokio::time::timeout(
+                && let Ok(Ok(lan_client)) = tokio::time::timeout(
                     std::time::Duration::from_millis(650),
                     KrpRemoteClient::connect_with_account(
                         &lan_addr,
@@ -2205,15 +2182,14 @@ pub async fn try_silent_upgrade_connection(
                             targets: lan_client.cached_targets(),
                         };
                         let mut swapped = false;
-                        if let Ok(mut map) = state.clients.lock() {
-                            if map
+                        if let Ok(mut map) = state.clients.lock()
+                            && map
                                 .get(clean_hid)
                                 .is_some_and(|cur| Arc::ptr_eq(cur, &existing) && cur.is_connected())
                             {
                                 map.insert(clean_hid.to_owned(), Arc::clone(&lan_client));
                                 swapped = true;
                             }
-                        }
                         if swapped {
                             existing.disconnect();
                             return Ok(Some(view));
@@ -2224,7 +2200,6 @@ pub async fn try_silent_upgrade_connection(
                         lan_client.disconnect();
                     }
                 }
-            }
         }
         if !existing.is_udp_active() || nic_changed.unwrap_or(false) {
             let _ = existing.rebind_udp_fast_path();
@@ -2240,16 +2215,15 @@ pub async fn try_silent_upgrade_connection(
     if let (Some(cc), Some(tok)) = (
         cloud_client.as_ref(),
         token_opt.as_deref().filter(|s| !s.trim().is_empty()),
-    ) {
-        if let Ok(Ok(nodes)) =
+    )
+        && let Ok(Ok(nodes)) =
             tokio::time::timeout(std::time::Duration::from_millis(1800), cc.list_nodes(tok)).await
         {
             fresh_node_opt = nodes.into_iter().find(|n| n.device_id == clean_hid);
         }
-    }
-    if fresh_node_opt.is_none() {
-        if let Some(ref sh) = standby_sh {
-            if let Ok(Ok(peers)) = tokio::time::timeout(
+    if fresh_node_opt.is_none()
+        && let Some(ref sh) = standby_sh
+            && let Ok(Ok(peers)) = tokio::time::timeout(
                 std::time::Duration::from_millis(1500),
                 list_private_node_peers(&sh.ws_url, sh.access_token.as_deref()),
             )
@@ -2257,8 +2231,6 @@ pub async fn try_silent_upgrade_connection(
             {
                 fresh_node_opt = peers.into_iter().find(|n| n.device_id == clean_hid);
             }
-        }
-    }
 
     let probe_node = fresh_node_opt.unwrap_or_else(|| MeshNodeSummary {
         device_id: clean_hid.to_owned(),
@@ -2316,15 +2288,14 @@ pub async fn try_silent_upgrade_connection(
     };
 
     let mut swapped = false;
-    if let Ok(mut map) = state.clients.lock() {
-        if map
+    if let Ok(mut map) = state.clients.lock()
+        && map
             .get(clean_hid)
             .is_some_and(|cur| Arc::ptr_eq(cur, &existing) && cur.is_connected())
         {
             map.insert(clean_hid.to_owned(), Arc::clone(&direct_client));
             swapped = true;
         }
-    }
     if swapped {
         existing.disconnect();
         Ok(Some(view))
@@ -2791,8 +2762,8 @@ pub async fn ensure_remote_app_ready(
 
             let local_client_name = crate::resolve_local_device_name(&state.data_dir);
             let mut direct_conn = None;
-            if let Some(ref addr) = addr_opt {
-                if let Ok(Ok(c)) = tokio::time::timeout(
+            if let Some(ref addr) = addr_opt
+                && let Ok(Ok(c)) = tokio::time::timeout(
                     std::time::Duration::from_millis(800),
                     KrpRemoteClient::connect_with_account(
                         addr,
@@ -2807,7 +2778,6 @@ pub async fn ensure_remote_app_ready(
                 {
                     direct_conn = Some(c);
                 }
-            }
 
             let connected = if let Some(c) = direct_conn {
                 c
@@ -3268,19 +3238,16 @@ pub async fn open_vm_remote_window(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    if let Ok(client) = get_client(&state, &host_id) {
-        if client.is_connected() {
-            if let Some(tg) = client.cached_targets().into_iter().find(|t| t.id == target_id) {
-                if tg.status == "running" || tg.status == "online" {
+    if let Ok(client) = get_client(&state, &host_id)
+        && client.is_connected()
+            && let Some(tg) = client.cached_targets().into_iter().find(|t| t.id == target_id)
+                && (tg.status == "running" || tg.status == "online") {
                     let fps = tg.refresh_rate.max(60);
                     let tid = target_id.clone();
                     tauri::async_runtime::spawn(async move {
                         let _ = client.subscribe_stream(&tid, fps).await;
                     });
                 }
-            }
-        }
-    }
     spawn_vm_remote_window(
         &app,
         &host_id,
@@ -3305,11 +3272,10 @@ pub async fn close_current_remote_window(
             .filter(|s| !s.trim().is_empty())
             .or_else(|| tracked.as_ref().map(|(h, _, _)| h.clone()));
         if let Some(hid) = resolved_host {
-            if let Ok(mut map) = state.clients.lock() {
-                if let Some(c) = map.remove(&hid) {
+            if let Ok(mut map) = state.clients.lock()
+                && let Some(c) = map.remove(&hid) {
                     c.disconnect();
                 }
-            }
             close_remote_windows_for_host(&app, &hid);
             let _ = app.emit(
                 "remote-host-manually-disconnected",
@@ -3369,7 +3335,7 @@ pub fn take_pending_package_paths(state: State<'_, RemoteAppState>) -> Vec<Strin
 pub(crate) fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostStatusView {
     #[cfg(feature = "role-agent")]
     {
-        return state.agent_backend.status_view();
+        state.agent_backend.status_view()
     }
     #[cfg(not(feature = "role-agent"))]
     {
@@ -3434,16 +3400,15 @@ pub async fn set_agent_security_pin(
     #[cfg(not(feature = "role-agent"))]
     {
         let _ = (pin, state);
-        return Err("agent host role is not enabled in this edition".into());
+        Err("agent host role is not enabled in this edition".into())
     }
     #[cfg(feature = "role-agent")]
     {
         let cleaned = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-        if let Some(ref p) = cleaned {
-            if p.len() < 4 || p.len() > 16 {
+        if let Some(ref p) = cleaned
+            && (p.len() < 4 || p.len() > 16) {
                 return Err("安全码长度需为 4–16 位字符".into());
             }
-        }
         state.agent_backend.set_security_pin(cleaned);
         if state.agent_backend.bound_account_user_id().is_none()
             && !state.agent_backend.has_any_active_verification()
@@ -3476,7 +3441,7 @@ pub async fn set_agent_security_options(
             require_verify_for_same_account,
             state,
         );
-        return Err("agent host role is not enabled in this edition".into());
+        Err("agent host role is not enabled in this edition".into())
     }
     #[cfg(feature = "role-agent")]
     {
@@ -3496,7 +3461,7 @@ pub async fn rotate_agent_dynamic_token(
     #[cfg(not(feature = "role-agent"))]
     {
         let _ = state;
-        return Err("agent host role is not enabled in this edition".into());
+        Err("agent host role is not enabled in this edition".into())
     }
     #[cfg(feature = "role-agent")]
     {
@@ -3514,7 +3479,7 @@ pub async fn resolve_incoming_control_approval(
     #[cfg(not(feature = "role-agent"))]
     {
         let _ = (request_id, approved, state);
-        return Err("agent host role is not enabled in this edition".into());
+        Err("agent host role is not enabled in this edition".into())
     }
     #[cfg(feature = "role-agent")]
     {
@@ -3545,12 +3510,7 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
             target_os = "linux"
         )
     ))]
-    let (krp_port, lan_addrs, targets, host_backend): (
-        u16,
-        Vec<String>,
-        Vec<RemoteTargetSummary>,
-        Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
-    ) = if !state.agent_backend.is_shield_paused() && state.agent_backend.krp_port() > 0 {
+    let (krp_port, lan_addrs, targets, host_backend): HostRegistrationTuple = if !state.agent_backend.is_shield_paused() && state.agent_backend.krp_port() > 0 {
         (
             state.agent_backend.krp_port(),
             state.agent_backend.lan_addrs_if_listening(),
@@ -3570,12 +3530,7 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
             target_os = "linux"
         )
     )))]
-    let (krp_port, lan_addrs, targets, host_backend): (
-        u16,
-        Vec<String>,
-        Vec<RemoteTargetSummary>,
-        Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
-    ) = (0, Vec::new(), Vec::new(), None);
+    let (krp_port, lan_addrs, targets, host_backend): HostRegistrationTuple = (0, Vec::new(), Vec::new(), None);
 
     let reg = MeshDeviceRegistration {
         device_id: state.device_id.clone(),
@@ -3614,7 +3569,13 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
 pub(crate) fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
     #[cfg(all(
         feature = "role-agent",
-        any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+        any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        )
     ))]
     {
         if !state.agent_backend.should_auto_restore_hosting() {
@@ -3627,7 +3588,13 @@ pub(crate) fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
     }
     #[cfg(not(all(
         feature = "role-agent",
-        any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")
+        any(
+            target_os = "android",
+            target_os = "ios",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        )
     )))]
     let _ = state;
 }
@@ -3661,22 +3628,20 @@ pub(crate) fn stop_all_agent_sessions_inner(
     state: &RemoteAppState,
     reason: &str,
 ) -> AgentHostStatusView {
-    if let Ok(mut ch) = state.cloud_handle.lock() {
-        if let Some(prev) = ch.take() {
+    if let Ok(mut ch) = state.cloud_handle.lock()
+        && let Some(prev) = ch.take() {
             prev.shutdown();
         }
-    }
-    if let Ok(mut sh) = state.standby_sh_shutdown.lock() {
-        if let Some(prev) = sh.take() {
+    if let Ok(mut sh) = state.standby_sh_shutdown.lock()
+        && let Some(prev) = sh.take() {
             let _ = prev.send(true);
         }
-    }
     #[cfg(feature = "role-agent")]
     {
         state.agent_backend.mark_hosting_remembered(false);
         state.agent_backend.emergency_stop(reason);
         sync_cloud_mesh_registration_inner(state);
-        return state.agent_backend.status_view();
+        state.agent_backend.status_view()
     }
     #[cfg(not(feature = "role-agent"))]
     {
@@ -3743,7 +3708,7 @@ pub(crate) fn disconnect_active_agent_sessions_inner(
                 .start_lan_listener(kuku_proto::DEFAULT_KRP_PORT);
         }
         state.agent_backend.notify_guard_ui_changed();
-        return state.agent_backend.status_view();
+        state.agent_backend.status_view()
     }
     #[cfg(not(feature = "role-agent"))]
     {
@@ -3758,7 +3723,7 @@ pub(crate) fn resume_agent_hosting_inner(
     #[cfg(not(feature = "role-agent"))]
     {
         let _ = state;
-        return Err("agent host role is not enabled in this edition".into());
+        Err("agent host role is not enabled in this edition".into())
     }
     #[cfg(all(
         feature = "role-agent",
@@ -3913,7 +3878,7 @@ pub async fn set_agent_host_preferences(
             silent_autostart,
         );
         crate::desktop_tray::refresh_desktop_tray_and_guard(&app);
-        return Ok(state.agent_backend.status_view());
+        Ok(state.agent_backend.status_view())
     }
     #[cfg(not(feature = "role-agent"))]
     {
@@ -4038,7 +4003,7 @@ pub async fn request_mobile_screen_capture(app: AppHandle) -> Result<serde_json:
             return Err("当前版本未启用手机被控组件（请安装 KuKu 远程全能版或守护版）".into());
         };
         let h_app = app.clone();
-        return tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let h = h_app
                 .try_state::<crate::KukuAndroidAgentHandle>()
                 .ok_or_else(|| "Android agent plugin unavailable".to_owned())?;
@@ -4050,7 +4015,7 @@ pub async fn request_mobile_screen_capture(app: AppHandle) -> Result<serde_json:
         .and_then(|r| {
             let _ = handle;
             r
-        });
+        })
     }
     #[cfg(target_os = "ios")]
     {
@@ -4087,13 +4052,13 @@ pub fn open_mobile_permission_wizard(
         let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() else {
             return Err("当前版本未启用手机被控组件".into());
         };
-        return handle
+        handle
             .0
             .run_mobile_plugin::<serde_json::Value>(
                 "openPermissionWizard",
                 serde_json::json!({ "step": step }),
             )
-            .map_err(|e| format!("无法打开权限引导: {e}"));
+            .map_err(|e| format!("无法打开权限引导: {e}"))
     }
     #[cfg(not(all(target_os = "android", feature = "role-agent")))]
     {
@@ -4134,8 +4099,8 @@ pub fn check_mobile_biometric(app: AppHandle) -> bool {
     {
         use tauri::Manager;
         #[cfg(feature = "role-agent")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
-            if let Ok(res) =
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+            && let Ok(res) =
                 handle
                     .0
                     .run_mobile_plugin::<serde_json::Value>("checkBiometric", serde_json::json!({}))
@@ -4145,10 +4110,9 @@ pub fn check_mobile_biometric(app: AppHandle) -> bool {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
             }
-        }
         #[cfg(feature = "role-controller")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
-            if let Ok(res) =
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
+            && let Ok(res) =
                 handle
                     .0
                     .run_mobile_plugin::<serde_json::Value>("checkBiometric", serde_json::json!({}))
@@ -4158,8 +4122,7 @@ pub fn check_mobile_biometric(app: AppHandle) -> bool {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
             }
-        }
-        return false;
+        false
     }
     #[cfg(target_os = "ios")]
     {
@@ -4188,7 +4151,7 @@ pub async fn authenticate_mobile_biometric(
         let t = title.unwrap_or_else(|| "KuKu 远程安全锁".into());
         let s = subtitle.unwrap_or_else(|| "请验证指纹或生物识别解锁".into());
         let c = cancel_text.unwrap_or_else(|| "使用密码/手势".into());
-        return tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             use tauri::Manager;
             #[cfg(feature = "role-agent")]
             if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
@@ -4221,7 +4184,7 @@ pub async fn authenticate_mobile_biometric(
             Ok(false)
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
     }
     #[cfg(target_os = "ios")]
     {
@@ -4250,8 +4213,8 @@ pub async fn ensure_mobile_camera_permission(app: AppHandle) -> bool {
     {
         use tauri::Manager;
         #[cfg(feature = "role-agent")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
-            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+            && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
                 "ensureCameraPermission",
                 serde_json::json!({}),
             ) {
@@ -4260,10 +4223,9 @@ pub async fn ensure_mobile_camera_permission(app: AppHandle) -> bool {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
             }
-        }
         #[cfg(feature = "role-controller")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
-            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
+            && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>(
                 "ensureCameraPermission",
                 serde_json::json!({}),
             ) {
@@ -4272,8 +4234,7 @@ pub async fn ensure_mobile_camera_permission(app: AppHandle) -> bool {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
             }
-        }
-        return false;
+        false
     }
     #[cfg(target_os = "ios")]
     {
@@ -4317,18 +4278,16 @@ pub fn set_android_auto_pip_state(
             "height": height.max(9),
         });
         #[cfg(feature = "role-controller")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
-            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("setAutoPipState", payload.clone()) {
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
+            && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("setAutoPipState", payload.clone()) {
                 return res.get("allowed").and_then(|v| v.as_bool()).unwrap_or(false);
             }
-        }
         #[cfg(feature = "role-agent")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
-            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("setAutoPipState", payload) {
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+            && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("setAutoPipState", payload) {
                 return res.get("allowed").and_then(|v| v.as_bool()).unwrap_or(false);
             }
-        }
-        return false;
+        false
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -4352,30 +4311,28 @@ pub fn enter_android_pip_mode(
             "height": height.max(9),
         });
         #[cfg(feature = "role-controller")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>() {
-            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("enterPipMode", payload.clone()) {
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
+            && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("enterPipMode", payload.clone()) {
                 return AndroidPipResult {
                     entered: res.get("entered").and_then(|v| v.as_bool()).unwrap_or(false),
                     permission_required: res.get("permissionRequired").and_then(|v| v.as_bool()).unwrap_or(false),
                     supported: res.get("supported").and_then(|v| v.as_bool()).unwrap_or(false),
                 };
             }
-        }
         #[cfg(feature = "role-agent")]
-        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
-            if let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("enterPipMode", payload) {
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+            && let Ok(res) = handle.0.run_mobile_plugin::<serde_json::Value>("enterPipMode", payload) {
                 return AndroidPipResult {
                     entered: res.get("entered").and_then(|v| v.as_bool()).unwrap_or(false),
                     permission_required: res.get("permissionRequired").and_then(|v| v.as_bool()).unwrap_or(false),
                     supported: res.get("supported").and_then(|v| v.as_bool()).unwrap_or(false),
                 };
             }
-        }
-        return AndroidPipResult {
+        AndroidPipResult {
             entered: false,
             permission_required: false,
             supported: false,
-        };
+        }
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -4410,27 +4367,27 @@ pub async fn sync_dynamic_network_profile(
 fn current_update_platform_slot() -> &'static str {
     #[cfg(target_os = "windows")]
     {
-        return "win-x64";
+        "win-x64"
     }
     #[cfg(target_os = "macos")]
     {
-        return "darwin-arm64";
+        "darwin-arm64"
     }
     #[cfg(target_os = "linux")]
     {
-        return "linux-x64";
+        "linux-x64"
     }
     #[cfg(target_os = "ios")]
     {
-        return "ios";
+        "ios"
     }
     #[cfg(target_os = "android")]
     {
-        return match crate::active_apk_flavor() {
+        match crate::active_apk_flavor() {
             kuku_proto::AndroidApkFlavor::Controller => "android-controller",
             kuku_proto::AndroidApkFlavor::Agent => "android-agent",
             kuku_proto::AndroidApkFlavor::Full => "android-full",
-        };
+        }
     }
     #[cfg(not(any(
         target_os = "windows",
@@ -4473,7 +4430,7 @@ fn open_platform_external_url(app: &AppHandle, clean: &str) -> Result<(), String
             .arg(clean)
             .spawn()
             .map_err(|e| format!("无法打开浏览器: {e}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "windows")]
     {
@@ -4482,7 +4439,7 @@ fn open_platform_external_url(app: &AppHandle, clean: &str) -> Result<(), String
             .args(["url.dll,FileProtocolHandler", clean])
             .spawn()
             .map_err(|e| format!("无法打开浏览器: {e}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "linux")]
     {
@@ -4491,22 +4448,21 @@ fn open_platform_external_url(app: &AppHandle, clean: &str) -> Result<(), String
             .arg(clean)
             .spawn()
             .map_err(|e| format!("无法打开浏览器: {e}"))?;
-        return Ok(());
+        Ok(())
     }
     #[cfg(target_os = "android")]
     {
         use tauri::Manager;
         let payload = serde_json::json!({ "url": clean });
         #[cfg(feature = "role-controller")]
-        if let Some(ctrl) = app.try_state::<crate::KukuAndroidControllerHandle>() {
-            if ctrl
+        if let Some(ctrl) = app.try_state::<crate::KukuAndroidControllerHandle>()
+            && ctrl
                 .0
                 .run_mobile_plugin::<serde_json::Value>("openExternalUrl", payload.clone())
                 .is_ok()
             {
                 return Ok(());
             }
-        }
         #[cfg(feature = "role-agent")]
         if let Some(agent) = app.try_state::<crate::KukuAndroidAgentHandle>() {
             agent
@@ -4515,7 +4471,7 @@ fn open_platform_external_url(app: &AppHandle, clean: &str) -> Result<(), String
                 .map_err(|e| format!("无法拉起系统浏览器: {e}"))?;
             return Ok(());
         }
-        return Err("无法调用安卓系统浏览器组件".into());
+        Err("无法调用安卓系统浏览器组件".into())
     }
     #[cfg(target_os = "ios")]
     {
@@ -4550,13 +4506,13 @@ pub async fn download_and_install_app_update(
     #[cfg(target_os = "ios")]
     {
         let _ = app;
-        return Ok(format!("external:{}", info.download_url));
+        Ok(format!("external:{}", info.download_url))
     }
 
     #[cfg(all(target_os = "android", not(feature = "role-agent")))]
     {
         open_platform_external_url(&app, info.download_url.trim())?;
-        return Ok(format!("external_opened:{}", info.download_url.trim()));
+        Ok(format!("external_opened:{}", info.download_url.trim()))
     }
 
     #[cfg(not(any(
@@ -4592,7 +4548,7 @@ pub async fn download_and_install_app_update(
                 .arg(&saved)
                 .spawn()
                 .map_err(|e| format!("无法打开更新镜像: {e}"))?;
-            return Ok(saved.to_string_lossy().into_owned());
+            Ok(saved.to_string_lossy().into_owned())
         }
         #[cfg(target_os = "windows")]
         {
@@ -4601,7 +4557,7 @@ pub async fn download_and_install_app_update(
                 .args(["/C", "start", "", &saved.to_string_lossy()])
                 .spawn()
                 .map_err(|e| format!("无法启动安装向导: {e}"))?;
-            return Ok(saved.to_string_lossy().into_owned());
+            Ok(saved.to_string_lossy().into_owned())
         }
         #[cfg(target_os = "linux")]
         {
@@ -4616,7 +4572,7 @@ pub async fn download_and_install_app_update(
                 }
             }
             let _ = std::process::Command::new("xdg-open").arg(&saved).spawn();
-            return Ok(saved.to_string_lossy().into_owned());
+            Ok(saved.to_string_lossy().into_owned())
         }
         #[cfg(all(target_os = "android", feature = "role-agent"))]
         {
@@ -4629,7 +4585,7 @@ pub async fn download_and_install_app_update(
                 "installApk",
                 serde_json::json!({ "apkPath": saved.to_string_lossy() }),
             ) {
-                Ok(_) => return Ok(saved.to_string_lossy().into_owned()),
+                Ok(_) => Ok(saved.to_string_lossy().into_owned()),
                 Err(err) => {
                     let msg = err.to_string();
                     if msg.contains("UNKNOWN_SOURCES_REQUIRED") {
@@ -4638,7 +4594,7 @@ pub async fn download_and_install_app_update(
                     if open_platform_external_url(&app, info.download_url.trim()).is_ok() {
                         return Ok(format!("external_opened:{}", info.download_url.trim()));
                     }
-                    return Err(format!("拉起安卓安装器失败: {msg}"));
+                    Err(format!("拉起安卓安装器失败: {msg}"))
                 }
             }
         }
@@ -4808,11 +4764,10 @@ pub fn write_remote_terminal(
         }
         return Ok(());
     }
-    if let Some(txt) = text {
-        if !txt.is_empty() {
+    if let Some(txt) = text
+        && !txt.is_empty() {
             client.send_terminal_input(term_num, txt.as_bytes())?;
         }
-    }
     Ok(())
 }
 
@@ -4978,7 +4933,21 @@ pub async fn paste_image_to_remote_terminal(
         .await;
     let _ = std::fs::remove_file(&local_tmp);
     let (remote_display_path, _) = push_res?;
-    Ok(remote_display_path)
+    // Translate virtual user-home scope path (`/Downloads/...`) into an OS-resolvable shell path
+    // (`~/Downloads/...` on POSIX or `%USERPROFILE%\Downloads\...` on Windows) so AI CLIs can open it!
+    let resolved_path = if remote_display_path.starts_with("/Downloads/") {
+        if client.host_platform.to_ascii_lowercase().contains("win") {
+            format!(
+                "%USERPROFILE%{}",
+                remote_display_path.replace('/', "\\")
+            )
+        } else {
+            format!("~{remote_display_path}")
+        }
+    } else {
+        remote_display_path
+    };
+    Ok(resolved_path)
 }
 
 #[tauri::command]
@@ -5077,7 +5046,7 @@ pub async fn set_agent_terminal_and_mcp_options(
             mcp_allow_gui_input,
             state,
         );
-        return Err("agent host role is not enabled in this edition".into());
+        Err("agent host role is not enabled in this edition".into())
     }
     #[cfg(feature = "role-agent")]
     {

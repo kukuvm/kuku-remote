@@ -28,7 +28,7 @@ pub(crate) fn rustls_client_config() -> io::Result<Arc<rustls::ClientConfig>> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TLS protocol config error: {e}")))?
+        .map_err(|e| io::Error::other(format!("TLS protocol config error: {e}")))?
         .with_root_certificates(roots)
         .with_no_client_auth();
     let arc = Arc::new(config);
@@ -195,11 +195,10 @@ pub async fn accept_ws_upgrade_stream<S: AsyncRead + AsyncWrite + Unpin>(
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("sec-websocket-key") {
                 ws_key = Some(v.trim().to_owned());
             }
-        }
     }
 
     let mut raw = reader.into_inner();
@@ -348,6 +347,7 @@ async fn resolve_real_ipv4_via_physical_dns(
         return Vec::new();
     };
     let sref = socket2::SockRef::from(&s2);
+    crate::discovery::disable_windows_udp_connreset_raw(&sref);
     crate::discovery::bind_ipv4_socket_to_interface(&sref, phys_bind.1);
     let bind_sa = SocketAddr::from((phys_bind.0, 0));
     if s2.bind(&bind_sa.into()).is_err() {
@@ -435,12 +435,13 @@ async fn resolve_real_ipv4_via_physical_dns(
     out
 }
 
+#[allow(clippy::type_complexity)]
 static DNS_CACHE: OnceLock<RwLock<HashMap<String, (Vec<SocketAddr>, Instant)>>> = OnceLock::new();
 
 fn promote_winning_addr(tcp_addr: &str, winner: SocketAddr) {
     let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-    if let Ok(mut g) = cache.write() {
-        if let Some((addrs, _)) = g.get_mut(tcp_addr) {
+    if let Ok(mut g) = cache.write()
+        && let Some((addrs, _)) = g.get_mut(tcp_addr) {
             if let Some(pos) = addrs.iter().position(|&a| a == winner) {
                 if pos > 0 {
                     addrs.remove(pos);
@@ -450,7 +451,6 @@ fn promote_winning_addr(tcp_addr: &str, winner: SocketAddr) {
                 addrs.insert(0, winner);
             }
         }
-    }
 }
 
 /// Tunes a localhost `127.0.0.1` `frame_ws` socket with `TCP_NODELAY` and `4 MiB` kernel buffers so
@@ -494,13 +494,11 @@ async fn connect_v4_fallback_virtual_or_os(
     sock_addr: SocketAddr,
     v4: std::net::Ipv4Addr,
 ) -> io::Result<TcpStream> {
-    if let Some(virt_bind) = crate::discovery::find_local_virtual_nic_bind_v4(v4) {
-        if let Some(vs) = build_tuned_v4_socket(Some(virt_bind)) {
-            if let Ok(stream) = vs.connect(sock_addr).await {
+    if let Some(virt_bind) = crate::discovery::find_local_virtual_nic_bind_v4(v4)
+        && let Some(vs) = build_tuned_v4_socket(Some(virt_bind))
+            && let Ok(stream) = vs.connect(sock_addr).await {
                 return Ok(stream);
             }
-        }
-    }
     match build_tuned_v4_socket(None) {
         Some(os_sock) => match os_sock.connect(sock_addr).await {
             Ok(stream) => Ok(stream),
@@ -789,10 +787,10 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
         // If OS DNS returned a Clash/Surge/Mihomo Fake-IP (`198.18.0.0/15`), query real public `A`
         // records over the physical NIC (`223.5.5.5` / `119.29.29.29`) and try real direct IPs first
         // while keeping the Fake-IP fallback for genuinely blocked/overseas domains!
-        if resolved.iter().any(|a| is_fake_tun_ipv4(a.ip())) {
-            if let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active() {
-                if let Some((host_part, port_part)) = tcp_addr.rsplit_once(':') {
-                    if let Ok(port_num) = port_part.parse::<u16>() {
+        if resolved.iter().any(|a| is_fake_tun_ipv4(a.ip()))
+            && let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                && let Some((host_part, port_part)) = tcp_addr.rsplit_once(':')
+                    && let Ok(port_num) = port_part.parse::<u16>() {
                         let real_v4s = resolve_real_ipv4_via_physical_dns(
                             host_part,
                             port_num,
@@ -810,9 +808,6 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
                             resolved = merged;
                         }
                     }
-                }
-            }
-        }
         let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
         if let Ok(mut g) = cache.write() {
             if g.len() > 256 {
@@ -1242,9 +1237,9 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
 
     for chunk in msg.chunks_exact(64) {
         let mut w = [0u32; 80];
-        for i in 0..16 {
+        for (i, slot) in w[..16].iter_mut().enumerate() {
             let j = i * 4;
-            w[i] = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
+            *slot = u32::from_be_bytes([chunk[j], chunk[j + 1], chunk[j + 2], chunk[j + 3]]);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);

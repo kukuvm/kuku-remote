@@ -88,7 +88,7 @@ pub fn sync_cloud_session_back_to_user_dir(sys_dir: &Path) {
     if !user_dir.is_dir() || user_dir == sys_dir {
         return;
     }
-    for fname in ["cloud_session.json", "account_session.json"] {
+    for fname in ["cloud_session.json", "account.json"] {
         let from = sys_dir.join(fname);
         if from.is_file() {
             let _ = fs::copy(&from, user_dir.join(fname));
@@ -352,7 +352,7 @@ pub fn install_windows_prelogin_service(user_data_dir: &Path) -> Result<WindowsP
     let exe = crate::autostart::normalize_windows_exe_path(&exe_resolved.to_string_lossy());
     let arg_str = format!(
         "--install-windows-prelogin \"{}\"",
-        user_data_dir.to_string_lossy()
+        user_data_dir.to_string_lossy().trim_end_matches('\\')
     );
     if !run_elevated_self_command(&exe, &arg_str) {
         return Err("UAC administrator authorization was declined or failed".to_owned());
@@ -465,6 +465,11 @@ pub fn run_headless_loginwindow_agent() {
     crate::desktop_host::init_process_dpi_awareness();
     let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
     let _ = fs::create_dir_all(&sys_dir);
+    kuku_proto::init_diagnostic_logger(
+        "kuku-remote-prelogin",
+        kuku_proto::KUKU_APP_DISPLAY_VERSION,
+        &sys_dir,
+    );
     let handoff = PathBuf::from(HANDOFF_DIR);
     let _ = fs::create_dir_all(&handoff);
     let listening_flag = handoff.join("prelogin_listening.flag");
@@ -514,7 +519,7 @@ pub fn run_headless_loginwindow_agent() {
             }
 
             // Re-sync LAN addresses & Cloud Mesh when Ethernet/Wi-Fi finishes DHCP after reboot
-            if tick % 25 == 0 {
+            if tick.is_multiple_of(25) {
                 #[cfg(feature = "role-agent")]
                 {
                     let cur_addrs = state.agent_backend.lan_addrs_if_listening();
@@ -720,9 +725,11 @@ fn spawn_console_prelogin_worker(console_sid: u32) -> Option<windows::Win32::Fou
             return None;
         }
 
-        let mut si = STARTUPINFOW::default();
-        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
-        si.lpDesktop = PWSTR(desktop_w.as_mut_ptr());
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
+            ..Default::default()
+        };
         let mut pi = PROCESS_INFORMATION::default();
         let launched = CreateProcessAsUserW(
             Some(dup_tok),
@@ -789,6 +796,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
     let _ = fs::remove_file(&yield_flag);
 
     let mut worker_proc: Option<(HANDLE, u32)> = None;
+    let mut logged_in_ticks: u32 = 0;
 
     while !SERVICE_STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
         if let Some((h, _sid)) = worker_proc {
@@ -805,20 +813,39 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
         if console_sid != 0 && console_sid != 0xFFFF_FFFF {
             let user_logged_in = is_console_session_user_logged_in(console_sid);
             if !user_logged_in {
+                logged_in_ticks = 0;
                 let _ = fs::remove_file(&yield_flag);
                 let wrong_session = worker_proc.is_some_and(|(_, sid)| sid != console_sid);
-                if wrong_session {
-                    if let Some((h, _)) = worker_proc.take() {
-                        unsafe {
-                            let _ = TerminateProcess(h, 0);
-                            let _ = CloseHandle(h);
-                        }
+                if wrong_session
+                    && let Some((h, _)) = worker_proc.take()
+                {
+                    unsafe {
+                        let _ = TerminateProcess(h, 0);
+                        let _ = CloseHandle(h);
                     }
                 }
                 if worker_proc.is_none() {
                     sync_from_registered_user_dir_to_system();
                     if let Some(child_h) = spawn_console_prelogin_worker(console_sid) {
                         worker_proc = Some((child_h, console_sid));
+                    }
+                }
+            } else if worker_proc.is_some() {
+                // Security & privacy guardrail: once an interactive user signs in, give at most
+                // ~6s for graceful handoff via `user_session_yield.flag`, then unconditionally
+                // terminate the headless SYSTEM pre-login worker so it NEVER lingers invisibly
+                // inside another user's desktop session.
+                logged_in_ticks = logged_in_ticks.saturating_add(1);
+                if yield_flag.exists() || logged_in_ticks >= 7 {
+                    let _ = fs::write(&yield_flag, b"user_logged_in");
+                    sync_cloud_session_back_to_user_dir(&PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR));
+                    if let Some((h, _)) = worker_proc.take() {
+                        unsafe {
+                            if WaitForSingleObject(h, 1200) == WAIT_TIMEOUT {
+                                let _ = TerminateProcess(h, 0);
+                            }
+                            let _ = CloseHandle(h);
+                        }
                     }
                 }
             }

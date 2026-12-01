@@ -142,6 +142,7 @@ impl KrpE2eeHalfCipher {
     }
 }
 
+#[allow(clippy::type_complexity)]
 fn derive_directional_keys(
     shared_secret: &[u8],
     client_pub: &[u8; 32],
@@ -515,8 +516,8 @@ impl HostIdentityKeypair {
                 zeroize_bytes(&mut seed);
                 return Ok(Self { signing_key });
             }
-            if let Ok(txt) = std::str::from_utf8(&existing) {
-                if let Ok(mut decoded) = kuku_proto::hex_decode_vec(txt.trim()) {
+            if let Ok(txt) = std::str::from_utf8(&existing)
+                && let Ok(mut decoded) = kuku_proto::hex_decode_vec(txt.trim()) {
                     if decoded.len() == 32 {
                         let mut seed = [0u8; 32];
                         seed.copy_from_slice(&decoded);
@@ -528,7 +529,6 @@ impl HostIdentityKeypair {
                     }
                     zeroize_bytes(&mut decoded);
                 }
-            }
             zeroize_bytes(&mut existing);
         }
 
@@ -576,7 +576,7 @@ impl HostIdentityKeypair {
         }
         #[cfg(not(unix))]
         {
-            if let Err(e) = std::fs::write(&tmp_path, &seed) {
+            if let Err(e) = std::fs::write(&tmp_path, seed) {
                 zeroize_bytes(&mut seed);
                 let _ = std::fs::remove_file(&tmp_path);
                 return Err(format!("unable to write host_ed25519.key: {e}"));

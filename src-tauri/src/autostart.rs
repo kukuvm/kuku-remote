@@ -112,7 +112,7 @@ fn current_executable_string() -> Result<String, String> {
     let raw = resolved.to_string_lossy().into_owned();
     #[cfg(target_os = "windows")]
     {
-        return Ok(normalize_windows_exe_path(&raw));
+        Ok(normalize_windows_exe_path(&raw))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -285,15 +285,15 @@ mod win_reg {
 pub fn is_autostart_enabled() -> bool {
     #[cfg(target_os = "macos")]
     {
-        return macos_plist_path()
+        macos_plist_path()
             .and_then(|p| fs::read_to_string(p).ok())
-            .is_some_and(|raw| raw.contains("<key>RunAtLoad</key>") && raw.contains("<true/>"));
+            .is_some_and(|raw| raw.contains("<key>RunAtLoad</key>") && raw.contains("<true/>"))
     }
     #[cfg(target_os = "linux")]
     {
-        return linux_desktop_path()
+        linux_desktop_path()
             .and_then(|p| fs::read_to_string(p).ok())
-            .is_some_and(|raw| !raw.contains("X-GNOME-Autostart-enabled=false") && !raw.contains("Hidden=true"));
+            .is_some_and(|raw| !raw.contains("X-GNOME-Autostart-enabled=false") && !raw.contains("Hidden=true"))
     }
     #[cfg(target_os = "windows")]
     {
@@ -304,7 +304,7 @@ pub fn is_autostart_enabled() -> bool {
             .args(["/Query", "/TN", "KuKuRemoteAutostart"])
             .output()
             .is_ok_and(|o| o.status.success());
-        return task_exists || win_reg::query_run_entry_exists();
+        task_exists || win_reg::query_run_entry_exists()
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
