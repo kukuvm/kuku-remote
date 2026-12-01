@@ -156,6 +156,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     override fun load(webView: WebView) {
         super.load(webView)
         activeActivityRef = WeakReference(activity)
+        KukuNativeBridge.ensureLoaded()
         KukuWindowInsetsBridge.attach(activity, webView)
         KukuAccessibilityService.registerEmergencyDisconnectListener(disconnectListener)
     }

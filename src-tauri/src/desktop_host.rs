@@ -1889,6 +1889,15 @@ mod platform {
             lp_enum_func: extern "system" fn(hwnd: *mut c_void, lparam: isize) -> i32,
             lparam: isize,
         ) -> i32;
+        fn SetThreadDesktop(h_desktop: *mut c_void) -> i32;
+        fn GetThreadDesktop(dw_thread_id: u32) -> *mut c_void;
+        fn GetUserObjectInformationW(
+            h_obj: *mut c_void,
+            n_index: i32,
+            pv_info: *mut c_void,
+            n_length: u32,
+            lpn_length_needed: *mut u32,
+        ) -> i32;
     }
 
     #[link(name = "winmm")]
@@ -1930,8 +1939,10 @@ mod platform {
         fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(h_mem: *mut c_void) -> i32;
         fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
         fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
         fn GetCurrentProcess() -> *mut c_void;
+        fn GetCurrentThreadId() -> u32;
         fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
         fn CreateMutexW(
@@ -2123,6 +2134,7 @@ mod platform {
         last_desktop_bgra: Vec<u8>,
         cursor_patch: WinGdiCaptureCache,
         last_cursor_sig: (u32, usize, i32, i32),
+        last_cursor_only_emit: Option<std::time::Instant>,
     }
 
     // SAFETY: Accessed exclusively behind `WIN_DXGI_CACHE` global mutex.
@@ -2219,6 +2231,7 @@ mod platform {
                     last_desktop_bgra: Vec::new(),
                     cursor_patch: WinGdiCaptureCache::empty(),
                     last_cursor_sig: (0, 0, i32::MIN, i32::MIN),
+                    last_cursor_only_emit: None,
                 })
             }
         }
@@ -2399,6 +2412,13 @@ mod platform {
                     if cur_sig == self.last_cursor_sig {
                         return (DxgiCaptureOutcome::Unchanged, false);
                     }
+                    if self
+                        .last_cursor_only_emit
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(36))
+                    {
+                        return (DxgiCaptureOutcome::Unchanged, false);
+                    }
+                    self.last_cursor_only_emit = Some(std::time::Instant::now());
                     self.last_cursor_sig = cur_sig;
                     let w = self.staging_w;
                     let h = self.staging_h;
@@ -3494,7 +3514,73 @@ mod platform {
         }
     }
 
+    static WIN_LAST_DESKTOP_NAME: std::sync::OnceLock<std::sync::Mutex<String>> =
+        std::sync::OnceLock::new();
+
+    fn query_desktop_name_win32(hdesk: *mut c_void) -> Option<String> {
+        const UOI_NAME: i32 = 2;
+        if hdesk.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut buf = [0u16; 128];
+            let mut needed: u32 = 0;
+            if GetUserObjectInformationW(
+                hdesk,
+                UOI_NAME,
+                buf.as_mut_ptr() as *mut c_void,
+                (buf.len() * 2) as u32,
+                &mut needed,
+            ) == 0
+            {
+                return None;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        }
+    }
+
+    /// Rebinds the calling worker thread to the currently active Windows input desktop
+    /// (`WinSta0\Default` <-> `WinSta0\Winlogon`) when running as `SYSTEM` pre-login agent or
+    /// across desktop transitions. Returns `(can_access_input_desktop, desktop_switched)`.
+    fn sync_calling_thread_to_input_desktop() -> (bool, bool) {
+        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+        const DESKTOP_ALL_STD: u32 = 0x01FF;
+        unsafe {
+            let mut h_input = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+            if h_input.is_null() {
+                h_input = OpenInputDesktop(0, 0, DESKTOP_ALL_STD);
+            }
+            if h_input.is_null() {
+                return (false, false);
+            }
+            let input_name = query_desktop_name_win32(h_input).unwrap_or_default();
+            let cur_desk = GetThreadDesktop(GetCurrentThreadId());
+            let cur_name = query_desktop_name_win32(cur_desk).unwrap_or_default();
+            if !input_name.is_empty() && !input_name.eq_ignore_ascii_case(&cur_name) {
+                let _ = SetThreadDesktop(h_input);
+            }
+            let _ = CloseDesktop(h_input);
+
+            let mut global_switched = false;
+            if !input_name.is_empty() {
+                let lock =
+                    WIN_LAST_DESKTOP_NAME.get_or_init(|| std::sync::Mutex::new(String::new()));
+                if let Ok(mut prev) = lock.lock() {
+                    if !prev.is_empty() && !prev.eq_ignore_ascii_case(&input_name) {
+                        global_switched = true;
+                    }
+                    if !prev.eq_ignore_ascii_case(&input_name) {
+                        *prev = input_name;
+                    }
+                }
+            }
+            (true, global_switched)
+        }
+    }
+
     fn probe_screen_capture_raw() -> bool {
+        let _ = sync_calling_thread_to_input_desktop();
         unsafe {
             let screen_dc = GetDC(ptr::null_mut());
             if screen_dc.is_null() {
@@ -3566,9 +3652,11 @@ mod platform {
     }
 
     fn probe_input_desktop_win32() -> bool {
-        // DESKTOP_READOBJECTS (0x0001) | DESKTOP_WRITEOBJECTS (0x0080):
-        // Granted on interactive WinSta0\Default, denied on locked/Winlogon secure desktop.
         const DESKTOP_INTERACTIVE_ACCESS: u32 = 0x0081;
+        let (synced_ok, _) = sync_calling_thread_to_input_desktop();
+        if synced_ok {
+            return true;
+        }
         unsafe {
             let hdesk = OpenInputDesktop(0, 0, DESKTOP_INTERACTIVE_ACCESS);
             if hdesk.is_null() {
@@ -4096,6 +4184,10 @@ mod platform {
     /// back to a persistent cached GDI DIB section with 64-bit dirty-frame hashing (e.g. UAC/RDP/
     /// Session 0 or initial frame before first DWM present).
     pub fn capture_monitor_rgba_now(monitor: &DesktopMonitorInfo) -> Option<(u32, u32, u32, Vec<u8>)> {
+        let (_, desktop_switched) = sync_calling_thread_to_input_desktop();
+        if desktop_switched {
+            reset_win_capture_caches();
+        }
         match try_capture_monitor_dxgi(monitor) {
             DxgiCaptureOutcome::Frame(w, h, rgba) => {
                 let seq = WIN_CAPTURE_SEQ
@@ -4198,6 +4290,7 @@ mod platform {
         if inputs.is_empty() {
             return;
         }
+        let _ = sync_calling_thread_to_input_desktop();
         unsafe {
             SendInput(
                 inputs.len() as u32,
@@ -4538,7 +4631,24 @@ mod platform {
                 send_vk_chord(&[0x5B, 0x44]); // Win+D
                 Ok("sent Win+D".into())
             }
-            "task_manager" | "ctrl_alt_del" | "force_quit" => {
+            "ctrl_alt_del" => {
+                unsafe {
+                    let sas_dll = wide_z("sas.dll");
+                    let hmod = LoadLibraryW(sas_dll.as_ptr());
+                    if !hmod.is_null() {
+                        let proc = GetProcAddress(hmod, b"SendSAS\0".as_ptr());
+                        if !proc.is_null() {
+                            let send_sas: unsafe extern "system" fn(i32) =
+                                std::mem::transmute(proc);
+                            send_sas(0);
+                            return Ok("sent Windows Secure Attention Sequence (Ctrl+Alt+Del)".into());
+                        }
+                    }
+                }
+                send_vk_chord(&[0x11, 0x10, 0x1B]);
+                Ok("sent Ctrl+Shift+Esc fallback".into())
+            }
+            "task_manager" | "force_quit" => {
                 send_vk_chord(&[0x11, 0x10, 0x1B]); // Ctrl+Shift+Esc
                 Ok("sent Ctrl+Shift+Esc (Task Manager)".into())
             }

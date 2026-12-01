@@ -315,6 +315,11 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn set_preferred_stream_h264(&self, _target_id: &str, _prefer_h264: bool) {}
     /// Hints to hardware backends (`ScreenCaptureKit` / `KuKuVM` / `MediaCodec`) whether the viewer accepts HEVC (`H.265`).
     fn set_preferred_stream_hevc(&self, _target_id: &str, _prefer_hevc: bool) {}
+    /// Optional event notifier fired immediately when a new hardware video or virtual audio frame arrives,
+    /// waking `serve_krp_ws_stream` in `<50 µs` instead of waiting for periodic timer ticks.
+    fn frame_notify(&self) -> Option<&tokio::sync::Notify> {
+        None
+    }
     /// Optional codec-tagged pre-encoded hardware frame (`H264AnnexB` or `HevcAnnexB`).
     fn latest_video_frame(
         &self,
@@ -1283,8 +1288,7 @@ impl SharedStreamHub {
                     }
                     let capture_tenths_ms = duration_to_tenths_ms(t_cap.elapsed());
                     let t_enc = Instant::now();
-                    let (ew, eh, scaled) = downscale_rgba_if_needed(&rgba, w, h, max_h);
-                    let src = scaled.as_deref().unwrap_or(&rgba);
+                    let (ew, eh) = crate::h264_vt::compute_scaled_even_dims(w, h, max_h);
                     if enc_take.is_none() {
                         enc_take = VideoToolboxH264Encoder::new_with_codec(
                             ew,
@@ -1305,7 +1309,7 @@ impl SharedStreamHub {
                     };
                     enc.set_fps(eff_fps);
                     enc.set_bitrate(target_bps);
-                    match enc.encode_rgba(src, ew, eh, force_kf) {
+                    match enc.encode_rgba_scaled(&rgba, w, h, max_h, force_kf) {
                         Ok((annex_b, is_key, out_w, out_h)) if !annex_b.is_empty() => {
                             let encode_tenths_ms = duration_to_tenths_ms(t_enc.elapsed());
                             let unit = SharedEncodedVideoUnit {
@@ -3043,6 +3047,12 @@ async fn serve_krp_ws_stream(
                     }
                 }
             }
+            _ = async {
+                match backend.frame_notify() {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending().await,
+                }
+            }, if encode_task.is_none() && subscribed_target.is_some() => {}
             _ = stream_hub.frame_notify.notified(), if encode_task.is_none() && subscribed_target.is_some() && (client_accepts_h264 || client_accepts_hevc) => {}
             _ = tokio::time::sleep_until(wake_deadline), if encode_task.is_none() => {}
         }

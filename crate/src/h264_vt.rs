@@ -66,17 +66,18 @@ fn convert_rgba_band_to_nv12(
             let g_11 = i32::from(r1[b01 + 1]);
             let b_11 = i32::from(r1[b01 + 2]);
 
-            y_row0[px] = (((66 * r_00 + 129 * g_00 + 25 * b_00 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row0[px + 1] = (((66 * r_01 + 129 * g_01 + 25 * b_01 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row1[px] = (((66 * r_10 + 129 * g_10 + 25 * b_10 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row1[px + 1] = (((66 * r_11 + 129 * g_11 + 25 * b_11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            // BT.709 studio-swing luma & chroma (`Y` in 16..235, `U/V` in 16..240)
+            y_row0[px] = (((47 * r_00 + 157 * g_00 + 16 * b_00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row0[px + 1] = (((47 * r_01 + 157 * g_01 + 16 * b_01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row1[px] = (((47 * r_10 + 157 * g_10 + 16 * b_10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row1[px + 1] = (((47 * r_11 + 157 * g_11 + 16 * b_11 + 128) >> 8) + 16).clamp(16, 235) as u8;
 
             let r_avg = (r_00 + r_01 + r_10 + r_11 + 2) >> 2;
             let g_avg = (g_00 + g_01 + g_10 + g_11 + 2) >> 2;
             let b_avg = (b_00 + b_01 + b_10 + b_11 + 2) >> 2;
 
-            uv_row[px] = (((-38 * r_avg - 74 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
-            uv_row[px + 1] = (((112 * r_avg - 94 * g_avg - 18 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
+            uv_row[px] = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
+            uv_row[px + 1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
         }
     }
 }
@@ -106,6 +107,88 @@ pub(crate) fn rgba_to_nv12_into_slice(
     }
     let (y_plane, uv_plane) = out_nv12[..total_nv12].split_at_mut(y_size);
     convert_rgba_band_to_nv12(rgba, src_stride, ew, 0, y_plane, uv_plane);
+    Ok(())
+}
+
+/// Fused single-pass RGBA8888 (`src_w x src_h`) -> BT.709 NV12 (`dst_w x dst_h`) converter directly
+/// into a preallocated `IMFMediaBuffer` slice (`0` intermediate heap allocations).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn rgba_to_nv12_scaled_into_slice(
+    rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    out_nv12: &mut [u8],
+) -> Result<(), String> {
+    if (src_w & !1) == dst_w && (src_h & !1) == dst_h {
+        return rgba_to_nv12_into_slice(rgba, src_w, dst_w, dst_h, out_nv12);
+    }
+    let sw = src_w as usize;
+    let sh = src_h as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let src_stride = sw.saturating_mul(4);
+    let needed = src_stride.saturating_mul(sh);
+    let y_size = dw.saturating_mul(dh);
+    let total_nv12 = y_size.saturating_add(y_size / 2);
+    if sw < 2
+        || sh < 2
+        || dw < 2
+        || dh < 2
+        || (dw & 1) != 0
+        || (dh & 1) != 0
+        || rgba.len() < needed
+        || out_nv12.len() < total_nv12
+    {
+        return Err("invalid dimensions or short buffer for scaled NV12 conversion".into());
+    }
+
+    let (y_plane, uv_plane) = out_nv12[..total_nv12].split_at_mut(y_size);
+    let step_x_fp = ((sw as u64) << 16) / (dw as u64);
+    let step_y_fp = ((sh as u64) << 16) / (dh as u64);
+
+    for dy in (0..dh).step_by(2) {
+        let sy0 = ((((dy as u64) * step_y_fp) + (step_y_fp >> 1)) >> 16).min((sh - 1) as u64) as usize;
+        let sy1 = (((((dy + 1) as u64) * step_y_fp) + (step_y_fp >> 1)) >> 16).min((sh - 1) as u64) as usize;
+        let src_row0 = &rgba[sy0 * src_stride..sy0 * src_stride + src_stride];
+        let src_row1 = &rgba[sy1 * src_stride..sy1 * src_stride + src_stride];
+        let (y_row0, y_row1) = y_plane[dy * dw..(dy + 2) * dw].split_at_mut(dw);
+        let uv_row = &mut uv_plane[(dy / 2) * dw..(dy / 2 + 1) * dw];
+
+        for dx in (0..dw).step_by(2) {
+            let sx0 = ((((dx as u64) * step_x_fp) + (step_x_fp >> 1)) >> 16).min((sw - 1) as u64) as usize * 4;
+            let sx1 = (((((dx + 1) as u64) * step_x_fp) + (step_x_fp >> 1)) >> 16).min((sw - 1) as u64) as usize * 4;
+
+            let r_00 = i32::from(src_row0[sx0]);
+            let g_00 = i32::from(src_row0[sx0 + 1]);
+            let b_00 = i32::from(src_row0[sx0 + 2]);
+
+            let r_01 = i32::from(src_row0[sx1]);
+            let g_01 = i32::from(src_row0[sx1 + 1]);
+            let b_01 = i32::from(src_row0[sx1 + 2]);
+
+            let r_10 = i32::from(src_row1[sx0]);
+            let g_10 = i32::from(src_row1[sx0 + 1]);
+            let b_10 = i32::from(src_row1[sx0 + 2]);
+
+            let r_11 = i32::from(src_row1[sx1]);
+            let g_11 = i32::from(src_row1[sx1 + 1]);
+            let b_11 = i32::from(src_row1[sx1 + 2]);
+
+            y_row0[dx] = (((47 * r_00 + 157 * g_00 + 16 * b_00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row0[dx + 1] = (((47 * r_01 + 157 * g_01 + 16 * b_01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row1[dx] = (((47 * r_10 + 157 * g_10 + 16 * b_10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row1[dx + 1] = (((47 * r_11 + 157 * g_11 + 16 * b_11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+            let r_avg = (r_00 + r_01 + r_10 + r_11 + 2) >> 2;
+            let g_avg = (g_00 + g_01 + g_10 + g_11 + 2) >> 2;
+            let b_avg = (b_00 + b_01 + b_10 + b_11 + 2) >> 2;
+
+            uv_row[dx] = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
+            uv_row[dx + 1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
+        }
+    }
     Ok(())
 }
 
@@ -1057,10 +1140,22 @@ mod macos_vt {
             src_h: u32,
             force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            self.encode_rgba_scaled(rgba, src_w, src_h, 0, force_keyframe)
+        }
+
+        pub fn encode_rgba_scaled(
+            &mut self,
+            rgba: &[u8],
+            src_w: u32,
+            src_h: u32,
+            max_short_edge_px: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
             let even_w = (src_w & !1).max(16);
             let even_h = (src_h & !1).max(16);
-            if even_w != self.width || even_h != self.height {
-                *self = Self::new_with_codec(even_w, even_h, self.fps, self.bitrate_bps, self.is_hevc)?;
+            let (dst_w, dst_h) = super::compute_scaled_even_dims(even_w, even_h, max_short_edge_px);
+            if dst_w != self.width || dst_h != self.height {
+                *self = Self::new_with_codec(dst_w, dst_h, self.fps, self.bitrate_bps, self.is_hevc)?;
             }
 
             let src_stride = (src_w as usize).saturating_mul(4);
@@ -1076,21 +1171,40 @@ mod macos_vt {
                 }
                 let dst_base = CVPixelBufferGetBaseAddress(self.pixel_buf);
                 let dst_stride = CVPixelBufferGetBytesPerRow(self.pixel_buf);
-                let copy_cols = even_w as usize;
+                let copy_cols = dst_w as usize;
                 if !dst_base.is_null() && dst_stride >= copy_cols * 4 {
-                    for y in 0..(even_h as usize) {
-                        let src_row = &rgba[y * src_stride..y * src_stride + copy_cols * 4];
-                        let dst_row = std::slice::from_raw_parts_mut(
-                            dst_base.add(y * dst_stride),
-                            copy_cols * 4,
-                        );
-                        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                            let px = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-                            let bgra = ((px & 0x0000_00FF) << 16)
-                                | (px & 0x0000_FF00)
-                                | ((px >> 16) & 0x0000_00FF)
-                                | 0xFF00_0000;
-                            d.copy_from_slice(&bgra.to_le_bytes());
+                    if dst_w == even_w && dst_h == even_h {
+                        for y in 0..(dst_h as usize) {
+                            let src_row = &rgba[y * src_stride..y * src_stride + copy_cols * 4];
+                            let dst_row = std::slice::from_raw_parts_mut(
+                                dst_base.add(y * dst_stride),
+                                copy_cols * 4,
+                            );
+                            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                                let px = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                                let bgra = ((px & 0x0000_00FF) << 16)
+                                    | (px & 0x0000_FF00)
+                                    | ((px >> 16) & 0x0000_00FF)
+                                    | 0xFF00_0000;
+                                d.copy_from_slice(&bgra.to_le_bytes());
+                            }
+                        }
+                    } else {
+                        for dy in 0..(dst_h as usize) {
+                            let sy = (dy * (even_h as usize)) / (dst_h as usize);
+                            let src_row = &rgba[sy * src_stride..sy * src_stride + (even_w as usize) * 4];
+                            let dst_row = std::slice::from_raw_parts_mut(
+                                dst_base.add(dy * dst_stride),
+                                copy_cols * 4,
+                            );
+                            for dx in 0..copy_cols {
+                                let sx = ((dx * (even_w as usize)) / copy_cols) * 4;
+                                let dp = dx * 4;
+                                dst_row[dp] = src_row[sx + 2];
+                                dst_row[dp + 1] = src_row[sx + 1];
+                                dst_row[dp + 2] = src_row[sx];
+                                dst_row[dp + 3] = 255;
+                            }
                         }
                     }
                 }
@@ -1548,8 +1662,18 @@ mod win_mf {
             src_h: u32,
             force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
-            let even_w = (src_w & !1).max(16);
-            let even_h = (src_h & !1).max(16);
+            self.encode_rgba_scaled(rgba, src_w, src_h, 0, force_keyframe)
+        }
+
+        pub fn encode_rgba_scaled(
+            &mut self,
+            rgba: &[u8],
+            src_w: u32,
+            src_h: u32,
+            max_short_edge_px: u32,
+            force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            let (even_w, even_h) = super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
             if even_w != self.width || even_h != self.height {
                 *self = Self::new(even_w, even_h, self.fps, self.bitrate_bps)?;
             }
@@ -1566,7 +1690,7 @@ mod win_mf {
                     }
                 }
 
-                // Zero-intermediate-buffer NV12 conversion directly into the pooled `IMFMediaBuffer`!
+                // Zero-intermediate-buffer BT.709 NV12 conversion + downscale directly into `IMFMediaBuffer`!
                 let (ref in_sample, ref in_buf) = self.input_ring[ring_slot];
                 let mut dst_ptr: *mut u8 = ptr::null_mut();
                 in_buf
@@ -1577,8 +1701,9 @@ mod win_mf {
                     return Err("IMFMediaBuffer::Lock returned null".into());
                 }
                 let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, nv12_len);
-                let conv_res =
-                    super::rgba_to_nv12_into_slice(rgba, src_w, even_w, even_h, dst_slice);
+                let conv_res = super::rgba_to_nv12_scaled_into_slice(
+                    rgba, src_w, src_h, even_w, even_h, dst_slice,
+                );
                 let _ = in_buf.Unlock();
                 conv_res?;
                 in_buf
@@ -1638,8 +1763,9 @@ mod win_mf {
                             self.async_empty_streak = self.async_empty_streak.saturating_add(2);
                         }
 
-                        // 3. Poll up to 16ms for `METransformHaveOutput`, preserving any new NeedInput credits
-                        for wait_step in 0..16 {
+                        // 3. Sub-millisecond initial poll (250µs x 6 = 1.5ms) then 1ms up to ~16ms
+                        // so NVENC / AMF / QSV GPU encodes returning in <1ms flush immediately!
+                        for wait_step in 0..20 {
                             while let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                                 let et = ev.GetType().unwrap_or(0);
                                 if et == METransformNeedInput.0 as u32 {
@@ -1652,10 +1778,14 @@ mod win_mf {
                             if have_output_count > 0 {
                                 break;
                             }
-                            if !fed_input || wait_step == 15 {
+                            if !fed_input || wait_step == 19 {
                                 break;
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(1));
+                            if wait_step < 6 {
+                                std::thread::sleep(std::time::Duration::from_micros(250));
+                            } else {
+                                std::thread::sleep(std::time::Duration::from_millis(1));
+                            }
                         }
 
                         let mut latest_encoded: Option<(Vec<u8>, bool)> = None;
@@ -1880,6 +2010,17 @@ mod stub_vt {
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
             Err("Hardware H.264 encoder is only available on macOS/Windows hosts".into())
         }
+
+        pub fn encode_rgba_scaled(
+            &mut self,
+            _rgba: &[u8],
+            _src_w: u32,
+            _src_h: u32,
+            _max_short_edge_px: u32,
+            _force_keyframe: bool,
+        ) -> Result<(Vec<u8>, bool, u32, u32), String> {
+            Err("Hardware H.264 encoder is only available on macOS/Windows hosts".into())
+        }
     }
 }
 
@@ -1905,10 +2046,21 @@ mod cross_platform_h264_tests {
         let mut nv12 = Vec::new();
         rgba_to_nv12(&rgba, w, w, h, &mut nv12).unwrap();
         assert_eq!(nv12.len(), (w * h * 3 / 2) as usize);
-        // BT.601 studio red: Y ~= 82, U ~= 90, V ~= 240
-        assert!((nv12[0] as i32 - 82).abs() <= 2);
-        assert!((nv12[16] as i32 - 90).abs() <= 2);
+        // BT.709 studio red: Y ~= 63, U ~= 102, V ~= 240
+        assert!((nv12[0] as i32 - 63).abs() <= 2);
+        assert!((nv12[16] as i32 - 102).abs() <= 2);
         assert!((nv12[17] as i32 - 240).abs() <= 2);
+
+        // Single-pass scaled 8x8 -> 4x4 conversion with zero intermediate RGBA buffer
+        let mut rgba_8 = Vec::with_capacity(8 * 8 * 4);
+        for _ in 0..64 {
+            rgba_8.extend_from_slice(&[255, 0, 0, 255]);
+        }
+        let mut scaled_nv12 = vec![0u8; 4 * 4 * 3 / 2];
+        rgba_to_nv12_scaled_into_slice(&rgba_8, 8, 8, 4, 4, &mut scaled_nv12).unwrap();
+        assert!((scaled_nv12[0] as i32 - 63).abs() <= 2);
+        assert!((scaled_nv12[16] as i32 - 102).abs() <= 2);
+        assert!((scaled_nv12[17] as i32 - 240).abs() <= 2);
     }
 
     #[test]

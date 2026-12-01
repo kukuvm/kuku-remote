@@ -1096,15 +1096,15 @@ export class HardwareH264StreamDecoder {
 
     if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc) || !this.decoder) return true;
 
-    if (this.decoder.decodeQueueSize > 16) {
-      // Self-heal genuinely wedged hardware surface pools without tearing down on normal Wi-Fi bursts
+    if (this.decoder.decodeQueueSize > 8) {
+      // Self-heal wedged D3D11VA / VideoToolbox surface pools immediately so long sessions never lag
       this.closeDecoder();
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;
     }
 
-    if (this.decoder.decodeQueueSize > 8 && !isKey) {
+    if (this.decoder.decodeQueueSize > 4 && !isKey) {
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;
