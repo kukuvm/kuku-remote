@@ -1293,6 +1293,24 @@ pub fn run() {
                 return;
             }
             if !cli_loginwindow_agent {
+                kuku_proto::init_diagnostic_logger(
+                    "kuku-remote",
+                    kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                    &boot_data_dir,
+                );
+                let lan_ips = kuku_remote::discovery::detect_local_lan_ips(kuku_proto::DEFAULT_KRP_PORT);
+                let tun_egress = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active();
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "net.env",
+                    &format!(
+                        "flavor={:?} lan_ips={:?} tun_active={} phys_egress={:?}",
+                        active_apk_flavor(),
+                        lan_ips,
+                        tun_egress.is_some(),
+                        tun_egress
+                    ),
+                );
                 let crash_dir = kuku_proto::init_in_process_crash_hooks(
                     "kuku-remote",
                     kuku_proto::KUKU_APP_DISPLAY_VERSION,
@@ -1382,37 +1400,61 @@ pub fn run() {
             let data_dir = resolve_remote_data_dir();
 
             #[cfg(mobile)]
-            let _ = kuku_proto::init_in_process_crash_hooks(
-                "kuku-remote",
-                kuku_proto::KUKU_APP_DISPLAY_VERSION,
-                &data_dir,
-            );
+            {
+                kuku_proto::init_diagnostic_logger(
+                    "kuku-remote",
+                    kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                    &data_dir,
+                );
+                let lan_ips = kuku_remote::discovery::detect_local_lan_ips(kuku_proto::DEFAULT_KRP_PORT);
+                let tun_egress = kuku_remote::discovery::find_primary_physical_egress_v4_if_tun_active();
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "net.env",
+                    &format!(
+                        "flavor={:?} lan_ips={:?} tun_active={} phys_egress={:?}",
+                        active_apk_flavor(),
+                        lan_ips,
+                        tun_egress.is_some(),
+                        tun_egress
+                    ),
+                );
+                let _ = kuku_proto::init_in_process_crash_hooks(
+                    "kuku-remote",
+                    kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                    &data_dir,
+                );
+            }
 
             let state = RemoteAppState::with_data_dir(data_dir);
             if is_crash_dialog {
-                let ui_prefs = load_ui_preferences(&state.data_dir);
-                let fallback_locale = kuku_proto::load_pending_crash_report(
-                    explicit_crash_dialog_file().as_deref(),
-                    &state.data_dir,
-                )
-                .and_then(|r| r.env_preview.locale);
-                let resolved_lang = ui_prefs
-                    .language
-                    .or(fallback_locale)
-                    .and_then(|s| sanitize_pref_token(&s))
-                    .unwrap_or_else(|| "en-US".to_owned());
-                let resolved_theme = ui_prefs
-                    .theme
-                    .and_then(|s| sanitize_pref_token(&s))
-                    .unwrap_or_else(|| "light".to_owned());
-                let win_title = if resolved_lang.to_ascii_lowercase().starts_with("zh") {
-                    "KuKu 远程 · 崩溃诊断与匿名上报"
-                } else {
-                    "KuKu Remote · Crash Guard & Anonymous Report"
+                #[cfg(not(mobile))]
+                let (win_title, crash_url) = {
+                    let ui_prefs = load_ui_preferences(&state.data_dir);
+                    let fallback_locale = kuku_proto::load_pending_crash_report(
+                        explicit_crash_dialog_file().as_deref(),
+                        &state.data_dir,
+                    )
+                    .and_then(|r| r.env_preview.locale);
+                    let resolved_lang = ui_prefs
+                        .language
+                        .or(fallback_locale)
+                        .and_then(|s| sanitize_pref_token(&s))
+                        .unwrap_or_else(|| "en-US".to_owned());
+                    let resolved_theme = ui_prefs
+                        .theme
+                        .and_then(|s| sanitize_pref_token(&s))
+                        .unwrap_or_else(|| "light".to_owned());
+                    let title = if resolved_lang.to_ascii_lowercase().starts_with("zh") {
+                        "KuKu 远程 · 崩溃诊断与匿名上报"
+                    } else {
+                        "KuKu Remote · Crash Guard & Anonymous Report"
+                    };
+                    let url = format!(
+                        "index.html?view=crash&lang={resolved_lang}&theme={resolved_theme}"
+                    );
+                    (title, url)
                 };
-                let crash_url = format!(
-                    "index.html?view=crash&lang={resolved_lang}&theme={resolved_theme}"
-                );
                 app.manage(state);
                 #[cfg(not(mobile))]
                 {
@@ -1577,6 +1619,9 @@ pub fn run() {
             commands::submit_anonymous_crash_report,
             commands::dismiss_pending_crash_report,
             commands::record_frontend_fatal_error,
+            commands::get_diagnostic_log_snapshot,
+            commands::record_diagnostic_event,
+            commands::clear_diagnostic_logs,
             commands::get_ui_preferences,
             commands::sync_ui_preferences,
             commands::delete_cloud_account,

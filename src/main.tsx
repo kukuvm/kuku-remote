@@ -3,7 +3,10 @@ import ReactDOM from "react-dom/client";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { I18nProvider } from "./i18n";
+import { installGlobalFrontendDiagHooks } from "./utils/diagLogger";
 import "./styles.css";
+
+installGlobalFrontendDiagHooks();
 
 if (typeof window !== "undefined" && window.location.search.includes("view=host-guard")) {
   document.documentElement.dataset.guardView = "1";

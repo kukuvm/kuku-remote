@@ -482,6 +482,7 @@ mod macos_vt {
         static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
         static kVTProfileLevel_H264_Main_AutoLevel: CFStringRef;
         static kVTProfileLevel_H264_Baseline_AutoLevel: CFStringRef;
+        static kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel: CFStringRef;
         static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
         fn VTCompressionSessionCreate(
@@ -883,23 +884,26 @@ mod macos_vt {
                 );
                 self.set_cf_int32(kVTCompressionPropertyKey_MaxFrameDelayCount, 0);
                 if !self.is_hevc {
-                    // Use CABAC High Profile (`8x8` transform) with zero B-frames (`AllowFrameReordering = false`)
-                    // for ~40% sharper Android game/UI text at equal bitrate and 0ms decode reorder latency.
+                    // Use Constrained Baseline / Baseline (`profile_idc = 66`) for H.264 so Android
+                    // System WebView (`c2.qti.avc.decoder` / `c2.mtk.avc.decoder`) and desktop DXVA2
+                    // decode every P-frame in <2.5ms with 0-frame DPB reorder buffering (macOS/iOS
+                    // peers negotiate HEVC Main separately).
+                    let _ = kVTProfileLevel_H264_High_AutoLevel;
                     if VTSessionSetProperty(
                         self.session as VTSessionRef,
                         kVTCompressionPropertyKey_ProfileLevel,
-                        kVTProfileLevel_H264_High_AutoLevel,
+                        kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
                     ) != 0
                         && VTSessionSetProperty(
                             self.session as VTSessionRef,
                             kVTCompressionPropertyKey_ProfileLevel,
-                            kVTProfileLevel_H264_Main_AutoLevel,
+                            kVTProfileLevel_H264_Baseline_AutoLevel,
                         ) != 0
                     {
                         let _ = VTSessionSetProperty(
                             self.session as VTSessionRef,
                             kVTCompressionPropertyKey_ProfileLevel,
-                            kVTProfileLevel_H264_Baseline_AutoLevel,
+                            kVTProfileLevel_H264_Main_AutoLevel,
                         );
                     }
                 }
@@ -1430,13 +1434,14 @@ mod win_mf {
                     out_type
                         .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                         .map_err(|e| e.to_string())?;
-                    // Prefer CABAC High Profile (`100`) -> Main (`77`) -> Base (`66`) with 0 B-frames
-                    // for ~40% sharper Windows desktop UI text at equal bitrate.
+                    // Prefer Baseline (`66`) -> Main (`77`) -> High (`100`) with 0 B-frames so Android
+                    // WebView (`c2.qti.avc.decoder`) & all mobile/desktop decoders emit frames in <2.5ms
+                    // with zero DPB reorder queue buffering.
                     let mut out_type_ok = false;
                     for &prof_idc in &[
-                        H264_PROFILE_HIGH,
-                        H264_PROFILE_MAIN,
                         eAVEncH264VProfile_Base.0 as u32,
+                        H264_PROFILE_MAIN,
+                        H264_PROFILE_HIGH,
                     ] {
                         let _ = out_type.SetUINT64(&MF_MT_FRAME_RATE, frame_rate_packed);
                         let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, prof_idc);

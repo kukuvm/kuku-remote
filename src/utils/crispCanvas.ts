@@ -10,8 +10,8 @@ export class CrispFrameRenderer {
   private gl: WebGLRenderingContext | null = null;
   private ctx2d: CanvasRenderingContext2D | null = null;
   private isWindows: boolean;
+  private isAndroid: boolean;
   private preferDirect2dVideo: boolean;
-  private heldVideoFrame: VideoFrame | null = null;
   private lastRgbaSnapshot: { data: Uint8Array; w: number; h: number } | null = null;
   private program: WebGLProgram | null = null;
   private texture: WebGLTexture | null = null;
@@ -31,15 +31,17 @@ export class CrispFrameRenderer {
     this.canvas = canvas;
     this.isWindows =
       typeof navigator !== "undefined" && /\bWindows\b/i.test(navigator.userAgent);
-    // CRITICAL WINDOWS STABILITY RULE:
-    // On Windows WebView2 (ANGLE over D3D11), uploading hardware `D3D11VideoDecoder` `VideoFrame`s
-    // into WebGL (`texImage2D` / `texSubImage2D`) or holding `VideoFrame` across frames exhausts
-    // D3D11 keyed-mutex decoder output slices and deferred texture memory within ~3 seconds (~180 frames),
-    // crashing the WebView2 GPU/Browser process. Binding a DWM-synchronized 2D canvas
-    // (`getContext("2d", { alpha: false })`, `desynchronized: false`) draws `VideoFrame` via the
-    // native D3D11 VideoProcessor with zero texture reallocations, zero MPO flash, and immediate
-    // `frame.close()` release!
-    this.preferDirect2dVideo = this.isWindows;
+    this.isAndroid =
+      typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent);
+    // CRITICAL WINDOWS & ANDROID STABILITY + 60FPS RULE:
+    // - On Windows WebView2 (ANGLE over D3D11), uploading hardware `D3D11VideoDecoder` `VideoFrame`s
+    //   into WebGL or holding `VideoFrame` across frames exhausts D3D11 keyed-mutex slices in ~3s.
+    // - On Android WebView (`ImageReaderGLOwner`), `AImageReader` only has `maxImages = 3` hardware
+    //   output buffers, and WebGL1 `texSubImage2D` forces an extra YUV->RGBA FBO copy + high-DPR
+    //   5-tap fragment shader pass. Drawing directly to Skia-accelerated 2D Canvas (`alpha: false`)
+    //   at native video resolution and calling `frame.close()` immediately frees the `AImage` slot
+    //   in <0.5ms for locked 60 FPS!
+    this.preferDirect2dVideo = this.isWindows || this.isAndroid;
     const initRect = canvas.getBoundingClientRect();
     this.cssW = initRect.width;
     this.cssH = initRect.height;
@@ -109,32 +111,20 @@ export class CrispFrameRenderer {
    * immediately in 0ms without a black flash even on a static desktop!
    */
   public transferStateTo(nextRenderer: CrispFrameRenderer, sharpen = true): boolean {
-    if (this.heldVideoFrame) {
-      const vf = this.heldVideoFrame;
-      this.heldVideoFrame = null;
-      nextRenderer.presentAndRetainVideoFrame(vf, sharpen);
-      return true;
-    }
     if (this.lastRgbaSnapshot) {
       const snap = this.lastRgbaSnapshot;
       nextRenderer.render(snap.data.buffer as ArrayBuffer, snap.data.byteOffset, snap.w, snap.h, sharpen);
       return true;
     }
-    if (this.preferDirect2dVideo && this.canvas.width > 0 && this.canvas.height > 0) {
+    if (this.canvas.width > 0 && this.canvas.height > 0) {
       return nextRenderer.drawFromCanvas(this.canvas);
     }
     return false;
   }
 
   private releaseHeldVideoFrame() {
-    if (this.heldVideoFrame) {
-      try {
-        this.heldVideoFrame.close();
-      } catch {
-        // ignore
-      }
-      this.heldVideoFrame = null;
-    }
+    // No-op: hardware `VideoFrame`s are now closed immediately after render on every platform
+    // so bounded decoder output pools (`Android AImageReader`, `Windows D3D11VA`, `VT`) never starve.
   }
 
   private getCachedCssSize(): { width: number; height: number } {
@@ -379,42 +369,18 @@ export class CrispFrameRenderer {
   }
 
   /**
-   * Uploads and draws a hardware-decoded WebCodecs `VideoFrame`.
-   * On Windows (`preferDirect2dVideo`), closes `frame` IMMEDIATELY after `ctx2d.drawImage` so
-   * `D3D11VideoDecoder`'s bounded NV12 output array pool is never starved or deadlocked.
+   * Uploads and draws a hardware-decoded WebCodecs `VideoFrame`, then IMMEDIATELY closes `frame`
+   * so bounded hardware decoder output pools (`Android AImageReader maxImages=3`, `Windows D3D11VA`,
+   * `VideoToolbox`) are never starved across frames.
    */
   public presentAndRetainVideoFrame(frame: VideoFrame, sharpen = true) {
-    if (this.preferDirect2dVideo) {
-      try {
-        this.renderVideoFrame(frame, sharpen);
-      } finally {
-        try {
-          frame.close();
-        } catch {
-          // ignore
-        }
-      }
-      return;
-    }
-    let retained = false;
     try {
       this.renderVideoFrame(frame, sharpen);
-      if (this.heldVideoFrame && this.heldVideoFrame !== frame) {
-        try {
-          this.heldVideoFrame.close();
-        } catch {
-          // ignore
-        }
-      }
-      this.heldVideoFrame = frame;
-      retained = true;
     } finally {
-      if (!retained) {
-        try {
-          frame.close();
-        } catch {
-          // ignore
-        }
+      try {
+        frame.close();
+      } catch {
+        // ignore
       }
     }
   }

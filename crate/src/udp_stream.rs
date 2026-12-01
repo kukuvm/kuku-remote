@@ -806,7 +806,29 @@ pub async fn connect_udp_reliable_stream(
         } else {
             ([0, 0, 0, 0], 0).into()
         };
-        s2.bind(&bind_any.into())?;
+        let mut bound_phys = false;
+        if let std::net::IpAddr::V4(v4) = peer_addr.ip() {
+            let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
+                if crate::ws::is_public_unicast_ipv4(v4) {
+                    crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                } else {
+                    None
+                }
+            });
+            if let Some((local_v4, if_idx)) = phys_cand {
+                let sref = socket2::SockRef::from(&s2);
+                crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                let bind_sa = SocketAddr::from((local_v4, 0));
+                if s2.bind(&bind_sa.into()).is_ok() {
+                    bound_phys = true;
+                } else {
+                    crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
+                }
+            }
+        }
+        if !bound_phys {
+            s2.bind(&bind_any.into())?;
+        }
         let std_udp: std::net::UdpSocket = s2.into();
         crate::udp_fast::tune_udp_socket_buffers(&std_udp);
         std_udp.set_nonblocking(true)?;

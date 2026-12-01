@@ -24,11 +24,13 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.Process
 import android.view.Display
 import android.view.Surface
@@ -198,8 +200,23 @@ class KukuMediaProjectionService : Service() {
         )
         virtualDisplay = display
         capturing.set(true)
+        pushNativeAgentStatus(true)
         registerDisplayRotationWatcher(handler)
         startInternalAudioPlaybackCapture(mediaProjection)
+    }
+
+    private fun pushNativeAgentStatus(isCapturingNow: Boolean) {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        val bm = getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val batteryPct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            ?.takeIf { it in 0..100 } ?: -1
+        KukuNativeBridge.onAgentStatus(
+            capturing = isCapturingNow,
+            a11yGranted = KukuAccessibilityService.isConnected() || KukuAccessibilityService.instance != null,
+            screenOff = pm?.isInteractive == false,
+            batteryPercent = batteryPct,
+            charging = bm?.isCharging == true,
+        )
     }
 
     private fun startInternalAudioPlaybackCapture(mediaProjection: MediaProjection) {
@@ -563,6 +580,7 @@ class KukuMediaProjectionService : Service() {
 
     private fun stopCaptureInternal() {
         capturing.set(false)
+        pushNativeAgentStatus(false)
         displayListener?.let { listener ->
             (getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager)
                 ?.unregisterDisplayListener(listener)

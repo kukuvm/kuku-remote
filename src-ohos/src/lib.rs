@@ -36,6 +36,15 @@ use serde_json::{Value, json};
 
 const BOOKMARKS_FILE: &str = "saved_hosts.json";
 const DEVICE_KEY_FILE: &str = "ohos_device_ed25519.json";
+const UI_PREFS_FILE: &str = "ui_preferences.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UiPreferencesView {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SavedHostBookmark {
@@ -255,6 +264,28 @@ fn save_bookmarks(dir: &Path, list: &[SavedHostBookmark]) {
     }
 }
 
+fn load_ui_preferences(dir: &Path) -> UiPreferencesView {
+    fs::read_to_string(dir.join(UI_PREFS_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_ui_preferences(dir: &Path, language: Option<&str>, theme: Option<&str>) -> UiPreferencesView {
+    let mut cur = load_ui_preferences(dir);
+    if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+        cur.language = Some(lang.to_owned());
+    }
+    if let Some(th) = theme.map(str::trim).filter(|s| !s.is_empty()) {
+        cur.theme = Some(th.to_owned());
+    }
+    let _ = fs::create_dir_all(dir);
+    if let Ok(s) = serde_json::to_string_pretty(&cur) {
+        let _ = fs::write(dir.join(UI_PREFS_FILE), s);
+    }
+    cur
+}
+
 fn to_connected_host_view(cli: &Arc<KrpRemoteClient>) -> ConnectedHostView {
     ConnectedHostView {
         host_id: cli.host_id.clone(),
@@ -335,6 +366,22 @@ impl OhosRemoteRuntime {
             self.frame_ws_port.store(port, Ordering::SeqCst);
         }
         port
+    }
+
+    fn active_cloud_url(&self) -> String {
+        self.account
+            .read()
+            .ok()
+            .and_then(|a| a.cloud_url.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_OFFICIAL_CLOUD_URL.to_owned())
+    }
+
+    fn current_files_dir(&self) -> PathBuf {
+        self.meta
+            .read()
+            .map(|m| m.files_dir.clone())
+            .unwrap_or_else(|_| std::env::temp_dir().join("kuku-remote-ohos"))
     }
 
     fn os_platform_tag(&self) -> String {
@@ -468,6 +515,11 @@ impl OhosRemoteRuntime {
                     .to_owned();
                 if let Some(dir) = files_dir {
                     let _ = fs::create_dir_all(&dir);
+                    let _ = kuku_proto::init_in_process_crash_hooks(
+                        "kuku-remote",
+                        KUKU_APP_DISPLAY_VERSION,
+                        &dir,
+                    );
                     let (dev_id, pubkey) = load_or_create_device_identity(&dir);
                     let bms = load_bookmarks(&dir);
                     if let Ok(mut m) = self.meta.write() {
@@ -813,7 +865,7 @@ impl OhosRemoteRuntime {
                 }
                 serde_json::to_value(view).map_err(|e| e.to_string())
             }
-            "smart_connect_cloud_node" => {
+            "smart_connect_mesh_node" | "smart_connect_cloud_node" => {
                 let node: MeshNodeSummary = serde_json::from_value(
                     args.get("node").cloned().ok_or("missing node")?,
                 )
@@ -922,7 +974,7 @@ impl OhosRemoteRuntime {
                 })?;
                 Ok(Value::Null)
             }
-            "send_remote_touch_batch" => {
+            "send_remote_multitouch" | "send_remote_touch_batch" => {
                 let host_id = args.get("hostId").and_then(Value::as_str).unwrap_or("");
                 let normalized = args
                     .get("normalized")
@@ -936,9 +988,13 @@ impl OhosRemoteRuntime {
                 cli.send_multitouch(&slots, normalized)?;
                 Ok(Value::Null)
             }
-            "send_remote_nav_action" => {
+            "send_remote_nav" | "send_remote_nav_action" => {
                 let host_id = args.get("hostId").and_then(Value::as_str).unwrap_or("");
-                let action = args.get("action").and_then(Value::as_str).unwrap_or("back");
+                let action = args
+                    .get("nav")
+                    .or_else(|| args.get("action"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("back");
                 let code = match action {
                     "home" => NavActionCode::Home,
                     "recents" => NavActionCode::Recents,
@@ -976,7 +1032,7 @@ impl OhosRemoteRuntime {
                 let apps: Vec<RemoteAppEntry> = cli.list_apps(target_id).await?;
                 serde_json::to_value(apps).map_err(|e| e.to_string())
             }
-            "launch_remote_package" => {
+            "launch_remote_app" | "launch_remote_package" => {
                 let host_id = args.get("hostId").and_then(Value::as_str).unwrap_or("");
                 let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("");
                 let pkg = args.get("packageName").and_then(Value::as_str).unwrap_or("");
@@ -1057,7 +1113,7 @@ impl OhosRemoteRuntime {
                 };
                 serde_json::to_value(preview).map_err(|e| e.to_string())
             }
-            "upload_and_install_package" => {
+            "install_local_package_to_remote" | "upload_and_install_package" => {
                 let host_id = args.get("hostId").and_then(Value::as_str).unwrap_or("");
                 let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("");
                 let pkg_path = args.get("packagePath").and_then(Value::as_str).unwrap_or("");
@@ -1077,7 +1133,10 @@ impl OhosRemoteRuntime {
             }
             "create_remote_app_shortcut" => {
                 let req: RemoteShortcutRequest = serde_json::from_value(
-                    args.get("request").cloned().unwrap_or(args),
+                    args.get("request")
+                        .or_else(|| args.get("req"))
+                        .cloned()
+                        .unwrap_or(args),
                 )
                 .map_err(|e| format!("invalid shortcut request: {e}"))?;
                 let want = kuku_remote::shortcut::build_harmonyos_want_json(&req);
@@ -1095,12 +1154,36 @@ impl OhosRemoteRuntime {
                     "app_user_model_id": aumid,
                 }))
             }
+            "register_desktop_app_shortcut" => {
+                let req: RemoteShortcutRequest = serde_json::from_value(
+                    args.get("req")
+                        .or_else(|| args.get("request"))
+                        .cloned()
+                        .unwrap_or(args),
+                )
+                .map_err(|e| format!("invalid shortcut request: {e}"))?;
+                let want = kuku_remote::shortcut::build_harmonyos_want_json(&req);
+                let scheme_url = req.launch_uri.to_scheme_url();
+                let aumid = format!(
+                    "com.kukuvm.remote.hm.{}.{}.{}",
+                    kuku_remote::shortcut::sanitize_id_slug(&req.launch_uri.host),
+                    kuku_remote::shortcut::sanitize_id_slug(&req.launch_uri.target),
+                    kuku_remote::shortcut::sanitize_id_slug(&req.launch_uri.package_name),
+                );
+                let artifact = json!({
+                    "platform": "harmonyos",
+                    "path": want.to_string(),
+                    "launch_url": scheme_url,
+                    "app_user_model_id": aumid,
+                });
+                Ok(json!([artifact, want.to_string()]))
+            }
             "parse_launch_deep_link" => {
                 let raw = args.get("url").and_then(Value::as_str).unwrap_or("");
                 let parsed = RemoteAppLaunchUri::parse(raw);
                 serde_json::to_value(parsed).map_err(|e| e.to_string())
             }
-            "list_builtin_keymaps" => {
+            "list_builtin_keymap_presets" | "list_builtin_keymaps" => {
                 let items: Vec<Value> = BUILTIN_PROFILES
                     .iter()
                     .map(|p| {
@@ -1147,11 +1230,200 @@ impl OhosRemoteRuntime {
                 "firewall_configured": true,
                 "is_elevated": false,
             })),
-            "list_self_hosted_relays"
-            | "list_official_relay_nodes"
-            | "get_mcp_control_states"
-            | "fetch_app_changelogs"
-            | "fetch_public_announcements" => Ok(json!([])),
+            "fetch_app_changelogs" => {
+                let items = CloudClient::new(&self.active_cloud_url())
+                    .fetch_public_changelogs("kuku-remote")
+                    .await?;
+                serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            "fetch_official_announcements" | "fetch_public_announcements" => {
+                let items = CloudClient::new(&self.active_cloud_url())
+                    .fetch_public_announcements("kuku-remote")
+                    .await?;
+                serde_json::to_value(items).map_err(|e| e.to_string())
+            }
+            "submit_app_feedback" => {
+                let payload: kuku_proto::CloudFeedbackSubmitRequest = serde_json::from_value(
+                    args.get("payload").cloned().unwrap_or(args),
+                )
+                .map_err(|e| format!("invalid feedback payload: {e}"))?;
+                let tok = self.account.read().ok().and_then(|a| a.access_token.clone());
+                let res = CloudClient::new(&self.active_cloud_url())
+                    .submit_feedback(tok.as_deref(), &payload)
+                    .await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "lookup_app_feedback_tickets" => {
+                let tickets: Vec<kuku_proto::CloudFeedbackLookupTicket> = serde_json::from_value(
+                    args.get("tickets").cloned().unwrap_or_else(|| json!([])),
+                )
+                .map_err(|e| format!("invalid feedback tickets: {e}"))?;
+                let res = CloudClient::new(&self.active_cloud_url())
+                    .lookup_feedback_tickets(tickets)
+                    .await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "list_official_relay_nodes" => {
+                let tok_opt = self.account.read().ok().and_then(|a| a.access_token.clone());
+                let Some(tok) = tok_opt else {
+                    return Ok(json!([]));
+                };
+                let url = self.active_cloud_url();
+                let (_, verified) = CloudClient::new(&url)
+                    .list_official_relay_nodes(&tok)
+                    .await?;
+                serde_json::to_value(verified).map_err(|e| e.to_string())
+            }
+            "list_self_hosted_relays" => {
+                let list = kuku_remote::load_self_hosted_relays(&self.current_files_dir());
+                serde_json::to_value(list).map_err(|e| e.to_string())
+            }
+            "add_self_hosted_relay" => {
+                let name = args.get("name").and_then(Value::as_str).unwrap_or("");
+                let ws_url = args.get("wsUrl").and_then(Value::as_str).unwrap_or("");
+                let access_token = args.get("accessToken").and_then(Value::as_str);
+                let server_pubkey_hex = args.get("serverPubkeyHex").and_then(Value::as_str);
+                let clean_ws = kuku_proto::normalize_private_node_ws_url(ws_url)?;
+                let clean_key = kuku_proto::validate_self_hosted_access_key(access_token)?;
+                let clean_pk = server_pubkey_hex
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                if let Some(ref pk) = clean_pk {
+                    if pk.len() != 64 || !pk.chars().all(|c| c.is_ascii_hexdigit()) {
+                        return Err(
+                            "server_pubkey_hex must be 64 hex chars (Ed25519 public key)".into(),
+                        );
+                    }
+                }
+                let label = if name.trim().is_empty() {
+                    clean_ws.clone()
+                } else {
+                    name.trim().to_owned()
+                };
+                let dir = self.current_files_dir();
+                let mut list = kuku_remote::load_self_hosted_relays(&dir);
+                list.push(kuku_proto::SelfHostedRelayNode {
+                    id: format!("sh-{}", uuid::Uuid::new_v4().simple()),
+                    name: label,
+                    ws_url: clean_ws,
+                    access_token: Some(clean_key),
+                    server_pubkey_hex: clean_pk,
+                });
+                kuku_remote::save_self_hosted_relays(&dir, &list)?;
+                serde_json::to_value(list).map_err(|e| e.to_string())
+            }
+            "remove_self_hosted_relay" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                let dir = self.current_files_dir();
+                let mut list = kuku_remote::load_self_hosted_relays(&dir);
+                list.retain(|n| n.id != id);
+                kuku_remote::save_self_hosted_relays(&dir, &list)?;
+                serde_json::to_value(list).map_err(|e| e.to_string())
+            }
+            "get_pending_crash_report" => {
+                let rep = kuku_proto::load_pending_crash_report(None, &self.current_files_dir());
+                serde_json::to_value(rep).map_err(|e| e.to_string())
+            }
+            "submit_anonymous_crash_report" => {
+                let report_id = args.get("reportId").and_then(Value::as_str).unwrap_or("");
+                let consented_fields: Vec<String> = serde_json::from_value(
+                    args.get("consentedFields")
+                        .cloned()
+                        .unwrap_or_else(|| json!([])),
+                )
+                .unwrap_or_default();
+                let user_note = args
+                    .get("userNote")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let dir = self.current_files_dir();
+                let pending = kuku_proto::load_pending_crash_report(None, &dir)
+                    .filter(|r| r.report_id == report_id || report_id.is_empty())
+                    .ok_or_else(|| "ERR_CRASH_REPORT_NOT_FOUND".to_owned())?;
+                let req = kuku_proto::AnonymousCrashReportRequest {
+                    product: pending.product.clone(),
+                    app_version: pending.app_version.clone(),
+                    crash_kind: pending.crash_kind.clone(),
+                    signal_or_code: pending.signal_or_code.clone(),
+                    error_summary: pending.error_summary.clone(),
+                    location: pending.location.clone(),
+                    backtrace: pending.backtrace_scrubbed.clone(),
+                    uptime_secs: pending.uptime_secs,
+                    occurred_at_ms: pending.occurred_at_ms,
+                    consented_fields,
+                    environment: Some(pending.env_preview.clone()),
+                    breadcrumbs: pending.breadcrumbs_scrubbed.clone(),
+                    user_note,
+                };
+                let res = CloudClient::new(kuku_proto::DEFAULT_CRASH_REPORT_API_ORIGIN)
+                    .submit_anonymous_crash_report(req)
+                    .await?;
+                let p_override = pending.pending_file_path.as_deref().map(PathBuf::from);
+                kuku_proto::remove_pending_crash_report(
+                    &pending.report_id,
+                    &dir,
+                    p_override.as_deref(),
+                );
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "dismiss_pending_crash_report" => {
+                let report_id = args.get("reportId").and_then(Value::as_str).unwrap_or("");
+                let dir = self.current_files_dir();
+                let pending_path = kuku_proto::load_pending_crash_report(None, &dir)
+                    .and_then(|r| r.pending_file_path.map(PathBuf::from));
+                kuku_proto::remove_pending_crash_report(report_id, &dir, pending_path.as_deref());
+                Ok(Value::Null)
+            }
+            "record_frontend_fatal_error" => {
+                let error_summary = args
+                    .get("errorSummary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unhandled_frontend_error");
+                let backtrace = args.get("backtrace").and_then(Value::as_str);
+                let rep = kuku_proto::record_component_crash(
+                    &self.current_files_dir(),
+                    "kuku-remote",
+                    KUKU_APP_DISPLAY_VERSION,
+                    "webview_fatal",
+                    Some("unhandled_frontend_error"),
+                    error_summary,
+                    backtrace,
+                );
+                serde_json::to_value(rep).map_err(|e| e.to_string())
+            }
+            "get_ui_preferences" => {
+                let prefs = load_ui_preferences(&self.current_files_dir());
+                serde_json::to_value(prefs).map_err(|e| e.to_string())
+            }
+            "sync_ui_preferences" => {
+                let language = args.get("language").and_then(Value::as_str);
+                let theme = args.get("theme").and_then(Value::as_str);
+                let saved = save_ui_preferences(&self.current_files_dir(), language, theme);
+                serde_json::to_value(saved).map_err(|e| e.to_string())
+            }
+            "get_dynamic_network_profile" => {
+                serde_json::to_value(kuku_remote::active_network_profile())
+                    .map_err(|e| e.to_string())
+            }
+            "sync_dynamic_network_profile" => {
+                let _ = kuku_remote::refresh_network_profile_from_cloud(&self.active_cloud_url())
+                    .await;
+                serde_json::to_value(kuku_remote::active_network_profile())
+                    .map_err(|e| e.to_string())
+            }
+            "get_private_cloud_config" => Ok(json!({
+                "configured": false,
+                "node_addr": null,
+                "connected": false,
+                "last_error": null,
+            })),
+            "get_mcp_gateway_status" => Ok(json!({
+                "enabled": false,
+                "socket_path": "",
+                "connected_clients": 0,
+            })),
+            "take_pending_launch_uri" => Ok(Value::Null),
+            "take_pending_package_paths" | "get_mcp_control_states" => Ok(json!([])),
             "check_mobile_biometric" => Ok(json!(false)),
             "set_mobile_system_bar_theme" => Ok(Value::Null),
             other => Err(format!("OHOS_CMD_UNIMPLEMENTED: {other}")),
@@ -1589,6 +1861,93 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("com.kukuvm.remote.hm"));
+
+            // 5. UI preferences round-trip (`get_ui_preferences` / `sync_ui_preferences`)
+            let synced_prefs: Value = serde_json::from_str(
+                &runtime
+                    .dispatch_command_json(
+                        "sync_ui_preferences",
+                        r#"{"language":"zh-CN","theme":"dark"}"#,
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(synced_prefs["language"], "zh-CN");
+            assert_eq!(synced_prefs["theme"], "dark");
+            let loaded_prefs: Value = serde_json::from_str(
+                &runtime
+                    .dispatch_command_json("get_ui_preferences", "{}")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(loaded_prefs["language"], "zh-CN");
+
+            // 6. Crash Guard round-trip (`record_frontend_fatal_error` -> `get_pending_crash_report` -> `dismiss`)
+            let recorded: Value = serde_json::from_str(
+                &runtime
+                    .dispatch_command_json(
+                        "record_frontend_fatal_error",
+                        r#"{"errorSummary":"ohos test fatal","backtrace":"at App.tsx:1"}"#,
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let rep_id = recorded["report_id"].as_str().unwrap().to_owned();
+            let pending: Value = serde_json::from_str(
+                &runtime
+                    .dispatch_command_json("get_pending_crash_report", "{}")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(pending["report_id"], rep_id);
+            runtime
+                .dispatch_command_json(
+                    "dismiss_pending_crash_report",
+                    &json!({ "reportId": rep_id }).to_string(),
+                )
+                .await
+                .unwrap();
+            let after_dismiss: Value = serde_json::from_str(
+                &runtime
+                    .dispatch_command_json("get_pending_crash_report", "{}")
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(after_dismiss.is_null());
+
+            // 7. `register_desktop_app_shortcut` tuple contract matching `remote.ts`
+            let reg_resp: Value = serde_json::from_str(
+                &runtime
+                    .dispatch_command_json(
+                        "register_desktop_app_shortcut",
+                        &json!({
+                            "req": {
+                                "app_name": "王者荣耀",
+                                "launch_uri": {
+                                    "host": "mac-studio",
+                                    "target": "vm-1",
+                                    "package_name": "com.tencent.tmgp.sgame",
+                                    "orientation": "landscape",
+                                    "standalone": true,
+                                    "title": "王者荣耀"
+                                },
+                                "destination": "desktop",
+                                "icon_data_url": null
+                            }
+                        })
+                        .to_string(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert!(reg_resp.is_array() && reg_resp.as_array().unwrap().len() == 2);
+            assert_eq!(reg_resp[0]["platform"], "harmonyos");
         });
 
         let _ = fs::remove_dir_all(&tmp);

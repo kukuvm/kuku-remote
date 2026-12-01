@@ -287,6 +287,154 @@ pub fn is_private_lan_ip(ip: &std::net::IpAddr) -> bool {
     }
 }
 
+/// Returns true when `v4` is a real public unicast IPv4 (excluding RFC1918 private LAN, loopback,
+/// link-local, CGNAT/Tailscale `100.64.0.0/10`, and Clash/Surge/Mihomo `198.18.0.0/15` Fake-IPs).
+pub fn is_public_unicast_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    !v4.is_private()
+        && !v4.is_loopback()
+        && !v4.is_link_local()
+        && !v4.is_broadcast()
+        && !v4.is_multicast()
+        && !v4.is_unspecified()
+        && !(o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        && !crate::discovery::is_cgnat_or_sdwan_ipv4(v4)
+}
+
+fn is_fake_tun_ipv4(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 198 && (o[1] == 18 || o[1] == 19)
+        }
+        std::net::IpAddr::V6(_) => false,
+    }
+}
+
+/// Resolves real public `A` records directly over the physical hardware NIC (`223.5.5.5:53` &
+/// `119.29.29.29:53`) when OS DNS is hijacked by a Clash/Surge/Mihomo `198.18.0.0/15` Fake-IP TUN,
+/// allowing domestic Cloud/Relay domains to bypass overseas VPN tunnels while keeping the Fake-IP
+/// fallback intact for genuinely proxy-only destinations.
+async fn resolve_real_ipv4_via_physical_dns(
+    host: &str,
+    port: u16,
+    phys_bind: (std::net::Ipv4Addr, Option<u32>),
+    timeout: Duration,
+) -> Vec<SocketAddr> {
+    let clean = host.trim().trim_end_matches('.');
+    if clean.is_empty() || clean.contains(':') || clean.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Vec::new();
+    }
+    let mut q = Vec::with_capacity(64);
+    let txid: u16 = rand::random();
+    q.extend_from_slice(&txid.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in clean.split('.') {
+        let b = label.as_bytes();
+        if b.is_empty() || b.len() > 63 {
+            return Vec::new();
+        }
+        q.push(b.len() as u8);
+        q.extend_from_slice(b);
+    }
+    q.push(0);
+    q.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]); // QTYPE = A, QCLASS = IN
+
+    let Ok(s2) = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) else {
+        return Vec::new();
+    };
+    let sref = socket2::SockRef::from(&s2);
+    crate::discovery::bind_ipv4_socket_to_interface(&sref, phys_bind.1);
+    let bind_sa = SocketAddr::from((phys_bind.0, 0));
+    if s2.bind(&bind_sa.into()).is_err() {
+        return Vec::new();
+    }
+    let _ = s2.set_nonblocking(true);
+    let std_u: std::net::UdpSocket = s2.into();
+    let Ok(sock) = tokio::net::UdpSocket::from_std(std_u) else {
+        return Vec::new();
+    };
+    for ns in [
+        SocketAddr::from(([223, 5, 5, 5], 53)),
+        SocketAddr::from(([119, 29, 29, 29], 53)),
+    ] {
+        let _ = sock.send_to(&q, ns).await;
+    }
+
+    let mut buf = [0u8; 512];
+    let Ok(Ok((n, _))) = tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await else {
+        return Vec::new();
+    };
+    if n < 12 || u16::from_be_bytes([buf[0], buf[1]]) != txid {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]) as usize;
+    let ancount = u16::from_be_bytes([buf[6], buf[7]]) as usize;
+    let mut pos = 12usize;
+    let skip_name = |b: &[u8], mut p: usize| -> Option<usize> {
+        let mut jumps = 0usize;
+        loop {
+            if p >= b.len() || jumps > 16 {
+                return None;
+            }
+            let len = b[p];
+            if len == 0 {
+                return Some(p + 1);
+            }
+            if (len & 0xC0) == 0xC0 {
+                return (p + 2 <= b.len()).then_some(p + 2);
+            }
+            p = p.checked_add(1 + (len as usize))?;
+            jumps += 1;
+        }
+    };
+    for _ in 0..qdcount {
+        let Some(next) = skip_name(&buf[..n], pos) else {
+            return Vec::new();
+        };
+        if next + 4 > n {
+            return Vec::new();
+        }
+        pos = next + 4;
+    }
+    let mut out = Vec::new();
+    for _ in 0..ancount.min(8) {
+        let Some(next) = skip_name(&buf[..n], pos) else {
+            break;
+        };
+        if next + 10 > n {
+            break;
+        }
+        let rtype = u16::from_be_bytes([buf[next], buf[next + 1]]);
+        let rclass = u16::from_be_bytes([buf[next + 2], buf[next + 3]]);
+        let rdlen = u16::from_be_bytes([buf[next + 8], buf[next + 9]]) as usize;
+        let rdata = next + 10;
+        if rdata + rdlen > n {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            let v4 = std::net::Ipv4Addr::new(
+                buf[rdata],
+                buf[rdata + 1],
+                buf[rdata + 2],
+                buf[rdata + 3],
+            );
+            if is_public_unicast_ipv4(v4) {
+                let sa = SocketAddr::new(std::net::IpAddr::V4(v4), port);
+                if !out.contains(&sa) {
+                    out.push(sa);
+                }
+            }
+        }
+        pos = rdata + rdlen;
+    }
+    out
+}
+
 static DNS_CACHE: OnceLock<RwLock<HashMap<String, (Vec<SocketAddr>, Instant)>>> = OnceLock::new();
 
 fn promote_winning_addr(tcp_addr: &str, winner: SocketAddr) {
@@ -498,7 +646,14 @@ where
 async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
     let tcp = match sock_addr.ip() {
         std::net::IpAddr::V4(v4) => {
-            if let Some(phys_bind) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
+            let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
+                if is_public_unicast_ipv4(v4) {
+                    crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                } else {
+                    None
+                }
+            });
+            if let Some(phys_bind) = phys_cand {
                 if let Some(phys_sock) = build_tuned_v4_socket(Some(phys_bind)) {
                     let phys_fut = phys_sock.connect(sock_addr);
                     tokio::pin!(phys_fut);
@@ -508,7 +663,14 @@ async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpS
                         biased;
                         res = &mut phys_fut => match res {
                             Ok(stream) => stream,
-                            Err(_) => connect_v4_fallback_virtual_or_os(sock_addr, v4).await?,
+                            Err(phys_err) => {
+                                kuku_proto::record_diag(
+                                    kuku_proto::DiagLevel::Warn,
+                                    "net.tun_bypass",
+                                    &format!("phys_sock connect to {sock_addr} via {:?} failed ({phys_err}); falling back to OS/VPN", phys_bind),
+                                );
+                                connect_v4_fallback_virtual_or_os(sock_addr, v4).await?
+                            }
                         },
                         _ = &mut headstart => {
                             let fb_fut = connect_v4_fallback_virtual_or_os(sock_addr, v4);
@@ -519,7 +681,14 @@ async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpS
                                     Err(_) => fb_fut.await?,
                                 },
                                 r2 = &mut fb_fut => match r2 {
-                                    Ok(stream) => stream,
+                                    Ok(stream) => {
+                                        kuku_proto::record_diag(
+                                            kuku_proto::DiagLevel::Warn,
+                                            "net.tun_bypass",
+                                            &format!("phys_sock to {sock_addr} exceeded 120ms headstart; OS/VPN fallback won"),
+                                        );
+                                        stream
+                                    }
                                     Err(_) => phys_fut.await?,
                                 },
                             }
@@ -617,6 +786,33 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
         }
         // Prefer IPv4 first when dual-stack latency is similar to avoid broken IPv6 blackholes.
         resolved.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+        // If OS DNS returned a Clash/Surge/Mihomo Fake-IP (`198.18.0.0/15`), query real public `A`
+        // records over the physical NIC (`223.5.5.5` / `119.29.29.29`) and try real direct IPs first
+        // while keeping the Fake-IP fallback for genuinely blocked/overseas domains!
+        if resolved.iter().any(|a| is_fake_tun_ipv4(a.ip())) {
+            if let Some(phys_bind) = crate::discovery::find_primary_physical_egress_v4_if_tun_active() {
+                if let Some((host_part, port_part)) = tcp_addr.rsplit_once(':') {
+                    if let Ok(port_num) = port_part.parse::<u16>() {
+                        let real_v4s = resolve_real_ipv4_via_physical_dns(
+                            host_part,
+                            port_num,
+                            phys_bind,
+                            Duration::from_millis(90),
+                        )
+                        .await;
+                        if !real_v4s.is_empty() {
+                            let mut merged = real_v4s;
+                            for orig in resolved {
+                                if !merged.contains(&orig) {
+                                    merged.push(orig);
+                                }
+                            }
+                            resolved = merged;
+                        }
+                    }
+                }
+            }
+        }
         let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
         if let Ok(mut g) = cache.write() {
             if g.len() > 256 {

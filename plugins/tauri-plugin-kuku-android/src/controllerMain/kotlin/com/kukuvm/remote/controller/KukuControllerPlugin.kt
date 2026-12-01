@@ -60,6 +60,7 @@ class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
 
     override fun load(webView: WebView) {
         super.load(webView)
+        runCatching { activity.getExternalFilesDir("diagnostics")?.mkdirs() }
         KukuWindowInsetsBridge.attach(activity, webView)
     }
 

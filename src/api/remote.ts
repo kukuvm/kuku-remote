@@ -11,6 +11,7 @@ import type {
   CloudFeedbackStatusItem,
   CloudFeedbackSubmitRequest,
   CloudFeedbackSubmitResponse,
+  DiagnosticLogSnapshot,
   ConnectedHostView,
   CreatedShortcutArtifact,
   DesktopPermissionStatus,
@@ -213,6 +214,20 @@ export const remoteApi = {
     tickets: CloudFeedbackLookupTicket[]
   ): Promise<CloudFeedbackStatusItem[]> {
     return invoke<CloudFeedbackStatusItem[]>("lookup_app_feedback_tickets", { tickets });
+  },
+
+  getDiagnosticLogSnapshot(
+    maxLines = 250,
+    warnOnly = false
+  ): Promise<DiagnosticLogSnapshot> {
+    return invoke<DiagnosticLogSnapshot>("get_diagnostic_log_snapshot", {
+      maxLines,
+      warnOnly,
+    });
+  },
+
+  clearDiagnosticLogs(): Promise<void> {
+    return invoke<void>("clear_diagnostic_logs");
   },
 
   getPendingCrashReport(): Promise<LocalCrashPendingReport | null> {
