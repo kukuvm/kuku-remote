@@ -5198,6 +5198,11 @@ pub fn record_frontend_fatal_error(
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> Option<kuku_proto::LocalCrashPendingReport> {
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Error,
+        "webview.fatal",
+        &error_summary,
+    );
     let rep = kuku_proto::record_component_crash(
         &state.data_dir,
         "kuku-remote",
@@ -5211,6 +5216,28 @@ pub fn record_frontend_fatal_error(
         let _ = tauri::Emitter::emit(&app, "kuku-crash-detected", r);
     }
     rep
+}
+
+#[tauri::command]
+pub fn get_diagnostic_log_snapshot(
+    max_lines: Option<usize>,
+    warn_only: Option<bool>,
+) -> kuku_proto::DiagnosticLogSnapshot {
+    kuku_proto::get_diagnostic_log_snapshot(
+        max_lines.unwrap_or(250),
+        warn_only.unwrap_or(false),
+        true,
+    )
+}
+
+#[tauri::command]
+pub fn record_diagnostic_event(level: String, category: String, message: String) {
+    kuku_proto::record_diag(kuku_proto::DiagLevel::parse_str(&level), &category, &message);
+}
+
+#[tauri::command]
+pub fn clear_diagnostic_logs() {
+    kuku_proto::clear_diagnostic_logs();
 }
 
 #[tauri::command]

@@ -238,7 +238,9 @@ impl McpBackendHost for TauriMcpBackendHost {
                 #[cfg(mobile)]
                 {
                     let _ = app;
-                    Err("MCP panel wakeup is only supported on desktop".to_owned())
+                    Err(format!(
+                        "MCP panel wakeup ('{panel}') is only supported on desktop"
+                    ))
                 }
             }
             McpRuntimeContext::Headless(_) => Err(

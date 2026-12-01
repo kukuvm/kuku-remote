@@ -156,6 +156,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     override fun load(webView: WebView) {
         super.load(webView)
         activeActivityRef = WeakReference(activity)
+        runCatching { activity.getExternalFilesDir("diagnostics")?.mkdirs() }
         KukuNativeBridge.ensureLoaded()
         KukuWindowInsetsBridge.attach(activity, webView)
         KukuAccessibilityService.registerEmergencyDisconnectListener(disconnectListener)
@@ -188,15 +189,26 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         val bm = activity.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
         val batteryPct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
             ?.takeIf { it in 0..100 }
+        val capturingNow = KukuMediaProjectionService.isCapturing()
+        val a11yNow = svc != null || a11ySettingOn
+        val screenOff = pm?.isInteractive == false
+        val charging = bm?.isCharging == true
+        KukuNativeBridge.onAgentStatus(
+            capturing = capturingNow,
+            a11yGranted = a11yNow,
+            screenOff = screenOff,
+            batteryPercent = batteryPct ?: -1,
+            charging = charging,
+        )
         val ret = JSObject()
-        ret.put("accessibilityEnabled", svc != null || a11ySettingOn)
+        ret.put("accessibilityEnabled", a11yNow)
         ret.put("accessibilityBound", svc != null)
         ret.put("restrictedSettingsLikely", OemKeepAliveHelper.isRestrictedSettingsLikely(activity))
         ret.put("harmonyOsCompat", OemKeepAliveHelper.isHarmonyOsCompat())
         OemKeepAliveHelper.getHarmonyOsVersion()?.let { ver ->
             ret.put("harmonyOsVersion", ver)
         }
-        ret.put("mediaProjectionActive", KukuMediaProjectionService.isCapturing())
+        ret.put("mediaProjectionActive", capturingNow)
         ret.put("h264Active", KukuMediaProjectionService.isH264Active())
         ret.put("batteryWhitelist", pm?.isIgnoringBatteryOptimizations(activity.packageName) == true)
         ret.put("biometricAvailable", queryBiometricCached())

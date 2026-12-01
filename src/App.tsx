@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listenHostEvent as listen, remoteApi } from "./api/remote";
 import { CrispFrameRenderer } from "./utils/crispCanvas";
+import { logDiag } from "./utils/diagLogger";
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
 import {
   HardwareH264StreamDecoder,
@@ -2527,16 +2528,17 @@ export default function App() {
             tel.decodeEmaMs = Math.round(tel.decodeEmaMs * 0.7 + decodeMs * 0.3);
             if (lastReportedHevc !== pktIsHevc) {
               lastReportedHevc = pktIsHevc;
-              setActiveCodecLabel(pktIsHevc ? "HEVC / H.265 (Zero-B)" : "H.264 High (Zero-B)");
+              setActiveCodecLabel(pktIsHevc ? "HEVC / H.265 (Zero-B)" : "H.264 Zero-Delay");
             }
             // If a platform's HEVC hardware MediaCodec/driver buffers frames in DPB (>34ms decode hold),
-            // switch seamlessly to Zero-Reorder VUI-restricted H.264 High (<3ms immediate output).
+            // switch seamlessly to Zero-Reorder Constrained Baseline H.264 (<3ms immediate output).
             if (pktIsHevc && !hevcRuntimeFailedRef.current) {
               if (decodeMs >= 34) {
                 slowHevcStreak++;
                 if (slowHevcStreak >= 6) {
                   hevcRuntimeFailedRef.current = true;
-                  setActiveCodecLabel("H.264 High (Zero-B)");
+                  logDiag("warn", "video.hevc", `HEVC decode slow (${decodeMs}ms x6), switching to H.264 Zero-Delay`);
+                  setActiveCodecLabel("H.264 Zero-Delay");
                   void remoteApi
                     .subscribeRemoteStream(
                       activeHostId,
@@ -2584,6 +2586,7 @@ export default function App() {
           () => {
             if (cancelled || h264RuntimeFailedRef.current) return;
             h264RuntimeFailedRef.current = true;
+            logDiag("error", "video.decoder", "H.264 WebCodecs fatal fallback to RGB565-Fast");
             setActiveCodecLabel("RGB565-Fast");
             void remoteApi
               .subscribeRemoteStream(
@@ -2600,7 +2603,7 @@ export default function App() {
           () => {
             if (cancelled || hevcRuntimeFailedRef.current) return;
             hevcRuntimeFailedRef.current = true;
-            setActiveCodecLabel("H.264 High (Zero-B)");
+            setActiveCodecLabel("H.264 Zero-Delay");
             void remoteApi
               .subscribeRemoteStream(
                 activeHostId,

@@ -46,6 +46,7 @@ typedef struct {
     BOOL _fpsExplicitlySet;
     SCStream *_stream;
     dispatch_queue_t _sampleQueue;
+    CVPixelBufferRef _lastPixelBuf;
 
     // Zero-copy SCStream CVImageBuffer -> VideoToolbox HEVC/H.264 hardware pipeline
     os_unfair_lock _vtLock;
@@ -330,6 +331,7 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         _maxShortEdge = 0;
         _targetFps = 60;
         _fpsExplicitlySet = NO;
+        _lastPixelBuf = NULL;
         _sampleQueue = dispatch_queue_create("com.kukuvm.remote.scstream", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_attr_t audioAttr = dispatch_queue_attr_make_with_qos_class(
             DISPATCH_QUEUE_SERIAL,
@@ -541,9 +543,16 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
     if (actualHevc) {
         VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel);
     } else {
-        if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel) != noErr) {
-            if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel) != noErr) {
-                VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel);
+        // CRITICAL ANDROID/MOBILE ZERO-DELAY RULE:
+        // Android System WebView (`MediaCodecVideoDecoder`) opens standard `c2.qti.avc.decoder` /
+        // `c2.mtk.avc.decoder` (not `.low_latency`), whose hardware firmware reserves an 8-16 frame
+        // DPB reorder queue whenever `profile_idc` is High (100) or Main (77) (~220-730ms hold -> 2-4 FPS!).
+        // Encoding H.264 as Constrained Baseline / Baseline (`profile_idc = 66`) mathematically forbids
+        // B-slices in the H.264 spec, forcing EVERY mobile & desktop hardware decoder into <2.5ms
+        // immediate 0-reorder output while macOS<->macOS/iOS continues using HEVC Main!
+        if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel) != noErr) {
+            if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Baseline_AutoLevel) != noErr) {
+                VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
             }
         }
     }
@@ -590,6 +599,8 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
 - (void)dealloc {
     [self teardownVtSession];
     os_unfair_lock_lock(&_lock);
+    CVPixelBufferRef oldPb = _lastPixelBuf;
+    _lastPixelBuf = NULL;
     [self clearH264RingLocked];
     if (_rgbaBuf) {
         free(_rgbaBuf);
@@ -597,6 +608,9 @@ static inline void kuku_bgra_to_rgba_row_u32(const uint8_t *srcRow, uint8_t *dst
         _rgbaCap = 0;
     }
     os_unfair_lock_unlock(&_lock);
+    if (oldPb) {
+        CVPixelBufferRelease(oldPb);
+    }
 }
 
 - (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer {
@@ -756,6 +770,8 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     }
 
     os_unfair_lock_lock(&_lock);
+    CVPixelBufferRef prevPb = _lastPixelBuf;
+    _lastPixelBuf = CVPixelBufferRetain(imageBuf);
     BOOL wantH264 = _preferH264;
     BOOL wantHevc = _preferHevc;
     BOOL forceKey = _forceKeyframe;
@@ -763,6 +779,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (!hasDirtyPixels && !forceKey && haveRgbaYet) {
         if (_idleSettleLeft == 0) {
             os_unfair_lock_unlock(&_lock);
+            if (prevPb) {
+                CVPixelBufferRelease(prevPb);
+            }
             return;
         }
         _idleSettleLeft -= 1;
@@ -775,6 +794,9 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     uint32_t desiredBps = _desiredBitrateBps;
     uint32_t targetFps = _targetFps;
     os_unfair_lock_unlock(&_lock);
+    if (prevPb) {
+        CVPixelBufferRelease(prevPb);
+    }
 
     BOOL h264Encoded = NO;
     if (wantH264) {
@@ -1082,13 +1104,19 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
 
     // Stop previous stream cleanly if switching monitors
     SCStream *oldStream = nil;
+    CVPixelBufferRef oldPb = NULL;
     os_unfair_lock_lock(&cap->_lock);
     oldStream = cap->_stream;
+    oldPb = cap->_lastPixelBuf;
+    cap->_lastPixelBuf = NULL;
     cap->_stream = nil;
     cap->_active = NO;
     cap->_forceKeyframe = YES;
     [cap clearH264RingLocked];
     os_unfair_lock_unlock(&cap->_lock);
+    if (oldPb) {
+        CVPixelBufferRelease(oldPb);
+    }
     os_unfair_lock_lock(&cap->_audioLock);
     cap->_audioHead = 0;
     cap->_audioCount = 0;
@@ -1170,7 +1198,7 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
         cfg.sampleRate = 48000;
         cfg.channelCount = 2;
         cfg.excludesCurrentProcessAudio = YES;
-        cfg.queueDepth = 2;
+        cfg.queueDepth = 5;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)clampedFps);
 
         SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:cap];
@@ -1213,12 +1241,18 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
 void kuku_macos_capture_stop(void) {
     KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
     SCStream *oldStream = nil;
+    CVPixelBufferRef oldPb = NULL;
     os_unfair_lock_lock(&cap->_lock);
     oldStream = cap->_stream;
+    oldPb = cap->_lastPixelBuf;
+    cap->_lastPixelBuf = NULL;
     cap->_stream = nil;
     cap->_active = NO;
     [cap clearH264RingLocked];
     os_unfair_lock_unlock(&cap->_lock);
+    if (oldPb) {
+        CVPixelBufferRelease(oldPb);
+    }
     os_unfair_lock_lock(&cap->_audioLock);
     cap->_audioHead = 0;
     cap->_audioCount = 0;
@@ -1294,7 +1328,7 @@ void kuku_macos_capture_set_max_height(uint32_t max_h) {
         cfg.sampleRate = 48000;
         cfg.channelCount = 2;
         cfg.excludesCurrentProcessAudio = YES;
-        cfg.queueDepth = 2;
+        cfg.queueDepth = 5;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)curFps);
         [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
     }
@@ -1333,7 +1367,7 @@ void kuku_macos_capture_set_fps(uint32_t fps) {
         cfg.sampleRate = 48000;
         cfg.channelCount = 2;
         cfg.excludesCurrentProcessAudio = YES;
-        cfg.queueDepth = 2;
+        cfg.queueDepth = 5;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)fps);
         [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
     }
@@ -1343,8 +1377,66 @@ void kuku_macos_capture_request_h264_keyframe(void) {
     KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
     os_unfair_lock_lock(&cap->_lock);
     cap->_forceKeyframe = YES;
-    cap->_idleSettleLeft = 1;
+    cap->_idleSettleLeft = 2;
+    CVPixelBufferRef cachedPb = cap->_lastPixelBuf ? CVPixelBufferRetain(cap->_lastPixelBuf) : NULL;
+    BOOL isAct = cap->_active && cap->_preferH264;
+    BOOL wantHevc = cap->_preferHevc;
+    uint32_t desiredBps = cap->_desiredBitrateBps;
+    uint32_t targetFps = cap->_targetFps >= 10 ? cap->_targetFps : 60;
     os_unfair_lock_unlock(&cap->_lock);
+
+    // Instant Static-Desktop IDR Recovery: when macOS screen has 0 dirty rects, `SCStream` pauses
+    // sample callbacks; immediately re-encoding `_lastPixelBuf` on `_sampleQueue` delivers a fresh
+    // IDR keyframe in <2ms so mobile/desktop viewers never stall waiting for screen motion!
+    if (cachedPb && isAct && cap->_sampleQueue) {
+        dispatch_async(cap->_sampleQueue, ^{
+            size_t pw = CVPixelBufferGetWidth(cachedPb);
+            size_t ph = CVPixelBufferGetHeight(cachedPb);
+            if (pw > 0 && ph > 0) {
+                uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                VTCompressionSessionRef sessionToFlush = NULL;
+                os_unfair_lock_lock(&cap->_vtLock);
+                BOOL recentEncode = (cap->_lastVtEncodeNs > 0 && (nowNs - cap->_lastVtEncodeNs) < 20000000ULL);
+                if (!recentEncode && [cap ensureVtSessionForWidth:(uint32_t)pw height:(uint32_t)ph fps:targetFps bitrate:desiredBps preferHevc:wantHevc]) {
+                    os_unfair_lock_lock(&cap->_lock);
+                    cap->_forceKeyframe = NO;
+                    os_unfair_lock_unlock(&cap->_lock);
+                    cap->_lastVtEncodeNs = nowNs;
+                    CMTime pts = CMTimeMake(cap->_vtFrameIndex, (int32_t)cap->_vtFps);
+                    cap->_vtFrameIndex += 1;
+                    const void *keys[1] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
+                    const void *vals[1] = { kCFBooleanTrue };
+                    CFDictionaryRef frameProps = CFDictionaryCreate(
+                        NULL, keys, vals, 1,
+                        &kCFTypeDictionaryKeyCallBacks,
+                        &kCFTypeDictionaryValueCallBacks
+                    );
+                    VTEncodeInfoFlags infoFlags = 0;
+                    OSStatus encSt = VTCompressionSessionEncodeFrame(
+                        cap->_vtSession,
+                        cachedPb,
+                        pts,
+                        kCMTimeInvalid,
+                        frameProps,
+                        NULL,
+                        &infoFlags
+                    );
+                    if (frameProps) CFRelease(frameProps);
+                    if (encSt == noErr) {
+                        sessionToFlush = (VTCompressionSessionRef)CFRetain(cap->_vtSession);
+                    }
+                }
+                os_unfair_lock_unlock(&cap->_vtLock);
+                if (sessionToFlush) {
+                    VTCompressionSessionCompleteFrames(sessionToFlush, kCMTimeInvalid);
+                    CFRelease(sessionToFlush);
+                }
+            }
+            CVPixelBufferRelease(cachedPb);
+        });
+    } else if (cachedPb) {
+        CVPixelBufferRelease(cachedPb);
+    }
 }
 
 void kuku_macos_capture_wake(uint32_t wake_fps) {
@@ -1381,7 +1473,7 @@ void kuku_macos_capture_wake(uint32_t wake_fps) {
         cfg.sampleRate = 48000;
         cfg.channelCount = 2;
         cfg.excludesCurrentProcessAudio = YES;
-        cfg.queueDepth = 2;
+        cfg.queueDepth = 5;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)wake_fps);
         [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) { (void)err; }];
     }

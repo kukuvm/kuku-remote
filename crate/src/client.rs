@@ -3494,7 +3494,14 @@ fn bind_connected_client_udp_socket_with_mode(
 
     let (std_udp, used_phys) = match peer_sock.ip() {
         std::net::IpAddr::V4(v4) if prefer_physical_nic => {
-            if let Some(phys_bind) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
+            let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
+                if crate::ws::is_public_unicast_ipv4(v4) {
+                    crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                } else {
+                    None
+                }
+            });
+            if let Some(phys_bind) = phys_cand {
                 if let Some(u) = try_build(Some(phys_bind)) {
                     (u, true)
                 } else {

@@ -899,13 +899,72 @@ mod platform {
 
     pub fn init_process_dpi_awareness() {}
     pub fn sync_host_power_keepawake(_listening: bool, _active_controllers: usize) {}
+
+    static MAC_SINGLE_INSTANCE_LOCK: std::sync::OnceLock<std::sync::Mutex<Option<std::fs::File>>> =
+        std::sync::OnceLock::new();
+
     pub fn try_acquire_single_instance_or_signal_existing(
-        _data_dir: &std::path::Path,
-        _allow_multi: bool,
+        data_dir: &std::path::Path,
+        allow_multi: bool,
     ) -> bool {
+        if allow_multi {
+            return true;
+        }
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+
+        let _ = std::fs::create_dir_all(data_dir);
+        let is_loginwindow = std::env::args().any(|a| a == "--loginwindow-agent");
+        let is_autostart = std::env::args().any(|a| a == "--autostart");
+        let lock_name = if is_loginwindow {
+            "kuku-remote-loginwindow.lock"
+        } else {
+            "kuku-remote-instance.lock"
+        };
+        let lock_path = data_dir.join(lock_name);
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+        else {
+            return true;
+        };
+        let locked = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 };
+        if !locked {
+            if !is_autostart && !is_loginwindow {
+                let _ = std::fs::write(data_dir.join("wake.signal"), b"wake");
+            }
+            return false;
+        }
+        let store = MAC_SINGLE_INSTANCE_LOCK.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut g) = store.lock() {
+            *g = Some(file);
+        }
         true
     }
-    pub fn release_single_instance_mutex() {}
+
+    pub fn release_single_instance_mutex() {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_UN: i32 = 8;
+        if let Some(store) = MAC_SINGLE_INSTANCE_LOCK.get() {
+            if let Ok(mut g) = store.lock() {
+                if let Some(file) = g.take() {
+                    unsafe {
+                        let _ = flock(file.as_raw_fd(), LOCK_UN);
+                    }
+                }
+            }
+        }
+    }
 
     pub fn permission_status() -> DesktopPermissionStatus {
         DesktopPermissionStatus {
@@ -4976,12 +5035,79 @@ mod platform {
 
     pub fn init_process_dpi_awareness() {}
     pub fn sync_host_power_keepawake(_listening: bool, _active_controllers: usize) {}
+
+    #[cfg(target_os = "linux")]
+    static LINUX_SINGLE_INSTANCE_LOCK: std::sync::OnceLock<std::sync::Mutex<Option<std::fs::File>>> =
+        std::sync::OnceLock::new();
+
+    #[cfg(target_os = "linux")]
+    pub fn try_acquire_single_instance_or_signal_existing(
+        data_dir: &std::path::Path,
+        allow_multi: bool,
+    ) -> bool {
+        if allow_multi {
+            return true;
+        }
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_EX: i32 = 2;
+        const LOCK_NB: i32 = 4;
+
+        let _ = std::fs::create_dir_all(data_dir);
+        let is_autostart = std::env::args().any(|a| a == "--autostart");
+        let lock_path = data_dir.join("kuku-remote-instance.lock");
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+        else {
+            return true;
+        };
+        let locked = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 };
+        if !locked {
+            if !is_autostart {
+                let _ = std::fs::write(data_dir.join("wake.signal"), b"wake");
+            }
+            return false;
+        }
+        let store = LINUX_SINGLE_INSTANCE_LOCK.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(mut g) = store.lock() {
+            *g = Some(file);
+        }
+        true
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn try_acquire_single_instance_or_signal_existing(
         _data_dir: &std::path::Path,
         _allow_multi: bool,
     ) -> bool {
         true
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn release_single_instance_mutex() {
+        use std::os::fd::AsRawFd;
+        unsafe extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_UN: i32 = 8;
+        if let Some(store) = LINUX_SINGLE_INSTANCE_LOCK.get() {
+            if let Ok(mut g) = store.lock() {
+                if let Some(file) = g.take() {
+                    unsafe {
+                        let _ = flock(file.as_raw_fd(), LOCK_UN);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn release_single_instance_mutex() {}
 
     pub fn permission_status() -> DesktopPermissionStatus {

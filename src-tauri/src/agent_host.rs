@@ -239,6 +239,11 @@ pub struct LocalAgentHostBackend {
     target_max_height: AtomicU32,
     target_capture_fps: AtomicU32,
     battery_percent: AtomicU8,
+    android_status_synced: AtomicBool,
+    android_capturing: AtomicBool,
+    android_a11y_granted: AtomicBool,
+    android_screen_off: AtomicBool,
+    android_charging: AtomicBool,
     krp_port: AtomicU16,
     emergency_revoked_count: AtomicU64,
     input_events_received: AtomicU64,
@@ -271,6 +276,15 @@ pub struct LocalAgentHostBackend {
 }
 
 impl LocalAgentHostBackend {
+    pub fn android_runtime_flags(&self) -> (bool, bool, bool, bool) {
+        (
+            self.android_capturing.load(Ordering::Relaxed),
+            self.android_a11y_granted.load(Ordering::Relaxed),
+            self.android_screen_off.load(Ordering::Relaxed),
+            self.android_charging.load(Ordering::Relaxed),
+        )
+    }
+
     pub fn new(
         host_id: String,
         host_name: String,
@@ -365,6 +379,11 @@ impl LocalAgentHostBackend {
             target_max_height: AtomicU32::new(0),
             target_capture_fps: AtomicU32::new(60),
             battery_percent: AtomicU8::new(u8::MAX),
+            android_status_synced: AtomicBool::new(false),
+            android_capturing: AtomicBool::new(false),
+            android_a11y_granted: AtomicBool::new(false),
+            android_screen_off: AtomicBool::new(false),
+            android_charging: AtomicBool::new(false),
             krp_port: AtomicU16::new(0),
             emergency_revoked_count: AtomicU64::new(0),
             input_events_received: AtomicU64::new(0),
@@ -536,6 +555,14 @@ impl LocalAgentHostBackend {
                                 if pct <= 100 {
                                     backend.battery_percent.store(pct as u8, Ordering::Relaxed);
                                 }
+                            }
+                            if let Some(cap) = st.get("mediaProjectionActive").and_then(|v| v.as_bool()) {
+                                backend.android_capturing.store(cap, Ordering::Relaxed);
+                                backend.android_status_synced.store(true, Ordering::Relaxed);
+                            }
+                            if let Some(a11y) = st.get("accessibilityEnabled").and_then(|v| v.as_bool()) {
+                                backend.android_a11y_granted.store(a11y, Ordering::Relaxed);
+                                backend.android_status_synced.store(true, Ordering::Relaxed);
                             }
                             if let Some(reason) = st
                                 .get("pendingDisconnectReason")
@@ -1605,6 +1632,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn query_host_lock_state(&self, _target_id: &str) -> (bool, bool) {
         if self.is_desktop_host() {
             desktop_host::query_session_lock_state()
+        } else if self.os_platform == "android"
+            && self.android_status_synced.load(Ordering::Relaxed)
+        {
+            (true, self.android_screen_off.load(Ordering::Relaxed))
         } else {
             (true, false)
         }
@@ -2138,6 +2169,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 .unwrap_or((360, 640))
         };
         let bat = self.battery_percent.load(Ordering::Relaxed);
+        let mut caps = TargetCapabilities::for_physical_android_phone(90);
+        if self.os_platform == "android" && self.android_status_synced.load(Ordering::Relaxed) {
+            caps.input.multitouch_slots = if self.android_a11y_granted.load(Ordering::Relaxed) {
+                10
+            } else {
+                0
+            };
+        }
         vec![RemoteTargetSummary {
             id: "primary".into(),
             name: self.current_host_name(),
@@ -2149,7 +2188,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             resolution: (w, h),
             refresh_rate: 90,
             android_api: Some(35),
-            capabilities: TargetCapabilities::for_physical_android_phone(90),
+            capabilities: caps,
             battery_percent: if bat <= 100 { Some(bat) } else { None },
         }]
     }
@@ -2293,9 +2332,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn install_staged_package(
         &self,
-        _target_id: &str,
+        target_id: &str,
         package_path: &Path,
-        _auto_launch: bool,
+        auto_launch: bool,
     ) -> Result<(Option<String>, String), String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
@@ -2335,9 +2374,25 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         .and_then(|v| v.as_str())
                         .unwrap_or("PackageInstaller completed")
                         .to_owned();
+                    if auto_launch {
+                        let _ = self.launch_app(
+                            target_id,
+                            &meta.package_name,
+                            true,
+                            Some(&meta.recommended_orientation),
+                        );
+                    }
                     return Ok((Some(meta.package_name), detail));
                 }
             }
+        }
+        if auto_launch {
+            let _ = self.launch_app(
+                target_id,
+                &meta.package_name,
+                true,
+                Some(&meta.recommended_orientation),
+            );
         }
         Ok((
             Some(meta.package_name.clone()),
@@ -3537,15 +3592,30 @@ mod android_jni_bridge {
     pub extern "system" fn Java_com_kukuvm_remote_agent_KukuNativeBridge_nativeOnAgentStatus(
         _env: JNIEnv<'_>,
         _class: JClass<'_>,
-        _capturing: jboolean,
-        _a11y_granted: jboolean,
-        _screen_off: jboolean,
+        capturing: jboolean,
+        a11y_granted: jboolean,
+        screen_off: jboolean,
         battery_percent: jint,
-        _charging: jboolean,
+        charging: jboolean,
     ) {
         let Some(backend) = current_backend() else {
             return;
         };
+        backend
+            .android_capturing
+            .store(capturing == JNI_TRUE, Ordering::Relaxed);
+        backend
+            .android_a11y_granted
+            .store(a11y_granted == JNI_TRUE, Ordering::Relaxed);
+        backend
+            .android_screen_off
+            .store(screen_off == JNI_TRUE, Ordering::Relaxed);
+        backend
+            .android_charging
+            .store(charging == JNI_TRUE, Ordering::Relaxed);
+        backend
+            .android_status_synced
+            .store(true, Ordering::Relaxed);
         if (0..=100).contains(&battery_percent) {
             backend
                 .battery_percent

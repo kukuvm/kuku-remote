@@ -1622,12 +1622,35 @@ impl HostUdpMux {
     pub fn connect_relay_outbound(relay_ws_url: &str) -> Option<Arc<Self>> {
         let (relay_sid, relay_port, host_token) = parse_relay_ws_info(relay_ws_url)?;
         let relay_addr = resolve_udp_endpoint_addr(relay_ws_url, relay_port)?;
-        let bind_any: SocketAddr = if relay_addr.is_ipv6() {
-            ([0u16; 8], 0).into()
+        let std_sock = if let std::net::IpAddr::V4(v4) = relay_addr.ip() {
+            let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
+                if crate::ws::is_public_unicast_ipv4(v4) {
+                    crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                } else {
+                    None
+                }
+            });
+            let built_phys = phys_cand.and_then(|(local_v4, if_idx)| {
+                let s2 = socket2::Socket::new(
+                    socket2::Domain::IPV4,
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                )
+                .ok()?;
+                let sref = socket2::SockRef::from(&s2);
+                crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                let bind_sa = SocketAddr::from((local_v4, 0));
+                s2.bind(&bind_sa.into()).ok()?;
+                Some(std::net::UdpSocket::from(s2))
+            });
+            match built_phys {
+                Some(s) => s,
+                None => std::net::UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).ok()?,
+            }
         } else {
-            ([0, 0, 0, 0], 0).into()
+            let bind_v6: SocketAddr = ([0u16; 8], 0).into();
+            std::net::UdpSocket::bind(bind_v6).ok()?
         };
-        let std_sock = std::net::UdpSocket::bind(bind_any).ok()?;
         tune_udp_socket_buffers(&std_sock);
         let local_port = std_sock.local_addr().ok()?.port();
         std_sock.set_nonblocking(true).ok()?;

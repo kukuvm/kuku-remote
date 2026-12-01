@@ -581,6 +581,14 @@ export interface FeedbackSystemDiagnostics {
   extra_summary?: string | null;
 }
 
+export interface DiagnosticLogSnapshot {
+  log_text: string;
+  total_lines: number;
+  warn_error_count: number;
+  log_file_path: string;
+  adb_pull_hint?: string | null;
+}
+
 export interface CloudFeedbackSubmitRequest {
   product: string;
   category: string;
@@ -590,6 +598,7 @@ export interface CloudFeedbackSubmitRequest {
   system_info?: FeedbackSystemDiagnostics | null;
   contact_email?: string | null;
   screenshots: FeedbackScreenshotUpload[];
+  diagnostic_log?: string | null;
   consented_fields: string[];
 }
 

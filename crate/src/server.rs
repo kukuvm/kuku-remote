@@ -2500,6 +2500,7 @@ async fn serve_krp_ws_stream(
                 let wall_now = Instant::now();
                 let is_lan_direct = !mask_outbound && is_lan;
                 let is_wan_or_relay = mask_outbound || !is_lan;
+                qos.poll_deferred_pli(wall_now);
                 let force_kf_pending = qos.has_pending_keyframe_request();
                 let accepts_hw_video = client_accepts_h264 || client_accepts_hevc;
                 let will_encode_h264 = accepts_hw_video
@@ -5593,8 +5594,8 @@ pub(crate) struct RtxBudgetLedger {
 impl RtxBudgetLedger {
     pub fn new(now: Instant) -> Self {
         Self {
-            cap_bytes_per_sec: 128.0 * 1024.0,
-            burst_limit_bytes: 96 * 1024,
+            cap_bytes_per_sec: 256.0 * 1024.0,
+            burst_limit_bytes: 256 * 1024,
             debt_bytes: 0,
             last_refill: now,
             deferred_keyframes: 0,
@@ -5608,9 +5609,9 @@ impl RtxBudgetLedger {
     }
 
     pub fn refill(&mut self, now: Instant, target_bitrate_bps: u32) {
-        let cap = ((target_bitrate_bps as f64) / 8.0 * 0.25).clamp(48.0 * 1024.0, 2.0 * 1024.0 * 1024.0);
+        let cap = ((target_bitrate_bps as f64) / 8.0 * 0.35).clamp(96.0 * 1024.0, 3.0 * 1024.0 * 1024.0);
         self.cap_bytes_per_sec = cap;
-        self.burst_limit_bytes = ((cap * 0.85) as usize).max(48 * 1024);
+        self.burst_limit_bytes = (cap as usize).max(256 * 1024);
         let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
         self.last_refill = now;
         if elapsed > 0.0 && self.debt_bytes > 0 {
@@ -5721,6 +5722,7 @@ pub(crate) struct VideoQosController {
     rtx_budget: RtxBudgetLedger,
     last_pli_keyframe_at: Option<Instant>,
     pending_pli_recovery: bool,
+    deferred_pli_pending: bool,
     ewma_capture_tenths_ms: u16,
     ewma_encode_tenths_ms: u16,
     ewma_pacer_tenths_ms: u16,
@@ -5735,7 +5737,7 @@ impl VideoQosController {
     const IN_FLIGHT_SAFETY_TIMEOUT: Duration = Duration::from_millis(2200);
     const CEILING_MEMORY_TTL: Duration = Duration::from_millis(4500);
     const MIN_RTT_FILTER_WINDOW: Duration = Duration::from_secs(10);
-    const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(600);
+    const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(220);
     const DOWNSWITCH_WINDOW: Duration = Duration::from_secs(60);
     const MAX_DOWNSWITCHES_PER_MIN: usize = 4;
 
@@ -5767,6 +5769,7 @@ impl VideoQosController {
             rtx_budget: RtxBudgetLedger::new(now),
             last_pli_keyframe_at: None,
             pending_pli_recovery: false,
+            deferred_pli_pending: false,
             ewma_capture_tenths_ms: 0,
             ewma_encode_tenths_ms: 0,
             ewma_pacer_tenths_ms: 0,
@@ -5894,15 +5897,15 @@ impl VideoQosController {
     fn max_in_flight_wan(&self) -> usize {
         if self.h264_active {
             let base_kb = crate::net_profile::active_network_profile().wan_max_inflight_kb;
-            let max_cap = if base_kb >= 1024 { 20 } else { 12 };
+            let max_cap = if base_kb >= 768 { 20 } else { 14 };
             let rtt_bdp_frames = if self.latest_rtt_ms > 1.0 {
-                ((self.latest_rtt_ms / 8.0).ceil() as usize + 8).clamp(10, max_cap)
+                ((self.latest_rtt_ms / 8.0).ceil() as usize + 10).clamp(12, max_cap)
             } else {
-                12.min(max_cap)
+                14.min(max_cap)
             };
             match self.quality_tier {
                 0 | 1 => rtt_bdp_frames,
-                2 | 3 => rtt_bdp_frames.min(9),
+                2 | 3 => rtt_bdp_frames.min(12),
                 _ => 4,
             }
         } else {
@@ -5920,11 +5923,11 @@ impl VideoQosController {
             .clamp(160, 8192) as usize;
         match self.quality_tier {
             0 => base_kb * 1024,
-            1 => (base_kb * 3 / 4).max(384) * 1024,
-            2 => (base_kb * 9 / 16).max(256) * 1024,
-            3 => (base_kb * 13 / 32).max(192) * 1024,
-            4 => (base_kb * 5 / 16).max(128) * 1024,
-            _ => (base_kb / 4).max(112) * 1024,
+            1 => (base_kb * 7 / 8).max(512) * 1024,
+            2 => (base_kb * 3 / 4).max(384) * 1024,
+            3 => (base_kb * 13 / 32).max(256) * 1024,
+            4 => (base_kb * 5 / 16).max(160) * 1024,
+            _ => (base_kb / 4).max(128) * 1024,
         }
     }
 
@@ -6015,6 +6018,18 @@ impl VideoQosController {
                     self.fec.on_sustained_overuse();
                     let prev = self.quality_tier;
                     self.quality_tier = (self.quality_tier + 1).min(Self::MAX_TIER);
+                    if self.quality_tier >= 3 {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "video.qos",
+                            &format!(
+                                "socket backpressure downswitch tier={} send_dur={}ms rtt={:.1}ms",
+                                self.quality_tier,
+                                send_dur.as_millis(),
+                                self.latest_rtt_ms
+                            ),
+                        );
+                    }
                     self.ceiling_tier = Some((prev.saturating_add(1), now));
                     self.consecutive_good = 0;
                     self.consecutive_bad = 0;
@@ -6040,7 +6055,13 @@ impl VideoQosController {
             if interval_ok && self.rtx_budget.can_admit_recovery(now, est_bps) {
                 self.last_pli_keyframe_at = Some(now);
                 self.pending_pli_recovery = true;
+                self.deferred_pli_pending = false;
                 self.force_keyframe = true;
+            } else {
+                // Never silently drop a client PLI request when inside cooldown or temporary RTX
+                // debt; latch `deferred_pli_pending` so an IDR is emitted automatically the moment
+                // cooldown clears (`220ms`), preventing 12-second GOP freezes!
+                self.deferred_pli_pending = true;
             }
             return;
         }
@@ -6228,12 +6249,34 @@ impl VideoQosController {
         }
     }
 
+    pub fn poll_deferred_pli(&mut self, now: Instant) {
+        if !self.deferred_pli_pending || self.force_keyframe {
+            return;
+        }
+        let interval_ok = self
+            .last_pli_keyframe_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= Self::MIN_KEYFRAME_INTERVAL);
+        if !interval_ok {
+            return;
+        }
+        let est_bps = self.estimated_budget_bps();
+        if self.rtx_budget.can_admit_recovery(now, est_bps) {
+            self.deferred_pli_pending = false;
+            self.last_pli_keyframe_at = Some(now);
+            self.pending_pli_recovery = true;
+            self.force_keyframe = true;
+        }
+    }
+
     pub fn has_pending_keyframe_request(&self) -> bool {
         self.force_keyframe
     }
 
     pub fn take_force_keyframe(&mut self) -> bool {
         let prev = self.force_keyframe;
+        if prev {
+            self.deferred_pli_pending = false;
+        }
         self.force_keyframe = false;
         prev
     }
@@ -6957,7 +7000,8 @@ mod tests {
         assert!(qos.take_force_keyframe());
         assert_eq!(qos.fec_group_size(), 4);
 
-        // Back-to-back PLI within < 600ms is throttled (prevents IDR storm)
+        // Back-to-back PLI within < 220ms is throttled immediately (prevents IDR storm)
+        // while latching `deferred_pli_pending` so no client recovery request is ever lost!
         qos.on_ack(
             VideoFrameAck {
                 acked_seq: 2,
@@ -6966,13 +7010,13 @@ mod tests {
             },
             t0 + Duration::from_millis(300),
         );
-        assert!(!qos.take_force_keyframe(), "PLI within 600ms cooldown must be throttled");
+        assert!(!qos.take_force_keyframe(), "PLI within 220ms cooldown must be throttled");
 
         // Charge an oversized IDR burst into RtxBudgetLedger so debt exceeds burst limit
         qos.record_sent_with_backpressure(2, 950 * 1024, Duration::ZERO, t0 + Duration::from_millis(320));
         assert!(qos.snapshot_telemetry(false).rtx_debt_kb >= 100);
 
-        // Even after 600ms, while RTX debt exceeds burst cap, another PLI is deferred until debt drains
+        // Even after cooldown, while RTX debt exceeds burst cap, another PLI is deferred until debt drains
         qos.on_ack(
             VideoFrameAck {
                 acked_seq: 3,
@@ -6984,16 +7028,10 @@ mod tests {
         assert!(!qos.take_force_keyframe(), "oversized RTX debt must defer back-to-back IDR");
         assert!(qos.rtx_budget.deferred_count() >= 1);
 
-        // After debt refills (~5 seconds), PLI is admitted cleanly again
-        qos.on_ack(
-            VideoFrameAck {
-                acked_seq: 4,
-                flags: kuku_proto::VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
-                ..Default::default()
-            },
-            t0 + Duration::from_secs(6),
-        );
-        assert!(qos.take_force_keyframe());
+        // Once debt refills, `poll_deferred_pli` automatically promotes the latched PLI without
+        // needing another client packet or waiting for a 12-second periodic GOP keyframe!
+        qos.poll_deferred_pli(t0 + Duration::from_secs(6));
+        assert!(qos.take_force_keyframe(), "deferred PLI must auto-promote once budget clears");
 
         // Per-minute downswitch rate limiter caps sustained mild backpressure (`>= 55ms`, streak 2) to 4/min
         let mut limiter_qos = VideoQosController::new();

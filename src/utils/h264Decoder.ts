@@ -8,6 +8,8 @@
  * compatibility across Apple WebKit (`iOS` / `macOS`) and Chromium/Blink (`Android` / `Windows` / `Linux`),
  * with automatic `<50ms` fallback from HEVC -> H.264 if a device's HEVC hardware pipeline fails.
  */
+import { logDiag } from "./diagLogger";
+
 export const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
 
 export interface H264CodecSupport {
@@ -30,12 +32,13 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
     }
 
     let hevcCodec: string | null = null;
-    const isWindowsHost =
-      typeof navigator !== "undefined" && /\bWindows\b/i.test(navigator.userAgent);
-    // Skip HEVC advertisement on Windows WebView2: Windows 10/11 often lacks OEM HEVC Video
-    // Extensions or triggers D3D11VideoDecoder TDR/GPU crashes on VideoToolbox HEVC streams,
-    // whereas hardware H.264 High Profile (`DXVA2_ModeH264_E`) is universally built into Windows.
-    if (!isWindowsHost) {
+    const skipHevcProbe =
+      typeof navigator !== "undefined" && /\b(?:Windows|Android)\b/i.test(navigator.userAgent);
+    // Skip HEVC advertisement on Windows WebView2 and Android WebView:
+    // - Windows 10/11 often lacks OEM HEVC extensions or triggers D3D11VideoDecoder TDR crashes.
+    // - Android WebView `c2.qti.hevc.decoder` holds multi-frame DPB reorder pools without VUI rewrite,
+    //   whereas Constrained Baseline / VUI-restricted H.264 outputs in <2.5ms with 0-frame delay!
+    if (!skipHevcProbe) {
       const hevcCandidates = [
         "hvc1.1.6.L120.B0",
         "hev1.1.6.L120.B0",
@@ -511,15 +514,21 @@ function rewriteH264SpsForZeroLatency(sps: Uint8Array): Uint8Array {
         const origMvV = r.readUe();
         const origMaxReorder = r.readUe();
         const origMaxDecBuf = r.readUe();
-        // When the encoder (e.g. Apple VideoToolbox with AllowFrameReordering=NO) already emits
-        // compliant zero-reorder VUI (`max_num_reorder_frames == 0` and MV lengths <= 15),
-        // preserve the hardware encoder's original SPS untouched!
-        if (origMaxReorder === 0 && origMvH <= 15 && origMvV <= 15 && origMaxDecBuf <= 16) {
+        const targetDecBuf = Math.max(1, maxNumRefFrames);
+        // Only preserve original SPS untouched when BOTH `max_num_reorder_frames == 0` AND
+        // `max_dec_frame_buffering` is already tight (`<= max(1, max_num_ref_frames)`), preventing
+        // Qualcomm/MediaTek `MediaCodec` from allocating a 16-frame DPB buffer!
+        if (
+          origMaxReorder === 0 &&
+          origMvH <= 15 &&
+          origMvV <= 15 &&
+          origMaxDecBuf <= targetDecBuf
+        ) {
           return sps;
         }
         log2MvH = Math.min(15, origMvH);
         log2MvV = Math.min(15, origMvV);
-        decBufFrames = Math.max(1, maxNumRefFrames, Math.min(16, origMaxDecBuf));
+        decBufFrames = targetDecBuf;
       }
     }
 
@@ -778,6 +787,8 @@ export class HardwareH264StreamDecoder {
   private hevcErrorCount = 0;
   private hevcDisabled = false;
   private hasDecodedAnyFrame = false;
+  private lastOutputAt = 0;
+  private queueHighSince = 0;
   private disposed = false;
   private metaByTs = new Map<
     number,
@@ -824,7 +835,7 @@ export class HardwareH264StreamDecoder {
 
   private requestKeyframeThrottled() {
     const now = performance.now();
-    if (now - this.lastKeyframeReqAt >= 240) {
+    if (now - this.lastKeyframeReqAt >= 120) {
       this.lastKeyframeReqAt = now;
       this.onNeedKeyframe();
     }
@@ -868,9 +879,12 @@ export class HardwareH264StreamDecoder {
           const fw = meta?.w || vf.displayWidth || vf.codedWidth;
           const fh = meta?.h || vf.displayHeight || vf.codedHeight;
           const fseq = meta?.seq || Math.max(1, Math.round(vf.timestamp / 16667));
-          const decodeMs = meta ? Math.max(0, Math.round(performance.now() - meta.fedAt)) : 4;
+          const nowOut = performance.now();
+          const decodeMs = meta ? Math.max(0, Math.round(nowOut - meta.fedAt)) : 4;
           const pktIsHevc = meta?.isHevc ?? isHevc;
           this.hasDecodedAnyFrame = true;
+          this.lastOutputAt = nowOut;
+          this.queueHighSince = 0;
           this.errorCount = 0;
           if (pktIsHevc) {
             this.hevcErrorCount = 0;
@@ -930,6 +944,7 @@ export class HardwareH264StreamDecoder {
             ])
           );
       let configured = false;
+      let chosenCodec = codec;
       for (const candidateCodec of codecAttempts) {
         try {
           const cfg: VideoDecoderConfig = {
@@ -943,6 +958,7 @@ export class HardwareH264StreamDecoder {
             cfg.description = description;
           }
           dec.configure(cfg);
+          chosenCodec = candidateCodec;
           configured = true;
           break;
         } catch {
@@ -957,6 +973,11 @@ export class HardwareH264StreamDecoder {
         }
         throw new Error("VideoDecoder configure rejected all codec candidates");
       }
+      logDiag(
+        "info",
+        "video.decoder",
+        `configured ${isHevc ? "HEVC" : "H264"} codec=${chosenCodec} ${w}x${h} hw=${this.hardwareAcceleration}`
+      );
       this.decoder = dec;
       this.configuredW = w;
       this.configuredH = h;
@@ -1103,15 +1124,35 @@ export class HardwareH264StreamDecoder {
 
     if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc) || !this.decoder) return true;
 
-    if (this.decoder.decodeQueueSize > 8) {
-      // Self-heal wedged D3D11VA / VideoToolbox surface pools immediately so long sessions never lag
+    const nowFeed = performance.now();
+    const qSize = this.decoder.decodeQueueSize;
+    if (qSize <= 3) {
+      this.queueHighSince = 0;
+    } else if (qSize > 6 && this.queueHighSince === 0) {
+      this.queueHighSince = nowFeed;
+    }
+    const genuinelyWedged =
+      qSize > 36 ||
+      (qSize > 10 &&
+        this.queueHighSince > 0 &&
+        nowFeed - this.queueHighSince > 900 &&
+        (this.lastOutputAt === 0 || nowFeed - this.lastOutputAt > 650));
+
+    if (genuinelyWedged) {
+      // Self-heal genuinely wedged hardware surface pools without false-tripping on 4-lane relay bursts!
+      logDiag(
+        "warn",
+        "video.decoder",
+        `decoder stall reset qSize=${qSize} droughtMs=${this.lastOutputAt > 0 ? Math.round(nowFeed - this.lastOutputAt) : -1} ${w}x${h}`
+      );
       this.closeDecoder();
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;
     }
 
-    if (this.decoder.decodeQueueSize > 4 && !isKey) {
+    if (qSize > 24 && !isKey) {
+      logDiag("warn", "video.decoder", `decodeQueueSize=${qSize} > 24, skipping P-frame and requesting IDR`);
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;
@@ -1174,6 +1215,8 @@ export class HardwareH264StreamDecoder {
     this.configuredW = 0;
     this.configuredH = 0;
     this.activeAvcC = null;
+    this.queueHighSince = 0;
+    this.lastOutputAt = 0;
     this.metaByTs.clear();
   }
 

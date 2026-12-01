@@ -4,6 +4,7 @@ import type {
   BuildFlavorInfo,
   CloudFeedbackLookupTicket,
   CloudFeedbackStatusItem,
+  DiagnosticLogSnapshot,
   FeedbackScreenshotUpload,
   FeedbackSystemDiagnostics,
   PublicChangelogEntry,
@@ -139,9 +140,13 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
   const [screenshots, setScreenshots] = useState<FeedbackScreenshotUpload[]>([]);
   const [consentVersion, setConsentVersion] = useState(true);
   const [consentSystem, setConsentSystem] = useState(false);
+  const [consentLogs, setConsentLogs] = useState(true);
   const [consentEmail, setConsentEmail] = useState(false);
   const [contactEmail, setContactEmail] = useState(accountEmail ?? "");
   const [submitting, setSubmitting] = useState(false);
+  const [logSnapshot, setLogSnapshot] = useState<DiagnosticLogSnapshot | null>(null);
+  const [showLogPreview, setShowLogPreview] = useState(false);
+  const [logWarnOnly, setLogWarnOnly] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const appVersion = flavorInfo?.app_version ?? "0.1.8.0010";
@@ -154,11 +159,23 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     return parts.filter(Boolean).join(" · ");
   }, [sysPreview]);
 
+  const refreshDiagSnapshot = async (warnOnly = logWarnOnly) => {
+    try {
+      const snap = await remoteApi.getDiagnosticLogSnapshot(250, warnOnly);
+      setLogSnapshot(snap);
+    } catch {
+      // ignore in browser preview without Tauri runtime
+    }
+  };
+
   useEffect(() => {
     if (!open) return;
     setTab(initialTab);
     if (initialCategory) {
       setCategory(initialCategory);
+      if (initialCategory === "bug" || initialCategory === "connection" || initialCategory === "performance") {
+        setConsentLogs(true);
+      }
     }
     if (accountEmail && !contactEmail) {
       setContactEmail(accountEmail);
@@ -172,6 +189,12 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
       })
       .catch(() => {});
   }, [open, initialTab, initialCategory, accountEmail]);
+
+  useEffect(() => {
+    if (open && (tab === "about" || tab === "feedback")) {
+      void refreshDiagSnapshot(logWarnOnly);
+    }
+  }, [open, tab, logWarnOnly]);
 
   const refreshHistory = async (tkList = tickets) => {
     if (tkList.length === 0) {
@@ -237,14 +260,39 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     }
   };
 
+  const handleCopyDiagLogs = async () => {
+    try {
+      await navigator.clipboard.writeText(logSnapshot?.log_text || "");
+      onShowToast(t("app.fbLogsCopiedToast"));
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleClearDiagLogs = async () => {
+    try {
+      await remoteApi.clearDiagnosticLogs();
+      await refreshDiagSnapshot(logWarnOnly);
+      onShowToast(t("app.fbLogsClearedToast"));
+    } catch {
+      // ignore
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!description.trim() || submitting) return;
     setSubmitting(true);
     try {
+      const latestSnap = consentLogs
+        ? await remoteApi.getDiagnosticLogSnapshot(250, false).catch(() => logSnapshot)
+        : null;
+      const diagText = consentLogs && latestSnap?.log_text?.trim() ? latestSnap.log_text : null;
+
       const consented: string[] = [];
       if (consentVersion) consented.push("app_version");
       if (consentSystem) consented.push("system_info");
+      if (diagText) consented.push("diagnostic_log");
       if (consentEmail && contactEmail.trim()) consented.push("contact_email");
       if (screenshots.length > 0) consented.push("screenshots");
 
@@ -258,6 +306,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         system_info: consentSystem ? sysPreview : null,
         contact_email: consentEmail && contactEmail.trim() ? contactEmail.trim() : null,
         screenshots,
+        diagnostic_log: diagText,
         consented_fields: consented,
       });
 
@@ -372,6 +421,94 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 </button>
               </div>
 
+              <div
+                style={{
+                  padding: "10px 12px",
+                  borderRadius: 9,
+                  background: "var(--bg-elevated)",
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ fontSize: 12.5, fontWeight: 700 }}>{t("app.fbDiagCardTitle")}</div>
+                  <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                    {t("app.fbConsentLogsMeta", {
+                      lines: logSnapshot?.total_lines ?? 0,
+                      alerts: logSnapshot?.warn_error_count ?? 0,
+                    })}
+                  </span>
+                </div>
+                {logSnapshot?.log_file_path && (
+                  <code style={{ fontSize: 10.5, color: "var(--text-muted)", wordBreak: "break-all" }}>
+                    {t("app.fbDiagCardPath", { path: logSnapshot.log_file_path })}
+                  </code>
+                )}
+                {logSnapshot?.adb_pull_hint && (
+                  <code style={{ fontSize: 10.5, color: "var(--text-secondary)", wordBreak: "break-all" }}>
+                    {logSnapshot.adb_pull_hint}
+                  </code>
+                )}
+                <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 9px" }}
+                    onClick={() => setShowLogPreview((v) => !v)}
+                  >
+                    {showLogPreview ? t("app.fbHideLogsBtn") : t("app.fbPreviewLogsBtn")}
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 9px" }}
+                    disabled={!logSnapshot?.log_text}
+                    onClick={() => void handleCopyDiagLogs()}
+                  >
+                    {t("app.fbCopyLogsBtn")}
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{ height: 26, minHeight: 26, fontSize: 11.5, padding: "0 9px" }}
+                    onClick={() => void handleClearDiagLogs()}
+                  >
+                    {t("app.fbClearLogsBtn")}
+                  </button>
+                  {showLogPreview && (
+                    <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "var(--text-secondary)", cursor: "pointer", marginLeft: "auto" }}>
+                      <input
+                        type="checkbox"
+                        checked={logWarnOnly}
+                        onChange={(e) => setLogWarnOnly(e.target.checked)}
+                      />
+                      <span>{t("app.fbLogsWarnOnly")}</span>
+                    </label>
+                  )}
+                </div>
+                {showLogPreview && (
+                  <pre
+                    style={{
+                      margin: 0,
+                      padding: "8px 10px",
+                      maxHeight: 160,
+                      overflow: "auto",
+                      borderRadius: 7,
+                      background: "var(--bg-surface, rgba(0,0,0,0.22))",
+                      border: "1px solid var(--border-subtle)",
+                      fontSize: 10.5,
+                      lineHeight: 1.45,
+                      whiteSpace: "pre-wrap",
+                      wordBreak: "break-all",
+                    }}
+                  >
+                    {logSnapshot?.log_text || "—"}
+                  </pre>
+                )}
+              </div>
+
               <div style={{ fontSize: 13, fontWeight: 700 }}>{t("app.aboutChangelogHeading")}</div>
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {changelogs.map((cl) => {
@@ -419,7 +556,13 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                   className="kr-input"
                   style={{ flex: 1 }}
                   value={category}
-                  onChange={(e) => setCategory(e.target.value)}
+                  onChange={(e) => {
+                    const nextCat = e.target.value;
+                    setCategory(nextCat);
+                    if (nextCat === "bug" || nextCat === "connection" || nextCat === "performance") {
+                      setConsentLogs(true);
+                    }
+                  }}
                 >
                   <option value="bug">{t("app.fbCatBug")}</option>
                   <option value="connection">{t("app.fbCatConnection")}</option>
@@ -565,6 +708,72 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     {sysPreviewText}
                   </code>
                 </label>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12 }}>
+                  <label style={{ display: "flex", alignItems: "flex-start", gap: 6, cursor: "pointer" }}>
+                    <input
+                      type="checkbox"
+                      style={{ marginTop: 2 }}
+                      checked={consentLogs}
+                      onChange={(e) => setConsentLogs(e.target.checked)}
+                    />
+                    <span style={{ flex: 1, lineHeight: 1.45 }}>{t("app.fbConsentLogs")}</span>
+                  </label>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", paddingLeft: 20 }}>
+                    <code style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
+                      {t("app.fbConsentLogsMeta", {
+                        lines: logSnapshot?.total_lines ?? 0,
+                        alerts: logSnapshot?.warn_error_count ?? 0,
+                      })}
+                    </code>
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
+                      onClick={() => setShowLogPreview((v) => !v)}
+                    >
+                      {showLogPreview ? t("app.fbHideLogsBtn") : t("app.fbPreviewLogsBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ height: 22, minHeight: 22, fontSize: 10.5, padding: "0 7px" }}
+                      disabled={!logSnapshot?.log_text}
+                      onClick={() => void handleCopyDiagLogs()}
+                    >
+                      {t("app.fbCopyLogsBtn")}
+                    </button>
+                    {showLogPreview && (
+                      <label style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 10.5, color: "var(--text-secondary)", cursor: "pointer" }}>
+                        <input
+                          type="checkbox"
+                          checked={logWarnOnly}
+                          onChange={(e) => setLogWarnOnly(e.target.checked)}
+                        />
+                        <span>{t("app.fbLogsWarnOnly")}</span>
+                      </label>
+                    )}
+                  </div>
+                  {showLogPreview && (
+                    <pre
+                      style={{
+                        margin: "2px 0 0 20px",
+                        padding: "7px 9px",
+                        maxHeight: 150,
+                        overflow: "auto",
+                        borderRadius: 7,
+                        background: "var(--bg-surface, rgba(0,0,0,0.22))",
+                        border: "1px solid var(--border-subtle)",
+                        fontSize: 10.5,
+                        lineHeight: 1.45,
+                        whiteSpace: "pre-wrap",
+                        wordBreak: "break-all",
+                      }}
+                    >
+                      {logSnapshot?.log_text || "—"}
+                    </pre>
+                  )}
+                </div>
 
                 <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, cursor: "pointer" }}>
                   <input

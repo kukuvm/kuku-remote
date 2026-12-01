@@ -18,10 +18,14 @@ pub mod vt;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(any(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))), windows))]
+use std::time::Duration;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(any(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))), windows))]
+use kuku_proto::MAX_TERM_DATA_CHUNK;
 use kuku_proto::{
-    DEFAULT_TERM_WINDOW_BYTES, MAX_TERM_DATA_CHUNK, RemoteSystemTelemetry, RemoteTerminalSummary,
+    DEFAULT_TERM_WINDOW_BYTES, RemoteSystemTelemetry, RemoteTerminalSummary,
     TermSignalCode,
 };
 use tokio::sync::mpsc;
@@ -31,8 +35,11 @@ pub use vt::{VtColor, VtFeedEvents, VtScreenBuffer, VtStyle};
 pub const MAX_CONCURRENT_TERMINALS: usize = 32;
 pub const MAX_EXITED_TOMBSTONES: usize = 16;
 pub const RAW_DELTA_RING_CAPACITY: usize = 256 * 1024;
+#[cfg(any(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))), windows))]
 const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
+#[cfg(any(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))), windows))]
 const MAX_EXEC_TIMEOUT_MS: u64 = 300_000;
+#[cfg(any(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))), windows))]
 const DEFAULT_EXEC_MAX_BYTES: usize = 256 * 1024;
 
 fn now_ms() -> u64 {
@@ -105,6 +112,7 @@ struct ViewerAttachment {
     term_num: u16,
     consumed_offset: u64,
     window_bytes: u32,
+    #[cfg_attr(any(target_os = "android", target_os = "ios", target_env = "ohos"), allow(dead_code))]
     tx: mpsc::UnboundedSender<PtyOutboundEvent>,
     last_ack_at: Instant,
 }
@@ -181,6 +189,7 @@ impl PtyInnerState {
         }
     }
 
+    #[cfg(any(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))), windows))]
     fn is_credit_blocked(&self) -> bool {
         if self.closed_by_user || self.viewers.is_empty() {
             return false;
@@ -202,6 +211,7 @@ impl PtyInnerState {
         active_checked > 0
     }
 
+    #[cfg(any(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))), windows))]
     fn append_output(&mut self, chunk: &[u8]) -> (u64, VtFeedEvents) {
         let start_offset = self.current_offset;
         let ev = self.vt.feed(chunk);
@@ -2444,7 +2454,7 @@ mod platform_pty {
                     match reader.master_read.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            dispatch_pty_chunk(&term_id, &gate, &global_listeners, &buf[..n]);
+                            dispatch_pty_chunk(&term_id, &gate, &sessions, &global_listeners, &buf[..n]);
                         }
                         Err(err) => {
                             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -3124,7 +3134,7 @@ mod platform_pty {
                     match reader.pipe_read.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            dispatch_pty_chunk(&term_id, &gate, &global_listeners, &buf[..n]);
+                            dispatch_pty_chunk(&term_id, &gate, &sessions, &global_listeners, &buf[..n]);
                         }
                         Err(_) => break,
                     }
@@ -3567,16 +3577,17 @@ pub fn cli_local_mux_new_or_attach(
     }
 }
 
+#[cfg(any(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))), windows))]
 fn dispatch_pty_chunk(
     term_id: &str,
     gate: &Arc<FlowGate>,
+    sessions: &Arc<Mutex<HashMap<String, ManagedPtyEntry>>>,
     global_listeners: &Arc<Mutex<HashMap<String, mpsc::UnboundedSender<PtyOutboundEvent>>>>,
     raw: &[u8],
 ) {
     let mut notify_meta = false;
     let mut osc_clip_txt: Option<String> = None;
     let mut targets: Vec<(u16, u64, mpsc::UnboundedSender<PtyOutboundEvent>)> = Vec::new();
-    let mut meta_snapshot = Vec::new();
 
     if let Ok(mut st) = gate.state.lock() {
         let (start_off, ev) = st.append_output(raw);
@@ -3593,9 +3604,6 @@ fn dispatch_pty_chunk(
         st.viewers.retain(|_, v| !v.tx.is_closed());
         for v in st.viewers.values() {
             targets.push((v.term_num, start_off, v.tx.clone()));
-        }
-        if notify_meta {
-            meta_snapshot.push(st.summary());
         }
     }
 
@@ -3619,13 +3627,33 @@ fn dispatch_pty_chunk(
         }
     }
 
-    if notify_meta && !meta_snapshot.is_empty() {
-        if let Ok(mut listeners) = global_listeners.lock() {
-            listeners.retain(|_, tx| !tx.is_closed());
+    if notify_meta {
+        let all_summaries: Vec<RemoteTerminalSummary> = sessions
+            .lock()
+            .ok()
+            .map(|m| {
+                let mut v: Vec<_> = m
+                    .values()
+                    .filter_map(|e| e.gate.state.lock().ok().map(|s| s.summary()))
+                    .collect();
+                v.sort_by_key(|s| s.created_at_ms);
+                v
+            })
+            .unwrap_or_default();
+        if !all_summaries.is_empty() {
+            if let Ok(mut listeners) = global_listeners.lock() {
+                listeners.retain(|_, tx| {
+                    tx.send(PtyOutboundEvent::MetadataChanged {
+                        sessions: all_summaries.clone(),
+                    })
+                    .is_ok()
+                });
+            }
         }
     }
 }
 
+#[cfg(any(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))), windows))]
 fn finalize_exited_session(
     term_id: &str,
     gate: &Arc<FlowGate>,
@@ -3828,5 +3856,92 @@ mod tests {
         .await
         .unwrap();
         assert!(timed_out.timed_out);
+    }
+
+    #[tokio::test]
+    async fn osc_title_and_bell_broadcast_metadata_changed_in_realtime() {
+        let mgr = PtySessionManager::new();
+        let (global_tx, mut global_rx) = mpsc::unbounded_channel();
+        mgr.register_connection_listener("observer-1", global_tx);
+
+        let (viewer_tx, _viewer_rx) = mpsc::unbounded_channel();
+        let opened = mgr
+            .open_terminal(
+                "viewer-meta",
+                1,
+                OpenPtyRequest {
+                    custom_title: Some("Initial".into()),
+                    shell: Some("/bin/sh".into()),
+                    cols: 80,
+                    rows: 24,
+                    cwd: None,
+                    env: HashMap::new(),
+                    persistent: true,
+                },
+                viewer_tx,
+            )
+            .expect("open session");
+
+        // 1. Live shell BEL rings through the PTY reader -> triggers real-time MetadataChanged
+        mgr.write_by_term_id(&opened.summary.term_id, b"printf '\\007'\n")
+            .unwrap();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_bell_meta = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_millis(80), global_rx.recv()).await
+            {
+                if let PtyOutboundEvent::MetadataChanged { sessions } = ev {
+                    if sessions
+                        .iter()
+                        .any(|s| s.term_id == opened.summary.term_id && s.bell_pending)
+                    {
+                        saw_bell_meta = true;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            saw_bell_meta,
+            "global listener must receive MetadataChanged immediately when PTY emits BEL"
+        );
+
+        // 2. Direct OSC 0 title chunk -> triggers real-time MetadataChanged with updated osc_title
+        let gate = mgr
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&opened.summary.term_id)
+            .unwrap()
+            .gate
+            .clone();
+        dispatch_pty_chunk(
+            &opened.summary.term_id,
+            &gate,
+            &mgr.sessions,
+            &mgr.global_listeners,
+            b"\x1b]0;LiveTitle123\x07",
+        );
+        let mut saw_live_title = false;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(120), global_rx.recv()).await
+        {
+            if let PtyOutboundEvent::MetadataChanged { sessions } = ev {
+                if sessions
+                    .iter()
+                    .any(|s| s.term_id == opened.summary.term_id && s.osc_title == "LiveTitle123")
+                {
+                    saw_live_title = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_live_title,
+            "global listener must receive MetadataChanged immediately when OSC title updates"
+        );
+        mgr.close_terminal(&opened.summary.term_id, true).unwrap();
     }
 }

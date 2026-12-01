@@ -492,73 +492,204 @@ fn collect_windows_ipv4_adapters() -> Vec<WinIpv4AdapterEntry> {
     out
 }
 
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+struct UnixIpv4IfaceEntry {
+    name: String,
+    ip: std::net::Ipv4Addr,
+    mask: std::net::Ipv4Addr,
+    if_idx: Option<u32>,
+    is_p2p: bool,
+}
+
+/// Queries active IPv4 interfaces on Unix (`macOS`, `iOS`, `Linux`, `Android`).
+///
+/// Critical Android 11–16 (`targetSdk >= 30`) fix: Bionic's `getifaddrs()` uses Netlink
+/// `RTM_GETLINK`, which Android SELinux blocks with `EACCES` for non-system apps! Whenever
+/// `getifaddrs()` fails or yields zero physical interfaces on Android/Linux, we fall back to
+/// unprivileged `AF_INET` `ioctl(SIOCGIFFLAGS / SIOCGIFADDR / SIOCGIFNETMASK)` + `if_nametoindex`,
+/// which is 100% permitted by Android SELinux and lets `IP_UNICAST_IF` (`oif wlan0`) hit Android
+/// `ip rule 17000` ahead of global `VpnService` `tun0` (`ip rule 24000`)!
+#[cfg(unix)]
+fn collect_unix_ipv4_ifaces_and_tun_state() -> (Vec<UnixIpv4IfaceEntry>, bool) {
+    use std::ffi::CStr;
+    let mut entries: Vec<UnixIpv4IfaceEntry> = Vec::new();
+    let mut tun_detected = false;
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    unsafe {
+        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                let flags = ifa.ifa_flags as i32;
+                let is_up = (flags & libc::IFF_UP) != 0;
+                let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+                let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
+                if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
+                    let name = if ifa.ifa_name.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
+                    };
+                    if (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET {
+                        let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                        let o = ip.octets();
+                        if (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                            || (is_p2p && (name.starts_with("utun") || name.starts_with("tun") || name.starts_with("ppp")))
+                        {
+                            tun_detected = true;
+                        }
+                        let mask = if !ifa.ifa_netmask.is_null()
+                            && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
+                        {
+                            let msin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                            std::net::Ipv4Addr::from(u32::from_be(msin.sin_addr.s_addr))
+                        } else {
+                            std::net::Ipv4Addr::new(255, 255, 255, 0)
+                        };
+                        let if_idx = if !ifa.ifa_name.is_null() {
+                            let idx = libc::if_nametoindex(ifa.ifa_name);
+                            (idx > 0).then_some(idx)
+                        } else {
+                            None
+                        };
+                        entries.push(UnixIpv4IfaceEntry {
+                            name,
+                            ip,
+                            mask,
+                            if_idx,
+                            is_p2p,
+                        });
+                    } else if is_p2p && (name.starts_with("utun") || name.starts_with("tun")) {
+                        tun_detected = true;
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifap);
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    if !entries.iter().any(|e| !e.is_p2p && !is_virtual_unix_iface_name(&e.name)) {
+        const SIOCGIFFLAGS: u32 = 0x8913;
+        const SIOCGIFADDR: u32 = 0x8915;
+        const SIOCGIFNETMASK: u32 = 0x891b;
+        const CAND_NAMES: &[&str] = &[
+            "wlan0", "wlan1", "wlan2", "eth0", "eth1", "swlan0", "ap0", "rndis0", "ncm0", "usb0",
+            "tun0", "tun1", "tun2", "ppp0", "wg0", "tailscale0",
+        ];
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+            if fd >= 0 {
+                for &cand in CAND_NAMES {
+                    let mut c_name = [0u8; 17];
+                    let bytes = cand.as_bytes();
+                    if bytes.is_empty() || bytes.len() >= 16 {
+                        continue;
+                    }
+                    c_name[..bytes.len()].copy_from_slice(bytes);
+
+                    let mut ifr_flags = [0u8; 40];
+                    ifr_flags[..bytes.len()].copy_from_slice(bytes);
+                    if libc::ioctl(fd, SIOCGIFFLAGS as _, ifr_flags.as_mut_ptr()) != 0 {
+                        continue;
+                    }
+                    let flags = i16::from_ne_bytes([ifr_flags[16], ifr_flags[17]]) as i32;
+                    let is_up = (flags & (libc::IFF_UP as i32)) != 0;
+                    let is_loopback = (flags & (libc::IFF_LOOPBACK as i32)) != 0;
+                    let is_p2p = (flags & (libc::IFF_POINTOPOINT as i32)) != 0;
+                    if !is_up || is_loopback {
+                        continue;
+                    }
+                    if cand.starts_with("tun") || cand.starts_with("ppp") {
+                        tun_detected = true;
+                    }
+
+                    let mut ifr_addr = [0u8; 40];
+                    ifr_addr[..bytes.len()].copy_from_slice(bytes);
+                    if libc::ioctl(fd, SIOCGIFADDR as _, ifr_addr.as_mut_ptr()) != 0 {
+                        continue;
+                    }
+                    let fam = u16::from_ne_bytes([ifr_addr[16], ifr_addr[17]]) as i32;
+                    if fam != libc::AF_INET {
+                        continue;
+                    }
+                    let ip = std::net::Ipv4Addr::new(
+                        ifr_addr[20],
+                        ifr_addr[21],
+                        ifr_addr[22],
+                        ifr_addr[23],
+                    );
+                    let o = ip.octets();
+                    if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+                        tun_detected = true;
+                    }
+
+                    let mut ifr_mask = [0u8; 40];
+                    ifr_mask[..bytes.len()].copy_from_slice(bytes);
+                    let mask = if libc::ioctl(fd, SIOCGIFNETMASK as _, ifr_mask.as_mut_ptr()) == 0 {
+                        std::net::Ipv4Addr::new(
+                            ifr_mask[20],
+                            ifr_mask[21],
+                            ifr_mask[22],
+                            ifr_mask[23],
+                        )
+                    } else {
+                        std::net::Ipv4Addr::new(255, 255, 255, 0)
+                    };
+
+                    let raw_idx = libc::if_nametoindex(c_name.as_ptr().cast::<libc::c_char>());
+                    let if_idx = (raw_idx > 0).then_some(raw_idx);
+                    if !entries.iter().any(|e| e.name == cand && e.ip == ip) {
+                        entries.push(UnixIpv4IfaceEntry {
+                            name: cand.to_owned(),
+                            ip,
+                            mask,
+                            if_idx,
+                            is_p2p,
+                        });
+                    }
+                }
+                let _ = libc::close(fd);
+            }
+        }
+    }
+
+    (entries, tun_detected)
+}
+
 /// When a userspace VPN/Proxy TUN interface (`utun*` / `tun*` / `Wintun` / `198.18.0.0/15` Clash/Surge/Mihomo)
 /// is active on the host, returns the primary physical Ethernet/Wi-Fi NIC `(local_ipv4, optional_ifindex)`.
 pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4Addr, Option<u32>)> {
     #[cfg(unix)]
     {
-        use std::ffi::CStr;
-        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-        let mut tun_detected = false;
+        let (entries, tun_detected) = collect_unix_ipv4_ifaces_and_tun_state();
+        if !tun_detected {
+            return None;
+        }
         let mut best_phys: Option<(u8, std::net::Ipv4Addr, Option<u32>)> = None;
-        unsafe {
-            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
-                let mut cur = ifap;
-                while !cur.is_null() {
-                    let ifa = &*cur;
-                    let flags = ifa.ifa_flags as i32;
-                    let is_up = (flags & libc::IFF_UP) != 0;
-                    let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
-                    let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
-                    if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
-                        let fam = (*ifa.ifa_addr).sa_family as i32;
-                        let name = if ifa.ifa_name.is_null() {
-                            String::new()
-                        } else {
-                            CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
-                        };
-                        if fam == libc::AF_INET {
-                            let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                            let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                            let o = ip.octets();
-                            if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
-                                tun_detected = true;
-                            } else if is_p2p && (name.starts_with("utun") || name.starts_with("tun")) {
-                                tun_detected = true;
-                            } else if !is_p2p
-                                && is_usable_lan_ipv4(ip)
-                                && !is_cgnat_or_sdwan_ipv4(ip)
-                                && !is_virtual_unix_iface_name(&name)
-                            {
-                                let rank = if name.starts_with("en")
-                                    || name.starts_with("eth")
-                                    || name.starts_with("wl")
-                                {
-                                    0u8
-                                } else {
-                                    1u8
-                                };
-                                let if_idx = if !ifa.ifa_name.is_null() {
-                                    let idx = libc::if_nametoindex(ifa.ifa_name);
-                                    (idx > 0).then_some(idx)
-                                } else {
-                                    None
-                                };
-                                if best_phys.as_ref().is_none_or(|(r, _, _)| rank < *r) {
-                                    best_phys = Some((rank, ip, if_idx));
-                                }
-                            }
-                        }
-                    }
-                    cur = ifa.ifa_next;
+        for e in entries {
+            if !e.is_p2p
+                && is_usable_lan_ipv4(e.ip)
+                && !is_cgnat_or_sdwan_ipv4(e.ip)
+                && !is_virtual_unix_iface_name(&e.name)
+            {
+                let rank = if e.name.starts_with("en")
+                    || e.name.starts_with("eth")
+                    || e.name.starts_with("wl")
+                {
+                    0u8
+                } else {
+                    1u8
+                };
+                if best_phys.as_ref().is_none_or(|(r, _, _)| rank < *r) {
+                    best_phys = Some((rank, e.ip, e.if_idx));
                 }
-                libc::freeifaddrs(ifap);
             }
         }
-        if tun_detected {
-            return best_phys.map(|(_, ip, idx)| (ip, idx));
-        }
-        return None;
+        return best_phys.map(|(_, ip, idx)| (ip, idx));
     }
     #[cfg(target_os = "windows")]
     {
@@ -590,69 +721,27 @@ pub fn find_local_physical_lan_bind_v4(
     }
     #[cfg(unix)]
     {
-        use std::ffi::CStr;
         let peer_u32 = u32::from_be_bytes(peer_v4.octets());
-        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        let (entries, _) = collect_unix_ipv4_ifaces_and_tun_state();
         let mut found: Option<(u8, std::net::Ipv4Addr, Option<u32>)> = None;
-        unsafe {
-            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
-                let mut cur = ifap;
-                while !cur.is_null() {
-                    let ifa = &*cur;
-                    let flags = ifa.ifa_flags as i32;
-                    let is_up = (flags & libc::IFF_UP) != 0;
-                    let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
-                    let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
-                    if is_up
-                        && !is_loopback
-                        && !is_p2p
-                        && !ifa.ifa_addr.is_null()
-                        && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+        for e in entries {
+            if !e.is_p2p && !is_virtual_unix_iface_name(&e.name) && is_usable_lan_ipv4(e.ip) {
+                let local_u32 = u32::from_be_bytes(e.ip.octets());
+                let raw_mask = u32::from_be_bytes(e.mask.octets());
+                let mask_u32 = if raw_mask == 0 { 0xFFFF_FF00 } else { raw_mask };
+                if (local_u32 & mask_u32) == (peer_u32 & mask_u32) {
+                    let rank = if e.name.starts_with("en")
+                        || e.name.starts_with("eth")
+                        || e.name.starts_with("wl")
                     {
-                        let name = if ifa.ifa_name.is_null() {
-                            String::new()
-                        } else {
-                            CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
-                        };
-                        if !is_virtual_unix_iface_name(&name) {
-                            let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                            let local_u32 = u32::from_be(sin.sin_addr.s_addr);
-                            let local_ip = std::net::Ipv4Addr::from(local_u32);
-                            let mask_u32 = if !ifa.ifa_netmask.is_null()
-                                && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
-                            {
-                                let msin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                                u32::from_be(msin.sin_addr.s_addr)
-                            } else {
-                                0xFFFF_FF00
-                            };
-                            if is_usable_lan_ipv4(local_ip)
-                                && mask_u32 != 0
-                                && (local_u32 & mask_u32) == (peer_u32 & mask_u32)
-                            {
-                                let if_idx = if !ifa.ifa_name.is_null() {
-                                    let idx = libc::if_nametoindex(ifa.ifa_name);
-                                    (idx > 0).then_some(idx)
-                                } else {
-                                    None
-                                };
-                                let rank = if name.starts_with("en")
-                                    || name.starts_with("eth")
-                                    || name.starts_with("wl")
-                                {
-                                    0u8
-                                } else {
-                                    1u8
-                                };
-                                if found.as_ref().is_none_or(|(r, _, _)| rank < *r) {
-                                    found = Some((rank, local_ip, if_idx));
-                                }
-                            }
-                        }
+                        0u8
+                    } else {
+                        1u8
+                    };
+                    if found.as_ref().is_none_or(|(r, _, _)| rank < *r) {
+                        found = Some((rank, e.ip, e.if_idx));
                     }
-                    cur = ifa.ifa_next;
                 }
-                libc::freeifaddrs(ifap);
             }
         }
         return found.map(|(_, ip, idx)| (ip, idx));
@@ -688,69 +777,27 @@ pub fn find_local_virtual_nic_bind_v4(
     }
     #[cfg(unix)]
     {
-        use std::ffi::CStr;
         let peer_u32 = u32::from_be_bytes(peer_v4.octets());
-        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-        let mut found: Option<(std::net::Ipv4Addr, Option<u32>)> = None;
-        unsafe {
-            if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
-                let mut cur = ifap;
-                while !cur.is_null() {
-                    let ifa = &*cur;
-                    let flags = ifa.ifa_flags as i32;
-                    let is_up = (flags & libc::IFF_UP) != 0;
-                    let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
-                    let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
-                    if is_up
-                        && !is_loopback
-                        && !ifa.ifa_addr.is_null()
-                        && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
-                    {
-                        let name = if ifa.ifa_name.is_null() {
-                            String::new()
-                        } else {
-                            CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
-                        };
-                        if is_p2p || is_virtual_unix_iface_name(&name) {
-                            let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                            let local_u32 = u32::from_be(sin.sin_addr.s_addr);
-                            let local_ip = std::net::Ipv4Addr::from(local_u32);
-                            let mask_u32 = if !ifa.ifa_netmask.is_null()
-                                && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
-                            {
-                                let msin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                                let raw_m = u32::from_be(msin.sin_addr.s_addr);
-                                if raw_m == 0xFFFF_FFFF && is_cgnat_or_sdwan_ipv4(local_ip) {
-                                    0xFFC0_0000 // 100.64.0.0/10 Tailscale/SD-WAN point-to-point
-                                } else {
-                                    raw_m
-                                }
-                            } else if is_cgnat_or_sdwan_ipv4(local_ip) {
-                                0xFFC0_0000
-                            } else {
-                                0xFFFF_FF00
-                            };
-                            if is_usable_lan_ipv4(local_ip)
-                                && mask_u32 != 0
-                                && (local_u32 & mask_u32) == (peer_u32 & mask_u32)
-                            {
-                                let if_idx = if !ifa.ifa_name.is_null() {
-                                    let idx = libc::if_nametoindex(ifa.ifa_name);
-                                    (idx > 0).then_some(idx)
-                                } else {
-                                    None
-                                };
-                                found = Some((local_ip, if_idx));
-                                break;
-                            }
-                        }
+        let (entries, _) = collect_unix_ipv4_ifaces_and_tun_state();
+        for e in entries {
+            if (e.is_p2p || is_virtual_unix_iface_name(&e.name)) && is_usable_lan_ipv4(e.ip) {
+                let local_u32 = u32::from_be_bytes(e.ip.octets());
+                let raw_m = u32::from_be_bytes(e.mask.octets());
+                let mask_u32 = if raw_m == 0 || (raw_m == 0xFFFF_FFFF && is_cgnat_or_sdwan_ipv4(e.ip)) {
+                    if is_cgnat_or_sdwan_ipv4(e.ip) {
+                        0xFFC0_0000 // 100.64.0.0/10 Tailscale/SD-WAN point-to-point
+                    } else {
+                        0xFFFF_FF00
                     }
-                    cur = ifa.ifa_next;
+                } else {
+                    raw_m
+                };
+                if mask_u32 != 0 && (local_u32 & mask_u32) == (peer_u32 & mask_u32) {
+                    return Some((e.ip, e.if_idx));
                 }
-                libc::freeifaddrs(ifap);
             }
         }
-        return found;
+        return None;
     }
     #[cfg(target_os = "windows")]
     {
@@ -823,51 +870,56 @@ pub fn is_usable_direct_ipv6(ip: std::net::Ipv6Addr) -> bool {
 fn collect_unix_lan_addrs(krp_port: u16) -> Vec<String> {
     use std::ffi::CStr;
     let mut candidates: Vec<(u8, String)> = Vec::new();
+    let (v4_entries, _) = collect_unix_ipv4_ifaces_and_tun_state();
+    for e in v4_entries {
+        let is_physical_iface = e.name.starts_with("en")
+            || e.name.starts_with("eth")
+            || e.name.starts_with("wlan")
+            || e.name.starts_with("wl");
+        let is_sdwan_iface = e.name.starts_with("tailscale")
+            || e.name.starts_with("wg")
+            || e.name.starts_with("zt")
+            || e.name.starts_with("utun");
+        if is_usable_lan_ipv4(e.ip) && (!e.is_p2p || (is_sdwan_iface && is_cgnat_or_sdwan_ipv4(e.ip))) {
+            let prio = if e.is_p2p {
+                2
+            } else {
+                match (e.ip.is_private(), is_physical_iface, e.name.starts_with("bridge")) {
+                    (true, true, false) => 0,
+                    (true, false, false) => 1,
+                    (true, _, true) => 3,
+                    (false, true, false) => 2,
+                    (false, _, _) => 4,
+                }
+            };
+            candidates.push((prio, format!("{}:{krp_port}", e.ip)));
+        }
+    }
+
     let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
     unsafe {
-        if libc::getifaddrs(&mut ifap) != 0 || ifap.is_null() {
-            return Vec::new();
-        }
-        let mut cur = ifap;
-        while !cur.is_null() {
-            let ifa = &*cur;
-            let flags = ifa.ifa_flags as i32;
-            let is_up = (flags & libc::IFF_UP) != 0;
-            let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
-            let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
-            if is_up && !is_loopback && !ifa.ifa_addr.is_null() {
-                let name = if ifa.ifa_name.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
-                };
-                let is_physical_iface = name.starts_with("en")
-                    || name.starts_with("eth")
-                    || name.starts_with("wlan")
-                    || name.starts_with("wl");
-                let is_sdwan_iface = name.starts_with("tailscale")
-                    || name.starts_with("wg")
-                    || name.starts_with("zt")
-                    || name.starts_with("utun");
-                let sa_family = (*ifa.ifa_addr).sa_family as i32;
-                if sa_family == libc::AF_INET {
-                    let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                    let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
-                    if is_usable_lan_ipv4(ip) && (!is_p2p || (is_sdwan_iface && is_cgnat_or_sdwan_ipv4(ip))) {
-                        let prio = if is_p2p {
-                            2
-                        } else {
-                            match (ip.is_private(), is_physical_iface, name.starts_with("bridge")) {
-                                (true, true, false) => 0,
-                                (true, false, false) => 1,
-                                (true, _, true) => 3,
-                                (false, true, false) => 2,
-                                (false, _, _) => 4,
-                            }
-                        };
-                        candidates.push((prio, format!("{ip}:{krp_port}")));
-                    }
-                } else if sa_family == libc::AF_INET6 {
+        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
+            let mut cur = ifap;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                let flags = ifa.ifa_flags as i32;
+                let is_up = (flags & libc::IFF_UP) != 0;
+                let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+                let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
+                if is_up
+                    && !is_loopback
+                    && !ifa.ifa_addr.is_null()
+                    && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET6
+                {
+                    let name = if ifa.ifa_name.is_null() {
+                        String::new()
+                    } else {
+                        CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned()
+                    };
+                    let is_physical_iface = name.starts_with("en")
+                        || name.starts_with("eth")
+                        || name.starts_with("wlan")
+                        || name.starts_with("wl");
                     let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
                     let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
                     let is_tailscale_v6 = v6.segments()[0] == 0xfd7a && v6.segments()[1] == 0x115c;
@@ -879,10 +931,10 @@ fn collect_unix_lan_addrs(krp_port: u16) -> Vec<String> {
                         candidates.push((prio, format!("[{v6}]:{krp_port}")));
                     }
                 }
+                cur = ifa.ifa_next;
             }
-            cur = ifa.ifa_next;
+            libc::freeifaddrs(ifap);
         }
-        libc::freeifaddrs(ifap);
     }
     candidates.sort_by_key(|(prio, _)| *prio);
     let mut out = Vec::new();

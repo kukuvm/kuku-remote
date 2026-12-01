@@ -2644,6 +2644,16 @@ async fn smart_connect_mesh_node_internal(
         }
     }
     let same_lan_subnet = has_same_subnet_v4 || !lan_only_direct.is_empty();
+    let lan_cands_count = lan_only_direct.len();
+    let wan_cands_count = wan_direct.len();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "net.connect",
+        &format!(
+            "smart_connect start target={} same_lan={} lan_cands={} wan_cands={} my_lan={:?}",
+            node.device_id, same_lan_subnet, lan_cands_count, wan_cands_count, my_local_addrs
+        ),
+    );
     let hint_lan_addrs = node.lan_addrs.clone();
     let has_ipv6_or_cgnat_candidate = initial_direct.iter().any(|a| {
         a.strip_prefix("udp://")
@@ -3005,8 +3015,30 @@ async fn smart_connect_mesh_node_internal(
     tokio::select! {
         res = &mut direct_p2p_fut => {
             match res {
-                Ok(ok) => Ok(ok),
-                Err(_) => relay_fut.await,
+                Ok(ok) => {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "net.connect",
+                        &format!(
+                            "smart_connect winner={:?} target={} rtt={}ms",
+                            ok.1, node.device_id, ok.0.handshake_rtt_ms
+                        ),
+                    );
+                    Ok(ok)
+                }
+                Err(p2p_err) => {
+                    if same_lan_subnet {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "net.connect",
+                            &format!(
+                                "LAN direct failed for target={} (lan_cands={}): {p2p_err}; falling back to relay",
+                                node.device_id, lan_cands_count
+                            ),
+                        );
+                    }
+                    relay_fut.await
+                }
             }
         }
         res = &mut relay_fut => {
@@ -3020,14 +3052,48 @@ async fn smart_connect_mesh_node_internal(
                             tokio::time::timeout(relay_tiebreak, &mut direct_p2p_fut).await
                         {
                             relay_client.disconnect();
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Info,
+                                "net.connect",
+                                &format!(
+                                    "smart_connect tiebreak_winner={:?} target={} rtt={}ms",
+                                    p2p_kind, node.device_id, p2p_client.handshake_rtt_ms
+                                ),
+                            );
                             return Ok((p2p_client, p2p_kind));
                         }
+                    }
+                    if same_lan_subnet {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Warn,
+                            "net.connect",
+                            &format!(
+                                "smart_connect used {:?} instead of LAN for target={} rtt={}ms",
+                                relay_kind, node.device_id, relay_client.handshake_rtt_ms
+                            ),
+                        );
+                    } else {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Info,
+                            "net.connect",
+                            &format!(
+                                "smart_connect winner={:?} target={} rtt={}ms",
+                                relay_kind, node.device_id, relay_client.handshake_rtt_ms
+                            ),
+                        );
                     }
                     Ok((relay_client, relay_kind))
                 }
                 Err(relay_err) => match direct_p2p_fut.await {
                     Ok(ok) => Ok(ok),
-                    Err(_) => Err(relay_err),
+                    Err(_) => {
+                        kuku_proto::record_diag(
+                            kuku_proto::DiagLevel::Error,
+                            "net.connect",
+                            &format!("smart_connect failed for target={}: {relay_err}", node.device_id),
+                        );
+                        Err(relay_err)
+                    }
                 }
             }
         }
