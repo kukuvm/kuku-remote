@@ -9,9 +9,10 @@ set -euo pipefail
 #   scripts/package-remote-dmg.sh [app_path] [output_dmg_path]
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 APP_VERSION="${KUKU_APP_VERSION:-$(tr -d '[:space:]' < "$REPO_ROOT/VERSION" 2>/dev/null || echo '0.1.0')}"
-APP_PATH="${1:-$REPO_ROOT/target/release/bundle/macos/KuKu Remote.app}"
-OUT_DMG="${2:-$REPO_ROOT/target/release/bundle/dmg/KuKu-Remote-${APP_VERSION}-arm64.dmg}"
+APP_PATH="${1:-$TARGET_ROOT/release/bundle/macos/KuKu Remote.app}"
+OUT_DMG="${2:-$TARGET_ROOT/release/bundle/dmg/KuKu-Remote-${APP_VERSION}-arm64.dmg}"
 SIGN_IDENTITY="${APPLE_SIGNING_IDENTITY:-$(bash "$REPO_ROOT/scripts/ensure-macos-codesign-cert.sh")}"
 
 if [[ ! -d "$APP_PATH" ]]; then
@@ -70,7 +71,9 @@ hdiutil create \
 
 hdiutil verify "$OUT_DMG"
 
-VERIFY_MNT="$(mktemp -d "/tmp/kuku-remote-dmg-verify.XXXXXX")"
+TMP_BASE="${TMPDIR:-/tmp}"
+mkdir -p "$TMP_BASE"
+VERIFY_MNT="$(mktemp -d "${TMP_BASE%/}/kuku-remote-dmg-verify.XXXXXX")"
 hdiutil attach -readonly -nobrowse -mountpoint "$VERIFY_MNT" "$OUT_DMG" >/dev/null
 codesign --verify --deep --strict --verbose=2 "$VERIFY_MNT/KuKu Remote.app"
 MNT_CS_INFO="$(codesign -dvvv "$VERIFY_MNT/KuKu Remote.app" 2>&1)"
