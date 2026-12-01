@@ -962,6 +962,35 @@ impl CloudClient {
         Ok(w.items)
     }
 
+    /// Uploads a strictly sanitized, zero-PII anonymous crash report directly to
+    /// `https://api.kukuvm.com/v1/public/crash-reports` without any Authorization token.
+    pub async fn submit_anonymous_crash_report(
+        &self,
+        payload: kuku_proto::AnonymousCrashReportRequest,
+    ) -> Result<kuku_proto::AnonymousCrashReportResponse, String> {
+        let sanitized = payload.into_sanitized();
+        let resp = self
+            .http
+            .post(format!(
+                "{}{}",
+                self.base_url.trim_end_matches('/'),
+                kuku_proto::CRASH_REPORT_API_PATH
+            ))
+            .header("User-Agent", "KuKuCrashGuard/1.0")
+            .json(&sanitized)
+            .send()
+            .await
+            .map_err(|e| format!("anonymous crash upload failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::AnonymousCrashReportResponse>()
+            .await
+            .map_err(|e| format!("invalid crash report response: {e}"))
+    }
+
     pub async fn submit_feedback(
         &self,
         access_token: Option<&str>,

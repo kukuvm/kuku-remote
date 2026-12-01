@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { remoteApi } from "./api/remote";
+import { listenHostEvent as listen, remoteApi } from "./api/remote";
 import { CrispFrameRenderer } from "./utils/crispCanvas";
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
 import {
@@ -44,6 +43,7 @@ import {
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
 import { DesktopSplitHome } from "./components/DesktopSplitHome";
 import { HostGuardFloatingWindow, InAppHostGuardStrip } from "./components/HostGuardBanner";
+import { CrashReportDialog } from "./components/CrashReportDialog";
 import { RemoteStageView } from "./components/RemoteStageView";
 import { RemoteTerminalView } from "./components/RemoteTerminalView";
 import { TransferToolsView } from "./components/TransferToolsView";
@@ -82,6 +82,7 @@ import type {
   DiscoveredPeer,
   InputDomainEvent,
   KeymapProfile,
+  LocalCrashPendingReport,
   LocalPackagePreview,
   MeshNodeSummary,
   OfficialRelayNodeCert,
@@ -99,6 +100,7 @@ type QueryWindowView =
   | { kind: "main" }
   | { kind: "settings" }
   | { kind: "host-guard" }
+  | { kind: "crash" }
   | { kind: "vm"; hostId: string; targetId: string };
 
 const WALL_TARGETS_STORAGE_KEY = "kuku-remote-wall-targets";
@@ -133,6 +135,7 @@ function parseQueryWindowView(): QueryWindowView {
   const params = new URLSearchParams(window.location.search);
   const view = params.get("view");
   if (view === "host-guard") return { kind: "host-guard" };
+  if (view === "crash") return { kind: "crash" };
   if (view === "settings") return { kind: "settings" };
   if (view === "vm") {
     const hostId = params.get("hostId") ?? "";
@@ -146,7 +149,7 @@ function isMobileClient(): boolean {
   if (typeof window === "undefined") return false;
   return (
     window.matchMedia("(max-width: 760px)").matches ||
-    /android|iphone|ipad/i.test(navigator.userAgent)
+    /android|iphone|ipad|openharmony.*(phone|tablet)|harmonyos.*mobile/i.test(navigator.userAgent)
   );
 }
 
@@ -181,6 +184,8 @@ export default function App() {
   const [windowView] = useState<QueryWindowView>(() => parseQueryWindowView());
   const [theme, setTheme] = useState<"dark" | "light">(() => {
     if (typeof window !== "undefined") {
+      const qTheme = new URLSearchParams(window.location.search).get("theme");
+      if (qTheme === "light" || qTheme === "dark") return qTheme;
       const saved = window.localStorage.getItem("kuku-remote-theme");
       if (saved === "light" || saved === "dark") return saved;
       if (!isMobileClient()) return "light";
@@ -542,9 +547,33 @@ export default function App() {
   );
 
   const [mcpControlStates, setMcpControlStates] = useState<RemoteMcpControlState[]>([]);
+  const [pendingCrashReport, setPendingCrashReport] = useState<LocalCrashPendingReport | null>(
+    null
+  );
 
   useEffect(() => {
-    if (isMobileClient() || windowView.kind === "host-guard") return;
+    if (windowView.kind !== "main") return;
+    let unlisten: (() => void) | null = null;
+    void remoteApi
+      .getPendingCrashReport()
+      .then((rep) => {
+        if (rep) setPendingCrashReport(rep);
+      })
+      .catch(() => {});
+    void listen<LocalCrashPendingReport>("kuku-crash-detected", (ev) => {
+      if (ev.payload) {
+        setPendingCrashReport(ev.payload);
+      }
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [windowView.kind]);
+
+  useEffect(() => {
+    if (isMobileClient() || windowView.kind === "host-guard" || windowView.kind === "crash") return;
     let cancelled = false;
     const pollMcpStates = () => {
       void remoteApi
@@ -604,8 +633,11 @@ export default function App() {
     if (typeof window !== "undefined") {
       window.localStorage.setItem("kuku-remote-theme", theme);
     }
+    if (windowView.kind === "main") {
+      void remoteApi.syncUiPreferences(null, theme).catch(() => {});
+    }
     void remoteApi.setAndroidSystemBarTheme(theme === "light").catch(() => {});
-  }, [theme]);
+  }, [theme, windowView.kind]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -1233,6 +1265,10 @@ export default function App() {
           view.targets.find((tg) => tg.status === "running" || tg.status === "online") ??
           view.targets[0];
         setSelectedTargetId(chosen.id);
+        if (chosen.capabilities.node_kind === "harmony_os_mobile") {
+          setViewOnlyMode(true);
+          showToast(t("kuku.harmonyMobileAssistHint"));
+        }
         const isHeadlessOnly =
           chosen.capabilities.node_kind === "linux_server" || chosen.resolution[0] === 0;
         if (dest === "terminal" || (dest === "window" && isHeadlessOnly)) {
@@ -1382,7 +1418,7 @@ export default function App() {
 
   // Initial bootstrap: lean path for `?view=vm` & `?view=settings`, full sync for main window.
   useEffect(() => {
-    if (windowView.kind === "host-guard") {
+    if (windowView.kind === "host-guard" || windowView.kind === "crash") {
       return;
     }
     void refreshHosts();
@@ -4947,6 +4983,12 @@ export default function App() {
           .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
           .catch((e) => showToast(String(e)));
       }}
+      onOpenHarmonyPureMode={() => {
+        void remoteApi
+          .openAndroidPermissionWizard("harmony_pure_mode")
+          .then(() => remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {}))
+          .catch((e) => showToast(String(e)));
+      }}
       onRequestWindowsFirewall={() => {
         void remoteApi
           .requestDesktopPermission("firewall")
@@ -5915,6 +5957,10 @@ export default function App() {
         {sharedModals}
       </div>
     );
+  }
+
+  if (windowView.kind === "crash") {
+    return <CrashReportDialog standalone t={t} />;
   }
 
   if (windowView.kind === "host-guard") {
@@ -6992,6 +7038,13 @@ export default function App() {
       </div>
 
       {sharedModals}
+      {pendingCrashReport && (
+        <CrashReportDialog
+          t={t}
+          report={pendingCrashReport}
+          onResolved={() => setPendingCrashReport(null)}
+        />
+      )}
     </div>
   );
 }

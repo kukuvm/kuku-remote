@@ -4,6 +4,7 @@ members = [
     "crate",
     "agent-cli",
     "src-tauri",
+    "src-ohos",
 ]
 
 [workspace.package]

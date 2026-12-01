@@ -379,25 +379,37 @@ fn collect_windows_ipv4_adapters() -> Vec<WinIpv4AdapterEntry> {
 
     let mut out = Vec::new();
     let mut buf_len: u32 = 16 * 1024;
-    let mut raw: Vec<u8> = vec![0u8; buf_len as usize];
+    // Allocate 8-byte aligned `u64` backing storage and use `read_unaligned` so `IP_ADAPTER_INFO`
+    // and embedded `IP_ADDR_STRING` nodes NEVER create misaligned references under Rust 2024 / LTO!
+    let mut aligned: Vec<u64> = vec![0u64; (buf_len as usize).div_ceil(8)];
     unsafe {
         let mut rc = GetAdaptersInfo(
-            Some(raw.as_mut_ptr().cast::<IP_ADAPTER_INFO>()),
+            Some(aligned.as_mut_ptr().cast::<IP_ADAPTER_INFO>()),
             &mut buf_len,
         );
         if rc == ERROR_BUFFER_OVERFLOW.0 && buf_len > 0 && buf_len <= 2 * 1024 * 1024 {
-            raw.resize(buf_len as usize, 0);
+            aligned.resize((buf_len as usize).div_ceil(8), 0);
             rc = GetAdaptersInfo(
-                Some(raw.as_mut_ptr().cast::<IP_ADAPTER_INFO>()),
+                Some(aligned.as_mut_ptr().cast::<IP_ADAPTER_INFO>()),
                 &mut buf_len,
             );
         }
         if rc != 0 {
             return out;
         }
-        let mut cur = raw.as_ptr().cast::<IP_ADAPTER_INFO>();
-        while !cur.is_null() {
-            let ad = &*cur;
+        let base_addr = aligned.as_ptr() as usize;
+        let end_addr = base_addr.saturating_add(aligned.len() * std::mem::size_of::<u64>());
+        let mut cur: *const IP_ADAPTER_INFO = aligned.as_ptr().cast::<IP_ADAPTER_INFO>();
+        let mut adapter_guard = 0usize;
+        while !cur.is_null() && adapter_guard < 128 {
+            let cur_addr = cur as usize;
+            if cur_addr < base_addr
+                || cur_addr.saturating_add(std::mem::size_of::<IP_ADAPTER_INFO>()) > end_addr
+            {
+                break;
+            }
+            adapter_guard += 1;
+            let ad = std::ptr::read_unaligned(cur);
             let desc = c_char_array_to_string(&ad.Description).to_ascii_lowercase();
             let gw_str = c_char_array_to_string(&ad.GatewayList.IpAddress.String);
             let has_gateway = !gw_str.is_empty() && gw_str != "0.0.0.0";
@@ -435,9 +447,13 @@ fn collect_windows_ipv4_adapters() -> Vec<WinIpv4AdapterEntry> {
                 .iter()
                 .any(|k| desc.contains(k));
 
-            let mut ip_node: *const IP_ADDR_STRING = &ad.IpAddressList;
-            while !ip_node.is_null() {
-                let node = &*ip_node;
+            let mut ip_node_opt: Option<IP_ADDR_STRING> = Some(ad.IpAddressList);
+            let mut ip_guard = 0usize;
+            while let Some(node) = ip_node_opt {
+                if ip_guard >= 64 {
+                    break;
+                }
+                ip_guard += 1;
                 let ip_s = c_char_array_to_string(&node.IpAddress.String);
                 let mask_s = c_char_array_to_string(&node.IpMask.String);
                 if let Ok(ip) = ip_s.parse::<std::net::Ipv4Addr>() {
@@ -459,7 +475,16 @@ fn collect_windows_ipv4_adapters() -> Vec<WinIpv4AdapterEntry> {
                         });
                     }
                 }
-                ip_node = node.Next.cast_const();
+                let next_ptr = node.Next.cast_const();
+                let next_addr = next_ptr as usize;
+                if !next_ptr.is_null()
+                    && next_addr >= base_addr
+                    && next_addr.saturating_add(std::mem::size_of::<IP_ADDR_STRING>()) <= end_addr
+                {
+                    ip_node_opt = Some(std::ptr::read_unaligned(next_ptr));
+                } else {
+                    ip_node_opt = None;
+                }
             }
             cur = ad.Next.cast_const();
         }

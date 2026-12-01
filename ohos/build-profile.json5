@@ -1,0 +1,45 @@
+{
+  "app": {
+    "signingConfigs": [
+      {
+        "name": "release",
+        "type": "HarmonyOS",
+        "material": {
+          "storeFile": "${KUKU_OHOS_KEYSTORE_FILE}",
+          "storePassword": "${KUKU_OHOS_STORE_PWD}",
+          "keyAlias": "kukuohos",
+          "keyPassword": "${KUKU_OHOS_KEY_PWD}",
+          "profile": "${KUKU_OHOS_PROFILE_FILE}",
+          "signAlg": "SHA256withECDSA",
+          "certpath": "${KUKU_OHOS_CERT_FILE}"
+        }
+      }
+    ],
+    "products": [
+      {
+        "name": "default",
+        "signingConfig": "release",
+        "compatibleSdkVersion": "5.0.0(12)",
+        "runtimeOS": "HarmonyOS",
+        "buildOption": {
+          "strictMode": {
+            "caseSensitiveCheck": true,
+            "useNormalizedOHMUrl": true
+          }
+        }
+      }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": ["default"]
+        }
+      ]
+    }
+  ]
+}

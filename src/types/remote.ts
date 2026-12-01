@@ -41,7 +41,9 @@ export type RemoteNodeKind =
   | "windows_desktop"
   | "mac_os_desktop"
   | "linux_desktop"
-  | "linux_server";
+  | "linux_server"
+  | "harmony_os_mobile"
+  | "harmony_os_desktop";
 
 export interface EntitlementPolicy {
   plan_id: string;
@@ -533,6 +535,8 @@ export interface AgentHostStatusView {
   self_hosted_security_enforced?: boolean;
   pending_approval?: PendingControlApprovalView | null;
   restricted_settings_likely?: boolean;
+  harmony_os_compat?: boolean;
+  harmony_os_version?: string | null;
   screen_capture_granted?: boolean;
   input_control_granted?: boolean;
   bound_account_user_id: string | null;
@@ -719,4 +723,36 @@ export interface WindowsPreloginStatus {
   service_installed: boolean;
   service_running: boolean;
   sas_enabled: boolean;
+}
+
+export interface CrashEnvironmentMetadata {
+  os_platform: string;
+  os_version: string;
+  cpu_arch: string;
+  cpu_brand?: string | null;
+  memory_gb?: number | null;
+  gpu_or_renderer?: string | null;
+  locale?: string | null;
+}
+
+export interface LocalCrashPendingReport {
+  report_id: string;
+  product: string;
+  app_version: string;
+  crash_kind: string;
+  signal_or_code?: string | null;
+  error_summary: string;
+  location?: string | null;
+  backtrace_scrubbed?: string | null;
+  uptime_secs: number;
+  occurred_at_ms: number;
+  breadcrumbs_scrubbed: string[];
+  env_preview: CrashEnvironmentMetadata;
+  pending_file_path?: string | null;
+}
+
+export interface AnonymousCrashReportResponse {
+  accepted: boolean;
+  crash_id: string;
+  fingerprint: string;
 }

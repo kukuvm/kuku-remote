@@ -34,6 +34,8 @@ export class RemoteAudioStreamPlayer {
   private ctx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
   private nextPlayTime = 0;
+  private inFlightNodes = 0;
+  private lastResumeAttemptAt = 0;
   private enabled = true;
   private disposed = false;
   private unlockHandler: (() => void) | null = null;
@@ -65,7 +67,7 @@ export class RemoteAudioStreamPlayer {
     }
   }
 
-  private ensureContext(sampleRate: number): AudioContext | null {
+  private ensureContext(): AudioContext | null {
     if (this.disposed || typeof window === "undefined") return null;
     if (!this.ctx) {
       const AudioCtor =
@@ -73,9 +75,10 @@ export class RemoteAudioStreamPlayer {
         (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtor) return null;
       try {
+        // Use the OS native output sample rate (e.g. 48kHz/44.1kHz on Windows WASAPI) while
+        // creating 24kHz `AudioBuffer`s so WebAudio resamples cleanly without WASAPI APO crashes.
         this.ctx = new AudioCtor({
           latencyHint: "interactive",
-          sampleRate: sampleRate >= 8000 && sampleRate <= 48000 ? sampleRate : 24000,
         });
       } catch {
         try {
@@ -89,7 +92,11 @@ export class RemoteAudioStreamPlayer {
       this.gainNode.connect(this.ctx.destination);
     }
     if (this.ctx.state === "suspended" && this.enabled) {
-      void this.ctx.resume().catch(() => {});
+      const nowMs = performance.now();
+      if (nowMs - this.lastResumeAttemptAt >= 500) {
+        this.lastResumeAttemptAt = nowMs;
+        void this.ctx.resume().catch(() => {});
+      }
     }
     return this.ctx;
   }
@@ -102,14 +109,15 @@ export class RemoteAudioStreamPlayer {
     if (dv.getUint8(0) !== OP_AUDIO_FRAME) return;
     const codec = dv.getUint8(1);
     const channels = Math.max(1, Math.min(2, dv.getUint8(2)));
-    const sampleRate = dv.getUint32(4, true) || 24000;
+    const sampleRate = Math.max(8000, Math.min(48000, dv.getUint32(4, true) || 24000));
     const samplesPerCh = dv.getUint16(12, true);
     const payloadLen = dv.getUint16(14, true);
     if (samplesPerCh === 0 || samplesPerCh > 4096) return;
     if (buf.byteLength < AUDIO_HEADER_LEN + payloadLen) return;
 
-    const ctx = this.ensureContext(sampleRate);
-    if (!ctx || !this.gainNode) return;
+    const ctx = this.ensureContext();
+    // Never schedule or accumulate AudioBufferSourceNodes while WebAudio is suspended or saturated!
+    if (!ctx || !this.gainNode || ctx.state !== "running" || this.inFlightNodes >= 10) return;
 
     const audioBuf = ctx.createBuffer(channels, samplesPerCh, sampleRate);
     const left = audioBuf.getChannelData(0);
@@ -179,8 +187,26 @@ export class RemoteAudioStreamPlayer {
     const src = ctx.createBufferSource();
     src.buffer = audioBuf;
     src.connect(this.gainNode);
-    src.start(this.nextPlayTime);
-    this.nextPlayTime += audioBuf.duration;
+    this.inFlightNodes += 1;
+    src.onended = () => {
+      this.inFlightNodes = Math.max(0, this.inFlightNodes - 1);
+      try {
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+    };
+    try {
+      src.start(this.nextPlayTime);
+      this.nextPlayTime += audioBuf.duration;
+    } catch {
+      this.inFlightNodes = Math.max(0, this.inFlightNodes - 1);
+      try {
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   public dispose() {

@@ -1464,7 +1464,7 @@ impl LocalAgentHostBackend {
             g.as_ref().map(|s| s.view.clone())
         });
         #[cfg(target_os = "android")]
-        let restricted_settings_likely = {
+        let (restricted_settings_likely, harmony_os_compat, harmony_os_version) = {
             use tauri::Manager;
             self.app_handle
                 .read()
@@ -1476,12 +1476,30 @@ impl LocalAgentHostBackend {
                         .0
                         .run_mobile_plugin::<serde_json::Value>("getAgentStatus", serde_json::json!({}))
                         .ok()?;
-                    st.get("restrictedSettingsLikely").and_then(|v| v.as_bool())
+                    let restricted = st
+                        .get("restrictedSettingsLikely")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let harmony = st
+                        .get("harmonyOsCompat")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let harmony_ver = st
+                        .get("harmonyOsVersion")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    Some((restricted, harmony, harmony_ver))
                 })
-                .unwrap_or(false)
+                .unwrap_or((false, false, None))
         };
         #[cfg(not(target_os = "android"))]
-        let restricted_settings_likely = false;
+        let (restricted_settings_likely, harmony_os_compat, harmony_os_version): (
+            bool,
+            bool,
+            Option<String>,
+        ) = (false, false, None);
 
         AgentHostStatusView {
             supported: cfg!(any(
@@ -1518,6 +1536,8 @@ impl LocalAgentHostBackend {
             self_hosted_security_enforced: self.self_hosted_enforced.load(Ordering::SeqCst),
             pending_approval,
             restricted_settings_likely,
+            harmony_os_compat,
+            harmony_os_version,
             screen_capture_granted,
             input_control_granted,
             bound_account_user_id: self.bound_account_user_id(),

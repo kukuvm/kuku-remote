@@ -17,6 +17,63 @@ import android.provider.Settings
  */
 object OemKeepAliveHelper {
 
+    /**
+     * Detects Huawei / Honor HarmonyOS 2.x–4.x (AOSP-compatible dual-framework runtime, `docs/12` §1.2).
+     */
+    fun isHarmonyOsCompat(): Boolean {
+        val byBuildEx = runCatching {
+            val clazz = Class.forName("com.huawei.system.BuildEx")
+            val method = clazz.getMethod("getOsBrand")
+            val brand = method.invoke(clazz) as? String
+            brand != null && brand.equals("harmony", ignoreCase = true)
+        }.getOrDefault(false)
+        if (byBuildEx) return true
+        return !getHarmonyOsVersion().isNullOrBlank()
+    }
+
+    /**
+     * Reads the HarmonyOS platform version string (e.g. `"4.2.0"` / `"4.3.0"`) when present.
+     */
+    fun getHarmonyOsVersion(): String? {
+        return runCatching {
+            val sp = Class.forName("android.os.SystemProperties")
+            val get = sp.getMethod("get", String::class.java, String::class.java)
+            val v = (get.invoke(null, "hw_sc.build.platform.version", "") as? String)?.trim()
+            if (!v.isNullOrEmpty()) v else null
+        }.getOrNull()
+    }
+
+    /**
+     * Opens HarmonyOS 3.x/4.x "Pure Mode" (`纯净模式 -> 关闭增强防护`) settings so sideloaded
+     * `agent`/`full` APKs and Accessibility guardianship are not blocked (`docs/12` §4 H0).
+     */
+    fun openHarmonyPureModeSettings(context: Context): Boolean {
+        val candidates = listOf(
+            ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.puremode.PureModeActivity"),
+            ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.puremode.PureModeSettingsActivity"),
+            ComponentName("com.android.settings", "com.android.settings.Settings\$HwSystemDashboardActivity")
+        )
+        for (comp in candidates) {
+            val intent = Intent().apply {
+                component = comp
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (runCatching { context.startActivity(intent) }.isSuccess) {
+                return true
+            }
+        }
+        val sec = Intent(Settings.ACTION_SECURITY_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (runCatching { context.startActivity(sec) }.isSuccess) {
+            return true
+        }
+        val plain = Intent(Settings.ACTION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching { context.startActivity(plain) }.isSuccess
+    }
+
     fun isAccessibilityEnabledInSettings(context: Context): Boolean {
         if (KukuAccessibilityService.isConnected() || KukuAccessibilityService.instance != null) {
             return true
@@ -106,7 +163,8 @@ object OemKeepAliveHelper {
             )
             manufacturer.contains("huawei") || manufacturer.contains("honor") -> listOf(
                 ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
-                ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity")
+                ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity"),
+                ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity")
             )
             manufacturer.contains("oppo") || manufacturer.contains("realme") || manufacturer.contains("oneplus") -> listOf(
                 ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),

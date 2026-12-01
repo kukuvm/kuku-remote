@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
@@ -12,6 +12,7 @@ import type {
   MeshNodeSummary,
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
+  PublicChangelogEntry,
   RemoteMcpGatewayStatus,
   SelfHostedRelayNode,
   WindowsPreloginStatus,
@@ -88,6 +89,7 @@ interface SettingsCenterViewProps {
   onRequestCapturePerm: () => void;
   onOpenA11yWizard: () => void;
   onOpenRestrictedSettings: () => void;
+  onOpenHarmonyPureMode?: () => void;
   onRequestWindowsFirewall?: () => void;
   onRequestWindowsAdmin?: () => void;
   onSaveAgentPin: (pin: string | null) => void;
@@ -181,6 +183,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRequestCapturePerm,
     onOpenA11yWizard,
     onOpenRestrictedSettings,
+    onOpenHarmonyPureMode,
     onRequestWindowsFirewall,
     onRequestWindowsAdmin,
     onSaveAgentPin,
@@ -343,25 +346,60 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     void navigator.clipboard?.writeText(code).catch(() => {});
   };
 
-  const changelogPreview = [
-    {
-      version: "0.1.8",
-      date: "2026-11-29",
-      title: t("app.cl018Title"),
-      items: [
-        t("app.cl018Item1"),
-        t("app.cl018Item2"),
-        t("app.cl018Item3"),
-        t("app.cl018Item4"),
-      ],
-    },
-    {
-      version: "0.1.7",
-      date: "2026-11-22",
-      title: t("app.cl017Title"),
-      items: [t("app.cl017Item1"), t("app.cl017Item2")],
-    },
-  ];
+  const [remoteChangelogs, setRemoteChangelogs] = useState<PublicChangelogEntry[] | null>(null);
+  const isZhLocale = language.toLowerCase().startsWith("zh");
+
+  useEffect(() => {
+    let cancelled = false;
+    remoteApi
+      .fetchAppChangelogs()
+      .then((list) => {
+        if (!cancelled && Array.isArray(list) && list.length > 0) {
+          setRemoteChangelogs(list);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [activeMenu === "about"]);
+
+  const changelogPreview = useMemo(() => {
+    if (remoteChangelogs && remoteChangelogs.length > 0) {
+      return remoteChangelogs.map((cl) => ({
+        version: cl.version,
+        date: cl.date,
+        title: isZhLocale ? cl.title_zh || cl.title_en : cl.title_en || cl.title_zh,
+        items:
+          isZhLocale
+            ? cl.items_zh && cl.items_zh.length > 0
+              ? cl.items_zh
+              : cl.items_en
+            : cl.items_en && cl.items_en.length > 0
+              ? cl.items_en
+              : cl.items_zh,
+      }));
+    }
+    return [
+      {
+        version: flavorInfo?.app_version ?? "0.1.8.0021",
+        date: "2026-12-01",
+        title: t("app.cl018Title"),
+        items: [
+          t("app.cl018Item1"),
+          t("app.cl018Item2"),
+          t("app.cl018Item3"),
+          t("app.cl018Item4"),
+        ],
+      },
+      {
+        version: "0.1.7",
+        date: "2026-11-22",
+        title: t("app.cl017Title"),
+        items: [t("app.cl017Item1"), t("app.cl017Item2")],
+      },
+    ];
+  }, [remoteChangelogs, isZhLocale, flavorInfo?.app_version, t]);
 
   return (
     <div
@@ -1370,6 +1408,42 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           <button type="button" className="kr-btn" onClick={onOpenRestrictedSettings}>
                             {t("kuku.restrictedSettingsBtn")}
                           </button>
+                        </div>
+                      )}
+
+                      {!isDesktopPerms && Boolean(agentHostStatus.harmony_os_compat) && (
+                        <div
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: 9,
+                            background: "rgba(14, 165, 233, 0.10)",
+                            border: "1px solid rgba(14, 165, 233, 0.35)",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 6,
+                          }}
+                        >
+                          <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                            {t("kuku.harmonyCompatGuideHint", {
+                              ver: agentHostStatus.harmony_os_version ?? "4.x",
+                            })}
+                          </div>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            {onOpenHarmonyPureMode && (
+                              <button type="button" className="kr-btn" onClick={onOpenHarmonyPureMode}>
+                                {t("kuku.harmonyPureModeBtn")}
+                              </button>
+                            )}
+                            {onOpenMobileAutostartWizard && (
+                              <button
+                                type="button"
+                                className="kr-btn"
+                                onClick={onOpenMobileAutostartWizard}
+                              >
+                                {t("kuku.harmonyStartupGuardBtn")}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
 

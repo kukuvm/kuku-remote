@@ -166,6 +166,8 @@ fn node_kind_from_os(os: &str) -> RemoteNodeKind {
         "linux_server" => RemoteNodeKind::LinuxServer,
         "linux" => RemoteNodeKind::LinuxDesktop,
         "windows" => RemoteNodeKind::WindowsDesktop,
+        "harmonyos_desktop" | "ohos_2in1" => RemoteNodeKind::HarmonyOsDesktop,
+        "harmonyos" | "ohos" | "harmonyos_mobile" => RemoteNodeKind::HarmonyOsMobile,
         _ => RemoteNodeKind::MacOsDesktop,
     }
 }

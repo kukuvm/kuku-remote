@@ -422,7 +422,7 @@ impl PtySessionManager {
     /// Discovers and re-bridges any surviving `kuku-mux` background sessions on `kuku-mux.sock`
     /// (for example after an in-place app/daemon upgrade or restart).
     fn adopt_orphan_mux_sessions(&self) {
-        #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+        #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
         {
             let orphans = platform_pty::discover_live_mux_sessions(&self.mux_dir);
             if orphans.is_empty() {
@@ -1075,13 +1075,13 @@ pub async fn exec_login_shell_command(
     timeout_ms: Option<u64>,
     max_output_bytes: Option<u32>,
 ) -> Result<ExecCommandOutcome, String> {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
     {
         let _ = (command, shell_hint, cwd, extra_env, timeout_ms, max_output_bytes);
         return Err("PLATFORM_CAP_UNSUPPORTED: host shell execution unavailable on mobile OS".into());
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
     {
         use tokio::io::AsyncReadExt;
 
@@ -1257,7 +1257,11 @@ fn detect_hostname() -> String {
 }
 
 fn detect_os_pretty_name() -> String {
-    #[cfg(target_os = "linux")]
+    #[cfg(target_env = "ohos")]
+    {
+        return "HarmonyOS".to_owned();
+    }
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     {
         if let Ok(raw) = std::fs::read_to_string("/etc/os-release") {
             for line in raw.lines() {
@@ -1374,7 +1378,7 @@ fn sample_os_mem_and_load(cpu_cores: u32) -> (u64, f32, u64, u64) {
 }
 
 fn sample_root_disk_space() -> (u64, u64) {
-    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
     {
         unsafe {
             let mut st: libc::statvfs = std::mem::zeroed();
@@ -1397,7 +1401,7 @@ fn sample_root_disk_space() -> (u64, u64) {
 // Platform-Specific Native PTY Implementation (Unix `openpty` vs Win32 `ConPTY`)
 // ============================================================================
 
-#[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+#[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
 mod platform_pty {
     use super::*;
     use std::ffi::CString;
@@ -3242,7 +3246,7 @@ mod platform_pty {
     }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
 mod platform_pty {
     use super::*;
 
@@ -3292,7 +3296,7 @@ mod platform_pty {
 use platform_pty::{
     probe_foreground_cmd, probe_process_cwd, spawn_native_pty, spawn_pty_reader_loop,
 };
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
 use platform_pty::build_stateless_login_command;
 
 /// Probes the host's terminal multiplexer backend (`kuku-mux` / `conpty` / `native-pty`), version, and shells.
@@ -3301,7 +3305,7 @@ pub fn probe_terminal_mux_info(mux_dir_opt: Option<&Path>) -> KukuMuxProbeInfo {
         .map(Path::to_path_buf)
         .unwrap_or_else(|| resolve_default_mux_dir(None));
     let socket_path = mux_dir.join("kuku-mux.sock");
-    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
     {
         let (available_shells, default_shell) = platform_pty::list_available_shells();
         if let Some((bin, ver, _)) = platform_pty::probe_kuku_mux_binary() {
@@ -3340,7 +3344,7 @@ pub fn probe_terminal_mux_info(mux_dir_opt: Option<&Path>) -> KukuMuxProbeInfo {
             supports_local_co_view: true,
         };
     }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
     {
         KukuMuxProbeInfo {
             mux_backend: "unsupported".to_owned(),
@@ -3368,7 +3372,7 @@ pub fn open_local_terminal_co_view_in_dir(mux_dir: &Path, term_id: &str) -> Resu
 
 /// Lists active local `kuku-mux` sessions directly from `mux_dir` for `kuku-remote-agent lterm list`.
 pub fn cli_local_mux_list(mux_dir: &Path) -> Result<Vec<RemoteTerminalSummary>, String> {
-    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
     {
         let items = platform_pty::discover_live_mux_sessions(mux_dir);
         return Ok(items
@@ -3392,7 +3396,7 @@ pub fn cli_local_mux_list(mux_dir: &Path) -> Result<Vec<RemoteTerminalSummary>, 
             })
             .collect());
     }
-    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos")))))]
     {
         let _ = mux_dir;
         Ok(Vec::new())
@@ -3403,7 +3407,7 @@ pub fn cli_local_mux_has(mux_dir: &Path, term_id: &str) -> bool {
     if !is_safe_mux_session_id(term_id) {
         return false;
     }
-    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
     {
         let sock = mux_dir.join("kuku-mux.sock");
         if !sock.exists() {
@@ -3428,7 +3432,7 @@ pub fn cli_local_mux_kill(mux_dir: &Path, term_id: &str) -> Result<(), String> {
     if !is_safe_mux_session_id(term_id) {
         return Err("invalid session id".to_owned());
     }
-    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
     {
         let (bin, _, _) = platform_pty::probe_kuku_mux_binary()
             .ok_or_else(|| "kuku-mux session binary not found".to_owned())?;
@@ -3446,7 +3450,7 @@ pub fn cli_local_mux_kill(mux_dir: &Path, term_id: &str) -> Result<(), String> {
         }
         return Ok(());
     }
-    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos")))))]
     {
         let _ = mux_dir;
         Err("local mux kill requires Unix kuku-mux".to_owned())
@@ -3457,7 +3461,7 @@ pub fn cli_local_mux_rename(mux_dir: &Path, term_id: &str, title: &str) -> Resul
     if !is_safe_mux_session_id(term_id) {
         return Err("invalid session id".to_owned());
     }
-    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
     {
         let (bin, _, _) = platform_pty::probe_kuku_mux_binary()
             .ok_or_else(|| "kuku-mux session binary not found".to_owned())?;
@@ -3474,7 +3478,7 @@ pub fn cli_local_mux_rename(mux_dir: &Path, term_id: &str, title: &str) -> Resul
         }
         return Ok(());
     }
-    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos")))))]
     {
         let _ = (mux_dir, title);
         Err("local mux rename requires Unix kuku-mux".to_owned())
@@ -3493,7 +3497,7 @@ pub fn cli_local_mux_new_or_attach(
                 .to_owned(),
         );
     }
-    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios"))))]
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
     {
         let (bin, _, bundled_terminfo) = platform_pty::probe_kuku_mux_binary()
             .ok_or_else(|| "kuku-mux session binary not found".to_owned())?;
@@ -3556,7 +3560,7 @@ pub fn cli_local_mux_new_or_attach(
         }
         return Ok(term_id);
     }
-    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios")))))]
+    #[cfg(not(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos")))))]
     {
         let _ = (mux_dir, term_id_opt, title_opt, detached);
         Err("local mux attach requires Unix kuku-mux".to_owned())
@@ -3686,7 +3690,7 @@ fn finalize_exited_session(
     }
 }
 
-#[cfg(all(test, unix, not(any(target_os = "android", target_os = "ios"))))]
+#[cfg(all(test, unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
 mod tests {
     use super::*;
 

@@ -1920,6 +1920,13 @@ pub async fn subscribe_remote_stream(
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
     let client = get_client(&state, &host_id)?;
+    kuku_proto::record_crash_breadcrumb(&format!(
+        "subscribe_stream(platform={}, fps={}, h264={}, hevc={})",
+        client.host_platform,
+        max_fps.unwrap_or(90),
+        prefer_h264.unwrap_or(false),
+        prefer_hevc.unwrap_or(false),
+    ));
     let codecs = if prefer_hevc.unwrap_or(false) {
         vec![
             kuku_proto::VideoFrameCodec::HevcAnnexB,
@@ -3392,6 +3399,8 @@ pub(crate) fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostSt
             self_hosted_security_enforced: false,
             pending_approval: None,
             restricted_settings_likely: false,
+            harmony_os_compat: false,
+            harmony_os_version: None,
             screen_capture_granted: false,
             input_control_granted: false,
             last_disconnect_reason: None,
@@ -3698,6 +3707,8 @@ pub(crate) fn stop_all_agent_sessions_inner(
             self_hosted_security_enforced: false,
             pending_approval: None,
             restricted_settings_likely: false,
+            harmony_os_compat: false,
+            harmony_os_version: None,
             screen_capture_granted: false,
             input_control_granted: false,
             last_disconnect_reason: None,
@@ -5082,4 +5093,143 @@ pub async fn set_agent_terminal_and_mcp_options(
         sync_cloud_mesh_registration_inner(&state);
         Ok(state.agent_backend.status_view())
     }
+}
+
+fn relaunch_clean_main_executable() {
+    #[cfg(not(mobile))]
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new(exe)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+}
+
+#[tauri::command]
+pub fn get_pending_crash_report(
+    state: State<'_, RemoteAppState>,
+) -> Option<kuku_proto::LocalCrashPendingReport> {
+    let explicit = crate::explicit_crash_dialog_file();
+    kuku_proto::load_pending_crash_report(explicit.as_deref(), &state.data_dir)
+}
+
+#[tauri::command]
+pub async fn submit_anonymous_crash_report(
+    report_id: String,
+    consented_fields: Vec<String>,
+    user_note: Option<String>,
+    relaunch_after: Option<bool>,
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::AnonymousCrashReportResponse, String> {
+    let explicit = crate::explicit_crash_dialog_file();
+    let pending = kuku_proto::load_pending_crash_report(explicit.as_deref(), &state.data_dir)
+        .filter(|r| r.report_id == report_id || explicit.is_some())
+        .ok_or_else(|| "ERR_CRASH_REPORT_NOT_FOUND".to_owned())?;
+
+    let req = kuku_proto::AnonymousCrashReportRequest {
+        product: pending.product.clone(),
+        app_version: pending.app_version.clone(),
+        crash_kind: pending.crash_kind.clone(),
+        signal_or_code: pending.signal_or_code.clone(),
+        error_summary: pending.error_summary.clone(),
+        location: pending.location.clone(),
+        backtrace: pending.backtrace_scrubbed.clone(),
+        uptime_secs: pending.uptime_secs,
+        occurred_at_ms: pending.occurred_at_ms,
+        consented_fields,
+        environment: Some(pending.env_preview.clone()),
+        breadcrumbs: pending.breadcrumbs_scrubbed.clone(),
+        user_note,
+    };
+
+    let res = CloudClient::new(kuku_proto::DEFAULT_CRASH_REPORT_API_ORIGIN)
+        .submit_anonymous_crash_report(req)
+        .await?;
+
+    let p_override = pending
+        .pending_file_path
+        .as_deref()
+        .map(std::path::PathBuf::from)
+        .or(explicit.clone());
+    kuku_proto::remove_pending_crash_report(
+        &pending.report_id,
+        &state.data_dir,
+        p_override.as_deref(),
+    );
+
+    if relaunch_after.unwrap_or(false) {
+        relaunch_clean_main_executable();
+    }
+    if crate::is_crash_dialog_mode() {
+        crate::desktop_tray::mark_quitting();
+        app.exit(0);
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn dismiss_pending_crash_report(
+    report_id: String,
+    relaunch_after: Option<bool>,
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    let explicit = crate::explicit_crash_dialog_file();
+    let pending_path = kuku_proto::load_pending_crash_report(explicit.as_deref(), &state.data_dir)
+        .and_then(|r| r.pending_file_path.map(std::path::PathBuf::from))
+        .or(explicit);
+    kuku_proto::remove_pending_crash_report(&report_id, &state.data_dir, pending_path.as_deref());
+    if relaunch_after.unwrap_or(false) {
+        relaunch_clean_main_executable();
+    }
+    if crate::is_crash_dialog_mode() {
+        crate::desktop_tray::mark_quitting();
+        app.exit(0);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn record_frontend_fatal_error(
+    error_summary: String,
+    backtrace: Option<String>,
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+) -> Option<kuku_proto::LocalCrashPendingReport> {
+    let rep = kuku_proto::record_component_crash(
+        &state.data_dir,
+        "kuku-remote",
+        kuku_proto::KUKU_APP_DISPLAY_VERSION,
+        "webview_fatal",
+        Some("unhandled_frontend_error"),
+        &error_summary,
+        backtrace.as_deref(),
+    );
+    if let Some(ref r) = rep {
+        let _ = tauri::Emitter::emit(&app, "kuku-crash-detected", r);
+    }
+    rep
+}
+
+#[tauri::command]
+pub fn get_ui_preferences(state: State<'_, RemoteAppState>) -> crate::UiPreferencesView {
+    crate::load_ui_preferences(&state.data_dir)
+}
+
+#[tauri::command]
+pub fn sync_ui_preferences(
+    language: Option<String>,
+    theme: Option<String>,
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+) -> crate::UiPreferencesView {
+    let saved = crate::save_ui_preferences(
+        &state.data_dir,
+        language.as_deref(),
+        theme.as_deref(),
+    );
+    let _ = tauri::Emitter::emit(&app, "kuku-ui-preferences-updated", &saved);
+    saved
 }

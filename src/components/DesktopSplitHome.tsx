@@ -85,7 +85,7 @@ type SidebarItem =
       kind: "connected";
       host: ConnectedHostView;
       target: RemoteTargetSummary;
-      platformKind: "windows" | "macos" | "linux" | "android" | "vm";
+      platformKind: "windows" | "macos" | "linux" | "android" | "harmony" | "vm";
       title: string;
       online: boolean;
       controlledBySelf: boolean;
@@ -96,7 +96,7 @@ type SidebarItem =
       kind: "cloud";
       node: MeshNodeSummary;
       target: RemoteTargetSummary | null;
-      platformKind: "windows" | "macos" | "linux" | "android" | "vm";
+      platformKind: "windows" | "macos" | "linux" | "android" | "harmony" | "vm";
       title: string;
       online: boolean;
       hostDisabled: boolean;
@@ -106,9 +106,17 @@ function detectPlatformKind(
   osPlatform: string,
   nodeKind?: string | null,
   isVm = false
-): "windows" | "macos" | "linux" | "android" | "vm" {
+): "windows" | "macos" | "linux" | "android" | "harmony" | "vm" {
   if (isVm || nodeKind === "kuku_vm_instance") return "vm";
   const p = osPlatform.toLowerCase();
+  if (
+    nodeKind === "harmony_os_mobile" ||
+    nodeKind === "harmony_os_desktop" ||
+    p.includes("harmony") ||
+    p.includes("ohos")
+  ) {
+    return "harmony";
+  }
   if (nodeKind === "windows_desktop" || p.includes("win")) return "windows";
   if (nodeKind === "mac_os_desktop" || p.includes("mac") || p.includes("darwin")) return "macos";
   if (nodeKind === "linux_desktop" || nodeKind === "linux_server" || p.includes("linux"))
@@ -129,7 +137,7 @@ function PlatformBadgeIcon({
   kind,
   size = 32,
 }: {
-  kind: "windows" | "macos" | "linux" | "android" | "vm";
+  kind: "windows" | "macos" | "linux" | "android" | "harmony" | "vm";
   size?: number;
 }) {
   const iconSz = Math.round(size * 0.56);
@@ -141,6 +149,8 @@ function PlatformBadgeIcon({
       ? "rgba(99, 102, 241, 0.12)"
       : kind === "macos"
       ? "rgba(168, 85, 247, 0.11)"
+      : kind === "harmony"
+      ? "rgba(14, 165, 233, 0.13)"
       : kind === "android"
       ? "rgba(6, 182, 212, 0.12)"
       : "rgba(99, 102, 241, 0.1)";
@@ -149,6 +159,8 @@ function PlatformBadgeIcon({
       ? "var(--accent)"
       : kind === "macos"
       ? "#a855f7"
+      : kind === "harmony"
+      ? "#0284c7"
       : kind === "android"
       ? "#06b6d4"
       : "var(--accent)";
@@ -170,6 +182,19 @@ function PlatformBadgeIcon({
       {kind === "windows" ? (
         <svg width={iconSz} height={iconSz} viewBox="0 0 24 24" fill="currentColor">
           <path d="M3 4.5L10.8 3.4V11.2H3V4.5ZM12 3.2L21 2V11.2H12V3.2ZM3 12.6H10.8V20.4L3 19.3V12.6ZM12 12.6H21V22L12 20.7V12.6Z" />
+        </svg>
+      ) : kind === "harmony" ? (
+        <svg
+          width={iconSz}
+          height={iconSz}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+        >
+          <circle cx="12" cy="10" r="6" />
+          <line x1="6.5" y1="19.5" x2="17.5" y2="19.5" />
         </svg>
       ) : kind === "android" ? (
         <svg

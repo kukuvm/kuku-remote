@@ -30,26 +30,33 @@ export function probeWebCodecsH264(): Promise<H264CodecSupport | null> {
     }
 
     let hevcCodec: string | null = null;
-    const hevcCandidates = [
-      "hvc1.1.6.L120.B0",
-      "hev1.1.6.L120.B0",
-      "hvc1.1.6.L93.B0",
-      "hev1.1.6.L93.B0",
-    ];
-    // Only advertise HEVC when hardware acceleration (`prefer-hardware`) explicitly succeeds
-    for (const candidate of hevcCandidates) {
-      try {
-        const res = await VideoDecoder.isConfigSupported({
-          codec: candidate,
-          hardwareAcceleration: "prefer-hardware",
-          optimizeForLatency: true,
-        });
-        if (res?.supported) {
-          hevcCodec = candidate;
-          break;
+    const isWindowsHost =
+      typeof navigator !== "undefined" && /\bWindows\b/i.test(navigator.userAgent);
+    // Skip HEVC advertisement on Windows WebView2: Windows 10/11 often lacks OEM HEVC Video
+    // Extensions or triggers D3D11VideoDecoder TDR/GPU crashes on VideoToolbox HEVC streams,
+    // whereas hardware H.264 High Profile (`DXVA2_ModeH264_E`) is universally built into Windows.
+    if (!isWindowsHost) {
+      const hevcCandidates = [
+        "hvc1.1.6.L120.B0",
+        "hev1.1.6.L120.B0",
+        "hvc1.1.6.L93.B0",
+        "hev1.1.6.L93.B0",
+      ];
+      // Only advertise HEVC when hardware acceleration (`prefer-hardware`) explicitly succeeds
+      for (const candidate of hevcCandidates) {
+        try {
+          const res = await VideoDecoder.isConfigSupported({
+            codec: candidate,
+            hardwareAcceleration: "prefer-hardware",
+            optimizeForLatency: true,
+          });
+          if (res?.supported) {
+            hevcCodec = candidate;
+            break;
+          }
+        } catch {
+          // Try next HEVC candidate
         }
-      } catch {
-        // Try next HEVC candidate
       }
     }
 
