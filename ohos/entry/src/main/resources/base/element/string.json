@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "app_name",
+      "value": "KuKu远程"
+    },
+    {
+      "name": "module_desc",
+      "value": "KuKu远程鸿蒙原生主控与算力协同终端"
+    },
+    {
+      "name": "entry_desc",
+      "value": "远程控制 KuKuVM、Windows/macOS/Linux 桌面、AI 终端与安卓设备"
+    },
+    {
+      "name": "form_label",
+      "value": "远端应用启动台"
+    },
+    {
+      "name": "form_desc",
+      "value": "一键全屏直连远端 KuKuVM 或安卓手机上的应用"
+    }
+  ]
+}

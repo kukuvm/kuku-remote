@@ -264,6 +264,10 @@ pub struct AgentHostStatusView {
     #[serde(default)]
     pub restricted_settings_likely: bool,
     #[serde(default)]
+    pub harmony_os_compat: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harmony_os_version: Option<String>,
+    #[serde(default)]
     pub screen_capture_granted: bool,
     #[serde(default)]
     pub input_control_granted: bool,
@@ -694,6 +698,57 @@ pub(crate) fn save_account(data_dir: &Path, acc: &AccountSessionView) {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UiPreferencesView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+}
+
+fn sanitize_pref_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn load_ui_preferences(data_dir: &Path) -> UiPreferencesView {
+    fs::read_to_string(data_dir.join("ui_preferences.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub(crate) fn save_ui_preferences(
+    data_dir: &Path,
+    language: Option<&str>,
+    theme: Option<&str>,
+) -> UiPreferencesView {
+    let mut prefs = load_ui_preferences(data_dir);
+    if let Some(lang) = language.and_then(sanitize_pref_token) {
+        prefs.language = Some(lang);
+    }
+    if let Some(th) = theme.and_then(sanitize_pref_token) {
+        prefs.theme = Some(th);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&prefs) {
+        let tmp = data_dir.join("ui_preferences.json.tmp");
+        if fs::write(&tmp, json).is_ok() {
+            let _ = fs::rename(&tmp, data_dir.join("ui_preferences.json"));
+        }
+    }
+    prefs
+}
+
 pub(crate) fn get_client(
     state: &RemoteAppState,
     host_id: &str,
@@ -1054,13 +1109,33 @@ pub(crate) fn spawn_vm_remote_window(
     }
 }
 
-fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool, bool, bool) {
+static EXPLICIT_CRASH_DIALOG_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static CRASH_DIALOG_ONLY_MODE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn explicit_crash_dialog_file() -> Option<PathBuf> {
+    EXPLICIT_CRASH_DIALOG_FILE.get().cloned()
+}
+
+pub(crate) fn is_crash_dialog_mode() -> bool {
+    CRASH_DIALOG_ONLY_MODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn parse_startup_cli() -> (
+    Vec<String>,
+    Option<RemoteAppLaunchUri>,
+    bool,
+    bool,
+    bool,
+    Option<PathBuf>,
+) {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pkgs = Vec::new();
     let mut launch = None;
     let mut autostart = false;
     let mut relaunch_elevated = false;
     let mut loginwindow_agent = false;
+    let mut crash_dialog_file = None;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
@@ -1074,6 +1149,9 @@ fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool, bool, 
         } else if a == "--relaunch-elevated" {
             relaunch_elevated = true;
             i += 1;
+        } else if a == "--crash-dialog" && i + 1 < args.len() {
+            crash_dialog_file = Some(PathBuf::from(&args[i + 1]));
+            i += 2;
         } else if a == "--launch-uri" && i + 1 < args.len() {
             launch = RemoteAppLaunchUri::parse(&args[i + 1]);
             i += 2;
@@ -1090,11 +1168,31 @@ fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool, bool, 
             i += 1;
         }
     }
-    (pkgs, launch, autostart, relaunch_elevated, loginwindow_agent)
+    (
+        pkgs,
+        launch,
+        autostart,
+        relaunch_elevated,
+        loginwindow_agent,
+        crash_dialog_file,
+    )
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(pos) = raw_args.iter().position(|a| a == "--crash-watchdog") {
+            if let (Some(pid_s), Some(dir_s)) = (raw_args.get(pos + 1), raw_args.get(pos + 2)) {
+                if let Ok(parent_pid) = pid_s.parse::<u32>() {
+                    kuku_proto::run_crash_watchdog_blocking(parent_pid, Path::new(dir_s));
+                }
+            }
+            return;
+        }
+    }
+
     #[cfg(target_os = "windows")]
     {
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -1120,8 +1218,21 @@ pub fn run() {
         return;
     }
 
-    let (cli_pkgs, cli_launch, cli_autostart, cli_relaunch_elevated, cli_loginwindow_agent) =
-        parse_startup_cli();
+    let (
+        cli_pkgs,
+        cli_launch,
+        cli_autostart,
+        cli_relaunch_elevated,
+        cli_loginwindow_agent,
+        cli_crash_dialog,
+    ) = parse_startup_cli();
+    let is_crash_dialog = cli_crash_dialog.is_some();
+    if let Some(ref f) = cli_crash_dialog {
+        let _ = EXPLICIT_CRASH_DIALOG_FILE.set(f.clone());
+        CRASH_DIALOG_ONLY_MODE.store(true, std::sync::atomic::Ordering::SeqCst);
+        desktop_tray::mark_quitting();
+    }
+
     #[cfg(target_os = "windows")]
     if cli_loginwindow_agent {
         win_service::run_headless_loginwindow_agent();
@@ -1134,14 +1245,21 @@ pub fn run() {
         std::thread::sleep(std::time::Duration::from_millis(650));
     }
     #[cfg(target_os = "windows")]
-    win_service::notify_prelogin_agent_yield_on_windows();
+    if !is_crash_dialog {
+        win_service::notify_prelogin_agent_yield_on_windows();
+    }
     #[cfg(not(mobile))]
     {
         let boot_data_dir = resolve_remote_data_dir();
         #[cfg(target_os = "windows")]
         {
             if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
-                let wv2_dir = boot_data_dir.join("webview2-elevated");
+                let folder_name = if is_crash_dialog {
+                    "webview2-crash-dialog"
+                } else {
+                    "webview2-elevated"
+                };
+                let wv2_dir = boot_data_dir.join(folder_name);
                 let _ = fs::create_dir_all(&wv2_dir);
                 // SAFETY: Executed single-threaded before Tauri/Tokio runtime threads spawn.
                 unsafe {
@@ -1166,12 +1284,23 @@ pub fn run() {
                 std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged_args);
             }
         }
-        let allow_multi = cli_launch.as_ref().is_some_and(|l| l.standalone);
-        if !desktop_host::try_acquire_single_instance_or_signal_existing(
-            &boot_data_dir,
-            allow_multi,
-        ) {
-            return;
+        if !is_crash_dialog {
+            let allow_multi = cli_launch.as_ref().is_some_and(|l| l.standalone);
+            if !desktop_host::try_acquire_single_instance_or_signal_existing(
+                &boot_data_dir,
+                allow_multi,
+            ) {
+                return;
+            }
+            if !cli_loginwindow_agent {
+                let crash_dir = kuku_proto::init_in_process_crash_hooks(
+                    "kuku-remote",
+                    kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                    &boot_data_dir,
+                );
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                kuku_proto::spawn_detached_crash_watchdog(&crash_dir);
+            }
         }
     }
     let builder = tauri::Builder::default();
@@ -1232,7 +1361,9 @@ pub fn run() {
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
-                    if window.label().starts_with("remote-vm-") {
+                    if window.label() == "crash-dialog" {
+                        window.app_handle().exit(0);
+                    } else if window.label().starts_with("remote-vm-") {
                         on_remote_vm_window_user_closed(window.app_handle(), window.label());
                     }
                 }
@@ -1250,7 +1381,59 @@ pub fn run() {
             #[cfg(not(mobile))]
             let data_dir = resolve_remote_data_dir();
 
+            #[cfg(mobile)]
+            let _ = kuku_proto::init_in_process_crash_hooks(
+                "kuku-remote",
+                kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                &data_dir,
+            );
+
             let state = RemoteAppState::with_data_dir(data_dir);
+            if is_crash_dialog {
+                let ui_prefs = load_ui_preferences(&state.data_dir);
+                let fallback_locale = kuku_proto::load_pending_crash_report(
+                    explicit_crash_dialog_file().as_deref(),
+                    &state.data_dir,
+                )
+                .and_then(|r| r.env_preview.locale);
+                let resolved_lang = ui_prefs
+                    .language
+                    .or(fallback_locale)
+                    .and_then(|s| sanitize_pref_token(&s))
+                    .unwrap_or_else(|| "en-US".to_owned());
+                let resolved_theme = ui_prefs
+                    .theme
+                    .and_then(|s| sanitize_pref_token(&s))
+                    .unwrap_or_else(|| "light".to_owned());
+                let win_title = if resolved_lang.to_ascii_lowercase().starts_with("zh") {
+                    "KuKu 远程 · 崩溃诊断与匿名上报"
+                } else {
+                    "KuKu Remote · Crash Guard & Anonymous Report"
+                };
+                let crash_url = format!(
+                    "index.html?view=crash&lang={resolved_lang}&theme={resolved_theme}"
+                );
+                app.manage(state);
+                #[cfg(not(mobile))]
+                {
+                    if let Some(main_win) = app.get_webview_window("main") {
+                        let _ = main_win.hide();
+                    }
+                    let _ = WebviewWindowBuilder::new(
+                        app,
+                        "crash-dialog",
+                        WebviewUrl::App(crash_url.into()),
+                    )
+                    .title(win_title)
+                    .inner_size(560.0, 620.0)
+                    .min_inner_size(480.0, 520.0)
+                    .center()
+                    .always_on_top(true)
+                    .focused(true)
+                    .build();
+                }
+                return Ok(());
+            }
             let boot_cloud_url = state
                 .account
                 .read()
@@ -1390,6 +1573,12 @@ pub fn run() {
             commands::fetch_app_changelogs,
             commands::submit_app_feedback,
             commands::lookup_app_feedback_tickets,
+            commands::get_pending_crash_report,
+            commands::submit_anonymous_crash_report,
+            commands::dismiss_pending_crash_report,
+            commands::record_frontend_fatal_error,
+            commands::get_ui_preferences,
+            commands::sync_ui_preferences,
             commands::delete_cloud_account,
             commands::sign_out_account,
             commands::list_cloud_mesh_nodes,
@@ -1561,6 +1750,9 @@ pub fn run() {
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let tauri::RunEvent::Exit = &event {
+            if let Some(st) = app_handle.try_state::<RemoteAppState>() {
+                kuku_proto::mark_clean_process_exit(&st.data_dir);
+            }
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
         }

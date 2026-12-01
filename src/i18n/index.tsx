@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { listenHostEvent, remoteApi } from "../api/remote";
 import enUS from "./locales/en-US.json";
 
 export type TextDirection = "ltr" | "rtl";
@@ -136,8 +137,22 @@ const I18nContext = createContext<I18nContextValue>({
   locales: AVAILABLE_LOCALES,
 });
 
+function readQueryLanguageOverride(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const q = new URLSearchParams(window.location.search).get("lang");
+    return q && q.trim() ? q.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 export function I18nProvider({ children }: { children: React.ReactNode }) {
   const [language, setLanguageState] = useState<string>(() => {
+    const queryLang = readQueryLanguageOverride();
+    if (queryLang) {
+      return normalizeLocaleCode(queryLang);
+    }
     try {
       return normalizeLocaleCode(localStorage.getItem(STORAGE_LANG_KEY) || detectHostSystemLocale());
     } catch {
@@ -152,6 +167,65 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
       document.documentElement.dir = meta?.dir ?? "ltr";
     }
   }, [language]);
+
+  // Inherit persisted host app language across isolated WebView2 profiles (`--crash-dialog`)
+  // and migrate existing localStorage language to `<data_dir>/ui_preferences.json`.
+  useEffect(() => {
+    let active = true;
+    const queryLang = readQueryLanguageOverride();
+    void remoteApi
+      .getUiPreferences()
+      .then((prefs) => {
+        if (!active) return;
+        if (prefs?.language && prefs.language.trim()) {
+          const code = normalizeLocaleCode(prefs.language);
+          if (!queryLang) {
+            setLanguageState(code);
+          }
+          try {
+            localStorage.setItem(STORAGE_LANG_KEY, code);
+          } catch {
+            // ignore
+          }
+        } else if (!queryLang) {
+          // Persist the main app's resolved language so `--crash-dialog` always inherits it.
+          const initCode = normalizeLocaleCode(
+            (() => {
+              try {
+                return localStorage.getItem(STORAGE_LANG_KEY) || detectHostSystemLocale();
+              } catch {
+                return detectHostSystemLocale();
+              }
+            })()
+          );
+          void remoteApi.syncUiPreferences(initCode, null).catch(() => {});
+        }
+      })
+      .catch(() => {});
+
+    let unlisten: (() => void) | undefined;
+    void listenHostEvent<{ language?: string | null }>("kuku-ui-preferences-updated", (ev) => {
+      if (ev.payload?.language) {
+        const next = normalizeLocaleCode(ev.payload.language);
+        setLanguageState(next);
+        try {
+          localStorage.setItem(STORAGE_LANG_KEY, next);
+        } catch {
+          // ignore
+        }
+      }
+    })
+      .then((fn) => {
+        if (!active) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -172,6 +246,7 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // ignore
     }
+    void remoteApi.syncUiPreferences(code, null).catch(() => {});
   }, []);
 
   const t = useCallback(

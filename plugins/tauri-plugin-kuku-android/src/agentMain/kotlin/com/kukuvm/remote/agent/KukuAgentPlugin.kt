@@ -55,7 +55,7 @@ class AgentExternalUrlArgs {
 
 @InvokeArg
 class AgentWizardArgs {
-    lateinit var step: String // "restricted_settings" | "accessibility" | "battery" | "autostart"
+    lateinit var step: String // "restricted_settings" | "accessibility" | "battery" | "autostart" | "harmony_pure_mode"
 }
 
 @InvokeArg
@@ -192,6 +192,10 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         ret.put("accessibilityEnabled", svc != null || a11ySettingOn)
         ret.put("accessibilityBound", svc != null)
         ret.put("restrictedSettingsLikely", OemKeepAliveHelper.isRestrictedSettingsLikely(activity))
+        ret.put("harmonyOsCompat", OemKeepAliveHelper.isHarmonyOsCompat())
+        OemKeepAliveHelper.getHarmonyOsVersion()?.let { ver ->
+            ret.put("harmonyOsVersion", ver)
+        }
         ret.put("mediaProjectionActive", KukuMediaProjectionService.isCapturing())
         ret.put("h264Active", KukuMediaProjectionService.isH264Active())
         ret.put("batteryWhitelist", pm?.isIgnoringBatteryOptimizations(activity.packageName) == true)
@@ -714,6 +718,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             "accessibility" -> OemKeepAliveHelper.openAccessibilitySettings(activity)
             "battery" -> OemKeepAliveHelper.requestIgnoreBatteryOptimizations(activity)
             "autostart" -> OemKeepAliveHelper.openOemAutoStartSettings(activity)
+            "harmony_pure_mode" -> OemKeepAliveHelper.openHarmonyPureModeSettings(activity)
             else -> OemKeepAliveHelper.openAccessibilitySettings(activity)
         }
         val ret = JSObject()

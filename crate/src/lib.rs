@@ -10,6 +10,7 @@ pub mod client;
 pub mod cloud;
 pub mod discovery;
 pub mod e2ee;
+pub mod frame_ws;
 pub mod h264_vt;
 pub mod mcp_core;
 pub mod net_profile;

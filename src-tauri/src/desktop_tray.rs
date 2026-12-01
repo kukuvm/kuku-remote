@@ -35,6 +35,10 @@ pub fn mark_quitting() {
 
 pub fn request_app_quit(app: &AppHandle) {
     ALLOW_APP_EXIT.store(true, Ordering::SeqCst);
+    #[cfg(not(mobile))]
+    if let Some(st) = app.try_state::<crate::RemoteAppState>() {
+        kuku_proto::mark_clean_process_exit(&st.data_dir);
+    }
     app.exit(0);
 }
 

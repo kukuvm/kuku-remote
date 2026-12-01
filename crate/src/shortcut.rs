@@ -101,13 +101,25 @@ pub fn create_native_remote_shortcut(req: &RemoteShortcutRequest) -> Result<Crea
         });
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
     {
         let out_dir = resolve_target_dir(&req.destination, ".local/share/applications")?;
         let desktop_file = create_linux_xdg_shortcut(&out_dir, &display_name, &slug, &scheme_url, png_bytes.as_deref())?;
         return Ok(CreatedShortcutArtifact {
             platform: "linux".into(),
             path: desktop_file.to_string_lossy().into_owned(),
+            launch_url: scheme_url,
+            app_user_model_id: aumid,
+        });
+    }
+
+    #[cfg(target_env = "ohos")]
+    {
+        let want_json = build_harmonyos_want_json(req);
+        let _ = (&display_name, &slug, &png_bytes);
+        return Ok(CreatedShortcutArtifact {
+            platform: "harmonyos".into(),
+            path: want_json.to_string(),
             launch_url: scheme_url,
             app_user_model_id: aumid,
         });
@@ -314,7 +326,31 @@ pub fn create_windows_remote_shortcut(
     Ok(path)
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+/// Builds a HarmonyOS Stage `Want` / `FormExtensionAbility` router payload (`docs/12` §2.2)
+/// so clicking a HarmonyOS 2×2 / 2×4 service card or pinned shortcut opens `EntryAbility`
+/// directly in standalone single-app streaming mode.
+pub fn build_harmonyos_want_json(req: &RemoteShortcutRequest) -> serde_json::Value {
+    serde_json::json!({
+        "bundleName": "com.kukuvm.remote.hm",
+        "moduleName": "entry",
+        "abilityName": "EntryAbility",
+        "parameters": {
+            "launchUrl": req.launch_uri.to_scheme_url(),
+            "hostId": req.launch_uri.host,
+            "targetId": req.launch_uri.target,
+            "packageName": req.launch_uri.package_name,
+            "orientation": req.launch_uri.orientation,
+            "standalone": req.launch_uri.standalone,
+            "appName": req.app_name,
+        }
+    })
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "windows",
+    all(target_os = "linux", not(target_env = "ohos"))
+))]
 fn resolve_target_dir(destination: &str, apps_subpath: &str) -> Result<PathBuf, String> {
     let home = home_dir()?;
     let dir = match destination.trim() {

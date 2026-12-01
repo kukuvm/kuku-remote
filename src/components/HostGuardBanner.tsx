@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
-import { remoteApi } from "../api/remote";
+import { listenHostEvent as listen, remoteApi } from "../api/remote";
 import type { ActiveControllerSessionView, AgentHostStatusView } from "../types/remote";
 
 type TranslateFn = (key: string, params?: Record<string, string | number>) => string;

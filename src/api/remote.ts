@@ -1,8 +1,10 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { listen as tauriListen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   AccountSessionView,
   AgentHostStatusView,
+  AnonymousCrashReportResponse,
   BuildFlavorInfo,
   BuiltinKeymapSummary,
   CloudFeedbackLookupTicket,
@@ -15,6 +17,7 @@ import type {
   DiscoveredPeer,
   InputDomainEvent,
   KeymapProfile,
+  LocalCrashPendingReport,
   LocalPackagePreview,
   MeshNodeSummary,
   OfficialRelayNodeCert,
@@ -52,6 +55,58 @@ const textEncoder = new TextEncoder();
 function getOpenFrameSocket(hostId: string): WebSocket | null {
   const ws = liveFrameSockets.get(hostId);
   return ws && ws.readyState === WebSocket.OPEN ? ws : null;
+}
+
+/**
+ * HarmonyOS NEXT `ArkWeb` `javaScriptProxy` bridge (`docs/12` §2.2).
+ * Injected as `window.__KUKU_OHOS__` by `EntryAbility.ets` backed by `libkuku_remote_ohos.so`.
+ */
+export interface HarmonyOsJsBridge {
+  invoke(cmd: string, argsJson: string): Promise<string> | string;
+  startWindowDragging?(): void;
+  closeWindow?(): void;
+}
+
+declare global {
+  interface Window {
+    __KUKU_OHOS__?: HarmonyOsJsBridge;
+  }
+}
+
+export function isHarmonyOsHost(): boolean {
+  return typeof window !== "undefined" && Boolean(window.__KUKU_OHOS__);
+}
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (typeof window !== "undefined" && window.__KUKU_OHOS__) {
+    const raw = await window.__KUKU_OHOS__.invoke(cmd, JSON.stringify(args ?? {}));
+    if (!raw || raw === "null" || raw === "undefined") {
+      return undefined as unknown as T;
+    }
+    return JSON.parse(raw) as T;
+  }
+  return tauriInvoke<T>(cmd, args);
+}
+
+/**
+ * Unified host event subscription across Tauri 5-OS (`@tauri-apps/api/event`) and HarmonyOS
+ * `ArkWeb` (`CustomEvent("kuku:ohos-event")` dispatched via `WebviewController.runJavaScript`).
+ */
+export async function listenHostEvent<T = unknown>(
+  eventName: string,
+  handler: (event: { payload: T }) => void
+): Promise<() => void> {
+  if (typeof window !== "undefined" && window.__KUKU_OHOS__) {
+    const listener = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ event?: string; payload?: T }>).detail;
+      if (detail && detail.event === eventName) {
+        handler({ payload: detail.payload as T });
+      }
+    };
+    window.addEventListener("kuku:ohos-event", listener);
+    return () => window.removeEventListener("kuku:ohos-event", listener);
+  }
+  return tauriListen<T>(eventName, handler);
 }
 
 /**
@@ -158,6 +213,55 @@ export const remoteApi = {
     tickets: CloudFeedbackLookupTicket[]
   ): Promise<CloudFeedbackStatusItem[]> {
     return invoke<CloudFeedbackStatusItem[]>("lookup_app_feedback_tickets", { tickets });
+  },
+
+  getPendingCrashReport(): Promise<LocalCrashPendingReport | null> {
+    return invoke<LocalCrashPendingReport | null>("get_pending_crash_report");
+  },
+
+  submitAnonymousCrashReport(
+    reportId: string,
+    consentedFields: string[],
+    userNote?: string | null,
+    relaunchAfter = false
+  ): Promise<AnonymousCrashReportResponse> {
+    return invoke<AnonymousCrashReportResponse>("submit_anonymous_crash_report", {
+      reportId,
+      consentedFields,
+      userNote: userNote && userNote.trim() ? userNote.trim() : null,
+      relaunchAfter,
+    });
+  },
+
+  dismissPendingCrashReport(reportId: string, relaunchAfter = false): Promise<void> {
+    return invoke<void>("dismiss_pending_crash_report", {
+      reportId,
+      relaunchAfter,
+    });
+  },
+
+  recordFrontendFatalError(
+    errorSummary: string,
+    backtrace?: string | null
+  ): Promise<LocalCrashPendingReport | null> {
+    return invoke<LocalCrashPendingReport | null>("record_frontend_fatal_error", {
+      errorSummary,
+      backtrace: backtrace ?? null,
+    });
+  },
+
+  getUiPreferences(): Promise<{ language?: string | null; theme?: string | null }> {
+    return invoke<{ language?: string | null; theme?: string | null }>("get_ui_preferences");
+  },
+
+  syncUiPreferences(
+    language?: string | null,
+    theme?: string | null
+  ): Promise<{ language?: string | null; theme?: string | null }> {
+    return invoke<{ language?: string | null; theme?: string | null }>("sync_ui_preferences", {
+      language: language ?? null,
+      theme: theme ?? null,
+    });
   },
 
   deleteCloudAccount(password: string): Promise<AccountSessionView> {
@@ -1310,7 +1414,7 @@ export const remoteApi = {
   },
 
   openAndroidPermissionWizard(
-    step: "restricted_settings" | "accessibility" | "battery" | "autostart"
+    step: "restricted_settings" | "accessibility" | "battery" | "autostart" | "harmony_pure_mode"
   ): Promise<{ opened?: boolean }> {
     return invoke<{ opened?: boolean }>("open_mobile_permission_wizard", { step });
   },
@@ -1434,10 +1538,18 @@ export const remoteApi = {
   },
 
   startWindowDragging(): Promise<void> {
+    if (typeof window !== "undefined" && window.__KUKU_OHOS__) {
+      window.__KUKU_OHOS__.startWindowDragging?.();
+      return Promise.resolve();
+    }
     return getCurrentWindow().startDragging();
   },
 
   closeCurrentWindowFallback(): Promise<void> {
+    if (typeof window !== "undefined" && window.__KUKU_OHOS__) {
+      window.__KUKU_OHOS__.closeWindow?.();
+      return Promise.resolve();
+    }
     return getCurrentWindow().close();
   },
 

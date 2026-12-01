@@ -3535,7 +3535,9 @@ fn ingest_inbound_audio_packet(client: &KrpRemoteClient, bin: &[u8]) {
         return;
     };
     let total_len = kuku_proto::AUDIO_HEADER_LEN + usize::from(hdr.payload_len);
-    let trimmed = &bin[..total_len];
+    let Some(trimmed) = bin.get(..total_len) else {
+        return;
+    };
     if let Ok(mut q) = client.audio_rx_ring.lock() {
         if q.iter().any(|(s, _)| *s == hdr.seq) {
             return;

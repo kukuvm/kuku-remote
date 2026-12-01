@@ -86,7 +86,8 @@ function isDesktopHostNode(
     nodeKind === "windows_desktop" ||
     nodeKind === "mac_os_desktop" ||
     nodeKind === "linux_desktop" ||
-    nodeKind === "linux_server"
+    nodeKind === "linux_server" ||
+    nodeKind === "harmony_os_desktop"
   ) {
     return true;
   }
@@ -96,7 +97,8 @@ function isDesktopHostNode(
       tg.capabilities.node_kind === "windows_desktop" ||
       tg.capabilities.node_kind === "mac_os_desktop" ||
       tg.capabilities.node_kind === "linux_desktop" ||
-      tg.capabilities.node_kind === "linux_server"
+      tg.capabilities.node_kind === "linux_server" ||
+      tg.capabilities.node_kind === "harmony_os_desktop"
   );
 }
 

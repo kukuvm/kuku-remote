@@ -111,8 +111,8 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     const i017 = [t("app.cl017Item1"), t("app.cl017Item2")];
     return [
       {
-        version: "0.1.8",
-        date: "2026-11-29",
+        version: flavorInfo?.app_version ?? "0.1.8.0021",
+        date: "2026-12-01",
         product: "all",
         title_zh: t018,
         title_en: t018,
@@ -129,7 +129,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         items_en: i017,
       },
     ];
-  }, [remoteChangelogs, t]);
+  }, [remoteChangelogs, flavorInfo?.app_version, t]);
   const [tickets, setTickets] = useState<CloudFeedbackLookupTicket[]>(() => loadSavedTickets());
   const [historyItems, setHistoryItems] = useState<CloudFeedbackStatusItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);

@@ -1,0 +1,6 @@
+{
+  "name": "libkuku_remote_ohos.so",
+  "types": "./index.d.ts",
+  "version": "0.1.8",
+  "description": "Rust Node-API bridge for KuKu Remote on HarmonyOS NEXT"
+}
