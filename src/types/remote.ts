@@ -713,3 +713,10 @@ export interface MacosPreloginStatus {
   filevault_active: boolean;
   authrestart_supported: boolean;
 }
+
+export interface WindowsPreloginStatus {
+  supported: boolean;
+  service_installed: boolean;
+  service_running: boolean;
+  sas_enabled: boolean;
+}

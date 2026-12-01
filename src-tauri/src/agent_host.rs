@@ -248,6 +248,7 @@ pub struct LocalAgentHostBackend {
     video_dimensions: RwLock<(u32, u32)>,
     latest_frame: RwLock<(u32, u32, u32, u16, Arc<Vec<u8>>)>,
     h264_queue: Mutex<VecDeque<QueuedH264Unit>>,
+    frame_notify: tokio::sync::Notify,
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     audio_encoder: Mutex<kuku_proto::ImaAdpcmStereoEncoder>,
     audio_ring: Mutex<VecDeque<(u32, Arc<Vec<u8>>)>>,
@@ -373,6 +374,7 @@ impl LocalAgentHostBackend {
             video_dimensions: RwLock::new((0, 0)),
             latest_frame: RwLock::new((width, height, if is_desktop { 0 } else { 1 }, 0, Arc::new(standby))),
             h264_queue: Mutex::new(VecDeque::with_capacity(32)),
+            frame_notify: tokio::sync::Notify::new(),
             audio_encoder: Mutex::new(kuku_proto::ImaAdpcmStereoEncoder::new(24_000)),
             audio_ring: Mutex::new(VecDeque::with_capacity(32)),
             apps_catalog: RwLock::new(default_apps),
@@ -495,6 +497,7 @@ impl LocalAgentHostBackend {
         }
         #[cfg(target_os = "android")]
         {
+            android_jni_bridge::register_android_backend(self);
             let backend = Arc::clone(self);
             tauri::async_runtime::spawn(async move {
                 use tauri::Manager;
@@ -502,13 +505,20 @@ impl LocalAgentHostBackend {
                 let mut last_h264_seq = 0i64;
                 let mut status_tick = 0u32;
                 loop {
+                    let jni_direct = android_jni_bridge::is_jni_video_active();
                     let want_h264 = backend.prefer_h264.load(Ordering::Relaxed);
-                    tokio::time::sleep(std::time::Duration::from_millis(if want_h264 {
+                    let sleep_ms = if backend.is_shield_paused() {
+                        250
+                    } else if jni_direct && want_h264 {
+                        // Direct JNI (`KukuNativeBridge`) pushes encoded frames & audio in real time
+                        // with <50µs `frame_notify` wakeup; only wake once per second for status/kill-switch!
+                        1_000
+                    } else if want_h264 {
                         8
                     } else {
                         16
-                    }))
-                    .await;
+                    };
+                    tokio::time::sleep(std::time::Duration::from_millis(sleep_ms)).await;
                     if backend.is_shield_paused() {
                         continue;
                     }
@@ -517,7 +527,7 @@ impl LocalAgentHostBackend {
                     };
 
                     status_tick = status_tick.wrapping_add(1);
-                    if status_tick % 24 == 1 {
+                    if (jni_direct && want_h264) || status_tick % 32 == 1 {
                         if let Ok(st) = handle
                             .0
                             .run_mobile_plugin::<serde_json::Value>("getAgentStatus", serde_json::json!({}))
@@ -550,6 +560,10 @@ impl LocalAgentHostBackend {
                                 continue;
                             }
                         }
+                    }
+
+                    if jni_direct && want_h264 {
+                        continue;
                     }
 
                     if want_h264 {
@@ -1007,6 +1021,7 @@ impl LocalAgentHostBackend {
         if let Ok(mut g) = self.latest_frame.write() {
             *g = (width, height, next_seq, rotation_deg, rgba);
         }
+        self.frame_notify.notify_waiters();
     }
 
     pub fn push_frame_h264(
@@ -1040,6 +1055,7 @@ impl LocalAgentHostBackend {
                 }
                 q.push_back((seq, Arc::new(pkt)));
             }
+            self.frame_notify.notify_waiters();
         }
     }
 
@@ -1076,6 +1092,7 @@ impl LocalAgentHostBackend {
                 annex_b,
             });
         }
+        self.frame_notify.notify_waiters();
     }
 
     /// Starts (or ensures active) the LAN KRP listener and UDP LAN discovery responder.
@@ -1980,7 +1997,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
         }
         let prev_push = self.last_guard_push_ms.load(Ordering::Relaxed);
-        if kind_changed || now.saturating_sub(prev_push) >= 1_200 {
+        if kind_changed || now.saturating_sub(prev_push) >= 5_000 {
             self.last_guard_push_ms.store(now, Ordering::Relaxed);
             self.notify_guard_ui_changed();
         }
@@ -2699,6 +2716,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.latest_frame.read().ok().map(|g| g.clone())
     }
 
+    fn frame_notify(&self) -> Option<&tokio::sync::Notify> {
+        Some(&self.frame_notify)
+    }
+
     fn latest_h264_frame(
         &self,
         target_id: &str,
@@ -2805,6 +2826,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "android")]
         {
+            if android_jni_bridge::try_request_keyframe_jni() {
+                return;
+            }
             use tauri::Manager;
             if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
                 if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
@@ -2824,6 +2848,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "android")]
         {
+            if android_jni_bridge::try_update_bitrate_jni(bitrate_bps.min(i32::MAX as u32) as i32) {
+                return;
+            }
             use tauri::Manager;
             if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
                 if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
@@ -2847,6 +2874,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "android")]
         {
+            let clamped = fps.clamp(15, 60) as i32;
+            if android_jni_bridge::try_update_stream_shape_jni(-1, clamped, -1) {
+                return;
+            }
             use tauri::Manager;
             if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
                 if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
@@ -2869,6 +2900,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "android")]
         {
+            let edge = max_height_px.min(4096) as i32;
+            if android_jni_bridge::try_update_stream_shape_jni(edge, -1, -1) {
+                return;
+            }
             use tauri::Manager;
             if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
                 if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
@@ -2909,6 +2944,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "android")]
         {
+            if android_jni_bridge::try_update_stream_shape_jni(-1, -1, if prefer_hevc { 1 } else { 0 }) {
+                return;
+            }
             use tauri::Manager;
             if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
                 if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
@@ -2958,13 +2996,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         {
             use tauri::Manager;
             let action = match combo.trim().to_ascii_lowercase().as_str() {
-                "lock_screen" | "win_l" => Some("lock"),
-                "alt_tab" | "cmd_tab" | "recents" | "mission_control" => Some("recents"),
-                "win_d" | "show_desktop" | "home" => Some("home"),
-                "back" => Some("back"),
+                "lock_screen" | "win_l" => Some(("lock", 3)),
+                "alt_tab" | "cmd_tab" | "recents" | "mission_control" => Some(("recents", 2)),
+                "win_d" | "show_desktop" | "home" => Some(("home", 1)),
+                "back" => Some(("back", 0)),
                 _ => None,
             };
-            if let Some(act) = action {
+            if let Some((act, code)) = action {
+                if android_jni_bridge::try_perform_nav_jni(code).is_some() {
+                    return Ok(format!("performed Android global action {act}"));
+                }
                 if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
                     if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                         let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
@@ -3016,250 +3057,223 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         {
             use kuku_proto::NavActionCode;
             use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-                if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
-                    let (w, h) = self
-                        .latest_frame
+            let app_opt = self.app_handle.read().ok().and_then(|g| g.clone());
+            let (w, h) = self
+                .video_dimensions
+                .read()
+                .ok()
+                .filter(|vd| vd.0 > 0 && vd.1 > 0)
+                .map(|vd| (vd.0 as f32, vd.1 as f32))
+                .or_else(|| {
+                    self.latest_frame
                         .read()
+                        .ok()
                         .map(|g| (g.0.max(1) as f32, g.1.max(1) as f32))
-                        .unwrap_or((1080.0, 2400.0));
-                    match &packet {
-                        KrpInputPacket::Multitouch { slots, normalized } => {
-                            for slot in slots {
-                                let phase = {
-                                    let mut guard = self.active_touch_slots.lock().ok();
-                                    if slot.tracking_id < 0 || slot.pressure == 0 {
-                                        if let Some(ref mut map) = guard {
-                                            map.remove(&slot.slot);
-                                        }
-                                        "up"
-                                    } else if let Some(ref mut map) = guard {
-                                        if map.get(&slot.slot) == Some(&slot.tracking_id) {
-                                            "move"
-                                        } else {
-                                            map.insert(slot.slot, slot.tracking_id);
-                                            "down"
-                                        }
-                                    } else {
-                                        "down"
-                                    }
-                                };
-                                let nx = if *normalized {
-                                    (slot.x as f32) / 65535.0
+                })
+                .unwrap_or((1080.0, 2400.0));
+
+            let send_touch = |pointer_id: i32, phase: &str, nx: f32, ny: f32| {
+                let code = match phase {
+                    "down" => 0,
+                    "move" => 1,
+                    "up" => 2,
+                    _ => 3,
+                };
+                let cnx = nx.clamp(0.0_f32, 1.0_f32);
+                let cny = ny.clamp(0.0_f32, 1.0_f32);
+                if android_jni_bridge::try_dispatch_touch_jni(pointer_id, code, cnx, cny).is_some()
+                {
+                    return;
+                }
+                if let Some(ref app) = app_opt {
+                    if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                        let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+                            "dispatchTouch",
+                            serde_json::json!({
+                                "pointerId": pointer_id,
+                                "phase": phase,
+                                "normX": cnx,
+                                "normY": cny,
+                            }),
+                        );
+                    }
+                }
+            };
+
+            let send_nav = |act: &str, code: i32| {
+                if android_jni_bridge::try_perform_nav_jni(code).is_some() {
+                    return;
+                }
+                if let Some(ref app) = app_opt {
+                    if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
+                        let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+                            "performGlobalNav",
+                            serde_json::json!({ "action": act }),
+                        );
+                    }
+                }
+            };
+
+            match &packet {
+                KrpInputPacket::Multitouch { slots, normalized } => {
+                    for slot in slots {
+                        let phase = {
+                            let mut guard = self.active_touch_slots.lock().ok();
+                            if slot.tracking_id < 0 || slot.pressure == 0 {
+                                if let Some(ref mut map) = guard {
+                                    map.remove(&slot.slot);
+                                }
+                                "up"
+                            } else if let Some(ref mut map) = guard {
+                                if map.get(&slot.slot) == Some(&slot.tracking_id) {
+                                    "move"
                                 } else {
-                                    (slot.x as f32) / w
-                                };
-                                let ny = if *normalized {
-                                    (slot.y as f32) / 65535.0
-                                } else {
-                                    (slot.y as f32) / h
-                                };
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "dispatchTouch",
-                                    serde_json::json!({
-                                        "pointerId": slot.slot as i32,
-                                        "phase": phase,
-                                        "normX": nx.clamp(0.0_f32, 1.0_f32),
-                                        "normY": ny.clamp(0.0_f32, 1.0_f32),
-                                    }),
-                                );
+                                    map.insert(slot.slot, slot.tracking_id);
+                                    "down"
+                                }
+                            } else {
+                                "down"
                             }
-                        }
-                        KrpInputPacket::NavAction(nav) => match nav {
-                            NavActionCode::Home => {
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "performGlobalNav",
-                                    serde_json::json!({ "action": "home" }),
-                                );
-                            }
-                            NavActionCode::Recents => {
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "performGlobalNav",
-                                    serde_json::json!({ "action": "recents" }),
-                                );
-                            }
-                            NavActionCode::Back => {
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "performGlobalNav",
-                                    serde_json::json!({ "action": "back" }),
-                                );
-                            }
-                            NavActionCode::LockScreen => {
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "performGlobalNav",
-                                    serde_json::json!({ "action": "lock" }),
-                                );
-                            }
-                            NavActionCode::VolumeUp => {
+                        };
+                        let nx = if *normalized {
+                            (slot.x as f32) / 65535.0
+                        } else {
+                            (slot.x as f32) / w
+                        };
+                        let ny = if *normalized {
+                            (slot.y as f32) / 65535.0
+                        } else {
+                            (slot.y as f32) / h
+                        };
+                        send_touch(slot.slot as i32, phase, nx, ny);
+                    }
+                }
+                KrpInputPacket::NavAction(nav) => match nav {
+                    NavActionCode::Home => send_nav("home", 1),
+                    NavActionCode::Recents => send_nav("recents", 2),
+                    NavActionCode::Back => send_nav("back", 0),
+                    NavActionCode::LockScreen => send_nav("lock", 3),
+                    NavActionCode::VolumeUp => {
+                        if let Some(ref app) = app_opt {
+                            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                                 let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                                     "adjustVolume",
                                     serde_json::json!({ "direction": 1 }),
                                 );
                             }
-                            NavActionCode::VolumeDown => {
+                        }
+                    }
+                    NavActionCode::VolumeDown => {
+                        if let Some(ref app) = app_opt {
+                            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                                 let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                                     "adjustVolume",
                                     serde_json::json!({ "direction": -1 }),
                                 );
                             }
-                            NavActionCode::WakeScreen => {
+                        }
+                    }
+                    NavActionCode::WakeScreen => {
+                        if let Some(ref app) = app_opt {
+                            if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                                 let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                                     "wakeScreen",
                                     serde_json::json!({}),
                                 );
                             }
-                            NavActionCode::RotateScreen => {}
-                        },
-                        KrpInputPacket::TextCommit(text) => {
-                            if let Ok(mut g) = self.clipboard.write() {
-                                *g = text.clone();
-                            }
+                        }
+                    }
+                    NavActionCode::RotateScreen => {}
+                },
+                KrpInputPacket::TextCommit(text) => {
+                    if let Ok(mut g) = self.clipboard.write() {
+                        *g = text.clone();
+                    }
+                    if let Some(ref app) = app_opt {
+                        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                             let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                                 "setSystemClipboard",
                                 serde_json::json!({ "text": text }),
                             );
                         }
-                        KrpInputPacket::HidKey {
-                            usb_hid_usage,
-                            pressed,
-                            ..
-                        } if *pressed => {
-                            match *usb_hid_usage {
-                                0x29 => {
-                                    let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                        "performGlobalNav",
-                                        serde_json::json!({ "action": "back" }),
-                                    );
-                                }
-                                0x4A => {
-                                    let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                        "performGlobalNav",
-                                        serde_json::json!({ "action": "home" }),
-                                    );
-                                }
-                                _ => {}
-                            }
-                        }
-                        KrpInputPacket::PointerMouse {
-                            relative,
-                            buttons,
-                            x_or_dx,
-                            y_or_dy,
-                        } if !*relative => {
-                            let nx = ((*x_or_dx).clamp(0, 65_535) as f32) / 65_535.0;
-                            let ny = ((*y_or_dy).clamp(0, 65_535) as f32) / 65_535.0;
-                            let prev_down = self
-                                .active_touch_slots
-                                .lock()
-                                .ok()
-                                .is_some_and(|m| m.contains_key(&0));
-                            if (*buttons & 0x02) != 0 {
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "performGlobalNav",
-                                    serde_json::json!({ "action": "back" }),
-                                );
-                            } else if (*buttons & 0x01) != 0 {
-                                let phase = if prev_down { "move" } else { "down" };
-                                if let Ok(mut m) = self.active_touch_slots.lock() {
-                                    m.insert(0, 99);
-                                }
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "dispatchTouch",
-                                    serde_json::json!({
-                                        "pointerId": 0,
-                                        "phase": phase,
-                                        "normX": nx,
-                                        "normY": ny,
-                                    }),
-                                );
-                            } else if prev_down {
-                                if let Ok(mut m) = self.active_touch_slots.lock() {
-                                    m.remove(&0);
-                                }
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "dispatchTouch",
-                                    serde_json::json!({
-                                        "pointerId": 0,
-                                        "phase": "up",
-                                        "normX": nx,
-                                        "normY": ny,
-                                    }),
-                                );
-                            }
-                        }
-                        KrpInputPacket::WheelScroll { dx, dy, .. } => {
-                            let step_y = (dy.clamp(-120.0, 120.0) / 600.0) as f32;
-                            let step_x = (dx.clamp(-120.0, 120.0) / 600.0) as f32;
-                            let end_x = (0.5_f32 + step_x).clamp(0.15, 0.85);
-                            let end_y = (0.5_f32 + step_y).clamp(0.15, 0.85);
-                            let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                "dispatchTouch",
-                                serde_json::json!({ "pointerId": 7, "phase": "down", "normX": 0.5, "normY": 0.5 }),
-                            );
-                            let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                "dispatchTouch",
-                                serde_json::json!({ "pointerId": 7, "phase": "move", "normX": end_x, "normY": end_y }),
-                            );
-                            let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                "dispatchTouch",
-                                serde_json::json!({ "pointerId": 7, "phase": "up", "normX": end_x, "normY": end_y }),
-                            );
-                        }
-                        KrpInputPacket::Gamepad { buttons, lx, ly, .. } => {
-                            // B button (0x02) -> Back; Start/Guide (0x200 / 0x1000) -> Home
-                            if (*buttons & 0x0002) != 0 {
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "performGlobalNav",
-                                    serde_json::json!({ "action": "back" }),
-                                );
-                            } else if (*buttons & 0x1200) != 0 {
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "performGlobalNav",
-                                    serde_json::json!({ "action": "home" }),
-                                );
-                            }
-                            let fx = (*lx as f32) / 32767.0;
-                            let fy = (*ly as f32) / 32767.0;
-                            let mag = (fx * fx + fy * fy).sqrt();
-                            let prev_joy = self
-                                .active_touch_slots
-                                .lock()
-                                .ok()
-                                .is_some_and(|m| m.contains_key(&8));
-                            if mag > 0.18 {
-                                let nx = (0.20 + fx * 0.10).clamp(0.05, 0.45);
-                                let ny = (0.76 + fy * 0.10).clamp(0.50, 0.95);
-                                let phase = if prev_joy { "move" } else { "down" };
-                                if let Ok(mut m) = self.active_touch_slots.lock() {
-                                    m.insert(8, 800);
-                                }
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "dispatchTouch",
-                                    serde_json::json!({
-                                        "pointerId": 8,
-                                        "phase": phase,
-                                        "normX": nx,
-                                        "normY": ny,
-                                    }),
-                                );
-                            } else if prev_joy {
-                                if let Ok(mut m) = self.active_touch_slots.lock() {
-                                    m.remove(&8);
-                                }
-                                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
-                                    "dispatchTouch",
-                                    serde_json::json!({
-                                        "pointerId": 8,
-                                        "phase": "up",
-                                        "normX": 0.20,
-                                        "normY": 0.76,
-                                    }),
-                                );
-                            }
-                        }
-                        _ => {}
                     }
                 }
+                KrpInputPacket::HidKey {
+                    usb_hid_usage,
+                    pressed,
+                    ..
+                } if *pressed => match *usb_hid_usage {
+                    0x29 => send_nav("back", 0),
+                    0x4A => send_nav("home", 1),
+                    _ => {}
+                },
+                KrpInputPacket::PointerMouse {
+                    relative,
+                    buttons,
+                    x_or_dx,
+                    y_or_dy,
+                } if !*relative => {
+                    let nx = ((*x_or_dx).clamp(0, 65_535) as f32) / 65_535.0;
+                    let ny = ((*y_or_dy).clamp(0, 65_535) as f32) / 65_535.0;
+                    let prev_down = self
+                        .active_touch_slots
+                        .lock()
+                        .ok()
+                        .is_some_and(|m| m.contains_key(&0));
+                    if (*buttons & 0x02) != 0 {
+                        send_nav("back", 0);
+                    } else if (*buttons & 0x01) != 0 {
+                        let phase = if prev_down { "move" } else { "down" };
+                        if let Ok(mut m) = self.active_touch_slots.lock() {
+                            m.insert(0, 99);
+                        }
+                        send_touch(0, phase, nx, ny);
+                    } else if prev_down {
+                        if let Ok(mut m) = self.active_touch_slots.lock() {
+                            m.remove(&0);
+                        }
+                        send_touch(0, "up", nx, ny);
+                    }
+                }
+                KrpInputPacket::WheelScroll { dx, dy, .. } => {
+                    let step_y = (dy.clamp(-120.0, 120.0) / 520.0) as f32;
+                    let step_x = (dx.clamp(-120.0, 120.0) / 520.0) as f32;
+                    let end_x = (0.5_f32 + step_x).clamp(0.15, 0.85);
+                    let end_y = (0.5_f32 + step_y).clamp(0.15, 0.85);
+                    send_touch(7, "down", 0.5, 0.5);
+                    send_touch(7, "move", end_x, end_y);
+                    send_touch(7, "up", end_x, end_y);
+                }
+                KrpInputPacket::Gamepad { buttons, lx, ly, .. } => {
+                    if (*buttons & 0x0002) != 0 {
+                        send_nav("back", 0);
+                    } else if (*buttons & 0x1200) != 0 {
+                        send_nav("home", 1);
+                    }
+                    let fx = (*lx as f32) / 32767.0;
+                    let fy = (*ly as f32) / 32767.0;
+                    let mag = (fx * fx + fy * fy).sqrt();
+                    let prev_joy = self
+                        .active_touch_slots
+                        .lock()
+                        .ok()
+                        .is_some_and(|m| m.contains_key(&8));
+                    if mag > 0.18 {
+                        let nx = (0.20 + fx * 0.10).clamp(0.05, 0.45);
+                        let ny = (0.76 + fy * 0.10).clamp(0.50, 0.95);
+                        let phase = if prev_joy { "move" } else { "down" };
+                        if let Ok(mut m) = self.active_touch_slots.lock() {
+                            m.insert(8, 800);
+                        }
+                        send_touch(8, phase, nx, ny);
+                    } else if prev_joy {
+                        if let Ok(mut m) = self.active_touch_slots.lock() {
+                            m.remove(&8);
+                        }
+                        send_touch(8, "up", 0.20, 0.76);
+                    }
+                }
+                _ => {}
             }
         }
         #[cfg(not(target_os = "android"))]
@@ -3302,6 +3316,222 @@ fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
         i += 4;
     }
     Some(out)
+}
+
+#[cfg(target_os = "android")]
+mod android_jni_bridge {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+    use jni::objects::{GlobalRef, JByteArray, JClass, JValue};
+    use jni::sys::{jboolean, jint, JNI_TRUE};
+    use jni::{JNIEnv, JavaVM};
+
+    use super::LocalAgentHostBackend;
+
+    static ANDROID_BACKEND: OnceLock<Mutex<Weak<LocalAgentHostBackend>>> = OnceLock::new();
+    static ANDROID_BRIDGE_JVM: OnceLock<(JavaVM, GlobalRef)> = OnceLock::new();
+    static JNI_VIDEO_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    pub fn register_android_backend(backend: &Arc<LocalAgentHostBackend>) {
+        let cell = ANDROID_BACKEND.get_or_init(|| Mutex::new(Weak::new()));
+        if let Ok(mut guard) = cell.lock() {
+            *guard = Arc::downgrade(backend);
+        }
+    }
+
+    fn current_backend() -> Option<Arc<LocalAgentHostBackend>> {
+        ANDROID_BACKEND
+            .get()?
+            .lock()
+            .ok()
+            .and_then(|w| w.upgrade())
+    }
+
+    pub fn is_jni_video_active() -> bool {
+        JNI_VIDEO_ACTIVE.load(Ordering::Relaxed)
+    }
+
+    pub fn try_dispatch_touch_jni(
+        pointer_id: i32,
+        action_code: i32,
+        norm_x: f32,
+        norm_y: f32,
+    ) -> Option<bool> {
+        let (jvm, cls_ref) = ANDROID_BRIDGE_JVM.get()?;
+        let mut env = jvm.attach_current_thread_as_daemon().ok()?;
+        let cls: &JClass<'_> = cls_ref.as_obj().into();
+        let ret = env
+            .call_static_method(
+                cls,
+                "dispatchTouchFromNative",
+                "(IIFF)Z",
+                &[
+                    JValue::Int(pointer_id),
+                    JValue::Int(action_code),
+                    JValue::Float(norm_x),
+                    JValue::Float(norm_y),
+                ],
+            )
+            .ok()?
+            .z()
+            .ok()?;
+        Some(ret)
+    }
+
+    pub fn try_perform_nav_jni(action_code: i32) -> Option<bool> {
+        let (jvm, cls_ref) = ANDROID_BRIDGE_JVM.get()?;
+        let mut env = jvm.attach_current_thread_as_daemon().ok()?;
+        let cls: &JClass<'_> = cls_ref.as_obj().into();
+        let ret = env
+            .call_static_method(
+                cls,
+                "performGlobalNavFromNative",
+                "(I)Z",
+                &[JValue::Int(action_code)],
+            )
+            .ok()?
+            .z()
+            .ok()?;
+        Some(ret)
+    }
+
+    pub fn try_request_keyframe_jni() -> bool {
+        let Some((jvm, cls_ref)) = ANDROID_BRIDGE_JVM.get() else {
+            return false;
+        };
+        let Ok(mut env) = jvm.attach_current_thread_as_daemon() else {
+            return false;
+        };
+        let cls: &JClass<'_> = cls_ref.as_obj().into();
+        env.call_static_method(cls, "requestKeyframeFromNative", "()V", &[])
+            .is_ok()
+    }
+
+    pub fn try_update_bitrate_jni(bitrate_bps: i32) -> bool {
+        let Some((jvm, cls_ref)) = ANDROID_BRIDGE_JVM.get() else {
+            return false;
+        };
+        let Ok(mut env) = jvm.attach_current_thread_as_daemon() else {
+            return false;
+        };
+        let cls: &JClass<'_> = cls_ref.as_obj().into();
+        env.call_static_method(
+            cls,
+            "updateBitrateFromNative",
+            "(I)V",
+            &[JValue::Int(bitrate_bps)],
+        )
+        .is_ok()
+    }
+
+    pub fn try_update_stream_shape_jni(max_short_edge: i32, fps: i32, use_hevc_code: i32) -> bool {
+        let Some((jvm, cls_ref)) = ANDROID_BRIDGE_JVM.get() else {
+            return false;
+        };
+        let Ok(mut env) = jvm.attach_current_thread_as_daemon() else {
+            return false;
+        };
+        let cls: &JClass<'_> = cls_ref.as_obj().into();
+        env.call_static_method(
+            cls,
+            "updateStreamShapeFromNative",
+            "(III)V",
+            &[
+                JValue::Int(max_short_edge),
+                JValue::Int(fps),
+                JValue::Int(use_hevc_code),
+            ],
+        )
+        .is_ok()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_kukuvm_remote_agent_KukuNativeBridge_nativeRegisterBridgeClass(
+        env: JNIEnv<'_>,
+        class: JClass<'_>,
+    ) {
+        if ANDROID_BRIDGE_JVM.get().is_some() {
+            return;
+        }
+        if let (Ok(jvm), Ok(gref)) = (env.get_java_vm(), env.new_global_ref(class)) {
+            let _ = ANDROID_BRIDGE_JVM.set((jvm, gref));
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_kukuvm_remote_agent_KukuNativeBridge_nativeOnEncodedFrame(
+        env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        width: jint,
+        height: jint,
+        rotation_deg: jint,
+        is_keyframe: jboolean,
+        is_hevc: jboolean,
+        annex_b: JByteArray<'_>,
+    ) {
+        JNI_VIDEO_ACTIVE.store(true, Ordering::Relaxed);
+        let Some(backend) = current_backend() else {
+            return;
+        };
+        if backend.is_shield_paused() || width <= 0 || height <= 0 {
+            return;
+        }
+        let Ok(bytes) = env.convert_byte_array(annex_b) else {
+            return;
+        };
+        if bytes.is_empty() {
+            return;
+        }
+        backend.push_frame_video(
+            width as u32,
+            height as u32,
+            (rotation_deg.max(0) as u16) % 360,
+            is_keyframe == JNI_TRUE,
+            is_hevc == JNI_TRUE,
+            Arc::new(bytes),
+        );
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_kukuvm_remote_agent_KukuNativeBridge_nativeOnAudioPcm24k(
+        env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        pcm_bytes: JByteArray<'_>,
+    ) {
+        let Some(backend) = current_backend() else {
+            return;
+        };
+        if backend.is_shield_paused() {
+            return;
+        }
+        let Ok(bytes) = env.convert_byte_array(pcm_bytes) else {
+            return;
+        };
+        if !bytes.is_empty() {
+            backend.push_audio_pcm24k_le(&bytes);
+        }
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_kukuvm_remote_agent_KukuNativeBridge_nativeOnAgentStatus(
+        _env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        _capturing: jboolean,
+        _a11y_granted: jboolean,
+        _screen_off: jboolean,
+        battery_percent: jint,
+        _charging: jboolean,
+    ) {
+        let Some(backend) = current_backend() else {
+            return;
+        };
+        if (0..=100).contains(&battery_percent) {
+            backend
+                .battery_percent
+                .store(battery_percent as u8, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Ensures all required OS permissions are granted before enabling local controlled host mode.

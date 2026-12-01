@@ -3624,10 +3624,10 @@ pub(crate) fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
 }
 
 /// Starts KRP LAN listener + Private Cloud / Official Cloud mesh registration unconditionally
-/// when launched as the macOS `LoginWindow` pre-login daemon (`--loginwindow-agent`), before
-/// any user logs into `Aqua`.
+/// when launched as the macOS `LoginWindow` or Windows `Winlogon` pre-login daemon (`--loginwindow-agent`),
+/// before any user logs into the desktop session.
 pub(crate) fn force_start_loginwindow_hosting(state: &RemoteAppState) {
-    #[cfg(all(feature = "role-agent", target_os = "macos"))]
+    #[cfg(all(feature = "role-agent", any(target_os = "macos", target_os = "windows")))]
     {
         let has_account_uid = state
             .account
@@ -3644,7 +3644,7 @@ pub(crate) fn force_start_loginwindow_hosting(state: &RemoteAppState) {
         reconfigure_private_cloud_standby(state);
         sync_cloud_mesh_registration_inner(state);
     }
-    #[cfg(not(all(feature = "role-agent", target_os = "macos")))]
+    #[cfg(not(all(feature = "role-agent", any(target_os = "macos", target_os = "windows"))))]
     let _ = state;
 }
 
@@ -3956,6 +3956,30 @@ pub async fn uninstall_macos_prelogin_service() -> Result<crate::autostart::Maco
 #[tauri::command]
 pub async fn trigger_macos_filevault_authrestart() -> Result<(), String> {
     tokio::task::spawn_blocking(crate::autostart::trigger_macos_filevault_authrestart)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn get_windows_prelogin_status() -> Result<crate::win_service::WindowsPreloginStatus, String> {
+    tokio::task::spawn_blocking(crate::win_service::get_windows_prelogin_status)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn install_windows_prelogin_service(
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::win_service::WindowsPreloginStatus, String> {
+    let data_dir = state.data_dir.clone();
+    tokio::task::spawn_blocking(move || crate::win_service::install_windows_prelogin_service(&data_dir))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn uninstall_windows_prelogin_service() -> Result<crate::win_service::WindowsPreloginStatus, String> {
+    tokio::task::spawn_blocking(crate::win_service::uninstall_windows_prelogin_service)
         .await
         .map_err(|e| e.to_string())?
 }

@@ -14,6 +14,7 @@ import type {
   PrivateCloudStatusView,
   RemoteMcpGatewayStatus,
   SelfHostedRelayNode,
+  WindowsPreloginStatus,
 } from "../types/remote";
 import type { AppLockConfig } from "./MobileAppLockOverlay";
 import {
@@ -211,10 +212,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [macPrelogin, setMacPrelogin] = useState<MacosPreloginStatus | null>(null);
   const [macPreloginBusy, setMacPreloginBusy] = useState(false);
   const [macPreloginMsg, setMacPreloginMsg] = useState<string | null>(null);
+  const [winPrelogin, setWinPrelogin] = useState<WindowsPreloginStatus | null>(null);
+  const [winPreloginBusy, setWinPreloginBusy] = useState(false);
+  const [winPreloginMsg, setWinPreloginMsg] = useState<string | null>(null);
 
   const isMacDesktop =
     !isMobile &&
     (desktopPermissions?.platform === "macos" || flavorInfo?.os_platform === "macos");
+  const isWinDesktop =
+    !isMobile &&
+    (desktopPermissions?.platform === "windows" || flavorInfo?.os_platform === "windows");
 
   useEffect(() => {
     void remoteApi
@@ -233,7 +240,13 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         .then((st) => setMacPrelogin(st))
         .catch(() => {});
     }
-  }, [activeMenu, isMobile, isMacDesktop]);
+    if (isWinDesktop && (activeMenu === "security" || activeMenu === "general")) {
+      void remoteApi
+        .getWindowsPreloginStatus()
+        .then((st) => setWinPrelogin(st))
+        .catch(() => {});
+    }
+  }, [activeMenu, isMobile, isMacDesktop, isWinDesktop]);
 
   const handleSyncDynamicNetworkProfile = async () => {
     if (syncingNetProfile) return;
@@ -2004,6 +2017,119 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                                     }}
                                   >
                                     {macPreloginMsg}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+
+                            {isWinDesktop && winPrelogin?.supported && (
+                              <div
+                                style={{
+                                  marginTop: 6,
+                                  paddingTop: 10,
+                                  borderTop: "1px solid var(--border-subtle, rgba(255,255,255,0.08))",
+                                  display: "flex",
+                                  flexDirection: "column",
+                                  gap: 8,
+                                }}
+                              >
+                                <div
+                                  style={{
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <span style={{ fontSize: 12.5, fontWeight: 700 }}>
+                                    {t("kuku.winPreLoginTitle")}
+                                  </span>
+                                  <span
+                                    className={`kr-status-pill ${winPrelogin.service_installed ? "online" : ""}`}
+                                    style={{ fontSize: 10.5 }}
+                                  >
+                                    {winPrelogin.service_installed
+                                      ? t("kuku.winPreLoginInstalled")
+                                      : t("kuku.winPreLoginNotInstalled")}
+                                  </span>
+                                </div>
+                                <div
+                                  style={{
+                                    fontSize: 11.5,
+                                    color: "var(--text-muted)",
+                                    lineHeight: 1.5,
+                                  }}
+                                >
+                                  {t("kuku.winPreLoginDesc")}
+                                </div>
+                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                                  <button
+                                    type="button"
+                                    className="kr-btn primary"
+                                    disabled={winPreloginBusy}
+                                    onClick={() => {
+                                      setWinPreloginBusy(true);
+                                      setWinPreloginMsg(null);
+                                      void remoteApi
+                                        .installWindowsPreloginService()
+                                        .then((st) => {
+                                          setWinPrelogin(st);
+                                          setWinPreloginMsg(t("kuku.winPreLoginSuccessToast"));
+                                          onRefreshAgentStatus();
+                                        })
+                                        .catch((err: unknown) => {
+                                          setWinPreloginMsg(String(err));
+                                        })
+                                        .finally(() => setWinPreloginBusy(false));
+                                    }}
+                                  >
+                                    {t("kuku.winPreLoginInstallBtn")}
+                                  </button>
+                                  {winPrelogin.service_installed && (
+                                    <button
+                                      type="button"
+                                      className="kr-btn"
+                                      disabled={winPreloginBusy}
+                                      onClick={() => {
+                                        setWinPreloginBusy(true);
+                                        setWinPreloginMsg(null);
+                                        void remoteApi
+                                          .uninstallWindowsPreloginService()
+                                          .then((st) => {
+                                            setWinPrelogin(st);
+                                            setWinPreloginMsg(t("kuku.winPreLoginRemovedToast"));
+                                          })
+                                          .catch((err: unknown) => {
+                                            setWinPreloginMsg(String(err));
+                                          })
+                                          .finally(() => setWinPreloginBusy(false));
+                                      }}
+                                    >
+                                      {t("kuku.winPreLoginRemoveBtn")}
+                                    </button>
+                                  )}
+                                </div>
+                                {winPrelogin.service_installed && (
+                                  <div
+                                    style={{
+                                      fontSize: 11,
+                                      color: "var(--text-secondary)",
+                                      lineHeight: 1.45,
+                                    }}
+                                  >
+                                    {t("kuku.winPreLoginSasNote")}
+                                  </div>
+                                )}
+                                {winPreloginMsg && (
+                                  <div
+                                    style={{
+                                      fontSize: 11.5,
+                                      color: "var(--accent-primary, #6366f1)",
+                                      fontWeight: 500,
+                                    }}
+                                  >
+                                    {winPreloginMsg}
                                   </div>
                                 )}
                               </div>

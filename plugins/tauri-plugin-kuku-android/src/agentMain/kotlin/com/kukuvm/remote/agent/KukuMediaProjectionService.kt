@@ -165,7 +165,7 @@ class KukuMediaProjectionService : Service() {
         stopCaptureInternal()
         val manager = getSystemService(MediaProjectionManager::class.java) ?: return
         val mediaProjection = manager.getMediaProjection(resultCode, dataIntent) ?: return
-        val thread = HandlerThread("kuku-media-projection").apply { start() }
+        val thread = HandlerThread("kuku-media-projection", Process.THREAD_PRIORITY_DISPLAY).apply { start() }
         val handler = Handler(thread.looper)
 
         currentWidth = width and -2
@@ -250,7 +250,9 @@ class KukuMediaProjectionService : Service() {
                         offset += n
                     }
                     if (broken) break
-                    enqueueAudioPcm24k(frameBytes.copyOf())
+                    if (!KukuNativeBridge.onAudioPcm24k(frameBytes)) {
+                        enqueueAudioPcm24k(frameBytes.copyOf())
+                    }
                 }
             }, "kuku-audio-playback-cap")
             t.isDaemon = true
@@ -290,7 +292,7 @@ class KukuMediaProjectionService : Service() {
             rawH = dm.heightPixels.coerceAtLeast(360)
         }
         val longEdge = max(rawW, rawH)
-        var scale = if (longEdge > 1920) 1920.0 / longEdge else 1.0
+        var scale = if (longEdge > 1600) 1600.0 / longEdge else 1.0
         val shortLimit = targetMaxShortEdge.get()
         if (shortLimit > 0) {
             val curShort = minOf(rawW, rawH) * scale
@@ -342,31 +344,49 @@ class KukuMediaProjectionService : Service() {
         return tryStartCodecByMime(MediaFormat.MIMETYPE_VIDEO_AVC, width, height, isHevc = false)
     }
 
+    private fun selectAvcLevel(width: Int, height: Int, fps: Int): Int {
+        val mbPerFrame = ((width + 15) / 16) * ((height + 15) / 16)
+        val mbPerSec = mbPerFrame.toLong() * fps.coerceAtLeast(1).toLong()
+        return when {
+            mbPerFrame <= 3_600 && mbPerSec <= 108_000L -> MediaCodecInfo.CodecProfileLevel.AVCLevel31
+            mbPerFrame <= 8_192 && mbPerSec <= 245_760L -> MediaCodecInfo.CodecProfileLevel.AVCLevel4
+            mbPerFrame <= 8_704 && mbPerSec <= 522_240L -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
+            mbPerFrame <= 22_080 && mbPerSec <= 589_824L -> MediaCodecInfo.CodecProfileLevel.AVCLevel5
+            mbPerFrame <= 36_864 && mbPerSec <= 983_040L -> MediaCodecInfo.CodecProfileLevel.AVCLevel51
+            else -> MediaCodecInfo.CodecProfileLevel.AVCLevel52
+        }
+    }
+
+    private fun applyLowLatencyVideoFlags(fmt: MediaFormat, bps: Int, fps: Int) {
+        fmt.setInteger(
+            MediaFormat.KEY_COLOR_FORMAT,
+            MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
+        )
+        fmt.setInteger(MediaFormat.KEY_BIT_RATE, bps)
+        fmt.setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+        fmt.setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 180_000L)
+        fmt.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)
+        fmt.setInteger(MediaFormat.KEY_PRIORITY, 0)
+        fmt.setInteger(MediaFormat.KEY_OPERATING_RATE, fps.coerceAtLeast(60))
+        fmt.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            fmt.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        }
+        // Vendor hardware low-latency keys (silently ignored on unsupported SoCs)
+        fmt.setInteger("vendor.qti-ext-enc-low-latency.enable", 1)
+        fmt.setInteger("vendor.rtc-ext-enc-low-latency.enable", 1)
+        fmt.setInteger("vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-req", 1)
+    }
+
     private fun tryStartCodecByMime(mime: String, width: Int, height: Int, isHevc: Boolean): Surface? {
         return runCatching {
-            val fps = targetFps.get().coerceIn(8, 60)
-            val bps = targetBitrateBps.get().coerceIn(2_000_000, 16_000_000)
+            val fps = targetFps.get().coerceIn(15, 60)
+            val bps = targetBitrateBps.get().coerceIn(400_000, 16_000_000)
             val format = MediaFormat.createVideoFormat(mime, width, height).apply {
-                setInteger(
-                    MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-                )
-                setInteger(MediaFormat.KEY_BIT_RATE, bps)
-                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                // Repeat static Surface buffer after 100ms so newly connected controllers get an
-                // immediate IDR keyframe even when 0 pixels are moving on the phone screen!
-                setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
-                // 10s GOP avoids constant IDR bursts on slow networks; PLI requests instant sync frame!
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)
-                setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
-                setInteger(MediaFormat.KEY_OPERATING_RATE, 120)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
-                }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                    setInteger(MediaFormat.KEY_LATENCY, 1)
-                }
+                applyLowLatencyVideoFlags(this, bps, fps)
                 if (!isHevc) {
                     setInteger(
                         MediaFormat.KEY_PROFILE,
@@ -374,7 +394,7 @@ class KukuMediaProjectionService : Service() {
                     )
                     setInteger(
                         MediaFormat.KEY_LEVEL,
-                        MediaCodecInfo.CodecProfileLevel.AVCLevel4,
+                        selectAvcLevel(width, height, fps),
                     )
                 }
             }
@@ -382,16 +402,9 @@ class KukuMediaProjectionService : Service() {
             try {
                 codec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             } catch (_: Throwable) {
-                // Retry without strict profile/level constraints on SoCs that enforce defaults.
+                // Retry without explicit profile/level while keeping zero-B-frame & low-latency flags!
                 val fallbackFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
-                    setInteger(
-                        MediaFormat.KEY_COLOR_FORMAT,
-                        MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface,
-                    )
-                    setInteger(MediaFormat.KEY_BIT_RATE, bps)
-                    setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
-                    setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 10)
+                    applyLowLatencyVideoFlags(this, bps, fps)
                 }
                 codec.configure(fallbackFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             }
@@ -439,11 +452,12 @@ class KukuMediaProjectionService : Service() {
     }
 
     private fun drainMediaCodecLoop(codec: MediaCodec, width: Int, height: Int, isHevc: Boolean) {
+        Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
         val info = MediaCodec.BufferInfo()
         var emittedAnyVcl = false
         while (runningEncoder.get()) {
             val outIndex = try {
-                codec.dequeueOutputBuffer(info, 25_000L)
+                codec.dequeueOutputBuffer(info, 20_000L)
             } catch (_: Throwable) {
                 break
             }
@@ -485,7 +499,13 @@ class KukuMediaProjectionService : Service() {
                             } else {
                                 chunk
                             }
-                            enqueueH264Frame(width, height, isKey, isHevc, payload)
+                            if (!KukuNativeBridge.onEncodedFrame(width, height, 0, isKey, isHevc, payload)) {
+                                enqueueH264Frame(width, height, isKey, isHevc, payload)
+                            } else {
+                                latestWidth = width
+                                latestHeight = height
+                                h264Sequence.incrementAndGet()
+                            }
                         }
                     }
                 } finally {
@@ -584,7 +604,7 @@ class KukuMediaProjectionService : Service() {
     }
 
     private fun updateBitrateInternal(bitrateBps: Int) {
-        val clamped = bitrateBps.coerceIn(2_000_000, 16_000_000)
+        val clamped = bitrateBps.coerceIn(400_000, 16_000_000)
         if (kotlin.math.abs(clamped - targetBitrateBps.get()) < 24_000) return
         targetBitrateBps.set(clamped)
         val codec = mediaCodec ?: return
@@ -596,16 +616,24 @@ class KukuMediaProjectionService : Service() {
         }
     }
 
+    @Volatile
+    private var lastShapeReconfigMs = 0L
+
     private fun updateStreamShapeInternal(maxShortEdge: Int?, fps: Int?, useHevc: Boolean?) {
         var needsReconfig = false
+        val now = android.os.SystemClock.uptimeMillis()
         if (maxShortEdge != null) {
-            val normEdge = if (maxShortEdge <= 0) 0 else maxShortEdge.coerceIn(720, 1440)
-            if (targetMaxShortEdge.getAndSet(normEdge) != normEdge) {
+            // Map default `0` to `720` on mobile so 20:9 phones encode crisp 720x1600 in <2.5ms
+            // instead of 1080x2400, while still honoring explicit 1080p HD requests!
+            val normEdge = if (maxShortEdge <= 0) 720 else maxShortEdge.coerceIn(540, 1080)
+            val prevEdge = targetMaxShortEdge.get()
+            if (prevEdge != normEdge && (!capturing.get() || now - lastShapeReconfigMs >= 3000L)) {
+                targetMaxShortEdge.set(normEdge)
                 needsReconfig = true
             }
         }
         if (fps != null) {
-            val normFps = fps.coerceIn(8, 60)
+            val normFps = fps.coerceIn(15, 60)
             targetFps.set(normFps)
         }
         if (useHevc != null && preferHevc.getAndSet(useHevc) != useHevc) {
@@ -613,7 +641,10 @@ class KukuMediaProjectionService : Service() {
         }
         if (needsReconfig && capturing.get()) {
             val (newW, newH) = computeEvenCaptureBounds()
-            reconfigureSurfaceForSize(newW, newH, preferH264.get())
+            if (newW != currentWidth || newH != currentHeight || useHevc != null) {
+                lastShapeReconfigMs = now
+                reconfigureSurfaceForSize(newW, newH, preferH264.get())
+            }
         }
     }
 
@@ -656,10 +687,12 @@ class KukuMediaProjectionService : Service() {
         val channel = NotificationChannel(
             CHANNEL_ID,
             "KuKu Remote Host Session",
-            NotificationManager.IMPORTANCE_HIGH,
+            NotificationManager.IMPORTANCE_LOW,
         ).apply {
-            description = "Visible security warning whenever a remote controller views or controls this device"
-            setShowBadge(true)
+            description = "Active remote control session indicator"
+            setShowBadge(false)
+            setSound(null, null)
+            enableVibration(false)
         }
         manager.createNotificationChannel(channel)
     }
@@ -710,6 +743,7 @@ class KukuMediaProjectionService : Service() {
                 .setOngoing(true)
         }
         return builder
+            .setOnlyAlertOnce(true)
             .addAction(
                 Notification.Action.Builder(
                     null,
@@ -720,8 +754,14 @@ class KukuMediaProjectionService : Service() {
             .build()
     }
 
+    @Volatile
+    private var lastNotifiedSig: String = ""
+
     private fun updateNoticeInternal(activeCount: Int, peerLabel: String, activityLabel: String) {
         if (!capturing.get()) return
+        val sig = "$activeCount|${peerLabel.trim()}"
+        if (sig == lastNotifiedSig) return
+        lastNotifiedSig = sig
         val manager = getSystemService(NotificationManager::class.java) ?: return
         runCatching {
             manager.notify(
@@ -744,7 +784,7 @@ class KukuMediaProjectionService : Service() {
         const val EXTRA_DPI = "dpi"
         const val EXTRA_PEER_LABEL = "peer_label"
 
-        private const val CHANNEL_ID = "kuku_remote_host_security"
+        private const val CHANNEL_ID = "kuku_remote_host_session_silent"
         private const val NOTIFICATION_ID = 4401
 
         @Volatile
@@ -754,8 +794,8 @@ class KukuMediaProjectionService : Service() {
         private val preferH264 = AtomicBoolean(true)
         private val preferHevc = AtomicBoolean(false)
         private val h264Active = AtomicBoolean(false)
-        private val targetBitrateBps = AtomicInteger(3_800_000)
-        private val targetMaxShortEdge = AtomicInteger(1080)
+        private val targetBitrateBps = AtomicInteger(2_000_000)
+        private val targetMaxShortEdge = AtomicInteger(720)
         private val targetFps = AtomicInteger(60)
 
         private val frameLock = Any()
@@ -847,7 +887,7 @@ class KukuMediaProjectionService : Service() {
 
         fun setBitrate(bitrateBps: Int) {
             activeService?.updateBitrateInternal(bitrateBps)
-                ?: targetBitrateBps.set(bitrateBps.coerceIn(2_000_000, 16_000_000))
+                ?: targetBitrateBps.set(bitrateBps.coerceIn(400_000, 16_000_000))
         }
 
         fun setStreamShape(maxShortEdge: Int?, fps: Int?, useHevc: Boolean?) {
@@ -856,10 +896,10 @@ class KukuMediaProjectionService : Service() {
                 svc.updateStreamShapeInternal(maxShortEdge, fps, useHevc)
             } else {
                 if (maxShortEdge != null) {
-                    targetMaxShortEdge.set(if (maxShortEdge <= 0) 0 else maxShortEdge.coerceIn(720, 1440))
+                    targetMaxShortEdge.set(if (maxShortEdge <= 0) 720 else maxShortEdge.coerceIn(540, 1080))
                 }
                 if (fps != null) {
-                    targetFps.set(fps.coerceIn(8, 60))
+                    targetFps.set(fps.coerceIn(15, 60))
                 }
                 if (useHevc != null) {
                     preferHevc.set(useHevc)

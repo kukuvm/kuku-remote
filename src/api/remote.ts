@@ -1417,6 +1417,22 @@ export const remoteApi = {
     return invoke<void>("trigger_macos_filevault_authrestart");
   },
 
+  getWindowsPreloginStatus(): Promise<import("../types/remote").WindowsPreloginStatus> {
+    return invoke<import("../types/remote").WindowsPreloginStatus>("get_windows_prelogin_status");
+  },
+
+  installWindowsPreloginService(): Promise<import("../types/remote").WindowsPreloginStatus> {
+    return invoke<import("../types/remote").WindowsPreloginStatus>(
+      "install_windows_prelogin_service"
+    );
+  },
+
+  uninstallWindowsPreloginService(): Promise<import("../types/remote").WindowsPreloginStatus> {
+    return invoke<import("../types/remote").WindowsPreloginStatus>(
+      "uninstall_windows_prelogin_service"
+    );
+  },
+
   startWindowDragging(): Promise<void> {
     return getCurrentWindow().startDragging();
   },

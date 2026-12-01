@@ -20,6 +20,7 @@ pub mod desktop_tray;
 pub mod frame_ws;
 pub mod mcp;
 pub mod qr_login;
+pub mod win_service;
 
 use std::collections::HashMap;
 use std::fs;
@@ -1094,19 +1095,46 @@ fn parse_startup_cli() -> (Vec<String>, Option<RemoteAppLaunchUri>, bool, bool, 
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        if raw_args.iter().any(|a| a == "--windows-service") {
+            win_service::run_windows_service_entry();
+            return;
+        }
+        if let Some(pos) = raw_args.iter().position(|a| a == "--install-windows-prelogin") {
+            if let Some(dir) = raw_args.get(pos + 1) {
+                let _ = win_service::apply_windows_prelogin_install_elevated(Path::new(dir));
+            }
+            return;
+        }
+        if raw_args.iter().any(|a| a == "--uninstall-windows-prelogin") {
+            let _ = win_service::apply_windows_prelogin_uninstall_elevated();
+            return;
+        }
+    }
+
     #[cfg(not(mobile))]
     if std::env::args().skip(1).any(|a| a == "--mcp") {
         mcp::run_mcp_stdio_bridge(&resolve_remote_data_dir());
         return;
     }
 
-    desktop_host::init_process_dpi_awareness();
     let (cli_pkgs, cli_launch, cli_autostart, cli_relaunch_elevated, cli_loginwindow_agent) =
         parse_startup_cli();
+    #[cfg(target_os = "windows")]
+    if cli_loginwindow_agent {
+        win_service::run_headless_loginwindow_agent();
+        return;
+    }
+
+    desktop_host::init_process_dpi_awareness();
     if cli_relaunch_elevated {
         // Give the non-elevated instance time to release its KRP socket and WebView2 profile lock.
         std::thread::sleep(std::time::Duration::from_millis(650));
     }
+    #[cfg(target_os = "windows")]
+    win_service::notify_prelogin_agent_yield_on_windows();
     #[cfg(not(mobile))]
     {
         let boot_data_dir = resolve_remote_data_dir();
@@ -1478,6 +1506,9 @@ pub fn run() {
             commands::install_macos_prelogin_service,
             commands::uninstall_macos_prelogin_service,
             commands::trigger_macos_filevault_authrestart,
+            commands::get_windows_prelogin_status,
+            commands::install_windows_prelogin_service,
+            commands::uninstall_windows_prelogin_service,
             commands::request_mobile_screen_capture,
             commands::open_mobile_permission_wizard,
             commands::set_mobile_system_bar_theme,
