@@ -579,6 +579,24 @@ pub(crate) fn current_os_label() -> &'static str {
 }
 
 pub(crate) fn detect_local_device_name() -> String {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn kuku_ios_get_device_name() -> *mut std::ffi::c_char;
+            fn kuku_ios_free_str(ptr: *mut std::ffi::c_char);
+        }
+        let raw = unsafe { kuku_ios_get_device_name() };
+        if !raw.is_null() {
+            let name = unsafe { std::ffi::CStr::from_ptr(raw) }
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            unsafe { kuku_ios_free_str(raw) };
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
     #[cfg(target_os = "macos")]
     {
         if let Ok(out) = std::process::Command::new("scutil")
@@ -903,6 +921,9 @@ pub(crate) fn spawn_standalone_remote_window(
 ) -> Result<(), String> {
     #[cfg(mobile)]
     {
+        if let Ok(mut slot) = app.state::<RemoteAppState>().pending_launch.lock() {
+            *slot = Some(launch.clone());
+        }
         let _ = app.emit("remote-launch-uri", launch);
         Ok(())
     }
@@ -1443,6 +1464,15 @@ pub fn run() {
             #[cfg(not(mobile))]
             let data_dir = resolve_remote_data_dir();
 
+            #[cfg(target_os = "ios")]
+            {
+                unsafe extern "C" {
+                    fn kuku_ios_configure_audio_session();
+                }
+                unsafe {
+                    kuku_ios_configure_audio_session();
+                }
+            }
             #[cfg(mobile)]
             {
                 kuku_proto::init_diagnostic_logger(
@@ -1827,6 +1857,11 @@ pub fn run() {
             commands::check_mobile_biometric,
             commands::authenticate_mobile_biometric,
             commands::ensure_mobile_camera_permission,
+            commands::read_local_clipboard_text,
+            commands::write_local_clipboard_text,
+            commands::set_mobile_keep_screen_awake,
+            commands::trigger_mobile_haptic,
+            commands::decode_qr_rgba_frame,
             commands::set_android_auto_pip_state,
             commands::enter_android_pip_mode,
             commands::check_app_update,

@@ -2501,7 +2501,7 @@ async fn serve_krp_ws_stream(
                 let force_kf_pending = qos.has_pending_keyframe_request();
                 let accepts_hw_video = client_accepts_h264 || client_accepts_hevc;
                 let will_encode_h264 = accepts_hw_video
-                    && (!h264_failed || cfg!(target_os = "macos"));
+                    && (!h264_failed || cfg!(any(target_os = "macos", target_os = "ios")));
                 qos.set_h264_mode(will_encode_h264);
 
                 let base_max_h = if !is_lan {
@@ -2539,7 +2539,7 @@ async fn serve_krp_ws_stream(
                     h264_failed = true;
                 }
                 let native_h264_ring = accepts_hw_video && backend.has_native_h264_ring(tid);
-                let want_h264 = cfg!(any(target_os = "macos", target_os = "windows"))
+                let want_h264 = cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows"))
                     && accepts_hw_video
                     && !h264_failed
                     && (mask_outbound || !is_loopback);

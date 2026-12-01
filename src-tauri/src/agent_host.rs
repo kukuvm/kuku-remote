@@ -1294,6 +1294,16 @@ impl LocalAgentHostBackend {
     }
 
     fn shared_storage_root(&self) -> PathBuf {
+        #[cfg(target_os = "ios")]
+        {
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                let docs = home.join("Documents");
+                let _ = fs::create_dir_all(&docs);
+                if docs.is_dir() {
+                    return docs;
+                }
+            }
+        }
         #[cfg(target_os = "android")]
         {
             for candidate in ["/storage/emulated/0", "/sdcard"] {
@@ -1438,7 +1448,7 @@ impl LocalAgentHostBackend {
         #[cfg(target_os = "ios")]
         {
             let screen_ok = unsafe { kuku_ios_is_capturing() != 0 };
-            return (screen_ok, true);
+            (screen_ok, true)
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios")))]
         {
@@ -2564,6 +2574,24 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                             return Ok(txt.to_owned());
                         }
         }
+        #[cfg(target_os = "ios")]
+        {
+            unsafe extern "C" {
+                fn kuku_ios_get_clipboard() -> *mut std::ffi::c_char;
+                fn kuku_ios_free_str(ptr: *mut std::ffi::c_char);
+            }
+            let raw = unsafe { kuku_ios_get_clipboard() };
+            if !raw.is_null() {
+                let txt = unsafe { std::ffi::CStr::from_ptr(raw) }
+                    .to_string_lossy()
+                    .into_owned();
+                unsafe { kuku_ios_free_str(raw) };
+                if let Ok(mut g) = self.clipboard.write() {
+                    *g = txt.clone();
+                }
+                return Ok(txt);
+            }
+        }
         Ok(self.clipboard.read().map(|g| g.clone()).unwrap_or_default())
     }
 
@@ -2576,6 +2604,17 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         if self.is_desktop_host() {
             let _ = desktop_host::set_clipboard(text);
+        }
+        #[cfg(target_os = "ios")]
+        {
+            unsafe extern "C" {
+                fn kuku_ios_set_clipboard(utf8: *const std::ffi::c_char) -> i32;
+            }
+            if let Ok(cstr) = std::ffi::CString::new(text) {
+                unsafe {
+                    let _ = kuku_ios_set_clipboard(cstr.as_ptr());
+                }
+            }
         }
         #[cfg(target_os = "android")]
         {

@@ -258,12 +258,81 @@ export function MobileQrScannerModal({
   onDirectConnectQr,
 }: MobileQrScannerModalProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
   const [manualUri, setManualUri] = useState("");
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [scannedInfo, setScannedInfo] = useState<ScannedQrLoginInfo | null>(null);
   const [idleMins, setIdleMins] = useState<number>(30);
   const [submitting, setSubmitting] = useState(false);
   const handlingScanRef = useRef<boolean>(false);
+
+  const encodeRgbaToBase64 = (bytes: Uint8ClampedArray): string => {
+    let bin = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode(...bytes.subarray(i, Math.min(bytes.length, i + chunk)));
+    }
+    return btoa(bin);
+  };
+
+  const decodeCanvasViaNativeOrBarcode = async (canvas: HTMLCanvasElement): Promise<string | null> => {
+    const DetectorCtor = (
+      window as unknown as {
+        BarcodeDetector?: new (opts: { formats: string[] }) => {
+          detect: (el: CanvasImageSource) => Promise<Array<{ rawValue?: string }>>;
+        };
+      }
+    ).BarcodeDetector;
+    if (DetectorCtor) {
+      try {
+        const detector = new DetectorCtor({ formats: ["qr_code"] });
+        const codes = await detector.detect(canvas);
+        if (codes.length > 0 && codes[0].rawValue) {
+          return codes[0].rawValue;
+        }
+      } catch {
+        // Fall through to native CoreImage QR decoder
+      }
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    const imgData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    const b64 = encodeRgbaToBase64(imgData.data);
+    return remoteApi.decodeQrRgbaFrame(canvas.width, canvas.height, b64).catch(() => null);
+  };
+
+  const handlePickQrPhoto = async (file: File | null) => {
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = reject;
+        el.src = url;
+      });
+      const maxDim = 960;
+      const scale = Math.min(1, maxDim / Math.max(1, img.naturalWidth, img.naturalHeight));
+      const w = Math.max(16, Math.round(img.naturalWidth * scale));
+      const h = Math.max(16, Math.round(img.naturalHeight * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, w, h);
+      const decoded = await decodeCanvasViaNativeOrBarcode(canvas);
+      if (decoded) {
+        handleDetectedRaw(decoded);
+      } else {
+        onShowToast(t("kuku.qrPhotoNotFound"));
+      }
+    } catch {
+      onShowToast(t("kuku.qrPhotoNotFound"));
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  };
 
   const handleDetectedRaw = (raw: string) => {
     const clean = raw.trim();
@@ -360,6 +429,36 @@ export function MobileQrScannerModal({
               })
               .catch(() => {});
           }, 320);
+        } else {
+          // iOS WKWebView fallback: sample inline video frames into native CoreImage CIDetectorTypeQRCode
+          const probeCanvas = document.createElement("canvas");
+          let inFlight = false;
+          scanTimer = window.setInterval(() => {
+            if (inFlight || cancelled) return;
+            const v = videoRef.current;
+            if (!v || v.readyState < 2 || v.videoWidth === 0 || v.videoHeight === 0) return;
+            const scale = Math.min(1, 360 / Math.max(v.videoWidth, v.videoHeight));
+            const w = Math.max(32, Math.round(v.videoWidth * scale));
+            const h = Math.max(32, Math.round(v.videoHeight * scale));
+            probeCanvas.width = w;
+            probeCanvas.height = h;
+            const ctx = probeCanvas.getContext("2d");
+            if (!ctx) return;
+            ctx.drawImage(v, 0, 0, w, h);
+            const imgData = ctx.getImageData(0, 0, w, h);
+            inFlight = true;
+            void remoteApi
+              .decodeQrRgbaFrame(w, h, encodeRgbaToBase64(imgData.data))
+              .then((raw) => {
+                if (!cancelled && raw) {
+                  handleDetectedRaw(raw);
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                inFlight = false;
+              });
+          }, 380);
         }
       } catch (e) {
         if (!cancelled) {
@@ -505,6 +604,7 @@ export function MobileQrScannerModal({
                 ref={videoRef}
                 muted
                 playsInline
+                autoPlay
                 style={{ width: "100%", height: "100%", objectFit: "cover" }}
               />
               <div
@@ -537,6 +637,26 @@ export function MobileQrScannerModal({
                 </div>
               )}
             </div>
+
+            <input
+              ref={photoInputRef}
+              type="file"
+              accept="image/*"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const f = e.target.files?.[0] ?? null;
+                e.currentTarget.value = "";
+                void handlePickQrPhoto(f);
+              }}
+            />
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ width: "100%" }}
+              onClick={() => photoInputRef.current?.click()}
+            >
+              {t("kuku.qrPickPhotoBtn")}
+            </button>
 
             <div style={{ display: "flex", gap: 6 }}>
               <input

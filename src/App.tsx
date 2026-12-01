@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { listenHostEvent as listen, remoteApi } from "./api/remote";
+import {
+  copyTextSafe,
+  isIosClient,
+  listenHostEvent as listen,
+  pasteTextSafe,
+  remoteApi,
+} from "./api/remote";
 import { CrispFrameRenderer } from "./utils/crispCanvas";
 import { logDiag } from "./utils/diagLogger";
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
@@ -149,6 +155,7 @@ function parseQueryWindowView(): QueryWindowView {
 function isMobileClient(): boolean {
   if (typeof window === "undefined") return false;
   return (
+    isIosClient() ||
     window.matchMedia("(max-width: 760px)").matches ||
     /android|iphone|ipad|openharmony.*(phone|tablet)|harmonyos.*mobile/i.test(navigator.userAgent)
   );
@@ -3754,7 +3761,7 @@ export default function App() {
           ) {
             lastPushedClipSeqRef.current = meta.clipboard_seq;
             setQuickTextInput(meta.clipboard_text);
-            void navigator.clipboard?.writeText(meta.clipboard_text).catch(() => {});
+            void copyTextSafe(meta.clipboard_text);
             showToast(t("stage.autoClipSyncedToast"));
           }
         })
@@ -4400,6 +4407,17 @@ export default function App() {
 
   const isMobileUi = isMobileClient();
 
+  useEffect(() => {
+    if (!isMobileUi) return;
+    const keepAwake = Boolean(
+      (activeSection === "stage" || activeSection === "terminal") && activeHost?.connected
+    );
+    void remoteApi.setMobileKeepScreenAwake(keepAwake).catch(() => {});
+    return () => {
+      void remoteApi.setMobileKeepScreenAwake(false).catch(() => {});
+    };
+  }, [isMobileUi, activeSection, activeHost?.connected]);
+
   const renderStageView = (singleWindow: boolean) => (
     <RemoteStageView
       t={t}
@@ -4728,8 +4746,8 @@ export default function App() {
         const tid = selectedTargetId ?? activeHost.targets[0]?.id ?? "primary";
         const sendText = async () => {
           let txt = quickTextInput;
-          if (!txt && navigator.clipboard?.readText) {
-            txt = await navigator.clipboard.readText().catch(() => "");
+          if (!txt) {
+            txt = await pasteTextSafe();
           }
           if (!txt) {
             showToast(t("stage.clipEmpty"));
@@ -4751,7 +4769,7 @@ export default function App() {
               return;
             }
             setQuickTextInput(txt);
-            void navigator.clipboard?.writeText(txt).catch(() => {});
+            void copyTextSafe(txt);
             showToast(t("stage.clipPulled", { count: txt.length }));
           })
           .catch((err) => showToast(String(err)));
@@ -4795,10 +4813,9 @@ export default function App() {
       onSavePrivateCloud={() => void handleSavePrivateCloud()}
       onClearPrivateCloud={() => void handleClearPrivateCloud()}
       onCopyPeerId={(code) => {
-        void navigator.clipboard
-          ?.writeText(code)
-          .then(() => showToast(t("hosts.peerIdCopiedToast", { code })))
-          .catch(() => {});
+        void copyTextSafe(code).then((ok) => {
+          if (ok) showToast(t("hosts.peerIdCopiedToast", { code }));
+        });
       }}
       onOpenAddPeerModal={() => {
         setAddDeviceInitialTab("peer_id");
