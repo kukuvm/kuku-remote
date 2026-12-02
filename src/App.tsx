@@ -56,6 +56,7 @@ import { RemoteStageView } from "./components/RemoteStageView";
 import { RemoteTerminalView } from "./components/RemoteTerminalView";
 import { TransferToolsView } from "./components/TransferToolsView";
 import { SettingsCenterView } from "./components/SettingsCenterView";
+import { AvatarPickerModal, loadLocalAvatar, UserAvatar } from "./components/UserAvatar";
 import {
   StartupUpdateAndAnnouncementPopups,
   useOfficialAnnouncementsState,
@@ -205,6 +206,8 @@ export default function App() {
   const [account, setAccount] = useState<AccountSessionView | null>(null);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [accountManageOpen, setAccountManageOpen] = useState(false);
+  const [avatarPickerOpen, setAvatarPickerOpen] = useState(false);
+  const [localAvatar, setLocalAvatar] = useState<string>(() => loadLocalAvatar());
   const [authMode, setAuthMode] = useState<"qr" | "login" | "register" | "private">(() =>
     isMobileClient() ? "login" : "qr"
   );
@@ -874,6 +877,10 @@ export default function App() {
     }
     if (accountManageOpen) {
       setAccountManageOpen(false);
+      return "handled";
+    }
+    if (avatarPickerOpen) {
+      setAvatarPickerOpen(false);
       return "handled";
     }
     if (addDeviceModalOpen) {
@@ -5224,6 +5231,8 @@ export default function App() {
       }}
       settingsBackHandlerRef={settingsBackHandlerRef}
       settingsResetRootRef={settingsResetRootRef}
+      localAvatar={localAvatar}
+      onOpenAvatarPicker={() => setAvatarPickerOpen(true)}
     />
   );
 
@@ -5880,6 +5889,29 @@ export default function App() {
         enabled={windowView.kind === "main" && activeSection !== "stage" && !appLocked}
         language={language}
         t={t}
+        onShowToast={showToast}
+      />
+
+      <AvatarPickerModal
+        open={avatarPickerOpen}
+        onClose={() => setAvatarPickerOpen(false)}
+        t={t}
+        account={account}
+        localAvatar={localAvatar}
+        onSaved={(nextAccount, nextAvatar) => {
+          setLocalAvatar(nextAvatar);
+          if (nextAccount) {
+            setAccount(nextAccount);
+          }
+        }}
+        onOpenMePage={
+          isMobileUi && activeSection !== "settings"
+            ? () => {
+                settingsResetRootRef.current?.();
+                setActiveSection("settings");
+              }
+            : undefined
+        }
         onShowToast={showToast}
       />
 
@@ -6804,6 +6836,8 @@ export default function App() {
               })
               .catch((e) => showToast(String(e)));
           }}
+          localAvatar={localAvatar}
+          onOpenAvatarPicker={() => setAvatarPickerOpen(true)}
         />
         {sharedModals}
       </div>
@@ -6991,27 +7025,35 @@ export default function App() {
             </button>
             <button
               type="button"
-              className={`kr-btn ${account?.signed_in || privateCloud?.enabled ? "" : "primary"}`}
-              style={{ height: 34, minHeight: 34, padding: "0 12px", borderRadius: 999, maxWidth: 140 }}
+              className="kr-mobile-avatar-btn"
+              aria-label={
+                account?.signed_in
+                  ? (account.display_name ?? account.email ?? t("mobile.tabMe"))
+                  : t("mobile.headerLoginBtn")
+              }
+              title={
+                account?.signed_in
+                  ? (account.display_name ?? account.email ?? t("mobile.tabMe"))
+                  : t("mobile.headerLoginBtn")
+              }
               onClick={() => {
+                triggerHapticSafe("light");
                 if (account?.signed_in || privateCloud?.enabled) {
-                  setActiveSection("settings");
+                  setAvatarPickerOpen(true);
                 } else {
                   setAuthMode("login");
                   setAccountModalOpen(true);
                 }
               }}
             >
-              {(account?.signed_in || privateCloud?.enabled) && (
-                <span style={{ width: 7, height: 7, borderRadius: 999, background: "var(--online)", flexShrink: 0 }} />
-              )}
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {account?.signed_in
-                  ? (account.display_name ?? account.email ?? t("mobile.tabMe"))
-                  : privateCloud?.enabled
-                    ? t("hosts.privateCloudHeaderLabel")
-                    : t("mobile.headerLoginBtn")}
-              </span>
+              <UserAvatar
+                avatar={account?.avatar || localAvatar}
+                seed={account?.email || account?.device_id || privateCloud?.device_id || "kuku"}
+                size={34}
+                signedIn={Boolean(account?.signed_in || privateCloud?.enabled)}
+                online={Boolean(account?.cloud_online || privateCloud?.enabled)}
+                showOnlineDot={Boolean(account?.signed_in || privateCloud?.enabled)}
+              />
             </button>
           </div>
         </header>

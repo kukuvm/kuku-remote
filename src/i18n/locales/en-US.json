@@ -1151,5 +1151,29 @@
     "feedbackSub": "Report issues & logs",
     "scanBtn": "Scan QR",
     "addDeviceBtn": "Add Device"
+  },
+  "avatar": {
+    "modalTitle": "Avatar & Profile",
+    "editEntryBtn": "Edit Avatar / Name",
+    "guestLabel": "Local Guest",
+    "uploadHint": "Upload any photo — auto-cropped & compressed to 128×128 across devices",
+    "compressedInfo": "Auto-compressed to 128×128 ({kb} KB)",
+    "uploadBtn": "Upload Photo",
+    "resetBtn": "Reset Default",
+    "presetsTitle": "Choose Default Vector Avatar",
+    "nicknameLabel": "Display Name",
+    "openMeCenterBtn": "Open Profile",
+    "saveBtn": "Save Changes",
+    "savingBtn": "Saving…",
+    "savedToast": "Avatar and profile updated",
+    "presetKukuBot": "KuKu Bot",
+    "presetAstralCat": "Astral Cat",
+    "presetNeonFox": "Neon Fox",
+    "presetShiba": "Sunny Shiba",
+    "presetPanda": "Geek Panda",
+    "presetAstronaut": "Astronaut",
+    "presetDragon": "Azure Loong",
+    "presetOrigami": "Prism Crane",
+    "decodeErr": "Unable to decode selected image; please choose a JPG, PNG, or WebP file"
   }
 }

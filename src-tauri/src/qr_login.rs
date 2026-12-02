@@ -719,6 +719,7 @@ pub async fn confirm_qr_login_from_mobile(
                             .display_name
                             .clone()
                             .unwrap_or(phone_lease.display_name),
+                        avatar: acc.avatar.clone().unwrap_or_default(),
                         access_token: tok,
                         refresh_token: String::new(),
                         policy: acc.policy.clone(),
@@ -748,6 +749,7 @@ pub async fn confirm_qr_login_from_mobile(
                         user_id: email.clone(),
                         email: email.clone(),
                         display_name: acc.display_name.unwrap_or(email),
+                        avatar: acc.avatar.unwrap_or_default(),
                         access_token: String::new(),
                         refresh_token: String::new(),
                         policy: EntitlementPolicy::pioneer_free(),

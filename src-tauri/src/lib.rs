@@ -101,6 +101,8 @@ pub struct AccountSessionView {
     pub email: Option<String>,
     pub display_name: Option<String>,
     #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
     pub cloud_url: Option<String>,
     #[serde(default)]
     pub device_id: String,
@@ -127,6 +129,7 @@ impl Default for AccountSessionView {
             signed_in: false,
             email: None,
             display_name: None,
+            avatar: None,
             cloud_url: None,
             device_id: String::new(),
             access_token: None,
@@ -1721,6 +1724,7 @@ pub fn run() {
             commands::expire_temporary_session,
             commands::remote_sign_out_desktop_device,
             commands::refresh_cloud_session,
+            commands::update_account_profile,
             commands::change_cloud_password,
             commands::request_cloud_password_reset,
             commands::confirm_cloud_password_reset,

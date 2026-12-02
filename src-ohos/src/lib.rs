@@ -91,6 +91,8 @@ pub struct AccountSessionView {
     pub email: Option<String>,
     pub display_name: Option<String>,
     #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
     pub cloud_url: Option<String>,
     #[serde(default)]
     pub device_id: String,
@@ -117,6 +119,7 @@ impl Default for AccountSessionView {
             signed_in: false,
             email: None,
             display_name: None,
+            avatar: None,
             cloud_url: None,
             device_id: String::new(),
             user_id: None,
@@ -678,6 +681,7 @@ impl OhosRemoteRuntime {
                     user_id: Some(resp.user_id),
                     email: Some(resp.email),
                     display_name: Some(resp.display_name),
+                    avatar: Some(resp.avatar).filter(|s| !s.is_empty()),
                     cloud_url: Some(cloud_url),
                     device_id: dev_id,
                     access_token: Some(resp.access_token),

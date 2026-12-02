@@ -1151,5 +1151,29 @@
     "feedbackSub": "提交建议与排查",
     "scanBtn": "扫一扫",
     "addDeviceBtn": "添加设备"
+  },
+  "avatar": {
+    "modalTitle": "设置头像与资料",
+    "editEntryBtn": "更换头像 / 昵称",
+    "guestLabel": "本地访客",
+    "uploadHint": "支持上传相册图片，将自动裁剪压缩至 128×128 同步多端",
+    "compressedInfo": "已自动裁剪压缩至 128×128 ({kb} KB)",
+    "uploadBtn": "上传图片",
+    "resetBtn": "恢复默认",
+    "presetsTitle": "选择默认矢量头像",
+    "nicknameLabel": "账号昵称",
+    "openMeCenterBtn": "进入个人中心",
+    "saveBtn": "保存修改",
+    "savingBtn": "保存中…",
+    "savedToast": "头像与资料已更新并同步",
+    "presetKukuBot": "酷酷机甲",
+    "presetAstralCat": "星际小猫",
+    "presetNeonFox": "霓虹赤狐",
+    "presetShiba": "元气柴犬",
+    "presetPanda": "极客熊猫",
+    "presetAstronaut": "星航旅人",
+    "presetDragon": "青霄灵龙",
+    "presetOrigami": "棱镜千纸鹤",
+    "decodeErr": "无法解码所选图片，请更换 JPG / PNG / WebP 图片"
   }
 }
