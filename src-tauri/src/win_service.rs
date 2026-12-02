@@ -339,7 +339,7 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
 
     let stamp_path = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR).join("service_stamp.json");
     let stamp = serde_json::json!({
-        "version": kuku_proto::KUKU_APP_DISPLAY_VERSION,
+        "version": kuku_proto::native_build_version(),
         "exe": exe,
     });
     if let Ok(bytes) = serde_json::to_vec(&stamp) {
@@ -359,7 +359,7 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
     };
     let exe_resolved = fs::canonicalize(&exe_raw).unwrap_or(exe_raw);
     let cur_exe = crate::autostart::normalize_windows_exe_path(&exe_resolved.to_string_lossy());
-    let cur_ver = kuku_proto::KUKU_APP_DISPLAY_VERSION;
+    let cur_ver = kuku_proto::native_build_version();
 
     let st = get_windows_prelogin_status();
     let stamp_path = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR).join("service_stamp.json");
@@ -572,7 +572,7 @@ pub fn run_headless_loginwindow_agent() {
     let _ = fs::create_dir_all(&sys_dir);
     kuku_proto::init_diagnostic_logger(
         "kuku-remote-prelogin",
-        kuku_proto::KUKU_APP_DISPLAY_VERSION,
+        &kuku_proto::native_build_version(),
         &sys_dir,
     );
     let handoff = PathBuf::from(HANDOFF_DIR);

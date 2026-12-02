@@ -667,6 +667,15 @@ export interface DynamicNetworkProfile {
   win_prefer_hw_mft: boolean;
 }
 
+export interface HotUiBootDescriptor {
+  active: boolean;
+  version: string;
+  nativeVersion: string;
+  baseUrl: string;
+  entryJs: string;
+  cssFiles: string[];
+}
+
 export interface AppUpdateCheckView {
   current_version: string;
   latest_version: string;
@@ -678,6 +687,10 @@ export interface AppUpdateCheckView {
   sha256: string;
   download_url: string;
   published_at: string;
+  update_mode?: "none" | "ui_hot" | "core_silent" | "full_installer" | string;
+  is_major_baseline_update?: boolean;
+  native_version?: string;
+  active_ui_version?: string | null;
 }
 
 export interface RemoteMcpGatewayStatus {

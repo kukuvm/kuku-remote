@@ -1019,9 +1019,15 @@
     "updLatestToast": "当前已是最新版本 v{version}",
     "updAvailableTitle": "发现新版本 v{version}",
     "updAvailableDesc": "统一固定签名构建，支持直接覆盖升级，无需卸载当前版本。",
+    "updUiHotDesc": "轻量级前端热更新包（Ed25519 官方验签），无需重新安装、不断活跃远控与系统权限，1 秒无感生效。",
+    "updCoreSilentDesc": "内核增量热替换包（Ed25519 官方验签），无需点击安装向导，原地静默升级并自动重启。",
     "updInstallNowBtn": "立即下载并覆盖更新",
-    "updInstallingBtn": "正在下载校验安装包…",
+    "updUiHotBtn": "立即秒级热更",
+    "updCoreSilentBtn": "立即静默热升级",
+    "updInstallingBtn": "正在下载校验更新包…",
     "updLaunchedToast": "已校验签名摘要并启动安装向导：{info}",
+    "updUiHotAppliedToast": "已完成秒级界面热更 v{version}，正在无感刷新…",
+    "updCoreRestartToast": "已完成内核热替换 v{version}，正在自动重启…",
     "updLaterBtn": "稍后更新"
   },
   "terminal": {

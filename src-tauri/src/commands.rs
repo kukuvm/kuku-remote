@@ -46,7 +46,7 @@ pub fn get_build_flavor_info(state: State<'_, RemoteAppState>) -> BuildFlavorInf
         .map(|a| a.policy.clone())
         .unwrap_or_else(|_| EntitlementPolicy::pioneer_free());
     BuildFlavorInfo {
-        app_version: kuku_proto::KUKU_APP_DISPLAY_VERSION.to_owned(),
+        app_version: kuku_proto::app_display_version(),
         flavor,
         application_id: flavor.application_id().to_owned(),
         supports_controller_ui: flavor.supports_controller_ui(),
@@ -56,8 +56,50 @@ pub fn get_build_flavor_info(state: State<'_, RemoteAppState>) -> BuildFlavorInf
     }
 }
 
+pub(crate) fn sync_account_from_cloud_handle(state: &RemoteAppState) -> Option<AccountSessionView> {
+    let (latest_prof, latest_policy) = {
+        let ch = state.cloud_handle.lock().ok()?;
+        let handle = ch.as_ref()?;
+        (handle.latest_profile(), handle.current_policy())
+    };
+    let mut updated = state.account.read().ok()?.clone();
+    if !updated.signed_in {
+        return None;
+    }
+    let mut changed = false;
+    if let Some((_, disp_name, avatar)) = latest_prof {
+        let next_name = disp_name.trim().to_owned();
+        if !next_name.is_empty() && updated.display_name.as_deref() != Some(next_name.as_str()) {
+            updated.display_name = Some(next_name);
+            changed = true;
+        }
+        let next_avatar = if avatar.trim().is_empty() {
+            None
+        } else {
+            Some(avatar.trim().to_owned())
+        };
+        if updated.avatar != next_avatar {
+            updated.avatar = next_avatar;
+            changed = true;
+        }
+    }
+    if updated.policy != latest_policy {
+        updated.policy = latest_policy;
+        changed = true;
+    }
+    if !changed {
+        return None;
+    }
+    if let Ok(mut g) = state.account.write() {
+        *g = updated.clone();
+    }
+    save_account(&state.data_dir, &updated);
+    Some(updated)
+}
+
 #[tauri::command]
 pub fn get_account_session(state: State<'_, RemoteAppState>) -> AccountSessionView {
+    let _ = sync_account_from_cloud_handle(&state);
     let mut view = state
         .account
         .read()
@@ -697,9 +739,7 @@ pub async fn refresh_cloud_policy(state: State<'_, RemoteAppState>) -> Result<Ac
     if !refreshed.display_name.trim().is_empty() {
         updated.display_name = Some(refreshed.display_name.clone());
     }
-    if !refreshed.avatar.is_empty() {
-        updated.avatar = Some(refreshed.avatar.clone());
-    }
+    updated.avatar = Some(refreshed.avatar.clone()).filter(|s| !s.is_empty());
     if let Ok(mut g) = state.account.write() {
         *g = updated.clone();
     }
@@ -4668,7 +4708,7 @@ pub async fn sync_dynamic_network_profile(
     kuku_remote::refresh_network_profile_from_cloud(&base_url).await
 }
 
-fn current_update_platform_slot() -> &'static str {
+pub(crate) fn current_update_platform_slot() -> &'static str {
     #[cfg(target_os = "windows")]
     {
         "win-x64"
@@ -4716,13 +4756,62 @@ fn active_cloud_base_url(state: &RemoteAppState) -> String {
 }
 
 #[tauri::command]
+pub fn get_hot_ui_boot_descriptor(
+    state: State<'_, RemoteAppState>,
+) -> crate::ota_updater::HotUiBootDescriptor {
+    crate::ota_updater::get_hot_ui_boot_descriptor_inner(&state.data_dir)
+}
+
+#[tauri::command]
+pub fn confirm_hot_ui_healthy(version: String, state: State<'_, RemoteAppState>) {
+    crate::ota_updater::confirm_hot_ui_healthy_inner(&state.data_dir, &version);
+}
+
+#[tauri::command]
+pub fn report_hot_ui_boot_failure(
+    version: String,
+    reason: String,
+    state: State<'_, RemoteAppState>,
+) {
+    crate::ota_updater::report_hot_ui_boot_failure_inner(&state.data_dir, &version, &reason);
+}
+
+pub(crate) fn official_update_cloud_base_url(state: &RemoteAppState) -> String {
+    let raw = active_cloud_base_url(state);
+    let clean = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+    if matches!(
+        clean.as_str(),
+        "https://api.kukuvm.com"
+            | "https://cloud.kukuvm.com"
+            | "https://control-remote.kukuvm.com"
+    ) {
+        return raw;
+    }
+    if cfg!(any(test, debug_assertions))
+        && (clean.starts_with("http://127.0.0.1") || clean.starts_with("http://localhost"))
+    {
+        return raw;
+    }
+    DEFAULT_OFFICIAL_CLOUD_URL.to_owned()
+}
+
+#[tauri::command]
 pub async fn check_app_update(
     state: State<'_, RemoteAppState>,
 ) -> Result<kuku_remote::AppUpdateCheckView, String> {
-    let base = active_cloud_base_url(&state);
+    let base = official_update_cloud_base_url(&state);
     let slot = current_update_platform_slot();
+    let native_ver = kuku_proto::native_build_version();
+    let effective_ver = kuku_proto::app_display_version();
     CloudClient::new(&base)
-        .check_latest_release("kuku-remote", slot, kuku_proto::KUKU_APP_DISPLAY_VERSION)
+        .check_smart_app_update(
+            "kuku-remote",
+            slot,
+            &native_ver,
+            &effective_ver,
+            kuku_proto::KUKU_REMOTE_IPC_ABI,
+            crate::ota_updater::is_split_ota_allowed(),
+        )
         .await
 }
 
@@ -4806,11 +4895,73 @@ pub async fn download_and_install_app_update(
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> Result<String, String> {
-    let base = active_cloud_base_url(&state);
+    let base = official_update_cloud_base_url(&state);
     let slot = current_update_platform_slot();
+    let native_ver = kuku_proto::native_build_version();
+    let effective_ver = kuku_proto::app_display_version();
     let info = CloudClient::new(&base)
-        .check_latest_release("kuku-remote", slot, kuku_proto::KUKU_APP_DISPLAY_VERSION)
+        .check_smart_app_update(
+            "kuku-remote",
+            slot,
+            &native_ver,
+            &effective_ver,
+            kuku_proto::KUKU_REMOTE_IPC_ABI,
+            crate::ota_updater::is_split_ota_allowed(),
+        )
         .await?;
+
+    // 1. Tier 1: Sub-second `UI OTA` hot-update (Desktop + Website Android `full`/`agent`, 0 installer!)
+    #[cfg(not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    )))]
+    if info.update_mode == "ui_hot"
+        && let Some(ref bundle) = info.ota_ui_bundle
+    {
+        let ver = crate::ota_updater::download_and_stage_ui_bundle(
+            &state.data_dir,
+            &base,
+            bundle,
+            &info.authority_pubkey_hex,
+        )
+        .await?;
+        return Ok(format!("ui_hot_applied:{ver}"));
+    }
+
+    // 2. Tier 2: Desktop `Core Silent OTA` (~2s atomic self-swap, 0 NSIS/DMG wizard!)
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let info = if info.update_mode == "core_silent"
+        && let Some(ref patch) = info.ota_core_patch
+    {
+        match crate::ota_updater::download_and_apply_desktop_core_patch(
+            &app,
+            &state.data_dir,
+            &base,
+            patch,
+            &info.authority_pubkey_hex,
+        )
+        .await
+        {
+            Ok(applied) => return Ok(applied),
+            Err(core_err) => {
+                // Gracefully fall back to full installer if local dir is read-only (e.g. Linux /usr/bin .deb)
+                if let Ok(full_fallback) = CloudClient::new(&base)
+                    .check_latest_release("kuku-remote", slot, &effective_ver)
+                    .await
+                    && full_fallback.has_update
+                    && !full_fallback.download_url.trim().is_empty()
+                {
+                    full_fallback
+                } else {
+                    return Err(core_err);
+                }
+            }
+        }
+    } else {
+        info
+    };
+
+    // 3. Tier 3: Full Baseline Installer (`0.1.9.xxxx` major update, Store Android `controller`, or merged `iOS` `.ipa`)
     if info.download_url.trim().is_empty() {
         return Err("暂无当前平台的更新包下载地址".into());
     }
@@ -4864,7 +5015,15 @@ pub async fn download_and_install_app_update(
         }
         #[cfg(target_os = "windows")]
         {
-            let _ = &app;
+            // Prefer silent NSIS `/S` upgrade for `.exe` installers so the user doesn't click through wizards
+            if safe_name.to_ascii_lowercase().ends_with(".exe")
+                && std::process::Command::new(&saved).arg("/S").spawn().is_ok()
+            {
+                crate::desktop_tray::mark_quitting();
+                kuku_proto::mark_clean_process_exit(&state.data_dir);
+                app.exit(0);
+                return Ok(format!("installer_silent:{}", saved.to_string_lossy()));
+            }
             std::process::Command::new("cmd")
                 .args(["/C", "start", "", &saved.to_string_lossy()])
                 .spawn()
@@ -5487,7 +5646,7 @@ pub fn record_frontend_fatal_error(
     let rep = kuku_proto::record_component_crash(
         &state.data_dir,
         "kuku-remote",
-        kuku_proto::KUKU_APP_DISPLAY_VERSION,
+        &kuku_proto::app_display_version(),
         "webview_fatal",
         Some("unhandled_frontend_error"),
         &error_summary,

@@ -2374,6 +2374,10 @@ impl KrpRemoteClient {
         let _ = self.dead_tx.send(true);
     }
 
+    pub fn subscribe_disconnect(&self) -> watch::Receiver<bool> {
+        self.dead_tx.subscribe()
+    }
+
     pub fn send_hid_key_with_modifiers(
         &self,
         usb_hid_usage: u16,

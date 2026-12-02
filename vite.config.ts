@@ -1,10 +1,51 @@
-import { defineConfig } from "vite";
+import { defineConfig, type Plugin } from "vite";
 import react from "@vitejs/plugin-react";
 
 const host = process.env.TAURI_DEV_HOST;
 
+function kukuUiEntryManifestPlugin(): Plugin {
+  return {
+    name: "kuku-ui-entry-manifest",
+    generateBundle(_options, bundle) {
+      let entryJs = "";
+      const cssSet = new Set<string>();
+      for (const [fileName, item] of Object.entries(bundle)) {
+        if (item.type === "chunk") {
+          const facade = (item.facadeModuleId || "").replace(/\\/g, "/");
+          if (facade.endsWith("/src/main.tsx")) {
+            entryJs = fileName;
+          }
+        } else if (item.type === "asset" && fileName.endsWith(".css")) {
+          cssSet.add(fileName);
+        }
+      }
+      if (!entryJs) {
+        for (const [fileName, item] of Object.entries(bundle)) {
+          if (item.type === "chunk" && item.isEntry) {
+            entryJs = fileName;
+            break;
+          }
+        }
+      }
+      this.emitFile({
+        type: "asset",
+        fileName: "kuku-ui-entry.json",
+        source: JSON.stringify(
+          {
+            entryJs,
+            cssFiles: Array.from(cssSet),
+          },
+          null,
+          2
+        ),
+      });
+    },
+  };
+}
+
 export default defineConfig(async () => ({
-  plugins: [react()],
+  base: "./",
+  plugins: [react(), kukuUiEntryManifestPlugin()],
   clearScreen: false,
   build: {
     rollupOptions: {

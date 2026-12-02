@@ -56,7 +56,12 @@ import { RemoteStageView } from "./components/RemoteStageView";
 import { RemoteTerminalView } from "./components/RemoteTerminalView";
 import { TransferToolsView } from "./components/TransferToolsView";
 import { SettingsCenterView } from "./components/SettingsCenterView";
-import { AvatarPickerModal, loadLocalAvatar, UserAvatar } from "./components/UserAvatar";
+import {
+  AvatarPickerModal,
+  loadLocalAvatar,
+  resolveEffectiveAvatar,
+  UserAvatar,
+} from "./components/UserAvatar";
 import {
   StartupUpdateAndAnnouncementPopups,
   useOfficialAnnouncementsState,
@@ -950,6 +955,7 @@ export default function App() {
     let unlistenGuard: (() => void) | undefined;
     let unlistenNavSection: (() => void) | undefined;
     let unlistenSignOut: (() => void) | undefined;
+    let unlistenProfileUpdated: (() => void) | undefined;
     void listen("incoming-control-approval", () => {
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
     }).then((fn) => {
@@ -992,11 +998,19 @@ export default function App() {
     }).then((fn) => {
       unlistenSignOut = fn;
     });
+    void listen<AccountSessionView>("account-profile-updated", (ev) => {
+      if (ev.payload) {
+        setAccount(ev.payload);
+      }
+    }).then((fn) => {
+      unlistenProfileUpdated = fn;
+    });
     return () => {
       unlistenApproval?.();
       unlistenGuard?.();
       unlistenNavSection?.();
       unlistenSignOut?.();
+      unlistenProfileUpdated?.();
     };
   }, [showToast, t]);
 
@@ -7074,7 +7088,7 @@ export default function App() {
               }}
             >
               <UserAvatar
-                avatar={account?.avatar || localAvatar}
+                avatar={resolveEffectiveAvatar(account, localAvatar)}
                 seed={account?.email || account?.device_id || privateCloud?.device_id || "kuku"}
                 size={34}
                 signedIn={Boolean(account?.signed_in || privateCloud?.enabled)}

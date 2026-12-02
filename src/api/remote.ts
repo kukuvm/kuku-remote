@@ -1684,6 +1684,18 @@ export async function pasteTextSafe(): Promise<string> {
   }
 }
 
+export function getHotUiBootDescriptor(): Promise<import("../types/remote").HotUiBootDescriptor> {
+  return invoke<import("../types/remote").HotUiBootDescriptor>("get_hot_ui_boot_descriptor");
+}
+
+export function confirmHotUiHealthy(version: string): Promise<void> {
+  return invoke<void>("confirm_hot_ui_healthy", { version });
+}
+
+export function reportHotUiBootFailure(version: string, reason: string): Promise<void> {
+  return invoke<void>("report_hot_ui_boot_failure", { version, reason });
+}
+
 export function triggerHapticSafe(kind: "light" | "medium" | "rigid" = "light"): void {
   if (isIosClient()) {
     void remoteApi.triggerMobileHaptic(kind).catch(() => {});

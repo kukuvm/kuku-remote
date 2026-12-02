@@ -208,12 +208,18 @@ export function StartupUpdateAndAnnouncementPopups({
             </button>
           </div>
           <div style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6 }}>
-            {t("proHome.updAvailableDesc")}
+            {updatePrompt.update_mode === "ui_hot"
+              ? t("proHome.updUiHotDesc")
+              : updatePrompt.update_mode === "core_silent"
+                ? t("proHome.updCoreSilentDesc")
+                : t("proHome.updAvailableDesc")}
           </div>
           <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
             {updatePrompt.current_version} → <strong>{updatePrompt.latest_version}</strong>
             {updatePrompt.file_size_bytes > 0
-              ? ` · ${(updatePrompt.file_size_bytes / (1024 * 1024)).toFixed(1)} MB`
+              ? updatePrompt.file_size_bytes < 1024 * 1024
+                ? ` · ${Math.max(1, Math.round(updatePrompt.file_size_bytes / 1024))} KB`
+                : ` · ${(updatePrompt.file_size_bytes / (1024 * 1024)).toFixed(1)} MB`
               : ""}
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
@@ -234,9 +240,22 @@ export function StartupUpdateAndAnnouncementPopups({
                 void remoteApi
                   .downloadAndInstallAppUpdate()
                   .then((res) => {
+                    if (res.startsWith("ui_hot_applied:")) {
+                      const ver = res.slice("ui_hot_applied:".length);
+                      onShowToast(t("proHome.updUiHotAppliedToast", { version: ver }));
+                      setDismissedUpdateVer(updatePrompt.latest_version);
+                      window.setTimeout(() => window.location.reload(), 350);
+                      return;
+                    }
+                    if (res.startsWith("core_restarting:")) {
+                      const ver = res.slice("core_restarting:".length);
+                      onShowToast(t("proHome.updCoreRestartToast", { version: ver }));
+                      setDismissedUpdateVer(updatePrompt.latest_version);
+                      return;
+                    }
                     onShowToast(
                       t("proHome.updLaunchedToast", {
-                        info: res.replace(/^external(?:_opened)?:/, ""),
+                        info: res.replace(/^(?:external(?:_opened)?|installer_silent):/, ""),
                       })
                     );
                     setDismissedUpdateVer(updatePrompt.latest_version);
@@ -245,7 +264,13 @@ export function StartupUpdateAndAnnouncementPopups({
                   .finally(() => setInstallingUpdate(false));
               }}
             >
-              {installingUpdate ? t("proHome.updInstallingBtn") : t("proHome.updInstallNowBtn")}
+              {installingUpdate
+                ? t("proHome.updInstallingBtn")
+                : updatePrompt.update_mode === "ui_hot"
+                  ? t("proHome.updUiHotBtn")
+                  : updatePrompt.update_mode === "core_silent"
+                    ? t("proHome.updCoreSilentBtn")
+                    : t("proHome.updInstallNowBtn")}
             </button>
           </div>
         </div>
@@ -480,25 +505,46 @@ export function AppUpdateCard({
                 setInstalling(true);
                 void remoteApi
                   .downloadAndInstallAppUpdate()
-                  .then((res) =>
+                  .then((res) => {
+                    if (res.startsWith("ui_hot_applied:")) {
+                      const ver = res.slice("ui_hot_applied:".length);
+                      onShowToast?.(t("proHome.updUiHotAppliedToast", { version: ver }));
+                      window.setTimeout(() => window.location.reload(), 350);
+                      return;
+                    }
+                    if (res.startsWith("core_restarting:")) {
+                      const ver = res.slice("core_restarting:".length);
+                      onShowToast?.(t("proHome.updCoreRestartToast", { version: ver }));
+                      return;
+                    }
                     onShowToast?.(
                       t("proHome.updLaunchedToast", {
-                        info: res.replace(/^external(?:_opened)?:/, ""),
+                        info: res.replace(/^(?:external(?:_opened)?|installer_silent):/, ""),
                       })
-                    )
-                  )
+                    );
+                  })
                   .catch((e) => onShowToast?.(String(e)))
                   .finally(() => setInstalling(false));
               }}
             >
-              {installing ? t("proHome.updInstallingBtn") : t("proHome.updInstallNowBtn")}
+              {installing
+                ? t("proHome.updInstallingBtn")
+                : updateInfo.update_mode === "ui_hot"
+                  ? t("proHome.updUiHotBtn")
+                  : updateInfo.update_mode === "core_silent"
+                    ? t("proHome.updCoreSilentBtn")
+                    : t("proHome.updInstallNowBtn")}
             </button>
           )}
         </div>
       </div>
       {updateInfo?.has_update && (
         <div style={{ fontSize: 12, color: "var(--online-text)" }}>
-          {t("proHome.updAvailableDesc")}
+          {updateInfo.update_mode === "ui_hot"
+            ? t("proHome.updUiHotDesc")
+            : updateInfo.update_mode === "core_silent"
+              ? t("proHome.updCoreSilentDesc")
+              : t("proHome.updAvailableDesc")}
         </div>
       )}
     </div>

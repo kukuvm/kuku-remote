@@ -93,6 +93,16 @@ export function saveLocalAvatar(value: string) {
   }
 }
 
+export function resolveEffectiveAvatar(
+  account?: AccountSessionView | null,
+  localAvatar?: string | null
+): string {
+  if (account?.signed_in) {
+    return (account.avatar || "").trim();
+  }
+  return (localAvatar || "").trim();
+}
+
 export function pickDeterministicPresetId(seed?: string | null): string {
   const s = (seed || "kuku").trim();
   let h = 2166136261;
@@ -429,7 +439,7 @@ export function AvatarPickerModal({
   onOpenMePage,
   onShowToast,
 }: AvatarPickerModalProps) {
-  const effectiveInitial = account?.avatar || localAvatar || "";
+  const effectiveInitial = resolveEffectiveAvatar(account, localAvatar);
   const [draftAvatar, setDraftAvatar] = useState<string>(effectiveInitial);
   const [draftName, setDraftName] = useState<string>(account?.display_name || "");
   const [compressedBytes, setCompressedBytes] = useState<number | null>(null);
@@ -438,10 +448,10 @@ export function AvatarPickerModal({
 
   useEffect(() => {
     if (!open) return;
-    setDraftAvatar(account?.avatar || localAvatar || "");
+    setDraftAvatar(resolveEffectiveAvatar(account, localAvatar));
     setDraftName(account?.display_name || "");
     setCompressedBytes(null);
-  }, [open, account?.avatar, account?.display_name, localAvatar]);
+  }, [open, account, localAvatar]);
 
   if (!open) return null;
 
@@ -465,13 +475,17 @@ export function AvatarPickerModal({
   const handleSave = async () => {
     setSaving(true);
     try {
-      saveLocalAvatar(draftAvatar);
       const updated = await remoteApi.updateAccountProfile({
         displayName: account?.signed_in && draftName.trim() ? draftName.trim() : null,
         avatar: draftAvatar,
       });
+      if (account?.signed_in) {
+        saveLocalAvatar("");
+      } else {
+        saveLocalAvatar(draftAvatar);
+      }
       triggerHapticSafe("medium");
-      onSaved(updated, draftAvatar);
+      onSaved(updated, account?.signed_in ? "" : draftAvatar);
       onShowToast(t("avatar.savedToast"));
       onClose();
     } catch (err) {

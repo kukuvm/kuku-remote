@@ -529,7 +529,7 @@ async fn handle_mcp_http_conn(
         return write_http_json(
             &mut w,
             "200 OK",
-            &json!({ "ok": true, "service": "kuku-remote-mcp", "version": kuku_proto::KUKU_APP_DISPLAY_VERSION }),
+            &json!({ "ok": true, "service": "kuku-remote-mcp", "version": kuku_proto::app_display_version() }),
         )
         .await;
     }

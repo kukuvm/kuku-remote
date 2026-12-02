@@ -139,6 +139,7 @@ def patch_manifest_deeplink():
         '        <domain includeSubdomains="true">localhost</domain>\n'
         '        <domain includeSubdomains="true">tauri.localhost</domain>\n'
         '        <domain includeSubdomains="true">ipc.localhost</domain>\n'
+        '        <domain includeSubdomains="true">kukuota.localhost</domain>\n'
         '    </domain-config>\n'
         '</network-security-config>\n',
         encoding="utf-8",
@@ -219,7 +220,8 @@ def patch_cargo_feature(flavor: str):
         f'default = ["flavor-{flavor}"]',
         text,
     )
-    cargo_toml.write_text(updated, encoding="utf-8")
+    if updated != text:
+        cargo_toml.write_text(updated, encoding="utf-8")
 
 
 def sync_brand_icons():

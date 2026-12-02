@@ -20,9 +20,9 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use kuku_core::{BUILTIN_PROFILES, TouchSlotCommand};
 use kuku_proto::{
     AndroidApkFlavor, CloudLoginRequest, CloudRegisterRequest, DEFAULT_DISCOVERY_UDP_PORT,
-    DEFAULT_OFFICIAL_CLOUD_URL, DeviceMeshLease, EntitlementPolicy, KUKU_APP_DISPLAY_VERSION,
-    MeshDeviceRegistration, MeshNodeSummary, NavActionCode, RemoteAppEntry, RemoteAppLaunchUri,
-    RemoteNodeKind, RemoteTargetSummary, TransportPathKind, VideoFrameAck, account_hint_for_user,
+    DEFAULT_OFFICIAL_CLOUD_URL, DeviceMeshLease, EntitlementPolicy, MeshDeviceRegistration,
+    MeshNodeSummary, NavActionCode, RemoteAppEntry, RemoteAppLaunchUri, RemoteNodeKind,
+    RemoteTargetSummary, TransportPathKind, VideoFrameAck, account_hint_for_user,
 };
 use kuku_remote::frame_ws::{ClientsMap, FrameWsTicketStore, spawn_frame_ws_server_on_handle};
 use kuku_remote::shortcut::RemoteShortcutRequest;
@@ -513,11 +513,12 @@ impl OhosRemoteRuntime {
                     .and_then(Value::as_str)
                     .unwrap_or("HarmonyOS NEXT")
                     .to_owned();
+                kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
                 if let Some(dir) = files_dir {
                     let _ = fs::create_dir_all(&dir);
                     let _ = kuku_proto::init_in_process_crash_hooks(
                         "kuku-remote",
-                        KUKU_APP_DISPLAY_VERSION,
+                        env!("KUKU_NATIVE_BUILD_VERSION"),
                         &dir,
                     );
                     let (dev_id, pubkey) = load_or_create_device_identity(&dir);
@@ -565,7 +566,7 @@ impl OhosRemoteRuntime {
                     .map(|a| a.policy.clone())
                     .unwrap_or_else(|_| EntitlementPolicy::pioneer_free());
                 Ok(json!({
-                    "app_version": KUKU_APP_DISPLAY_VERSION,
+                    "app_version": kuku_proto::app_display_version(),
                     "flavor": if is_2in1 { AndroidApkFlavor::Full } else { AndroidApkFlavor::Controller },
                     "application_id": "com.kukuvm.remote.hm",
                     "supports_controller_ui": true,
@@ -580,13 +581,82 @@ impl OhosRemoteRuntime {
                     .read()
                     .map(|g| g.clone())
                     .unwrap_or_default();
+                let mut prof_changed = false;
                 if let Ok(ch) = self.cloud_handle.lock()
                     && let Some(ref h) = *ch {
                         snap.cloud_online = h.is_online();
                         snap.cloud_error = h.last_error();
                         snap.policy = h.current_policy();
+                        if snap.signed_in
+                            && let Some((_, disp_name, avatar)) = h.latest_profile()
+                        {
+                            let clean_name = disp_name.trim().to_owned();
+                            if !clean_name.is_empty()
+                                && snap.display_name.as_deref() != Some(clean_name.as_str())
+                            {
+                                snap.display_name = Some(clean_name);
+                                prof_changed = true;
+                            }
+                            let next_avatar = if avatar.trim().is_empty() {
+                                None
+                            } else {
+                                Some(avatar.trim().to_owned())
+                            };
+                            if snap.avatar != next_avatar {
+                                snap.avatar = next_avatar;
+                                prof_changed = true;
+                            }
+                        }
                     }
+                if prof_changed && let Ok(mut acc) = self.account.write() {
+                    *acc = snap.clone();
+                }
                 Ok(serde_json::to_value(snap).map_err(|e| e.to_string())?)
+            }
+            "update_account_profile" => {
+                let display_name = args
+                    .get("displayName")
+                    .or_else(|| args.get("display_name"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let avatar = args
+                    .get("avatar")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let (url_opt, token_opt) = self
+                    .account
+                    .read()
+                    .map(|a| (a.cloud_url.clone(), a.access_token.clone()))
+                    .unwrap_or((None, None));
+                let mut updated = self
+                    .account
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if let (Some(url), Some(tok)) = (url_opt, token_opt) {
+                    let req = kuku_proto::CloudUpdateProfileRequest {
+                        display_name: display_name.clone(),
+                        avatar: avatar.clone(),
+                    };
+                    let profile = CloudClient::new(&url).update_profile(&tok, &req).await?;
+                    updated.display_name = Some(profile.display_name);
+                    updated.avatar = Some(profile.avatar).filter(|s| !s.is_empty());
+                } else {
+                    if let Some(name) = display_name
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                    {
+                        updated.display_name = Some(name);
+                    }
+                    if let Some(av) = avatar {
+                        let clean = av.trim().to_owned();
+                        updated.avatar = if clean.is_empty() { None } else { Some(clean) };
+                    }
+                }
+                if let Ok(mut acc) = self.account.write() {
+                    *acc = updated.clone();
+                }
+                Ok(serde_json::to_value(updated).map_err(|e| e.to_string())?)
             }
             "sign_in_pioneer_account" => {
                 let email = args
@@ -1379,7 +1449,7 @@ impl OhosRemoteRuntime {
                 let rep = kuku_proto::record_component_crash(
                     &self.current_files_dir(),
                     "kuku-remote",
-                    KUKU_APP_DISPLAY_VERSION,
+                    &kuku_proto::app_display_version(),
                     "webview_fatal",
                     Some("unhandled_frontend_error"),
                     error_summary,

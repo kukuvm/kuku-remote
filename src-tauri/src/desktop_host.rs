@@ -4058,7 +4058,7 @@ mod platform {
         const SW_RESTORE: i32 = 9;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-        let cur_ver = kuku_proto::KUKU_APP_DISPLAY_VERSION;
+        let cur_ver = kuku_proto::native_build_version();
         let cur_exe = std::env::current_exe()
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
