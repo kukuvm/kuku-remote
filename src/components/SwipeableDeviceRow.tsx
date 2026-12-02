@@ -41,6 +41,7 @@ export function SwipeableDeviceRow({
   const startTimeRef = useRef(0);
   const lockedDirRef = useRef<"none" | "horizontal" | "vertical">("none");
   const movedRef = useRef(false);
+  const longPressFiredRef = useRef(false);
   const suppressClickRef = useRef(false);
   const longPressTimerRef = useRef<number | null>(null);
 
@@ -77,14 +78,18 @@ export function SwipeableDeviceRow({
     startTimeRef.current = performance.now();
     lockedDirRef.current = "none";
     movedRef.current = false;
+    longPressFiredRef.current = false;
     setPressing(true);
 
     clearLongPress();
     longPressTimerRef.current = window.setTimeout(() => {
       longPressTimerRef.current = null;
       if (movedRef.current || lockedDirRef.current !== "none") return;
+      longPressFiredRef.current = true;
       suppressClickRef.current = true;
       setPressing(false);
+      setDragging(false);
+      setOffsetX(0);
       setLongPressPulse(true);
       triggerHapticSafe("medium");
       if (openKey) onOpenKeyChange(null);
@@ -94,7 +99,7 @@ export function SwipeableDeviceRow({
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 1) return;
+    if (e.touches.length !== 1 || longPressFiredRef.current) return;
     const touch = e.touches[0];
     const dx = touch.clientX - startXRef.current;
     const dy = touch.clientY - startYRef.current;
@@ -158,6 +163,9 @@ export function SwipeableDeviceRow({
     lockedDirRef.current = "none";
   };
 
+  const revealProgress =
+    offsetX < -2 ? Math.min(1, (-offsetX - 2) / 28) : 0;
+
   return (
     <div
       className={`kr-swipe-row${deleting ? " is-deleting" : ""}`}
@@ -167,7 +175,15 @@ export function SwipeableDeviceRow({
         onManage();
       }}
     >
-      <div className="kr-swipe-actions" aria-hidden={!isOpen && offsetX >= -4}>
+      <div
+        className="kr-swipe-actions"
+        aria-hidden={revealProgress <= 0}
+        style={{
+          opacity: revealProgress,
+          visibility: revealProgress > 0 ? "visible" : "hidden",
+          pointerEvents: isOpen ? "auto" : "none",
+        }}
+      >
         <button
           type="button"
           className="kr-swipe-action-btn manage"

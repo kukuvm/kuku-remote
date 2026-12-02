@@ -170,6 +170,16 @@ export const remoteApi = {
     return invoke<AccountSessionView>("refresh_cloud_session");
   },
 
+  updateAccountProfile(opts: {
+    displayName?: string | null;
+    avatar?: string | null;
+  }): Promise<AccountSessionView> {
+    return invoke<AccountSessionView>("update_account_profile", {
+      displayName: opts.displayName ?? null,
+      avatar: opts.avatar ?? null,
+    });
+  },
+
   changeCloudPassword(currentPassword: string, newPassword: string): Promise<void> {
     return invoke<void>("change_cloud_password", { currentPassword, newPassword });
   },

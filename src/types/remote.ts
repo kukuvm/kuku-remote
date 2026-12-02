@@ -104,6 +104,7 @@ export interface AccountSessionView {
   signed_in: boolean;
   email: string | null;
   display_name: string | null;
+  avatar?: string | null;
   cloud_url?: string | null;
   device_id?: string;
   policy: EntitlementPolicy;

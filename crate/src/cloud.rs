@@ -874,6 +874,50 @@ impl CloudClient {
         Ok(())
     }
 
+    pub async fn get_profile(
+        &self,
+        access_token: &str,
+    ) -> Result<kuku_proto::CloudUserProfileResponse, String> {
+        let resp = self
+            .http
+            .get(format!("{}/v1/auth/profile", self.base_url))
+            .bearer_auth(access_token)
+            .send()
+            .await
+            .map_err(|e| format!("fetch profile failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::CloudUserProfileResponse>()
+            .await
+            .map_err(|e| format!("decode profile response failed: {e}"))
+    }
+
+    pub async fn update_profile(
+        &self,
+        access_token: &str,
+        req: &kuku_proto::CloudUpdateProfileRequest,
+    ) -> Result<kuku_proto::CloudUserProfileResponse, String> {
+        let resp = self
+            .http
+            .put(format!("{}/v1/auth/profile", self.base_url))
+            .bearer_auth(access_token)
+            .json(req)
+            .send()
+            .await
+            .map_err(|e| format!("update profile failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<kuku_proto::CloudUserProfileResponse>()
+            .await
+            .map_err(|e| format!("decode update profile response failed: {e}"))
+    }
+
     pub async fn request_password_reset(
         &self,
         email: &str,

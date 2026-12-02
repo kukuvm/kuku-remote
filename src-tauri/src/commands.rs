@@ -273,6 +273,7 @@ pub async fn sign_in_pioneer_account(
             signed_in: true,
             email: Some(res.email),
             display_name: Some(res.display_name),
+            avatar: Some(res.avatar).filter(|s| !s.is_empty()),
             cloud_url: Some(url.clone()),
             device_id: state.device_id.clone(),
             access_token: Some(res.access_token),
@@ -293,6 +294,7 @@ pub async fn sign_in_pioneer_account(
             signed_in: true,
             email: Some(clean),
             display_name: Some(name),
+            avatar: None,
             cloud_url: None,
             device_id: state.device_id.clone(),
             access_token: None,
@@ -433,6 +435,7 @@ pub(crate) fn activate_logged_in_session(
         signed_in: true,
         email: Some(res.email),
         display_name: Some(res.display_name),
+        avatar: Some(res.avatar).filter(|s| !s.is_empty()),
         cloud_url,
         device_id: state.device_id.clone(),
         access_token: Some(res.access_token).filter(|s| !s.is_empty()),
@@ -691,6 +694,12 @@ pub async fn refresh_cloud_policy(state: State<'_, RemoteAppState>) -> Result<Ac
     let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
     updated.policy = refreshed.policy.clone();
     updated.lease = Some(refreshed.lease.clone());
+    if !refreshed.display_name.trim().is_empty() {
+        updated.display_name = Some(refreshed.display_name.clone());
+    }
+    if !refreshed.avatar.is_empty() {
+        updated.avatar = Some(refreshed.avatar.clone());
+    }
     if let Ok(mut g) = state.account.write() {
         *g = updated.clone();
     }
@@ -745,6 +754,7 @@ pub async fn refresh_cloud_session(
         signed_in: true,
         email: Some(res.email),
         display_name: Some(res.display_name),
+        avatar: Some(res.avatar).filter(|s| !s.is_empty()),
         cloud_url: Some(url),
         device_id: state.device_id.clone(),
         access_token: Some(res.access_token),
@@ -763,6 +773,47 @@ pub async fn refresh_cloud_session(
     try_auto_restore_agent_hosting(&state);
     sync_cloud_mesh_registration_inner(&state);
     Ok(view)
+}
+
+#[tauri::command]
+pub async fn update_account_profile(
+    display_name: Option<String>,
+    avatar: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<AccountSessionView, String> {
+    let (url_opt, token_opt) = state
+        .account
+        .read()
+        .map(|a| (a.cloud_url.clone(), a.access_token.clone()))
+        .unwrap_or((None, None));
+    if let (Some(url), Some(tok)) = (url_opt, token_opt) {
+        let req = kuku_proto::CloudUpdateProfileRequest {
+            display_name: display_name.clone(),
+            avatar: avatar.clone(),
+        };
+        let profile = CloudClient::new(&url).update_profile(&tok, &req).await?;
+        let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
+        updated.display_name = Some(profile.display_name);
+        updated.avatar = Some(profile.avatar).filter(|s| !s.is_empty());
+        if let Ok(mut g) = state.account.write() {
+            *g = updated.clone();
+        }
+        save_account(&state.data_dir, &updated);
+        return Ok(updated);
+    }
+    let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
+    if let Some(name) = display_name.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        updated.display_name = Some(name);
+    }
+    if let Some(av) = avatar {
+        let clean = av.trim().to_owned();
+        updated.avatar = if clean.is_empty() { None } else { Some(clean) };
+    }
+    if let Ok(mut g) = state.account.write() {
+        *g = updated.clone();
+    }
+    save_account(&state.data_dir, &updated);
+    Ok(updated)
 }
 
 #[tauri::command]

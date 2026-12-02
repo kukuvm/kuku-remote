@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { copyTextSafe, isIosClient, remoteApi, triggerHapticSafe } from "../api/remote";
-import { KuKuBotLogo, MoonIcon, ScanConnectIcon, SunIcon } from "./Icons";
+import { MoonIcon, ScanConnectIcon, SunIcon } from "./Icons";
+import { UserAvatar } from "./UserAvatar";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -116,6 +117,8 @@ interface SettingsCenterViewProps {
   onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
   settingsBackHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
   settingsResetRootRef?: React.MutableRefObject<(() => void) | null>;
+  localAvatar?: string;
+  onOpenAvatarPicker?: () => void;
 }
 
 function formatTokenCountdown(expiresAtMs?: number): string {
@@ -199,6 +202,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onOpenAboutFeedback,
     settingsBackHandlerRef,
     settingsResetRootRef,
+    localAvatar = "",
+    onOpenAvatarPicker,
   } = props;
 
   const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(initialMenuSection);
@@ -458,7 +463,8 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     const userTitle = account?.signed_in
       ? account.display_name || account.email || t("mobile.tabMe")
       : t("me.loginTitle");
-    const userInitial = userTitle.trim().slice(0, 1).toUpperCase();
+    const effectiveAvatar = account?.avatar || localAvatar;
+    const avatarSeed = account?.email || account?.device_id || "kuku";
 
     return (
       <section className="kr-me-hub kr-scroll">
@@ -507,13 +513,34 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
               }
             }}
           >
-            <div className="kr-me-avatar">
-              {account?.signed_in ? (
-                <span>{userInitial}</span>
-              ) : (
-                <KuKuBotLogo size={30} />
-              )}
-            </div>
+            <span
+              role="button"
+              tabIndex={0}
+              onClick={(e) => {
+                if (onOpenAvatarPicker) {
+                  e.stopPropagation();
+                  triggerHapticSafe("light");
+                  onOpenAvatarPicker();
+                }
+              }}
+              onKeyDown={(e) => {
+                if ((e.key === "Enter" || e.key === " ") && onOpenAvatarPicker) {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  onOpenAvatarPicker();
+                }
+              }}
+              style={{ flexShrink: 0, cursor: "pointer" }}
+            >
+              <UserAvatar
+                avatar={effectiveAvatar}
+                seed={avatarSeed}
+                size={52}
+                signedIn={Boolean(account?.signed_in || effectiveAvatar)}
+                online={Boolean(account?.cloud_online)}
+                showOnlineDot={Boolean(account?.signed_in)}
+              />
+            </span>
             <div style={{ flex: 1, minWidth: 0, textAlign: "left" }}>
               <div className="kr-me-hero-name">{userTitle}</div>
               <div className="kr-me-hero-sub">
@@ -923,12 +950,41 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 </div>
                 {account?.signed_in ? (
                   <>
-                    <div style={{ fontSize: 14.5, fontWeight: 600 }}>
-                      {account.display_name ?? account.email}
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                        <UserAvatar
+                          avatar={account.avatar || localAvatar}
+                          seed={account.email || account.device_id || "kuku"}
+                          size={44}
+                          signedIn
+                          online={Boolean(account.cloud_online)}
+                          showOnlineDot
+                        />
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 14.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {account.display_name ?? account.email}
+                          </div>
+                          {account.email && (
+                            <div style={{ fontSize: 12, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {account.email}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      {onOpenAvatarPicker && (
+                        <button
+                          type="button"
+                          className="kr-btn"
+                          style={{ height: 32, minHeight: 32, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
+                          onClick={() => {
+                            triggerHapticSafe("light");
+                            onOpenAvatarPicker();
+                          }}
+                        >
+                          {t("avatar.editEntryBtn")}
+                        </button>
+                      )}
                     </div>
-                    {account.email && (
-                      <div style={{ fontSize: 12, color: "var(--text-muted)" }}>{account.email}</div>
-                    )}
                     {account.cloud_url && (
                       <div
                         style={{

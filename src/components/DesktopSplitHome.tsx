@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { remoteApi } from "../api/remote";
 import { useOfficialAnnouncementsState } from "./UpdateAndAnnouncementCenter";
+import { UserAvatar } from "./UserAvatar";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -84,6 +85,8 @@ export interface DesktopSplitHomeProps {
   } | null;
   onCancelPendingConnect?: () => void;
   onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
+  localAvatar?: string;
+  onOpenAvatarPicker?: () => void;
 }
 
 type SidebarItem =
@@ -292,6 +295,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     pendingConnect = null,
     onCancelPendingConnect,
     onRemoveBookmark,
+    localAvatar = "",
+    onOpenAvatarPicker,
   } = props;
 
   const isMacClient =
@@ -765,9 +770,13 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 setUserMenuOpen((v) => !v);
               }}
             >
-              <span className="kr-pro-avatar">
-                {userTitle.slice(0, 1).toUpperCase()}
-              </span>
+              <UserAvatar
+                avatar={account?.avatar || localAvatar}
+                seed={account?.email || account?.device_id || userTitle}
+                size={24}
+                signedIn={Boolean(account?.signed_in || privateCloud?.enabled)}
+                online={Boolean(account?.cloud_online || privateCloud?.enabled)}
+              />
               <span className="kr-pro-tb-username">{userTitle}</span>
               {account?.signed_in && account.trust_mode === "temporary" && (
                 <span className="kr-pro-temp-pill">{t("proHome.tempLoginBadge")}</span>
@@ -809,6 +818,18 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     v{displayVersion}
                   </div>
                 </div>
+                {onOpenAvatarPicker && (
+                  <button
+                    type="button"
+                    className="kr-pro-dropdown-item"
+                    onClick={() => {
+                      setUserMenuOpen(false);
+                      onOpenAvatarPicker();
+                    }}
+                  >
+                    {t("avatar.editEntryBtn")}
+                  </button>
+                )}
                 <button
                   type="button"
                   className="kr-pro-dropdown-item"
