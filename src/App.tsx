@@ -2355,7 +2355,7 @@ export default function App() {
   const activeTargetId = activeTarget?.id ?? null;
   const activeTargetStatus = activeTarget?.status ?? null;
   const activeTargetRefresh = activeTarget?.refresh_rate ?? 60;
-  const targetStreamFps = userStreamFps ?? 60;
+  const targetStreamFps = userStreamFps ?? Math.min(144, Math.max(60, activeTargetRefresh));
   const [windowDocVisible, setWindowDocVisible] = useState<boolean>(() =>
     typeof document === "undefined" ? true : !document.hidden
   );
@@ -2763,7 +2763,7 @@ export default function App() {
     let bwWindowStart = performance.now();
     let bwWindowBytes = 0;
     let lastPktArriveAt = 0;
-    let expectedGapMs = 16.7;
+    let expectedGapMs = 0;
     const enqueueBuffer = (buf: ArrayBuffer) => {
       if (cancelled) return;
       remoteApi.recordSessionTraffic(activeHostId, buf.byteLength);
@@ -2772,14 +2772,18 @@ export default function App() {
       if (lastPktArriveAt > 0 && buf.byteLength > 20) {
         const gap = nowPerf - lastPktArriveAt;
         if (gap >= 2 && gap <= 75) {
-          const jitterSample = Math.abs(gap - expectedGapMs);
-          expectedGapMs = expectedGapMs * 0.85 + gap * 0.15;
-          liveTelemetryRef.current.jitterEmaMs = Math.round(
-            liveTelemetryRef.current.jitterEmaMs * 0.78 + jitterSample * 0.22
-          );
+          if (expectedGapMs <= 0) {
+            expectedGapMs = gap;
+          } else {
+            const jitterSample = Math.abs(gap - expectedGapMs);
+            expectedGapMs = expectedGapMs * 0.85 + gap * 0.15;
+            liveTelemetryRef.current.jitterEmaMs = Math.round(
+              liveTelemetryRef.current.jitterEmaMs * 0.78 + jitterSample * 0.22
+            );
+          }
         } else if (gap > 75) {
-          // Static-screen 0 KB/s idle skip followed by mouse wakeup: decay jitter instead of spiking!
-          expectedGapMs = 16.7;
+          // Static-screen 0 KB/s idle skip followed by mouse wakeup: re-seed expectedGapMs on next active interval!
+          expectedGapMs = 0;
           liveTelemetryRef.current.jitterEmaMs = Math.round(
             liveTelemetryRef.current.jitterEmaMs * 0.8
           );

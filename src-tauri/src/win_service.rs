@@ -194,7 +194,31 @@ pub fn get_windows_prelogin_status() -> WindowsPreloginStatus {
 }
 
 #[cfg(target_os = "windows")]
+fn lock_down_system_host_dir_acl() {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = fs::create_dir_all(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    // Restrict SystemHost (containing the 256-bit UAC bridge secret & host credentials) strictly to
+    // NT AUTHORITY\SYSTEM (S-1-5-18) and Builtin Administrators (S-1-5-32-544).
+    let _ = std::process::Command::new("icacls")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            WINDOWS_SYSTEM_HOST_DATA_DIR,
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)F",
+            "*S-1-5-32-544:(OI)(CI)F",
+        ])
+        .output();
+}
+
+#[cfg(target_os = "windows")]
 pub fn apply_windows_prelogin_install_elevated(user_data_dir: &Path) -> Result<(), String> {
+    apply_windows_service_install_elevated_opt(Some(user_data_dir))
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -203,7 +227,12 @@ pub fn apply_windows_prelogin_install_elevated(user_data_dir: &Path) -> Result<(
     let exe_resolved = fs::canonicalize(&exe_raw).unwrap_or(exe_raw);
     let exe = crate::autostart::normalize_windows_exe_path(&exe_resolved.to_string_lossy());
 
-    stage_windows_system_host_dir(user_data_dir)?;
+    if let Some(dir) = user_data_dir {
+        stage_windows_system_host_dir(dir)?;
+    } else {
+        let _ = fs::create_dir_all(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    }
+    lock_down_system_host_dir_acl();
 
     let _ = std::process::Command::new("reg")
         .creation_flags(CREATE_NO_WINDOW)
@@ -308,7 +337,82 @@ pub fn apply_windows_prelogin_install_elevated(user_data_dir: &Path) -> Result<(
         .args(["start", WINDOWS_SERVICE_NAME])
         .output();
 
+    let stamp_path = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR).join("service_stamp.json");
+    let stamp = serde_json::json!({
+        "version": kuku_proto::KUKU_APP_DISPLAY_VERSION,
+        "exe": exe,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&stamp) {
+        let _ = fs::write(&stamp_path, bytes);
+    }
+
     Ok(())
+}
+
+#[cfg(target_os = "windows")]
+pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&Path>) {
+    if !crate::desktop_host::is_process_elevated() {
+        return;
+    }
+    let Ok(exe_raw) = std::env::current_exe() else {
+        return;
+    };
+    let exe_resolved = fs::canonicalize(&exe_raw).unwrap_or(exe_raw);
+    let cur_exe = crate::autostart::normalize_windows_exe_path(&exe_resolved.to_string_lossy());
+    let cur_ver = kuku_proto::KUKU_APP_DISPLAY_VERSION;
+
+    let st = get_windows_prelogin_status();
+    let stamp_path = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR).join("service_stamp.json");
+    let stamp_matches = fs::read_to_string(&stamp_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .is_some_and(|v| {
+            let v_ver = v.get("version").and_then(|x| x.as_str()).unwrap_or("");
+            let v_exe = v.get("exe").and_then(|x| x.as_str()).unwrap_or("");
+            v_ver == cur_ver && v_exe.eq_ignore_ascii_case(&cur_exe)
+        });
+
+    if st.service_installed && st.service_running && stamp_matches {
+        if let Some(dir) = user_data_dir {
+            let src_marker = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR).join(SOURCE_USER_DIR_FILE);
+            if !src_marker.is_file() {
+                let _ = stage_windows_system_host_dir(dir);
+                lock_down_system_host_dir_acl();
+            }
+        }
+        return;
+    }
+
+    let _ = apply_windows_service_install_elevated_opt(user_data_dir);
+}
+
+#[cfg(target_os = "windows")]
+static LAST_UAC_SERVICE_NUDGE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "windows")]
+pub fn nudge_ensure_uac_service_async() {
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_UAC_SERVICE_NUDGE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 5_000 {
+        return;
+    }
+    if LAST_UAC_SERVICE_NUDGE_MS
+        .compare_exchange(
+            prev,
+            now_ms,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::Relaxed,
+        )
+        .is_ok()
+    {
+        std::thread::spawn(|| {
+            ensure_windows_uac_service_installed_and_running(None);
+        });
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -462,6 +566,7 @@ fn is_console_session_user_logged_in(session_id: u32) -> bool {
 /// session without initializing Edge WebView2 or any Win32 GUI window.
 #[cfg(target_os = "windows")]
 pub fn run_headless_loginwindow_agent() {
+    crate::desktop_host::mark_system_desktop_worker_mode();
     crate::desktop_host::init_process_dpi_awareness();
     let sys_dir = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR);
     let _ = fs::create_dir_all(&sys_dir);
@@ -669,7 +774,10 @@ fn report_scm_state(
 }
 
 #[cfg(target_os = "windows")]
-fn spawn_console_prelogin_worker(console_sid: u32) -> Option<windows::Win32::Foundation::HANDLE> {
+fn spawn_console_system_worker(
+    console_sid: u32,
+    cli_args: &str,
+) -> Option<windows::Win32::Foundation::HANDLE> {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
@@ -684,7 +792,7 @@ fn spawn_console_prelogin_worker(console_sid: u32) -> Option<windows::Win32::Fou
     let exe_raw = std::env::current_exe().ok()?;
     let exe_resolved = fs::canonicalize(&exe_raw).unwrap_or(exe_raw);
     let exe = crate::autostart::normalize_windows_exe_path(&exe_resolved.to_string_lossy());
-    let mut cmd_w: Vec<u16> = format!("\"{exe}\" --autostart --loginwindow-agent")
+    let mut cmd_w: Vec<u16> = format!("\"{exe}\" {cli_args}")
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -794,8 +902,10 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
     let _ = fs::create_dir_all(&handoff);
     let yield_flag = handoff.join("user_session_yield.flag");
     let _ = fs::remove_file(&yield_flag);
+    let uac_ep_path = uac_bridge_endpoint_path();
 
     let mut worker_proc: Option<(HANDLE, u32)> = None;
+    let mut uac_helper_proc: Option<(HANDLE, u32)> = None;
     let mut logged_in_ticks: u32 = 0;
 
     while !SERVICE_STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
@@ -808,6 +918,15 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                 worker_proc = None;
             }
         }
+        if let Some((h, _sid)) = uac_helper_proc {
+            let alive = unsafe { WaitForSingleObject(h, 0) == WAIT_TIMEOUT };
+            if !alive {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+                uac_helper_proc = None;
+            }
+        }
 
         let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
         if console_sid != 0 && console_sid != 0xFFFF_FFFF {
@@ -815,6 +934,13 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
             if !user_logged_in {
                 logged_in_ticks = 0;
                 let _ = fs::remove_file(&yield_flag);
+                if let Some((h, _)) = uac_helper_proc.take() {
+                    unsafe {
+                        let _ = TerminateProcess(h, 0);
+                        let _ = CloseHandle(h);
+                    }
+                    let _ = fs::remove_file(&uac_ep_path);
+                }
                 let wrong_session = worker_proc.is_some_and(|(_, sid)| sid != console_sid);
                 if wrong_session
                     && let Some((h, _)) = worker_proc.take()
@@ -826,32 +952,56 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                 }
                 if worker_proc.is_none() {
                     sync_from_registered_user_dir_to_system();
-                    if let Some(child_h) = spawn_console_prelogin_worker(console_sid) {
+                    if let Some(child_h) =
+                        spawn_console_system_worker(console_sid, "--autostart --loginwindow-agent")
+                    {
                         worker_proc = Some((child_h, console_sid));
                     }
                 }
-            } else if worker_proc.is_some() {
-                // Security & privacy guardrail: once an interactive user signs in, give at most
-                // ~6s for graceful handoff via `user_session_yield.flag`, then unconditionally
-                // terminate the headless SYSTEM pre-login worker so it NEVER lingers invisibly
-                // inside another user's desktop session.
-                logged_in_ticks = logged_in_ticks.saturating_add(1);
-                if yield_flag.exists() || logged_in_ticks >= 7 {
-                    let _ = fs::write(&yield_flag, b"user_logged_in");
-                    sync_cloud_session_back_to_user_dir(&PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR));
-                    if let Some((h, _)) = worker_proc.take() {
-                        unsafe {
-                            if WaitForSingleObject(h, 1200) == WAIT_TIMEOUT {
-                                let _ = TerminateProcess(h, 0);
+            } else {
+                if worker_proc.is_some() {
+                    // Security & privacy guardrail: once an interactive user signs in, give at most
+                    // ~4s for graceful handoff via `user_session_yield.flag`, then unconditionally
+                    // terminate the headless SYSTEM pre-login worker so it NEVER lingers invisibly
+                    // inside another user's desktop session.
+                    logged_in_ticks = logged_in_ticks.saturating_add(1);
+                    if yield_flag.exists() || logged_in_ticks >= 8 {
+                        let _ = fs::write(&yield_flag, b"user_logged_in");
+                        sync_cloud_session_back_to_user_dir(&PathBuf::from(
+                            WINDOWS_SYSTEM_HOST_DATA_DIR,
+                        ));
+                        if let Some((h, _)) = worker_proc.take() {
+                            unsafe {
+                                if WaitForSingleObject(h, 1200) == WAIT_TIMEOUT {
+                                    let _ = TerminateProcess(h, 0);
+                                }
+                                let _ = CloseHandle(h);
                             }
-                            let _ = CloseHandle(h);
                         }
                     }
+                }
+                // Keep the zero-GUI, loopback-only SYSTEM `--uac-helper` alive inside the active
+                // console session so the user's KuKu Remote host can view and click Windows UAC
+                // Secure Desktop (`WinSta0\Winlogon`) prompts without disconnecting or freezing!
+                let wrong_uac_sid = uac_helper_proc.is_some_and(|(_, sid)| sid != console_sid);
+                if wrong_uac_sid
+                    && let Some((h, _)) = uac_helper_proc.take()
+                {
+                    unsafe {
+                        let _ = TerminateProcess(h, 0);
+                        let _ = CloseHandle(h);
+                    }
+                    let _ = fs::remove_file(&uac_ep_path);
+                }
+                if uac_helper_proc.is_none()
+                    && let Some(child_h) = spawn_console_system_worker(console_sid, "--uac-helper")
+                {
+                    uac_helper_proc = Some((child_h, console_sid));
                 }
             }
         }
 
-        std::thread::sleep(std::time::Duration::from_millis(850));
+        std::thread::sleep(std::time::Duration::from_millis(450));
     }
 
     report_scm_state(SERVICE_STOP_PENDING, 0);
@@ -864,7 +1014,579 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
             let _ = CloseHandle(h);
         }
     }
+    if let Some((h, _)) = uac_helper_proc.take() {
+        unsafe {
+            let _ = TerminateProcess(h, 0);
+            let _ = CloseHandle(h);
+        }
+    }
+    let _ = fs::remove_file(&uac_ep_path);
     let _ = fs::remove_file(handoff.join("prelogin_listening.flag"));
     let _ = fs::remove_file(&yield_flag);
     report_scm_state(SERVICE_STOPPED, 0);
+}
+
+// ============================================================================
+// Windows SYSTEM Secure-Desktop (`WinSta0\Winlogon`) Bridge (`--uac-helper`)
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+const UAC_OP_CAPTURE: u8 = 0x01;
+#[cfg(target_os = "windows")]
+const UAC_OP_INPUT: u8 = 0x02;
+#[cfg(target_os = "windows")]
+const UAC_OP_COMBO: u8 = 0x03;
+
+#[cfg(target_os = "windows")]
+fn uac_bridge_endpoint_path() -> PathBuf {
+    PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR).join("uac_bridge_endpoint.json")
+}
+
+#[cfg(target_os = "windows")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UacBridgeEndpoint {
+    port: u16,
+    token_hex: String,
+    pid: u32,
+}
+
+#[cfg(target_os = "windows")]
+fn load_uac_bridge_endpoint() -> Option<(u16, [u8; 32], u32)> {
+    let raw = fs::read_to_string(uac_bridge_endpoint_path()).ok()?;
+    let ep: UacBridgeEndpoint = serde_json::from_str(&raw).ok()?;
+    if ep.port == 0 {
+        return None;
+    }
+    let tok_vec = kuku_proto::hex_decode_vec(&ep.token_hex).ok()?;
+    let tok: [u8; 32] = tok_vec.try_into().ok()?;
+    Some((ep.port, tok, ep.pid))
+}
+
+#[cfg(target_os = "windows")]
+pub fn uac_helper_pid_if_known() -> Option<u32> {
+    load_uac_bridge_endpoint().map(|(_, _, pid)| pid)
+}
+
+#[cfg(target_os = "windows")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UacCaptureReqPayload {
+    monitor: crate::desktop_host::DesktopMonitorInfo,
+    force_full: bool,
+}
+
+#[cfg(target_os = "windows")]
+enum UacInputJob {
+    Dispatch {
+        monitor: crate::desktop_host::DesktopMonitorInfo,
+        packet: kuku_proto::KrpInputPacket,
+        reply: std::sync::mpsc::SyncSender<bool>,
+    },
+    Combo {
+        combo: String,
+        reply: std::sync::mpsc::SyncSender<Result<String, String>>,
+    },
+}
+
+#[cfg(target_os = "windows")]
+struct UacCaptureDispatch {
+    monitor: crate::desktop_host::DesktopMonitorInfo,
+    force_full: bool,
+    reply: std::sync::mpsc::SyncSender<crate::desktop_host::UacHelperCaptureOutcome>,
+}
+
+#[cfg(target_os = "windows")]
+struct UacDesktopCaptureManager {
+    bound_desktop: String,
+    tx: Option<std::sync::mpsc::SyncSender<UacCaptureDispatch>>,
+}
+
+#[cfg(target_os = "windows")]
+impl UacDesktopCaptureManager {
+    fn new() -> Self {
+        Self {
+            bound_desktop: String::new(),
+            tx: None,
+        }
+    }
+
+    fn capture(
+        &mut self,
+        monitor: crate::desktop_host::DesktopMonitorInfo,
+        force_full: bool,
+    ) -> crate::desktop_host::UacHelperCaptureOutcome {
+        let cur_desk =
+            crate::desktop_host::query_active_input_desktop_name().unwrap_or_else(|| "Active".into());
+        let need_respawn = self.tx.is_none() || !self.bound_desktop.eq_ignore_ascii_case(&cur_desk);
+        if need_respawn {
+            self.tx = None;
+            let (tx, rx) = std::sync::mpsc::sync_channel::<UacCaptureDispatch>(2);
+            let expected_desk = cur_desk.clone();
+            std::thread::spawn(move || {
+                // Bind brand-new OS thread (0 HWNDs, 0 hooks) BEFORE any GDI/DXGI call!
+                if crate::desktop_host::bind_fresh_thread_to_active_input_desktop().is_none() {
+                    return;
+                }
+                let _ = expected_desk;
+                let mut state = crate::desktop_host::UacBoundCaptureState::new();
+                while let Ok(req) = rx.recv() {
+                    let out = state.capture(&req.monitor, req.force_full);
+                    let _ = req.reply.send(out);
+                }
+            });
+            self.bound_desktop = cur_desk;
+            self.tx = Some(tx);
+        }
+        let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+        let Some(ref tx) = self.tx else {
+            return crate::desktop_host::UacHelperCaptureOutcome::Unavailable;
+        };
+        if tx
+            .send(UacCaptureDispatch {
+                monitor,
+                force_full,
+                reply: rtx,
+            })
+            .is_err()
+        {
+            self.tx = None;
+            return crate::desktop_host::UacHelperCaptureOutcome::Unavailable;
+        }
+        rrx.recv_timeout(std::time::Duration::from_millis(220))
+            .unwrap_or(crate::desktop_host::UacHelperCaptureOutcome::Unavailable)
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct UacDesktopInputManager {
+    bound_desktop: String,
+    tx: Option<std::sync::mpsc::SyncSender<UacInputJob>>,
+}
+
+#[cfg(target_os = "windows")]
+impl UacDesktopInputManager {
+    fn new() -> Self {
+        Self {
+            bound_desktop: String::new(),
+            tx: None,
+        }
+    }
+
+    fn ensure_worker(&mut self) -> Option<&std::sync::mpsc::SyncSender<UacInputJob>> {
+        let cur_desk =
+            crate::desktop_host::query_active_input_desktop_name().unwrap_or_else(|| "Active".into());
+        let need_respawn = self.tx.is_none() || !self.bound_desktop.eq_ignore_ascii_case(&cur_desk);
+        if need_respawn {
+            self.tx = None;
+            let (tx, rx) = std::sync::mpsc::sync_channel::<UacInputJob>(32);
+            std::thread::spawn(move || {
+                if crate::desktop_host::bind_fresh_thread_to_active_input_desktop().is_none() {
+                    return;
+                }
+                let mut input_state = crate::desktop_host::DesktopInputState::default();
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        UacInputJob::Dispatch {
+                            monitor,
+                            packet,
+                            reply,
+                        } => {
+                            let ok = crate::desktop_host::dispatch_input_on_bound_desktop(
+                                &monitor,
+                                &mut input_state,
+                                &packet,
+                            )
+                            .is_ok();
+                            let _ = reply.send(ok);
+                        }
+                        UacInputJob::Combo { combo, reply } => {
+                            let res = crate::desktop_host::send_key_combo(&combo);
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            });
+            self.bound_desktop = cur_desk;
+            self.tx = Some(tx);
+        }
+        self.tx.as_ref()
+    }
+
+    fn dispatch(
+        &mut self,
+        monitor: crate::desktop_host::DesktopMonitorInfo,
+        packet: kuku_proto::KrpInputPacket,
+    ) -> bool {
+        let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+        let Some(tx) = self.ensure_worker() else {
+            return false;
+        };
+        if tx
+            .send(UacInputJob::Dispatch {
+                monitor,
+                packet,
+                reply: rtx,
+            })
+            .is_err()
+        {
+            self.tx = None;
+            return false;
+        }
+        rrx.recv_timeout(std::time::Duration::from_millis(180))
+            .unwrap_or(false)
+    }
+
+    fn send_combo(&mut self, combo: String) -> Result<String, String> {
+        let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
+        let Some(tx) = self.ensure_worker() else {
+            return Err("uac_input_worker_unavailable".into());
+        };
+        if tx
+            .send(UacInputJob::Combo { combo, reply: rtx })
+            .is_err()
+        {
+            self.tx = None;
+            return Err("uac_input_worker_disconnected".into());
+        }
+        rrx.recv_timeout(std::time::Duration::from_millis(250))
+            .unwrap_or_else(|_| Err("uac_combo_timeout".into()))
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_windows_uac_helper() {
+    use rand::RngCore;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+
+    crate::desktop_host::mark_system_desktop_worker_mode();
+    crate::desktop_host::init_process_dpi_awareness();
+    let _ = fs::create_dir_all(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    lock_down_system_host_dir_acl();
+
+    let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
+        return;
+    };
+    let Ok(local_addr) = listener.local_addr() else {
+        return;
+    };
+    let mut secret = [0u8; 32];
+    rand::rng().fill_bytes(&mut secret);
+
+    let ep = UacBridgeEndpoint {
+        port: local_addr.port(),
+        token_hex: kuku_proto::hex_encode(&secret),
+        pid: std::process::id(),
+    };
+    let ep_path = uac_bridge_endpoint_path();
+    let tmp_path = ep_path.with_extension("json.tmp");
+    if let Ok(bytes) = serde_json::to_vec(&ep)
+        && fs::write(&tmp_path, bytes).is_ok()
+    {
+        let _ = fs::rename(&tmp_path, &ep_path);
+    }
+
+    let cap_mgr = Arc::new(Mutex::new(UacDesktopCaptureManager::new()));
+    let inp_mgr = Arc::new(Mutex::new(UacDesktopInputManager::new()));
+    let active_conns = Arc::new(AtomicUsize::new(0));
+
+    for stream in listener.incoming().flatten() {
+        if active_conns.load(Ordering::Relaxed) >= 4 {
+            drop(stream);
+            continue;
+        }
+        active_conns.fetch_add(1, Ordering::SeqCst);
+        let cap_ref = Arc::clone(&cap_mgr);
+        let inp_ref = Arc::clone(&inp_mgr);
+        let conn_ref = Arc::clone(&active_conns);
+        std::thread::spawn(move || {
+            struct ConnGuard(Arc<AtomicUsize>);
+            impl Drop for ConnGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+            let _guard = ConnGuard(conn_ref);
+            let mut stream = stream;
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+
+            let mut peer_tok = [0u8; 32];
+            if stream.read_exact(&mut peer_tok).is_err() {
+                return;
+            }
+            let diff = peer_tok
+                .iter()
+                .zip(secret.iter())
+                .fold(0u8, |acc, (&a, &b)| acc | (a ^ b));
+            if diff != 0 {
+                return;
+            }
+
+            let mut hdr = [0u8; 5];
+            let mut payload = Vec::<u8>::with_capacity(1024);
+            while stream.read_exact(&mut hdr).is_ok() {
+                let op = hdr[0];
+                let plen = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                if plen > 65_536 {
+                    break;
+                }
+                payload.resize(plen, 0);
+                if plen > 0 && stream.read_exact(&mut payload).is_err() {
+                    break;
+                }
+                match op {
+                    UAC_OP_CAPTURE => {
+                        let Ok(req) = serde_json::from_slice::<UacCaptureReqPayload>(&payload) else {
+                            let _ = stream.write_all(&[0x02]);
+                            continue;
+                        };
+                        let outcome = cap_ref
+                            .lock()
+                            .map(|mut mgr| mgr.capture(req.monitor, req.force_full))
+                            .unwrap_or(crate::desktop_host::UacHelperCaptureOutcome::Unavailable);
+                        match outcome {
+                            crate::desktop_host::UacHelperCaptureOutcome::Unchanged => {
+                                if stream.write_all(&[0x00]).is_err() {
+                                    break;
+                                }
+                            }
+                            crate::desktop_host::UacHelperCaptureOutcome::Unavailable => {
+                                if stream.write_all(&[0x02]).is_err() {
+                                    break;
+                                }
+                            }
+                            crate::desktop_host::UacHelperCaptureOutcome::Frame(w, h, rgba) => {
+                                let mut resp_hdr = [0u8; 13];
+                                resp_hdr[0] = 0x01;
+                                resp_hdr[1..5].copy_from_slice(&w.to_le_bytes());
+                                resp_hdr[5..9].copy_from_slice(&h.to_le_bytes());
+                                resp_hdr[9..13].copy_from_slice(&(rgba.len() as u32).to_le_bytes());
+                                if stream.write_all(&resp_hdr).is_err()
+                                    || stream.write_all(&rgba).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    UAC_OP_INPUT => {
+                        if payload.len() < 4 {
+                            let _ = stream.write_all(&[0x00]);
+                            continue;
+                        }
+                        let mlen = u32::from_le_bytes([
+                            payload[0], payload[1], payload[2], payload[3],
+                        ]) as usize;
+                        if 4 + mlen > payload.len() {
+                            let _ = stream.write_all(&[0x00]);
+                            continue;
+                        }
+                        let ok = match (
+                            serde_json::from_slice::<crate::desktop_host::DesktopMonitorInfo>(
+                                &payload[4..4 + mlen],
+                            ),
+                            kuku_proto::KrpInputPacket::decode(&payload[4 + mlen..]),
+                        ) {
+                            (Ok(mon), Ok(pkt)) => inp_ref
+                                .lock()
+                                .map(|mut mgr| mgr.dispatch(mon, pkt))
+                                .unwrap_or(false),
+                            _ => false,
+                        };
+                        if stream.write_all(&[u8::from(ok)]).is_err() {
+                            break;
+                        }
+                    }
+                    UAC_OP_COMBO => {
+                        let combo = String::from_utf8_lossy(&payload).into_owned();
+                        let res = inp_ref
+                            .lock()
+                            .map(|mut mgr| mgr.send_combo(combo))
+                            .unwrap_or_else(|_| Err("uac_input_lock_poisoned".into()));
+                        let (tag, msg) = match res {
+                            Ok(s) => (0x01u8, s),
+                            Err(e) => (0x00u8, e),
+                        };
+                        let mb = msg.as_bytes();
+                        let mut rhdr = [0u8; 5];
+                        rhdr[0] = tag;
+                        rhdr[1..5].copy_from_slice(&(mb.len() as u32).to_le_bytes());
+                        if stream.write_all(&rhdr).is_err() || stream.write_all(mb).is_err() {
+                            break;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+struct UacClientSlot {
+    port: u16,
+    token: [u8; 32],
+    stream: std::net::TcpStream,
+}
+
+#[cfg(target_os = "windows")]
+static UAC_CLIENT_CONN: std::sync::OnceLock<std::sync::Mutex<Option<UacClientSlot>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn with_uac_bridge_stream<T, F>(mut op_fn: F) -> Option<T>
+where
+    F: FnMut(&mut std::net::TcpStream) -> std::io::Result<T>,
+{
+    use std::io::Write;
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+
+    let (port, token, _) = load_uac_bridge_endpoint()?;
+    let lock = UAC_CLIENT_CONN.get_or_init(|| std::sync::Mutex::new(None));
+    let mut guard = lock.lock().ok()?;
+
+    for attempt in 0..2 {
+        let need_connect = match guard.as_ref() {
+            Some(slot) => slot.port != port || slot.token != token,
+            None => true,
+        };
+        if need_connect {
+            *guard = None;
+            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+            let mut stream =
+                TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(120)).ok()?;
+            let _ = stream.set_nodelay(true);
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(260)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(180)));
+            stream.write_all(&token).ok()?;
+            *guard = Some(UacClientSlot {
+                port,
+                token,
+                stream,
+            });
+        }
+        if let Some(slot) = guard.as_mut() {
+            match op_fn(&mut slot.stream) {
+                Ok(val) => return Some(val),
+                Err(_) => {
+                    *guard = None;
+                    if attempt == 1 {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+pub fn uac_bridge_capture_monitor(
+    monitor: &crate::desktop_host::DesktopMonitorInfo,
+    force_full: bool,
+) -> Option<crate::desktop_host::UacHelperCaptureOutcome> {
+    use std::io::{Read, Write};
+
+    let payload = serde_json::to_vec(&UacCaptureReqPayload {
+        monitor: monitor.clone(),
+        force_full,
+    })
+    .ok()?;
+    let mut req_hdr = [0u8; 5];
+    req_hdr[0] = UAC_OP_CAPTURE;
+    req_hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+    with_uac_bridge_stream(|stream| {
+        stream.write_all(&req_hdr)?;
+        stream.write_all(&payload)?;
+        let mut tag = [0u8; 1];
+        stream.read_exact(&mut tag)?;
+        match tag[0] {
+            0x00 => Ok(crate::desktop_host::UacHelperCaptureOutcome::Unchanged),
+            0x01 => {
+                let mut meta = [0u8; 12];
+                stream.read_exact(&mut meta)?;
+                let w = u32::from_le_bytes([meta[0], meta[1], meta[2], meta[3]]);
+                let h = u32::from_le_bytes([meta[4], meta[5], meta[6], meta[7]]);
+                let rlen = u32::from_le_bytes([meta[8], meta[9], meta[10], meta[11]]) as usize;
+                if rlen == 0 || rlen > 48 * 1024 * 1024 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "invalid uac frame size",
+                    ));
+                }
+                let mut rgba = vec![0u8; rlen];
+                stream.read_exact(&mut rgba)?;
+                Ok(crate::desktop_host::UacHelperCaptureOutcome::Frame(
+                    w, h, rgba,
+                ))
+            }
+            _ => Ok(crate::desktop_host::UacHelperCaptureOutcome::Unavailable),
+        }
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub fn uac_bridge_dispatch_input(
+    monitor: &crate::desktop_host::DesktopMonitorInfo,
+    packet: &kuku_proto::KrpInputPacket,
+) -> bool {
+    use std::io::{Read, Write};
+
+    let Ok(mon_bytes) = serde_json::to_vec(monitor) else {
+        return false;
+    };
+    let pkt_bytes = packet.encode();
+    let total_len = 4 + mon_bytes.len() + pkt_bytes.len();
+    let mut req_hdr = [0u8; 5];
+    req_hdr[0] = UAC_OP_INPUT;
+    req_hdr[1..5].copy_from_slice(&(total_len as u32).to_le_bytes());
+    let mlen_le = (mon_bytes.len() as u32).to_le_bytes();
+
+    with_uac_bridge_stream(|stream| {
+        stream.write_all(&req_hdr)?;
+        stream.write_all(&mlen_le)?;
+        stream.write_all(&mon_bytes)?;
+        stream.write_all(&pkt_bytes)?;
+        let mut ack = [0u8; 1];
+        stream.read_exact(&mut ack)?;
+        Ok(ack[0] == 0x01)
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(target_os = "windows")]
+pub fn uac_bridge_send_key_combo(combo: &str) -> Option<Result<String, String>> {
+    use std::io::{Read, Write};
+
+    let cb = combo.as_bytes();
+    let mut req_hdr = [0u8; 5];
+    req_hdr[0] = UAC_OP_COMBO;
+    req_hdr[1..5].copy_from_slice(&(cb.len() as u32).to_le_bytes());
+
+    with_uac_bridge_stream(|stream| {
+        stream.write_all(&req_hdr)?;
+        stream.write_all(cb)?;
+        let mut rhdr = [0u8; 5];
+        stream.read_exact(&mut rhdr)?;
+        let mlen = u32::from_le_bytes([rhdr[1], rhdr[2], rhdr[3], rhdr[4]]) as usize;
+        if mlen > 16_384 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid combo reply",
+            ));
+        }
+        let mut msg = vec![0u8; mlen];
+        if mlen > 0 {
+            stream.read_exact(&mut msg)?;
+        }
+        let s = String::from_utf8_lossy(&msg).into_owned();
+        if rhdr[0] == 0x01 {
+            Ok(Ok(s))
+        } else {
+            Ok(Err(s))
+        }
+    })
 }

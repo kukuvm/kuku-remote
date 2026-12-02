@@ -1243,6 +1243,8 @@ impl SharedStreamHub {
             let mut last_captured_seq: u32 = 0;
             let mut next_out_seq: u32 = 0;
             let mut consecutive_enc_errors: u8 = 0;
+            let mut next_tick = tokio::time::Instant::now();
+            let mut last_motion_at = Instant::now();
 
             loop {
                 let step_cfg = {
@@ -1266,14 +1268,26 @@ impl SharedStreamHub {
                     }
                     let force_kf = std::mem::replace(&mut st.force_keyframe, false)
                         || next_out_seq == 0;
-                    (agg_eff_fps.clamp(12, 144), agg_bps, agg_max_h, all_hevc, force_kf)
+                    let ring_backlog = st.shared_ring.len();
+                    (
+                        agg_eff_fps.clamp(12, 144),
+                        agg_bps,
+                        agg_max_h,
+                        all_hevc,
+                        force_kf,
+                        ring_backlog,
+                    )
                 };
 
-                let (eff_fps, target_bps, max_h, prefer_hevc, force_kf) = step_cfg;
+                let (eff_fps, target_bps, max_h, prefer_hevc, force_kf, ring_backlog) = step_cfg;
+                if ring_backlog >= 12 && !force_kf {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    next_tick = tokio::time::Instant::now();
+                    continue;
+                }
                 let want_hevc = prefer_hevc && VideoToolboxH264Encoder::supports_hevc();
                 let frame_budget =
-                    Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(5_500));
-                let tick_started = tokio::time::Instant::now();
+                    Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(4_500));
 
                 if encoder.is_some() && encoder_hevc != want_hevc {
                     encoder = None;
@@ -1361,6 +1375,7 @@ impl SharedStreamHub {
                         }
                         consecutive_enc_errors = 0;
                         if let Some(mut unit) = unit_opt {
+                            last_motion_at = Instant::now();
                             next_out_seq = next_out_seq.wrapping_add(1).max(1);
                             unit.seq = next_out_seq;
                             let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
@@ -1376,7 +1391,13 @@ impl SharedStreamHub {
                             }
                             hub.frame_notify.notify_waiters();
                         } else if unchanged {
-                            tokio::time::sleep(Duration::from_millis(6)).await;
+                            let sleep_ms = if last_motion_at.elapsed() < Duration::from_millis(250) {
+                                1
+                            } else {
+                                5
+                            };
+                            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                            next_tick = tokio::time::Instant::now();
                             continue;
                         }
                     }
@@ -1389,9 +1410,12 @@ impl SharedStreamHub {
                     }
                 }
 
-                let elapsed = tick_started.elapsed();
-                if elapsed < frame_budget {
-                    tokio::time::sleep(frame_budget - elapsed).await;
+                next_tick += frame_budget;
+                let now_tk = tokio::time::Instant::now();
+                if next_tick > now_tk {
+                    tokio::time::sleep_until(next_tick).await;
+                } else if now_tk.duration_since(next_tick) > frame_budget * 2 {
+                    next_tick = now_tk;
                 }
             }
         });
@@ -1504,6 +1528,11 @@ async fn serve_krp_ws_stream(
     relay_ws_url_opt: Option<String>,
     relay_caps: Option<kuku_proto::RelayTransportCapabilities>,
 ) -> std::io::Result<()> {
+    let udp_stream_peer_addr = match &raw_stream {
+        WsStream::Udp(u) => Some(u.peer_addr),
+        _ => None,
+    };
+    let is_udp_stream_transport = udp_stream_peer_addr.is_some();
     let (mut reader, mut writer) = tokio::io::split(raw_stream);
     let mut chunk = [0u8; 32 * 1024];
     let mut rx_frag: Option<(u8, Vec<u8>)> = None;
@@ -1549,7 +1578,7 @@ async fn serve_krp_ws_stream(
     let mut last_sent_seq: u32 = 0;
     let mut prev_rgb565: Option<(u32, u32, Vec<u8>)> = None;
     let mut h264_failed = false;
-    let mut qos = VideoQosController::new_for_link(mask_outbound || !is_lan);
+    let mut qos = VideoQosController::new_for_link(mask_outbound);
     let mut cadence = AdaptiveFrameCadence::new(Instant::now());
     let mut last_user_input_at = Instant::now();
     let mut last_telemetry_at = Instant::now();
@@ -1557,6 +1586,7 @@ async fn serve_krp_ws_stream(
     let mut udp_loss_pli_window: (Instant, u8) = (Instant::now(), 0);
     let mut last_loss_pli_dedup: Option<(Instant, u32)> = None;
     let mut udp_demote_strikes: u8 = 0;
+    let mut any_udp_frame_acked = false;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut last_sent_audio_seq: u32 = 0;
     let mut auto_clipboard_enabled = false;
@@ -1882,7 +1912,14 @@ async fn serve_krp_ws_stream(
                     if bin.first() == Some(&OP_VIDEO_ACK) {
                         if let Ok(ack) = VideoFrameAck::decode(&bin) {
                             let now_ack = Instant::now();
-                            if ack.requests_keyframe() && ack.has_udp_loss_hint() {
+                            if !ack.requests_keyframe() && ack.acked_seq > 0 {
+                                any_udp_frame_acked = true;
+                            }
+                            if !is_udp_stream_transport
+                                && !any_udp_frame_acked
+                                && ack.requests_keyframe()
+                                && ack.has_udp_loss_hint()
+                            {
                                 let is_dup = last_loss_pli_dedup.is_some_and(|(prev_at, prev_seq)| {
                                     now_ack.saturating_duration_since(prev_at)
                                         < Duration::from_millis(320)
@@ -2055,7 +2092,11 @@ async fn serve_krp_ws_stream(
                         if bin.first() == Some(&OP_VIDEO_ACK) {
                             if let Ok(ack) = VideoFrameAck::decode(&bin) {
                                 let now_ack = Instant::now();
-                                if ack.requests_keyframe() && ack.has_udp_loss_hint() {
+                                if !is_udp_stream_transport
+                                    && !any_udp_frame_acked
+                                    && ack.requests_keyframe()
+                                    && ack.has_udp_loss_hint()
+                                {
                                     let is_dup = last_loss_pli_dedup.is_some_and(|(prev_at, prev_seq)| {
                                         now_ack.saturating_duration_since(prev_at)
                                             < Duration::from_millis(320)
@@ -2199,6 +2240,7 @@ async fn serve_krp_ws_stream(
                         &session_id,
                         &backend,
                         is_lan,
+                        mask_outbound,
                         is_self_hosted_relay,
                         e2ee_transcript_id.as_ref(),
                         peer_ip,
@@ -2269,6 +2311,9 @@ async fn serve_krp_ws_stream(
                                     }
                                 };
                                 if let Ok((uhandle, urx)) = mux.register_session(&ukey) {
+                                    if let Some(confirmed_sa) = udp_stream_peer_addr {
+                                        uhandle.preconfirm_peer(confirmed_sa);
+                                    }
                                     udp_inbound_rx = Some(urx);
                                     let _ = ctrl_tx.send(ServerCtrlOutbound::AttachUdp {
                                         handle: Arc::new(uhandle),
@@ -2439,7 +2484,7 @@ async fn serve_krp_ws_stream(
                         last_sent_cursor = None;
                         next_frame_at = tokio::time::Instant::now();
                         cadence = AdaptiveFrameCadence::new(Instant::now());
-                        qos.reset_for_link(mask_outbound || !is_lan);
+                        qos.reset_for_link(mask_outbound);
                         if subscribed_target.is_none() {
                             stream_hub.remove_session(&session_id);
                         }
@@ -2531,7 +2576,7 @@ async fn serve_krp_ws_stream(
                 let moving_fps = qos.effective_stream_fps(target_stream_fps, is_wan_or_relay);
                 let eff_hw_fps = cadence.effective_fps(moving_fps, wall_now);
                 frame_interval =
-                    Duration::from_micros((1_000_000 / eff_hw_fps.max(1) as u64).max(5_500));
+                    Duration::from_micros((1_000_000 / eff_hw_fps.max(1) as u64).max(4_500));
                 if wall_now.saturating_duration_since(last_telemetry_at)
                     >= Duration::from_millis(800)
                 {
@@ -2570,7 +2615,7 @@ async fn serve_krp_ws_stream(
                         is_wan_or_relay,
                         true,
                     );
-                    let max_drain = if is_lan_direct { 3 } else { 2 };
+                    let max_drain = 4;
                     for _ in 0..max_drain {
                         if video_tx.capacity() == 0 || !qos.can_send(Instant::now(), is_lan_direct) {
                             break;
@@ -2826,7 +2871,7 @@ async fn serve_krp_ws_stream(
                 } else if cadence.is_still(wall_check) {
                     Duration::from_millis(8)
                 } else {
-                    Duration::from_micros(2_200)
+                    Duration::from_micros(1_200)
                 };
                 tokio::time::Instant::now() + poll_dur
             } else {
@@ -2848,6 +2893,9 @@ async fn serve_krp_ws_stream(
                     && authenticated {
                         if bin.first() == Some(&OP_VIDEO_ACK) {
                             if let Ok(ack) = VideoFrameAck::decode(&bin) {
+                                if !ack.requests_keyframe() && ack.acked_seq > 0 {
+                                    any_udp_frame_acked = true;
+                                }
                                 qos.on_ack(ack, Instant::now());
                             }
                         } else if let Ok(pkt) = KrpInputPacket::decode(&bin) {
@@ -3119,6 +3167,7 @@ async fn handle_rpc_text(
     session_id: &str,
     backend: &Arc<dyn RemoteHostBackend>,
     is_lan: bool,
+    is_relay: bool,
     is_self_hosted_relay: bool,
     e2ee_transcript_id: Option<&[u8; 32]>,
     peer_ip: Option<IpAddr>,
@@ -3491,10 +3540,10 @@ async fn handle_rpc_text(
             max_fps,
             accepted_codecs,
         } => {
-            let eff_fps = effective_policy.effective_fps(max_fps, is_lan);
+            let eff_fps = effective_policy.effective_fps(max_fps, !is_relay);
             *target_stream_fps = eff_fps.max(1);
             *frame_interval =
-                Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(5_500));
+                Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(4_500));
             *subscribed_target = Some(target_id.clone());
             *active_input_target = Some(target_id.clone());
             *client_accepts_hevc = accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB);
@@ -3565,8 +3614,9 @@ async fn handle_rpc_text(
             package_name,
             orientation,
         } => {
-            let eff_fps = effective_policy.effective_fps(120, is_lan);
-            *frame_interval = Duration::from_millis((1000 / eff_fps.max(1)).max(6) as u64);
+            let eff_fps = effective_policy.effective_fps(120, !is_relay);
+            *frame_interval =
+                Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(4_500));
             *subscribed_target = Some(target_id.clone());
             *last_sent_seq = 0;
             let b = Arc::clone(backend);
@@ -4281,9 +4331,10 @@ async fn handle_rpc_text(
             bitrate_kbps,
         } => {
             if let Some(fps_req) = max_fps {
-                let eff_fps = effective_policy.effective_fps(fps_req, is_lan).max(1);
+                let eff_fps = effective_policy.effective_fps(fps_req, !is_relay).max(1);
                 *target_stream_fps = eff_fps;
-                *frame_interval = Duration::from_millis((1000 / eff_fps).max(6) as u64);
+                *frame_interval =
+                    Duration::from_micros((1_000_000 / eff_fps as u64).max(4_500));
                 backend.set_h264_fps(&target_id, eff_fps);
             }
             qos.apply_quality_preset(preset, max_height_px, bitrate_kbps);
@@ -5727,6 +5778,7 @@ pub(crate) struct VideoQosController {
     quality_tier: u8, // Always-Crisp FPS & pacing tier (0 = 144fps, 1 = 90fps, 2 = 60fps, 3 = 30fps, 4 = 18fps, 5 = 10fps; spatial resolution stays 1080p+ crisp!)
     ceiling_tier: Option<(u8, Instant)>,
     downswitch_times: VecDeque<Instant>,
+    last_ack_downswitch_at: Option<Instant>,
     fec: crate::udp_fast::FecSuppressionController,
     rtx_budget: RtxBudgetLedger,
     last_pli_keyframe_at: Option<Instant>,
@@ -5744,7 +5796,7 @@ pub(crate) struct VideoQosController {
 impl VideoQosController {
     const MAX_TIER: u8 = 5;
     const IN_FLIGHT_SAFETY_TIMEOUT: Duration = Duration::from_millis(2200);
-    const CEILING_MEMORY_TTL: Duration = Duration::from_millis(4500);
+    const CEILING_MEMORY_TTL: Duration = Duration::from_millis(2600);
     const MIN_RTT_FILTER_WINDOW: Duration = Duration::from_secs(10);
     const MIN_KEYFRAME_INTERVAL: Duration = Duration::from_millis(220);
     const DOWNSWITCH_WINDOW: Duration = Duration::from_secs(60);
@@ -5774,6 +5826,7 @@ impl VideoQosController {
             quality_tier: if is_wan_or_relay { 1 } else { 0 },
             ceiling_tier: None,
             downswitch_times: VecDeque::with_capacity(8),
+            last_ack_downswitch_at: None,
             fec: crate::udp_fast::FecSuppressionController::default(),
             rtx_budget: RtxBudgetLedger::new(now),
             last_pli_keyframe_at: None,
@@ -5825,6 +5878,7 @@ impl VideoQosController {
         };
         self.ceiling_tier = None;
         self.downswitch_times.clear();
+        self.last_ack_downswitch_at = None;
         self.fec.reset();
         self.rtx_budget.reset(now);
         self.last_pli_keyframe_at = None;
@@ -5905,16 +5959,16 @@ impl VideoQosController {
 
     fn max_in_flight_wan(&self) -> usize {
         if self.h264_active {
-            let base_kb = crate::net_profile::active_network_profile().wan_max_inflight_kb;
-            let max_cap = if base_kb >= 768 { 20 } else { 14 };
             let rtt_bdp_frames = if self.latest_rtt_ms > 1.0 {
-                ((self.latest_rtt_ms / 8.0).ceil() as usize + 10).clamp(12, max_cap)
+                ((self.latest_rtt_ms / 5.0).ceil() as usize + 14).clamp(18, 32)
             } else {
-                14.min(max_cap)
+                24
             };
             match self.quality_tier {
                 0 | 1 => rtt_bdp_frames,
-                2 | 3 => rtt_bdp_frames.min(12),
+                2 => rtt_bdp_frames.min(20),
+                3 => 14,
+                4 => 8,
                 _ => 4,
             }
         } else {
@@ -5927,16 +5981,21 @@ impl VideoQosController {
     }
 
     fn max_in_flight_wan_bytes(&self) -> usize {
-        let base_kb = crate::net_profile::active_network_profile()
+        let prof_kb = crate::net_profile::active_network_profile()
             .wan_max_inflight_kb
             .clamp(160, 8192) as usize;
+        let base_kb = if self.h264_active {
+            prof_kb.max(1536)
+        } else {
+            prof_kb
+        };
         match self.quality_tier {
             0 => base_kb * 1024,
             1 => (base_kb * 7 / 8).max(512) * 1024,
             2 => (base_kb * 3 / 4).max(384) * 1024,
-            3 => (base_kb * 13 / 32).max(256) * 1024,
-            4 => (base_kb * 5 / 16).max(160) * 1024,
-            _ => (base_kb / 4).max(128) * 1024,
+            3 => (prof_kb * 13 / 32).max(256) * 1024,
+            4 => (prof_kb * 5 / 16).max(160) * 1024,
+            _ => (prof_kb / 4).max(128) * 1024,
         }
     }
 
@@ -5971,6 +6030,7 @@ impl VideoQosController {
         };
         self.ceiling_tier = None;
         self.downswitch_times.clear();
+        self.last_ack_downswitch_at = None;
         self.congestion_scale = 1.0;
         if self.preset != prev_preset
             || self.quality_tier != prev_tier
@@ -6171,9 +6231,9 @@ impl VideoQosController {
 
         // Measure severe congestion strictly from standing queue growth above `baseline_rtt_ms`,
         // stepping down FPS tier only when bitrate trimming alone cannot clear the queue.
-        let congested = queue_delay_ms > 65.0
-            || ack.render_delay_ms > 65
-            || ack.jitter_ms > 65;
+        let congested = queue_delay_ms > 85.0
+            || ack.render_delay_ms > 80
+            || ack.jitter_ms > 75;
         let severe_congestion = queue_delay_ms > 180.0 || ack.jitter_ms > 140;
         let healthy = !early_overuse
             && queue_delay_ms < 28.0
@@ -6183,14 +6243,19 @@ impl VideoQosController {
         if congested {
             self.fec.on_sustained_overuse();
             self.consecutive_good = 0;
-            self.consecutive_bad = self.consecutive_bad.saturating_add(if severe_congestion { 2 } else { 1 });
-            if self.consecutive_bad >= 3 && self.quality_tier < Self::MAX_TIER {
+            self.consecutive_bad = self
+                .consecutive_bad
+                .saturating_add(if severe_congestion { 2 } else { 1 });
+            let ack_cooldown_ok = self
+                .last_ack_downswitch_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(280));
+            if self.consecutive_bad >= 3 && ack_cooldown_ok && self.quality_tier < Self::MAX_TIER {
                 self.consecutive_bad = 0;
                 if self.can_downswitch_tier(now, severe_congestion) {
+                    self.last_ack_downswitch_at = Some(now);
                     let prev_tier = self.quality_tier;
-                    let step = if severe_congestion { 2 } else { 1 };
-                    self.quality_tier = (self.quality_tier + step).min(Self::MAX_TIER);
-                    // Brief 3s ceiling prevents immediate oscillation while allowing rapid FPS recovery;
+                    self.quality_tier = (self.quality_tier + 1).min(Self::MAX_TIER);
+                    // Brief 2.6s ceiling prevents immediate oscillation while allowing rapid FPS recovery;
                     // NO forced IDR keyframe because coded resolution remains locked at crisp 1080p!
                     self.ceiling_tier = Some(((prev_tier + 1).min(Self::MAX_TIER), now));
                 }
@@ -6459,7 +6524,8 @@ impl VideoQosController {
             if self.congestion_scale < 0.999 {
                 raw_bps = ((f64::from(raw_bps) * self.congestion_scale) as u32).max(2_200_000);
             }
-            if self.in_flight.len() >= 3
+            if self.congestion_scale < 0.92
+                && self.in_flight.len() >= 3
                 && let Some(gp) = self.ewma_goodput_bps
                 && gp >= 1_200_000.0
             {

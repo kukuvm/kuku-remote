@@ -1237,6 +1237,14 @@ pub fn run() {
             win_service::run_windows_service_entry();
             return;
         }
+        if raw_args.iter().any(|a| a == "--uac-helper") {
+            win_service::run_windows_uac_helper();
+            return;
+        }
+        if raw_args.iter().any(|a| a == "--ensure-windows-service") {
+            win_service::ensure_windows_uac_service_installed_and_running(None);
+            return;
+        }
         if let Some(pos) = raw_args.iter().position(|a| a == "--install-windows-prelogin") {
             if let Some(dir) = raw_args.get(pos + 1) {
                 let _ = win_service::apply_windows_prelogin_install_elevated(Path::new(dir));
@@ -1385,6 +1393,15 @@ pub fn run() {
                 );
                 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
                 kuku_proto::spawn_detached_crash_watchdog(&crash_dir);
+                #[cfg(target_os = "windows")]
+                {
+                    let svc_boot_dir = boot_data_dir.clone();
+                    std::thread::spawn(move || {
+                        win_service::ensure_windows_uac_service_installed_and_running(Some(
+                            &svc_boot_dir,
+                        ));
+                    });
+                }
             }
         }
     }

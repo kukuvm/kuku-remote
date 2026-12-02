@@ -19,7 +19,7 @@ use kuku_proto::{CursorShapeSync, KrpInputPacket};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use kuku_proto::{CursorShapeKind, NavActionCode};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct DesktopMonitorInfo {
     pub id: String,
     pub name: String,
@@ -2579,12 +2579,17 @@ mod platform {
     pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
         enter_per_monitor_dpi_v2_thread();
         let cache = WIN_MONITOR_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        let mut prev_real: Option<Vec<DesktopMonitorInfo>> = None;
         if let Ok(guard) = cache.lock()
             && let Some((ref ts, ref cached)) = *guard
-            && ts.elapsed() < std::time::Duration::from_millis(1000)
             && !cached.is_empty()
         {
-            return cached.clone();
+            if ts.elapsed() < std::time::Duration::from_millis(1000) {
+                return cached.clone();
+            }
+            if cached.iter().any(|m| m.native_id != 0) {
+                prev_real = Some(cached.clone());
+            }
         }
         let mut list: Vec<DesktopMonitorInfo> = Vec::new();
         unsafe {
@@ -2596,6 +2601,9 @@ mod platform {
             );
         }
         if list.is_empty() {
+            if let Some(real_mons) = prev_real {
+                return real_mons;
+            }
             list.push(DesktopMonitorInfo {
                 id: "display-0".into(),
                 name: "Display 1 (Primary)".into(),
@@ -3522,16 +3530,16 @@ mod platform {
                 // Check if the running instance is the exact same version & executable path.
                 // If it's an older version (e.g. legacy <=0.1.8.0012 in %LOCALAPPDATA% with no
                 // running_instance.json), terminate the stale process and take over cleanly!
-                let same_instance = std::fs::read_to_string(&meta_path)
+                let existing_meta = std::fs::read_to_string(&meta_path)
                     .ok()
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                    .is_some_and(|v| {
-                        let v_ver = v.get("version").and_then(|x| x.as_str()).unwrap_or("");
-                        let v_exe = v.get("exe").and_then(|x| x.as_str()).unwrap_or("");
-                        v_ver == cur_ver
-                            && !cur_exe.is_empty()
-                            && v_exe.eq_ignore_ascii_case(&cur_exe)
-                    });
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+                let same_instance = existing_meta.as_ref().is_some_and(|v| {
+                    let v_ver = v.get("version").and_then(|x| x.as_str()).unwrap_or("");
+                    let v_exe = v.get("exe").and_then(|x| x.as_str()).unwrap_or("");
+                    v_ver == cur_ver
+                        && !cur_exe.is_empty()
+                        && v_exe.eq_ignore_ascii_case(&cur_exe)
+                });
                 if same_instance {
                     let _ = CloseHandle(h);
                     let _ = std::fs::write(data_dir.join("wake.signal"), b"wake");
@@ -3544,16 +3552,35 @@ mod platform {
                     return false;
                 }
                 let _ = CloseHandle(h);
-                let _ = std::process::Command::new("taskkill")
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args([
-                        "/F",
-                        "/FI",
-                        &format!("PID ne {}", std::process::id()),
-                        "/IM",
-                        "kuku-remote-app.exe",
-                    ])
-                    .output();
+                let old_pid = existing_meta
+                    .as_ref()
+                    .and_then(|v| v.get("pid").and_then(|x| x.as_u64()))
+                    .unwrap_or(0) as u32;
+                if old_pid > 0 && old_pid != std::process::id() {
+                    let _ = std::process::Command::new("taskkill")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args(["/F", "/PID", &old_pid.to_string()])
+                        .output();
+                } else {
+                    let helper_pid = crate::win_service::uac_helper_pid_if_known().unwrap_or(0);
+                    let mut tk_args = vec![
+                        "/F".to_owned(),
+                        "/FI".to_owned(),
+                        format!("PID ne {}", std::process::id()),
+                        "/FI".to_owned(),
+                        "SERVICES eq N/A".to_owned(),
+                    ];
+                    if helper_pid > 0 && helper_pid != std::process::id() {
+                        tk_args.push("/FI".to_owned());
+                        tk_args.push(format!("PID ne {helper_pid}"));
+                    }
+                    tk_args.push("/IM".to_owned());
+                    tk_args.push("kuku-remote-app.exe".to_owned());
+                    let _ = std::process::Command::new("taskkill")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .args(&tk_args)
+                        .output();
+                }
                 let mut acquired = false;
                 for _ in 0..15 {
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -3645,6 +3672,208 @@ mod platform {
 
     static WIN_LAST_DESKTOP_NAME: std::sync::OnceLock<std::sync::Mutex<String>> =
         std::sync::OnceLock::new();
+    static IS_SYSTEM_DESKTOP_WORKER: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static WIN_WAS_SECURE_DESKTOP: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    pub fn mark_system_desktop_worker_mode() {
+        IS_SYSTEM_DESKTOP_WORKER.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn is_process_elevated() -> bool {
+        is_process_elevated_win32()
+    }
+
+    pub fn is_secure_desktop_active() -> bool {
+        const DESKTOP_PROBE_ACCESS: u32 = 0x0002 | 0x0008 | 0x0100;
+        unsafe {
+            let h = OpenInputDesktop(0, 0, DESKTOP_PROBE_ACCESS);
+            if h.is_null() {
+                return true;
+            }
+            let name = query_desktop_name_win32(h).unwrap_or_default();
+            let _ = CloseDesktop(h);
+            !name.is_empty() && !name.eq_ignore_ascii_case("Default")
+        }
+    }
+
+    pub fn query_active_input_desktop_name() -> Option<String> {
+        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+        const DESKTOP_ALL_STD: u32 = 0x01FF;
+        unsafe {
+            let mut h = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+            if h.is_null() {
+                h = OpenInputDesktop(0, 0, DESKTOP_ALL_STD);
+            }
+            if h.is_null() {
+                return None;
+            }
+            let name = query_desktop_name_win32(h);
+            let _ = CloseDesktop(h);
+            name
+        }
+    }
+
+    /// Binds a freshly spawned OS thread (zero HWNDs / zero hooks, immune to `ERROR_BUSY 170`)
+    /// to the active Windows input desktop (`WinSta0\Default` or `WinSta0\Winlogon`).
+    pub fn bind_fresh_thread_to_active_input_desktop() -> Option<String> {
+        const GENERIC_ALL_ACCESS: u32 = 0x1000_0000;
+        const DESKTOP_ALL_STD: u32 = 0x01FF;
+        let name = unsafe {
+            let mut h = OpenInputDesktop(0, 0, GENERIC_ALL_ACCESS);
+            if h.is_null() {
+                h = OpenInputDesktop(0, 0, DESKTOP_ALL_STD);
+            }
+            if h.is_null() {
+                return None;
+            }
+            let name = query_desktop_name_win32(h);
+            let ok = SetThreadDesktop(h) != 0;
+            let _ = CloseDesktop(h);
+            if !ok {
+                return None;
+            }
+            name
+        };
+        enter_per_monitor_dpi_v2_thread();
+        Some(name.unwrap_or_else(|| "Active".to_owned()))
+    }
+
+    fn resolve_live_monitor_on_current_desktop(req_mon: &DesktopMonitorInfo) -> DesktopMonitorInfo {
+        let mut live: Vec<DesktopMonitorInfo> = Vec::new();
+        unsafe {
+            EnumDisplayMonitors(
+                ptr::null_mut(),
+                ptr::null(),
+                monitor_enum_cb,
+                (&mut live as *mut Vec<DesktopMonitorInfo>) as isize,
+            );
+        }
+        live.iter()
+            .find(|m| m.id == req_mon.id)
+            .or_else(|| {
+                live.iter()
+                    .find(|m| m.origin_x == req_mon.origin_x && m.origin_y == req_mon.origin_y)
+            })
+            .or_else(|| live.first())
+            .cloned()
+            .unwrap_or_else(|| req_mon.clone())
+    }
+
+    pub enum UacHelperCaptureOutcome {
+        Frame(u32, u32, Vec<u8>),
+        Unchanged,
+        Unavailable,
+    }
+
+    pub struct UacBoundCaptureState {
+        dxgi: Option<WinDxgiDuplicator>,
+        gdi: WinGdiCaptureCache,
+    }
+
+    impl Default for UacBoundCaptureState {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl UacBoundCaptureState {
+        pub fn new() -> Self {
+            Self {
+                dxgi: None,
+                gdi: WinGdiCaptureCache::empty(),
+            }
+        }
+
+        pub fn capture(
+            &mut self,
+            req_mon: &DesktopMonitorInfo,
+            force_full: bool,
+        ) -> UacHelperCaptureOutcome {
+            let mon = resolve_live_monitor_on_current_desktop(req_mon);
+            let needs_init = match self.dxgi.as_ref() {
+                Some(d) => !d.matches_monitor(&mon),
+                None => true,
+            };
+            if needs_init {
+                self.dxgi = WinDxgiDuplicator::try_create(&mon);
+            }
+            if let Some(ref mut dup) = self.dxgi {
+                let (outcome, lost) = dup.capture_rgba();
+                if lost {
+                    self.dxgi = None;
+                }
+                match outcome {
+                    DxgiCaptureOutcome::Frame(w, h, rgba) => {
+                        let hash = super::fast_hash_frame_u64(&rgba);
+                        if !force_full && self.gdi.has_hash && self.gdi.last_hash == hash {
+                            return UacHelperCaptureOutcome::Unchanged;
+                        }
+                        self.gdi.last_hash = hash;
+                        self.gdi.has_hash = true;
+                        return UacHelperCaptureOutcome::Frame(w, h, rgba);
+                    }
+                    DxgiCaptureOutcome::Unchanged => {
+                        if !force_full && self.gdi.has_hash {
+                            return UacHelperCaptureOutcome::Unchanged;
+                        }
+                    }
+                    DxgiCaptureOutcome::FallbackGdi => {}
+                }
+            }
+
+            let w = mon.width.clamp(320, 3840) as i32;
+            let h = mon.height.clamp(240, 2160) as i32;
+            unsafe {
+                let screen_dc = GetDC(ptr::null_mut());
+                if screen_dc.is_null() {
+                    return UacHelperCaptureOutcome::Unavailable;
+                }
+                if !self.gdi.ensure_surface(screen_dc, w, h) {
+                    ReleaseDC(ptr::null_mut(), screen_dc);
+                    return UacHelperCaptureOutcome::Unavailable;
+                }
+                // On `WinSta0\Winlogon`, include `CAPTUREBLT` so layered UAC `consent.exe` /
+                // Windows Security credential dialogs render cleanly if DXGI denies duplication.
+                let blt_ok = BitBlt(
+                    self.gdi.mem_dc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    screen_dc,
+                    mon.origin_x,
+                    mon.origin_y,
+                    SRCCOPY | CAPTUREBLT,
+                );
+                ReleaseDC(ptr::null_mut(), screen_dc);
+                if blt_ok == 0 {
+                    return UacHelperCaptureOutcome::Unavailable;
+                }
+                let total = (w as usize) * (h as usize) * 4;
+                let src = std::slice::from_raw_parts(self.gdi.bits as *const u8, total);
+                let hash = super::fast_hash_frame_u64(src);
+                if !force_full && self.gdi.has_hash && self.gdi.last_hash == hash {
+                    return UacHelperCaptureOutcome::Unchanged;
+                }
+                self.gdi.last_hash = hash;
+                self.gdi.has_hash = true;
+                let mut rgba = vec![255u8; total];
+                super::bgra_to_rgba_u32(src, &mut rgba);
+                UacHelperCaptureOutcome::Frame(w as u32, h as u32, rgba)
+            }
+        }
+    }
+
+    pub fn dispatch_input_on_bound_desktop(
+        req_mon: &DesktopMonitorInfo,
+        state: &mut DesktopInputState,
+        packet: &KrpInputPacket,
+    ) -> Result<(), String> {
+        let mon = resolve_live_monitor_on_current_desktop(req_mon);
+        dispatch_input(&mon, state, packet)
+    }
 
     fn query_desktop_name_win32(hdesk: *mut c_void) -> Option<String> {
         const UOI_NAME: i32 = 2;
@@ -3949,11 +4178,23 @@ mod platform {
                 apply_firewall_rules_elevated_direct(&exe);
             });
         }
+        let secure_with_svc = elevated
+            && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
+            && is_secure_desktop_active()
+            && crate::win_service::get_windows_prelogin_status().service_running;
         DesktopPermissionStatus {
             supported: true,
             platform: "windows".into(),
-            screen_capture_granted: probe_screen_capture_win32(false),
-            input_control_granted: probe_input_desktop_win32(),
+            screen_capture_granted: if secure_with_svc {
+                true
+            } else {
+                probe_screen_capture_win32(false)
+            },
+            input_control_granted: if secure_with_svc {
+                true
+            } else {
+                probe_input_desktop_win32()
+            },
             is_elevated: elevated,
             firewall_ready: fw_ready,
         }
@@ -4316,6 +4557,29 @@ mod platform {
     /// Session 0 or initial frame before first DWM present).
     pub fn capture_monitor_rgba_now(monitor: &DesktopMonitorInfo) -> Option<(u32, u32, u32, Vec<u8>)> {
         enter_per_monitor_dpi_v2_thread();
+        if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+            let secure_now = is_secure_desktop_active();
+            let was_secure = WIN_WAS_SECURE_DESKTOP.swap(secure_now, Ordering::SeqCst);
+            if secure_now != was_secure {
+                reset_win_capture_caches();
+            }
+            if secure_now {
+                match crate::win_service::uac_bridge_capture_monitor(monitor, !was_secure) {
+                    Some(UacHelperCaptureOutcome::Frame(w, h, rgba)) => {
+                        let seq = WIN_CAPTURE_SEQ
+                            .fetch_add(1, Ordering::Relaxed)
+                            .wrapping_add(1)
+                            .max(1);
+                        return Some((w, h, seq, rgba));
+                    }
+                    Some(UacHelperCaptureOutcome::Unchanged) => return None,
+                    _ => {
+                        crate::win_service::nudge_ensure_uac_service_async();
+                        return None;
+                    }
+                }
+            }
+        }
         let (_, desktop_switched) = sync_calling_thread_to_input_desktop();
         if desktop_switched {
             reset_win_capture_caches();
@@ -4395,7 +4659,9 @@ mod platform {
         if inputs.is_empty() {
             return;
         }
-        let _ = sync_calling_thread_to_input_desktop();
+        if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+            let _ = sync_calling_thread_to_input_desktop();
+        }
         unsafe {
             SendInput(
                 inputs.len() as u32,
@@ -4411,6 +4677,19 @@ mod platform {
         packet: &KrpInputPacket,
     ) -> Result<(), String> {
         enter_per_monitor_dpi_v2_thread();
+        if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+            if is_secure_desktop_active() {
+                WIN_WAS_SECURE_DESKTOP.store(true, Ordering::SeqCst);
+                state.last_buttons = 0;
+                if !crate::win_service::uac_bridge_dispatch_input(monitor, packet) {
+                    crate::win_service::nudge_ensure_uac_service_async();
+                }
+                return Ok(());
+            } else if WIN_WAS_SECURE_DESKTOP.swap(false, Ordering::SeqCst) {
+                reset_win_capture_caches();
+                state.last_buttons = 0;
+            }
+        }
         match packet {
             KrpInputPacket::PointerMouse {
                 relative,
@@ -4753,6 +5032,12 @@ mod platform {
     }
 
     pub fn send_key_combo(combo: &str) -> Result<String, String> {
+        if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
+            && (combo.trim().eq_ignore_ascii_case("ctrl_alt_del") || is_secure_desktop_active())
+            && let Some(res) = crate::win_service::uac_bridge_send_key_combo(combo)
+        {
+            return res;
+        }
         match combo.trim().to_ascii_lowercase().as_str() {
             "lock_screen" | "win_l" => {
                 unsafe {
@@ -5718,7 +6003,11 @@ pub use platform::{
 };
 
 #[cfg(target_os = "windows")]
-pub use platform::capture_monitor_rgba_now;
+pub use platform::{
+    UacBoundCaptureState, UacHelperCaptureOutcome, bind_fresh_thread_to_active_input_desktop,
+    capture_monitor_rgba_now, dispatch_input_on_bound_desktop, is_process_elevated,
+    mark_system_desktop_worker_mode, query_active_input_desktop_name,
+};
 
 #[cfg(test)]
 mod tests {

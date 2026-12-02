@@ -706,12 +706,81 @@ pub struct UdpReassemblyOutcome {
 #[derive(Default)]
 pub struct UdpVideoReassembler {
     last_completed_seq: u32,
+    completed_bitmap: u64,
     in_flight: HashMap<u32, PartialUdpFrame>,
 }
 
 impl UdpVideoReassembler {
+    const OOO_RECOVERY_GRACE: Duration = Duration::from_millis(220);
+
     pub fn has_inflight(&self) -> bool {
         !self.in_flight.is_empty()
+    }
+
+    fn is_already_completed(&self, frame_seq: u32) -> bool {
+        if self.last_completed_seq > 0 && frame_seq <= self.last_completed_seq {
+            return true;
+        }
+        if self.last_completed_seq > 0 {
+            let diff = frame_seq - self.last_completed_seq;
+            if (1..=64).contains(&diff) && (self.completed_bitmap & (1u64 << (diff - 1))) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn advance_completed_watermark(&mut self, completed_seq: u32, min_inflight_older: Option<u32>) {
+        let target_floor = match min_inflight_older {
+            Some(oldest_incomplete) => oldest_incomplete.saturating_sub(1),
+            None => completed_seq,
+        };
+        if completed_seq > self.last_completed_seq {
+            let diff = completed_seq - self.last_completed_seq;
+            if (1..=64).contains(&diff) {
+                self.completed_bitmap |= 1u64 << (diff - 1);
+            } else if diff > 64 {
+                self.last_completed_seq = completed_seq.saturating_sub(64);
+                self.completed_bitmap = 1u64 << 63;
+            }
+        }
+        if target_floor > self.last_completed_seq {
+            let shift = target_floor - self.last_completed_seq;
+            if shift >= 64 {
+                self.completed_bitmap = 0;
+            } else {
+                self.completed_bitmap >>= shift;
+            }
+            self.last_completed_seq = target_floor;
+        }
+        while (self.completed_bitmap & 1) != 0 {
+            let next_seq = self.last_completed_seq.wrapping_add(1);
+            if self.in_flight.contains_key(&next_seq) {
+                break;
+            }
+            self.last_completed_seq = next_seq;
+            self.completed_bitmap >>= 1;
+        }
+    }
+
+    fn collect_older_frame_nacks(
+        &mut self,
+        frame_seq: u32,
+        now: Instant,
+        out: &mut Vec<(u32, Vec<u16>)>,
+    ) {
+        for back in 1..=3u32 {
+            let prev_seq = frame_seq.wrapping_sub(back);
+            if let Some(prev_entry) = self.in_flight.get_mut(&prev_seq)
+                && now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
+                && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 24
+            {
+                let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total, now);
+                if !missing.is_empty() {
+                    out.push((prev_seq, missing));
+                }
+            }
+        }
     }
 
     /// RFC 8985-inspired Tail-Loss Probe (TLP) & 2nd-chance retry NACK scanner:
@@ -768,7 +837,7 @@ impl UdpVideoReassembler {
     fn evict_stale(&mut self, frame_seq: u32, now: Instant) -> bool {
         let mut loss_detected = false;
         self.in_flight.retain(|&s, f| {
-            let max_seq_gap = if f.frag_total >= 16 { 32 } else { 18 };
+            let max_seq_gap = if f.frag_total >= 16 { 48 } else { 32 };
             let expired = now.saturating_duration_since(f.started_at) >= Duration::from_millis(650)
                 || frame_seq.saturating_sub(s) >= max_seq_gap;
             if expired {
@@ -789,6 +858,7 @@ impl UdpVideoReassembler {
         frame_seq: u32,
         mut loss_detected: bool,
         nack_requests: Vec<(u32, Vec<u16>)>,
+        now: Instant,
     ) -> UdpReassemblyOutcome {
         let is_done = self
             .in_flight
@@ -815,11 +885,26 @@ impl UdpVideoReassembler {
         for part in finished.chunks.into_iter().flatten() {
             full.extend_from_slice(&part);
         }
-        if self.in_flight.iter().any(|(&s, _)| s < frame_seq) {
-            loss_detected = true;
-            self.in_flight.retain(|&s, _| s > frame_seq);
-        }
-        self.last_completed_seq = frame_seq;
+        self.in_flight.retain(|&s, f| {
+            if s >= frame_seq {
+                now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
+            } else {
+                // Keep young (<220ms) incomplete older frames alive so 1-RTT NACK/RTX + Parity FEC
+                // finish recovering out-of-order packets instead of firing premature PLI storms!
+                let keep = now.saturating_duration_since(f.started_at) < Self::OOO_RECOVERY_GRACE;
+                if !keep {
+                    loss_detected = true;
+                }
+                keep
+            }
+        });
+        let min_inflight_older = self
+            .in_flight
+            .keys()
+            .copied()
+            .filter(|&s| s < frame_seq)
+            .min();
+        self.advance_completed_watermark(frame_seq, min_inflight_older);
         UdpReassemblyOutcome {
             completed_frame: Some(full),
             loss_detected,
@@ -846,7 +931,7 @@ impl UdpVideoReassembler {
         if frag_total == 0
             || frag_idx >= frag_total
             || frag_total > MAX_VIDEO_FRAGS_PER_FRAME
-            || (self.last_completed_seq > 0 && frame_seq <= self.last_completed_seq)
+            || self.is_already_completed(frame_seq)
         {
             return UdpReassemblyOutcome::default();
         }
@@ -854,24 +939,15 @@ impl UdpVideoReassembler {
         // Single-datagram fast path (typical P-frames are 400–1100 bytes -> 1 UDP packet!)
         if frag_total == 1 {
             let mut nack_requests = Vec::new();
-            let prev_seq = frame_seq.wrapping_sub(1);
-            if let Some(prev_entry) = self.in_flight.get_mut(&prev_seq)
-                && now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
-                    && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 24
-                {
-                    let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total, now);
-                    if !missing.is_empty() {
-                        nack_requests.push((prev_seq, missing));
-                    }
-                }
+            if !is_rtx {
+                self.collect_older_frame_nacks(frame_seq, now, &mut nack_requests);
+            }
             let mut expired_older_loss = false;
             self.in_flight.retain(|&s, f| {
                 if s >= frame_seq {
                     now.saturating_duration_since(f.started_at) < Duration::from_millis(650)
                 } else {
-                    // Keep young (<140ms) incomplete older frames alive so NACK/RTX + Parity FEC
-                    // can finish recovering out-of-order packets instead of firing premature PLIs!
-                    let keep = now.saturating_duration_since(f.started_at) < Duration::from_millis(140);
+                    let keep = now.saturating_duration_since(f.started_at) < Self::OOO_RECOVERY_GRACE;
                     if !keep {
                         expired_older_loss = true;
                     }
@@ -884,10 +960,7 @@ impl UdpVideoReassembler {
                 .copied()
                 .filter(|&s| s < frame_seq)
                 .min();
-            self.last_completed_seq = match min_inflight_older {
-                Some(floor) => floor.saturating_sub(1),
-                None => frame_seq,
-            };
+            self.advance_completed_watermark(frame_seq, min_inflight_older);
             return UdpReassemblyOutcome {
                 completed_frame: Some(payload.to_vec()),
                 loss_detected: expired_older_loss,
@@ -899,17 +972,9 @@ impl UdpVideoReassembler {
 
         let loss_detected = self.evict_stale(frame_seq, now);
         let mut nack_requests: Vec<(u32, Vec<u16>)> = Vec::new();
-        let prev_seq = frame_seq.wrapping_sub(1);
-        if !is_rtx
-            && let Some(prev_entry) = self.in_flight.get_mut(&prev_seq)
-                && now.saturating_duration_since(prev_entry.started_at) < Duration::from_millis(380)
-                    && prev_entry.frag_total.saturating_sub(prev_entry.received_count) <= 24
-                {
-                    let missing = prev_entry.collect_unrecoverable_gap_nacks(prev_entry.frag_total, now);
-                    if !missing.is_empty() {
-                        nack_requests.push((prev_seq, missing));
-                    }
-                }
+        if !is_rtx {
+            self.collect_older_frame_nacks(frame_seq, now, &mut nack_requests);
+        }
 
         let entry = self
             .in_flight
@@ -965,7 +1030,7 @@ impl UdpVideoReassembler {
                 }
             }
         }
-        self.finalize_if_complete(frame_seq, loss_detected, nack_requests)
+        self.finalize_if_complete(frame_seq, loss_detected, nack_requests, now)
     }
 
     fn push_fec_parity(&mut self, plain: &[u8], now: Instant) -> UdpReassemblyOutcome {
@@ -983,7 +1048,7 @@ impl UdpVideoReassembler {
             || !(2..=8).contains(&group_count)
             || group_start.saturating_add(u16::from(group_count)) > frag_total
             || xor_payload.len() > MAX_UDP_VIDEO_CHUNK
-            || (self.last_completed_seq > 0 && frame_seq <= self.last_completed_seq)
+            || self.is_already_completed(frame_seq)
         {
             return UdpReassemblyOutcome::default();
         }
@@ -1035,7 +1100,7 @@ impl UdpVideoReassembler {
                 nack_requests.push((frame_seq, missing));
             }
         }
-        self.finalize_if_complete(frame_seq, loss_detected, nack_requests)
+        self.finalize_if_complete(frame_seq, loss_detected, nack_requests, now)
     }
 }
 
@@ -1198,6 +1263,13 @@ impl Drop for HostUdpSessionHandle {
 }
 
 impl HostUdpSessionHandle {
+    pub fn preconfirm_peer(&self, peer: SocketAddr) {
+        if let Ok(mut g) = self.slot.peer_addr.lock() {
+            *g = Some((peer, Instant::now()));
+        }
+        self.slot.rx_confirmed.store(true, Ordering::Relaxed);
+    }
+
     pub fn is_active(&self) -> bool {
         if !self.slot.rx_confirmed.load(Ordering::Relaxed) {
             return false;
@@ -1260,10 +1332,10 @@ impl HostUdpSessionHandle {
         };
         let is_lan_peer = crate::ws::is_private_lan_ip(&addr.ip());
         // Proactively attach lightweight 12.5% (`group_size = 8`) parity on multi-chunk WAN/Relay
-        // keyframes (`>= 10` chunks) so scene cuts & initial frames never freeze from single Wi-Fi tail drops!
+        // frames (`>= 4` chunks) so single Wi-Fi/5G/broadband drops recover in 0 RTT without stalling!
         let effective_fec = if fec_group_size == 0
             && !is_lan_peer
-            && encoded.len() >= MAX_UDP_VIDEO_CHUNK * 10
+            && encoded.len() >= MAX_UDP_VIDEO_CHUNK * 4
             && crate::net_profile::active_network_profile().fec_enabled
         {
             8
@@ -1303,9 +1375,9 @@ impl HostUdpSessionHandle {
             return false;
         };
         let total_dgrams = dgrams.len();
-        if is_lan_peer || total_dgrams <= 10 {
+        if is_lan_peer || total_dgrams <= 28 {
             for (idx, dgram) in dgrams.into_iter().enumerate() {
-                if idx > 0 && idx % 32 == 0 {
+                if idx > 0 && idx % 16 == 0 {
                     tokio::task::yield_now().await;
                 }
                 if self.mux.send_datagram(&dgram, addr).await.is_err() {
@@ -1313,16 +1385,16 @@ impl HostUdpSessionHandle {
                 }
             }
         } else {
-            // Smooth WAN/Relay Sub-Frame Micro-Pacing (Moonlight / WebRTC Pacer style):
-            // Space bursts into 8-packet (~9 KB) micro-trains across ~40-60% of a frame interval
-            // so shallow Wi-Fi AP, 5G PDCP, and PPPoE optical-modem buffers NEVER tail-drop!
+            // Smooth WAN/Relay Sub-Frame Micro-Pacing only for giant IDR bursts (`> 28` chunks / ~31 KB):
+            // avoid Windows 2–3ms `tokio::time::sleep` stalls on normal motion P-frames while capping
+            // giant IDR burst pacing strictly at `<= 3ms` total.
             let cur_bps = self.slot.target_bps.load(Ordering::Relaxed);
-            let pace_bps = (u64::from(cur_bps) * 8 / 5).clamp(12_000_000, 80_000_000);
-            let burst_bits: u64 = 8 * 1160 * 8;
-            let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(350, 1100);
+            let pace_bps = (u64::from(cur_bps) * 2).clamp(20_000_000, 120_000_000);
+            let burst_bits: u64 = 16 * 1160 * 8;
+            let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(350, 1000);
             let pace_started = Instant::now();
             for (idx, dgram) in dgrams.into_iter().enumerate() {
-                if idx > 0 && idx % 8 == 0 && pace_started.elapsed() < Duration::from_millis(5) {
+                if idx > 0 && idx % 16 == 0 && pace_started.elapsed() < Duration::from_millis(3) {
                     tokio::time::sleep(Duration::from_micros(pace_us)).await;
                 }
                 if self.mux.send_datagram(&dgram, addr).await.is_err() {
@@ -2219,5 +2291,78 @@ mod tests {
         let (kind2, _) = open_host_datagram(&client_cipher, &ack_buf[..n2]).unwrap();
         assert_eq!(kind2, UDP_PKT_PROBE_ACK);
         assert!(handle.is_active(), "bidirectional confirmation must activate HostUdpSessionHandle");
+    }
+
+    #[test]
+    fn out_of_order_multichunk_wan_frames_complete_rtx_without_false_loss_or_pli() {
+        let (key, _, _) = generate_udp_session_key();
+        let host_cipher = KrpUdpCipher::new(&key).unwrap();
+        let client_cipher = KrpUdpCipher::new(&key).unwrap();
+
+        let t0 = Instant::now();
+        let f100: Vec<u8> = (0..4200).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+        let f101: Vec<u8> = (0..3100).map(|i| ((i * 17 + 5) & 0xff) as u8).collect();
+        let f102: Vec<u8> = (0..2100).map(|i| ((i * 23 + 9) & 0xff) as u8).collect();
+
+        let mut rtx_cache = UdpRtxSentCache::new(t0);
+        rtx_cache.record_sent_frame(100, Arc::from(f100.as_slice()), t0);
+        let d100 = fragment_and_seal_video_frame_with_fec(&host_cipher, 100, &f100, 0).unwrap();
+        let d101 = fragment_and_seal_video_frame_with_fec(&host_cipher, 101, &f101, 0).unwrap();
+        let d102 = fragment_and_seal_video_frame_with_fec(&host_cipher, 102, &f102, 0).unwrap();
+        assert_eq!(d100.len(), 4);
+        assert_eq!(d101.len(), 3);
+        assert_eq!(d102.len(), 2);
+
+        let mut reasm = UdpVideoReassembler::default();
+        // Deliver frame 100 missing chunk #1 -> emits NACK (100, [1])
+        let mut nacks = Vec::new();
+        for (idx, dg) in d100.iter().enumerate() {
+            if idx == 1 {
+                continue;
+            }
+            let (kind, plain) = open_host_datagram(&client_cipher, dg).unwrap();
+            let out = reasm.push_datagram(kind, &plain, t0);
+            assert!(!out.loss_detected);
+            nacks.extend(out.nack_requests);
+        }
+        assert_eq!(nacks, vec![(100, vec![1])]);
+
+        // At +7ms and +14ms (144 FPS), multi-chunk frames 101 and 102 arrive intact BEFORE 35ms WAN RTX!
+        let mut got101 = None;
+        for dg in &d101 {
+            let (kind, plain) = open_host_datagram(&client_cipher, dg).unwrap();
+            let out = reasm.push_datagram(kind, &plain, t0 + Duration::from_millis(7));
+            assert!(!out.loss_detected, "young in-flight frame 100 must NOT be evicted by frame 101");
+            if let Some(f) = out.completed_frame {
+                got101 = Some(f);
+            }
+        }
+        assert_eq!(got101.unwrap(), f101);
+
+        let mut got102 = None;
+        for dg in &d102 {
+            let (kind, plain) = open_host_datagram(&client_cipher, dg).unwrap();
+            let out = reasm.push_datagram(kind, &plain, t0 + Duration::from_millis(14));
+            assert!(!out.loss_detected, "young in-flight frame 100 must NOT be evicted by frame 102");
+            if let Some(f) = out.completed_frame {
+                got102 = Some(f);
+            }
+        }
+        assert_eq!(got102.unwrap(), f102);
+
+        // At +35ms (1 WAN RTT), RTX chunk (100, #1) arrives and completes frame 100 cleanly!
+        let rtx_plain = rtx_cache
+            .fetch_for_rtx(100, 1, t0 + Duration::from_millis(34))
+            .unwrap();
+        let rtx_dg = host_cipher
+            .seal_datagram(UDP_PKT_VIDEO_RTX, DIR_HOST_TO_CLIENT, &rtx_plain)
+            .unwrap();
+        let (rtx_kind, rtx_opened) = open_host_datagram(&client_cipher, &rtx_dg).unwrap();
+        let done100 = reasm.push_datagram(rtx_kind, &rtx_opened, t0 + Duration::from_millis(35));
+        assert!(done100.rtx_recovered);
+        assert!(!done100.loss_detected);
+        assert_eq!(done100.completed_frame.unwrap(), f100);
+        assert_eq!(reasm.last_completed_seq, 102);
+        assert!(!reasm.has_inflight());
     }
 }

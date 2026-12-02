@@ -23,9 +23,14 @@
   ${If} $0 != ""
     WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "KuKuRemote" '"$INSTDIR\kuku-remote-app.exe" --autostart'
   ${EndIf}
+  ; Register & start KuKuRemoteService (LocalSystem) so UAC Secure Desktop (WinSta0\Winlogon)
+  ; capture and click/keyboard control work immediately after install with zero extra prompts.
+  nsExec::ExecToLog '"$INSTDIR\kuku-remote-app.exe" --ensure-windows-service'
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  nsExec::ExecToLog 'sc stop KuKuRemoteService'
+  nsExec::ExecToLog 'sc delete KuKuRemoteService'
   nsExec::ExecToLog 'taskkill /F /IM kuku-remote-app.exe /T'
   Sleep 300
 !macroend
