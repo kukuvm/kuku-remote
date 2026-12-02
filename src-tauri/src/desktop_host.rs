@@ -3522,27 +3522,96 @@ mod platform {
         if allow_multi {
             return true;
         }
+        use std::os::windows::process::CommandExt;
         const ERROR_ALREADY_EXISTS: u32 = 183;
         const SW_RESTORE: i32 = 9;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        let cur_ver = kuku_proto::KUKU_APP_DISPLAY_VERSION;
+        let cur_exe = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let meta_path = data_dir.join("running_instance.json");
+        let write_meta = || {
+            let _ = std::fs::create_dir_all(data_dir);
+            let payload = serde_json::json!({
+                "pid": std::process::id(),
+                "version": cur_ver,
+                "exe": cur_exe,
+            });
+            if let Ok(bytes) = serde_json::to_vec(&payload) {
+                let _ = std::fs::write(&meta_path, bytes);
+            }
+        };
+
         let name = wide_z(r"Local\KuKuRemoteSingleInstanceMutex");
         unsafe {
-            let h = CreateMutexW(ptr::null_mut(), 0, name.as_ptr());
+            let mut h = CreateMutexW(ptr::null_mut(), 0, name.as_ptr());
             if h.is_null() {
                 return true;
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
-                let _ = CloseHandle(h);
-                let _ = std::fs::write(data_dir.join("wake.signal"), b"wake");
-                let win_title = wide_z("KuKu Remote");
-                let hwnd = FindWindowW(ptr::null(), win_title.as_ptr());
-                if !hwnd.is_null() {
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
+                // Check if the running instance is the exact same version & executable path.
+                // If it's an older version (e.g. legacy <=0.1.8.0012 in %LOCALAPPDATA% with no
+                // running_instance.json), terminate the stale process and take over cleanly!
+                let same_instance = std::fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .is_some_and(|v| {
+                        let v_ver = v.get("version").and_then(|x| x.as_str()).unwrap_or("");
+                        let v_exe = v.get("exe").and_then(|x| x.as_str()).unwrap_or("");
+                        v_ver == cur_ver
+                            && !cur_exe.is_empty()
+                            && v_exe.eq_ignore_ascii_case(&cur_exe)
+                    });
+                if same_instance {
+                    let _ = CloseHandle(h);
+                    let _ = std::fs::write(data_dir.join("wake.signal"), b"wake");
+                    let win_title = wide_z("KuKu Remote");
+                    let hwnd = FindWindowW(ptr::null(), win_title.as_ptr());
+                    if !hwnd.is_null() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                        let _ = SetForegroundWindow(hwnd);
+                    }
+                    return false;
                 }
-                return false;
+                let _ = CloseHandle(h);
+                let _ = std::process::Command::new("taskkill")
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "/F",
+                        "/FI",
+                        &format!("PID ne {}", std::process::id()),
+                        "/IM",
+                        "kuku-remote-app.exe",
+                    ])
+                    .output();
+                let mut acquired = false;
+                for _ in 0..15 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    h = CreateMutexW(ptr::null_mut(), 0, name.as_ptr());
+                    if h.is_null() {
+                        acquired = true;
+                        break;
+                    }
+                    if GetLastError() != ERROR_ALREADY_EXISTS {
+                        WIN_SINGLE_INSTANCE_MUTEX
+                            .store(h as usize, std::sync::atomic::Ordering::SeqCst);
+                        acquired = true;
+                        break;
+                    }
+                    let _ = CloseHandle(h);
+                }
+                if !acquired {
+                    return false;
+                }
+                write_meta();
+                return true;
             }
             WIN_SINGLE_INSTANCE_MUTEX
                 .store(h as usize, std::sync::atomic::Ordering::SeqCst);
+            write_meta();
             true
         }
     }
