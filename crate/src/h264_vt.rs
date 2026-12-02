@@ -106,8 +106,124 @@ pub(crate) fn rgba_to_nv12_into_slice(
         return Err("invalid dimensions or short buffer for NV12 conversion".into());
     }
     let (y_plane, uv_plane) = out_nv12[..total_nv12].split_at_mut(y_size);
-    convert_rgba_band_to_nv12(rgba, src_stride, ew, 0, y_plane, uv_plane);
+    if ew.saturating_mul(eh) >= 1280 * 720 && eh >= 8 {
+        let mut band_h = (eh / 4) & !1;
+        if band_h < 2 {
+            band_h = 2;
+        }
+        std::thread::scope(|scope| {
+            let mut rem_y = y_plane;
+            let mut rem_uv = uv_plane;
+            let mut row = 0usize;
+            for idx in 0..4 {
+                if row >= eh {
+                    break;
+                }
+                let rows = if idx == 3 {
+                    eh - row
+                } else {
+                    band_h.min(eh - row)
+                };
+                if rows == 0 {
+                    break;
+                }
+                let (yb, next_y) = rem_y.split_at_mut(rows * ew);
+                let (uvb, next_uv) = rem_uv.split_at_mut((rows / 2) * ew);
+                rem_y = next_y;
+                rem_uv = next_uv;
+                let start_row = row;
+                row += rows;
+                scope.spawn(move || {
+                    convert_rgba_band_to_nv12(rgba, src_stride, ew, start_row, yb, uvb);
+                });
+            }
+        });
+    } else {
+        convert_rgba_band_to_nv12(rgba, src_stride, ew, 0, y_plane, uv_plane);
+    }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct ScaledNv12Params {
+    src_stride: usize,
+    sw: usize,
+    sh: usize,
+    dw: usize,
+    step_x_fp: u64,
+    step_y_fp: u64,
+}
+
+fn convert_rgba_scaled_band_to_nv12(
+    rgba: &[u8],
+    params: ScaledNv12Params,
+    dy_start: usize,
+    y_band: &mut [u8],
+    uv_band: &mut [u8],
+) {
+    let ScaledNv12Params {
+        src_stride,
+        sw,
+        sh,
+        dw,
+        step_x_fp,
+        step_y_fp,
+    } = params;
+    let band_rows = y_band.len() / dw;
+    for local_dy in (0..band_rows).step_by(2) {
+        let dy = dy_start + local_dy;
+        let sy0 =
+            ((((dy as u64) * step_y_fp) + (step_y_fp >> 1)) >> 16).min((sh - 1) as u64) as usize;
+        let sy1 = (((((dy + 1) as u64) * step_y_fp) + (step_y_fp >> 1)) >> 16)
+            .min((sh - 1) as u64) as usize;
+        let src_row0 = &rgba[sy0 * src_stride..sy0 * src_stride + src_stride];
+        let src_row1 = &rgba[sy1 * src_stride..sy1 * src_stride + src_stride];
+        let (y_row0, y_row1) = y_band[local_dy * dw..(local_dy + 2) * dw].split_at_mut(dw);
+        let uv_row = &mut uv_band[(local_dy / 2) * dw..(local_dy / 2 + 1) * dw];
+
+        for dx in (0..dw).step_by(2) {
+            let sx0 = ((((dx as u64) * step_x_fp) + (step_x_fp >> 1)) >> 16)
+                .min((sw - 1) as u64) as usize
+                * 4;
+            let sx1 = (((((dx + 1) as u64) * step_x_fp) + (step_x_fp >> 1)) >> 16)
+                .min((sw - 1) as u64) as usize
+                * 4;
+
+            let r_00 = i32::from(src_row0[sx0]);
+            let g_00 = i32::from(src_row0[sx0 + 1]);
+            let b_00 = i32::from(src_row0[sx0 + 2]);
+
+            let r_01 = i32::from(src_row0[sx1]);
+            let g_01 = i32::from(src_row0[sx1 + 1]);
+            let b_01 = i32::from(src_row0[sx1 + 2]);
+
+            let r_10 = i32::from(src_row1[sx0]);
+            let g_10 = i32::from(src_row1[sx0 + 1]);
+            let b_10 = i32::from(src_row1[sx0 + 2]);
+
+            let r_11 = i32::from(src_row1[sx1]);
+            let g_11 = i32::from(src_row1[sx1 + 1]);
+            let b_11 = i32::from(src_row1[sx1 + 2]);
+
+            y_row0[dx] =
+                (((47 * r_00 + 157 * g_00 + 16 * b_00 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row0[dx + 1] =
+                (((47 * r_01 + 157 * g_01 + 16 * b_01 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row1[dx] =
+                (((47 * r_10 + 157 * g_10 + 16 * b_10 + 128) >> 8) + 16).clamp(16, 235) as u8;
+            y_row1[dx + 1] =
+                (((47 * r_11 + 157 * g_11 + 16 * b_11 + 128) >> 8) + 16).clamp(16, 235) as u8;
+
+            let r_avg = (r_00 + r_01 + r_10 + r_11 + 2) >> 2;
+            let g_avg = (g_00 + g_01 + g_10 + g_11 + 2) >> 2;
+            let b_avg = (b_00 + b_01 + b_10 + b_11 + 2) >> 2;
+
+            uv_row[dx] = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128)
+                .clamp(16, 240) as u8;
+            uv_row[dx + 1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128)
+                .clamp(16, 240) as u8;
+        }
+    }
 }
 
 /// Fused single-pass RGBA8888 (`src_w x src_h`) -> BT.709 NV12 (`dst_w x dst_h`) converter directly
@@ -145,49 +261,49 @@ pub(crate) fn rgba_to_nv12_scaled_into_slice(
     }
 
     let (y_plane, uv_plane) = out_nv12[..total_nv12].split_at_mut(y_size);
-    let step_x_fp = ((sw as u64) << 16) / (dw as u64);
-    let step_y_fp = ((sh as u64) << 16) / (dh as u64);
+    let params = ScaledNv12Params {
+        src_stride,
+        sw,
+        sh,
+        dw,
+        step_x_fp: ((sw as u64) << 16) / (dw as u64),
+        step_y_fp: ((sh as u64) << 16) / (dh as u64),
+    };
 
-    for dy in (0..dh).step_by(2) {
-        let sy0 = ((((dy as u64) * step_y_fp) + (step_y_fp >> 1)) >> 16).min((sh - 1) as u64) as usize;
-        let sy1 = (((((dy + 1) as u64) * step_y_fp) + (step_y_fp >> 1)) >> 16).min((sh - 1) as u64) as usize;
-        let src_row0 = &rgba[sy0 * src_stride..sy0 * src_stride + src_stride];
-        let src_row1 = &rgba[sy1 * src_stride..sy1 * src_stride + src_stride];
-        let (y_row0, y_row1) = y_plane[dy * dw..(dy + 2) * dw].split_at_mut(dw);
-        let uv_row = &mut uv_plane[(dy / 2) * dw..(dy / 2 + 1) * dw];
-
-        for dx in (0..dw).step_by(2) {
-            let sx0 = ((((dx as u64) * step_x_fp) + (step_x_fp >> 1)) >> 16).min((sw - 1) as u64) as usize * 4;
-            let sx1 = (((((dx + 1) as u64) * step_x_fp) + (step_x_fp >> 1)) >> 16).min((sw - 1) as u64) as usize * 4;
-
-            let r_00 = i32::from(src_row0[sx0]);
-            let g_00 = i32::from(src_row0[sx0 + 1]);
-            let b_00 = i32::from(src_row0[sx0 + 2]);
-
-            let r_01 = i32::from(src_row0[sx1]);
-            let g_01 = i32::from(src_row0[sx1 + 1]);
-            let b_01 = i32::from(src_row0[sx1 + 2]);
-
-            let r_10 = i32::from(src_row1[sx0]);
-            let g_10 = i32::from(src_row1[sx0 + 1]);
-            let b_10 = i32::from(src_row1[sx0 + 2]);
-
-            let r_11 = i32::from(src_row1[sx1]);
-            let g_11 = i32::from(src_row1[sx1 + 1]);
-            let b_11 = i32::from(src_row1[sx1 + 2]);
-
-            y_row0[dx] = (((47 * r_00 + 157 * g_00 + 16 * b_00 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row0[dx + 1] = (((47 * r_01 + 157 * g_01 + 16 * b_01 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row1[dx] = (((47 * r_10 + 157 * g_10 + 16 * b_10 + 128) >> 8) + 16).clamp(16, 235) as u8;
-            y_row1[dx + 1] = (((47 * r_11 + 157 * g_11 + 16 * b_11 + 128) >> 8) + 16).clamp(16, 235) as u8;
-
-            let r_avg = (r_00 + r_01 + r_10 + r_11 + 2) >> 2;
-            let g_avg = (g_00 + g_01 + g_10 + g_11 + 2) >> 2;
-            let b_avg = (b_00 + b_01 + b_10 + b_11 + 2) >> 2;
-
-            uv_row[dx] = (((-26 * r_avg - 87 * g_avg + 112 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
-            uv_row[dx + 1] = (((112 * r_avg - 102 * g_avg - 10 * b_avg + 128) >> 8) + 128).clamp(16, 240) as u8;
+    if dw.saturating_mul(dh) >= 1280 * 720 && dh >= 8 {
+        let mut band_h = (dh / 4) & !1;
+        if band_h < 2 {
+            band_h = 2;
         }
+        std::thread::scope(|scope| {
+            let mut rem_y = y_plane;
+            let mut rem_uv = uv_plane;
+            let mut row = 0usize;
+            for idx in 0..4 {
+                if row >= dh {
+                    break;
+                }
+                let rows = if idx == 3 {
+                    dh - row
+                } else {
+                    band_h.min(dh - row)
+                };
+                if rows == 0 {
+                    break;
+                }
+                let (yb, next_y) = rem_y.split_at_mut(rows * dw);
+                let (uvb, next_uv) = rem_uv.split_at_mut((rows / 2) * dw);
+                rem_y = next_y;
+                rem_uv = next_uv;
+                let start_row = row;
+                row += rows;
+                scope.spawn(move || {
+                    convert_rgba_scaled_band_to_nv12(rgba, params, start_row, yb, uvb);
+                });
+            }
+        });
+    } else {
+        convert_rgba_scaled_band_to_nv12(rgba, params, 0, y_plane, uv_plane);
     }
     Ok(())
 }
@@ -1307,18 +1423,22 @@ mod win_mf {
         }
     }
 
+    static WIN_ASYNC_MFT_DISABLED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
     pub struct VideoToolboxH264Encoder {
         transform: IMFTransform,
         codec_api: Option<ICodecAPI>,
         event_gen: Option<windows::Win32::Media::MediaFoundation::IMFMediaEventGenerator>,
         is_async_mft: bool,
         provides_output_samples: bool,
-        input_ring: [(IMFSample, windows::Win32::Media::MediaFoundation::IMFMediaBuffer); 2],
+        input_ring: Vec<(IMFSample, windows::Win32::Media::MediaFoundation::IMFMediaBuffer)>,
         reusable_out_sample: Option<IMFSample>,
         cached_sps: Vec<u8>,
         cached_pps: Vec<u8>,
         need_input_credits: u32,
         async_empty_streak: u32,
+        has_emitted_any_frame: bool,
         width: u32,
         height: u32,
         fps: u32,
@@ -1331,6 +1451,39 @@ mod win_mf {
     unsafe impl Send for VideoToolboxH264Encoder {}
 
     impl VideoToolboxH264Encoder {
+        /// Microsoft's built-in CPU H.264 MFT (`CLSID_CMS_H264_ENCODER_MFT` / `mfh264enc.dll`)
+        /// rejects widths > 2048 (`1920x1088` ceiling). Proportionally clamp CPU-MFT dimensions
+        /// so 2K/4K Windows monitors never fail `SetOutputType` during CPU fallback!
+        fn clamp_cpu_mft_dims(w: u32, h: u32) -> (u32, u32) {
+            let mut dw = (w & !1).max(16);
+            let mut dh = (h & !1).max(16);
+            if dw > 1920 || dh > 1080 {
+                let scale_w = 1920.0 / (dw as f64);
+                let scale_h = 1080.0 / (dh as f64);
+                let scale = scale_w.min(scale_h);
+                dw = (((dw as f64 * scale).round() as u32) & !1).clamp(16, 1920);
+                dh = (((dh as f64 * scale).round() as u32) & !1).clamp(16, 1080);
+            }
+            (dw, dh)
+        }
+
+        unsafe fn apply_low_latency_props(api: &ICodecAPI, fps_clamped: u32, bps_clamped: u32) {
+            unsafe {
+                let v_true = make_variant_bool_true();
+                let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
+                let v_zero_b = make_variant_u32(0);
+                let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &v_zero_b);
+                let v_speed = make_variant_u32(10);
+                let _ = api.SetValue(&CODECAPI_QUALITY_VS_SPEED, &v_speed);
+                let v_threads = make_variant_u32(8);
+                let _ = api.SetValue(&CODECAPI_NUM_WORKER_THREADS, &v_threads);
+                let v_gop = make_variant_u32((fps_clamped * 12).clamp(90, 960));
+                let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+                let v_bps = make_variant_u32(bps_clamped);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
+            }
+        }
+
         pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
             Self::new_with_codec(width, height, fps, bitrate_bps, false)
         }
@@ -1342,13 +1495,9 @@ mod win_mf {
             bitrate_bps: u32,
             _prefer_hevc: bool,
         ) -> Result<Self, String> {
-            Self::new_internal(
-                width,
-                height,
-                fps,
-                bitrate_bps,
-                crate::net_profile::active_network_profile().win_prefer_hw_mft,
-            )
+            let prefer_hw = crate::net_profile::active_network_profile().win_prefer_hw_mft
+                && !WIN_ASYNC_MFT_DISABLED.load(std::sync::atomic::Ordering::Relaxed);
+            Self::new_internal(width, height, fps, bitrate_bps, prefer_hw)
         }
 
         fn new_internal(
@@ -1358,8 +1507,8 @@ mod win_mf {
             bitrate_bps: u32,
             prefer_hw_mft: bool,
         ) -> Result<Self, String> {
-            let even_w = (width & !1).max(16);
-            let even_h = (height & !1).max(16);
+            let mut even_w = (width & !1).max(16);
+            let mut even_h = (height & !1).max(16);
             let fps_clamped = fps.clamp(8, 144);
             let bps_clamped = bitrate_bps.clamp(100_000, 35_000_000);
 
@@ -1368,7 +1517,7 @@ mod win_mf {
                 MFStartup(MF_VERSION, 0).map_err(|e| format!("MFStartup failed: {e}"))?;
 
                 // Prefer GPU hardware Async/Sync MFTs (NVENC / AMD AMF / Intel QSV) when `prefer_hw_mft`
-                // is enabled, seamlessly falling back to deterministic 4-thread `CLSID_CMS_H264_ENCODER_MFT`.
+                // is enabled, seamlessly falling back to deterministic 8-thread `CLSID_CMS_H264_ENCODER_MFT`.
                 let (mut transform, mut is_async_mft) = if prefer_hw_mft {
                     match Self::enum_hw_or_sync_h264_mft() {
                         Ok(pair) => pair,
@@ -1393,8 +1542,15 @@ mod win_mf {
                             .map_err(|e| format!("CoCreateInstance & MFTEnumEx H264 failed: {e}"))?,
                     }
                 };
+                if !is_async_mft {
+                    (even_w, even_h) = Self::clamp_cpu_mft_dims(even_w, even_h);
+                }
 
-                let init_mft = |mft: &IMFTransform, is_async: bool| -> Result<(Option<ICodecAPI>, bool, u32), String> {
+                let init_mft = |mft: &IMFTransform,
+                                is_async: bool,
+                                w_px: u32,
+                                h_px: u32|
+                 -> Result<(Option<ICodecAPI>, bool, u32), String> {
                     if let Ok(attrs) = mft.GetAttributes() {
                         if is_async {
                             let _ = attrs.SetUINT32(
@@ -1409,21 +1565,10 @@ mod win_mf {
                     }
                     let codec_api: Option<ICodecAPI> = mft.cast().ok();
                     if let Some(ref api) = codec_api {
-                        let v_true = make_variant_bool_true();
-                        let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
-                        let v_zero_b = make_variant_u32(0);
-                        let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &v_zero_b);
-                        let v_speed = make_variant_u32(15);
-                        let _ = api.SetValue(&CODECAPI_QUALITY_VS_SPEED, &v_speed);
-                        let v_threads = make_variant_u32(4);
-                        let _ = api.SetValue(&CODECAPI_NUM_WORKER_THREADS, &v_threads);
-                        let v_gop = make_variant_u32((fps_clamped * 12).clamp(90, 960));
-                        let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
-                        let v_bps = make_variant_u32(bps_clamped);
-                        let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
+                        Self::apply_low_latency_props(api, fps_clamped, bps_clamped);
                     }
 
-                    let frame_size_packed = ((even_w as u64) << 32) | (even_h as u64);
+                    let frame_size_packed = ((w_px as u64) << 32) | (h_px as u64);
                     let frame_rate_packed = ((fps_clamped as u64) << 32) | 1u64;
 
                     let out_type: IMFMediaType =
@@ -1446,6 +1591,10 @@ mod win_mf {
                     out_type
                         .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                         .map_err(|e| e.to_string())?;
+                    let _ = out_type.SetUINT32(
+                        &windows::Win32::Media::MediaFoundation::MF_LOW_LATENCY,
+                        1,
+                    );
                     // Prefer Baseline (`66`) -> Main (`77`) -> High (`100`) with 0 B-frames so Android
                     // WebView (`c2.qti.avc.decoder`) & all mobile/desktop decoders emit frames in <2.5ms
                     // with zero DPB reorder queue buffering.
@@ -1488,10 +1637,20 @@ mod win_mf {
                     in_type
                         .SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
                         .map_err(|e| e.to_string())?;
+                    let _ = in_type.SetUINT32(
+                        &windows::Win32::Media::MediaFoundation::MF_LOW_LATENCY,
+                        1,
+                    );
                     if mft.SetInputType(0, &in_type, 0).is_err() {
                         let _ = in_type.SetUINT64(&MF_MT_FRAME_RATE, (60u64 << 32) | 1u64);
                         mft.SetInputType(0, &in_type, 0)
                             .map_err(|e| format!("MFT SetInputType(NV12) failed: {e}"))?;
+                    }
+
+                    // Re-apply low-latency / 0-B-frame properties AFTER SetOutputType/SetInputType
+                    // because NVENC / AMD AMF / Intel QSV MFTs reset session config on SetOutputType!
+                    if let Some(ref api) = codec_api {
+                        Self::apply_low_latency_props(api, fps_clamped, bps_clamped);
                     }
 
                     let out_info = mft
@@ -1508,10 +1667,10 @@ mod win_mf {
                 };
 
                 let (codec_api, provides_output_samples, output_buf_size) =
-                    match init_mft(&transform, is_async_mft) {
+                    match init_mft(&transform, is_async_mft, even_w, even_h) {
                         Ok(t) => t,
                         Err(_) if is_async_mft => {
-                            // Hardware Async MFT declined NV12/resolution -> seamlessly fall back to CPU MFT
+                            // Hardware Async MFT declined NV12/resolution -> seamlessly fall back to CPU MFT (<=1080p)
                             transform = CoCreateInstance(
                                 &CLSID_CMS_H264_ENCODER_MFT,
                                 None,
@@ -1519,7 +1678,8 @@ mod win_mf {
                             )
                             .map_err(|e| format!("CoCreateInstance fallback H264 MFT failed: {e}"))?;
                             is_async_mft = false;
-                            init_mft(&transform, false)?
+                            (even_w, even_h) = Self::clamp_cpu_mft_dims(even_w, even_h);
+                            init_mft(&transform, false, even_w, even_h)?
                         }
                         Err(e) => return Err(e),
                     };
@@ -1540,7 +1700,10 @@ mod win_mf {
                     s.AddBuffer(&b).map_err(|e| e.to_string())?;
                     Ok((s, b))
                 };
-                let input_ring = [make_in_pair()?, make_in_pair()?];
+                let mut input_ring = Vec::with_capacity(8);
+                for _ in 0..8 {
+                    input_ring.push(make_in_pair()?);
+                }
                 let reusable_out_sample = if provides_output_samples {
                     None
                 } else {
@@ -1562,6 +1725,7 @@ mod win_mf {
                     cached_pps: Vec::new(),
                     need_input_credits: 0,
                     async_empty_streak: 0,
+                    has_emitted_any_frame: false,
                     width: even_w,
                     height: even_h,
                     fps: fps_clamped,
@@ -1688,13 +1852,23 @@ mod win_mf {
             max_short_edge_px: u32,
             force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
-            let (even_w, even_h) = super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
+            let (mut even_w, mut even_h) =
+                super::compute_scaled_even_dims(src_w, src_h, max_short_edge_px);
+            if !self.is_async_mft {
+                (even_w, even_h) = Self::clamp_cpu_mft_dims(even_w, even_h);
+            }
             if even_w != self.width || even_h != self.height {
-                *self = Self::new(even_w, even_h, self.fps, self.bitrate_bps)?;
+                *self = Self::new_internal(
+                    even_w,
+                    even_h,
+                    self.fps,
+                    self.bitrate_bps,
+                    self.is_async_mft,
+                )?;
             }
 
             let nv12_len = (even_w as usize) * (even_h as usize) * 3 / 2;
-            let ring_slot = (self.frame_index as usize) & 1;
+            let ring_slot = (self.frame_index as usize) & 7;
 
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1749,19 +1923,25 @@ mod win_mf {
                                 have_output_count = have_output_count.saturating_add(1);
                             }
                         }
-                        // 2. Bounded non-blocking wait (<= 16ms, NEVER infinite `MF_EVENT_FLAG_NONE`!) if credits == 0
-                        for _ in 0..16 {
-                            if self.need_input_credits > 0 {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                            while let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                                let et = ev.GetType().unwrap_or(0);
-                                if et == METransformNeedInput.0 as u32 {
-                                    self.need_input_credits =
-                                        self.need_input_credits.saturating_add(1);
-                                } else if et == METransformHaveOutput.0 as u32 {
-                                    have_output_count = have_output_count.saturating_add(1);
+                        // 2. Wall-clock bounded wait (<= 3ms; zero-sleep spin-yield for first 400µs)
+                        if self.need_input_credits == 0 {
+                            let t_in = std::time::Instant::now();
+                            while self.need_input_credits == 0
+                                && t_in.elapsed() < std::time::Duration::from_millis(3)
+                            {
+                                if t_in.elapsed() < std::time::Duration::from_micros(400) {
+                                    std::thread::yield_now();
+                                } else {
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                }
+                                while let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                                    let et = ev.GetType().unwrap_or(0);
+                                    if et == METransformNeedInput.0 as u32 {
+                                        self.need_input_credits =
+                                            self.need_input_credits.saturating_add(1);
+                                    } else if et == METransformHaveOutput.0 as u32 {
+                                        have_output_count = have_output_count.saturating_add(1);
+                                    }
                                 }
                             }
                         }
@@ -1772,15 +1952,16 @@ mod win_mf {
                                 self.need_input_credits -= 1;
                                 fed_input = true;
                             } else {
-                                self.async_empty_streak = self.async_empty_streak.saturating_add(3);
+                                self.async_empty_streak = self.async_empty_streak.saturating_add(2);
                             }
                         } else {
-                            self.async_empty_streak = self.async_empty_streak.saturating_add(2);
+                            self.async_empty_streak = self.async_empty_streak.saturating_add(1);
                         }
 
-                        // 3. Sub-millisecond initial poll (250µs x 6 = 1.5ms) then 1ms up to ~16ms
-                        // so NVENC / AMF / QSV GPU encodes returning in <1ms flush immediately!
-                        for wait_step in 0..20 {
+                        // 3. Sub-millisecond spin-yield (first 800µs -> 0 sleep calls for <1ms NVENC/AMF/QSV!)
+                        // then 1ms waits capped strictly at 8ms wall-clock total.
+                        let t_out = std::time::Instant::now();
+                        while have_output_count == 0 {
                             while let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
                                 let et = ev.GetType().unwrap_or(0);
                                 if et == METransformNeedInput.0 as u32 {
@@ -1790,14 +1971,15 @@ mod win_mf {
                                     have_output_count = have_output_count.saturating_add(1);
                                 }
                             }
-                            if have_output_count > 0 {
+                            if have_output_count > 0 || !fed_input {
                                 break;
                             }
-                            if !fed_input || wait_step == 19 {
+                            let elapsed = t_out.elapsed();
+                            if elapsed >= std::time::Duration::from_millis(8) {
                                 break;
                             }
-                            if wait_step < 6 {
-                                std::thread::sleep(std::time::Duration::from_micros(250));
+                            if elapsed < std::time::Duration::from_micros(800) {
+                                std::thread::yield_now();
                             } else {
                                 std::thread::sleep(std::time::Duration::from_millis(1));
                             }
@@ -1868,19 +2050,31 @@ mod win_mf {
 
                         if let Some((annex_b, is_kf)) = latest_encoded {
                             self.async_empty_streak = 0;
+                            self.has_emitted_any_frame = true;
                             return Ok((annex_b, is_kf, self.width, self.height));
                         }
                         self.async_empty_streak = self.async_empty_streak.saturating_add(1);
-                        if self.async_empty_streak >= 6 {
-                            // GPU driver Async MFT stalled -> seamlessly hot-swap to deterministic 4-thread CPU MFT!
+                        let stall_limit = if self.has_emitted_any_frame { 24 } else { 16 };
+                        if self.async_empty_streak >= stall_limit {
+                            // GPU driver Async MFT genuinely stalled -> permanently fall back to
+                            // 8-thread <=1080p CPU MFT for this session so 2K/4K never crash-loops!
+                            WIN_ASYNC_MFT_DISABLED
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                            let (cw, ch) = Self::clamp_cpu_mft_dims(even_w, even_h);
                             *self = Self::new_internal(
-                                even_w,
-                                even_h,
+                                cw,
+                                ch,
                                 self.fps,
                                 self.bitrate_bps,
                                 false,
                             )?;
-                            return self.encode_rgba(rgba, src_w, src_h, true);
+                            return self.encode_rgba_scaled(
+                                rgba,
+                                src_w,
+                                src_h,
+                                max_short_edge_px,
+                                true,
+                            );
                         }
                         return Ok((Vec::new(), false, self.width, self.height));
                     }

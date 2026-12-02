@@ -550,11 +550,16 @@ static SELF_HOSTED_PUBKEY_CACHE: OnceLock<RwLock<Option<(String, String, Instant
 
 fn is_official_default_cloud_origin(url: &str) -> bool {
     let trimmed = url.trim().trim_end_matches('/').to_ascii_lowercase();
-    trimmed == "https://cloud.kukuvm.com" || trimmed == "https://api.kukuvm.com"
+    matches!(
+        trimmed.as_str(),
+        "https://control-remote.kukuvm.com"
+            | "https://cloud.kukuvm.com"
+            | "https://api.kukuvm.com"
+    )
 }
 
 /// Resolves the active primary + fallback `KuKu Cloud` base URLs when connected to the official
-/// `cloud.kukuvm.com` / `api.kukuvm.com` origin, seamlessly honoring signed control-plane hot-migrations.
+/// `control-remote.kukuvm.com` / `cloud.kukuvm.com` / `api.kukuvm.com` origin, seamlessly honoring signed control-plane hot-migrations.
 pub fn resolve_effective_cloud_base_url(requested: &str) -> (String, Vec<String>) {
     let clean_req = requested.trim().trim_end_matches('/').to_owned();
     if !is_official_default_cloud_origin(&clean_req) {
@@ -579,6 +584,15 @@ pub fn resolve_effective_cloud_base_url(requested: &str) -> (String, Vec<String>
     }
     if clean_req != primary && !fallbacks.iter().any(|x| x == &clean_req) {
         fallbacks.push(clean_req);
+    }
+    for builtin in [
+        "https://control-remote.kukuvm.com",
+        "https://cloud.kukuvm.com",
+        "https://api.kukuvm.com",
+    ] {
+        if builtin != primary && !fallbacks.iter().any(|x| x == builtin) {
+            fallbacks.push(builtin.to_owned());
+        }
     }
     (primary, fallbacks)
 }

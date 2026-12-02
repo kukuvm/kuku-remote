@@ -5,6 +5,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
+import { remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
@@ -442,6 +443,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [gestureGuideOpen, setGestureGuideOpen] = useState(false);
   const [signalPopupOpen, setSignalPopupOpen] = useState(false);
   const [lagPopupOpen, setLagPopupOpen] = useState(false);
+  const [fitWindowMap, setFitWindowMap] = useState<Record<string, boolean>>({});
+  const lastFitReqRef = useRef<{ key: string; w: number; h: number }>({ key: "", w: 0, h: 0 });
   const [showHudStats, setShowHudStats] = useState<boolean>(() => {
     if (typeof window === "undefined") return false;
     try {
@@ -592,6 +595,153 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     return () => window.clearTimeout(id);
   }, [autoHideToolbar, mobileKeyboardOpen, mobileActionsOpen, toolbarAutoHidden]);
 
+  const activeDesktopSessionKey =
+    !isMobile && isDesktopTarget && activeHost && activeTarget
+      ? `${activeHost.host_id}::${activeTarget.id}`
+      : "";
+  const fitWindowResolution = Boolean(
+    activeDesktopSessionKey && fitWindowMap[activeDesktopSessionKey]
+  );
+
+  const handleChangeFitWindowResolution = (enabled: boolean) => {
+    if (!activeDesktopSessionKey) return;
+    setFitWindowMap((prev) => ({ ...prev, [activeDesktopSessionKey]: enabled }));
+    if (enabled) {
+      lastFitReqRef.current = { key: "", w: 0, h: 0 };
+      onResetViewport?.();
+    }
+    if (activeHost?.connected) {
+      void remoteApi.requestRemoteKeyframe(activeHost.host_id).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    if (
+      !fitWindowResolution ||
+      !activeDesktopSessionKey ||
+      !activeHost?.connected ||
+      !activeTarget ||
+      !isTargetRunning
+    ) {
+      return;
+    }
+    const hostId = activeHost.host_id;
+    const targetId = activeTarget.id;
+    const nativeW = activeTarget.resolution[0] || 1920;
+    const nativeH = activeTarget.resolution[1] || 1080;
+    let debounceTimer: number | null = null;
+    let cancelled = false;
+
+    const applyFitWindow = (immediate: boolean) => {
+      if (cancelled) return;
+      const wrapEl = stageWrapRef?.current;
+      if (!wrapEl) return;
+      const rawWrapW = wrapEl.clientWidth;
+      const rawWrapH = wrapEl.clientHeight;
+      const wrapW = cssRotated90 ? rawWrapH : rawWrapW;
+      const wrapH = cssRotated90 ? rawWrapW : rawWrapH;
+      if (wrapW < 320 || wrapH < 240) return;
+
+      let reqW: number;
+      let reqH: number;
+      if (isMacTarget) {
+        const scale =
+          Math.max(wrapW, wrapH) > 3840
+            ? 3840 / Math.max(wrapW, wrapH)
+            : Math.max(wrapW, wrapH) < 800
+            ? 800 / Math.max(wrapW, wrapH)
+            : 1;
+        reqW = Math.max(800, Math.round((wrapW * scale) / 2) * 2);
+        reqH = Math.max(600, Math.round((wrapH * scale) / 2) * 2);
+      } else {
+        const dpr = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+        let scaledW = wrapW * dpr;
+        let scaledH = wrapH * dpr;
+        const maxW = Math.min(3840, Math.max(nativeW, 1920));
+        const maxH = Math.min(2160, Math.max(nativeH, 1200));
+        if (scaledW > maxW || scaledH > maxH) {
+          const factor = Math.min(maxW / scaledW, maxH / scaledH);
+          scaledW *= factor;
+          scaledH *= factor;
+        }
+        reqW = Math.max(800, Math.round(scaledW / 2) * 2);
+        reqH = Math.max(600, Math.round(scaledH / 2) * 2);
+      }
+
+      const prev = lastFitReqRef.current;
+      if (
+        !immediate &&
+        prev.key === activeDesktopSessionKey &&
+        Math.abs(prev.w - reqW) < 24 &&
+        Math.abs(prev.h - reqH) < 24
+      ) {
+        return;
+      }
+      lastFitReqRef.current = { key: activeDesktopSessionKey, w: reqW, h: reqH };
+
+      void remoteApi
+        .setRemoteDisplayResolution(hostId, targetId, reqW, reqH)
+        .then(() => {
+          if (cancelled) return;
+          void remoteApi.refreshHostTargets(hostId).catch(() => {});
+          void remoteApi.requestRemoteKeyframe(hostId).catch(() => {});
+        })
+        .catch(() => {
+          if (cancelled) return;
+          const shortEdge = Math.min(reqW, reqH);
+          void remoteApi
+            .setRemoteStreamQuality(
+              hostId,
+              targetId,
+              "ultra",
+              targetFps,
+              shortEdge,
+              customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null
+            )
+            .catch(() => {});
+        });
+    };
+
+    const scheduleFit = () => {
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        applyFitWindow(false);
+      }, 380);
+    };
+
+    applyFitWindow(true);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && stageWrapRef?.current) {
+      ro = new ResizeObserver(scheduleFit);
+      ro.observe(stageWrapRef.current);
+    }
+    window.addEventListener("resize", scheduleFit, { passive: true });
+
+    return () => {
+      cancelled = true;
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      ro?.disconnect();
+      window.removeEventListener("resize", scheduleFit);
+    };
+  }, [
+    fitWindowResolution,
+    activeDesktopSessionKey,
+    activeHost?.host_id,
+    activeHost?.connected,
+    activeTarget?.id,
+    isTargetRunning,
+    isMacTarget,
+    cssRotated90,
+    targetFps,
+    customBitrateMbps,
+    stageWrapRef,
+  ]);
+
   const toggleFullscreen = () => {
     if (typeof document === "undefined") return;
     if (!document.fullscreenElement) {
@@ -726,6 +876,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onToggleBlackout={onToggleBlackout}
           lockHostOnExit={lockHostOnExit}
           onToggleLockHostOnExit={onToggleLockHostOnExit}
+          fitWindowResolution={fitWindowResolution}
+          onChangeFitWindowResolution={handleChangeFitWindowResolution}
           onDisconnectSession={onDisconnectSession}
         />
       )}
@@ -1308,8 +1460,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   ref={stageBoxRef}
                   className="kr-stage-frame-box"
                   style={{
-                    width: `min(100cqw, calc(100cqh * ${frameW} / ${frameH}))`,
-                    height: `min(100cqh, calc(100cqw * ${frameH} / ${frameW}))`,
+                    width:
+                      fitWindowResolution && !cssRotated90
+                        ? "100%"
+                        : `min(100cqw, calc(100cqh * ${frameW} / ${frameH}))`,
+                    height:
+                      fitWindowResolution && !cssRotated90
+                        ? "100%"
+                        : `min(100cqh, calc(100cqw * ${frameH} / ${frameW}))`,
                     background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
                     position: "relative",
                   }}
@@ -1338,11 +1496,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       >
                         <canvas
                           ref={canvasRef}
+                          data-fit-fill={fitWindowResolution && !cssRotated90 ? "1" : "0"}
                           style={{
                             width: "100%",
                             height: "100%",
                             display: "block",
-                            objectFit: "contain",
+                            objectFit: fitWindowResolution && !cssRotated90 ? "fill" : "contain",
                             background: "transparent",
                             touchAction: "none",
                             cursor: isDesktopTarget

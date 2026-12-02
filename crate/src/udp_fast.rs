@@ -1320,8 +1320,9 @@ impl HostUdpSessionHandle {
             let pace_bps = (u64::from(cur_bps) * 8 / 5).clamp(12_000_000, 80_000_000);
             let burst_bits: u64 = 8 * 1160 * 8;
             let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(350, 1100);
+            let pace_started = Instant::now();
             for (idx, dgram) in dgrams.into_iter().enumerate() {
-                if idx > 0 && idx % 8 == 0 {
+                if idx > 0 && idx % 8 == 0 && pace_started.elapsed() < Duration::from_millis(5) {
                     tokio::time::sleep(Duration::from_micros(pace_us)).await;
                 }
                 if self.mux.send_datagram(&dgram, addr).await.is_err() {
