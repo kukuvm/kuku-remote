@@ -892,11 +892,9 @@ impl CloudClient {
         &self,
         access_token: &str,
     ) -> Result<kuku_proto::CloudUserProfileResponse, String> {
+        let url = format!("{}/v1/auth/profile", self.base_url);
         let resp = self
-            .http
-            .get(format!("{}/v1/auth/profile", self.base_url))
-            .bearer_auth(access_token)
-            .send()
+            .send_resilient(|c| c.get(&url).bearer_auth(access_token))
             .await
             .map_err(|e| format!("fetch profile failed: {e}"))?;
         if !resp.status().is_success() {
@@ -914,12 +912,9 @@ impl CloudClient {
         access_token: &str,
         req: &kuku_proto::CloudUpdateProfileRequest,
     ) -> Result<kuku_proto::CloudUserProfileResponse, String> {
+        let url = format!("{}/v1/auth/profile", self.base_url);
         let resp = self
-            .http
-            .put(format!("{}/v1/auth/profile", self.base_url))
-            .bearer_auth(access_token)
-            .json(req)
-            .send()
+            .send_resilient(|c| c.put(&url).bearer_auth(access_token).json(req))
             .await
             .map_err(|e| format!("update profile failed: {e}"))?;
         if !resp.status().is_success() {
@@ -1120,11 +1115,9 @@ impl CloudClient {
         access_token: &str,
         device_id: &str,
     ) -> Result<CloudPolicyRefreshResponse, String> {
+        let url = format!("{}/v1/mesh/policy?device_id={device_id}", self.base_url);
         let resp = self
-            .http
-            .get(format!("{}/v1/mesh/policy?device_id={device_id}", self.base_url))
-            .bearer_auth(access_token)
-            .send()
+            .send_resilient(|c| c.get(&url).bearer_auth(access_token))
             .await
             .map_err(|e| format!("cloud policy refresh failed: {e}"))?;
         if !resp.status().is_success() {
@@ -1493,6 +1486,21 @@ pub struct AppUpdateCheckView {
     pub sha256: String,
     pub download_url: String,
     pub published_at: String,
+    /// `"none"` | `"ui_hot"` | `"core_silent"` | `"full_installer"`
+    #[serde(default)]
+    pub update_mode: String,
+    #[serde(default)]
+    pub is_major_baseline_update: bool,
+    #[serde(default)]
+    pub native_version: String,
+    #[serde(default)]
+    pub active_ui_version: Option<String>,
+    #[serde(default)]
+    pub authority_pubkey_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ota_ui_bundle: Option<kuku_proto::SignedClientOtaArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ota_core_patch: Option<kuku_proto::SignedClientOtaArtifact>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1600,6 +1608,8 @@ impl CloudClient {
             .file_size_bytes
             .unwrap_or_else(|| dto.file_size_mb.unwrap_or(0) * 1024 * 1024);
         let has_update = kuku_proto::is_newer_semver(&dto.version, current_version);
+        let native_ver = kuku_proto::native_build_version();
+        let is_major = has_update && !kuku_proto::is_same_major_minor_patch(&dto.version, &native_ver);
         Ok(AppUpdateCheckView {
             current_version: current_version.to_owned(),
             latest_version: dto.version,
@@ -1611,7 +1621,162 @@ impl CloudClient {
             sha256: dto.sha256,
             download_url: dl_url,
             published_at: dto.published_at,
+            update_mode: if has_update {
+                "full_installer".to_owned()
+            } else {
+                "none".to_owned()
+            },
+            is_major_baseline_update: is_major,
+            native_version: native_ver,
+            active_ui_version: kuku_proto::active_ota_ui_version(),
+            authority_pubkey_hex: String::new(),
+            ota_ui_bundle: None,
+            ota_core_patch: None,
         })
+    }
+
+    /// Queries `/v1/releases/ota-manifest` for signed split OTA (`ui_hot` / `core_silent`) or
+    /// full baseline installer updates, gracefully falling back to `/v1/releases/latest` if the
+    /// endpoint is not yet deployed or if `allow_split_ota == false` (Store `controller` / `iOS`).
+    pub async fn check_smart_app_update(
+        &self,
+        product: &str,
+        platform_slot: &str,
+        native_version: &str,
+        effective_version: &str,
+        ipc_abi: u32,
+        allow_split_ota: bool,
+    ) -> Result<AppUpdateCheckView, String> {
+        if !allow_split_ota {
+            return self
+                .check_latest_release(product, platform_slot, effective_version)
+                .await;
+        }
+        let url = format!(
+            "{}/v1/releases/ota-manifest?product={}&platform={}&native_version={}&effective_version={}&ipc_abi={}",
+            self.base_url,
+            percent_encode(product),
+            percent_encode(platform_slot),
+            percent_encode(native_version),
+            percent_encode(effective_version),
+            ipc_abi,
+        );
+        let Ok(resp) = self.send_resilient(|c| c.get(&url)).await else {
+            return self
+                .check_latest_release(product, platform_slot, effective_version)
+                .await;
+        };
+        if !resp.status().is_success() {
+            return self
+                .check_latest_release(product, platform_slot, effective_version)
+                .await;
+        }
+        let Ok(manifest) = resp.json::<kuku_proto::ClientOtaManifestResponse>().await else {
+            return self
+                .check_latest_release(product, platform_slot, effective_version)
+                .await;
+        };
+
+        let mode = manifest.recommended_action.as_str();
+        match mode {
+            "ui_hot" if manifest.ui_bundle.is_some() => {
+                let b = manifest.ui_bundle.clone().unwrap();
+                Ok(AppUpdateCheckView {
+                    current_version: effective_version.to_owned(),
+                    latest_version: b.version.clone(),
+                    has_update: true,
+                    product: product.to_owned(),
+                    platform_slot: platform_slot.to_owned(),
+                    file_name: format!("ui-bundle-{}.tar.gz", b.version),
+                    file_size_bytes: b.file_size_bytes,
+                    sha256: b.sha256_hex.clone(),
+                    download_url: b.download_url.clone(),
+                    published_at: String::new(),
+                    update_mode: "ui_hot".to_owned(),
+                    is_major_baseline_update: false,
+                    native_version: native_version.to_owned(),
+                    active_ui_version: kuku_proto::active_ota_ui_version(),
+                    authority_pubkey_hex: manifest.authority_pubkey_hex,
+                    ota_ui_bundle: Some(b),
+                    ota_core_patch: manifest.core_patch,
+                })
+            }
+            "core_silent" if manifest.core_patch.is_some() => {
+                let c = manifest.core_patch.clone().unwrap();
+                Ok(AppUpdateCheckView {
+                    current_version: effective_version.to_owned(),
+                    latest_version: c.version.clone(),
+                    has_update: true,
+                    product: product.to_owned(),
+                    platform_slot: platform_slot.to_owned(),
+                    file_name: format!("kuku-remote-core-{}-{}", c.platform, c.version),
+                    file_size_bytes: c.file_size_bytes,
+                    sha256: c.sha256_hex.clone(),
+                    download_url: c.download_url.clone(),
+                    published_at: String::new(),
+                    update_mode: "core_silent".to_owned(),
+                    is_major_baseline_update: manifest.is_major_baseline_update,
+                    native_version: native_version.to_owned(),
+                    active_ui_version: kuku_proto::active_ota_ui_version(),
+                    authority_pubkey_hex: manifest.authority_pubkey_hex,
+                    ota_ui_bundle: manifest.ui_bundle,
+                    ota_core_patch: Some(c),
+                })
+            }
+            "full_installer" => {
+                let latest_ver = manifest
+                    .latest_full_version
+                    .unwrap_or_else(|| effective_version.to_owned());
+                let dl = manifest.latest_full_url.unwrap_or_default();
+                let has_upd =
+                    !dl.is_empty() && kuku_proto::is_newer_semver(&latest_ver, effective_version);
+                Ok(AppUpdateCheckView {
+                    current_version: effective_version.to_owned(),
+                    latest_version: latest_ver,
+                    has_update: has_upd,
+                    product: product.to_owned(),
+                    platform_slot: platform_slot.to_owned(),
+                    file_name: manifest.latest_full_file_name,
+                    file_size_bytes: manifest.latest_full_size_bytes,
+                    sha256: manifest.latest_full_sha256.unwrap_or_default(),
+                    download_url: dl,
+                    published_at: String::new(),
+                    update_mode: if has_upd {
+                        "full_installer".to_owned()
+                    } else {
+                        "none".to_owned()
+                    },
+                    is_major_baseline_update: manifest.is_major_baseline_update,
+                    native_version: native_version.to_owned(),
+                    active_ui_version: kuku_proto::active_ota_ui_version(),
+                    authority_pubkey_hex: manifest.authority_pubkey_hex,
+                    ota_ui_bundle: None,
+                    ota_core_patch: None,
+                })
+            }
+            _ => Ok(AppUpdateCheckView {
+                current_version: effective_version.to_owned(),
+                latest_version: manifest
+                    .latest_full_version
+                    .filter(|v| kuku_proto::is_newer_semver(v, effective_version))
+                    .unwrap_or_else(|| effective_version.to_owned()),
+                has_update: false,
+                product: product.to_owned(),
+                platform_slot: platform_slot.to_owned(),
+                file_name: manifest.latest_full_file_name,
+                file_size_bytes: manifest.latest_full_size_bytes,
+                sha256: manifest.latest_full_sha256.unwrap_or_default(),
+                download_url: manifest.latest_full_url.unwrap_or_default(),
+                published_at: String::new(),
+                update_mode: "none".to_owned(),
+                is_major_baseline_update: false,
+                native_version: native_version.to_owned(),
+                active_ui_version: kuku_proto::active_ota_ui_version(),
+                authority_pubkey_hex: manifest.authority_pubkey_hex,
+                ota_ui_bundle: None,
+                ota_core_patch: None,
+            }),
+        }
     }
 
     pub async fn fetch_public_announcements(
@@ -2473,7 +2638,7 @@ pub async fn probe_direct_p2p_only(
     node: &MeshNodeSummary,
     security_pin: Option<String>,
 ) -> Result<Arc<crate::client::KrpRemoteClient>, String> {
-    smart_connect_mesh_node_internal(
+    let res = smart_connect_mesh_node_internal(
         cloud,
         access_token,
         self_user_id,
@@ -2486,8 +2651,16 @@ pub async fn probe_direct_p2p_only(
         None,
         true,
     )
-    .await
-    .map(|(client, _)| client)
+    .await?;
+    maybe_spawn_p2p_session_telemetry(
+        cloud,
+        access_token,
+        self_device_id,
+        &node.device_id,
+        &res.0,
+        res.1,
+    );
+    Ok(res.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2503,7 +2676,7 @@ pub async fn smart_connect_mesh_node(
     preferred_self_hosted: Option<&SelfHostedRelayNode>,
     preferred_official_node_id: Option<&str>,
 ) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
-    smart_connect_mesh_node_internal(
+    let res = smart_connect_mesh_node_internal(
         cloud,
         access_token,
         self_user_id,
@@ -2516,7 +2689,122 @@ pub async fn smart_connect_mesh_node(
         preferred_official_node_id,
         false,
     )
-    .await
+    .await?;
+    maybe_spawn_p2p_session_telemetry(
+        cloud,
+        access_token,
+        self_device_id,
+        &node.device_id,
+        &res.0,
+        res.1,
+    );
+    Ok(res)
+}
+
+/// Fire-and-forget connection duration reporter for Direct P2P (`LAN` / `IPv6` / `WAN P2P`) sessions
+/// so the user's Control Center Usage Logs (`/console/logs`) accurately displays P2P session start/end/duration.
+/// Contains ZERO billing or quota logic.
+fn maybe_spawn_p2p_session_telemetry(
+    cloud: Option<&CloudClient>,
+    access_token: Option<&str>,
+    controller_device_id: &str,
+    target_device_id: &str,
+    client: &Arc<crate::client::KrpRemoteClient>,
+    kind: TransportPathKind,
+) {
+    if kind != TransportPathKind::DirectP2p {
+        return;
+    }
+    let (Some(c), Some(tok)) = (
+        cloud.cloned(),
+        access_token.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned),
+    ) else {
+        return;
+    };
+    let ctrl_id = controller_device_id.trim().to_owned();
+    let target_id = target_device_id.trim().to_owned();
+    let addr = client.addr.clone();
+    let peer_kind = if addr.starts_with('[') {
+        "ipv6"
+    } else if addr
+        .strip_prefix("udp://")
+        .unwrap_or(addr.as_str())
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .is_some_and(|sa| match sa.ip() {
+            std::net::IpAddr::V4(v4) => {
+                if crate::discovery::is_cgnat_or_sdwan_ipv4(v4) {
+                    false
+                } else {
+                    v4.is_loopback() || crate::ws::is_private_lan_ip(&std::net::IpAddr::V4(v4))
+                }
+            }
+            std::net::IpAddr::V6(_) => false,
+        })
+    {
+        "lan"
+    } else if addr
+        .strip_prefix("udp://")
+        .unwrap_or(addr.as_str())
+        .parse::<std::net::SocketAddr>()
+        .ok()
+        .is_some_and(|sa| match sa.ip() {
+            std::net::IpAddr::V4(v4) => crate::discovery::is_cgnat_or_sdwan_ipv4(v4),
+            std::net::IpAddr::V6(_) => false,
+        })
+    {
+        "sdwan"
+    } else {
+        "wan_p2p"
+    };
+
+    let sid = format!("p2p-{}", uuid::Uuid::new_v4());
+    let mut dead_rx = client.subscribe_disconnect();
+    let started = Instant::now();
+    tokio::spawn(async move {
+        let send_ev = |ev: &'static str, dur_secs: u64| {
+            let base = c.base_url.clone();
+            let hc = c.http.clone();
+            let t = tok.clone();
+            let s = sid.clone();
+            let cid = ctrl_id.clone();
+            let tid = target_id.clone();
+            async move {
+                let _ = hc
+                    .post(format!("{base}/v1/mesh/session-log"))
+                    .bearer_auth(t)
+                    .json(&serde_json::json!({
+                        "sessionId": s,
+                        "controllerDeviceId": cid,
+                        "targetDeviceId": tid,
+                        "peerKind": peer_kind,
+                        "event": ev,
+                        "durationSecs": dur_secs,
+                    }))
+                    .send()
+                    .await;
+            }
+        };
+        send_ev("start", 0).await;
+        let mut hb = tokio::time::interval(Duration::from_secs(30));
+        hb.tick().await;
+        loop {
+            tokio::select! {
+                _ = hb.tick() => {
+                    if *dead_rx.borrow() {
+                        break;
+                    }
+                    send_ev("heartbeat", started.elapsed().as_secs()).await;
+                }
+                changed = dead_rx.changed() => {
+                    if changed.is_err() || *dead_rx.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+        send_ev("end", started.elapsed().as_secs()).await;
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3169,6 +3457,8 @@ async fn collect_host_signal_addrs(
 pub struct CloudMeshHandle {
     pub nodes: Arc<RwLock<Vec<MeshNodeSummary>>>,
     pub policy: Arc<RwLock<EntitlementPolicy>>,
+    pub profile: Arc<RwLock<Option<(String, String)>>>,
+    pub profile_rev: Arc<std::sync::atomic::AtomicU64>,
     pub connected: Arc<std::sync::atomic::AtomicBool>,
     pub last_error: Arc<RwLock<Option<String>>>,
     pub auth_expired: Arc<std::sync::atomic::AtomicBool>,
@@ -3183,6 +3473,15 @@ impl CloudMeshHandle {
 
     pub fn current_policy(&self) -> EntitlementPolicy {
         self.policy.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn latest_profile(&self) -> Option<(u64, String, String)> {
+        let rev = self.profile_rev.load(std::sync::atomic::Ordering::SeqCst);
+        if rev == 0 {
+            return None;
+        }
+        let (name, avatar) = self.profile.read().ok()?.clone()?;
+        Some((rev, name, avatar))
     }
 
     pub fn is_online(&self) -> bool {
@@ -3221,6 +3520,8 @@ pub fn spawn_cloud_mesh_agent(
 ) -> CloudMeshHandle {
     let nodes = Arc::new(RwLock::new(Vec::new()));
     let policy = Arc::new(RwLock::new(initial_policy));
+    let profile = Arc::new(RwLock::new(None));
+    let profile_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_error = Arc::new(RwLock::new(None));
     let auth_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3229,6 +3530,8 @@ pub fn spawn_cloud_mesh_agent(
 
     let nodes_task = Arc::clone(&nodes);
     let policy_task = Arc::clone(&policy);
+    let profile_task = Arc::clone(&profile);
+    let profile_rev_task = Arc::clone(&profile_rev);
     let connected_task = Arc::clone(&connected);
     let last_error_task = Arc::clone(&last_error);
     let auth_expired_task = Arc::clone(&auth_expired);
@@ -3328,11 +3631,32 @@ pub fn spawn_cloud_mesh_agent(
                                             nodes: n,
                                             network_profile,
                                             relay_nodes,
+                                            display_name,
+                                            avatar,
                                             ..
                                         } => {
                                             connected_task.store(true, std::sync::atomic::Ordering::SeqCst);
+                                            if !display_name.is_empty() || !avatar.is_empty() {
+                                                if let Ok(mut pg) = profile_task.write() {
+                                                    *pg = Some((display_name, avatar));
+                                                }
+                                                profile_rev_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                            } else {
+                                                let prof_cloud = CloudClient::new(&active_base_url);
+                                                let prof_tok = access_token.clone();
+                                                let prof_slot = Arc::clone(&profile_task);
+                                                let prof_rev = Arc::clone(&profile_rev_task);
+                                                crate::spawn_detached("kuku-profile-sync", async move {
+                                                    if let Ok(prof) = prof_cloud.get_profile(&prof_tok).await {
+                                                        if let Ok(mut pg) = prof_slot.write() {
+                                                            *pg = Some((prof.display_name, prof.avatar));
+                                                        }
+                                                        prof_rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                                    }
+                                                });
+                                            }
                                             if let Some(np) = network_profile {
-                                                let _ = crate::net_profile::apply_network_profile(np, true);
+                                                let _ = crate::net_profile::apply_network_profile(*np, true);
                                             }
                                             if !relay_nodes.is_empty() {
                                                 cache_official_relay_certs(
@@ -3369,6 +3693,16 @@ pub fn spawn_cloud_mesh_agent(
                                             if let Ok(mut pg) = policy_task.write() {
                                                 *pg = p;
                                             }
+                                        }
+                                        SignalEnvelope::ProfileUpdated {
+                                            display_name,
+                                            avatar,
+                                            ..
+                                        } => {
+                                            if let Ok(mut pg) = profile_task.write() {
+                                                *pg = Some((display_name, avatar));
+                                            }
+                                            profile_rev_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                         }
                                         SignalEnvelope::NetworkProfileUpdated { network_profile } => {
                                             let _ = crate::net_profile::apply_network_profile(network_profile, true);
@@ -3747,6 +4081,8 @@ pub fn spawn_cloud_mesh_agent(
     CloudMeshHandle {
         nodes,
         policy,
+        profile,
+        profile_rev,
         connected,
         last_error,
         auth_expired,

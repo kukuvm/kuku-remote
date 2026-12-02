@@ -974,7 +974,7 @@ pub async fn client_ws_connect_with_caps(
     let key = base64_encode(&nonce_bytes);
     let expected_accept = compute_ws_accept_key(&key);
 
-    let ua_ver = kuku_proto::KUKU_APP_DISPLAY_VERSION;
+    let ua_ver = kuku_proto::app_display_version();
     let req = format!(
         "GET {path} HTTP/1.1\r\n\
          Host: {host_hdr}\r\n\
@@ -1414,13 +1414,14 @@ mod tests {
             "Round 1 slow winner must be cleanly discarded via abort callback"
         );
 
-        // 3. True 60ms physical link (no <15ms path exists in Round 2 either):
+        // 3. True 55ms physical link (no <15ms path exists in Round 2 either):
         //    Must safely retain and return Round 1's already-connected winner without failing!
         let (winner3, _rtt3) = ecmp_race_with_dialer(
             8,
             Duration::from_millis(15),
             move |slot| async move {
-                tokio::time::sleep(Duration::from_millis(60)).await;
+                let delay_ms = if slot < 8 { 55 } else { 85 };
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 Ok(slot)
             },
             |_| {},

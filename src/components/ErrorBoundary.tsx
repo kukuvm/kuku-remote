@@ -1,4 +1,5 @@
 import React from "react";
+import { reportHotUiBootFailure } from "../api/remote";
 import enMessages from "../i18n/locales/en-US.json";
 import zhMessages from "../i18n/locales/zh-CN.json";
 
@@ -21,6 +22,23 @@ export class ErrorBoundary extends React.Component<
       hasError: true,
       message: error?.message || String(error) || "Unexpected error",
     };
+  }
+
+  override componentDidCatch(error: Error): void {
+    if (
+      typeof window !== "undefined" &&
+      window.__KUKU_ACTIVE_HOT_UI_VERSION__ &&
+      !window.__KUKU_HOT_UI_CONFIRMED__
+    ) {
+      window.__KUKU_HOT_UI_FATAL__ = true;
+      window.__KUKU_CLEAR_HOT_UI_WATCHDOG__?.();
+      void reportHotUiBootFailure(
+        window.__KUKU_ACTIVE_HOT_UI_VERSION__,
+        error?.message || String(error) || "render_crash"
+      ).finally(() => {
+        window.location.reload();
+      });
+    }
   }
 
   override render() {

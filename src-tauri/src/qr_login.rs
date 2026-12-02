@@ -696,33 +696,48 @@ pub async fn confirm_qr_login_from_mobile(
                     targets: Vec::new(),
                 };
                 let _ = cli.register_mesh_device_http(&tok, &reg).await;
-                let minted_lease = match cli
+                let (minted_lease, fresh_name, fresh_avatar, fresh_policy) = match cli
                     .refresh_policy(&tok, &info.desktop_device_id)
                     .await
                 {
-                    Ok(r) => r.lease,
-                    Err(_) => DeviceMeshLease {
-                        device_id: info.desktop_device_id.clone(),
-                        node_kind: node_kind_from_os(&info.os_platform),
-                        apk_flavor: None,
-                        display_name: info.desktop_name.clone(),
-                        os_platform: info.os_platform.clone(),
-                        public_key_hex: desktop_pk,
-                        ..phone_lease.clone()
-                    },
+                    Ok(r) => (
+                        r.lease,
+                        if r.display_name.trim().is_empty() {
+                            acc.display_name
+                                .clone()
+                                .unwrap_or(phone_lease.display_name.clone())
+                        } else {
+                            r.display_name
+                        },
+                        r.avatar,
+                        r.policy,
+                    ),
+                    Err(_) => (
+                        DeviceMeshLease {
+                            device_id: info.desktop_device_id.clone(),
+                            node_kind: node_kind_from_os(&info.os_platform),
+                            apk_flavor: None,
+                            display_name: info.desktop_name.clone(),
+                            os_platform: info.os_platform.clone(),
+                            public_key_hex: desktop_pk,
+                            ..phone_lease.clone()
+                        },
+                        acc.display_name
+                            .clone()
+                            .unwrap_or(phone_lease.display_name.clone()),
+                        acc.avatar.clone().unwrap_or_default(),
+                        acc.policy.clone(),
+                    ),
                 };
                 Some((
                     CloudLoginResponse {
                         user_id: phone_lease.user_id,
                         email: acc.email.clone().unwrap_or(phone_lease.email),
-                        display_name: acc
-                            .display_name
-                            .clone()
-                            .unwrap_or(phone_lease.display_name),
-                        avatar: acc.avatar.clone().unwrap_or_default(),
+                        display_name: fresh_name,
+                        avatar: fresh_avatar,
                         access_token: tok,
                         refresh_token: String::new(),
-                        policy: acc.policy.clone(),
+                        policy: fresh_policy,
                         lease: minted_lease,
                     },
                     Some(c_url),

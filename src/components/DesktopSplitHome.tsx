@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { remoteApi } from "../api/remote";
 import { useOfficialAnnouncementsState } from "./UpdateAndAnnouncementCenter";
-import { UserAvatar } from "./UserAvatar";
+import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -771,7 +771,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               }}
             >
               <UserAvatar
-                avatar={account?.avatar || localAvatar}
+                avatar={resolveEffectiveAvatar(account, localAvatar)}
                 seed={account?.email || account?.device_id || userTitle}
                 size={24}
                 signedIn={Boolean(account?.signed_in || privateCloud?.enabled)}

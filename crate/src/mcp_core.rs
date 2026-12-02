@@ -800,7 +800,7 @@ impl McpAdapterEngine {
                     },
                     "serverInfo": {
                         "name": "kuku-remote-mcp",
-                        "version": kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                        "version": kuku_proto::app_display_version(),
                     },
                     "instructions": MCP_SESSION_INSTRUCTIONS,
                 }

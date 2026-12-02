@@ -19,6 +19,7 @@ pub mod desktop_host;
 pub mod desktop_tray;
 pub mod frame_ws;
 pub mod mcp;
+pub mod ota_updater;
 pub mod qr_login;
 pub mod win_service;
 
@@ -1218,6 +1219,9 @@ fn parse_startup_cli() -> (
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
+    ota_updater::cleanup_stale_old_executables();
+
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     {
         let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -1368,9 +1372,11 @@ pub fn run() {
                 return;
             }
             if !cli_loginwindow_agent {
+                ota_updater::init_hot_ui_on_startup(&boot_data_dir);
+                let disp_ver = kuku_proto::app_display_version();
                 kuku_proto::init_diagnostic_logger(
                     "kuku-remote",
-                    kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                    &disp_ver,
                     &boot_data_dir,
                 );
                 let lan_ips = kuku_remote::discovery::detect_local_lan_ips(kuku_proto::DEFAULT_KRP_PORT);
@@ -1388,7 +1394,7 @@ pub fn run() {
                 );
                 let crash_dir = kuku_proto::init_in_process_crash_hooks(
                     "kuku-remote",
-                    kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                    &disp_ver,
                     &boot_data_dir,
                 );
                 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -1406,6 +1412,19 @@ pub fn run() {
         }
     }
     let builder = tauri::Builder::default();
+    #[cfg(not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    )))]
+    let builder = builder.register_uri_scheme_protocol("kukuota", |ctx, request| {
+        use tauri::Manager;
+        let dir = ctx
+            .app_handle()
+            .try_state::<RemoteAppState>()
+            .map(|st| st.data_dir.clone())
+            .unwrap_or_else(resolve_remote_data_dir);
+        ota_updater::handle_kukuota_uri_request(&dir, request)
+    });
     #[cfg(all(target_os = "android", feature = "role-agent"))]
     let builder = builder.plugin(init_android_agent_plugin());
     #[cfg(all(target_os = "android", feature = "role-controller"))]
@@ -1499,9 +1518,11 @@ pub fn run() {
             }
             #[cfg(mobile)]
             {
+                ota_updater::init_hot_ui_on_startup(&data_dir);
+                let disp_ver = kuku_proto::app_display_version();
                 kuku_proto::init_diagnostic_logger(
                     "kuku-remote",
-                    kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                    &disp_ver,
                     &data_dir,
                 );
                 let lan_ips = kuku_remote::discovery::detect_local_lan_ips(kuku_proto::DEFAULT_KRP_PORT);
@@ -1519,7 +1540,7 @@ pub fn run() {
                 );
                 let _ = kuku_proto::init_in_process_crash_hooks(
                     "kuku-remote",
-                    kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                    &disp_ver,
                     &data_dir,
                 );
             }
@@ -1581,6 +1602,13 @@ pub fn run() {
                 .and_then(|a| a.cloud_url.clone())
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+            let ota_prefetch_dir = state.data_dir.clone();
+            let ota_prefetch_url = commands::official_update_cloud_base_url(&state);
+            ota_updater::spawn_background_ui_ota_prefetch(
+                ota_prefetch_dir,
+                ota_prefetch_url,
+                commands::current_update_platform_slot(),
+            );
             tauri::async_runtime::spawn(async move {
                 let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
                 #[cfg(target_os = "windows")]
@@ -1666,6 +1694,9 @@ pub fn run() {
                     tick = tick.wrapping_add(1);
                     if let Some(st) = watcher_app.try_state::<RemoteAppState>() {
                         commands::evict_kicked_remote_hosts(&st, &watcher_app);
+                        if let Some(updated_acc) = commands::sync_account_from_cloud_handle(&st) {
+                            let _ = watcher_app.emit("account-profile-updated", &updated_acc);
+                        }
                         let wake_file = st.data_dir.join("wake.signal");
                         if wake_file.exists() {
                             let _ = fs::remove_file(&wake_file);
@@ -1896,6 +1927,9 @@ pub fn run() {
             commands::enter_android_pip_mode,
             commands::check_app_update,
             commands::download_and_install_app_update,
+            commands::get_hot_ui_boot_descriptor,
+            commands::confirm_hot_ui_healthy,
+            commands::report_hot_ui_boot_failure,
             commands::open_external_url,
             commands::fetch_official_announcements,
         ])

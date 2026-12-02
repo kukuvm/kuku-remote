@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { copyTextSafe, isIosClient, remoteApi, triggerHapticSafe } from "../api/remote";
 import { MoonIcon, ScanConnectIcon, SunIcon } from "./Icons";
-import { UserAvatar } from "./UserAvatar";
+import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -463,7 +463,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     const userTitle = account?.signed_in
       ? account.display_name || account.email || t("mobile.tabMe")
       : t("me.loginTitle");
-    const effectiveAvatar = account?.avatar || localAvatar;
+    const effectiveAvatar = resolveEffectiveAvatar(account, localAvatar);
     const avatarSeed = account?.email || account?.device_id || "kuku";
 
     return (
@@ -953,7 +953,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
                         <UserAvatar
-                          avatar={account.avatar || localAvatar}
+                          avatar={resolveEffectiveAvatar(account, localAvatar)}
                           seed={account.email || account.device_id || "kuku"}
                           size={44}
                           signedIn

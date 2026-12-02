@@ -890,12 +890,13 @@ fn print_usage() {
            kuku-remote-agent term -d <host:port> [--pin <code>] <list|new|has|kill|rename|exec> [args] [--json]\n\
            kuku-remote-agent kick-all [--data-dir <dir>]\n\
            kuku-remote-agent systemd-install [--data-dir <dir>] [--write <unit_path>]\n",
-        kuku_proto::KUKU_APP_DISPLAY_VERSION
+        env!("KUKU_NATIVE_BUILD_VERSION")
     );
 }
 
 #[tokio::main]
 async fn main() {
+    kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let subcmd = args.first().map(String::as_str).unwrap_or("help");
 
@@ -1150,7 +1151,7 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
             let sh = load_standby_self_hosted(data_dir);
             let peer_code = derive_peer_code(&cfg.device_id);
             let status_json = serde_json::json!({
-                "version": kuku_proto::KUKU_APP_DISPLAY_VERSION,
+                "version": env!("KUKU_NATIVE_BUILD_VERSION"),
                 "device_id": cfg.device_id,
                 "peer_code": peer_code,
                 "host_name": cfg.host_name,
@@ -1170,7 +1171,10 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                     serde_json::to_string_pretty(&status_json).unwrap_or_default()
                 );
             } else {
-                println!("KuKu Remote Headless Agent v{}", kuku_proto::KUKU_APP_DISPLAY_VERSION);
+                println!(
+                    "KuKu Remote Headless Agent v{}",
+                    env!("KUKU_NATIVE_BUILD_VERSION")
+                );
                 println!("  Device ID      : {} (Peer ID: {})", cfg.device_id, peer_code);
                 println!("  Hostname       : {}", cfg.host_name);
                 println!("  Ed25519 PubKey : {}", host_key.pubkey_hex());
