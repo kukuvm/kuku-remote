@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { copyTextSafe, triggerHapticSafe } from "../api/remote";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -13,8 +14,10 @@ import type {
 import {
   DeviceGroupManagerModal,
   useCustomDeviceGroups,
+  useDeviceLocalMeta,
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
+import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
 import {
   GroupFolderIcon,
   KukuLogo,
@@ -76,6 +79,9 @@ interface DeviceDashboardProps {
   ) => void;
   onRefreshHostTargets: (hostId: string) => void;
   onDisconnectHost: (hostId: string) => void;
+  onRemoveCloudDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
+  onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
+  onShowToast?: (msg: string) => void;
 }
 
 function isDesktopHostNode(
@@ -175,13 +181,22 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onControlTarget,
     onRefreshHostTargets,
     onDisconnectHost,
+    onRemoveCloudDevice,
+    onRemoveBookmark,
+    onShowToast,
   } = props;
 
-  const [mobileDetail, setMobileDetail] = useState<
+  type MobileDeviceSheetTarget =
     | { kind: "connected"; host: ConnectedHostView; target: RemoteTargetSummary; isDesktop: boolean }
     | { kind: "cloud"; node: MeshNodeSummary; isDesktop: boolean }
-    | null
-  >(null);
+    | { kind: "discovered"; peer: DiscoveredPeer; isDesktop: boolean }
+    | { kind: "bookmark"; bookmark: SavedHostBookmark };
+
+  const [mobileDetail, setMobileDetail] = useState<MobileDeviceSheetTarget | null>(null);
+  const [sheetDeleteConfirm, setSheetDeleteConfirm] = useState(false);
+  const [aliasDraft, setAliasDraft] = useState("");
+  const [swipedRowKey, setSwipedRowKey] = useState<string | null>(null);
+  const [deletingRowKey, setDeletingRowKey] = useState<string | null>(null);
   const [groupModalOpen, setGroupModalOpen] = useState(false);
   const {
     groups: customGroups,
@@ -191,6 +206,71 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     toggleDeviceInGroup,
     isDeviceInGroup,
   } = useCustomDeviceGroups();
+  const {
+    aliases: deviceAliases,
+    hiddenKeys: hiddenDeviceKeys,
+    setAlias: saveAlias,
+    hideDevice: hideLanDevice,
+    clearHiddenDevices,
+  } = useDeviceLocalMeta();
+
+  const resolveDisplayName = (key: string, original: string) => {
+    const aliased = deviceAliases[key]?.trim();
+    return aliased || original;
+  };
+
+  const openManageSheet = (target: MobileDeviceSheetTarget, promptDelete = false) => {
+    const devKey =
+      target.kind === "connected"
+        ? target.host.host_id
+        : target.kind === "cloud"
+        ? target.node.device_id
+        : target.kind === "discovered"
+        ? target.peer.beacon.host_id
+        : target.bookmark.host_id;
+    setAliasDraft(deviceAliases[devKey] ?? "");
+    setSheetDeleteConfirm(promptDelete);
+    setMobileDetail(target);
+  };
+
+  const executeAnimatedDelete = (target: MobileDeviceSheetTarget) => {
+    const rowKey =
+      target.kind === "connected"
+        ? `conn:${target.host.host_id}`
+        : target.kind === "cloud"
+        ? `cloud:${target.node.device_id}`
+        : target.kind === "discovered"
+        ? `lan:${target.peer.beacon.host_id}`
+        : `bm:${target.bookmark.host_id}`;
+    setMobileDetail(null);
+    setSheetDeleteConfirm(false);
+    setDeletingRowKey(rowKey);
+    window.setTimeout(() => {
+      setDeletingRowKey((cur) => (cur === rowKey ? null : cur));
+      if (target.kind === "connected") {
+        onDisconnectHost(target.host.host_id);
+      } else if (target.kind === "cloud") {
+        onRemoveCloudDevice?.(
+          target.node.device_id,
+          target.node.lan_addrs ?? [],
+          resolveDisplayName(target.node.device_id, target.node.display_name)
+        );
+      } else if (target.kind === "discovered") {
+        hideLanDevice(target.peer.beacon.host_id);
+        onShowToast?.(
+          t("hosts.deviceRemovedToast", {
+            name: resolveDisplayName(target.peer.beacon.host_id, target.peer.beacon.host_name),
+          })
+        );
+      } else {
+        onRemoveBookmark?.(
+          target.bookmark.host_id,
+          target.bookmark.addr,
+          resolveDisplayName(target.bookmark.host_id, target.bookmark.host_name)
+        );
+      }
+    }, 220);
+  };
 
   const selfDeviceId =
     agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || "";
@@ -249,11 +329,13 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   const desktopHostEntries = allHostEntries.filter((e) => e.bucket === "desktop");
   const phoneHostEntries = allHostEntries.filter((e) => e.bucket === "phone");
 
+  const hiddenKeySet = useMemo(() => new Set(hiddenDeviceKeys), [hiddenDeviceKeys]);
   const unconnectedDiscovered = discovered.filter(
     (p) =>
       (!selfDeviceId || p.beacon.host_id !== selfDeviceId) &&
       !connectedIds.has(p.beacon.host_id) &&
-      !cloudNodeIds.has(p.beacon.host_id)
+      !cloudNodeIds.has(p.beacon.host_id) &&
+      !hiddenKeySet.has(p.beacon.host_id)
   );
   const unconnectedBookmarks = bookmarks.filter(
     (bm) => (!selfDeviceId || bm.host_id !== selfDeviceId) && !connectedIds.has(bm.host_id)
@@ -667,21 +749,73 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                             const openTargetFromCard = () => {
                               if (entry.kind === "connected") {
                                 onEnterVmControl(entry.host.host_id, tg);
-                              } else if (entry.node.online && !connecting) {
+                              } else if (entry.node.online) {
                                 onEnterCloudTarget(entry.node, tg.id, "window");
+                              } else {
+                                triggerHapticSafe("light");
+                                onShowToast?.(t("hosts.offlineTapManageHint"));
+                                openManageSheet({ kind: "cloud", node: entry.node, isDesktop: false });
                               }
                             };
 
+                            const vmRowKey =
+                              entry.kind === "connected"
+                                ? `vm:${entry.host.host_id}:${tg.id}`
+                                : `vmcloud:${entry.node.device_id}:${tg.id}`;
                             return (
-                              <div
+                              <SwipeableDeviceRow
                                 key={tg.id}
-                                className="kr-vm-card kr-mobile-direct-card"
-                                onClick={(e) => {
-                                  const el = e.target as HTMLElement | null;
-                                  if (el?.closest("button")) return;
-                                  openTargetFromCard();
+                                rowKey={vmRowKey}
+                                openKey={swipedRowKey}
+                                onOpenKeyChange={setSwipedRowKey}
+                                deleting={deletingRowKey === vmRowKey}
+                                manageLabel={t("hosts.manageAction")}
+                                deleteLabel={
+                                  entry.kind === "connected"
+                                    ? t("hosts.disconnectBtn")
+                                    : t("hosts.deleteAction")
+                                }
+                                onManage={() => {
+                                  if (entry.kind === "connected") {
+                                    openManageSheet({
+                                      kind: "connected",
+                                      host: entry.host,
+                                      target: tg,
+                                      isDesktop: false,
+                                    });
+                                  } else {
+                                    openManageSheet({
+                                      kind: "cloud",
+                                      node: entry.node,
+                                      isDesktop: false,
+                                    });
+                                  }
                                 }}
+                                onDelete={() => {
+                                  if (entry.kind === "connected") {
+                                    openManageSheet(
+                                      {
+                                        kind: "connected",
+                                        host: entry.host,
+                                        target: tg,
+                                        isDesktop: false,
+                                      },
+                                      true
+                                    );
+                                  } else {
+                                    openManageSheet(
+                                      {
+                                        kind: "cloud",
+                                        node: entry.node,
+                                        isDesktop: false,
+                                      },
+                                      true
+                                    );
+                                  }
+                                }}
+                                onTap={openTargetFromCard}
                               >
+                              <div className="kr-vm-card kr-mobile-direct-card">
                                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                                   <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
                                     <span className="kr-show-mobile" style={{ flexShrink: 0 }}>
@@ -785,6 +919,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   )}
                                 </div>
                               </div>
+                              </SwipeableDeviceRow>
                             );
                           })}
                       </div>
@@ -822,16 +957,47 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                   const thumb = primaryTarget
                     ? thumbnails[`${entry.host.host_id}:${primaryTarget.id}`]
                     : undefined;
+                  const connRowKey = `conn:${entry.host.host_id}`;
+                  const displayHostName = resolveDisplayName(entry.host.host_id, entry.host.host_name);
                   return (
-                    <div
+                    <SwipeableDeviceRow
                       key={entry.host.host_id}
-                      className="kr-phone-card kr-mobile-direct-card"
-                      onClick={(e) => {
-                        const el = e.target as HTMLElement | null;
-                        if (el?.closest("button")) return;
+                      rowKey={connRowKey}
+                      openKey={swipedRowKey}
+                      onOpenKeyChange={setSwipedRowKey}
+                      deleting={deletingRowKey === connRowKey}
+                      manageLabel={t("hosts.manageAction")}
+                      deleteLabel={t("hosts.disconnectBtn")}
+                      onManage={() => {
+                        if (primaryTarget) {
+                          openManageSheet({
+                            kind: "connected",
+                            host: entry.host,
+                            target: primaryTarget,
+                            isDesktop: true,
+                          });
+                        }
+                      }}
+                      onDelete={() => {
+                        if (primaryTarget) {
+                          openManageSheet(
+                            {
+                              kind: "connected",
+                              host: entry.host,
+                              target: primaryTarget,
+                              isDesktop: true,
+                            },
+                            true
+                          );
+                        } else {
+                          onDisconnectHost(entry.host.host_id);
+                        }
+                      }}
+                      onTap={() => {
                         if (primaryTarget) onEnterVmControl(entry.host.host_id, primaryTarget);
                       }}
                     >
+                    <div className="kr-phone-card kr-mobile-direct-card">
                       <div
                         className="kr-phone-thumb kr-hide-mobile"
                         style={{ overflow: "hidden", cursor: primaryTarget ? "pointer" : "default" }}
@@ -842,7 +1008,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         {thumb ? (
                           <img
                             src={thumb}
-                            alt={entry.host.host_name}
+                            alt={displayHostName}
                             style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
                           />
                         ) : (
@@ -855,7 +1021,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, minWidth: 0 }}>
                           <span style={{ flex: "1 1 auto", minWidth: 0, fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {entry.host.host_name}
+                            {displayHostName}
                           </span>
                           <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
                             <span className="kr-status-pill online" style={{ padding: "0 7px", fontSize: 11 }}>
@@ -868,7 +1034,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               onClick={(e) => {
                                 e.stopPropagation();
                                 if (primaryTarget) {
-                                  setMobileDetail({
+                                  openManageSheet({
                                     kind: "connected",
                                     host: entry.host,
                                     target: primaryTarget,
@@ -929,21 +1095,38 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         </div>
                       </div>
                     </div>
+                    </SwipeableDeviceRow>
                   );
                 }
 
                 const n = entry.node;
                 const canStreamDesktop = n.online && n.krp_port > 0;
+                const cloudRowKey = `cloud:${n.device_id}`;
+                const displayNodeName = resolveDisplayName(n.device_id, n.display_name);
                 return (
-                  <div
+                  <SwipeableDeviceRow
                     key={n.device_id}
-                    className="kr-phone-card kr-mobile-direct-card"
-                    onClick={(e) => {
-                      const el = e.target as HTMLElement | null;
-                      if (el?.closest("button")) return;
-                      if (canStreamDesktop && !connecting) onConnectCloudNode(n, n.targets[0]?.id);
+                    rowKey={cloudRowKey}
+                    openKey={swipedRowKey}
+                    onOpenKeyChange={setSwipedRowKey}
+                    deleting={deletingRowKey === cloudRowKey}
+                    manageLabel={t("hosts.manageAction")}
+                    deleteLabel={t("hosts.deleteAction")}
+                    onManage={() => openManageSheet({ kind: "cloud", node: n, isDesktop: true })}
+                    onDelete={() => openManageSheet({ kind: "cloud", node: n, isDesktop: true }, true)}
+                    onTap={() => {
+                      if (canStreamDesktop) {
+                        onConnectCloudNode(n, n.targets[0]?.id);
+                      } else {
+                        triggerHapticSafe("light");
+                        onShowToast?.(
+                          n.online ? t("hosts.hostPausedTapHint") : t("hosts.offlineTapManageHint")
+                        );
+                        openManageSheet({ kind: "cloud", node: n, isDesktop: true });
+                      }
                     }}
                   >
+                  <div className="kr-phone-card kr-mobile-direct-card">
                     <div className="kr-phone-thumb kr-hide-mobile">
                       {n.online ? <MacHostIcon size={26} /> : <OfflineScreenArt size={26} />}
                     </div>
@@ -953,29 +1136,27 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                         <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {n.display_name}
+                          {displayNodeName}
                         </span>
                         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                           <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
                             {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
                           </span>
-                          {canStreamDesktop && (
-                            <button
-                              type="button"
-                              className="kr-btn kr-show-mobile"
-                              style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setMobileDetail({
-                                  kind: "cloud",
-                                  node: n,
-                                  isDesktop: true,
-                                });
-                              }}
-                            >
-                              ⋯
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="kr-btn kr-show-mobile"
+                            style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openManageSheet({
+                                kind: "cloud",
+                                node: n,
+                                isDesktop: true,
+                              });
+                            }}
+                          >
+                            ⋯
+                          </button>
                         </div>
                       </div>
                       {n.online && n.krp_port <= 0 && (
@@ -994,6 +1175,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       </div>
                     </div>
                   </div>
+                  </SwipeableDeviceRow>
                 );
               })}
           </div>
@@ -1017,21 +1199,52 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     const canBlackout = tg?.capabilities.android?.supports_amoled_blackout_keepawake ?? false;
                     const phoneThumb = tg ? thumbnails[`${entry.host.host_id}:${tg.id}`] : undefined;
 
+                    const connPhoneRowKey = `conn:${entry.host.host_id}`;
+                    const displayPhoneHost = resolveDisplayName(entry.host.host_id, entry.host.host_name);
                     return (
-                      <div
+                      <SwipeableDeviceRow
                         key={entry.host.host_id}
-                        className="kr-phone-card kr-mobile-direct-card"
-                        onClick={(e) => {
-                          const el = e.target as HTMLElement | null;
-                          if (el?.closest("button")) return;
+                        rowKey={connPhoneRowKey}
+                        openKey={swipedRowKey}
+                        onOpenKeyChange={setSwipedRowKey}
+                        deleting={deletingRowKey === connPhoneRowKey}
+                        manageLabel={t("hosts.manageAction")}
+                        deleteLabel={t("hosts.disconnectBtn")}
+                        onManage={() => {
+                          if (tg) {
+                            openManageSheet({
+                              kind: "connected",
+                              host: entry.host,
+                              target: tg,
+                              isDesktop: false,
+                            });
+                          }
+                        }}
+                        onDelete={() => {
+                          if (tg) {
+                            openManageSheet(
+                              {
+                                kind: "connected",
+                                host: entry.host,
+                                target: tg,
+                                isDesktop: false,
+                              },
+                              true
+                            );
+                          } else {
+                            onDisconnectHost(entry.host.host_id);
+                          }
+                        }}
+                        onTap={() => {
                           if (tg) onSelectConnectedTarget(entry.host, tg, "stage");
                         }}
                       >
+                      <div className="kr-phone-card kr-mobile-direct-card">
                         <div className="kr-phone-thumb kr-hide-mobile" style={{ overflow: "hidden" }}>
                           {phoneThumb ? (
                             <img
                               src={phoneThumb}
-                              alt={entry.host.host_name}
+                              alt={displayPhoneHost}
                               style={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
                             />
                           ) : (
@@ -1044,7 +1257,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                             <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                              {entry.host.host_name}
+                              {displayPhoneHost}
                             </span>
                             <div style={{ display: "flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
                               <span className="kr-status-pill online" style={{ padding: "0 7px", fontSize: 11 }}>
@@ -1057,7 +1270,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   if (tg) {
-                                    setMobileDetail({
+                                    openManageSheet({
                                       kind: "connected",
                                       host: entry.host,
                                       target: tg,
@@ -1105,20 +1318,35 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           </div>
                         </div>
                       </div>
+                      </SwipeableDeviceRow>
                     );
                   }
 
                   const n = entry.node;
+                  const cloudPhoneRowKey = `cloud:${n.device_id}`;
+                  const displayPhoneNode = resolveDisplayName(n.device_id, n.display_name);
                   return (
-                    <div
+                    <SwipeableDeviceRow
                       key={n.device_id}
-                      className="kr-phone-card kr-mobile-direct-card"
-                      onClick={(e) => {
-                        const el = e.target as HTMLElement | null;
-                        if (el?.closest("button")) return;
-                        if (n.online && !connecting) onConnectCloudNode(n);
+                      rowKey={cloudPhoneRowKey}
+                      openKey={swipedRowKey}
+                      onOpenKeyChange={setSwipedRowKey}
+                      deleting={deletingRowKey === cloudPhoneRowKey}
+                      manageLabel={t("hosts.manageAction")}
+                      deleteLabel={t("hosts.deleteAction")}
+                      onManage={() => openManageSheet({ kind: "cloud", node: n, isDesktop: false })}
+                      onDelete={() => openManageSheet({ kind: "cloud", node: n, isDesktop: false }, true)}
+                      onTap={() => {
+                        if (n.online) {
+                          onConnectCloudNode(n);
+                        } else {
+                          triggerHapticSafe("light");
+                          onShowToast?.(t("hosts.offlineTapManageHint"));
+                          openManageSheet({ kind: "cloud", node: n, isDesktop: false });
+                        }
                       }}
                     >
+                    <div className="kr-phone-card kr-mobile-direct-card">
                       <div className="kr-phone-thumb kr-hide-mobile">
                         {n.online ? <PhoneDeviceIcon size={24} /> : <OfflineScreenArt size={26} />}
                       </div>
@@ -1128,29 +1356,27 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                           <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                            {n.display_name}
+                            {displayPhoneNode}
                           </span>
                           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                             <span className={`kr-status-pill ${n.online ? "online" : "offline"}`}>
                               {n.online ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
                             </span>
-                            {n.online && (
-                              <button
-                                type="button"
-                                className="kr-btn kr-show-mobile"
-                                style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setMobileDetail({
-                                    kind: "cloud",
-                                    node: n,
-                                    isDesktop: false,
-                                  });
-                                }}
-                              >
-                                ⋯
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              className="kr-btn kr-show-mobile"
+                              style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                openManageSheet({
+                                  kind: "cloud",
+                                  node: n,
+                                  isDesktop: false,
+                                });
+                              }}
+                            >
+                              ⋯
+                            </button>
                           </div>
                         </div>
                         <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
@@ -1164,6 +1390,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         </div>
                       </div>
                     </div>
+                    </SwipeableDeviceRow>
                   );
                 })}
 
@@ -1172,27 +1399,37 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                 .filter(
                   (p) =>
                     matchesGroupFilter(p.beacon.host_id) &&
-                    (matchesQuery(p.beacon.host_name) || matchesQuery(p.addr))
+                    (matchesQuery(resolveDisplayName(p.beacon.host_id, p.beacon.host_name)) ||
+                      matchesQuery(p.beacon.host_name) ||
+                      matchesQuery(p.addr))
                 )
-                .map((p) => (
-                  <div
+                .map((p) => {
+                  const lanRowKey = `lan:${p.beacon.host_id}`;
+                  const isDesk = isDesktopPeerPlatform(p.beacon.platform);
+                  const displayLanName = resolveDisplayName(p.beacon.host_id, p.beacon.host_name);
+                  return (
+                  <SwipeableDeviceRow
                     key={p.beacon.host_id}
-                    className="kr-phone-card kr-mobile-direct-card"
-                    onClick={(e) => {
-                      const el = e.target as HTMLElement | null;
-                      if (el?.closest("button")) return;
-                      if (!connecting) onConnectAddr(p.beacon.host_name, p.addr, p.beacon.requires_pin);
-                    }}
+                    rowKey={lanRowKey}
+                    openKey={swipedRowKey}
+                    onOpenKeyChange={setSwipedRowKey}
+                    deleting={deletingRowKey === lanRowKey}
+                    manageLabel={t("hosts.manageAction")}
+                    deleteLabel={t("hosts.deleteAction")}
+                    onManage={() => openManageSheet({ kind: "discovered", peer: p, isDesktop: isDesk })}
+                    onDelete={() => openManageSheet({ kind: "discovered", peer: p, isDesktop: isDesk }, true)}
+                    onTap={() => onConnectAddr(displayLanName, p.addr, p.beacon.requires_pin)}
                   >
+                  <div className="kr-phone-card kr-mobile-direct-card">
                     <div className="kr-phone-thumb kr-hide-mobile">
-                      {isDesktopPeerPlatform(p.beacon.platform) ? (
+                      {isDesk ? (
                         <MacHostIcon size={26} />
                       ) : (
                         <PhoneDeviceIcon size={24} />
                       )}
                     </div>
                     <span className="kr-mobile-device-badge kr-show-mobile">
-                      {isDesktopPeerPlatform(p.beacon.platform) ? (
+                      {isDesk ? (
                         <MacHostIcon size={20} />
                       ) : (
                         <PhoneDeviceIcon size={20} />
@@ -1201,9 +1438,22 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                         <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {p.beacon.host_name}
+                          {displayLanName}
                         </span>
-                        <span className="kr-status-pill online">{t("hosts.discoveredLabel")}</span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span className="kr-status-pill online">{t("hosts.discoveredLabel")}</span>
+                          <button
+                            type="button"
+                            className="kr-btn kr-show-mobile"
+                            style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openManageSheet({ kind: "discovered", peer: p, isDesktop: isDesk });
+                            }}
+                          >
+                            ⋯
+                          </button>
+                        </div>
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
                         {p.addr} · {p.beacon.running_count}/{p.beacon.target_count}
@@ -1213,32 +1463,43 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         <button
                           className="kr-btn primary"
                           disabled={connecting}
-                          onClick={() => onConnectAddr(p.beacon.host_name, p.addr, p.beacon.requires_pin)}
+                          onClick={() => onConnectAddr(displayLanName, p.addr, p.beacon.requires_pin)}
                         >
                           {t("hosts.connectBtn")}
                         </button>
                       </div>
                     </div>
                   </div>
-                ))}
+                  </SwipeableDeviceRow>
+                  );
+                })}
 
             {showHistorySection &&
               unconnectedBookmarks
                 .filter(
                   (bm) =>
                     matchesGroupFilter(bm.host_id) &&
-                    (matchesQuery(bm.host_name) || matchesQuery(bm.addr))
+                    (matchesQuery(resolveDisplayName(bm.host_id, bm.host_name)) ||
+                      matchesQuery(bm.host_name) ||
+                      matchesQuery(bm.addr))
                 )
-                .map((bm) => (
-                  <div
+                .map((bm) => {
+                  const bmRowKey = `bm:${bm.host_id}`;
+                  const displayBmName = resolveDisplayName(bm.host_id, bm.host_name);
+                  return (
+                  <SwipeableDeviceRow
                     key={bm.host_id}
-                    className="kr-phone-card kr-mobile-direct-card"
-                    onClick={(e) => {
-                      const el = e.target as HTMLElement | null;
-                      if (el?.closest("button")) return;
-                      if (!connecting) onConnectAddr(bm.host_name, bm.addr, false, bm.security_pin);
-                    }}
+                    rowKey={bmRowKey}
+                    openKey={swipedRowKey}
+                    onOpenKeyChange={setSwipedRowKey}
+                    deleting={deletingRowKey === bmRowKey}
+                    manageLabel={t("hosts.manageAction")}
+                    deleteLabel={t("hosts.deleteAction")}
+                    onManage={() => openManageSheet({ kind: "bookmark", bookmark: bm })}
+                    onDelete={() => openManageSheet({ kind: "bookmark", bookmark: bm }, true)}
+                    onTap={() => onConnectAddr(displayBmName, bm.addr, false, bm.security_pin)}
                   >
+                  <div className="kr-phone-card kr-mobile-direct-card">
                     <div className="kr-phone-thumb kr-hide-mobile">
                       <MacHostIcon size={26} />
                     </div>
@@ -1248,23 +1509,38 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 6 }}>
                       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
                         <span style={{ fontSize: 13.5, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {bm.host_name}
+                          {displayBmName}
                         </span>
-                        <span className="kr-status-pill offline">{t("hosts.bookmarksLabel")}</span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span className="kr-status-pill offline">{t("hosts.bookmarksLabel")}</span>
+                          <button
+                            type="button"
+                            className="kr-btn kr-show-mobile"
+                            style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 12 }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openManageSheet({ kind: "bookmark", bookmark: bm });
+                            }}
+                          >
+                            ⋯
+                          </button>
+                        </div>
                       </div>
                       <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>{bm.addr}</div>
                       <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
                         <button
                           className="kr-btn"
                           disabled={connecting}
-                          onClick={() => onConnectAddr(bm.host_name, bm.addr, false, bm.security_pin)}
+                          onClick={() => onConnectAddr(displayBmName, bm.addr, false, bm.security_pin)}
                         >
                           {t("hosts.connectBtn")}
                         </button>
                       </div>
                     </div>
                   </div>
-                ))}
+                  </SwipeableDeviceRow>
+                  );
+                })}
           </div>
         )}
 
@@ -1274,189 +1550,343 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           </div>
         )}
 
-        {/* Mobile Device Detail Quick Sheet (iOS / Android) */}
-        {mobileDetail && (
-          <div
-            className="kr-kuku-sheet-backdrop"
-            onClick={() => setMobileDetail(null)}
-          >
-            <div
-              className="kr-kuku-sheet"
-              onClick={(e) => e.stopPropagation()}
+        {hiddenDeviceKeys.length > 0 && (
+          <div style={{ display: "flex", justifyContent: "center", paddingTop: 4 }}>
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ height: 30, fontSize: 12, borderRadius: 999 }}
+              onClick={() => {
+                clearHiddenDevices();
+                onShowToast?.(t("hosts.hiddenRestoredToast"));
+              }}
             >
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                  {mobileDetail.isDesktop ? <MacHostIcon size={26} /> : <PhoneDeviceIcon size={24} />}
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 15, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {mobileDetail.kind === "connected"
-                        ? mobileDetail.host.host_name
-                        : mobileDetail.node.display_name}
-                    </div>
-                    <div style={{ fontSize: 11.5, opacity: 0.72 }}>
-                      {mobileDetail.kind === "connected"
-                        ? `${mobileDetail.target.resolution[0]}×${mobileDetail.target.resolution[1]} · ${mobileDetail.target.refresh_rate}Hz`
-                        : mobileDetail.node.os_platform}
+              {t("hosts.restoreHiddenBtn", { count: hiddenDeviceKeys.length })}
+            </button>
+          </div>
+        )}
+
+        {/* Unified Device Management & Delete Bottom Sheet */}
+        {mobileDetail && (() => {
+          const d = mobileDetail;
+          const devId =
+            d.kind === "connected"
+              ? d.host.host_id
+              : d.kind === "cloud"
+              ? d.node.device_id
+              : d.kind === "discovered"
+              ? d.peer.beacon.host_id
+              : d.bookmark.host_id;
+          const originalName =
+            d.kind === "connected"
+              ? d.host.host_name
+              : d.kind === "cloud"
+              ? d.node.display_name
+              : d.kind === "discovered"
+              ? d.peer.beacon.host_name
+              : d.bookmark.host_name;
+          const displayTitle = resolveDisplayName(devId, originalName);
+          const isDesktop = d.kind === "bookmark" ? true : d.isDesktop;
+          const isOnline =
+            d.kind === "connected"
+              ? true
+              : d.kind === "cloud"
+              ? d.node.online
+              : d.kind === "discovered"
+              ? true
+              : false;
+          const canControl =
+            d.kind === "connected"
+              ? true
+              : d.kind === "cloud"
+              ? d.node.online && (!d.isDesktop || d.node.krp_port > 0)
+              : true;
+          const subline =
+            d.kind === "connected"
+              ? `${d.target.resolution[0]}×${d.target.resolution[1]} · ${d.target.refresh_rate}Hz`
+              : d.kind === "cloud"
+              ? `${d.node.os_platform}${d.node.online ? "" : ` · ${t("hosts.nodeOffline")}`}`
+              : d.kind === "discovered"
+              ? `${d.peer.addr} · ${d.peer.beacon.platform}`
+              : d.bookmark.addr;
+
+          return (
+            <div
+              className="kr-kuku-sheet-backdrop"
+              onClick={() => {
+                setMobileDetail(null);
+                setSheetDeleteConfirm(false);
+              }}
+            >
+              <div
+                className="kr-kuku-sheet"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                    {isDesktop ? <MacHostIcon size={26} /> : <PhoneDeviceIcon size={24} />}
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                        <span style={{ fontSize: 15, fontWeight: 700, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {displayTitle}
+                        </span>
+                        <span className={`kr-status-pill ${isOnline ? "online" : "offline"}`}>
+                          {isOnline ? t("hosts.onlineLabel") : t("hosts.nodeOffline")}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11.5, opacity: 0.72, marginTop: 2 }}>
+                        {subline}
+                      </div>
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 12 }}
+                    onClick={() => {
+                      setMobileDetail(null);
+                      setSheetDeleteConfirm(false);
+                    }}
+                  >
+                    {t("stage.mobileCloseSheet")}
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 12 }}
-                  onClick={() => setMobileDetail(null)}
-                >
-                  {t("stage.mobileCloseSheet")}
-                </button>
-              </div>
 
-              <button
-                type="button"
-                className="kr-btn primary"
-                style={{ width: "100%", height: 40, fontSize: 14 }}
-                onClick={() => {
-                  const d = mobileDetail;
-                  setMobileDetail(null);
-                  if (d.kind === "connected") {
-                    if (d.isDesktop) {
-                      onEnterVmControl(d.host.host_id, d.target, false);
-                    } else {
-                      onSelectConnectedTarget(d.host, d.target, "stage", false);
-                    }
-                  } else {
-                    onConnectCloudNode(d.node, d.node.targets[0]?.id, false);
-                  }
-                }}
-              >
-                {mobileDetail.isDesktop
-                  ? t("proHome.enterDesktopBtn")
-                  : t("proHome.enterPhoneBtn")}
-              </button>
-
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 38 }}
-                  onClick={() => {
-                    const d = mobileDetail;
-                    setMobileDetail(null);
-                    if (d.kind === "connected") {
-                      if (d.isDesktop) {
-                        onEnterVmControl(d.host.host_id, d.target, true);
-                      } else {
-                        onSelectConnectedTarget(d.host, d.target, "stage", true);
-                      }
-                    } else {
-                      onConnectCloudNode(d.node, d.node.targets[0]?.id, true);
-                    }
-                  }}
-                >
-                  {t("proHome.toolViewMode")}
-                </button>
-
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ height: 38 }}
-                  onClick={() => {
-                    const d = mobileDetail;
-                    setMobileDetail(null);
-                    if (d.kind === "connected") {
-                      onSelectConnectedTarget(d.host, d.target, "transfer");
-                    } else {
-                      onEnterCloudTarget(
-                        d.node,
-                        d.node.targets[0]?.id ?? "primary",
-                        "transfer"
-                      );
-                    }
-                  }}
-                >
-                  {t("proHome.toolFileTransfer")}
-                </button>
-              </div>
-
-              {mobileDetail.isDesktop && (
-                <button
-                  type="button"
-                  className="kr-btn"
-                  style={{ width: "100%", height: 38 }}
-                  onClick={() => {
-                    const d = mobileDetail;
-                    setMobileDetail(null);
-                    if (d.kind === "connected") {
-                      onSelectConnectedTarget(d.host, d.target, "terminal");
-                    } else {
-                      onEnterCloudTarget(
-                        d.node,
-                        d.node.targets[0]?.id ?? "primary",
-                        "terminal"
-                      );
-                    }
-                  }}
-                >
-                  {t("terminal.toolRemoteTerminal")}
-                </button>
-              )}
-
-              {customGroups.length > 0 && (
+                {/* Editable Device Alias / Remark */}
                 <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                   <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
-                    {t("mobile.groupAssignLabel")}
+                    {t("hosts.deviceAliasLabel")}
                   </span>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {customGroups.map((grp) => {
-                      const devId =
-                        mobileDetail.kind === "connected"
-                          ? mobileDetail.host.host_id
-                          : mobileDetail.node.device_id;
-                      const inGrp = isDeviceInGroup(devId, grp.id);
-                      return (
-                        <button
-                          key={grp.id}
-                          type="button"
-                          className={`kr-chip-pill ${inGrp ? "active" : ""}`}
-                          style={{ height: 28, fontSize: 11.5 }}
-                          onClick={() => toggleDeviceInGroup(devId, grp.id)}
-                        >
-                          {inGrp ? `✓ ${grp.name}` : `+ ${grp.name}`}
-                        </button>
-                      );
-                    })}
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <input
+                      className="kr-input"
+                      style={{ flex: 1, height: 34, fontSize: 13 }}
+                      value={aliasDraft}
+                      maxLength={40}
+                      placeholder={originalName}
+                      onChange={(e) => setAliasDraft(e.target.value)}
+                    />
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ height: 34, padding: "0 12px", fontSize: 12.5 }}
+                      onClick={() => {
+                        saveAlias(devId, aliasDraft);
+                        triggerHapticSafe("light");
+                        onShowToast?.(t("hosts.deviceAliasSavedToast"));
+                      }}
+                    >
+                      {t("hosts.saveAliasBtn")}
+                    </button>
                   </div>
                 </div>
-              )}
 
-              {mobileDetail.kind === "connected" && (
+                {canControl && (
+                  <button
+                    type="button"
+                    className="kr-btn primary"
+                    style={{ width: "100%", height: 40, fontSize: 14 }}
+                    onClick={() => {
+                      setMobileDetail(null);
+                      setSheetDeleteConfirm(false);
+                      if (d.kind === "connected") {
+                        if (d.isDesktop) {
+                          onEnterVmControl(d.host.host_id, d.target, false);
+                        } else {
+                          onSelectConnectedTarget(d.host, d.target, "stage", false);
+                        }
+                      } else if (d.kind === "cloud") {
+                        onConnectCloudNode(d.node, d.node.targets[0]?.id, false);
+                      } else if (d.kind === "discovered") {
+                        onConnectAddr(displayTitle, d.peer.addr, d.peer.beacon.requires_pin);
+                      } else {
+                        onConnectAddr(displayTitle, d.bookmark.addr, false, d.bookmark.security_pin);
+                      }
+                    }}
+                  >
+                    {isDesktop ? t("proHome.enterDesktopBtn") : t("proHome.enterPhoneBtn")}
+                  </button>
+                )}
+
+                {(d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ height: 38 }}
+                      onClick={() => {
+                        setMobileDetail(null);
+                        setSheetDeleteConfirm(false);
+                        if (d.kind === "connected") {
+                          if (d.isDesktop) {
+                            onEnterVmControl(d.host.host_id, d.target, true);
+                          } else {
+                            onSelectConnectedTarget(d.host, d.target, "stage", true);
+                          }
+                        } else {
+                          onConnectCloudNode(d.node, d.node.targets[0]?.id, true);
+                        }
+                      }}
+                    >
+                      {t("proHome.toolViewMode")}
+                    </button>
+
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ height: 38 }}
+                      onClick={() => {
+                        setMobileDetail(null);
+                        setSheetDeleteConfirm(false);
+                        if (d.kind === "connected") {
+                          onSelectConnectedTarget(d.host, d.target, "transfer");
+                        } else {
+                          onEnterCloudTarget(
+                            d.node,
+                            d.node.targets[0]?.id ?? "primary",
+                            "transfer"
+                          );
+                        }
+                      }}
+                    >
+                      {t("proHome.toolFileTransfer")}
+                    </button>
+                  </div>
+                )}
+
+                {isDesktop && (d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{ width: "100%", height: 38 }}
+                    onClick={() => {
+                      setMobileDetail(null);
+                      setSheetDeleteConfirm(false);
+                      if (d.kind === "connected") {
+                        onSelectConnectedTarget(d.host, d.target, "terminal");
+                      } else {
+                        onEnterCloudTarget(
+                          d.node,
+                          d.node.targets[0]?.id ?? "primary",
+                          "terminal"
+                        );
+                      }
+                    }}
+                  >
+                    {t("terminal.toolRemoteTerminal")}
+                  </button>
+                )}
+
+                {customGroups.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+                      {t("mobile.groupAssignLabel")}
+                    </span>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {customGroups.map((grp) => {
+                        const inGrp = isDeviceInGroup(devId, grp.id);
+                        return (
+                          <button
+                            key={grp.id}
+                            type="button"
+                            className={`kr-chip-pill ${inGrp ? "active" : ""}`}
+                            style={{ height: 28, fontSize: 11.5 }}
+                            onClick={() => toggleDeviceInGroup(devId, grp.id)}
+                          >
+                            {inGrp ? `✓ ${grp.name}` : `+ ${grp.name}`}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Secondary Utilities + Confirmed Delete / Disconnect */}
                 <div style={{ display: "flex", gap: 8 }}>
                   <button
                     type="button"
                     className="kr-btn"
                     style={{ flex: 1, height: 36 }}
                     onClick={() => {
-                      onRefreshHostTargets(mobileDetail.host.host_id);
-                      setMobileDetail(null);
+                      void copyTextSafe(devId).then((ok) => {
+                        if (ok) onShowToast?.(t("hosts.deviceIdCopiedToast"));
+                      });
                     }}
                   >
-                    {t("proHome.toolRefresh")}
+                    {t("hosts.copyDeviceIdBtn")}
                   </button>
+                  {d.kind === "connected" && (
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ flex: 1, height: 36 }}
+                      onClick={() => {
+                        onRefreshHostTargets(d.host.host_id);
+                        setMobileDetail(null);
+                      }}
+                    >
+                      {t("proHome.toolRefresh")}
+                    </button>
+                  )}
+                </div>
+
+                {!sheetDeleteConfirm ? (
                   <button
                     type="button"
                     className="kr-btn danger"
-                    style={{ flex: 1, height: 36 }}
+                    style={{ width: "100%", height: 38 }}
                     onClick={() => {
-                      onDisconnectHost(mobileDetail.host.host_id);
-                      setMobileDetail(null);
+                      triggerHapticSafe("medium");
+                      setSheetDeleteConfirm(true);
                     }}
                   >
-                    {t("hosts.disconnectBtn")}
+                    {d.kind === "connected"
+                      ? t("hosts.disconnectBtn")
+                      : t("hosts.deleteDeviceBtn")}
                   </button>
-                </div>
-              )}
+                ) : (
+                  <div
+                    style={{
+                      padding: "10px 12px",
+                      borderRadius: 10,
+                      background: "rgba(239, 68, 68, 0.12)",
+                      border: "1px solid rgba(239, 68, 68, 0.35)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ fontSize: 12, color: "var(--text-strong)", lineHeight: 1.45 }}>
+                      {d.kind === "connected"
+                        ? t("hosts.confirmDisconnectHint", { name: displayTitle })
+                        : t("hosts.confirmDeleteDeviceHint", { name: displayTitle })}
+                    </div>
+                    <div style={{ display: "flex", gap: 8 }}>
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        style={{ flex: 1, height: 34 }}
+                        onClick={() => setSheetDeleteConfirm(false)}
+                      >
+                        {t("common.cancel")}
+                      </button>
+                      <button
+                        type="button"
+                        className="kr-btn danger"
+                        style={{ flex: 1, height: 34, fontWeight: 700 }}
+                        onClick={() => executeAnimatedDelete(d)}
+                      >
+                        {d.kind === "connected"
+                          ? t("hosts.confirmDisconnectBtn")
+                          : t("hosts.confirmDeleteBtn")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         <DeviceGroupManagerModal
           open={groupModalOpen}

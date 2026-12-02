@@ -3515,3 +3515,371 @@ select {
 .kr-android-mobile-quick-btn:active {
   background: rgba(99, 102, 241, 0.32);
 }
+
+/* ============================================================================
+ * Swipe-Left Action Drawer & Long-Press Device Row Animations (v0.1.8.0027)
+ * ============================================================================ */
+.kr-swipe-row {
+  position: relative;
+  overflow: hidden;
+  border-radius: 14px;
+  transition: max-height 0.22s ease, opacity 0.22s ease, transform 0.22s ease, margin 0.22s ease;
+  max-height: 460px;
+}
+
+.kr-swipe-row.is-deleting {
+  opacity: 0;
+  max-height: 0;
+  transform: scale(0.95);
+  pointer-events: none;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+}
+
+.kr-swipe-actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 144px;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-radius: 14px;
+  overflow: hidden;
+  z-index: 1;
+}
+
+.kr-swipe-action-btn {
+  border: none;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0 8px;
+  transition: filter 0.14s ease;
+}
+
+.kr-swipe-action-btn:active {
+  filter: brightness(0.88);
+}
+
+.kr-swipe-action-btn.manage {
+  background: linear-gradient(135deg, #3b82f6, #2563eb);
+}
+
+.kr-swipe-action-btn.delete {
+  background: linear-gradient(135deg, #ef4444, #dc2626);
+}
+
+.kr-swipe-content {
+  position: relative;
+  z-index: 2;
+  touch-action: pan-y;
+  will-change: transform;
+  transition: transform 0.26s cubic-bezier(0.22, 1, 0.36, 1), filter 0.12s ease;
+}
+
+.kr-swipe-content.is-dragging {
+  transition: none;
+}
+
+.kr-swipe-content.is-pressing {
+  filter: brightness(0.96);
+}
+
+.kr-swipe-content.is-longpress-pulse {
+  transition: transform 0.18s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+/* ============================================================================
+ * Native Two-Level Mobile "Me" (我的) Hub & Sub-Navigation (v0.1.8.0027)
+ * ============================================================================ */
+.kr-me-hub {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: calc(10px + max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) 14px 24px;
+  background: var(--bg-canvas);
+}
+
+.kr-me-topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 2px 4px;
+}
+
+.kr-me-topbar-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--text-strong);
+}
+
+.kr-me-hero-card {
+  border-radius: 16px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  box-shadow: var(--shadow-sm);
+}
+
+.kr-me-hero-main {
+  width: 100%;
+  border: none;
+  background: transparent;
+  padding: 16px 14px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+  color: inherit;
+}
+
+.kr-me-hero-main:active {
+  background: var(--bg-elevated);
+}
+
+.kr-me-avatar {
+  width: 50px;
+  height: 50px;
+  border-radius: 999px;
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.22), rgba(59, 130, 246, 0.18));
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+  font-size: 20px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.kr-me-hero-name {
+  font-size: 16.5px;
+  font-weight: 700;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kr-me-hero-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kr-me-hero-actions {
+  display: flex;
+  align-items: center;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+}
+
+.kr-me-hero-action-btn {
+  flex: 1;
+  height: 40px;
+  border: none;
+  background: transparent;
+  color: var(--text-strong);
+  font-size: 12.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.kr-me-hero-action-btn:active {
+  background: var(--bg-surface);
+}
+
+.kr-me-hero-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--border-subtle);
+}
+
+.kr-me-local-card {
+  border-radius: 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  padding: 12px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.kr-me-local-id {
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-strong);
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kr-me-group-card {
+  border-radius: 14px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.kr-me-cell {
+  width: 100%;
+  min-height: 52px;
+  padding: 10px 14px;
+  border: none;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-strong);
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.12s ease;
+}
+
+.kr-me-cell:last-child {
+  border-bottom: none;
+}
+
+.kr-me-cell:active {
+  background: var(--bg-elevated);
+}
+
+.kr-me-cell-icon {
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  flex-shrink: 0;
+}
+
+.kr-me-cell-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--text-strong);
+  flex-shrink: 0;
+}
+
+.kr-me-cell-right {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.kr-me-cell-val {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kr-me-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.kr-me-dot.online {
+  background: var(--online);
+}
+
+.kr-me-unread-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: #ef4444;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+}
+
+.kr-me-chevron {
+  font-size: 18px;
+  line-height: 1;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.kr-me-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: calc(8px + max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px))) 10px 10px;
+  background: var(--bg-chrome);
+  border-bottom: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.kr-me-subbar-back {
+  min-width: 64px;
+  height: 36px;
+  border: none;
+  background: transparent;
+  color: var(--accent-text);
+  font-size: 14.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  cursor: pointer;
+}
+
+.kr-me-subbar-title {
+  flex: 1;
+  text-align: center;
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--text-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@keyframes krMeSubpageIn {
+  from {
+    opacity: 0.4;
+    transform: translate3d(20px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.kr-me-subpage-body {
+  animation: krMeSubpageIn 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+}

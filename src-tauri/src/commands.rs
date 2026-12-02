@@ -1818,6 +1818,26 @@ pub fn disconnect_remote_host(
     );
 }
 
+#[tauri::command]
+pub fn remove_saved_bookmark(
+    host_id: Option<String>,
+    addr: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Vec<SavedHostBookmark> {
+    let hid = host_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    let ad = addr.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+    if let Ok(mut bms) = state.bookmarks.write() {
+        bms.retain(|b| {
+            let match_id = hid.as_deref().is_some_and(|h| b.host_id == h);
+            let match_addr = ad.as_deref().is_some_and(|a| b.addr == a);
+            !(match_id || match_addr)
+        });
+        save_bookmarks(&state.data_dir, &bms);
+        return bms.clone();
+    }
+    Vec::new()
+}
+
 pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle) {
     let mut kicked: Vec<(String, String)> = Vec::new();
     if let Ok(mut map) = state.clients.lock() {

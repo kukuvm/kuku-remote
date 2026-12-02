@@ -5,6 +5,7 @@ import {
   listenHostEvent as listen,
   pasteTextSafe,
   remoteApi,
+  triggerHapticSafe,
 } from "./api/remote";
 import { CrispFrameRenderer } from "./utils/crispCanvas";
 import { logDiag } from "./utils/diagLogger";
@@ -468,6 +469,17 @@ export default function App() {
     Map<string, { hostId: string; addr: string; pin?: string | null; attempts: number; lastTryAt: number }>
   >(new Map());
   const [hasPendingReconnect, setHasPendingReconnect] = useState(false);
+  const [pendingStageConnect, setPendingStageConnect] = useState<{
+    seq: number;
+    hostId?: string;
+    addr?: string;
+    label: string;
+    subtitle?: string;
+    dest: "window" | "wall" | "transfer" | "terminal" | "none";
+  } | null>(null);
+  const connectSeqRef = useRef<number>(0);
+  const settingsBackHandlerRef = useRef<(() => boolean) | null>(null);
+  const settingsResetRootRef = useRef<(() => void) | null>(null);
   const [scanning, setScanning] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [manualAddr, setManualAddr] = useState("");
@@ -824,7 +836,19 @@ export default function App() {
   // then returns from Stage/Settings/Transfer to the Device List instead of exiting to launcher!
   const androidBackImplRef = useRef<() => "handled" | "minimize">(() => "minimize");
   androidBackImplRef.current = () => {
+    if (pendingStageConnect) {
+      connectSeqRef.current += 1;
+      setPendingStageConnect(null);
+      setConnecting(false);
+      if (activeSection === "stage" && (!activeHost || !activeTarget)) {
+        setActiveSection("devices");
+      }
+      return "handled";
+    }
     if (activeSection === "stage" && stageBackHandlerRef.current?.()) {
+      return "handled";
+    }
+    if (activeSection === "settings" && settingsBackHandlerRef.current?.()) {
       return "handled";
     }
     if (pinPrompt) {
@@ -1316,30 +1340,63 @@ export default function App() {
     [addWallTarget, refreshHosts]
   );
 
+  const cancelPendingConnect = useCallback(() => {
+    triggerHapticSafe("light");
+    connectSeqRef.current += 1;
+    setPendingStageConnect(null);
+    setConnecting(false);
+    setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
+  }, []);
+
   const handleConnect = useCallback(
-    async (addr: string, pin?: string | null) => {
+    async (addr: string, pin?: string | null, labelOverride?: string) => {
       if (!addr.trim()) return;
       const cleanAddr = addr.trim();
       if (pin && pin.trim()) {
         savedAddrPinsRef.current.set(cleanAddr, pin.trim());
       }
+      triggerHapticSafe("light");
+      const mySeq = ++connectSeqRef.current;
       setConnecting(true);
+      setPendingStageConnect({
+        seq: mySeq,
+        addr: cleanAddr,
+        label: labelOverride?.trim() || cleanAddr,
+        dest: "window",
+      });
+      if (isMobileClient()) {
+        setSelectedHostId(null);
+        setSelectedTargetId(null);
+        setActiveSection("stage");
+      }
       try {
         const view = await remoteApi.connectRemoteHost(cleanAddr, pin ?? null, true);
+        if (mySeq !== connectSeqRef.current) {
+          void remoteApi.disconnectRemoteHost(view.host_id).catch(() => {});
+          return;
+        }
         manualDisconnectIdsRef.current.delete(view.host_id);
         pendingReconnectRef.current.delete(view.host_id);
         setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+        setPendingStageConnect(null);
         await activateConnectedHost(view, undefined, "window");
         const bms = await remoteApi.listSavedBookmarks();
         setBookmarks(bms);
       } catch (err) {
+        if (mySeq !== connectSeqRef.current) return;
+        setPendingStageConnect(null);
+        if (isMobileClient()) {
+          setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
+        }
         if (isPinAuthError(err)) {
           setPinPromptInput("");
-          setPinPrompt({ label: cleanAddr, addr: cleanAddr });
+          setPinPrompt({ label: labelOverride?.trim() || cleanAddr, addr: cleanAddr });
         }
         showToast(formatConnectError(err));
       } finally {
-        setConnecting(false);
+        if (mySeq === connectSeqRef.current) {
+          setConnecting(false);
+        }
       }
     },
     [activateConnectedHost, formatConnectError, isPinAuthError, showToast]
@@ -4401,6 +4458,7 @@ export default function App() {
     }
     manualDisconnectIdsRef.current.delete(node.device_id);
     if (node.requires_pin && !pinInput.trim()) {
+      triggerHapticSafe("light");
       setPinPromptInput("");
       setPinPrompt({
         label: node.display_name,
@@ -4410,7 +4468,34 @@ export default function App() {
       });
       return;
     }
+    triggerHapticSafe("light");
+    const mySeq = ++connectSeqRef.current;
     setConnecting(true);
+    setPendingStageConnect({
+      seq: mySeq,
+      hostId: node.device_id,
+      label: node.display_name,
+      subtitle: node.os_platform,
+      dest,
+    });
+    const immediateToStage =
+      dest === "wall" ||
+      (dest === "window" && isMobileClient() && node.os_platform.toLowerCase() !== "linux");
+    if (dest === "terminal") {
+      if (selectedHostId && selectedHostId !== node.device_id) {
+        setSelectedHostId(null);
+        setSelectedTargetId(null);
+      }
+      setActiveSection("terminal");
+    } else if (dest === "transfer") {
+      setActiveSection("transfer");
+    } else if (immediateToStage) {
+      if (selectedHostId && selectedHostId !== node.device_id) {
+        setSelectedHostId(null);
+        setSelectedTargetId(null);
+      }
+      setActiveSection("stage");
+    }
     void remoteApi
       .smartConnectMeshNode(
         node,
@@ -4418,8 +4503,22 @@ export default function App() {
         selectedSelfHostedId || null,
         selectedOfficialNodeId || null
       )
-      .then((view) => activateConnectedHost(view, targetId, dest))
+      .then((view) => {
+        if (mySeq !== connectSeqRef.current) {
+          if (!hosts.some((h) => h.host_id === view.host_id)) {
+            void remoteApi.disconnectRemoteHost(view.host_id).catch(() => {});
+          }
+          return;
+        }
+        setPendingStageConnect(null);
+        return activateConnectedHost(view, targetId, dest);
+      })
       .catch((e) => {
+        if (mySeq !== connectSeqRef.current) return;
+        setPendingStageConnect(null);
+        if (immediateToStage) {
+          setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
+        }
         if (isPinAuthError(e)) {
           setPinPromptInput("");
           setPinPrompt({
@@ -4431,7 +4530,11 @@ export default function App() {
         }
         showToast(formatConnectError(e));
       })
-      .finally(() => setConnecting(false));
+      .finally(() => {
+        if (mySeq === connectSeqRef.current) {
+          setConnecting(false);
+        }
+      });
   };
 
   const isMobileUi = isMobileClient();
@@ -4823,6 +4926,8 @@ export default function App() {
         setAuthMode(isMobileClient() ? "login" : "qr");
         setAccountModalOpen(true);
       }}
+      pendingConnect={pendingStageConnect}
+      onCancelPendingConnect={cancelPendingConnect}
     />
   );
 
@@ -4876,7 +4981,6 @@ export default function App() {
         }
       }}
       onRemoteSignOutDevice={(deviceId, lanAddrs, displayName) => {
-        if (!isMobileUi) return;
         void remoteApi
           .remoteSignOutDesktopDevice(deviceId, lanAddrs)
           .then(() => {
@@ -5118,6 +5222,8 @@ export default function App() {
         setAboutInitialTab(tab);
         setAboutModalOpen(true);
       }}
+      settingsBackHandlerRef={settingsBackHandlerRef}
+      settingsResetRootRef={settingsResetRootRef}
     />
   );
 
@@ -5800,10 +5906,27 @@ export default function App() {
           if (target.retryWithPin) {
             target.retryWithPin(pin);
           } else if (target.addr) {
-            void handleConnect(target.addr, pin);
+            void handleConnect(target.addr, pin, target.label);
           } else if (target.meshNode) {
             const n = target.meshNode;
+            const dest = target.meshDest ?? "window";
+            const mySeq = ++connectSeqRef.current;
             setConnecting(true);
+            setPendingStageConnect({
+              seq: mySeq,
+              hostId: n.device_id,
+              label: n.display_name,
+              subtitle: n.os_platform,
+              dest,
+            });
+            const immediateToStage =
+              dest === "wall" ||
+              (dest === "window" && isMobileClient() && n.os_platform.toLowerCase() !== "linux");
+            if (immediateToStage) {
+              setSelectedHostId(null);
+              setSelectedTargetId(null);
+              setActiveSection("stage");
+            }
             void remoteApi
               .smartConnectMeshNode(
                 n,
@@ -5811,9 +5934,22 @@ export default function App() {
                 selectedSelfHostedId || null,
                 selectedOfficialNodeId || null
               )
-              .then((view) => activateConnectedHost(view, target.meshTargetId, target.meshDest ?? "window"))
-              .catch((err) => showToast(formatConnectError(err)))
-              .finally(() => setConnecting(false));
+              .then((view) => {
+                if (mySeq !== connectSeqRef.current) return;
+                setPendingStageConnect(null);
+                return activateConnectedHost(view, target.meshTargetId, dest);
+              })
+              .catch((err) => {
+                if (mySeq !== connectSeqRef.current) return;
+                setPendingStageConnect(null);
+                if (immediateToStage) {
+                  setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
+                }
+                showToast(formatConnectError(err));
+              })
+              .finally(() => {
+                if (mySeq === connectSeqRef.current) setConnecting(false);
+              });
           }
         }}
         t={t}
@@ -6048,7 +6184,8 @@ export default function App() {
   }
 
   const isImmersiveMobileStage = Boolean(
-    activeSection === "stage" && activeHost != null && activeTarget != null
+    activeSection === "stage" &&
+      ((activeHost != null && activeTarget != null) || pendingStageConnect != null)
   );
 
   const renderTransferTools = () => (
@@ -6169,6 +6306,42 @@ export default function App() {
     const termHost = selectedHostObj ?? activeHost;
     const termTarget = selectedTargetObj ?? activeTarget ?? termHost?.targets[0] ?? null;
     if (!termHost || !termTarget) {
+      if (pendingStageConnect) {
+        return (
+          <div
+            className="kr-card"
+            style={{
+              margin: 16,
+              padding: 24,
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 12,
+              textAlign: "center",
+            }}
+          >
+            <div style={{ fontSize: 15, fontWeight: 700, color: "var(--text-strong)" }}>
+              {pendingStageConnect.label}
+            </div>
+            <div className="kr-stage-progress-track" role="progressbar" aria-label="connecting">
+              <div className="kr-stage-progress-fill" />
+            </div>
+            <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+              {t("stage.fastConnectingHint")}
+            </div>
+            <button
+              type="button"
+              className="kr-btn"
+              onClick={() => {
+                cancelPendingConnect();
+                setActiveSection("devices");
+              }}
+            >
+              {t("stage.cancelConnectBtn")}
+            </button>
+          </div>
+        );
+      }
       return (
         <div className="kr-card" style={{ margin: 16 }}>
           {t("terminal.noActiveHost")}
@@ -6200,11 +6373,32 @@ export default function App() {
     if (!cleaned) return;
     const digitsOnly = cleaned.replace(/\s+/g, "");
     if (/^\d{6,12}$/.test(digitsOnly) && !cleaned.includes(".") && !cleaned.includes(":")) {
+      triggerHapticSafe("light");
+      const mySeq = ++connectSeqRef.current;
       setConnecting(true);
+      setPendingStageConnect({
+        seq: mySeq,
+        label: `ID ${digitsOnly}`,
+        dest: "window",
+      });
+      if (isMobileClient()) {
+        setSelectedHostId(null);
+        setSelectedTargetId(null);
+        setActiveSection("stage");
+      }
       void remoteApi
         .connectPrivateCloudPeerId(digitsOnly, verifyCode || null)
-        .then((view) => activateConnectedHost(view, undefined, "window"))
+        .then((view) => {
+          if (mySeq !== connectSeqRef.current) return;
+          setPendingStageConnect(null);
+          return activateConnectedHost(view, undefined, "window");
+        })
         .catch((e) => {
+          if (mySeq !== connectSeqRef.current) return;
+          setPendingStageConnect(null);
+          if (isMobileClient()) {
+            setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
+          }
           if (isPinAuthError(e)) {
             setPinPromptInput("");
             setPinPrompt({
@@ -6219,7 +6413,9 @@ export default function App() {
           }
           showToast(String(e));
         })
-        .finally(() => setConnecting(false));
+        .finally(() => {
+          if (mySeq === connectSeqRef.current) setConnecting(false);
+        });
       return;
     }
     void handleConnect(cleaned, verifyCode || null);
@@ -6533,7 +6729,7 @@ export default function App() {
               setPinPrompt({ label, addr });
               return;
             }
-            void handleConnect(addr, savedPin ?? pinInput);
+            void handleConnect(addr, savedPin ?? pinInput, label);
           }}
           onConnectAssistInput={(partnerIdOrAddr, verifyCode) =>
             triggerConnectAssistInput(partnerIdOrAddr, verifyCode)
@@ -6597,6 +6793,17 @@ export default function App() {
               .catch((e) => showToast(String(e)));
           }}
           onShowToast={showToast}
+          pendingConnect={pendingStageConnect}
+          onCancelPendingConnect={cancelPendingConnect}
+          onRemoveBookmark={(hostId, addr, label) => {
+            void remoteApi
+              .removeSavedBookmark(hostId, addr)
+              .then((next) => {
+                setBookmarks(next);
+                showToast(t("hosts.deviceRemovedToast", { name: label }));
+              })
+              .catch((e) => showToast(String(e)));
+          }}
         />
         {sharedModals}
       </div>
@@ -6753,7 +6960,8 @@ export default function App() {
 
       {/* Main Content Column */}
       <div className="kr-main-col">
-        {/* Clean Safe-Area Mobile Header (matches Mobile prototype right side) */}
+        {/* Clean Safe-Area Mobile Header (hidden on native two-level Me tab so Me hub & subbar own top safe-area) */}
+        {activeSection !== "settings" && (
         <header className="kr-mobile-header">
           <div style={{ display: "flex", alignItems: "center", gap: 9, minWidth: 0 }}>
             <KuKuBotLogo size={26} />
@@ -6807,6 +7015,7 @@ export default function App() {
             </button>
           </div>
         </header>
+        )}
 
         {(agentHostStatus?.active_controllers?.length ?? 0) > 0 && (
           <InAppHostGuardStrip
@@ -6894,7 +7103,7 @@ export default function App() {
                 setPinPrompt({ label, addr });
                 return;
               }
-              void handleConnect(addr, savedPin ?? pinInput);
+              void handleConnect(addr, savedPin ?? pinInput, label);
             }}
             onControlTarget={(hostId, targetId, action) => {
               if (action === "start") {
@@ -6923,6 +7132,29 @@ export default function App() {
                 });
             }}
             onDisconnectHost={(hostId) => disconnectHostCleanly(hostId)}
+            onRemoveCloudDevice={(deviceId, lanAddrs, displayName) => {
+              void remoteApi
+                .remoteSignOutDesktopDevice(deviceId, lanAddrs)
+                .then(() => {
+                  disconnectHostCleanly(deviceId);
+                  setCloudNodes((prev) => prev.filter((n) => n.device_id !== deviceId));
+                  if (account?.signed_in && account.cloud_url) {
+                    void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+                  }
+                  showToast(t("hosts.deviceRemovedToast", { name: displayName }));
+                })
+                .catch((e) => showToast(String(e)));
+            }}
+            onRemoveBookmark={(hostId, addr, label) => {
+              void remoteApi
+                .removeSavedBookmark(hostId, addr)
+                .then((next) => {
+                  setBookmarks(next);
+                  showToast(t("hosts.deviceRemovedToast", { name: label }));
+                })
+                .catch((e) => showToast(String(e)));
+            }}
+            onShowToast={showToast}
           />
         )}
 
@@ -7064,7 +7296,13 @@ export default function App() {
             type="button"
             className={`kr-mobile-tab-btn ${activeSection === "settings" ? "active" : ""}`}
             style={{ position: "relative" }}
-            onClick={() => setActiveSection("settings")}
+            onClick={() => {
+              if (activeSection === "settings") {
+                settingsResetRootRef.current?.();
+              } else {
+                setActiveSection("settings");
+              }
+            }}
           >
             <UserAvatarIcon size={19} />
             <span>{t("mobile.tabMe")}</span>
