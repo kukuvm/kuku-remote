@@ -1566,6 +1566,10 @@ pub fn run() {
                 .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
             tauri::async_runtime::spawn(async move {
                 let _ = kuku_remote::refresh_network_profile_from_cloud(&boot_cloud_url).await;
+                #[cfg(target_os = "windows")]
+                if crate::autostart::is_autostart_enabled() {
+                    let _ = crate::autostart::set_autostart_enabled(true);
+                }
             });
             let ws_port = frame_ws::spawn_frame_ws_server(
                 Arc::clone(&state.clients),
