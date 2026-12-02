@@ -124,7 +124,7 @@ impl FecSuppressionController {
 pub const MAX_UDP_VIDEO_CHUNK: usize = 1120;
 const WIRE_HDR_LEN: usize = 20; // [b'K', b'U', kind, dir, session_id(8B LE), pkt_seq(8B LE)]
 const TAG_LEN: usize = 16;
-const MAX_VIDEO_FRAGS_PER_FRAME: u16 = 512; // caps reassembly at ~560 KiB
+const MAX_VIDEO_FRAGS_PER_FRAME: u16 = 1024; // caps reassembly at ~1.14 MiB so large 2K/4K IDRs never fall back to TCP control
 
 const DIR_CLIENT_TO_HOST: u8 = 0;
 const DIR_HOST_TO_CLIENT: u8 = 1;
@@ -374,7 +374,7 @@ pub struct KrpUdpCipher {
 #[derive(Default)]
 struct ReplayWindow {
     highest_seq: u64,
-    bitmap: u64,
+    words: [u64; 8], // 512-packet sliding anti-replay window
     initialized: bool,
 }
 
@@ -383,28 +383,42 @@ impl ReplayWindow {
         if !self.initialized {
             self.initialized = true;
             self.highest_seq = seq;
-            self.bitmap = 1;
+            self.words = [0; 8];
+            self.words[0] = 1;
             return true;
         }
         if seq > self.highest_seq {
             let shift = seq - self.highest_seq;
-            if shift >= 64 {
-                self.bitmap = 1;
+            if shift >= 512 {
+                self.words = [0; 8];
+                self.words[0] = 1;
             } else {
-                self.bitmap = (self.bitmap << shift) | 1;
+                let word_shift = (shift / 64) as usize;
+                let bit_shift = (shift % 64) as u32;
+                let mut next = [0u64; 8];
+                for (dst_i, dst_word) in next.iter_mut().enumerate().skip(word_shift) {
+                    let src_i = dst_i - word_shift;
+                    *dst_word = self.words[src_i] << bit_shift;
+                    if bit_shift > 0 && src_i > 0 {
+                        *dst_word |= self.words[src_i - 1] >> (64 - bit_shift);
+                    }
+                }
+                next[0] |= 1;
+                self.words = next;
             }
             self.highest_seq = seq;
             true
         } else {
             let diff = self.highest_seq - seq;
-            if diff >= 64 {
+            if diff >= 512 {
                 return false;
             }
-            let mask = 1u64 << diff;
-            if (self.bitmap & mask) != 0 {
+            let wi = (diff / 64) as usize;
+            let mask = 1u64 << (diff % 64);
+            if (self.words[wi] & mask) != 0 {
                 return false;
             }
-            self.bitmap |= mask;
+            self.words[wi] |= mask;
             true
         }
     }
@@ -1332,11 +1346,12 @@ impl HostUdpSessionHandle {
         };
         let is_lan_peer = crate::ws::is_private_lan_ip(&addr.ip());
         // Proactively attach lightweight 12.5% (`group_size = 8`) parity on multi-chunk WAN/Relay
-        // frames (`>= 4` chunks) so single Wi-Fi/5G/broadband drops recover in 0 RTT without stalling!
+        // frames (`>= 4` chunks) and large LAN keyframes (`>= 32` chunks) so single Wi-Fi/5G drops
+        // recover in 0 RTT without stalling!
         let effective_fec = if fec_group_size == 0
-            && !is_lan_peer
-            && encoded.len() >= MAX_UDP_VIDEO_CHUNK * 4
             && crate::net_profile::active_network_profile().fec_enabled
+            && ((!is_lan_peer && encoded.len() >= MAX_UDP_VIDEO_CHUNK * 4)
+                || (is_lan_peer && encoded.len() >= MAX_UDP_VIDEO_CHUNK * 32))
         {
             8
         } else {

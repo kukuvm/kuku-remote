@@ -278,7 +278,7 @@ export default function App() {
   const cachedWrapRectRef = useRef<DOMRect | null>(null);
   const heldFloatingButtonsRef = useRef<number>(0);
   const lastDesktopPosRef = useRef<{ x: number; y: number }>({ x: 32768, y: 32768 });
-  const pendingMouseHoverRef = useRef<{ hostId: string; px: number; py: number } | null>(null);
+  const pendingMouseHoverRef = useRef<{ hostId: string; buttons: number; px: number; py: number } | null>(null);
   const mouseHoverRafRef = useRef<number>(0);
   const [desktopTouchMode, setDesktopTouchMode] = useState<DesktopTouchMode>("trackpad");
   const [viewport, setViewport] = useState<ViewportTransform>(DEFAULT_VIEWPORT);
@@ -3601,32 +3601,55 @@ export default function App() {
         const py = Math.round(ry * 65535);
         lastDesktopPosRef.current = { x: px, y: py };
 
+        const flushPendingMouseMove = () => {
+          if (mouseHoverRafRef.current) {
+            cancelAnimationFrame(mouseHoverRafRef.current);
+            mouseHoverRafRef.current = 0;
+          }
+          const pending = pendingMouseHoverRef.current;
+          if (pending) {
+            pendingMouseHoverRef.current = null;
+            void remoteApi.sendRemotePointer(
+              pending.hostId,
+              false,
+              pending.buttons,
+              pending.px,
+              pending.py
+            );
+          }
+        };
+
         if (phase === "down") {
           e.currentTarget.setPointerCapture?.(e.pointerId);
-          pendingMouseHoverRef.current = null;
+          flushPendingMouseMove();
           const buttons = mouseButtonMask(e, true);
           void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, px, py);
         } else if (phase === "move") {
           const buttons = e.buttons & 0x1f;
-          if (buttons === 0) {
-            // Coalesce free hover at native display refresh rate (60/120/144Hz) for zero stutter!
-            pendingMouseHoverRef.current = { hostId: activeHost.host_id, px, py };
-            if (!mouseHoverRafRef.current) {
-              mouseHoverRafRef.current = requestAnimationFrame(() => {
-                mouseHoverRafRef.current = 0;
-                const pending = pendingMouseHoverRef.current;
-                if (pending) {
-                  pendingMouseHoverRef.current = null;
-                  void remoteApi.sendRemotePointer(pending.hostId, false, 0, pending.px, pending.py);
-                }
-              });
-            }
-          } else {
-            pendingMouseHoverRef.current = null;
-            void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, px, py);
+          if (pendingMouseHoverRef.current && pendingMouseHoverRef.current.buttons !== buttons) {
+            flushPendingMouseMove();
+          }
+          // Coalesce both hover and active window-drag moves at native display refresh rate
+          // (60/120/144Hz) so 500–1000Hz mice never flood Windows WM_MOVING!
+          pendingMouseHoverRef.current = { hostId: activeHost.host_id, buttons, px, py };
+          if (!mouseHoverRafRef.current) {
+            mouseHoverRafRef.current = requestAnimationFrame(() => {
+              mouseHoverRafRef.current = 0;
+              const pending = pendingMouseHoverRef.current;
+              if (pending) {
+                pendingMouseHoverRef.current = null;
+                void remoteApi.sendRemotePointer(
+                  pending.hostId,
+                  false,
+                  pending.buttons,
+                  pending.px,
+                  pending.py
+                );
+              }
+            });
           }
         } else {
-          pendingMouseHoverRef.current = null;
+          flushPendingMouseMove();
           const buttons = e.buttons & 0x1f;
           void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, px, py);
         }

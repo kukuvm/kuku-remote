@@ -6403,7 +6403,19 @@ impl VideoQosController {
         _is_h264: bool,
     ) -> u32 {
         let wan_cap = crate::net_profile::active_network_profile().wan_max_height_px;
-        let tier_cap = if !is_wan_or_relay || wan_cap == 0 {
+        let tier_cap = if !is_wan_or_relay {
+            if cfg!(target_os = "windows") {
+                // Windows capture is CPU-staged RGBA -> NV12; cap Auto at crisp 1080p for 144Hz
+                // smoothness while Ultra preset retains native 1440p/4K!
+                if wan_cap == 0 {
+                    1080
+                } else {
+                    wan_cap.clamp(720, 2160)
+                }
+            } else {
+                0
+            }
+        } else if wan_cap == 0 {
             0
         } else {
             wan_cap.clamp(720, 2160)
@@ -6479,10 +6491,15 @@ impl VideoQosController {
             StreamQualityPreset::UltraLow => 2_200_000,
             StreamQualityPreset::Auto => {
                 if is_lan && !is_relay {
+                    let lan_ceil = if cfg!(target_os = "windows") {
+                        16_000_000
+                    } else {
+                        60_000_000
+                    };
                     let lan_top = prof
                         .lan_auto_bitrate_kbps
                         .saturating_mul(1000)
-                        .clamp(6_000_000, 60_000_000);
+                        .clamp(6_000_000, lan_ceil);
                     match self.quality_tier {
                         0 => lan_top,
                         1 => (lan_top * 2 / 3).max(12_000_000),

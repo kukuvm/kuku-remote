@@ -1432,11 +1432,18 @@ struct UacClientSlot {
 }
 
 #[cfg(target_os = "windows")]
-static UAC_CLIENT_CONN: std::sync::OnceLock<std::sync::Mutex<Option<UacClientSlot>>> =
+static UAC_CAPTURE_CLIENT_CONN: std::sync::OnceLock<std::sync::Mutex<Option<UacClientSlot>>> =
     std::sync::OnceLock::new();
 
 #[cfg(target_os = "windows")]
-fn with_uac_bridge_stream<T, F>(mut op_fn: F) -> Option<T>
+static UAC_INPUT_CLIENT_CONN: std::sync::OnceLock<std::sync::Mutex<Option<UacClientSlot>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn with_uac_bridge_stream<T, F>(
+    slot_cell: &'static std::sync::OnceLock<std::sync::Mutex<Option<UacClientSlot>>>,
+    mut op_fn: F,
+) -> Option<T>
 where
     F: FnMut(&mut std::net::TcpStream) -> std::io::Result<T>,
 {
@@ -1444,7 +1451,7 @@ where
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 
     let (port, token, _) = load_uac_bridge_endpoint()?;
-    let lock = UAC_CLIENT_CONN.get_or_init(|| std::sync::Mutex::new(None));
+    let lock = slot_cell.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = lock.lock().ok()?;
 
     for attempt in 0..2 {
@@ -1498,7 +1505,7 @@ pub fn uac_bridge_capture_monitor(
     req_hdr[0] = UAC_OP_CAPTURE;
     req_hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
 
-    with_uac_bridge_stream(|stream| {
+    with_uac_bridge_stream(&UAC_CAPTURE_CLIENT_CONN, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(&payload)?;
         let mut tag = [0u8; 1];
@@ -1545,7 +1552,7 @@ pub fn uac_bridge_dispatch_input(
     req_hdr[1..5].copy_from_slice(&(total_len as u32).to_le_bytes());
     let mlen_le = (mon_bytes.len() as u32).to_le_bytes();
 
-    with_uac_bridge_stream(|stream| {
+    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(&mlen_le)?;
         stream.write_all(&mon_bytes)?;
@@ -1566,7 +1573,7 @@ pub fn uac_bridge_send_key_combo(combo: &str) -> Option<Result<String, String>> 
     req_hdr[0] = UAC_OP_COMBO;
     req_hdr[1..5].copy_from_slice(&(cb.len() as u32).to_le_bytes());
 
-    with_uac_bridge_stream(|stream| {
+    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(cb)?;
         let mut rhdr = [0u8; 5];
