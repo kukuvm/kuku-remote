@@ -190,7 +190,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         val batteryPct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
             ?.takeIf { it in 0..100 }
         val capturingNow = KukuMediaProjectionService.isCapturing()
-        val a11yNow = svc != null || a11ySettingOn
+        val a11yNow = svc != null
         val screenOff = pm?.isInteractive == false
         val charging = bm?.isCharging == true
         KukuNativeBridge.onAgentStatus(
@@ -203,6 +203,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         val ret = JSObject()
         ret.put("accessibilityEnabled", a11yNow)
         ret.put("accessibilityBound", svc != null)
+        ret.put("accessibilitySettingOn", a11ySettingOn)
         ret.put("restrictedSettingsLikely", OemKeepAliveHelper.isRestrictedSettingsLikely(activity))
         ret.put("harmonyOsCompat", OemKeepAliveHelper.isHarmonyOsCompat())
         OemKeepAliveHelper.getHarmonyOsVersion()?.let { ver ->
@@ -374,6 +375,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             "home" -> GlobalNavAction.HOME
             "recents" -> GlobalNavAction.RECENTS
             "lock" -> GlobalNavAction.LOCK_SCREEN
+            "notifications" -> GlobalNavAction.NOTIFICATIONS
             else -> GlobalNavAction.BACK
         }
         val ok = svc.performNav(action)

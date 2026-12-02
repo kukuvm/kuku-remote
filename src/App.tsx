@@ -451,6 +451,7 @@ export default function App() {
   const lastPushedClipSeqRef = useRef<number>(0);
   const lastLocalNicHashRef = useRef<number>(0);
   const silentUpgradeBusyRef = useRef<boolean>(false);
+  const stageReconnectingBusyRef = useRef<boolean>(false);
   const [gamepadConnected, setGamepadConnected] = useState(false);
 
   const [discovered, setDiscovered] = useState<DiscoveredPeer[]>([]);
@@ -1072,7 +1073,7 @@ export default function App() {
         }
         knownConnectedRef.current.delete(hostId);
         if (
-          stageContextActiveRef.current &&
+          !stageContextActiveRef.current &&
           selectedHostId === hostId &&
           meta.addr
         ) {
@@ -1369,6 +1370,14 @@ export default function App() {
     const tryReconnectPending = () => {
       const now = Date.now();
       for (const [hostId, entry] of pendingReconnectRef.current.entries()) {
+        if (
+          stageContextActiveRef.current &&
+          retainedStageLatestRef.current?.host.host_id === hostId
+        ) {
+          pendingReconnectRef.current.delete(hostId);
+          setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+          continue;
+        }
         if (manualDisconnectIdsRef.current.has(hostId) || autoConnectingIdsRef.current.has(hostId)) {
           continue;
         }
@@ -1393,7 +1402,7 @@ export default function App() {
               entry.pin ?? null,
               selectedSelfHostedLatestRef.current || null,
               selectedOfficialLatestRef.current || null,
-              true
+              false
             )
           : !entry.addr.startsWith("ws://") && !entry.addr.startsWith("wss://")
           ? remoteApi.connectRemoteHost(entry.addr, entry.pin ?? null, false)
@@ -1860,23 +1869,23 @@ export default function App() {
       }
       networkSwitchTimerRef.current = window.setTimeout(() => {
         networkSwitchTimerRef.current = 0;
+        const curStageHostId = stageContextActiveRef.current
+          ? retainedStageLatestRef.current?.host.host_id ?? null
+          : null;
         if (typeof navigator !== "undefined" && navigator.onLine === false) {
           // Offline transition: evict dead socket so stage enters 1/5..5/5 reconnect immediately
-          const curStageHostId = stageContextActiveRef.current
-            ? retainedStageLatestRef.current?.host.host_id ?? null
-            : null;
           void remoteApi
-            .resetNetworkStack(curStageHostId)
+            .resetNetworkStack(curStageHostId, false)
             .then(() => refreshHosts())
             .catch(() => {});
           return;
         }
-        const curStageHostId = stageContextActiveRef.current
-          ? retainedStageLatestRef.current?.host.host_id ?? null
-          : null;
         void remoteApi
-          .resetNetworkStack(curStageHostId)
-          .then(async () => {
+          .resetNetworkStack(curStageHostId, true)
+          .then(async (nicActuallyChanged) => {
+            if (!nicActuallyChanged) {
+              return;
+            }
             await refreshHosts();
             void remoteApi.scanLanHosts(450).then(setDiscovered).catch(() => {});
             if (accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url) {
@@ -1884,12 +1893,12 @@ export default function App() {
             } else if (privateCloudLatestRef.current?.enabled) {
               void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
             }
-            if (curStageHostId) {
+            if (curStageHostId && !stageReconnectingBusyRef.current) {
               setStageReconnectTrigger((n) => n + 1);
             }
           })
           .catch(() => {});
-      }, 350);
+      }, 600);
     };
 
     window.addEventListener("online", handleNetSwitch);
@@ -1922,11 +1931,16 @@ export default function App() {
     const MAX_ATTEMPTS = 5;
 
     const runReconnectLoop = async () => {
+      if (stageReconnectingBusyRef.current) return;
+      stageReconnectingBusyRef.current = true;
+      try {
       const snap = retainedStageLatestRef.current;
       if (!snap) return;
       const targetHost = snap.host;
       const targetId = snap.target.id;
       const hostId = targetHost.host_id;
+      pendingReconnectRef.current.delete(hostId);
+      setHasPendingReconnect(pendingReconnectRef.current.size > 0);
       const savedPin =
         savedAddrPinsRef.current.get(targetHost.addr) ??
         (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
@@ -1941,10 +1955,12 @@ export default function App() {
         });
 
         try {
-          await remoteApi.resetNetworkStack(hostId).catch(() => {});
-          if (cancelled) return;
+          if (attempt >= 2) {
+            await remoteApi.resetNetworkStack(hostId, false).catch(() => {});
+            if (cancelled) return;
+          }
 
-          await new Promise((r) => window.setTimeout(r, attempt === 1 ? 250 : 900));
+          await new Promise((r) => window.setTimeout(r, attempt === 1 ? 350 : 1000));
           if (cancelled) return;
 
           const [lanPeers, freshMeshNodes] = await Promise.all([
@@ -2024,6 +2040,8 @@ export default function App() {
           }
 
           if (reconnectedView && reconnectedView.connected) {
+            pendingReconnectRef.current.delete(hostId);
+            setHasPendingReconnect(pendingReconnectRef.current.size > 0);
             await refreshHosts();
             if (!cancelled) {
               setSelectedHostId(reconnectedView.host_id);
@@ -2055,6 +2073,9 @@ export default function App() {
           maxAttempts: MAX_ATTEMPTS,
           exhausted: true,
         });
+      }
+      } finally {
+        stageReconnectingBusyRef.current = false;
       }
     };
 
@@ -3000,7 +3021,7 @@ export default function App() {
       const rect = cachedCanvasRectRef.current;
       if (rect.width <= 0 || rect.height <= 0) return;
 
-      const isRot90 = cssRotated90Ref.current;
+      const isRot90 = isMobileClient() && cssRotated90Ref.current;
       const rawNx = isRot90
         ? (e.clientY - rect.top) / rect.height
         : (e.clientX - rect.left) / rect.width;
@@ -3545,9 +3566,29 @@ export default function App() {
       }
 
       if (viewOnlyModeRef.current) return;
-      const [tw, th] = activeTarget.resolution;
-      const x = Math.round(nx * Math.max(1, tw - 1));
-      const y = Math.round(ny * Math.max(1, th - 1));
+      if (
+        phase === "down" &&
+        (rawNx < -0.02 || rawNx > 1.02 || rawNy < -0.02 || rawNy > 1.02)
+      ) {
+        return;
+      }
+      if (e.pointerType === "mouse" && phase === "down") {
+        if (e.button === 2) {
+          e.preventDefault();
+          void remoteApi.sendRemoteNav(activeHost.host_id, "back");
+          return;
+        }
+        if (e.button === 1) {
+          e.preventDefault();
+          void remoteApi.sendRemoteNav(activeHost.host_id, "home");
+          return;
+        }
+        if (e.button !== 0) {
+          return;
+        }
+      }
+      const x = Math.round(nx * 65535);
+      const y = Math.round(ny * 65535);
 
       const map = activePointersRef.current;
       if (phase === "down") {
@@ -3580,7 +3621,7 @@ export default function App() {
         map.delete(e.pointerId);
       }
       if (slots.length > 0) {
-        void remoteApi.sendRemoteMultitouch(activeHost.host_id, slots, false);
+        void remoteApi.sendRemoteMultitouch(activeHost.host_id, slots, true);
       }
     },
     [
@@ -3608,7 +3649,14 @@ export default function App() {
 
   const triggerSilentDirectUpgrade = useCallback(
     (nicChanged: boolean) => {
-      if (!activeHostId || !activeHostConnected || silentUpgradeBusyRef.current) return;
+      if (
+        !activeHostId ||
+        !activeHostConnected ||
+        silentUpgradeBusyRef.current ||
+        stageReconnectingBusyRef.current
+      ) {
+        return;
+      }
       if (typeof document !== "undefined" && document.hidden) return;
       silentUpgradeBusyRef.current = true;
       const savedPin =
@@ -3618,6 +3666,7 @@ export default function App() {
         .then((upgraded) => {
           if (upgraded && upgraded.connected) {
             void refreshHosts();
+            setStreamReconnectNonce((n) => n + 1);
           }
         })
         .catch(() => {})
@@ -3628,9 +3677,9 @@ export default function App() {
     [activeHostId, activeHostConnected, activeHostAddr, refreshHosts]
   );
 
-  // Silent Relay -> Direct P2P / LAN / KRP-UDP background promotion + live network-change listener:
+  // Silent Relay -> Direct P2P / LAN / KRP-UDP background promotion:
   // Minimizes Relay usage by silently probing LAN & WAN hole-punching while streaming on Relay
-  // (e.g. started on 5G cellular -> switched to Wi-Fi LAN, or NAT hole-punch opened after initial race).
+  // after a calm 6.5s stabilization window (real NIC changes are detected via `meta.local_nic_hash`).
   useEffect(() => {
     if (!streamShouldRun || !activeHostId || !activeHostConnected) return;
     let cancelled = false;
@@ -3640,7 +3689,7 @@ export default function App() {
     const needsProbe = activeHostTransport !== "direct_p2p" || !udpFastActive;
     const scheduleNext = () => {
       if (cancelled || !needsProbe) return;
-      const delays = [2200, 5500, 12000, 25000];
+      const delays = [6500, 12000, 25000, 45000];
       const waitMs = delays[Math.min(step, delays.length - 1)];
       step += 1;
       timer = window.setTimeout(() => {
@@ -3653,29 +3702,9 @@ export default function App() {
       scheduleNext();
     }
 
-    const onNetChange = () => {
-      if (cancelled) return;
-      window.setTimeout(() => {
-        if (!cancelled) triggerSilentDirectUpgrade(true);
-      }, 450);
-      window.setTimeout(() => {
-        if (!cancelled) triggerSilentDirectUpgrade(true);
-      }, 2200);
-    };
-    window.addEventListener("online", onNetChange);
-    const navConn = (navigator as Navigator & {
-      connection?: {
-        addEventListener?: (type: string, cb: () => void) => void;
-        removeEventListener?: (type: string, cb: () => void) => void;
-      };
-    }).connection;
-    navConn?.addEventListener?.("change", onNetChange);
-
     return () => {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
-      window.removeEventListener("online", onNetChange);
-      navConn?.removeEventListener?.("change", onNetChange);
     };
   }, [
     streamShouldRun,

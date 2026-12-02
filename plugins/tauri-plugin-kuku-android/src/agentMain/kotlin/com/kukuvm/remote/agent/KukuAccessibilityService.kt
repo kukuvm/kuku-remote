@@ -6,9 +6,13 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
+import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -89,7 +93,7 @@ class KukuAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         hideGuardOverlay()
         hideBlackoutOverlay()
-        synthesizer?.releaseAllPointers()
+        synthesizer?.destroy()
         synthesizer = null
         serviceConnected.set(false)
         if (instance === this) {
@@ -105,6 +109,24 @@ class KukuAccessibilityService : AccessibilityService() {
             resources.displayMetrics,
         ).toInt()
 
+    private fun realDisplaySize(): Pair<Int, Int> {
+        val wm = getSystemService(WINDOW_SERVICE) as? WindowManager
+        if (wm != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.maximumWindowMetrics.bounds
+                return bounds.width().coerceAtLeast(360) to bounds.height().coerceAtLeast(360)
+            }
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay?.getRealMetrics(dm)
+            if (dm.widthPixels > 0 && dm.heightPixels > 0) {
+                return dm.widthPixels to dm.heightPixels
+            }
+        }
+        val fallback = resources.displayMetrics
+        return fallback.widthPixels.coerceAtLeast(360) to fallback.heightPixels.coerceAtLeast(360)
+    }
+
     fun dispatchNormalizedTouch(
         pointerId: Int,
         phase: PointerPhase,
@@ -112,21 +134,43 @@ class KukuAccessibilityService : AccessibilityService() {
         normY: Float,
     ): Boolean {
         val synth = synthesizer ?: return false
-        val metrics = resources.displayMetrics
-        val xPx = normX.coerceIn(0f, 1f) * metrics.widthPixels
-        val yPx = normY.coerceIn(0f, 1f) * metrics.heightPixels
+        val (dispW, dispH) = realDisplaySize()
+        val xPx = normX.coerceIn(0f, 1f) * dispW
+        val yPx = normY.coerceIn(0f, 1f) * dispH
         return synth.dispatchPointer(
             pointerId = pointerId,
             phase = phase,
             xPx = xPx,
             yPx = yPx,
-            displayWidthPx = metrics.widthPixels,
-            displayHeightPx = metrics.heightPixels,
+            displayWidthPx = dispW,
+            displayHeightPx = dispH,
         )
     }
 
     fun performNav(action: GlobalNavAction): Boolean =
         synthesizer?.performGlobalNav(action) ?: false
+
+    fun adjustSystemVolume(direction: Int): Boolean {
+        val am = getSystemService(AUDIO_SERVICE) as? AudioManager ?: return false
+        val dir = if (direction >= 0) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER
+        return runCatching {
+            am.adjustVolume(dir, AudioManager.FLAG_SHOW_UI)
+            true
+        }.getOrDefault(false)
+    }
+
+    fun wakeDeviceScreen(): Boolean {
+        val pm = getSystemService(POWER_SERVICE) as? PowerManager ?: return false
+        return runCatching {
+            @Suppress("DEPRECATION")
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "kuku:remote_a11y_wake",
+            )
+            wl.acquire(3_000L)
+            true
+        }.getOrDefault(false)
+    }
 
     fun setBlackoutOverlayEnabled(enabled: Boolean) {
         if (enabled && activeSessionCount() == 0) {

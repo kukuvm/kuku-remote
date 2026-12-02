@@ -105,14 +105,17 @@ object KukuNativeBridge {
     @JvmStatic
     fun performGlobalNavFromNative(actionCode: Int): Boolean {
         val svc = KukuAccessibilityService.instance ?: return false
-        val action = when (actionCode) {
-            0 -> GlobalNavAction.BACK
-            1 -> GlobalNavAction.HOME
-            2 -> GlobalNavAction.RECENTS
-            3 -> GlobalNavAction.LOCK_SCREEN
-            else -> return false
+        return when (actionCode) {
+            0 -> svc.performNav(GlobalNavAction.BACK)
+            1 -> svc.performNav(GlobalNavAction.HOME)
+            2 -> svc.performNav(GlobalNavAction.RECENTS)
+            3 -> svc.performNav(GlobalNavAction.LOCK_SCREEN)
+            4 -> svc.adjustSystemVolume(1)
+            5 -> svc.adjustSystemVolume(-1)
+            6 -> svc.wakeDeviceScreen()
+            7 -> svc.performNav(GlobalNavAction.NOTIFICATIONS)
+            else -> false
         }
-        return svc.performNav(action)
     }
 
     @JvmStatic

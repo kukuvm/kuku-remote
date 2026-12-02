@@ -300,7 +300,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     for (const entry of allHostEntries) {
       const id = entry.kind === "connected" ? entry.host.host_id : entry.node.device_id;
       const name = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
-      const sub = entry.kind === "connected" ? entry.host.addr : entry.node.os_platform;
+      const sub = entry.kind === "connected" ? entry.host.host_platform : entry.node.os_platform;
       if (!seen.has(id)) {
         seen.add(id);
         list.push({ id, name, subtitle: sub });

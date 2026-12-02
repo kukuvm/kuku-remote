@@ -393,9 +393,10 @@ export const remoteApi = {
     });
   },
 
-  resetNetworkStack(evictHostId?: string | null): Promise<void> {
-    return invoke<void>("reset_remote_network_stack", {
+  resetNetworkStack(evictHostId?: string | null, onlyIfNicChanged = false): Promise<boolean> {
+    return invoke<boolean>("reset_remote_network_stack", {
       evictHostId: evictHostId && evictHostId.trim() ? evictHostId.trim() : null,
+      onlyIfNicChanged,
     });
   },
 

@@ -3068,10 +3068,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 "alt_tab" | "cmd_tab" | "recents" | "mission_control" => Some(("recents", 2)),
                 "win_d" | "show_desktop" | "home" => Some(("home", 1)),
                 "back" => Some(("back", 0)),
+                "notifications" | "notification_shade" => Some(("notifications", 7)),
                 _ => None,
             };
             if let Some((act, code)) = action {
-                if android_jni_bridge::try_perform_nav_jni(code).is_some() {
+                if matches!(android_jni_bridge::try_perform_nav_jni(code), Some(true)) {
                     return Ok(format!("performed Android global action {act}"));
                 }
                 if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
@@ -3146,8 +3147,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 };
                 let cnx = nx.clamp(0.0_f32, 1.0_f32);
                 let cny = ny.clamp(0.0_f32, 1.0_f32);
-                if android_jni_bridge::try_dispatch_touch_jni(pointer_id, code, cnx, cny).is_some()
-                {
+                if matches!(
+                    android_jni_bridge::try_dispatch_touch_jni(pointer_id, code, cnx, cny),
+                    Some(true)
+                ) {
                     return;
                 }
                 if let Some(ref app) = app_opt
@@ -3165,7 +3168,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             };
 
             let send_nav = |act: &str, code: i32| {
-                if android_jni_bridge::try_perform_nav_jni(code).is_some() {
+                if matches!(android_jni_bridge::try_perform_nav_jni(code), Some(true)) {
                     return;
                 }
                 if let Some(ref app) = app_opt
@@ -3217,7 +3220,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     NavActionCode::Back => send_nav("back", 0),
                     NavActionCode::LockScreen => send_nav("lock", 3),
                     NavActionCode::VolumeUp => {
-                        if let Some(ref app) = app_opt
+                        if matches!(android_jni_bridge::try_perform_nav_jni(4), Some(true)) {
+                            // Handled directly via AccessibilityService AudioManager JNI
+                        } else if let Some(ref app) = app_opt
                             && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                                 let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                                     "adjustVolume",
@@ -3226,7 +3231,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                             }
                     }
                     NavActionCode::VolumeDown => {
-                        if let Some(ref app) = app_opt
+                        if matches!(android_jni_bridge::try_perform_nav_jni(5), Some(true)) {
+                            // Handled directly via AccessibilityService AudioManager JNI
+                        } else if let Some(ref app) = app_opt
                             && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                                 let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                                     "adjustVolume",
@@ -3235,7 +3242,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                             }
                     }
                     NavActionCode::WakeScreen => {
-                        if let Some(ref app) = app_opt
+                        if matches!(android_jni_bridge::try_perform_nav_jni(6), Some(true)) {
+                            // Handled directly via AccessibilityService PowerManager JNI
+                        } else if let Some(ref app) = app_opt
                             && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                                 let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                                     "wakeScreen",

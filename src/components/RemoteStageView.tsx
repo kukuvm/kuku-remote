@@ -738,6 +738,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 
           return (
             <>
+              <div
+                style={{
+                  display: "flex",
+                  flex: 1,
+                  minWidth: 0,
+                  minHeight: 0,
+                  overflow: "hidden",
+                  position: "relative",
+                }}
+              >
               {/* Full-Screen Viewport Surface: acts as a full-bleed trackpad & pinch-zoom area on mobile */}
               <div
                 ref={stageWrapRef}
@@ -775,7 +785,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 onPointerCancel={(e) => onCanvasPointer("up", e)}
                 onWheel={(e) => onCanvasWheel?.(e)}
                 onContextMenu={(e) => {
-                  if (isDesktopTarget) e.preventDefault();
+                  e.preventDefault();
                 }}
               >
                 {/* Mobile Minimal Translucent Top HUD: Row 1 = Back Pill ONLY; Row 2 (shifted down) = Signal Button + Conditional Lag Warning Button */}
@@ -1252,6 +1262,38 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       onRightClickModeHold={onRightClickModeHold}
                       onModifierHold={onModifierHold}
                     />
+                  )}
+
+                {/* Non-blocking warning if controlled Android phone has Accessibility touch disabled */}
+                {activeTarget.capabilities.node_kind === "android_device" &&
+                  activeTarget.capabilities.input.multitouch_slots === 0 &&
+                  hasFirstFrame &&
+                  !isStopped &&
+                  !viewOnlyMode && (
+                    <div
+                      className="kr-kuku-floating-ctl"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      style={{
+                        position: "absolute",
+                        top: isMobile ? 64 : 12,
+                        left: "50%",
+                        transform: "translateX(-50%)",
+                        padding: "6px 13px",
+                        borderRadius: 999,
+                        background: "rgba(24, 18, 8, 0.88)",
+                        border: "1px solid rgba(245, 158, 11, 0.55)",
+                        color: "#fcd34d",
+                        fontSize: 12,
+                        fontWeight: 600,
+                        zIndex: 22,
+                        maxWidth: "calc(100% - 28px)",
+                        textAlign: "center",
+                        pointerEvents: "auto",
+                        boxShadow: "0 8px 24px rgba(0, 0, 0, 0.42)",
+                      }}
+                    >
+                      {t("stage.androidA11yMissingHint")}
+                    </div>
                   )}
 
                 <div
@@ -1872,6 +1914,181 @@ export function RemoteStageView(props: RemoteStageViewProps) {
 
               </div>
 
+              {/* KuKuVM-Style Right-Edge Vertical Action Dock Rail for Android Devices & VMs on Desktop */}
+              {!isMobile && !isDesktopTarget && (
+                <aside
+                  className="kr-android-dock-rail kr-kuku-floating-ctl"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <button
+                    type="button"
+                    className="kr-android-rail-btn"
+                    disabled={!isTargetRunning || viewOnlyMode}
+                    title={`${t("stage.navBack")} (Esc)`}
+                    onClick={() => onSendNav("back")}
+                  >
+                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                      <polyline points="15 18 9 12 15 6" />
+                    </svg>
+                    <span>{t("stage.navBack")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-android-rail-btn"
+                    disabled={!isTargetRunning || viewOnlyMode}
+                    title={t("stage.navHome")}
+                    onClick={() => onSendNav("home")}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                      <circle cx="12" cy="12" r="8" />
+                    </svg>
+                    <span>{t("stage.navHome")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-android-rail-btn"
+                    disabled={!isTargetRunning || viewOnlyMode}
+                    title={t("stage.navRecents")}
+                    onClick={() => onSendNav("recents")}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="5" y="5" width="14" height="14" rx="2.5" />
+                    </svg>
+                    <span>{t("stage.navRecents")}</span>
+                  </button>
+
+                  {activeTarget.capabilities.node_kind === "android_device" && onSendKeyCombo && (
+                    <button
+                      type="button"
+                      className="kr-android-rail-btn"
+                      disabled={!isTargetRunning || viewOnlyMode}
+                      title={t("stage.navNotifications")}
+                      onClick={() => onSendKeyCombo("notifications")}
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+                        <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+                      </svg>
+                      <span>{t("stage.navNotifications")}</span>
+                    </button>
+                  )}
+
+                  {activeTarget.capabilities.android?.supports_vm_lifecycle && (
+                    <button
+                      type="button"
+                      className="kr-android-rail-btn"
+                      disabled={!isTargetRunning || viewOnlyMode}
+                      title={t("stage.railRotate")}
+                      onClick={() => onSendNav("rotate")}
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M21 12a9 9 0 1 1-3-6.7" />
+                        <polyline points="21 3 21 9 15 9" />
+                      </svg>
+                      <span>{t("stage.railRotate")}</span>
+                    </button>
+                  )}
+
+                  <div className="kr-android-rail-divider" />
+
+                  <button
+                    type="button"
+                    className="kr-android-rail-btn"
+                    disabled={!isTargetRunning || viewOnlyMode}
+                    title={t("stage.navVolUp")}
+                    onClick={() => onSendNav("vol_up")}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                      <line x1="19" y1="9" x2="19" y2="15" />
+                      <line x1="16" y1="12" x2="22" y2="12" />
+                    </svg>
+                    <span>{t("stage.railVolUp")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-android-rail-btn"
+                    disabled={!isTargetRunning || viewOnlyMode}
+                    title={t("stage.navVolDown")}
+                    onClick={() => onSendNav("vol_down")}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                      <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                      <line x1="16" y1="12" x2="22" y2="12" />
+                    </svg>
+                    <span>{t("stage.railVolDown")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-android-rail-btn"
+                    disabled={!isTargetRunning || viewOnlyMode}
+                    title={t("stage.proWakeScreen")}
+                    onClick={() => onSendNav("wake")}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                      <circle cx="12" cy="12" r="4" />
+                      <line x1="12" y1="2" x2="12" y2="4" />
+                      <line x1="12" y1="20" x2="12" y2="22" />
+                      <line x1="4.93" y1="4.93" x2="6.34" y2="6.34" />
+                      <line x1="17.66" y1="17.66" x2="19.07" y2="19.07" />
+                      <line x1="2" y1="12" x2="4" y2="12" />
+                      <line x1="20" y1="12" x2="22" y2="12" />
+                    </svg>
+                    <span>{t("stage.railWake")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-android-rail-btn"
+                    disabled={!isTargetRunning || viewOnlyMode}
+                    title={t("stage.railLock")}
+                    onClick={() => onSendNav("lock")}
+                  >
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                      <rect x="4" y="11" width="16" height="10" rx="2" />
+                      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                    </svg>
+                    <span>{t("stage.railLock")}</span>
+                  </button>
+
+                  <div className="kr-android-rail-divider" />
+
+                  {onToggleKeymapMaster && (
+                    <button
+                      type="button"
+                      className={`kr-android-rail-btn ${activeKeymap ? "active" : ""}`}
+                      disabled={!isTargetRunning || viewOnlyMode}
+                      title={t("stage.railKeymap")}
+                      onClick={onToggleKeymapMaster}
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <rect x="2" y="5" width="20" height="14" rx="2" />
+                        <line x1="6" y1="9" x2="6.01" y2="9" />
+                        <line x1="10" y1="9" x2="10.01" y2="9" />
+                        <line x1="14" y1="9" x2="14.01" y2="9" />
+                        <line x1="18" y1="9" x2="18.01" y2="9" />
+                        <line x1="8" y1="15" x2="16" y2="15" />
+                      </svg>
+                      <span>{t("stage.railKeymap")}</span>
+                    </button>
+                  )}
+
+                  {onOpenFileTransfer && (
+                    <button
+                      type="button"
+                      className="kr-android-rail-btn"
+                      title={t("stage.proFileTransferBtn")}
+                      onClick={onOpenFileTransfer}
+                    >
+                      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                      </svg>
+                      <span>{t("stage.railFiles")}</span>
+                    </button>
+                  )}
+                </aside>
+              )}
+              </div>
+
               {isMobile && (
                 <>
                   {/* Translucent KuKu Direct IME + 2-Page Swipable PC Keyboard Dock */}
@@ -1952,6 +2169,17 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             </svg>
                             <span>{t("stage.navHome")}</span>
                           </button>
+
+                          <button
+                            type="button"
+                            className="kr-kuku-bar-btn"
+                            onClick={() => onSendNav("recents")}
+                          >
+                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                              <rect x="5" y="5" width="14" height="14" rx="2.5" />
+                            </svg>
+                            <span>{t("stage.navRecents")}</span>
+                          </button>
                         </>
                       )}
 
@@ -2018,9 +2246,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onChangeTargetFps={(fps) => onChangeTargetFps?.(fps)}
                     qualityPreset={qualityPreset}
                     customBitrateMbps={customBitrateMbps}
-                    onApplyStreamQuality={(preset, mbps) =>
-                      onApplyStreamQuality?.(preset, mbps) ?? onChangeQualityPreset?.(preset)
-                    }
+                    onApplyStreamQuality={(preset, mbps) => {
+                      if (onApplyStreamQuality) {
+                        onApplyStreamQuality(preset, mbps);
+                      } else {
+                        onChangeQualityPreset?.(preset);
+                      }
+                    }}
                     desktopTouchMode={desktopTouchMode}
                     onChangeDesktopTouchMode={(m) => onChangeDesktopTouchMode?.(m)}
                     floatingMouseVisible={floatingMouseVisible}

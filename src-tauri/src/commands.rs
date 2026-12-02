@@ -1452,28 +1452,38 @@ pub async fn smart_connect_mesh_node(
     if node.device_id.trim() == state.device_id {
         return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
+    let prev_client_ptr: Option<usize> = state
+        .clients
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&node.device_id).map(|c| Arc::as_ptr(c) as usize));
     let conn_lock = state.connect_lock_for(&node.device_id);
     let _conn_guard = conn_lock.lock().await;
-    if force_reconnect.unwrap_or(false) {
-        if let Ok(mut map) = state.clients.lock()
-            && let Some(stale) = map.remove(&node.device_id) {
-                stale.disconnect();
-            }
-    } else if let Ok(map) = state.clients.lock()
+    if let Ok(map) = state.clients.lock()
         && let Some(existing) = map.get(&node.device_id)
-            && existing.is_connected() {
-                return Ok(ConnectedHostView {
-                    host_id: existing.host_id.clone(),
-                    host_name: existing.host_name.clone(),
-                    host_platform: existing.host_platform.clone(),
-                    addr: existing.addr.clone(),
-                    connected: true,
-                    transport_kind: existing.transport_kind,
-                    rtt_ms: existing.handshake_rtt_ms,
-                    policy: existing.cached_policy(),
-                    targets: existing.cached_targets(),
-                });
-            }
+        && existing.is_connected()
+    {
+        let replaced_while_waiting = Some(Arc::as_ptr(existing) as usize) != prev_client_ptr;
+        if !force_reconnect.unwrap_or(false) || replaced_while_waiting {
+            return Ok(ConnectedHostView {
+                host_id: existing.host_id.clone(),
+                host_name: existing.host_name.clone(),
+                host_platform: existing.host_platform.clone(),
+                addr: existing.addr.clone(),
+                connected: true,
+                transport_kind: existing.transport_kind,
+                rtt_ms: existing.handshake_rtt_ms,
+                policy: existing.cached_policy(),
+                targets: existing.cached_targets(),
+            });
+        }
+    }
+    if force_reconnect.unwrap_or(false)
+        && let Ok(mut map) = state.clients.lock()
+        && let Some(stale) = map.remove(&node.device_id)
+    {
+        stale.disconnect();
+    }
     let (url_opt, token_opt, self_uid_opt) = state
         .account
         .read()
@@ -1547,8 +1557,18 @@ pub async fn smart_connect_mesh_node(
 #[tauri::command]
 pub async fn reset_remote_network_stack(
     evict_host_id: Option<String>,
+    only_if_nic_changed: Option<bool>,
     state: State<'_, RemoteAppState>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let cur_hash = compute_local_nic_hash_uncached();
+    let prev_hash = state
+        .last_net_reset_nic_hash
+        .swap(cur_hash, std::sync::atomic::Ordering::SeqCst);
+    if only_if_nic_changed.unwrap_or(false) && prev_hash != 0 && cur_hash == prev_hash {
+        // Ignore non-interface Chromium `navigator.connection` downlink/RTT updates so live
+        // streams are never evicted or forced into reconnect loops!
+        return Ok(false);
+    }
     if let Ok(mut map) = state.clients.lock() {
         if let Some(hid) = evict_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && let Some(prev) = map.remove(hid) {
@@ -1569,7 +1589,7 @@ pub async fn reset_remote_network_stack(
         && let Some(h) = g.as_ref() {
             h.reconnect_now();
         }
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]
@@ -2039,29 +2059,38 @@ fn is_private_lan_endpoint_str(addr: &str) -> bool {
     }
 }
 
-fn compute_local_nic_hash_cached() -> u64 {
-    use std::hash::{Hash, Hasher};
+fn nic_hash_cache() -> &'static std::sync::Mutex<(std::time::Instant, u64)> {
     static CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, u64)>> =
         std::sync::OnceLock::new();
-    let cell = CACHE.get_or_init(|| {
+    CACHE.get_or_init(|| {
         std::sync::Mutex::new((
             std::time::Instant::now() - std::time::Duration::from_secs(10),
             0,
         ))
-    });
-    if let Ok(g) = cell.lock()
-        && g.0.elapsed() < std::time::Duration::from_millis(1500) && g.1 != 0 {
-            return g.1;
-        }
+    })
+}
+
+pub(crate) fn compute_local_nic_hash_uncached() -> u64 {
+    use std::hash::{Hash, Hasher};
     let mut ips = kuku_remote::detect_local_lan_ips(0);
     ips.sort();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     ips.hash(&mut h);
     let val = h.finish().max(1);
-    if let Ok(mut g) = cell.lock() {
+    if let Ok(mut g) = nic_hash_cache().lock() {
         *g = (std::time::Instant::now(), val);
     }
     val
+}
+
+fn compute_local_nic_hash_cached() -> u64 {
+    if let Ok(g) = nic_hash_cache().lock()
+        && g.0.elapsed() < std::time::Duration::from_millis(1500)
+        && g.1 != 0
+    {
+        return g.1;
+    }
+    compute_local_nic_hash_uncached()
 }
 
 /// Silently attempts to promote an active Relay session (or WAN session after joining Wi-Fi LAN)
@@ -2083,6 +2112,10 @@ pub async fn try_silent_upgrade_connection(
     if clean_hid.is_empty() || clean_hid == state.device_id {
         return Ok(None);
     }
+    let host_conn_lock = state.connect_lock_for(clean_hid);
+    let Ok(_host_guard) = host_conn_lock.try_lock() else {
+        return Ok(None);
+    };
     let upgrade_lock = state.connect_lock_for(&format!("silent_upgrade:{clean_hid}"));
     let Ok(_guard) = upgrade_lock.try_lock() else {
         return Ok(None);
