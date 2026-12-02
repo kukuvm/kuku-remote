@@ -1880,7 +1880,6 @@ mod platform {
     const SM_CYVIRTUALSCREEN: i32 = 79;
     const SRCCOPY: u32 = 0x00CC_0020;
     const CAPTUREBLT: u32 = 0x4000_0000;
-    const DI_NORMAL: u32 = 0x0003;
     const CF_UNICODETEXT: u32 = 13;
     const GMEM_MOVEABLE: u32 = 0x0002;
 
@@ -1913,17 +1912,6 @@ mod platform {
         fn GetCursorInfo(pci: *mut CURSORINFO) -> i32;
         fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: usize) -> *mut c_void;
         fn GetIconInfo(h_icon: *mut c_void, p_icon_info: *mut ICONINFO) -> i32;
-        fn DrawIconEx(
-            hdc: *mut c_void,
-            x_left: i32,
-            y_top: i32,
-            h_icon: *mut c_void,
-            cx_width: i32,
-            cy_width: i32,
-            istep_if_ani_cur: u32,
-            hbr_flicker_free_draw: *mut c_void,
-            di_flags: u32,
-        ) -> i32;
         fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
         fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
@@ -2242,10 +2230,7 @@ mod platform {
         staging: Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D>,
         staging_w: u32,
         staging_h: u32,
-        last_desktop_bgra: Vec<u8>,
-        cursor_patch: WinGdiCaptureCache,
-        last_cursor_sig: (u32, usize, i32, i32),
-        last_cursor_only_emit: Option<std::time::Instant>,
+        emitted_initial: bool,
     }
 
     // SAFETY: Accessed exclusively behind `WIN_DXGI_CACHE` global mutex.
@@ -2255,13 +2240,16 @@ mod platform {
         fn try_create(monitor: &DesktopMonitorInfo) -> Option<Self> {
             use windows::core::Interface;
             use windows::Win32::Foundation::HMODULE;
-            use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+            use windows::Win32::Graphics::Direct3D::{
+                D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN,
+            };
             use windows::Win32::Graphics::Direct3D11::{
                 D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
                 ID3D11Device, ID3D11DeviceContext,
             };
             use windows::Win32::Graphics::Dxgi::{
                 CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory1, IDXGIOutput1,
+                IDXGIOutputDuplication,
             };
 
             unsafe {
@@ -2310,24 +2298,58 @@ mod platform {
                 }
                 let (adapter, output) = fallback_match?;
                 let adapter_base: IDXGIAdapter = adapter.cast().ok()?;
-                let mut device_opt: Option<ID3D11Device> = None;
-                let mut context_opt: Option<ID3D11DeviceContext> = None;
-                D3D11CreateDevice(
-                    &adapter_base,
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device_opt),
-                    None,
-                    Some(&mut context_opt),
-                )
-                .ok()?;
-                let device = device_opt?;
-                let context = context_opt?;
                 let output1: IDXGIOutput1 = output.cast().ok()?;
-                let duplication = output1.DuplicateOutput(&device).ok()?;
+
+                let try_dup_with = |opt_adapter: Option<&IDXGIAdapter>,
+                                    driver_type: D3D_DRIVER_TYPE|
+                 -> Option<(ID3D11Device, ID3D11DeviceContext, IDXGIOutputDuplication)> {
+                    let mut device_opt: Option<ID3D11Device> = None;
+                    let mut context_opt: Option<ID3D11DeviceContext> = None;
+                    D3D11CreateDevice(
+                        opt_adapter,
+                        driver_type,
+                        HMODULE::default(),
+                        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        None,
+                        D3D11_SDK_VERSION,
+                        Some(&mut device_opt),
+                        None,
+                        Some(&mut context_opt),
+                    )
+                    .ok()?;
+                    let device = device_opt?;
+                    let context = context_opt?;
+                    let duplication = output1.DuplicateOutput(&device).ok()?;
+                    Some((device, context, duplication))
+                };
+
+                // 1. Standard physical GPU output (`adapter_base`).
+                // 2. IddCx indirect virtual displays (e.g. GameViewer / USBMMIDD / VDD) are
+                //    render-less and require duplicating via the hardware render GPU device.
+                // 3. Multi-GPU fallback: scan hardware DXGI adapters if default adapter differs.
+                let mut dup_triple = try_dup_with(Some(&adapter_base), D3D_DRIVER_TYPE_UNKNOWN)
+                    .or_else(|| try_dup_with(None, D3D_DRIVER_TYPE_HARDWARE));
+                if dup_triple.is_none() {
+                    for cand_idx in 0..8u32 {
+                        let Ok(cand) = factory.EnumAdapters1(cand_idx) else {
+                            break;
+                        };
+                        if cand
+                            .GetDesc1()
+                            .is_ok_and(|d| d.VendorId == 0x1414 && d.DeviceId == 0x008c)
+                        {
+                            continue;
+                        }
+                        if let Ok(cand_base) = cand.cast::<IDXGIAdapter>()
+                            && let Some(triple) =
+                                try_dup_with(Some(&cand_base), D3D_DRIVER_TYPE_UNKNOWN)
+                        {
+                            dup_triple = Some(triple);
+                            break;
+                        }
+                    }
+                }
+                let (device, context, duplication) = dup_triple?;
                 Some(Self {
                     monitor_id: monitor.id.clone(),
                     native_id: monitor.native_id,
@@ -2339,10 +2361,7 @@ mod platform {
                     staging: None,
                     staging_w: 0,
                     staging_h: 0,
-                    last_desktop_bgra: Vec::new(),
-                    cursor_patch: WinGdiCaptureCache::empty(),
-                    last_cursor_sig: (0, 0, i32::MIN, i32::MIN),
-                    last_cursor_only_emit: None,
+                    emitted_initial: false,
                 })
             }
         }
@@ -2352,85 +2371,6 @@ mod platform {
                 && self.native_id == monitor.native_id
                 && self.origin_x == monitor.origin_x
                 && self.origin_y == monitor.origin_y
-        }
-
-        unsafe fn composite_cursor_into_rgba(
-            &mut self,
-            w: u32,
-            h: u32,
-            rgba: &mut [u8],
-            ci: &CURSORINFO,
-        ) {
-            const PATCH_DIM: i32 = 96;
-            if (ci.flags & 0x0000_0001) == 0 || ci.h_cursor.is_null() {
-                return;
-            }
-            let (hot_x, hot_y) = cursor_hotspot_win32(ci.h_cursor);
-            let cx = ci.pt_screen_pos.x - self.origin_x - hot_x;
-            let cy = ci.pt_screen_pos.y - self.origin_y - hot_y;
-            let wi = w as i32;
-            let hi = h as i32;
-            if cx <= -PATCH_DIM || cy <= -PATCH_DIM || cx >= wi || cy >= hi {
-                return;
-            }
-            unsafe {
-                if self.cursor_patch.mem_dc.is_null() {
-                    let screen_dc = GetDC(ptr::null_mut());
-                    if !screen_dc.is_null() {
-                        let _ = self.cursor_patch.ensure_surface(screen_dc, PATCH_DIM, PATCH_DIM);
-                        let _ = ReleaseDC(ptr::null_mut(), screen_dc);
-                    }
-                }
-                if self.cursor_patch.mem_dc.is_null() || self.cursor_patch.bits.is_null() {
-                    return;
-                }
-                let x0 = cx.max(0);
-                let y0 = cy.max(0);
-                let x1 = (cx + PATCH_DIM).min(wi);
-                let y1 = (cy + PATCH_DIM).min(hi);
-                if x1 <= x0 || y1 <= y0 {
-                    return;
-                }
-                let patch_stride = (PATCH_DIM as usize) * 4;
-                let desk_stride = (w as usize) * 4;
-                let patch_bytes = std::slice::from_raw_parts_mut(
-                    self.cursor_patch.bits as *mut u8,
-                    patch_stride * (PATCH_DIM as usize),
-                );
-                // Seed the 96x96 RAM DIB from `last_desktop_bgra` (`0` DWM/screen DC calls!), render
-                // monochrome XOR / alpha cursor via `DrawIconEx`, and swizzle the dirty patch into `rgba`.
-                for py in y0..y1 {
-                    let dy = (py - cy) as usize;
-                    let dx0 = (x0 - cx) as usize;
-                    let copy_len = ((x1 - x0) as usize) * 4;
-                    let src_off = (py as usize) * desk_stride + (x0 as usize) * 4;
-                    let dst_off = dy * patch_stride + dx0 * 4;
-                    patch_bytes[dst_off..dst_off + copy_len]
-                        .copy_from_slice(&self.last_desktop_bgra[src_off..src_off + copy_len]);
-                }
-                let _ = DrawIconEx(
-                    self.cursor_patch.mem_dc,
-                    0,
-                    0,
-                    ci.h_cursor,
-                    0,
-                    0,
-                    0,
-                    ptr::null_mut(),
-                    DI_NORMAL,
-                );
-                for py in y0..y1 {
-                    let dy = (py - cy) as usize;
-                    let dx0 = (x0 - cx) as usize;
-                    let copy_len = ((x1 - x0) as usize) * 4;
-                    let src_off = dy * patch_stride + dx0 * 4;
-                    let dst_off = (py as usize) * desk_stride + (x0 as usize) * 4;
-                    super::bgra_to_rgba_u32(
-                        &patch_bytes[src_off..src_off + copy_len],
-                        &mut rgba[dst_off..dst_off + copy_len],
-                    );
-                }
-            }
         }
 
         fn capture_rgba(&mut self) -> (DxgiCaptureOutcome, bool) {
@@ -2454,34 +2394,9 @@ mod platform {
                 {
                     Ok(()) => {}
                     Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                        if self.staging_w > 0
-                            && self.staging_h > 0
-                            && self.last_desktop_bgra.len()
-                                == (self.staging_w as usize) * (self.staging_h as usize) * 4
-                        {
-                            let mut ci = CURSORINFO {
-                                cb_size: size_of::<CURSORINFO>() as u32,
-                                flags: 0,
-                                h_cursor: ptr::null_mut(),
-                                pt_screen_pos: POINT { x: 0, y: 0 },
-                            };
-                            if GetCursorInfo(&mut ci) != 0 {
-                                let sig = (
-                                    ci.flags,
-                                    ci.h_cursor as usize,
-                                    ci.pt_screen_pos.x,
-                                    ci.pt_screen_pos.y,
-                                );
-                                if sig != self.last_cursor_sig {
-                                    self.last_cursor_sig = sig;
-                                    let w = self.staging_w;
-                                    let h = self.staging_h;
-                                    let mut rgba = vec![255u8; self.last_desktop_bgra.len()];
-                                    super::bgra_to_rgba_u32(&self.last_desktop_bgra, &mut rgba);
-                                    self.composite_cursor_into_rgba(w, h, &mut rgba, &ci);
-                                    return (DxgiCaptureOutcome::Frame(w, h, rgba), false);
-                                }
-                            }
+                        if !self.emitted_initial {
+                            self.emitted_initial = true;
+                            return (DxgiCaptureOutcome::FallbackGdi, false);
                         }
                         return (DxgiCaptureOutcome::Unchanged, false);
                     }
@@ -2493,52 +2408,16 @@ mod platform {
                     }
                 }
 
-                let mut ci = CURSORINFO {
-                    cb_size: size_of::<CURSORINFO>() as u32,
-                    flags: 0,
-                    h_cursor: ptr::null_mut(),
-                    pt_screen_pos: POINT { x: 0, y: 0 },
-                };
-                let has_ci = GetCursorInfo(&mut ci) != 0;
-                let cur_sig = if has_ci {
-                    (
-                        ci.flags,
-                        ci.h_cursor as usize,
-                        ci.pt_screen_pos.x,
-                        ci.pt_screen_pos.y,
-                    )
-                } else {
-                    self.last_cursor_sig
-                };
-
-                // Hardware cursor-only DXGI notification (`AccumulatedFrames == 0`): reuse cached
-                // `last_desktop_bgra` in <0.2ms instead of triggering `CopyResource` or GDI `BitBlt`!
-                if frame_info.AccumulatedFrames == 0
-                    && self.staging_w > 0
-                    && self.staging_h > 0
-                    && self.last_desktop_bgra.len()
-                        == (self.staging_w as usize) * (self.staging_h as usize) * 4
-                {
+                // Hardware cursor-only DXGI notification (`AccumulatedFrames == 0`): desktop
+                // pixels are unchanged and host cursor is intentionally excluded (`showsCursor=NO`)
+                // so the controller displays a single zero-latency cursor without double-cursor lag.
+                if frame_info.AccumulatedFrames == 0 {
                     let _ = self.duplication.ReleaseFrame();
-                    if cur_sig == self.last_cursor_sig {
-                        return (DxgiCaptureOutcome::Unchanged, false);
+                    if !self.emitted_initial {
+                        self.emitted_initial = true;
+                        return (DxgiCaptureOutcome::FallbackGdi, false);
                     }
-                    if self
-                        .last_cursor_only_emit
-                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(8))
-                    {
-                        return (DxgiCaptureOutcome::Unchanged, false);
-                    }
-                    self.last_cursor_only_emit = Some(std::time::Instant::now());
-                    self.last_cursor_sig = cur_sig;
-                    let w = self.staging_w;
-                    let h = self.staging_h;
-                    let mut rgba = vec![255u8; self.last_desktop_bgra.len()];
-                    super::bgra_to_rgba_u32(&self.last_desktop_bgra, &mut rgba);
-                    if has_ci {
-                        self.composite_cursor_into_rgba(w, h, &mut rgba, &ci);
-                    }
-                    return (DxgiCaptureOutcome::Frame(w, h, rgba), false);
+                    return (DxgiCaptureOutcome::Unchanged, false);
                 }
 
                 let outcome = (|| -> Option<(u32, u32, Vec<u8>)> {
@@ -2587,16 +2466,10 @@ mod platform {
                     let pitch = mapped.RowPitch as usize;
                     let mut rgba = Vec::new();
                     if !mapped.pData.is_null() && pitch >= row_bytes {
-                        if self.last_desktop_bgra.len() != total_bytes {
-                            self.last_desktop_bgra.resize(total_bytes, 255);
-                        }
                         rgba.resize(total_bytes, 255);
                         let base = mapped.pData as *const u8;
                         for y in 0..(h as usize) {
                             let src_row = std::slice::from_raw_parts(base.add(y * pitch), row_bytes);
-                            let cache_row =
-                                &mut self.last_desktop_bgra[y * row_bytes..(y + 1) * row_bytes];
-                            cache_row.copy_from_slice(src_row);
                             let dst_row = &mut rgba[y * row_bytes..(y + 1) * row_bytes];
                             super::bgra_to_rgba_u32(src_row, dst_row);
                         }
@@ -2605,10 +2478,7 @@ mod platform {
                     if rgba.is_empty() {
                         None
                     } else {
-                        self.last_cursor_sig = cur_sig;
-                        if has_ci {
-                            self.composite_cursor_into_rgba(w, h, &mut rgba, &ci);
-                        }
+                        self.emitted_initial = true;
                         Some((w, h, rgba))
                     }
                 })();
@@ -2707,6 +2577,7 @@ mod platform {
         std::sync::OnceLock::new();
 
     pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
+        enter_per_monitor_dpi_v2_thread();
         let cache = WIN_MONITOR_CACHE.get_or_init(|| std::sync::Mutex::new(None));
         if let Ok(guard) = cache.lock()
             && let Some((ref ts, ref cached)) = *guard
@@ -3495,6 +3366,33 @@ mod platform {
             }
         }
         reset_win_capture_caches();
+    }
+
+    fn enter_per_monitor_dpi_v2_thread() {
+        type SetThreadDpiAwarenessContextFn = unsafe extern "system" fn(isize) -> isize;
+        static SET_THREAD_DPI_FN: std::sync::OnceLock<Option<SetThreadDpiAwarenessContextFn>> =
+            std::sync::OnceLock::new();
+        let func = *SET_THREAD_DPI_FN.get_or_init(|| unsafe {
+            let user32 = wide_z("user32.dll");
+            let hmod = GetModuleHandleW(user32.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(hmod, c"SetThreadDpiAwarenessContext".as_ptr());
+            if proc.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*const c_void, SetThreadDpiAwarenessContextFn>(proc))
+            }
+        });
+        if let Some(set_thread_ctx) = func {
+            unsafe {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4, V1 = -3
+                if set_thread_ctx(-4) == 0 {
+                    let _ = set_thread_ctx(-3);
+                }
+            }
+        }
     }
 
     pub fn init_process_dpi_awareness() {
@@ -4383,6 +4281,11 @@ mod platform {
             None => true,
         };
         if needs_init {
+            if let Some(gdi_lock) = WIN_GDI_CACHE.get()
+                && let Ok(mut gdi) = gdi_lock.lock()
+            {
+                gdi.has_hash = false;
+            }
             if state
                 .last_init_fail
                 .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
@@ -4412,6 +4315,7 @@ mod platform {
     /// back to a persistent cached GDI DIB section with 64-bit dirty-frame hashing (e.g. UAC/RDP/
     /// Session 0 or initial frame before first DWM present).
     pub fn capture_monitor_rgba_now(monitor: &DesktopMonitorInfo) -> Option<(u32, u32, u32, Vec<u8>)> {
+        enter_per_monitor_dpi_v2_thread();
         let (_, desktop_switched) = sync_calling_thread_to_input_desktop();
         if desktop_switched {
             reset_win_capture_caches();
@@ -4464,33 +4368,6 @@ mod platform {
             if blt_ok == 0 {
                 return None;
             }
-            let mut ci = CURSORINFO {
-                cb_size: size_of::<CURSORINFO>() as u32,
-                flags: 0,
-                h_cursor: ptr::null_mut(),
-                pt_screen_pos: POINT { x: 0, y: 0 },
-            };
-            if GetCursorInfo(&mut ci) != 0
-                && (ci.flags & 0x0000_0001) != 0
-                && !ci.h_cursor.is_null()
-            {
-                let (hot_x, hot_y) = cursor_hotspot_win32(ci.h_cursor);
-                let cx = ci.pt_screen_pos.x - monitor.origin_x - hot_x;
-                let cy = ci.pt_screen_pos.y - monitor.origin_y - hot_y;
-                if cx > -64 && cy > -64 && cx < w + 64 && cy < h + 64 {
-                    let _ = DrawIconEx(
-                        cache.mem_dc,
-                        cx,
-                        cy,
-                        ci.h_cursor,
-                        0,
-                        0,
-                        0,
-                        ptr::null_mut(),
-                        DI_NORMAL,
-                    );
-                }
-            }
             let total = (w as usize) * (h as usize) * 4;
             let src = std::slice::from_raw_parts(cache.bits as *const u8, total);
             let hash = super::fast_hash_frame_u64(src);
@@ -4533,6 +4410,7 @@ mod platform {
         state: &mut DesktopInputState,
         packet: &KrpInputPacket,
     ) -> Result<(), String> {
+        enter_per_monitor_dpi_v2_thread();
         match packet {
             KrpInputPacket::PointerMouse {
                 relative,
@@ -4545,7 +4423,25 @@ mod platform {
                     flags |= MOUSEEVENTF_MOVE;
                     (*x_or_dx, *y_or_dy)
                 } else {
-                    let (gx, gy) = map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
+                    let (gx, gy) = if monitor.native_id != 0 {
+                        let mut mi: MONITORINFOEXW = unsafe { zeroed() };
+                        mi.cb_size = size_of::<MONITORINFOEXW>() as u32;
+                        let hmon = monitor.native_id as usize as *mut c_void;
+                        if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+                            let mw = (mi.rc_monitor.right - mi.rc_monitor.left).max(1) as f64;
+                            let mh = (mi.rc_monitor.bottom - mi.rc_monitor.top).max(1) as f64;
+                            let nx = (*x_or_dx).clamp(0, 65_535) as f64 / 65_535.0;
+                            let ny = (*y_or_dy).clamp(0, 65_535) as f64 / 65_535.0;
+                            (
+                                (mi.rc_monitor.left as f64) + nx * (mw - 1.0).max(0.0),
+                                (mi.rc_monitor.top as f64) + ny * (mh - 1.0).max(0.0),
+                            )
+                        } else {
+                            map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy)
+                        }
+                    } else {
+                        map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy)
+                    };
                     let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) } as f64;
                     let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) } as f64;
                     let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }).max(1) as f64;

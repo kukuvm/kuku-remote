@@ -1270,11 +1270,12 @@ impl SharedStreamHub {
                 };
 
                 let (eff_fps, target_bps, max_h, prefer_hevc, force_kf) = step_cfg;
+                let want_hevc = prefer_hevc && VideoToolboxH264Encoder::supports_hevc();
                 let frame_budget =
                     Duration::from_micros((1_000_000 / eff_fps.max(1) as u64).max(5_500));
                 let tick_started = tokio::time::Instant::now();
 
-                if encoder.is_some() && encoder_hevc != prefer_hevc {
+                if encoder.is_some() && encoder_hevc != want_hevc {
                     encoder = None;
                 }
                 let prev_cap_seq = last_captured_seq;
@@ -1301,7 +1302,7 @@ impl SharedStreamHub {
                             eh,
                             eff_fps,
                             target_bps,
-                            prefer_hevc,
+                            want_hevc,
                         )
                         .ok();
                     }
