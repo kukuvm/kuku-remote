@@ -527,6 +527,52 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               </button>
             </div>
 
+            {!isDesktopTarget && (
+              <div className="kr-android-mobile-quick-row">
+                <button
+                  type="button"
+                  className="kr-android-mobile-quick-btn"
+                  onClick={() => onSendNav("vol_up")}
+                >
+                  {t("stage.railVolUp")}
+                </button>
+                <button
+                  type="button"
+                  className="kr-android-mobile-quick-btn"
+                  onClick={() => onSendNav("vol_down")}
+                >
+                  {t("stage.railVolDown")}
+                </button>
+                <button
+                  type="button"
+                  className="kr-android-mobile-quick-btn"
+                  onClick={() => {
+                    onSendKeyCombo?.("notifications");
+                    onClose();
+                  }}
+                >
+                  {t("stage.navNotifications")}
+                </button>
+                <button
+                  type="button"
+                  className="kr-android-mobile-quick-btn"
+                  onClick={() => onSendNav("wake")}
+                >
+                  {t("stage.railWake")}
+                </button>
+                <button
+                  type="button"
+                  className="kr-android-mobile-quick-btn"
+                  onClick={() => {
+                    onSendNav("lock");
+                    onClose();
+                  }}
+                >
+                  {t("stage.railLock")}
+                </button>
+              </div>
+            )}
+
             <div className="kr-kuku-quick-strip">
               <button
                 type="button"

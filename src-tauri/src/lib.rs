@@ -350,6 +350,7 @@ pub struct RemoteAppState {
     pub device_pubkey_hex: String,
     pub clients: Arc<Mutex<HashMap<String, Arc<KrpRemoteClient>>>>,
     pub connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub last_net_reset_nic_hash: std::sync::atomic::AtomicU64,
     pub frame_ws_port: std::sync::atomic::AtomicU16,
     pub frame_ws_tickets: frame_ws::FrameWsTicketStore,
     pub mcp_http_port: std::sync::atomic::AtomicU16,
@@ -534,6 +535,9 @@ impl RemoteAppState {
             device_pubkey_hex,
             clients: Arc::new(Mutex::new(HashMap::new())),
             connect_locks: Mutex::new(HashMap::new()),
+            last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(
+                commands::compute_local_nic_hash_uncached(),
+            ),
             frame_ws_port: std::sync::atomic::AtomicU16::new(0),
             frame_ws_tickets: frame_ws::FrameWsTicketStore::new(),
             mcp_http_port: std::sync::atomic::AtomicU16::new(0),

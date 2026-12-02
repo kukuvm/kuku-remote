@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { remoteApi } from "../api/remote";
+import { copyTextSafe, remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
@@ -948,10 +948,6 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </strong>
                       </div>
                       <div className="kr-pro-state-row">
-                        <span>{t("proHome.telemPeerAddr")}</span>
-                        <strong>{activeHost.addr}</strong>
-                      </div>
-                      <div className="kr-pro-state-row">
                         <span>{t("proHome.telemConnTime")}</span>
                         <strong>
                           <SessionElapsedClock activeSessionKey={activeSessionKey} />
@@ -975,10 +971,9 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           `${t("stage.proResolutionLabel")}: ${streamStats.w || activeTarget.resolution[0]}x${streamStats.h || activeTarget.resolution[1]}`,
                           `${t("proHome.telemCodec")}: ${activeCodecLabel}`,
                           `${t("proHome.telemEncryption")}: ${t("proHome.telemEncryptionVal")}`,
-                          `${t("proHome.telemPeerAddr")}: ${activeHost.addr}`,
                           `${t("proHome.telemConnTime")}: ${formatHms(nowElapsedSecs)}`,
                         ].join("\n");
-                        void navigator.clipboard?.writeText(report).catch(() => {});
+                        void copyTextSafe(report);
                         setCopiedTelem(true);
                         window.setTimeout(() => setCopiedTelem(false), 1800);
                       }}
@@ -1249,12 +1244,14 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           }}
                         >
                           <option value="">{t("stage.bitrateAuto")}</option>
+                          <option value="0.5">500 Kbps</option>
                           <option value="1">1 Mbps</option>
                           <option value="2">2 Mbps</option>
                           <option value="6">6 Mbps</option>
                           <option value="10">10 Mbps</option>
                           <option value="15">15 Mbps</option>
                           <option value="20">20 Mbps</option>
+                          <option value="25">25 Mbps</option>
                           <option value="30">30 Mbps</option>
                           <option value="50">50 Mbps</option>
                         </select>
