@@ -2670,7 +2670,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     .unwrap_or(now * 1000);
                 let prev_us = self.desktop_last_capture_ms.load(Ordering::Relaxed);
                 let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(15, 144);
-                let min_interval_us = (1_000_000u64 / u64::from(fps)).max(4_500);
+                let min_interval_us = (820_000u64 / u64::from(fps)).max(3_500);
                 // Never run blocking DXGI staging copies on the Tokio async worker thread;
                 // signal readiness using matching microsecond units (`prev_us`) so `spawn_blocking`
                 // runs `latest_rgba_frame` cleanly on every due frame!
@@ -2738,7 +2738,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 // Microsecond-precision cadence (`6944 µs` at 144Hz instead of truncated integer ms)
                 // AND only advance `desktop_last_capture_ms` AFTER an actual frame is captured so a
                 // sub-millisecond poll before DWM VBlank (`DXGI_ERROR_WAIT_TIMEOUT`) never burns a cooldown!
-                let min_interval_us = (1_000_000u64 / u64::from(fps)).max(4_500);
+                let min_interval_us = (820_000u64 / u64::from(fps)).max(3_500);
                 if (cur_seq == 0 || now_us.saturating_sub(prev_us) >= min_interval_us)
                     && let Some((w, h, seq, rgba)) = desktop_host::capture_monitor_rgba_now(&mon)
                 {
