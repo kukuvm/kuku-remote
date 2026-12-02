@@ -83,6 +83,96 @@ fn convert_rgba_band_to_nv12(
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+enum Nv12BandKind {
+    Unscaled {
+        src_stride: usize,
+        ew: usize,
+        y_start_row: usize,
+    },
+    Scaled {
+        params: ScaledNv12Params,
+        dy_start: usize,
+    },
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+struct Nv12BandTask {
+    kind: Nv12BandKind,
+    rgba_ptr: *const u8,
+    rgba_len: usize,
+    y_ptr: *mut u8,
+    y_len: usize,
+    uv_ptr: *mut u8,
+    uv_len: usize,
+    done: std::sync::mpsc::SyncSender<()>,
+}
+
+// SAFETY: Each band task operates on disjoint output `(y_ptr, uv_ptr)` slices and read-only
+// `rgba_ptr`, and the submitting thread blocks on `done_rx` before returning so all slices outlive
+// worker execution.
+unsafe impl Send for Nv12BandTask {}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+struct Nv12WorkerPool {
+    workers: [std::sync::mpsc::SyncSender<Nv12BandTask>; 3],
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl Nv12WorkerPool {
+    fn global() -> &'static Self {
+        static POOL: std::sync::OnceLock<Nv12WorkerPool> = std::sync::OnceLock::new();
+        POOL.get_or_init(|| {
+            let spawn_worker = |idx: usize| {
+                let (tx, rx) = std::sync::mpsc::sync_channel::<Nv12BandTask>(1);
+                let _ = std::thread::Builder::new()
+                    .name(format!("kuku-nv12-{idx}"))
+                    .spawn(move || {
+                        while let Ok(task) = rx.recv() {
+                            // SAFETY: Calling thread keeps `rgba`, `y`, and `uv` slices alive
+                            // until `task.done.send(())` is observed, and bands are disjoint.
+                            let rgba = unsafe {
+                                std::slice::from_raw_parts(task.rgba_ptr, task.rgba_len)
+                            };
+                            let yb = unsafe {
+                                std::slice::from_raw_parts_mut(task.y_ptr, task.y_len)
+                            };
+                            let uvb = unsafe {
+                                std::slice::from_raw_parts_mut(task.uv_ptr, task.uv_len)
+                            };
+                            match task.kind {
+                                Nv12BandKind::Unscaled {
+                                    src_stride,
+                                    ew,
+                                    y_start_row,
+                                } => {
+                                    convert_rgba_band_to_nv12(
+                                        rgba,
+                                        src_stride,
+                                        ew,
+                                        y_start_row,
+                                        yb,
+                                        uvb,
+                                    );
+                                }
+                                Nv12BandKind::Scaled { params, dy_start } => {
+                                    convert_rgba_scaled_band_to_nv12(
+                                        rgba, params, dy_start, yb, uvb,
+                                    );
+                                }
+                            }
+                            let _ = task.done.send(());
+                        }
+                    });
+                tx
+            };
+            Self {
+                workers: [spawn_worker(0), spawn_worker(1), spawn_worker(2)],
+            }
+        })
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn rgba_to_nv12_into_slice(
     rgba: &[u8],
     src_w: u32,
@@ -111,33 +201,57 @@ pub(crate) fn rgba_to_nv12_into_slice(
         if band_h < 2 {
             band_h = 2;
         }
-        std::thread::scope(|scope| {
-            let mut rem_y = y_plane;
-            let mut rem_uv = uv_plane;
-            let mut row = 0usize;
-            for idx in 0..4 {
-                if row >= eh {
-                    break;
-                }
-                let rows = if idx == 3 {
-                    eh - row
-                } else {
-                    band_h.min(eh - row)
-                };
-                if rows == 0 {
-                    break;
-                }
-                let (yb, next_y) = rem_y.split_at_mut(rows * ew);
-                let (uvb, next_uv) = rem_uv.split_at_mut((rows / 2) * ew);
-                rem_y = next_y;
-                rem_uv = next_uv;
-                let start_row = row;
-                row += rows;
-                scope.spawn(move || {
-                    convert_rgba_band_to_nv12(rgba, src_stride, ew, start_row, yb, uvb);
-                });
+        let pool = Nv12WorkerPool::global();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(3);
+        let mut dispatched = 0usize;
+        let mut rem_y = y_plane;
+        let mut rem_uv = uv_plane;
+        let mut row = 0usize;
+        for idx in 0..4 {
+            if row >= eh {
+                break;
             }
-        });
+            let rows = if idx == 3 {
+                eh - row
+            } else {
+                band_h.min(eh - row)
+            };
+            if rows == 0 {
+                break;
+            }
+            let (yb, next_y) = rem_y.split_at_mut(rows * ew);
+            let (uvb, next_uv) = rem_uv.split_at_mut((rows / 2) * ew);
+            rem_y = next_y;
+            rem_uv = next_uv;
+            let start_row = row;
+            row += rows;
+            if idx < 3 {
+                let task = Nv12BandTask {
+                    kind: Nv12BandKind::Unscaled {
+                        src_stride,
+                        ew,
+                        y_start_row: start_row,
+                    },
+                    rgba_ptr: rgba.as_ptr(),
+                    rgba_len: rgba.len(),
+                    y_ptr: yb.as_mut_ptr(),
+                    y_len: yb.len(),
+                    uv_ptr: uvb.as_mut_ptr(),
+                    uv_len: uvb.len(),
+                    done: done_tx.clone(),
+                };
+                if pool.workers[idx].send(task).is_ok() {
+                    dispatched += 1;
+                } else {
+                    convert_rgba_band_to_nv12(rgba, src_stride, ew, start_row, yb, uvb);
+                }
+            } else {
+                convert_rgba_band_to_nv12(rgba, src_stride, ew, start_row, yb, uvb);
+            }
+        }
+        for _ in 0..dispatched {
+            let _ = done_rx.recv();
+        }
     } else {
         convert_rgba_band_to_nv12(rgba, src_stride, ew, 0, y_plane, uv_plane);
     }
@@ -275,33 +389,56 @@ pub(crate) fn rgba_to_nv12_scaled_into_slice(
         if band_h < 2 {
             band_h = 2;
         }
-        std::thread::scope(|scope| {
-            let mut rem_y = y_plane;
-            let mut rem_uv = uv_plane;
-            let mut row = 0usize;
-            for idx in 0..4 {
-                if row >= dh {
-                    break;
-                }
-                let rows = if idx == 3 {
-                    dh - row
-                } else {
-                    band_h.min(dh - row)
-                };
-                if rows == 0 {
-                    break;
-                }
-                let (yb, next_y) = rem_y.split_at_mut(rows * dw);
-                let (uvb, next_uv) = rem_uv.split_at_mut((rows / 2) * dw);
-                rem_y = next_y;
-                rem_uv = next_uv;
-                let start_row = row;
-                row += rows;
-                scope.spawn(move || {
-                    convert_rgba_scaled_band_to_nv12(rgba, params, start_row, yb, uvb);
-                });
+        let pool = Nv12WorkerPool::global();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(3);
+        let mut dispatched = 0usize;
+        let mut rem_y = y_plane;
+        let mut rem_uv = uv_plane;
+        let mut row = 0usize;
+        for idx in 0..4 {
+            if row >= dh {
+                break;
             }
-        });
+            let rows = if idx == 3 {
+                dh - row
+            } else {
+                band_h.min(dh - row)
+            };
+            if rows == 0 {
+                break;
+            }
+            let (yb, next_y) = rem_y.split_at_mut(rows * dw);
+            let (uvb, next_uv) = rem_uv.split_at_mut((rows / 2) * dw);
+            rem_y = next_y;
+            rem_uv = next_uv;
+            let start_row = row;
+            row += rows;
+            if idx < 3 {
+                let task = Nv12BandTask {
+                    kind: Nv12BandKind::Scaled {
+                        params,
+                        dy_start: start_row,
+                    },
+                    rgba_ptr: rgba.as_ptr(),
+                    rgba_len: rgba.len(),
+                    y_ptr: yb.as_mut_ptr(),
+                    y_len: yb.len(),
+                    uv_ptr: uvb.as_mut_ptr(),
+                    uv_len: uvb.len(),
+                    done: done_tx.clone(),
+                };
+                if pool.workers[idx].send(task).is_ok() {
+                    dispatched += 1;
+                } else {
+                    convert_rgba_scaled_band_to_nv12(rgba, params, start_row, yb, uvb);
+                }
+            } else {
+                convert_rgba_scaled_band_to_nv12(rgba, params, start_row, yb, uvb);
+            }
+        }
+        for _ in 0..dispatched {
+            let _ = done_rx.recv();
+        }
     } else {
         convert_rgba_scaled_band_to_nv12(rgba, params, 0, y_plane, uv_plane);
     }
@@ -1393,6 +1530,15 @@ mod win_mf {
     /// `CODECAPI_AVEncMPVDefaultBPictureCount` (`0` = zero B-frames for 0-frame lookahead latency).
     const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
         GUID::from_u128(0x3d98a31d_2b0a_4338_8d41_39f635609081);
+    /// `CODECAPI_AVEncCommonRateControlMode` (`0` = `eAVEncCommonRateControlMode_CBR`).
+    const CODECAPI_RATE_CONTROL_MODE: GUID =
+        GUID::from_u128(0xee8c3745_f45b_42b3_a8cc_c7a696440955);
+    /// `CODECAPI_AVEncCommonMaxBitRate`.
+    const CODECAPI_MAX_BITRATE: GUID =
+        GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
+    /// `CODECAPI_AVEncCommonBufferSize` (tight VBV buffer in bits to prevent post-idle burst spikes).
+    const CODECAPI_BUFFER_SIZE: GUID =
+        GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
     /// `eAVEncH264VProfile_Main` (`77`) and `eAVEncH264VProfile_High` (`100`).
     const H264_PROFILE_MAIN: u32 = 77;
     const H264_PROFILE_HIGH: u32 = 100;
@@ -1484,8 +1630,18 @@ mod win_mf {
                 let _ = api.SetValue(&CODECAPI_NUM_WORKER_THREADS, &v_threads);
                 let v_gop = make_variant_u32((fps_clamped * 12).clamp(90, 960));
                 let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
+                let v_cbr = make_variant_u32(0); // eAVEncCommonRateControlMode_CBR
+                let _ = api.SetValue(&CODECAPI_RATE_CONTROL_MODE, &v_cbr);
                 let v_bps = make_variant_u32(bps_clamped);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
+                let max_bps = ((u64::from(bps_clamped) * 5) / 4).clamp(200_000, 40_000_000) as u32;
+                let v_max = make_variant_u32(max_bps);
+                let _ = api.SetValue(&CODECAPI_MAX_BITRATE, &v_max);
+                // Tight 250ms VBV buffer prevents post-idle VBR credit dumps (500+ KB frame spikes)
+                // when dragging windows or resuming motion!
+                let vbv_bits = (bps_clamped / 4).clamp(250_000, 5_000_000);
+                let v_vbv = make_variant_u32(vbv_bits);
+                let _ = api.SetValue(&CODECAPI_BUFFER_SIZE, &v_vbv);
             }
         }
 
@@ -1819,6 +1975,12 @@ mod win_mf {
                     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
                     let v = make_variant_u32(clamped);
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+                    let max_bps = ((u64::from(clamped) * 5) / 4).clamp(200_000, 40_000_000) as u32;
+                    let v_max = make_variant_u32(max_bps);
+                    let _ = api.SetValue(&CODECAPI_MAX_BITRATE, &v_max);
+                    let vbv_bits = (clamped / 4).clamp(250_000, 5_000_000);
+                    let v_vbv = make_variant_u32(vbv_bits);
+                    let _ = api.SetValue(&CODECAPI_BUFFER_SIZE, &v_vbv);
                 }
             }
         }

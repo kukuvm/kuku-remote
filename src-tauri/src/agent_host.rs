@@ -3093,7 +3093,21 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return;
         }
         if self.is_desktop_host() {
-            self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
+            #[cfg(target_os = "windows")]
+            {
+                let now_us = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_micros() as u64)
+                    .unwrap_or(0);
+                let prev_us = self.desktop_last_capture_ms.load(Ordering::Relaxed);
+                if now_us.saturating_sub(prev_us) >= 20_000 {
+                    self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
+            }
             desktop_host::wake_capture(moving_fps.clamp(15, 144));
         }
     }

@@ -2466,7 +2466,7 @@ mod platform {
                     let pitch = mapped.RowPitch as usize;
                     let mut rgba = Vec::new();
                     if !mapped.pData.is_null() && pitch >= row_bytes {
-                        rgba.resize(total_bytes, 255);
+                        rgba = vec![0u8; total_bytes];
                         let base = mapped.pData as *const u8;
                         for y in 0..(h as usize) {
                             let src_row = std::slice::from_raw_parts(base.add(y * pitch), row_bytes);
@@ -3686,9 +3686,9 @@ mod platform {
     }
 
     pub fn is_secure_desktop_active() -> bool {
-        const DESKTOP_PROBE_ACCESS: u32 = 0x0002 | 0x0008 | 0x0100;
+        const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
         unsafe {
-            let h = OpenInputDesktop(0, 0, DESKTOP_PROBE_ACCESS);
+            let h = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP);
             if h.is_null() {
                 return true;
             }
@@ -3834,8 +3834,8 @@ mod platform {
                     ReleaseDC(ptr::null_mut(), screen_dc);
                     return UacHelperCaptureOutcome::Unavailable;
                 }
-                // On `WinSta0\Winlogon`, include `CAPTUREBLT` so layered UAC `consent.exe` /
-                // Windows Security credential dialogs render cleanly if DXGI denies duplication.
+                // Use `SRCCOPY` (Win10/11 DWM already composites layered UAC/security windows
+                // cleanly, whereas `CAPTUREBLT` stalls DWM composition for 15–35ms).
                 let blt_ok = BitBlt(
                     self.gdi.mem_dc,
                     0,
@@ -3845,7 +3845,7 @@ mod platform {
                     screen_dc,
                     mon.origin_x,
                     mon.origin_y,
-                    SRCCOPY | CAPTUREBLT,
+                    SRCCOPY,
                 );
                 ReleaseDC(ptr::null_mut(), screen_dc);
                 if blt_ok == 0 {
