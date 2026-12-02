@@ -1240,7 +1240,8 @@ impl SharedStreamHub {
         tokio::spawn(async move {
             let mut encoder: Option<VideoToolboxH264Encoder> = None;
             let mut encoder_hevc = false;
-            let mut last_encoded_seq: u32 = 0;
+            let mut last_captured_seq: u32 = 0;
+            let mut next_out_seq: u32 = 0;
             let mut consecutive_enc_errors: u8 = 0;
 
             loop {
@@ -1264,7 +1265,7 @@ impl SharedStreamHub {
                         break;
                     }
                     let force_kf = std::mem::replace(&mut st.force_keyframe, false)
-                        || last_encoded_seq == 0;
+                        || next_out_seq == 0;
                     (agg_eff_fps.clamp(12, 144), agg_bps, agg_max_h, all_hevc, force_kf)
                 };
 
@@ -1276,18 +1277,20 @@ impl SharedStreamHub {
                 if encoder.is_some() && encoder_hevc != prefer_hevc {
                     encoder = None;
                 }
-                let prev_seq = last_encoded_seq;
+                let prev_cap_seq = last_captured_seq;
                 let b_clone = Arc::clone(&backend);
                 let tid_clone = target_id.clone();
                 let mut enc_take = encoder.take();
+                let enc_was_none = enc_take.is_none();
+                let eff_force_kf = force_kf || enc_was_none;
 
                 let job = tokio::task::spawn_blocking(move || {
                     let t_cap = Instant::now();
                     let Some((w, h, s, rot, rgba)) = b_clone.latest_rgba_frame(&tid_clone) else {
-                        return (enc_take, false, None, false);
+                        return (enc_take, false, None, false, prev_cap_seq);
                     };
-                    if s == prev_seq && !force_kf {
-                        return (enc_take, false, None, true);
+                    if s == prev_cap_seq && !eff_force_kf {
+                        return (enc_take, false, None, true, s);
                     }
                     let capture_tenths_ms = duration_to_tenths_ms(t_cap.elapsed());
                     let t_enc = Instant::now();
@@ -1303,7 +1306,7 @@ impl SharedStreamHub {
                         .ok();
                     }
                     let Some(ref mut enc) = enc_take else {
-                        return (None, true, None, false);
+                        return (None, true, None, false, s);
                     };
                     let out_codec = if enc.is_hevc() {
                         VideoFrameCodec::HevcAnnexB
@@ -1312,32 +1315,33 @@ impl SharedStreamHub {
                     };
                     enc.set_fps(eff_fps);
                     enc.set_bitrate(target_bps);
-                    match enc.encode_rgba_scaled(&rgba, w, h, max_h, force_kf) {
+                    match enc.encode_rgba_scaled(&rgba, w, h, max_h, eff_force_kf) {
                         Ok((annex_b, is_key, out_w, out_h)) if !annex_b.is_empty() => {
                             let encode_tenths_ms = duration_to_tenths_ms(t_enc.elapsed());
                             let unit = SharedEncodedVideoUnit {
                                 codec: out_codec,
                                 width: out_w,
                                 height: out_h,
-                                seq: s,
+                                seq: 0,
                                 rot,
                                 keyframe: is_key,
                                 annex_b: Arc::new(annex_b),
                                 capture_tenths_ms,
                                 encode_tenths_ms,
                             };
-                            (enc_take, false, Some(unit), false)
+                            (enc_take, false, Some(unit), false, s)
                         }
-                        Ok(_) => (enc_take, false, None, true),
-                        Err(_) => (None, true, None, false),
+                        Ok(_) => (enc_take, false, None, true, s),
+                        Err(_) => (None, true, None, false, s),
                     }
                 })
                 .await;
 
                 match job {
-                    Ok((ret_enc, fatal_err, unit_opt, unchanged)) => {
+                    Ok((ret_enc, fatal_err, unit_opt, unchanged, cap_seq)) => {
                         encoder = ret_enc;
                         encoder_hevc = encoder.as_ref().is_some_and(|e| e.is_hevc());
+                        last_captured_seq = cap_seq;
                         if fatal_err {
                             consecutive_enc_errors = consecutive_enc_errors.saturating_add(1);
                             encoder = None;
@@ -1355,8 +1359,9 @@ impl SharedStreamHub {
                             continue;
                         }
                         consecutive_enc_errors = 0;
-                        if let Some(unit) = unit_opt {
-                            last_encoded_seq = unit.seq;
+                        if let Some(mut unit) = unit_opt {
+                            next_out_seq = next_out_seq.wrapping_add(1).max(1);
+                            unit.seq = next_out_seq;
                             let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(st) = guard.get_mut(&target_id) {
                                 if unit.keyframe {
@@ -1756,7 +1761,12 @@ async fn serve_krp_ws_stream(
                         }
                     }
                     if !sent_over_media_lane {
-                        let _ = writer_video_sent_tx.send((v.seq, pkt_len, t_send.elapsed()));
+                        let reported_dur = if sent_over_udp {
+                            Duration::ZERO
+                        } else {
+                            t_send.elapsed()
+                        };
+                        let _ = writer_video_sent_tx.send((v.seq, pkt_len, reported_dur));
                     }
                 }
                 WriterAction::WritePendingVideo => {
@@ -1811,7 +1821,12 @@ async fn serve_krp_ws_stream(
                             }
                         }
                         if !sent_over_media_lane {
-                            let _ = writer_video_sent_tx.send((v.seq, pkt_len, t_send.elapsed()));
+                            let reported_dur = if sent_over_udp {
+                                Duration::ZERO
+                            } else {
+                                t_send.elapsed()
+                            };
+                            let _ = writer_video_sent_tx.send((v.seq, pkt_len, reported_dur));
                         }
                     }
                 }

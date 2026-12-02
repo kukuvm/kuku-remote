@@ -278,11 +278,56 @@ pub fn parse_ws_endpoint(target: &str, default_path: &str) -> io::Result<(String
     Ok((trimmed.to_owned(), trimmed.to_owned(), default_path.to_owned()))
 }
 
-/// Returns true when the IP belongs to a private/loopback LAN network (eligible for LAN FPS tiers).
+fn local_ipv6_lan_prefixes() -> Vec<u64> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, Vec<u64>)>> =
+        std::sync::OnceLock::new();
+    let lock = CACHE.get_or_init(|| {
+        std::sync::Mutex::new((
+            std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_secs(60))
+                .unwrap_or_else(std::time::Instant::now),
+            Vec::new(),
+        ))
+    });
+    if let Ok(mut guard) = lock.lock() {
+        if guard.0.elapsed() < std::time::Duration::from_secs(20) {
+            return guard.1.clone();
+        }
+        let mut prefixes = Vec::new();
+        for raw in crate::discovery::detect_local_lan_ips(0) {
+            if let Ok(sa) = raw.parse::<std::net::SocketAddr>()
+                && let std::net::IpAddr::V6(v6) = sa.ip()
+                && crate::discovery::is_usable_direct_ipv6(v6)
+            {
+                let o = v6.octets();
+                let pfx = u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]);
+                if !prefixes.contains(&pfx) {
+                    prefixes.push(pfx);
+                }
+            }
+        }
+        *guard = (std::time::Instant::now(), prefixes.clone());
+        return prefixes;
+    }
+    Vec::new()
+}
+
+/// Returns true when the IP belongs to a private/loopback LAN network or shares a local `/64`
+/// IPv6 subnet with this host (eligible for LAN FPS tiers without WAN micro-pacing).
 pub fn is_private_lan_ip(ip: &std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
-        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local() {
+                return true;
+            }
+            if crate::discovery::is_usable_direct_ipv6(*v6) {
+                let o = v6.octets();
+                let pfx = u64::from_be_bytes([o[0], o[1], o[2], o[3], o[4], o[5], o[6], o[7]]);
+                return local_ipv6_lan_prefixes().contains(&pfx);
+            }
+            false
+        }
     }
 }
 

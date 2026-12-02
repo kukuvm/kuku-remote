@@ -302,18 +302,21 @@ export class CrispFrameRenderer {
         this.canvas.height = targetH;
       }
 
+      const fitFill = this.canvas.dataset.fitFill === "1";
       const canvasAspect = targetW / Math.max(1, targetH);
       const guestAspect = w / Math.max(1, h);
       let vw = targetW;
       let vh = targetH;
       let vx = 0;
       let vy = 0;
-      if (canvasAspect > guestAspect) {
-        vw = Math.round(targetH * guestAspect);
-        vx = Math.round((targetW - vw) / 2);
-      } else {
-        vh = Math.round(targetW / guestAspect);
-        vy = Math.round((targetH - vh) / 2);
+      if (!fitFill) {
+        if (canvasAspect > guestAspect) {
+          vw = Math.round(targetH * guestAspect);
+          vx = Math.round((targetW - vw) / 2);
+        } else {
+          vh = Math.round(targetW / guestAspect);
+          vy = Math.round((targetH - vh) / 2);
+        }
       }
 
       gl.bindTexture(gl.TEXTURE_2D, this.texture);
@@ -440,18 +443,21 @@ export class CrispFrameRenderer {
       this.canvas.height = targetH;
     }
 
+    const fitFill = this.canvas.dataset.fitFill === "1";
     const canvasAspect = targetW / Math.max(1, targetH);
     const guestAspect = w / Math.max(1, h);
     let vw = targetW;
     let vh = targetH;
     let vx = 0;
     let vy = 0;
-    if (canvasAspect > guestAspect) {
-      vw = Math.round(targetH * guestAspect);
-      vx = Math.round((targetW - vw) / 2);
-    } else {
-      vh = Math.round(targetW / guestAspect);
-      vy = Math.round((targetH - vh) / 2);
+    if (!fitFill) {
+      if (canvasAspect > guestAspect) {
+        vw = Math.round(targetH * guestAspect);
+        vx = Math.round((targetW - vw) / 2);
+      } else {
+        vh = Math.round(targetW / guestAspect);
+        vy = Math.round((targetH - vh) / 2);
+      }
     }
 
     gl.bindTexture(gl.TEXTURE_2D, this.texture);

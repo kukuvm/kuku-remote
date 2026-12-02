@@ -33,6 +33,23 @@ pub struct DesktopMonitorInfo {
     pub native_id: u64,
 }
 
+pub(crate) fn score_display_mode_fit(req_w: u32, req_h: u32, mw: u32, mh: u32) -> f64 {
+    let rw = (req_w.max(320)) as f64;
+    let rh = (req_h.max(240)) as f64;
+    let cw = (mw.max(320)) as f64;
+    let ch = (mh.max(240)) as f64;
+    let req_aspect = rw / rh;
+    let mode_aspect = cw / ch;
+    let aspect_err = (mode_aspect.ln() - req_aspect.ln()).abs();
+    let size_err = ((cw / rw).ln().abs() + (ch / rh).ln().abs()) * 0.5;
+    let undershoot_penalty = if cw < rw * 0.92 || ch < rh * 0.92 {
+        0.08
+    } else {
+        0.0
+    };
+    aspect_err * 4.0 + size_err + undershoot_penalty
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct DesktopInputState {
     pub last_buttons: u8,
@@ -732,7 +749,7 @@ mod platform {
                     }
                     let w = CGDisplayModeGetWidth(m) as u32;
                     let h = CGDisplayModeGetHeight(m) as u32;
-                    if w >= 1024 && h >= 640 && !unique.contains(&(w, h)) {
+                    if w >= 800 && h >= 600 && !unique.contains(&(w, h)) {
                         unique.push((w, h));
                     }
                 }
@@ -748,7 +765,7 @@ mod platform {
         unique.sort_by(|a, b| (b.0 as u64 * b.1 as u64).cmp(&(a.0 as u64 * a.1 as u64)));
         let modes = unique
             .into_iter()
-            .take(16)
+            .take(40)
             .map(|(w, h)| kuku_proto::DisplayResolutionOption {
                 width: w,
                 height: h,
@@ -805,6 +822,8 @@ mod platform {
                 }
             }
 
+        let mut chosen_w = width;
+        let mut chosen_h = height;
         unsafe {
             let arr = CGDisplayCopyAllDisplayModes(did, ptr::null());
             if arr.is_null() {
@@ -829,6 +848,33 @@ mod platform {
                     if best_mode.is_null() || score > best_score {
                         best_mode = m;
                         best_score = score;
+                        chosen_w = w;
+                        chosen_h = h;
+                    }
+                }
+            }
+            if best_mode.is_null() {
+                let mut best_pen = f64::INFINITY;
+                for i in 0..n {
+                    let m = CFArrayGetValueAtIndex(arr, i);
+                    if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                        continue;
+                    }
+                    let w = CGDisplayModeGetWidth(m) as u32;
+                    let h = CGDisplayModeGetHeight(m) as u32;
+                    if !(800..=3840).contains(&w) || !(600..=2400).contains(&h) {
+                        continue;
+                    }
+                    let px_w = CGDisplayModeGetPixelWidth(m) as u64;
+                    let hz = (CGDisplayModeGetRefreshRate(m).round().max(60.0)) as u64;
+                    let pen = super::score_display_mode_fit(width, height, w, h)
+                        - if px_w > (w as u64) { 0.02 } else { 0.0 }
+                        - ((hz.min(144) as f64) * 0.0001);
+                    if pen < best_pen {
+                        best_pen = pen;
+                        best_mode = m;
+                        chosen_w = w;
+                        chosen_h = h;
                     }
                 }
             }
@@ -856,7 +902,7 @@ mod platform {
                 return Err(format!("提交分辨率变更失败 (CGError {done})"));
             }
         }
-        Ok((width, height))
+        Ok((chosen_w, chosen_h))
     }
 
     pub fn restore_all_display_resolutions() {
@@ -2479,7 +2525,7 @@ mod platform {
                     }
                     if self
                         .last_cursor_only_emit
-                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(36))
+                        .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(8))
                     {
                         return (DxgiCaptureOutcome::Unchanged, false);
                     }
@@ -3195,7 +3241,7 @@ mod platform {
                 {
                     break;
                 }
-                if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 1024 && dm.dmPelsHeight >= 720 {
+                if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 800 && dm.dmPelsHeight >= 600 {
                     let pair = (dm.dmPelsWidth, dm.dmPelsHeight);
                     if !unique.contains(&pair) {
                         unique.push(pair);
@@ -3212,7 +3258,7 @@ mod platform {
         unique.sort_by(|a, b| (b.0 as u64 * b.1 as u64).cmp(&(a.0 as u64 * a.1 as u64)));
         let modes = unique
             .into_iter()
-            .take(16)
+            .take(40)
             .map(|(w, h)| kuku_proto::DisplayResolutionOption {
                 width: w,
                 height: h,
@@ -3313,9 +3359,14 @@ mod platform {
             }
         }
 
-        // Pick best matching refresh rate (up to 144Hz+) for target `(width, height)`
+        // Pick best matching mode + refresh rate (up to 144Hz+) for target `(width, height)`.
+        // If `(width, height)` is not an exact DEVMODEW (e.g. from Fit-Window mode), automatically
+        // snap to the closest usable aspect-ratio & pixel-density display mode.
+        let mut chosen_w = width;
+        let mut chosen_h = height;
         unsafe {
-            let mut best_hz: u32 = 0;
+            let mut exact_hz: u32 = 0;
+            let mut candidates: Vec<(u32, u32, u32)> = Vec::new();
             for idx in 0..2048u32 {
                 let mut dm = windows::Win32::Graphics::Gdi::DEVMODEW {
                     dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
@@ -3330,8 +3381,26 @@ mod platform {
                 {
                     break;
                 }
-                if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth == width && dm.dmPelsHeight == height {
-                    best_hz = best_hz.max(dm.dmDisplayFrequency);
+                if dm.dmBitsPerPel >= 24 && dm.dmPelsWidth >= 800 && dm.dmPelsHeight >= 600 {
+                    if dm.dmPelsWidth == width && dm.dmPelsHeight == height {
+                        exact_hz = exact_hz.max(dm.dmDisplayFrequency);
+                    }
+                    candidates.push((dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency));
+                }
+            }
+
+            let mut best_hz: u32 = exact_hz;
+            if exact_hz == 0 && !candidates.is_empty() {
+                let mut best_pen = f64::INFINITY;
+                for (mw, mh, mhz) in candidates {
+                    let pen = super::score_display_mode_fit(width, height, mw, mh)
+                        - ((mhz.min(144) as f64) * 0.0001);
+                    if pen < best_pen {
+                        best_pen = pen;
+                        chosen_w = mw;
+                        chosen_h = mh;
+                        best_hz = mhz;
+                    }
                 }
             }
 
@@ -3342,8 +3411,8 @@ mod platform {
             };
             let mut target_dm = windows::Win32::Graphics::Gdi::DEVMODEW {
                 dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
-                dmPelsWidth: width,
-                dmPelsHeight: height,
+                dmPelsWidth: chosen_w,
+                dmPelsHeight: chosen_h,
                 dmDisplayFrequency: freq,
                 dmFields: windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(fields),
                 ..Default::default()
@@ -3370,12 +3439,12 @@ mod platform {
             }
             if rc != 0 {
                 return Err(format!(
-                    "Windows 显示器不支持切换至 {width}×{height} (代码 {rc})"
+                    "Windows 显示器不支持切换至 {chosen_w}×{chosen_h} (代码 {rc})"
                 ));
             }
         }
         reset_win_capture_caches();
-        Ok((width, height))
+        Ok((chosen_w, chosen_h))
     }
 
     pub fn restore_all_display_resolutions() {
@@ -5383,31 +5452,178 @@ mod platform {
         Err("desktop_key_combo_unsupported".into())
     }
 
+    static LINUX_SAVED_MODES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (u32, u32)>>,
+    > = std::sync::OnceLock::new();
+
+    #[allow(clippy::type_complexity)]
+    fn query_xrandr_output_modes(
+        monitor: &DesktopMonitorInfo,
+    ) -> Option<(String, (u32, u32), Vec<(u32, u32)>)> {
+        let out = std::process::Command::new("xrandr").arg("--query").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let txt = String::from_utf8_lossy(&out.stdout);
+        let mut parsed: Vec<(String, bool, (u32, u32), Vec<(u32, u32)>)> = Vec::new();
+        let mut cur_name: Option<String> = None;
+        let mut cur_primary = false;
+        let mut cur_active: (u32, u32) = (0, 0);
+        let mut cur_modes: Vec<(u32, u32)> = Vec::new();
+
+        for line in txt.lines() {
+            if !line.starts_with(' ') && !line.starts_with('\t') {
+                if let Some(name) = cur_name.take() {
+                    parsed.push((name, cur_primary, cur_active, std::mem::take(&mut cur_modes)));
+                }
+                if line.contains(" connected") {
+                    let mut it = line.split_whitespace();
+                    if let Some(name) = it.next() {
+                        cur_name = Some(name.to_owned());
+                        cur_primary = line.contains(" primary ");
+                        cur_active = (0, 0);
+                    }
+                }
+            } else if cur_name.is_some() {
+                let trimmed = line.trim();
+                if let Some(res_tok) = trimmed.split_whitespace().next()
+                    && let Some((ws, hs)) = res_tok.split_once('x')
+                    && let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>())
+                {
+                    if trimmed.contains('*') {
+                        cur_active = (w, h);
+                    }
+                    if w >= 800 && h >= 600 && !cur_modes.contains(&(w, h)) {
+                        cur_modes.push((w, h));
+                    }
+                }
+            }
+        }
+        if let Some(name) = cur_name.take() {
+            parsed.push((name, cur_primary, cur_active, cur_modes));
+        }
+        if parsed.is_empty() {
+            return None;
+        }
+        let selected = parsed
+            .iter()
+            .find(|(_, _, active, _)| *active == (monitor.width, monitor.height))
+            .or_else(|| parsed.iter().find(|(_, is_pri, _, _)| *is_pri))
+            .or_else(|| parsed.first())?;
+        let active = if selected.2.0 >= 320 && selected.2.1 >= 240 {
+            selected.2
+        } else {
+            (monitor.width, monitor.height)
+        };
+        Some((selected.0.clone(), active, selected.3.clone()))
+    }
+
     #[allow(clippy::type_complexity)]
     pub fn list_monitor_display_modes(
         monitor: &DesktopMonitorInfo,
     ) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
-        let cur = (monitor.width, monitor.height);
-        Ok((
-            cur,
-            cur,
-            vec![kuku_proto::DisplayResolutionOption {
-                width: cur.0,
-                height: cur.1,
-                is_native: true,
-            }],
-        ))
+        let Some((out_name, cur, mut unique)) = query_xrandr_output_modes(monitor) else {
+            let cur = (monitor.width, monitor.height);
+            return Ok((
+                cur,
+                cur,
+                vec![kuku_proto::DisplayResolutionOption {
+                    width: cur.0,
+                    height: cur.1,
+                    is_native: true,
+                }],
+            ));
+        };
+        let orig = LINUX_SAVED_MODES
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&out_name).copied())
+            .unwrap_or(cur);
+        if !unique.contains(&orig) {
+            unique.push(orig);
+        }
+        if !unique.contains(&cur) {
+            unique.push(cur);
+        }
+        unique.sort_by(|a, b| (b.0 as u64 * b.1 as u64).cmp(&(a.0 as u64 * a.1 as u64)));
+        let modes = unique
+            .into_iter()
+            .take(40)
+            .map(|(w, h)| kuku_proto::DisplayResolutionOption {
+                width: w,
+                height: h,
+                is_native: (w, h) == orig,
+            })
+            .collect();
+        Ok((cur, orig, modes))
     }
 
     pub fn set_monitor_display_resolution(
-        _monitor: &DesktopMonitorInfo,
-        _width: u32,
-        _height: u32,
+        monitor: &DesktopMonitorInfo,
+        width: u32,
+        height: u32,
     ) -> Result<(u32, u32), String> {
-        Err("当前系统暂不支持远程切换物理屏幕分辨率".into())
+        let Some((out_name, cur, modes)) = query_xrandr_output_modes(monitor) else {
+            return Err("当前系统暂不支持远程切换物理屏幕分辨率".into());
+        };
+        let saved_lock =
+            LINUX_SAVED_MODES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        if width == 0 || height == 0 {
+            let saved = saved_lock
+                .lock()
+                .ok()
+                .and_then(|mut g| g.remove(&out_name))
+                .unwrap_or(cur);
+            let mode_arg = format!("{}x{}", saved.0, saved.1);
+            let status = std::process::Command::new("xrandr")
+                .args(["--output", &out_name, "--mode", &mode_arg])
+                .status()
+                .map_err(|e| format!("xrandr 恢复分辨率失败: {e}"))?;
+            if !status.success() {
+                return Err(format!("xrandr 恢复分辨率 {mode_arg} 失败"));
+            }
+            return Ok(saved);
+        }
+
+        if let Ok(mut g) = saved_lock.lock() {
+            g.entry(out_name.clone()).or_insert(cur);
+        }
+
+        let (chosen_w, chosen_h) = if modes.contains(&(width, height)) {
+            (width, height)
+        } else if let Some(&(bw, bh)) = modes.iter().min_by(|a, b| {
+            let pa = super::score_display_mode_fit(width, height, a.0, a.1);
+            let pb = super::score_display_mode_fit(width, height, b.0, b.1);
+            pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
+        }) {
+            (bw, bh)
+        } else {
+            (width, height)
+        };
+
+        let mode_arg = format!("{chosen_w}x{chosen_h}");
+        let status = std::process::Command::new("xrandr")
+            .args(["--output", &out_name, "--mode", &mode_arg])
+            .status()
+            .map_err(|e| format!("xrandr 切换分辨率失败: {e}"))?;
+        if !status.success() {
+            return Err(format!("xrandr 不支持切换至 {chosen_w}×{chosen_h}"));
+        }
+        Ok((chosen_w, chosen_h))
     }
 
     pub fn restore_all_display_resolutions() {
+        if let Some(lock) = LINUX_SAVED_MODES.get()
+            && let Ok(mut g) = lock.lock()
+        {
+            for (out_name, (w, h)) in g.drain() {
+                let mode_arg = format!("{w}x{h}");
+                let _ = std::process::Command::new("xrandr")
+                    .args(["--output", &out_name, "--mode", &mode_arg])
+                    .status();
+            }
+        }
         let _ = remove_virtual_display("all");
     }
 

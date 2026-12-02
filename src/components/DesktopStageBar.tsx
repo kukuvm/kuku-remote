@@ -87,6 +87,8 @@ export interface DesktopStageBarProps {
   onToggleBlackout?: () => void;
   lockHostOnExit: boolean;
   onToggleLockHostOnExit?: () => void;
+  fitWindowResolution?: boolean;
+  onChangeFitWindowResolution?: (enabled: boolean) => void;
   onDisconnectSession?: () => void;
 }
 
@@ -224,6 +226,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onToggleBlackout,
     lockHostOnExit,
     onToggleLockHostOnExit,
+    fitWindowResolution = false,
+    onChangeFitWindowResolution,
     onDisconnectSession,
     onRefreshHosts,
     onShowToast,
@@ -333,10 +337,32 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     return () => {
       cancelled = true;
     };
-  }, [openMenu, isDesktopTarget, activeHost?.host_id, activeHost?.connected, activeTarget?.id]);
+  }, [
+    openMenu,
+    isDesktopTarget,
+    activeHost?.host_id,
+    activeHost?.connected,
+    activeTarget?.id,
+    activeTarget?.resolution[0],
+    activeTarget?.resolution[1],
+  ]);
 
   const handleSelectHostDisplayRes = (rawVal: string) => {
     if (!activeHost || !activeTarget || switchingDisplayRes) return;
+    if (rawVal === "fit_window") {
+      onResetViewport?.();
+      onChangeFitWindowResolution?.(true);
+      const cur = displayModesInfo?.current ?? activeTarget.resolution;
+      onShowToast?.(
+        t("stage.proHostDisplayResFitWindowToast", {
+          res: `${cur[0]}×${cur[1]}`,
+        })
+      );
+      return;
+    }
+    if (fitWindowResolution) {
+      onChangeFitWindowResolution?.(false);
+    }
     let reqW = 0;
     let reqH = 0;
     if (rawVal !== "restore") {
@@ -354,6 +380,16 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
       .then(() => remoteApi.listRemoteDisplayModes(activeHost.host_id, activeTarget.id).catch(() => null))
       .then((fresh) => {
         if (fresh) setDisplayModesInfo(fresh);
+        const applied = fresh?.current ?? (reqW > 0 && reqH > 0 ? [reqW, reqH] : activeTarget.resolution);
+        onShowToast?.(
+          rawVal === "restore"
+            ? t("stage.proHostDisplayResRestoredToast", {
+                res: `${applied[0]}×${applied[1]}`,
+              })
+            : t("stage.proHostDisplayResAppliedToast", {
+                res: `${applied[0]}×${applied[1]}`,
+              })
+        );
         void remoteApi.refreshHostTargets(activeHost.host_id).catch(() => {});
       })
       .catch(() => {
@@ -1172,6 +1208,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           className="kr-input"
                           disabled={!isTargetRunning || switchingDisplayRes}
                           value={(() => {
+                            if (fitWindowResolution) return "fit_window";
                             const cur = displayModesInfo?.current ?? activeTarget.resolution;
                             const orig = displayModesInfo?.original ?? activeTarget.resolution;
                             if (cur[0] === orig[0] && cur[1] === orig[1]) {
@@ -1185,22 +1222,39 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             minHeight: 26,
                             padding: "0 8px",
                             fontSize: 11.5,
-                            width: 152,
+                            width: 166,
                           }}
                         >
                           {(() => {
+                            const cur = displayModesInfo?.current ?? activeTarget.resolution;
                             const orig = displayModesInfo?.original ?? activeTarget.resolution;
                             const modes = displayModesInfo?.modes ?? [
                               { width: orig[0], height: orig[1], is_native: true },
                             ];
+                            const hasCurrentInList =
+                              (cur[0] === orig[0] && cur[1] === orig[1]) ||
+                              modes.some((m) => m.width === cur[0] && m.height === cur[1]);
                             return (
                               <>
+                                <option value="fit_window">
+                                  {fitWindowResolution
+                                    ? t("stage.proHostDisplayResFitWindowActive", {
+                                        w: cur[0],
+                                        h: cur[1],
+                                      })
+                                    : t("stage.proHostDisplayResFitWindow")}
+                                </option>
                                 <option value="restore">
                                   {t("stage.proHostDisplayResRestore", {
                                     w: orig[0],
                                     h: orig[1],
                                   })}
                                 </option>
+                                {!fitWindowResolution && !hasCurrentInList && (
+                                  <option value={`${cur[0]}x${cur[1]}`}>
+                                    {cur[0]}×{cur[1]}
+                                  </option>
+                                )}
                                 {modes
                                   .filter((m) => !(m.width === orig[0] && m.height === orig[1]))
                                   .map((m) => (
