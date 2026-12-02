@@ -82,7 +82,7 @@ pub struct LatestRemoteFrameStore {
     inner: RwLock<Option<DecodedRemoteFrame>>,
     h264_queue: Mutex<VecDeque<(EncodedH264Frame, Instant)>>,
     last_delivered_h264_seq: AtomicU32,
-    last_pli_gap_seq: AtomicU32,
+    last_pli_gap: Mutex<Option<(u32, Instant)>>,
     last_arrival_ms: AtomicU64,
     recent_intervals_ms: Mutex<VecDeque<u64>>,
     seq_tx: tokio::sync::watch::Sender<u32>,
@@ -95,7 +95,7 @@ impl Default for LatestRemoteFrameStore {
             inner: RwLock::new(None),
             h264_queue: Mutex::new(VecDeque::with_capacity(64)),
             last_delivered_h264_seq: AtomicU32::new(0),
-            last_pli_gap_seq: AtomicU32::new(0),
+            last_pli_gap: Mutex::new(None),
             last_arrival_ms: AtomicU64::new(0),
             recent_intervals_ms: Mutex::new(VecDeque::with_capacity(32)),
             seq_tx,
@@ -164,7 +164,9 @@ impl LatestRemoteFrameStore {
             hq.clear();
         }
         self.last_delivered_h264_seq.store(0, Ordering::Relaxed);
-        self.last_pli_gap_seq.store(0, Ordering::Relaxed);
+        if let Ok(mut g) = self.last_pli_gap.lock() {
+            *g = None;
+        }
         if let Ok(mut g) = self.inner.write() {
             *g = Some(frame);
         }
@@ -177,9 +179,10 @@ impl LatestRemoteFrameStore {
         if delivered > 0 && frame.seq <= delivered && !frame.keyframe {
             return;
         }
+        let is_keyframe = frame.keyframe;
         let now = Instant::now();
         if let Ok(mut hq) = self.h264_queue.lock() {
-            if frame.keyframe {
+            if is_keyframe {
                 // Drop stale frames strictly older than this IDR keyframe while preserving any
                 // follow-up P-frames (`seq > frame.seq`) that arrived 1–3ms earlier on a parallel lane!
                 let kf_seq = frame.seq;
@@ -197,6 +200,9 @@ impl LatestRemoteFrameStore {
                 .unwrap_or(hq.len());
             hq.insert(insert_pos, (frame, now));
         }
+        if is_keyframe && let Ok(mut g) = self.last_pli_gap.lock() {
+            *g = None;
+        }
         self.seq_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
@@ -212,7 +218,9 @@ impl LatestRemoteFrameStore {
             hq.clear();
         }
         self.last_delivered_h264_seq.store(0, Ordering::Relaxed);
-        self.last_pli_gap_seq.store(0, Ordering::Relaxed);
+        if let Ok(mut g) = self.last_pli_gap.lock() {
+            *g = None;
+        }
     }
 
     /// Returns the next queued H.264 Annex-B packet strictly after `last_seq` (or starting at the
@@ -243,8 +251,24 @@ impl LatestRemoteFrameStore {
                 .front()
                 .is_some_and(|(_, arrived_at)| arrived_at.elapsed() >= STRIPED_REORDER_GRACE);
             let gap_marker = last_seq.max(1);
-            let should_pli = expired
-                && self.last_pli_gap_seq.swap(gap_marker, Ordering::Relaxed) != gap_marker;
+            let should_pli = if expired {
+                if let Ok(mut guard) = self.last_pli_gap.lock() {
+                    let due = match *guard {
+                        Some((prev_seq, prev_at)) => {
+                            prev_seq != gap_marker || prev_at.elapsed() >= Duration::from_millis(200)
+                        }
+                        None => true,
+                    };
+                    if due {
+                        *guard = Some((gap_marker, Instant::now()));
+                    }
+                    due
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
             return (Vec::new(), last_seq, should_pli);
         };
         let (out, delivered_seq) = {
@@ -262,7 +286,9 @@ impl LatestRemoteFrameStore {
         hq.drain(0..=idx);
         self.last_delivered_h264_seq
             .store(delivered_seq, Ordering::Relaxed);
-        self.last_pli_gap_seq.store(0, Ordering::Relaxed);
+        if let Ok(mut guard) = self.last_pli_gap.lock() {
+            *guard = None;
+        }
         (out, delivered_seq, false)
     }
 
@@ -3856,5 +3882,53 @@ mod tests {
 
         let (_, next_seq, _) = store.encode_next_h264_packet(3);
         assert_eq!(next_seq, 4);
+    }
+
+    #[test]
+    fn h264_store_retries_pli_after_cooldown_instead_of_permanently_deadlocking() {
+        let store = LatestRemoteFrameStore::default();
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 10,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
+        });
+        let (_, delivered, _) = store.encode_next_h264_packet(0);
+        assert_eq!(delivered, 10);
+
+        // seq=11 dropped; seq=12 P-frame arrives and ages past STRIPED_REORDER_GRACE
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 12,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x41]),
+        });
+        if let Ok(mut hq) = store.h264_queue.lock()
+            && let Some(front) = hq.front_mut()
+        {
+            front.1 = Instant::now() - Duration::from_millis(300);
+        }
+
+        let (pkt1, seq1, pli1) = store.encode_next_h264_packet(10);
+        assert!(pkt1.is_empty());
+        assert_eq!(seq1, 10);
+        assert!(pli1, "first expired gap must emit PLI");
+
+        // Immediate follow-up within 200ms cooldown does not spam PLI
+        let (_, _, pli2) = store.encode_next_h264_packet(10);
+        assert!(!pli2, "immediate follow-up within 200ms should be rate-limited");
+
+        // Backdate last_pli_gap past 200ms -> MUST re-emit PLI so stream can never deadlock!
+        if let Ok(mut g) = store.last_pli_gap.lock() {
+            *g = Some((10, Instant::now() - Duration::from_millis(250)));
+        }
+        let (_, _, pli3) = store.encode_next_h264_packet(10);
+        assert!(pli3, "persistent gap after 200ms MUST retry PLI instead of deadlocking");
     }
 }
