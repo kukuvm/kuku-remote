@@ -1756,6 +1756,7 @@ pub fn run() {
             commands::get_dynamic_network_profile,
             commands::sync_dynamic_network_profile,
             commands::list_saved_bookmarks,
+            commands::remove_saved_bookmark,
             commands::scan_lan_hosts,
             commands::connect_remote_host,
             commands::disconnect_remote_host,

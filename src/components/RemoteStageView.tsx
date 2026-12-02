@@ -141,6 +141,12 @@ interface RemoteStageViewProps {
   onBackToDevices: () => void;
   onOpenAuthModal: () => void;
   stageBackHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
+  pendingConnect?: {
+    label: string;
+    subtitle?: string;
+    hostId?: string;
+  } | null;
+  onCancelPendingConnect?: () => void;
 }
 
 const GUIDE_SEEN_KEY = "kuku-remote-guide-v2-seen";
@@ -408,6 +414,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     stageBackHandlerRef,
     onRefreshHosts,
     onShowToast,
+    pendingConnect = null,
+    onCancelPendingConnect,
   } = props;
 
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -2324,6 +2332,80 @@ export function RemoteStageView(props: RemoteStageViewProps) {
             </>
           );
         })()
+      ) : pendingConnect ? (
+        <div
+          style={{
+            flex: 1,
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            position: "relative",
+            padding: 28,
+            background: "var(--bg-stage, #070b14)",
+          }}
+        >
+          <button
+            type="button"
+            className="kr-btn kr-kuku-floating-ctl"
+            style={{
+              position: "absolute",
+              top: "calc(12px + max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)))",
+              left: "calc(14px + env(safe-area-inset-left, 0px))",
+              height: 36,
+              padding: "0 14px",
+              borderRadius: 999,
+              fontSize: 13,
+              fontWeight: 600,
+              zIndex: 10,
+            }}
+            onClick={() => (onCancelPendingConnect ?? onBackToDevices)()}
+          >
+            ‹ {t("stage.backToDevicesShort")}
+          </button>
+          <div className="kr-stage-placeholder" style={{ position: "relative", inset: "auto" }}>
+            <KukuLogo size={54} />
+            <div style={{ display: "flex", flexDirection: "column", gap: 4, alignItems: "center" }}>
+              <div style={{ fontSize: 17, fontWeight: 700, color: "var(--text-strong)" }}>
+                {pendingConnect.label}
+              </div>
+              {pendingConnect.subtitle && (
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  {pendingConnect.subtitle}
+                </div>
+              )}
+            </div>
+            <div className="kr-stage-progress-track" role="progressbar" aria-label="connecting">
+              <div className="kr-stage-progress-fill" />
+            </div>
+            <div className="kr-pro-conn-steps">
+              <span className="done">✓ {t("proHome.connStep1")}</span>
+              <span className="active">● {t("proHome.connStep2")}</span>
+              <span>○ {t("proHome.connStep3")}</span>
+              <span>○ {t("proHome.connStep4")}</span>
+            </div>
+            <div
+              style={{
+                fontSize: 12.5,
+                fontWeight: 500,
+                color: "var(--accent-text)",
+                maxWidth: 320,
+                lineHeight: 1.5,
+                textAlign: "center",
+              }}
+            >
+              {t("stage.fastConnectingHint")}
+            </div>
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ marginTop: 4, minWidth: 120, borderRadius: 999 }}
+              onClick={() => (onCancelPendingConnect ?? onBackToDevices)()}
+            >
+              {t("stage.cancelConnectBtn")}
+            </button>
+          </div>
+        </div>
       ) : (
         <div
           style={{

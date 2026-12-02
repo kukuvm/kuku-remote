@@ -209,7 +209,25 @@
     "vmGuardMultiBtn": "保持多开并同时启动「{target}」",
     "vmGuardViewOnlyBtn": "仅切换查看（暂不开机）",
     "bgKeepaliveHint": "后台已保活 · 点击瞬回画面",
-    "tapToControl": "进入远控"
+    "tapToControl": "进入远控",
+    "manageAction": "管理",
+    "deleteAction": "删除",
+    "deleteDeviceBtn": "删除设备",
+    "confirmDeleteBtn": "确认删除",
+    "confirmDisconnectBtn": "确认断开",
+    "confirmDeleteDeviceHint": "确认移除设备「{name}」？移除后若该设备重新登录账号仍会自动出现。",
+    "confirmDisconnectHint": "确认断开与「{name}」的当前远程连接？",
+    "deviceRemovedToast": "已移除设备：{name}",
+    "offlineTapManageHint": "该设备当前离线，已为您打开设备管理",
+    "hostPausedTapHint": "该设备未开启本机被控，已打开设备管理",
+    "deviceAliasLabel": "设备备注名（仅本地显示）",
+    "saveAliasBtn": "保存备注",
+    "deviceAliasSavedToast": "设备备注名已保存",
+    "copyDeviceIdBtn": "复制设备 ID",
+    "deviceIdCopiedToast": "设备 ID 已复制",
+    "restoreHiddenBtn": "恢复已隐藏局域网设备 ({count})",
+    "hiddenRestoredToast": "已恢复隐藏的局域网设备",
+    "copyBtn": "复制"
   },
   "stage": {
     "emptyTitle": "屏幕墙暂无设备",
@@ -354,7 +372,10 @@
     "errVirtualDisplayUnsupported": "当前被控端系统环境暂不支持动态虚拟扩展屏幕",
     "errVirtualDisplayPhysicalProtected": "物理主显示屏不可移除，仅可移除虚拟扩展屏",
     "errVirtualDisplayNotFound": "未找到可移除的虚拟扩展显示屏",
-    "errVirtualDisplayFailed": "虚拟扩展显示屏操作失败"
+    "errVirtualDisplayFailed": "虚拟扩展显示屏操作失败",
+    "backToDevicesShort": "返回",
+    "fastConnectingHint": "正在建立加密远控通道，即将进入画面…",
+    "cancelConnectBtn": "取消连接"
   },
   "drawer": {
     "targetDeviceLabel": "目标设备 / 虚拟机",
@@ -1109,5 +1130,26 @@
     "btnSubmitOnly": "仅匿名上报",
     "btnSubmitAndRelaunch": "匿名上报并重新启动",
     "btnSubmitting": "正在上报…"
+  },
+  "common": {
+    "cancel": "取消"
+  },
+  "me": {
+    "loginTitle": "登录 / 注册 KuKu 账号",
+    "loginDesc": "登录同步所有电脑与手机设备，跨网一键秒连",
+    "boundDevicesStat": "已绑定 {total} 台设备 · 在线 {online} 台",
+    "hostingOn": "允许被控中",
+    "hostingOff": "未开启被控",
+    "notSignedIn": "未登录",
+    "appLockEnabled": "安全锁已开启",
+    "tapToConfigure": "点击配置",
+    "privateNetOn": "私有云已启用",
+    "relayCount": "{count} 个自建中继",
+    "officialNet": "官方高速链路",
+    "latestUpdates": "最新动态",
+    "menuFeedback": "问题反馈与工单",
+    "feedbackSub": "提交建议与排查",
+    "scanBtn": "扫一扫",
+    "addDeviceBtn": "添加设备"
   }
 }

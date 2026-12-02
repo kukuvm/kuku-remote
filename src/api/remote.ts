@@ -424,6 +424,16 @@ export const remoteApi = {
     return invoke<void>("disconnect_remote_host", { hostId });
   },
 
+  removeSavedBookmark(
+    hostId?: string | null,
+    addr?: string | null
+  ): Promise<SavedHostBookmark[]> {
+    return invoke<SavedHostBookmark[]>("remove_saved_bookmark", {
+      hostId: hostId && hostId.trim() ? hostId.trim() : null,
+      addr: addr && addr.trim() ? addr.trim() : null,
+    });
+  },
+
   listConnectedHosts(): Promise<ConnectedHostView[]> {
     return invoke<ConnectedHostView[]>("list_connected_hosts");
   },

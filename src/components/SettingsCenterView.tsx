@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
-import { copyTextSafe, isIosClient, remoteApi } from "../api/remote";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { copyTextSafe, isIosClient, remoteApi, triggerHapticSafe } from "../api/remote";
+import { KuKuBotLogo, MoonIcon, ScanConnectIcon, SunIcon } from "./Icons";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -113,6 +114,8 @@ interface SettingsCenterViewProps {
   onRemoveSelfHostedRelay: (id: string) => void;
   onOpenAddModal: () => void;
   onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
+  settingsBackHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
+  settingsResetRootRef?: React.MutableRefObject<(() => void) | null>;
 }
 
 function formatTokenCountdown(expiresAtMs?: number): string {
@@ -194,13 +197,54 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onRemoveSelfHostedRelay,
     onOpenAddModal,
     onOpenAboutFeedback,
+    settingsBackHandlerRef,
+    settingsResetRootRef,
   } = props;
 
   const [activeMenu, setActiveMenu] = useState<SettingsMenuSection>(initialMenuSection);
+  const [mobileSubpage, setMobileSubpage] = useState<SettingsMenuSection | null>(() =>
+    isMobile && props.initialMenuSection ? props.initialMenuSection : null
+  );
+  const edgeSwipeStartRef = useRef<{ x: number; y: number } | null>(null);
 
   useEffect(() => {
     setActiveMenu(initialMenuSection);
-  }, [initialMenuSection]);
+    if (isMobile && props.initialMenuSection) {
+      setMobileSubpage(props.initialMenuSection);
+    }
+  }, [initialMenuSection, isMobile, props.initialMenuSection]);
+
+  const openMobileSubpage = (sec: SettingsMenuSection) => {
+    triggerHapticSafe("light");
+    setActiveMenu(sec);
+    setMobileSubpage(sec);
+  };
+
+  useEffect(() => {
+    if (!settingsBackHandlerRef) return;
+    if (isMobile && mobileSubpage !== null) {
+      settingsBackHandlerRef.current = () => {
+        triggerHapticSafe("light");
+        setMobileSubpage(null);
+        return true;
+      };
+    } else {
+      settingsBackHandlerRef.current = null;
+    }
+    return () => {
+      if (settingsBackHandlerRef) settingsBackHandlerRef.current = null;
+    };
+  }, [isMobile, mobileSubpage, settingsBackHandlerRef]);
+
+  useEffect(() => {
+    if (!settingsResetRootRef) return;
+    settingsResetRootRef.current = () => {
+      setMobileSubpage(null);
+    };
+    return () => {
+      if (settingsResetRootRef) settingsResetRootRef.current = null;
+    };
+  }, [settingsResetRootRef]);
 
   const selfDeviceId =
     agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || "";
@@ -402,6 +446,299 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     ];
   }, [remoteChangelogs, isZhLocale, flavorInfo?.app_version, t]);
 
+  if (isMobile && mobileSubpage === null) {
+    const totalBoundCount = (cloudNodes ?? []).length;
+    const onlineBoundCount = (cloudNodes ?? []).filter((n) => n.online).length;
+    const localCodeRaw = privateCloud?.peer_code ?? "";
+    const formattedLocalCode = localCodeRaw
+      ? localCodeRaw.replace(/(\d{3})(?=\d)/g, "$1 ")
+      : agentHostStatus?.host_name || "— — —";
+    const currentLocaleName =
+      locales.find((l) => l.code === language)?.nativeName ?? language;
+    const userTitle = account?.signed_in
+      ? account.display_name || account.email || t("mobile.tabMe")
+      : t("me.loginTitle");
+    const userInitial = userTitle.trim().slice(0, 1).toUpperCase();
+
+    return (
+      <section className="kr-me-hub kr-scroll">
+        {/* Native Mobile Top Title Bar */}
+        <div className="kr-me-topbar">
+          <h1 className="kr-me-topbar-title">{t("mobile.tabMe")}</h1>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ width: 34, height: 34, minHeight: 34, padding: 0, borderRadius: 999 }}
+              aria-label={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
+              onClick={() => {
+                triggerHapticSafe("light");
+                setTheme(theme === "dark" ? "light" : "dark");
+              }}
+            >
+              {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
+            </button>
+            <button
+              type="button"
+              className="kr-btn"
+              style={{ width: 34, height: 34, minHeight: 34, padding: 0, borderRadius: 999 }}
+              aria-label={t("mobile.qrDirectBtn")}
+              onClick={() => {
+                triggerHapticSafe("light");
+                onOpenQrScanner();
+              }}
+            >
+              <ScanConnectIcon size={16} />
+            </button>
+          </div>
+        </div>
+
+        {/* Hero Account Profile Card */}
+        <div className="kr-me-hero-card">
+          <button
+            type="button"
+            className="kr-me-hero-main"
+            onClick={() => {
+              if (account?.signed_in) {
+                openMobileSubpage("account");
+              } else {
+                triggerHapticSafe("light");
+                onOpenAuthModal("login");
+              }
+            }}
+          >
+            <div className="kr-me-avatar">
+              {account?.signed_in ? (
+                <span>{userInitial}</span>
+              ) : (
+                <KuKuBotLogo size={30} />
+              )}
+            </div>
+            <div style={{ flex: 1, minWidth: 0, textAlign: "left" }}>
+              <div className="kr-me-hero-name">{userTitle}</div>
+              <div className="kr-me-hero-sub">
+                {account?.signed_in
+                  ? t("me.boundDevicesStat", {
+                      total: totalBoundCount,
+                      online: onlineBoundCount,
+                    })
+                  : t("me.loginDesc")}
+              </div>
+            </div>
+            <span className="kr-me-chevron">›</span>
+          </button>
+
+          <div className="kr-me-hero-actions">
+            <button
+              type="button"
+              className="kr-me-hero-action-btn"
+              onClick={() => {
+                triggerHapticSafe("light");
+                onOpenQrScanner();
+              }}
+            >
+              <span>⌁</span>
+              <span>{t("me.scanBtn")}</span>
+            </button>
+            <span className="kr-me-hero-divider" />
+            <button
+              type="button"
+              className="kr-me-hero-action-btn"
+              onClick={() => {
+                triggerHapticSafe("light");
+                (onOpenAddPeerModal ?? onOpenAddModal)();
+              }}
+            >
+              <span>＋</span>
+              <span>{t("me.addDeviceBtn")}</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Local Peer ID & Hosting Quick Strip */}
+        <div className="kr-me-local-card">
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+              {t("proHome.assistLocalIdLabel")}
+            </div>
+            <div className="kr-me-local-id">{formattedLocalCode}</div>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <button
+              type="button"
+              className={`kr-status-pill ${agentHostStatus?.listening ? "online" : "offline"}`}
+              style={{ border: "none", cursor: "pointer", height: 26, padding: "0 9px" }}
+              onClick={() => openMobileSubpage("security")}
+            >
+              {agentHostStatus?.listening ? t("me.hostingOn") : t("me.hostingOff")}
+            </button>
+            {localCodeRaw && (
+              <button
+                type="button"
+                className="kr-btn"
+                style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                onClick={() => {
+                  triggerHapticSafe("light");
+                  handleCopyLocalPeer(localCodeRaw);
+                }}
+              >
+                {t("hosts.copyBtn")}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Group 1: Account, Security & Private Network */}
+        <div className="kr-me-group-card">
+          <button
+            type="button"
+            className="kr-me-cell"
+            onClick={() => openMobileSubpage("account")}
+          >
+            <span className="kr-me-cell-icon" style={{ background: "rgba(59, 130, 246, 0.16)", color: "#3b82f6" }}>
+              👤
+            </span>
+            <span className="kr-me-cell-title">{t("mobile.settingsMenuAccount")}</span>
+            <span className="kr-me-cell-right">
+              {account?.signed_in && account?.cloud_online && (
+                <span className="kr-me-dot online" />
+              )}
+              <span className="kr-me-cell-val">
+                {account?.signed_in
+                  ? account.email || account.display_name || ""
+                  : t("me.notSignedIn")}
+              </span>
+              <span className="kr-me-chevron">›</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="kr-me-cell"
+            onClick={() => openMobileSubpage("security")}
+          >
+            <span className="kr-me-cell-icon" style={{ background: "rgba(16, 185, 129, 0.16)", color: "#10b981" }}>
+              🛡️
+            </span>
+            <span className="kr-me-cell-title">{t("mobile.settingsMenuSecurity")}</span>
+            <span className="kr-me-cell-right">
+              <span className="kr-me-cell-val">
+                {appLockConfig.enabled
+                  ? t("me.appLockEnabled")
+                  : agentHostStatus?.listening
+                  ? t("me.hostingOn")
+                  : t("me.tapToConfigure")}
+              </span>
+              <span className="kr-me-chevron">›</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="kr-me-cell"
+            onClick={() => openMobileSubpage("private_net")}
+          >
+            <span className="kr-me-cell-icon" style={{ background: "rgba(99, 102, 241, 0.16)", color: "#6366f1" }}>
+              🌐
+            </span>
+            <span className="kr-me-cell-title">{t("mobile.settingsMenuPrivateNet")}</span>
+            <span className="kr-me-cell-right">
+              <span className="kr-me-cell-val">
+                {privateCloud?.enabled
+                  ? t("me.privateNetOn")
+                  : selfHostedNodes.length > 0
+                  ? t("me.relayCount", { count: selfHostedNodes.length })
+                  : t("me.officialNet")}
+              </span>
+              <span className="kr-me-chevron">›</span>
+            </span>
+          </button>
+        </div>
+
+        {/* Group 2: Announcements & General Preferences */}
+        <div className="kr-me-group-card">
+          <button
+            type="button"
+            className="kr-me-cell"
+            onClick={() => openMobileSubpage("announcements")}
+          >
+            <span className="kr-me-cell-icon" style={{ background: "rgba(245, 158, 11, 0.16)", color: "#f59e0b" }}>
+              📢
+            </span>
+            <span className="kr-me-cell-title">{t("proHome.menuAnnouncements")}</span>
+            <span className="kr-me-cell-right">
+              {unreadAnnouncementCount > 0 ? (
+                <span className="kr-me-unread-badge">{unreadAnnouncementCount}</span>
+              ) : (
+                <span className="kr-me-cell-val">{t("me.latestUpdates")}</span>
+              )}
+              <span className="kr-me-chevron">›</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="kr-me-cell"
+            onClick={() => openMobileSubpage("general")}
+          >
+            <span className="kr-me-cell-icon" style={{ background: "rgba(139, 92, 246, 0.16)", color: "#8b5cf6" }}>
+              ⚙️
+            </span>
+            <span className="kr-me-cell-title">{t("mobile.settingsMenuGeneral")}</span>
+            <span className="kr-me-cell-right">
+              <span className="kr-me-cell-val">
+                {theme === "dark" ? t("app.themeDark") : t("app.themeLight")} · {currentLocaleName}
+              </span>
+              <span className="kr-me-chevron">›</span>
+            </span>
+          </button>
+        </div>
+
+        {/* Group 3: Feedback & About */}
+        <div className="kr-me-group-card">
+          <button
+            type="button"
+            className="kr-me-cell"
+            onClick={() => {
+              triggerHapticSafe("light");
+              onOpenAboutFeedback?.("feedback");
+            }}
+          >
+            <span className="kr-me-cell-icon" style={{ background: "rgba(236, 72, 153, 0.16)", color: "#ec4899" }}>
+              💬
+            </span>
+            <span className="kr-me-cell-title">{t("me.menuFeedback")}</span>
+            <span className="kr-me-cell-right">
+              <span className="kr-me-cell-val">{t("me.feedbackSub")}</span>
+              <span className="kr-me-chevron">›</span>
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="kr-me-cell"
+            onClick={() => openMobileSubpage("about")}
+          >
+            <span className="kr-me-cell-icon" style={{ background: "rgba(14, 165, 233, 0.16)", color: "#0ea5e9" }}>
+              ℹ️
+            </span>
+            <span className="kr-me-cell-title">{t("mobile.settingsMenuAbout")}</span>
+            <span className="kr-me-cell-right">
+              <span className="kr-me-cell-val">
+                v{flavorInfo?.app_version ?? "0.1.8"}
+              </span>
+              <span className="kr-me-chevron">›</span>
+            </span>
+          </button>
+        </div>
+      </section>
+    );
+  }
+
+  const activeMobileTitle =
+    menuItems.find((m) => m.key === (mobileSubpage ?? activeMenu))?.label ??
+    t("mobile.tabMe");
+
   return (
     <div
       style={{
@@ -412,67 +749,23 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
         overflow: "hidden",
       }}
     >
-      {/* Left Sidebar Menu on Desktop / Top Pill Bar on Mobile */}
+      {/* Left Sidebar Menu on Desktop / Native Level-2 Sticky Sub-Header on Mobile */}
       {isMobile ? (
-        <div
-          style={{
-            display: "flex",
-            gap: 6,
-            overflowX: "auto",
-            padding: "10px 14px",
-            borderBottom: "1px solid var(--border-subtle)",
-            background: "var(--bg-chrome)",
-            flexShrink: 0,
-          }}
-        >
-          {menuItems.map((item) => (
-            <button
-              key={item.key}
-              type="button"
-              className={`kr-btn ${activeMenu === item.key ? "primary" : ""}`}
-              style={{
-                height: 32,
-                minHeight: 32,
-                padding: "0 12px",
-                borderRadius: 999,
-                fontSize: 12.5,
-                flexShrink: 0,
-              }}
-              onClick={() => setActiveMenu(item.key)}
-            >
-              <span>{item.label}</span>
-              {(item.unreadBadge ?? 0) > 0 ? (
-                <span
-                  style={{
-                    minWidth: 16,
-                    height: 16,
-                    padding: "0 5px",
-                    borderRadius: 999,
-                    background: "#ef4444",
-                    color: "#ffffff",
-                    fontSize: 10.5,
-                    fontWeight: 700,
-                    lineHeight: "16px",
-                    textAlign: "center",
-                  }}
-                >
-                  {item.unreadBadge}
-                </span>
-              ) : (
-                item.badge && (
-                  <span
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: 999,
-                      background: activeMenu === item.key ? "#ffffff" : "var(--online)",
-                    }}
-                  />
-                )
-              )}
-            </button>
-          ))}
-        </div>
+        <header className="kr-me-subbar">
+          <button
+            type="button"
+            className="kr-me-subbar-back"
+            onClick={() => {
+              triggerHapticSafe("light");
+              setMobileSubpage(null);
+            }}
+          >
+            <span style={{ fontSize: 18, lineHeight: 1 }}>‹</span>
+            <span>{t("mobile.tabMe")}</span>
+          </button>
+          <div className="kr-me-subbar-title">{activeMobileTitle}</div>
+          <div style={{ width: 64, flexShrink: 0 }} />
+        </header>
       ) : (
         <aside
           style={{
@@ -573,12 +866,42 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
       {/* Right Focused Content Panel */}
       <div
-        className="kr-scroll"
+        className={`kr-scroll${isMobile ? " kr-me-subpage-body" : ""}`}
         style={{
           flex: 1,
           minHeight: 0,
-          padding: isMobile ? "14px 16px" : "20px 24px",
+          padding: isMobile ? "14px 16px 28px" : "20px 24px",
         }}
+        onTouchStart={
+          isMobile
+            ? (e) => {
+                if (e.touches.length === 1 && e.touches[0].clientX <= 32) {
+                  edgeSwipeStartRef.current = {
+                    x: e.touches[0].clientX,
+                    y: e.touches[0].clientY,
+                  };
+                } else {
+                  edgeSwipeStartRef.current = null;
+                }
+              }
+            : undefined
+        }
+        onTouchEnd={
+          isMobile
+            ? (e) => {
+                const start = edgeSwipeStartRef.current;
+                edgeSwipeStartRef.current = null;
+                if (!start || e.changedTouches.length === 0) return;
+                const tEnd = e.changedTouches[0];
+                const dx = tEnd.clientX - start.x;
+                const dy = tEnd.clientY - start.y;
+                if (dx > 68 && Math.abs(dy) < 48) {
+                  triggerHapticSafe("light");
+                  setMobileSubpage(null);
+                }
+              }
+            : undefined
+        }
       >
         <div
           style={{

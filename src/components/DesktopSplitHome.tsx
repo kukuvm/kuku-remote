@@ -76,6 +76,14 @@ export interface DesktopSplitHomeProps {
   onToggleLocalHosting: (enable: boolean) => void;
   onDisconnectAllControllers: () => void;
   onShowToast: (msg: string) => void;
+  pendingConnect?: {
+    label: string;
+    subtitle?: string;
+    hostId?: string;
+    dest: "window" | "wall" | "transfer" | "terminal" | "none";
+  } | null;
+  onCancelPendingConnect?: () => void;
+  onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
 }
 
 type SidebarItem =
@@ -281,6 +289,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onToggleLocalHosting,
     onDisconnectAllControllers,
     onShowToast,
+    pendingConnect = null,
+    onCancelPendingConnect,
+    onRemoveBookmark,
   } = props;
 
   const isMacClient =
@@ -1237,17 +1248,29 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                               {bm.security_pin ? ` · ✓ ${t("proHome.assistFavHasPin")}` : ""}
                             </div>
                           </div>
-                          <button
-                            type="button"
-                            className="kr-btn"
-                            style={{ height: 28, padding: "0 12px", fontSize: 12 }}
-                            disabled={connecting}
-                            onClick={() =>
-                              onConnectAddr(bm.host_name, bm.addr, false, bm.security_pin)
-                            }
-                          >
-                            {t("proHome.assistConnectBtn")}
-                          </button>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              style={{ height: 28, padding: "0 12px", fontSize: 12 }}
+                              disabled={connecting}
+                              onClick={() =>
+                                onConnectAddr(bm.host_name, bm.addr, false, bm.security_pin)
+                              }
+                            >
+                              {t("proHome.assistConnectBtn")}
+                            </button>
+                            {onRemoveBookmark && (
+                              <button
+                                type="button"
+                                className="kr-btn danger"
+                                style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                                onClick={() => onRemoveBookmark(bm.host_id, bm.addr, bm.host_name)}
+                              >
+                                {t("hosts.deleteAction")}
+                              </button>
+                            )}
+                          </div>
                         </div>
                       ))}
                     </div>
@@ -1951,6 +1974,59 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           )}
         </main>
       </div>
+
+      {pendingConnect && pendingConnect.dest === "window" && (
+        <div
+          style={{
+            position: "fixed",
+            bottom: 20,
+            right: 20,
+            zIndex: 80,
+            width: 320,
+            padding: "14px 16px",
+            borderRadius: 14,
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--border-strong)",
+            boxShadow: "var(--shadow-lg)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+            <div style={{ minWidth: 0 }}>
+              <div
+                style={{
+                  fontSize: 13.5,
+                  fontWeight: 700,
+                  color: "var(--text-strong)",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {pendingConnect.label}
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2 }}>
+                {t("stage.fastConnectingHint")}
+              </div>
+            </div>
+            {onCancelPendingConnect && (
+              <button
+                type="button"
+                className="kr-btn"
+                style={{ height: 28, padding: "0 10px", fontSize: 11.5, flexShrink: 0 }}
+                onClick={onCancelPendingConnect}
+              >
+                {t("stage.cancelConnectBtn")}
+              </button>
+            )}
+          </div>
+          <div className="kr-stage-progress-track" style={{ width: "100%" }}>
+            <div className="kr-stage-progress-fill" />
+          </div>
+        </div>
+      )}
 
       <DeviceGroupManagerModal
         open={groupModalOpen}

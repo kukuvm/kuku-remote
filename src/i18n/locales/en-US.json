@@ -209,7 +209,25 @@
     "vmGuardMultiBtn": "Keep Multi-Instance & Start \"{target}\"",
     "vmGuardViewOnlyBtn": "View Only (Stay Powered Off)",
     "bgKeepaliveHint": "Warm in background · Instant resume",
-    "tapToControl": "Control"
+    "tapToControl": "Control",
+    "manageAction": "Manage",
+    "deleteAction": "Delete",
+    "deleteDeviceBtn": "Delete Device",
+    "confirmDeleteBtn": "Confirm Delete",
+    "confirmDisconnectBtn": "Disconnect",
+    "confirmDeleteDeviceHint": "Remove device \"{name}\"? If it signs in again later, it will automatically reappear.",
+    "confirmDisconnectHint": "Disconnect the active remote session with \"{name}\"?",
+    "deviceRemovedToast": "Removed device: {name}",
+    "offlineTapManageHint": "Device is offline; opened device management",
+    "hostPausedTapHint": "Remote hosting is paused on this device; opened management",
+    "deviceAliasLabel": "Custom Device Alias (Local)",
+    "saveAliasBtn": "Save Alias",
+    "deviceAliasSavedToast": "Device alias saved",
+    "copyDeviceIdBtn": "Copy Device ID",
+    "deviceIdCopiedToast": "Device ID copied",
+    "restoreHiddenBtn": "Restore hidden LAN devices ({count})",
+    "hiddenRestoredToast": "Restored hidden LAN devices",
+    "copyBtn": "Copy"
   },
   "stage": {
     "emptyTitle": "No Devices on Screen Wall",
@@ -354,7 +372,10 @@
     "errVirtualDisplayUnsupported": "Virtual extended displays are not supported on this host environment",
     "errVirtualDisplayPhysicalProtected": "Physical displays cannot be removed",
     "errVirtualDisplayNotFound": "No removable virtual display found",
-    "errVirtualDisplayFailed": "Virtual display operation failed"
+    "errVirtualDisplayFailed": "Virtual display operation failed",
+    "backToDevicesShort": "Back",
+    "fastConnectingHint": "Establishing encrypted remote session, entering stream…",
+    "cancelConnectBtn": "Cancel"
   },
   "drawer": {
     "targetDeviceLabel": "Target Device / VM",
@@ -1109,5 +1130,26 @@
     "btnSubmitOnly": "Submit Anonymously",
     "btnSubmitAndRelaunch": "Submit & Relaunch",
     "btnSubmitting": "Submitting…"
+  },
+  "common": {
+    "cancel": "Cancel"
+  },
+  "me": {
+    "loginTitle": "Sign In / Register KuKu Account",
+    "loginDesc": "Sync all your desktops and phones for 1-tap remote control",
+    "boundDevicesStat": "{total} devices bound · {online} online",
+    "hostingOn": "Hosting On",
+    "hostingOff": "Hosting Off",
+    "notSignedIn": "Not signed in",
+    "appLockEnabled": "App Lock On",
+    "tapToConfigure": "Configure",
+    "privateNetOn": "Private Cloud On",
+    "relayCount": "{count} self-hosted relays",
+    "officialNet": "Official Cloud",
+    "latestUpdates": "Updates",
+    "menuFeedback": "Feedback & Tickets",
+    "feedbackSub": "Report issues & logs",
+    "scanBtn": "Scan QR",
+    "addDeviceBtn": "Add Device"
   }
 }
