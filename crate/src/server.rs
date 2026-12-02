@@ -6324,7 +6324,34 @@ impl VideoQosController {
     }
 
     pub fn poll_deferred_pli(&mut self, now: Instant) {
-        if !self.deferred_pli_pending || self.force_keyframe {
+        if self.force_keyframe {
+            return;
+        }
+        // Proactive host-side unacked stall auto-recovery: if the controller stops ACKing new
+        // H.264 frames for `>= 320ms` while `>= 8` frames are in flight (e.g. dropped PLI or
+        // legacy controller stuck on a missing P-frame gap), emit an FEC-protected IDR cleanly!
+        if !self.deferred_pli_pending
+            && self.h264_active
+            && self.peer_supports_ack
+            && self.in_flight.len() >= 8
+            && self
+                .in_flight
+                .front()
+                .is_some_and(|&(_, oldest_ts, _)| {
+                    now.saturating_duration_since(oldest_ts) >= Duration::from_millis(320)
+                })
+            && self
+                .last_pli_keyframe_at
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_millis(400))
+        {
+            self.fec.on_packet_loss(true);
+            self.in_flight.clear();
+            self.last_pli_keyframe_at = Some(now);
+            self.pending_pli_recovery = true;
+            self.force_keyframe = true;
+            return;
+        }
+        if !self.deferred_pli_pending {
             return;
         }
         let interval_ok = self

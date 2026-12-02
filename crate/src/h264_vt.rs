@@ -1498,7 +1498,11 @@ mod win_mf {
     use windows::core::{GUID, Interface};
     use windows::Win32::Foundation::VARIANT_TRUE;
     use windows::Win32::Media::MediaFoundation::{
-        CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncMPVGOPSize,
+        CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonLowLatency,
+        CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+        CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncCommonRateControlMode,
+        CODECAPI_AVEncCommonRealTime, CODECAPI_AVEncMPVDefaultBPictureCount,
+        CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncNumWorkerThreads,
         CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
         IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
         MFCreateSample, MFMediaType_Video, MFSampleExtension_CleanPoint, MFStartup, MFTEnumEx,
@@ -1508,7 +1512,9 @@ mod win_mf {
         MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_NV12,
         MFVideoInterlace_Progressive, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
         MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_VERSION, eAVEncH264VProfile_Base,
+        MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_SUBTYPE, MF_VERSION,
+        eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
+        eAVEncCommonRateControlMode_PeakConstrainedVBR, eAVEncH264VProfile_Base,
     };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
@@ -1521,24 +1527,6 @@ mod win_mf {
     /// Built-in Windows 10/11 synchronous H.264 encoder MFT (`mfh264enc.dll`).
     const CLSID_CMS_H264_ENCODER_MFT: GUID =
         GUID::from_u128(0x6ca50344_051a_4ded_9779_a43305165e35);
-    /// `CODECAPI_AVEncCommonQualityVsSpeed` (`0` = fastest, `100` = highest quality).
-    const CODECAPI_QUALITY_VS_SPEED: GUID =
-        GUID::from_u128(0x9cbfa324_953a_49c3_b5be_6c2b0f8f25b6);
-    /// `CODECAPI_AVEncNumWorkerThreads` (multi-threaded slice encoding for high-FPS 1440p/4K).
-    const CODECAPI_NUM_WORKER_THREADS: GUID =
-        GUID::from_u128(0xb0c8bf60_16f7_4951_a30b_1a1609493b8d);
-    /// `CODECAPI_AVEncMPVDefaultBPictureCount` (`0` = zero B-frames for 0-frame lookahead latency).
-    const CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
-        GUID::from_u128(0x3d98a31d_2b0a_4338_8d41_39f635609081);
-    /// `CODECAPI_AVEncCommonRateControlMode` (`0` = `eAVEncCommonRateControlMode_CBR`).
-    const CODECAPI_RATE_CONTROL_MODE: GUID =
-        GUID::from_u128(0xee8c3745_f45b_42b3_a8cc_c7a696440955);
-    /// `CODECAPI_AVEncCommonMaxBitRate`.
-    const CODECAPI_MAX_BITRATE: GUID =
-        GUID::from_u128(0x9651eae4_39b9_4ebf_85ef_d7f444ec7465);
-    /// `CODECAPI_AVEncCommonBufferSize` (tight VBV buffer in bits to prevent post-idle burst spikes).
-    const CODECAPI_BUFFER_SIZE: GUID =
-        GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
     /// `eAVEncH264VProfile_Main` (`77`) and `eAVEncH264VProfile_High` (`100`).
     const H264_PROFILE_MAIN: u32 = 77;
     const H264_PROFILE_HIGH: u32 = 100;
@@ -1622,26 +1610,42 @@ mod win_mf {
             unsafe {
                 let v_true = make_variant_bool_true();
                 let _ = api.SetValue(&CODECAPI_AVLowLatencyMode, &v_true);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonLowLatency, &v_true);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonRealTime, &v_true);
                 let v_zero_b = make_variant_u32(0);
-                let _ = api.SetValue(&CODECAPI_AV_ENC_MPV_DEFAULT_B_PICTURE_COUNT, &v_zero_b);
-                let v_speed = make_variant_u32(10);
-                let _ = api.SetValue(&CODECAPI_QUALITY_VS_SPEED, &v_speed);
+                let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v_zero_b);
+                let v_speed = make_variant_u32(0);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v_speed);
                 let v_threads = make_variant_u32(8);
-                let _ = api.SetValue(&CODECAPI_NUM_WORKER_THREADS, &v_threads);
+                let _ = api.SetValue(&CODECAPI_AVEncNumWorkerThreads, &v_threads);
                 let v_gop = make_variant_u32((fps_clamped * 12).clamp(90, 960));
                 let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &v_gop);
-                let v_cbr = make_variant_u32(0); // eAVEncCommonRateControlMode_CBR
-                let _ = api.SetValue(&CODECAPI_RATE_CONTROL_MODE, &v_cbr);
+                let v_cbr = make_variant_u32(eAVEncCommonRateControlMode_CBR.0 as u32);
+                if api
+                    .SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_cbr)
+                    .is_err()
+                {
+                    let v_ldvbr =
+                        make_variant_u32(eAVEncCommonRateControlMode_LowDelayVBR.0 as u32);
+                    if api
+                        .SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_ldvbr)
+                        .is_err()
+                    {
+                        let v_pvbr =
+                            make_variant_u32(eAVEncCommonRateControlMode_PeakConstrainedVBR.0 as u32);
+                        let _ = api.SetValue(&CODECAPI_AVEncCommonRateControlMode, &v_pvbr);
+                    }
+                }
                 let v_bps = make_variant_u32(bps_clamped);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
                 let max_bps = ((u64::from(bps_clamped) * 5) / 4).clamp(200_000, 40_000_000) as u32;
                 let v_max = make_variant_u32(max_bps);
-                let _ = api.SetValue(&CODECAPI_MAX_BITRATE, &v_max);
-                // Tight 250ms VBV buffer prevents post-idle VBR credit dumps (500+ KB frame spikes)
+                let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
+                // Tight 200ms VBV buffer prevents post-idle VBR credit dumps (335+ KB frame spikes)
                 // when dragging windows or resuming motion!
-                let vbv_bits = (bps_clamped / 4).clamp(250_000, 5_000_000);
+                let vbv_bits = (bps_clamped / 5).clamp(200_000, 3_200_000);
                 let v_vbv = make_variant_u32(vbv_bits);
-                let _ = api.SetValue(&CODECAPI_BUFFER_SIZE, &v_vbv);
+                let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
             }
         }
 
@@ -1874,6 +1878,18 @@ mod win_mf {
                     Some(s)
                 };
 
+                static LOGGED_WIN_ENC: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGGED_WIN_ENC.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Info,
+                        "video.encoder",
+                        &format!(
+                            "windows MFT ready hw_async={is_async_mft} {even_w}x{even_h}@{fps_clamped}fps bps={bps_clamped}"
+                        ),
+                    );
+                }
+
                 Ok(Self {
                     transform,
                     codec_api,
@@ -1977,10 +1993,10 @@ mod win_mf {
                     let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
                     let max_bps = ((u64::from(clamped) * 5) / 4).clamp(200_000, 40_000_000) as u32;
                     let v_max = make_variant_u32(max_bps);
-                    let _ = api.SetValue(&CODECAPI_MAX_BITRATE, &v_max);
-                    let vbv_bits = (clamped / 4).clamp(250_000, 5_000_000);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
+                    let vbv_bits = (clamped / 5).clamp(200_000, 3_200_000);
                     let v_vbv = make_variant_u32(vbv_bits);
-                    let _ = api.SetValue(&CODECAPI_BUFFER_SIZE, &v_vbv);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
                 }
             }
         }
@@ -2155,7 +2171,7 @@ mod win_mf {
                             if elapsed >= std::time::Duration::from_millis(8) {
                                 break;
                             }
-                            if elapsed < std::time::Duration::from_micros(800) {
+                            if elapsed < std::time::Duration::from_micros(1600) {
                                 std::thread::yield_now();
                             } else {
                                 std::thread::sleep(std::time::Duration::from_millis(1));

@@ -2746,8 +2746,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     // Store crisp native resolution in `latest_frame`; stream downscaling is
                     // unified in the shared encoder so multi-controller QoS never ping-pongs dimensions!
                     let frame = (w, h, seq, 0u16, Arc::new(rgba));
-                    if let Ok(mut g) = self.latest_frame.write() {
-                        *g = frame.clone();
+                    let prev_arc = if let Ok(mut g) = self.latest_frame.write() {
+                        let old = std::mem::replace(&mut *g, frame.clone());
+                        Some(old.4)
+                    } else {
+                        None
+                    };
+                    if let Some(old_arc) = prev_arc {
+                        desktop_host::recycle_rgba_arc(old_arc);
                     }
                     self.last_frame_seq.store(seq, Ordering::SeqCst);
                     return Some(frame);
@@ -2965,7 +2971,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn set_h264_max_height(&self, _target_id: &str, max_height_px: u32) {
         self.target_max_height.store(max_height_px, Ordering::Relaxed);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if self.is_desktop_host() {
             desktop_host::set_max_height(max_height_px);
         }

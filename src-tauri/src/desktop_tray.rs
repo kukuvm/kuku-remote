@@ -21,6 +21,13 @@ static WAS_GUARD_VISIBLE: AtomicBool = AtomicBool::new(false);
 static GUARD_SPAWNING: AtomicBool = AtomicBool::new(false);
 #[cfg(not(mobile))]
 static LAST_GUARD_WORK_HASH: AtomicU64 = AtomicU64::new(0);
+#[cfg(not(mobile))]
+static LAST_TRAY_MENU_HASH: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(not(mobile))]
+fn invalidate_tray_menu_cache() {
+    LAST_TRAY_MENU_HASH.store(0, Ordering::SeqCst);
+}
 
 pub const MAIN_TRAY_ID: &str = "kuku-main-tray";
 pub const HOST_GUARD_WINDOW_LABEL: &str = "host-guard-banner";
@@ -215,6 +222,7 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                 "tray_autostart" => {
                     let next = !crate::autostart::is_autostart_enabled();
                     let _ = crate::autostart::set_autostart_enabled(next);
+                    invalidate_tray_menu_cache();
                     refresh_desktop_tray_and_guard(app_handle);
                     let _ = app_handle.emit("agent-host-guard-updated", ());
                 }
@@ -226,6 +234,7 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                             _st.agent_backend.set_host_preferences(None, Some(next), None);
                         }
                     }
+                    invalidate_tray_menu_cache();
                     refresh_desktop_tray_and_guard(app_handle);
                     let _ = app_handle.emit("agent-host-guard-updated", ());
                 }
@@ -262,30 +271,50 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
     {
         let app_clone = app.clone();
         let _ = app.run_on_main_thread(move || {
-            if let Some(tray) = app_clone.tray_by_id(MAIN_TRAY_ID)
-                && let Ok((menu, tooltip)) = build_tray_menu(&app_clone) {
-                    let _ = tray.set_menu(Some(menu));
-                    let _ = tray.set_tooltip(Some(tooltip));
-                }
-
-            let (listening, active_count) = app_clone
+            let (listening, active_count, first_peer, close_to_tray) = app_clone
                 .try_state::<crate::RemoteAppState>()
                 .map(|st| {
                     #[cfg(feature = "role-agent")]
                     {
+                        let view = st.agent_backend.status_view();
+                        let first = view
+                            .active_controllers
+                            .first()
+                            .map(|c| format!("{} ({})", c.client_name, c.client_platform))
+                            .unwrap_or_default();
                         (
                             !st.agent_backend.is_shield_paused()
                                 && st.agent_backend.krp_port() > 0,
-                            st.agent_backend.active_controller_count(),
+                            view.active_controllers.len(),
+                            first,
+                            view.close_to_tray,
                         )
                     }
                     #[cfg(not(feature = "role-agent"))]
                     {
                         let _ = st;
-                        (false, 0usize)
+                        (false, 0usize, String::new(), true)
                     }
                 })
-                .unwrap_or((false, 0));
+                .unwrap_or((false, 0, String::new(), true));
+
+            let tray_hash = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                listening.hash(&mut h);
+                active_count.hash(&mut h);
+                first_peer.hash(&mut h);
+                close_to_tray.hash(&mut h);
+                h.finish().max(1)
+            };
+            let prev_tray_hash = LAST_TRAY_MENU_HASH.swap(tray_hash, Ordering::SeqCst);
+            if prev_tray_hash != tray_hash
+                && let Some(tray) = app_clone.tray_by_id(MAIN_TRAY_ID)
+                && let Ok((menu, tooltip)) = build_tray_menu(&app_clone)
+            {
+                let _ = tray.set_menu(Some(menu));
+                let _ = tray.set_tooltip(Some(tooltip));
+            }
 
             crate::desktop_host::sync_host_power_keepawake(listening, active_count);
             let _ = app_clone.emit("agent-host-guard-updated", ());
@@ -297,11 +326,14 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                     LAST_GUARD_WORK_HASH.swap(cur_work_hash, Ordering::SeqCst) != cur_work_hash;
 
                 if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
+                    // Only reposition/show when a session just started or display bounds changed;
+                    // calling `win.show()` / `set_always_on_top` on routine mouse-click activity
+                    // updates steals Win32 activation (`WM_CAPTURECHANGED`) and aborts window drags!
                     if session_just_started || display_changed {
                         anchor_guard_window_top_right(&app_clone, &win, 440.0);
+                        let _ = win.set_always_on_top(true);
+                        let _ = win.show();
                     }
-                    let _ = win.set_always_on_top(true);
-                    let _ = win.show();
                 } else if !GUARD_SPAWNING.swap(true, Ordering::SeqCst) {
                     // CRITICAL: Never call `WebviewWindowBuilder::build()` synchronously on the
                     // Windows STA main thread — Tauri's `create_webview` sends to the main event
@@ -331,6 +363,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         .resizable(false)
                         .skip_taskbar(true)
                         .focused(false)
+                        .focusable(false)
                         .visible_on_all_workspaces(true)
                         .build();
                         GUARD_SPAWNING.store(false, Ordering::SeqCst);

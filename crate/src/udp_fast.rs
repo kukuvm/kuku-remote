@@ -1345,15 +1345,25 @@ impl HostUdpSessionHandle {
             _ => return false,
         };
         let is_lan_peer = crate::ws::is_private_lan_ip(&addr.ip());
-        // Proactively attach lightweight 12.5% (`group_size = 8`) parity on multi-chunk WAN/Relay
-        // frames (`>= 4` chunks) and large LAN keyframes (`>= 32` chunks) so single Wi-Fi/5G drops
-        // recover in 0 RTT without stalling!
-        let effective_fec = if fec_group_size == 0
-            && crate::net_profile::active_network_profile().fec_enabled
-            && ((!is_lan_peer && encoded.len() >= MAX_UDP_VIDEO_CHUNK * 4)
-                || (is_lan_peer && encoded.len() >= MAX_UDP_VIDEO_CHUNK * 32))
-        {
-            8
+        // Proactively attach Parity FEC on BOTH LAN and WAN multi-chunk frames (`>= 4` chunks ->
+        // 12.5% parity; `>= 28` chunks large P/IDR frames -> 25% parity `group_size = 4`) so Wi-Fi
+        // and VPN `utun` burst drops reconstruct in 0 RTT without stalling the H.264 stream!
+        let effective_fec = if crate::net_profile::active_network_profile().fec_enabled {
+            if encoded.len() >= MAX_UDP_VIDEO_CHUNK * 28 {
+                if (2..=4).contains(&fec_group_size) {
+                    fec_group_size
+                } else {
+                    4
+                }
+            } else if encoded.len() >= MAX_UDP_VIDEO_CHUNK * 4 {
+                if fec_group_size >= 2 {
+                    fec_group_size
+                } else {
+                    8
+                }
+            } else {
+                fec_group_size
+            }
         } else {
             fec_group_size
         };
@@ -1390,7 +1400,7 @@ impl HostUdpSessionHandle {
             return false;
         };
         let total_dgrams = dgrams.len();
-        if is_lan_peer || total_dgrams <= 28 {
+        if total_dgrams <= 20 {
             for (idx, dgram) in dgrams.into_iter().enumerate() {
                 if idx > 0 && idx % 16 == 0 {
                     tokio::task::yield_now().await;
@@ -1400,16 +1410,20 @@ impl HostUdpSessionHandle {
                 }
             }
         } else {
-            // Smooth WAN/Relay Sub-Frame Micro-Pacing only for giant IDR bursts (`> 28` chunks / ~31 KB):
-            // avoid Windows 2–3ms `tokio::time::sleep` stalls on normal motion P-frames while capping
-            // giant IDR burst pacing strictly at `<= 3ms` total.
+            // Smooth Sub-Frame Micro-Pacing for ANY large burst (`> 20` chunks / ~22 KB), INCLUDING
+            // on LAN, so 80–300 packet window-drag / IDR bursts never overflow Wi-Fi or macOS VPN
+            // `utun` socket buffers! Capped strictly at `<= 5ms` total wall-clock.
             let cur_bps = self.slot.target_bps.load(Ordering::Relaxed);
-            let pace_bps = (u64::from(cur_bps) * 2).clamp(20_000_000, 120_000_000);
+            let pace_bps = if is_lan_peer {
+                96_000_000u64
+            } else {
+                (u64::from(cur_bps) * 2).clamp(20_000_000, 96_000_000)
+            };
             let burst_bits: u64 = 16 * 1160 * 8;
-            let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(350, 1000);
+            let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(250, 900);
             let pace_started = Instant::now();
             for (idx, dgram) in dgrams.into_iter().enumerate() {
-                if idx > 0 && idx % 16 == 0 && pace_started.elapsed() < Duration::from_millis(3) {
+                if idx > 0 && idx % 16 == 0 && pace_started.elapsed() < Duration::from_millis(5) {
                     tokio::time::sleep(Duration::from_micros(pace_us)).await;
                 }
                 if self.mux.send_datagram(&dgram, addr).await.is_err() {

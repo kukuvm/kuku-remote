@@ -365,8 +365,8 @@ async fn handle_ws_client(
             for _ in 0..MAX_DOWNSTREAM_BURST_FRAMES {
                 let (pkt, next_seq, needs_kf) = client.frames.encode_next_h264_packet(last_seq);
                 if needs_kf {
-                    if last_kf_req.elapsed() >= Duration::from_millis(500) {
-                        let _ = client.request_keyframe();
+                    if last_kf_req.elapsed() >= Duration::from_millis(150) {
+                        let _ = client.request_keyframe_with_loss_hint();
                         last_kf_req = std::time::Instant::now();
                     }
                     break;
