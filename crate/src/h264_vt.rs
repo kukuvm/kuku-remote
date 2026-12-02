@@ -859,6 +859,10 @@ mod macos_vt {
     }
 
     impl VideoToolboxH264Encoder {
+        pub const fn supports_hevc() -> bool {
+            true
+        }
+
         pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self, String> {
             Self::new_with_codec(width, height, fps, bitrate_bps, false)
         }
@@ -1439,6 +1443,7 @@ mod win_mf {
         need_input_credits: u32,
         async_empty_streak: u32,
         has_emitted_any_frame: bool,
+        forced_kf_latched: bool,
         width: u32,
         height: u32,
         fps: u32,
@@ -1726,6 +1731,7 @@ mod win_mf {
                     need_input_credits: 0,
                     async_empty_streak: 0,
                     has_emitted_any_frame: false,
+                    forced_kf_latched: false,
                     width: even_w,
                     height: even_h,
                     fps: fps_clamped,
@@ -1792,6 +1798,10 @@ mod win_mf {
 
         pub fn bitrate_bps(&self) -> u32 {
             self.bitrate_bps
+        }
+
+        pub const fn supports_hevc() -> bool {
+            false
         }
 
         pub fn is_hevc(&self) -> bool {
@@ -1872,11 +1882,16 @@ mod win_mf {
 
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-                if (force_keyframe || self.frame_index == 0)
-                    && let Some(ref api) = self.codec_api
-                {
-                    let v_kf = make_variant_u32(1);
-                    let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_kf);
+                if let Some(ref api) = self.codec_api {
+                    if force_keyframe && self.frame_index > 0 {
+                        let v_kf = make_variant_u32(1);
+                        let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_kf);
+                        self.forced_kf_latched = true;
+                    } else if !force_keyframe && self.forced_kf_latched {
+                        let v_kf = make_variant_u32(0);
+                        let _ = api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v_kf);
+                        self.forced_kf_latched = false;
+                    }
                 }
 
                 // Zero-intermediate-buffer BT.709 NV12 conversion + downscale directly into `IMFMediaBuffer`!
@@ -2175,6 +2190,10 @@ mod stub_vt {
             _prefer_hevc: bool,
         ) -> Result<Self, String> {
             Err("Hardware H.264/HEVC encoder is only available on macOS/Windows hosts".into())
+        }
+
+        pub const fn supports_hevc() -> bool {
+            false
         }
 
         pub fn is_hevc(&self) -> bool {
