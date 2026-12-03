@@ -936,107 +936,128 @@ pub async fn client_ws_connect_with_caps(
     Vec<u8>,
     Option<kuku_proto::RelayTransportCapabilities>,
 )> {
-    let trimmed_target = addr_or_ws_url.trim();
-    let use_udp = trimmed_target.starts_with("udp://");
-    let use_tls = trimmed_target.starts_with("wss://");
-    let (tcp_addr, host_hdr, path) = parse_ws_endpoint(addr_or_ws_url, default_path)?;
+    // Heap-box WebSocket + rustls handshake state machine so callers (including Android's 1 MiB
+    // JVM WebView IPC thread) hold a tiny pointer rather than an unboxed TLS state machine.
+    Box::pin(async move {
+        let trimmed_target = addr_or_ws_url.trim();
+        let use_udp = trimmed_target.starts_with("udp://");
+        let use_tls = trimmed_target.starts_with("wss://");
+        let (tcp_addr, host_hdr, path) = parse_ws_endpoint(addr_or_ws_url, default_path)?;
 
-    let stream = if use_udp {
-        let peer_sock = tcp_addr.parse::<SocketAddr>().map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid UDP endpoint {tcp_addr}: {e}"))
-        })?;
-        let udp_s =
-            crate::udp_stream::connect_udp_reliable_stream(peer_sock, Duration::from_millis(1200))
-                .await?;
-        WsStream::Udp(udp_s)
-    } else if use_tls {
-        let tcp = fast_tcp_connect(&tcp_addr, Duration::from_secs(6)).await?;
-        let tls_cfg = rustls_client_config()?;
-        let connector = tokio_rustls::TlsConnector::from(tls_cfg);
-        let sni_host = strip_port_for_sni(&host_hdr).to_owned();
-        let server_name = ServerName::try_from(sni_host).map_err(|e| {
-            io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host: {e}"))
-        })?;
-        let tls_stream = tokio::time::timeout(
-            Duration::from_secs(6),
-            connector.connect(server_name, tcp),
-        )
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WSS TLS handshake timed out"))?
-        .map_err(|e| io::Error::new(io::ErrorKind::ConnectionAborted, format!("TLS handshake failed: {e}")))?;
-        WsStream::Tls(Box::new(tls_stream))
-    } else {
-        let tcp = fast_tcp_connect(&tcp_addr, Duration::from_secs(6)).await?;
-        WsStream::Plain(tcp)
-    };
+        let stream = if use_udp {
+            let peer_sock = tcp_addr.parse::<SocketAddr>().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid UDP endpoint {tcp_addr}: {e}"),
+                )
+            })?;
+            let udp_s = crate::udp_stream::connect_udp_reliable_stream(
+                peer_sock,
+                Duration::from_millis(1200),
+            )
+            .await?;
+            WsStream::Udp(udp_s)
+        } else if use_tls {
+            let tcp = fast_tcp_connect(&tcp_addr, Duration::from_secs(6)).await?;
+            let tls_cfg = rustls_client_config()?;
+            let connector = tokio_rustls::TlsConnector::from(tls_cfg);
+            let sni_host = strip_port_for_sni(&host_hdr).to_owned();
+            let server_name = ServerName::try_from(sni_host).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid TLS host: {e}"))
+            })?;
+            let tls_stream = tokio::time::timeout(
+                Duration::from_secs(6),
+                Box::pin(connector.connect(server_name, tcp)),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WSS TLS handshake timed out"))?
+            .map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    format!("TLS handshake failed: {e}"),
+                )
+            })?;
+            WsStream::Tls(Box::new(tls_stream))
+        } else {
+            let tcp = fast_tcp_connect(&tcp_addr, Duration::from_secs(6)).await?;
+            WsStream::Plain(tcp)
+        };
 
-    let nonce_bytes = uuid::Uuid::new_v4().into_bytes();
-    let key = base64_encode(&nonce_bytes);
-    let expected_accept = compute_ws_accept_key(&key);
+        let nonce_bytes = uuid::Uuid::new_v4().into_bytes();
+        let key = base64_encode(&nonce_bytes);
+        let expected_accept = compute_ws_accept_key(&key);
 
-    let ua_ver = kuku_proto::app_display_version();
-    let req = format!(
-        "GET {path} HTTP/1.1\r\n\
-         Host: {host_hdr}\r\n\
-         User-Agent: KuKuRemote/{ua_ver}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: {key}\r\n\r\n"
-    );
+        let ua_ver = kuku_proto::app_display_version();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {host_hdr}\r\n\
+             User-Agent: KuKuRemote/{ua_ver}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: {key}\r\n\r\n"
+        );
 
-    let mut reader = BufReader::new(stream);
-    reader.get_mut().write_all(req.as_bytes()).await?;
-    reader.get_mut().flush().await?;
+        let mut reader = BufReader::new(stream);
+        reader.get_mut().write_all(req.as_bytes()).await?;
+        reader.get_mut().flush().await?;
 
-    let mut status_line = String::new();
-    let status_n = tokio::time::timeout(
-        Duration::from_secs(10),
-        read_bounded_line(&mut reader, &mut status_line),
-    )
-    .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket upgrade response timeout"))??;
-    if status_n == 0 || !status_line.contains("101") {
-        return Err(io::Error::new(
-            io::ErrorKind::ConnectionRefused,
-            format!("WebSocket upgrade rejected: {}", status_line.trim()),
-        ));
-    }
-
-    let mut got_accept = None;
-    let mut relay_caps: Option<kuku_proto::RelayTransportCapabilities> = None;
-    for _ in 0..MAX_HTTP_HEADER_LINES {
-        let mut line = String::new();
-        let n = tokio::time::timeout(
+        let mut status_line = String::new();
+        let status_n = tokio::time::timeout(
             Duration::from_secs(10),
-            read_bounded_line(&mut reader, &mut line),
+            read_bounded_line(&mut reader, &mut status_line),
         )
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket header timeout"))??;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "WebSocket upgrade response timeout",
+            )
+        })??;
+        if status_n == 0 || !status_line.contains("101") {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("WebSocket upgrade rejected: {}", status_line.trim()),
+            ));
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let k_trim = k.trim();
-            if k_trim.eq_ignore_ascii_case("sec-websocket-accept") {
-                got_accept = Some(v.trim().to_owned());
-            } else if k_trim.eq_ignore_ascii_case("x-kuku-relay-caps") {
-                relay_caps =
-                    serde_json::from_str::<kuku_proto::RelayTransportCapabilities>(v.trim()).ok();
+
+        let mut got_accept = None;
+        let mut relay_caps: Option<kuku_proto::RelayTransportCapabilities> = None;
+        for _ in 0..MAX_HTTP_HEADER_LINES {
+            let mut line = String::new();
+            let n = tokio::time::timeout(
+                Duration::from_secs(10),
+                read_bounded_line(&mut reader, &mut line),
+            )
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket header timeout"))??;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let k_trim = k.trim();
+                if k_trim.eq_ignore_ascii_case("sec-websocket-accept") {
+                    got_accept = Some(v.trim().to_owned());
+                } else if k_trim.eq_ignore_ascii_case("x-kuku-relay-caps") {
+                    relay_caps =
+                        serde_json::from_str::<kuku_proto::RelayTransportCapabilities>(v.trim())
+                            .ok();
+                }
             }
         }
-    }
 
-    if got_accept.as_deref() != Some(expected_accept.as_str()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Sec-WebSocket-Accept mismatch",
-        ));
-    }
+        if got_accept.as_deref() != Some(expected_accept.as_str()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Sec-WebSocket-Accept mismatch",
+            ));
+        }
 
-    let leftover = reader.buffer().to_vec();
-    let raw = reader.into_inner();
-    Ok((raw, leftover, relay_caps))
+        let leftover = reader.buffer().to_vec();
+        let raw = reader.into_inner();
+        Ok((raw, leftover, relay_caps))
+    })
+    .await
 }
 
 /// Writes an unmasked server-to-client WebSocket frame or CSPRNG-masked client-to-server frame.

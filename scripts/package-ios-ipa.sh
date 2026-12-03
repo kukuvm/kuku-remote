@@ -11,7 +11,7 @@ STATIC_LIB="$TARGET_ROOT/aarch64-apple-ios/release/libkuku_remote_app_lib.a"
 APPLE_GEN="$ROOT_DIR/kuku-remote/src-tauri/gen/apple"
 
 if [ ! -f "$STATIC_LIB" ]; then
-  echo "ERROR: Missing $STATIC_LIB — run: cargo build --release --target aarch64-apple-ios --lib -p kuku-remote-app" >&2
+  echo "ERROR: Missing $STATIC_LIB — run: cargo build --release --target aarch64-apple-ios --lib -p kuku-remote-app --features tauri/custom-protocol" >&2
   exit 1
 fi
 
@@ -68,6 +68,13 @@ xcrun --sdk iphoneos clang++ \
   -lz \
   -lc++ \
   -o "$APP_DIR/KuKu Remote"
+
+# Hard gate: never ship an iOS binary linked without `tauri/custom-protocol` (which proxies to localhost:1422 devUrl)
+if strings "$APP_DIR/KuKu Remote" | grep -Fq "tauri ios dev --host"; then
+  echo "ERROR: iOS binary contains dev-server proxy ('tauri ios dev --host')!" >&2
+  echo "       Recompile kuku-remote-app with '--features tauri/custom-protocol' so frontendDist is embedded." >&2
+  exit 1
+fi
 
 echo "==> Compiling LaunchScreen.storyboardc & Assets.car..."
 APP_VER="$(cat "$ROOT_DIR/VERSION" 2>/dev/null | tr -d '[:space:]' || echo "0.1.0.0001")"
