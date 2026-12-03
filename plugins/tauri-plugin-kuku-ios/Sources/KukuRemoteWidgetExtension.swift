@@ -1,5 +1,8 @@
 import AppIntents
 import SwiftUI
+#if canImport(UIKit)
+import UIKit
+#endif
 import WidgetKit
 
 // MARK: - AppGroup Data Shared with KukuIosPlugin (`group.com.kukuvm.remote`)
@@ -122,6 +125,25 @@ public struct KukuRemoteWidgetView: View {
                         if let url = URL(string: item.launchUrl) {
                             Link(destination: url) {
                                 VStack(spacing: 3) {
+                                    #if canImport(UIKit)
+                                    if let b64 = item.iconBase64,
+                                       let data = Data(base64Encoded: b64),
+                                       let uiImage = UIImage(data: data) {
+                                        Image(uiImage: uiImage)
+                                            .resizable()
+                                            .scaledToFill()
+                                            .frame(width: 36, height: 36)
+                                            .clipShape(RoundedRectangle(cornerRadius: 9))
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 9)
+                                            .fill(Color.secondary.opacity(0.18))
+                                            .frame(width: 36, height: 36)
+                                            .overlay(
+                                                Text(String(item.appName.prefix(1)))
+                                                    .font(.headline.bold())
+                                            )
+                                    }
+                                    #else
                                     RoundedRectangle(cornerRadius: 9)
                                         .fill(Color.secondary.opacity(0.18))
                                         .frame(width: 36, height: 36)
@@ -129,6 +151,7 @@ public struct KukuRemoteWidgetView: View {
                                             Text(String(item.appName.prefix(1)))
                                                 .font(.headline.bold())
                                         )
+                                    #endif
                                     Text(item.appName)
                                         .font(.system(size: 10, weight: .medium))
                                         .lineLimit(1)

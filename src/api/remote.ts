@@ -855,8 +855,20 @@ export const remoteApi = {
     return invoke<import("../types/remote").RemoteMcpGatewayStatus>("get_mcp_gateway_status");
   },
 
+  setMcpGatewayEnabled(
+    enabled: boolean
+  ): Promise<import("../types/remote").RemoteMcpGatewayStatus> {
+    return invoke<import("../types/remote").RemoteMcpGatewayStatus>("set_mcp_gateway_enabled", {
+      enabled,
+    });
+  },
+
   getMcpControlStates(): Promise<import("../types/remote").RemoteMcpControlState[]> {
     return invoke<import("../types/remote").RemoteMcpControlState[]>("get_mcp_control_states");
+  },
+
+  getMcpAuditRecent(limit = 50): Promise<Record<string, unknown>[]> {
+    return invoke<Record<string, unknown>[]>("get_mcp_audit_recent", { limit });
   },
 
   setMcpAllowOperate(

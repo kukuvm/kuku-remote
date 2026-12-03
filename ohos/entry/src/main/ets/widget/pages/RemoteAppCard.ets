@@ -3,6 +3,7 @@
 struct RemoteAppCard {
   @LocalStorageProp('title') title: string = 'KuKu远程';
   @LocalStorageProp('subtitle') subtitle: string = '远端高刷虚拟机 · 桌面 · AI 终端';
+  @LocalStorageProp('launchUrl') launchUrl: string = 'kukuremote://launch?source=form_card';
 
   build() {
     Column() {
@@ -29,6 +30,7 @@ struct RemoteAppCard {
         abilityName: 'EntryAbility',
         params: {
           source: 'form_card',
+          launchUrl: this.launchUrl,
         },
       });
     })

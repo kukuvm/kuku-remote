@@ -942,6 +942,18 @@ impl McpAdapterEngine {
     ) -> Result<(Value, IdemDeliveryState), McpStructuredError> {
         let validate_ms = t0.elapsed().as_millis() as u64;
 
+        if is_sensitive_or_mutating_mcp_tool(name) {
+            let (client, _) = self.resolve_client_and_target(args)?;
+            if !client.is_e2ee() {
+                return Err(McpStructuredError::new(
+                    "E2EE_REQUIRED",
+                    format!("tool '{name}' requires an end-to-end encrypted KRP session"),
+                    false,
+                    false,
+                ));
+            }
+        }
+
         match name {
             // ==================== 1. Connection & Session Governance (6) ====================
             "kuku_list_devices" => {
@@ -2326,6 +2338,611 @@ impl McpAdapterEngine {
                     IdemDeliveryState::Acked,
                 ))
             }
+            "kuku_capture_displays" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_not_paused(&client.host_id)?;
+                if target.capabilities.node_kind == RemoteNodeKind::LinuxServer
+                    || target.resolution.0 == 0
+                {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "headless server has no graphical displays; use kuku_exec_command or kuku_term_*",
+                        false,
+                        false,
+                    ));
+                }
+                check_target_mcp_scope(&target, "screen_capture")?;
+                let max_edge = args
+                    .get("max_edge")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1280)
+                    .clamp(320, 2560) as u32;
+                let modes = client.list_display_modes(&target.id).await.ok();
+                let (meta, b64) = self
+                    .capture_and_issue_snapshot(&client, &target, max_edge, None)
+                    .await?;
+                let displays: Vec<Value> = client
+                    .cached_targets()
+                    .into_iter()
+                    .map(|t| {
+                        json!({
+                            "target_id": t.id,
+                            "name": t.name,
+                            "resolution": t.resolution,
+                            "refresh_rate": t.refresh_rate,
+                            "node_kind": t.capabilities.node_kind,
+                        })
+                    })
+                    .collect();
+                Ok((
+                    json!({
+                        "ok": true,
+                        "snapshot_token": meta.token,
+                        "epoch": meta.epoch,
+                        "width": meta.snapshot_w,
+                        "height": meta.snapshot_h,
+                        "monitor_width": meta.monitor_w,
+                        "monitor_height": meta.monitor_h,
+                        "displays": displays,
+                        "display_modes": modes,
+                        "png_base64": b64,
+                    }),
+                    IdemDeliveryState::Acked,
+                ))
+            }
+            "kuku_wait_ui" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_not_paused(&client.host_id)?;
+                if target.capabilities.node_kind == RemoteNodeKind::LinuxServer
+                    || target.resolution.0 == 0
+                {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "headless server has no GUI semantic tree",
+                        false,
+                        false,
+                    ));
+                }
+                check_target_mcp_scope(&target, "screen_capture")?;
+                let supports_a11y = target
+                    .capabilities
+                    .mcp
+                    .as_ref()
+                    .map(|m| m.supports_a11y_tree)
+                    .unwrap_or(false);
+                if !supports_a11y {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "target does not expose semantic accessibility tree (supports_a11y_tree=false)",
+                        false,
+                        false,
+                    ));
+                }
+                let sel_text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let sel_res = args
+                    .get("resource_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let sel_desc = args
+                    .get("content_desc")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                if sel_text.is_none() && sel_res.is_none() && sel_desc.is_none() {
+                    return Err(McpStructuredError::new(
+                        "INVALID_ARGUMENT",
+                        "kuku_wait_ui requires at least one selector: 'text', 'resource_id', or 'content_desc'",
+                        false,
+                        false,
+                    ));
+                }
+                let wait_absent = args
+                    .get("state")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("absent"));
+                let timeout_ms = args
+                    .get("timeout_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(5_000)
+                    .clamp(200, 30_000);
+                let poll_ms = args
+                    .get("poll_interval_ms")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(250)
+                    .clamp(100, 2_000);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+                loop {
+                    let _ = self.require_not_paused(&client.host_id)?;
+                    let (root_window, mon_w, mon_h, raw_nodes, _truncated) = client
+                        .inspect_ui_tree(&target.id, 8, 192, false, true)
+                        .await
+                        .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                    let safe_mon_w = mon_w.max(target.resolution.0).max(1);
+                    let safe_mon_h = mon_h.max(target.resolution.1).max(1);
+                    let matched = raw_nodes.iter().find(|n| {
+                        let t_ok = sel_text.as_ref().is_none_or(|q| {
+                            n.title.to_ascii_lowercase().contains(q)
+                                || n.value.to_ascii_lowercase().contains(q)
+                        });
+                        let r_ok = sel_res
+                            .as_ref()
+                            .is_none_or(|q| n.id.to_ascii_lowercase().contains(q));
+                        let d_ok = sel_desc.as_ref().is_none_or(|q| {
+                            n.title.to_ascii_lowercase().contains(q)
+                                || n.role.to_ascii_lowercase().contains(q)
+                                || n.value.to_ascii_lowercase().contains(q)
+                        });
+                        t_ok && r_ok && d_ok
+                    });
+                    if wait_absent && matched.is_none() {
+                        return Ok((
+                            json!({
+                                "ok": true,
+                                "state": "absent",
+                                "root_window": root_window,
+                                "elapsed_ms": t0.elapsed().as_millis() as u64,
+                            }),
+                            IdemDeliveryState::Acked,
+                        ));
+                    }
+                    if !wait_absent
+                        && let Some(n) = matched
+                    {
+                        let triad = self.triad_for(&client.host_id);
+                        let seq = self.next_snap_seq.fetch_add(1, Ordering::Relaxed);
+                        let token = format!(
+                            "snap_{}_{}",
+                            seq,
+                            &uuid::Uuid::new_v4().simple().to_string()[..12]
+                        );
+                        self.snapshots.insert(SnapshotMeta {
+                            token: token.clone(),
+                            host_id: client.host_id.clone(),
+                            target_id: target.id.clone(),
+                            epoch: triad.epoch,
+                            snapshot_w: safe_mon_w,
+                            snapshot_h: safe_mon_h,
+                            crop_x: 0,
+                            crop_y: 0,
+                            crop_w: safe_mon_w,
+                            crop_h: safe_mon_h,
+                            monitor_w: safe_mon_w,
+                            monitor_h: safe_mon_h,
+                            frame_seq: client.frames.latest_seq().unwrap_or(1),
+                            refresh_hz: target.refresh_rate.max(30),
+                            dhash64: None,
+                            captured_at_ms: now_epoch_ms(),
+                        });
+                        let [bx, by, bw, bh] = n.bounds;
+                        let cx = (i64::from(bx) + i64::from(bw.max(0)) / 2)
+                            .clamp(0, safe_mon_w.saturating_sub(1) as i64) as u32;
+                        let cy = (i64::from(by) + i64::from(bh.max(0)) / 2)
+                            .clamp(0, safe_mon_h.saturating_sub(1) as i64) as u32;
+                        return Ok((
+                            json!({
+                                "ok": true,
+                                "state": "present",
+                                "snapshot_token": token,
+                                "epoch": triad.epoch,
+                                "root_window": root_window,
+                                "elapsed_ms": t0.elapsed().as_millis() as u64,
+                                "node": {
+                                    "id": n.id,
+                                    "role": n.role,
+                                    "title": n.title,
+                                    "value": n.value,
+                                    "bounds": n.bounds,
+                                    "center": [cx, cy],
+                                    "clickable": n.clickable,
+                                }
+                            }),
+                            IdemDeliveryState::Acked,
+                        ));
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(McpStructuredError::new(
+                            "TIMEOUT",
+                            format!("kuku_wait_ui timed out after {timeout_ms}ms"),
+                            true,
+                            false,
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(poll_ms)).await;
+                }
+            }
+            "kuku_semantic_act" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let triad = self.require_operate_mode(&client.host_id)?;
+                if target.capabilities.node_kind == RemoteNodeKind::LinuxServer
+                    || target.resolution.0 == 0
+                {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "headless server has no GUI semantic tree",
+                        false,
+                        false,
+                    ));
+                }
+                check_target_mcp_scope(&target, "gui_input")?;
+                let supports_a11y = target
+                    .capabilities
+                    .mcp
+                    .as_ref()
+                    .map(|m| m.supports_a11y_tree)
+                    .unwrap_or(false);
+                if !supports_a11y {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "target does not expose semantic accessibility tree (supports_a11y_tree=false)",
+                        false,
+                        false,
+                    ));
+                }
+                if let Some(snap_tok) = args
+                    .get("snapshot_token")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = self.snapshots.validate(
+                        snap_tok,
+                        &client.host_id,
+                        &target.id,
+                        triad.epoch,
+                        now_epoch_ms(),
+                        None,
+                    )?;
+                }
+                let action = args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tap")
+                    .trim()
+                    .to_ascii_lowercase();
+                let sel_text = args
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let sel_res = args
+                    .get("resource_id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                let sel_desc = args
+                    .get("content_desc")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+                if sel_text.is_none() && sel_res.is_none() && sel_desc.is_none() {
+                    return Err(McpStructuredError::new(
+                        "INVALID_ARGUMENT",
+                        "kuku_semantic_act requires at least one selector: 'text', 'resource_id', or 'content_desc'",
+                        false,
+                        false,
+                    ));
+                }
+                let (_, mon_w, mon_h, raw_nodes, _) = client
+                    .inspect_ui_tree(&target.id, 8, 192, false, true)
+                    .await
+                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                let safe_mon_w = mon_w.max(target.resolution.0).max(1);
+                let safe_mon_h = mon_h.max(target.resolution.1).max(1);
+                let found = raw_nodes
+                    .into_iter()
+                    .find(|n| {
+                        let t_ok = sel_text.as_ref().is_none_or(|q| {
+                            n.title.to_ascii_lowercase().contains(q)
+                                || n.value.to_ascii_lowercase().contains(q)
+                        });
+                        let r_ok = sel_res
+                            .as_ref()
+                            .is_none_or(|q| n.id.to_ascii_lowercase().contains(q));
+                        let d_ok = sel_desc.as_ref().is_none_or(|q| {
+                            n.title.to_ascii_lowercase().contains(q)
+                                || n.role.to_ascii_lowercase().contains(q)
+                                || n.value.to_ascii_lowercase().contains(q)
+                        });
+                        t_ok && r_ok && d_ok
+                    })
+                    .ok_or_else(|| {
+                        McpStructuredError::new(
+                            "UI_NODE_NOT_FOUND",
+                            "no UI node matched the provided selector",
+                            true,
+                            false,
+                        )
+                    })?;
+                let [bx, by, bw, bh] = found.bounds;
+                let cx = (i64::from(bx) + i64::from(bw.max(0)) / 2)
+                    .clamp(0, safe_mon_w.saturating_sub(1) as i64) as u32;
+                let cy = (i64::from(by) + i64::from(bh.max(0)) / 2)
+                    .clamp(0, safe_mon_h.saturating_sub(1) as i64) as u32;
+                let nx = ((cx as f64 / safe_mon_w as f64) * 65535.0).round() as i32;
+                let ny = ((cy as f64 / safe_mon_h as f64) * 65535.0).round() as i32;
+                let is_touch = matches!(
+                    target.capabilities.node_kind,
+                    RemoteNodeKind::AndroidDevice | RemoteNodeKind::KukuVmInstance | RemoteNodeKind::HarmonyOsMobile
+                );
+
+                match action.as_str() {
+                    "tap" | "click" => {
+                        if is_touch {
+                            client
+                                .send_input_now(&KrpInputPacket::Multitouch {
+                                    normalized: true,
+                                    slots: vec![TouchSlotCommand {
+                                        slot: 0,
+                                        tracking_id: 1,
+                                        x: nx.max(0) as u32,
+                                        y: ny.max(0) as u32,
+                                        pressure: 512,
+                                    }],
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                            tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                            client
+                                .send_input_now(&KrpInputPacket::Multitouch {
+                                    normalized: true,
+                                    slots: vec![TouchSlotCommand {
+                                        slot: 0,
+                                        tracking_id: -1,
+                                        x: nx.max(0) as u32,
+                                        y: ny.max(0) as u32,
+                                        pressure: 0,
+                                    }],
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        } else {
+                            client
+                                .send_input_now(&KrpInputPacket::PointerMouse {
+                                    relative: false,
+                                    buttons: 1,
+                                    x_or_dx: nx,
+                                    y_or_dy: ny,
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            client
+                                .send_input_now(&KrpInputPacket::PointerMouse {
+                                    relative: false,
+                                    buttons: 0,
+                                    x_or_dx: nx,
+                                    y_or_dy: ny,
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        }
+                    }
+                    "long_press" => {
+                        let hold_ms = args
+                            .get("duration_ms")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(650)
+                            .clamp(250, 3_000);
+                        if is_touch {
+                            client
+                                .send_input_now(&KrpInputPacket::Multitouch {
+                                    normalized: true,
+                                    slots: vec![TouchSlotCommand {
+                                        slot: 0,
+                                        tracking_id: 1,
+                                        x: nx.max(0) as u32,
+                                        y: ny.max(0) as u32,
+                                        pressure: 512,
+                                    }],
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                            tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+                            client
+                                .send_input_now(&KrpInputPacket::Multitouch {
+                                    normalized: true,
+                                    slots: vec![TouchSlotCommand {
+                                        slot: 0,
+                                        tracking_id: -1,
+                                        x: nx.max(0) as u32,
+                                        y: ny.max(0) as u32,
+                                        pressure: 0,
+                                    }],
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        } else {
+                            client
+                                .send_input_now(&KrpInputPacket::PointerMouse {
+                                    relative: false,
+                                    buttons: 1,
+                                    x_or_dx: nx,
+                                    y_or_dy: ny,
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                            tokio::time::sleep(std::time::Duration::from_millis(hold_ms)).await;
+                            client
+                                .send_input_now(&KrpInputPacket::PointerMouse {
+                                    relative: false,
+                                    buttons: 0,
+                                    x_or_dx: nx,
+                                    y_or_dy: ny,
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        }
+                    }
+                    "type" => {
+                        let input_text = required_str(args, "input_text")?;
+                        if input_text.len() > MAX_MCP_TEXT_INPUT_BYTES {
+                            return Err(McpStructuredError::new(
+                                "MESSAGE_TOO_LARGE",
+                                "input_text exceeds maximum allowed length",
+                                false,
+                                false,
+                            ));
+                        }
+                        if is_touch {
+                            client
+                                .send_input_now(&KrpInputPacket::Multitouch {
+                                    normalized: true,
+                                    slots: vec![TouchSlotCommand {
+                                        slot: 0,
+                                        tracking_id: 1,
+                                        x: nx.max(0) as u32,
+                                        y: ny.max(0) as u32,
+                                        pressure: 512,
+                                    }],
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                            client
+                                .send_input_now(&KrpInputPacket::Multitouch {
+                                    normalized: true,
+                                    slots: vec![TouchSlotCommand {
+                                        slot: 0,
+                                        tracking_id: -1,
+                                        x: nx.max(0) as u32,
+                                        y: ny.max(0) as u32,
+                                        pressure: 0,
+                                    }],
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        } else {
+                            client
+                                .send_input_now(&KrpInputPacket::PointerMouse {
+                                    relative: false,
+                                    buttons: 1,
+                                    x_or_dx: nx,
+                                    y_or_dy: ny,
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            client
+                                .send_input_now(&KrpInputPacket::PointerMouse {
+                                    relative: false,
+                                    buttons: 0,
+                                    x_or_dx: nx,
+                                    y_or_dy: ny,
+                                })
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        client
+                            .send_text_commit(input_text)
+                            .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                    }
+                    other => {
+                        return Err(McpStructuredError::new(
+                            "INVALID_ARGUMENT",
+                            format!("unsupported semantic action '{other}'; expected tap|click|long_press|type"),
+                            false,
+                            false,
+                        ));
+                    }
+                }
+                Ok((
+                    json!({
+                        "ok": true,
+                        "action": action,
+                        "node_id": found.id,
+                        "node_title": found.title,
+                        "center": [cx, cy],
+                    }),
+                    IdemDeliveryState::Delivered,
+                ))
+            }
+            "kuku_release_inputs" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_not_paused(&client.host_id)?;
+                if target.capabilities.node_kind == RemoteNodeKind::LinuxServer {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "headless server has no GUI input device to release",
+                        false,
+                        false,
+                    ));
+                }
+                client.release_held_inputs_now();
+                Ok((
+                    json!({ "ok": true, "released": true, "host_id": client.host_id }),
+                    IdemDeliveryState::Delivered,
+                ))
+            }
+            "kuku_system_act" => {
+                let (client, target) = self.resolve_client_and_target(args)?;
+                let _ = self.require_operate_mode(&client.host_id)?;
+                if target.capabilities.node_kind == RemoteNodeKind::LinuxServer {
+                    return Err(McpStructuredError::new(
+                        "CAPABILITY_UNSUPPORTED",
+                        "headless server does not support GUI system navigation actions",
+                        false,
+                        false,
+                    ));
+                }
+                check_target_mcp_scope(&target, "gui_input")?;
+                let action = required_str(args, "action")?.trim().to_ascii_lowercase();
+                let is_mobile_target = matches!(
+                    target.capabilities.node_kind,
+                    RemoteNodeKind::AndroidDevice | RemoteNodeKind::KukuVmInstance | RemoteNodeKind::HarmonyOsMobile
+                );
+                match action.as_str() {
+                    "home" => {
+                        if is_mobile_target {
+                            client
+                                .send_nav_action(kuku_proto::NavActionCode::Home)
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        } else {
+                            let _ = client
+                                .send_key_combo(&target.id, "show_desktop")
+                                .await
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        }
+                    }
+                    "back" => {
+                        if is_mobile_target {
+                            client
+                                .send_nav_action(kuku_proto::NavActionCode::Back)
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        } else {
+                            let _ = client
+                                .send_key_combo(&target.id, "escape")
+                                .await
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        }
+                    }
+                    "recents" => {
+                        if is_mobile_target {
+                            client
+                                .send_nav_action(kuku_proto::NavActionCode::Recents)
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        } else {
+                            let _ = client
+                                .send_key_combo(&target.id, "task_view")
+                                .await
+                                .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                        }
+                    }
+                    "lock_screen" | "ctrl_alt_del" => {
+                        let _ = client
+                            .send_key_combo(&target.id, &action)
+                            .await
+                            .map_err(|e| McpStructuredError::from_backend_err(&e, true))?;
+                    }
+                    other => {
+                        return Err(McpStructuredError::new(
+                            "INVALID_ARGUMENT",
+                            format!(
+                                "unsupported system action '{other}'; expected home|back|recents|lock_screen|ctrl_alt_del"
+                            ),
+                            false,
+                            false,
+                        ));
+                    }
+                }
+                Ok((
+                    json!({ "ok": true, "action": action, "host_id": client.host_id }),
+                    IdemDeliveryState::Delivered,
+                ))
+            }
             unknown => Err(McpStructuredError::new(
                 "UNKNOWN_TOOL",
                 format!("unknown MCP tool '{unknown}'"),
@@ -3211,7 +3828,30 @@ fn is_mutating_mcp_tool(name: &str) -> bool {
             | "kuku_keyboard_type"
             | "kuku_keyboard_key"
             | "kuku_action_sequence"
+            | "kuku_semantic_act"
+            | "kuku_release_inputs"
+            | "kuku_system_act"
     )
+}
+
+fn is_sensitive_or_mutating_mcp_tool(name: &str) -> bool {
+    is_mutating_mcp_tool(name)
+        || matches!(
+            name,
+            "kuku_screen_capture"
+                | "kuku_capture_displays"
+                | "kuku_ui_tree"
+                | "kuku_wait_ui"
+                | "kuku_clipboard_get"
+                | "kuku_fs_list"
+                | "kuku_fs_read_text"
+                | "kuku_fs_download"
+                | "kuku_term_list"
+                | "kuku_term_open"
+                | "kuku_term_read"
+                | "kuku_term_resize"
+                | "kuku_term_close"
+        )
 }
 
 fn tool_def(
@@ -3707,6 +4347,84 @@ pub fn build_mcp_tool_definitions() -> Vec<Value> {
             }),
             &[],
         ),
+        tool_def(
+            "kuku_capture_displays",
+            "Returns available display geometries/modes on the connected host together with an on-demand PNG snapshot and fresh snapshot_token.",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "max_edge": { "type": "integer", "minimum": 320, "maximum": 2560 }
+            }),
+            &[],
+        ),
+        tool_def(
+            "kuku_wait_ui",
+            "Polls the semantic accessibility UI tree until a node matching text, resource_id, or content_desc appears (state='present') or disappears (state='absent').",
+            true,
+            false,
+            false,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "text": { "type": "string" },
+                "resource_id": { "type": "string" },
+                "content_desc": { "type": "string" },
+                "state": { "type": "string", "enum": ["present", "absent"] },
+                "timeout_ms": { "type": "integer", "minimum": 200, "maximum": 30000 },
+                "poll_interval_ms": { "type": "integer", "minimum": 100, "maximum": 2000 }
+            }),
+            &[],
+        ),
+        tool_def(
+            "kuku_semantic_act",
+            "Resolves a UI node by text, resource_id, or content_desc in the live accessibility tree and dispatches tap, long_press, or type at its center with optional snapshot_token epoch guard.",
+            false,
+            true,
+            true,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "action": { "type": "string", "enum": ["tap", "click", "long_press", "type"] },
+                "text": { "type": "string" },
+                "resource_id": { "type": "string" },
+                "content_desc": { "type": "string" },
+                "input_text": { "type": "string" },
+                "duration_ms": { "type": "integer", "minimum": 250, "maximum": 3000 },
+                "snapshot_token": { "type": "string" },
+                "idem_key": { "type": "string" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "kuku_release_inputs",
+            "Immediately releases all held mouse buttons, modifier keys, and active touch slots on the remote host.",
+            false,
+            false,
+            true,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "idem_key": { "type": "string" }
+            }),
+            &[],
+        ),
+        tool_def(
+            "kuku_system_act",
+            "Dispatches a capability-checked OS system action ('home', 'back', 'recents', 'lock_screen', 'ctrl_alt_del') on the remote target.",
+            false,
+            true,
+            true,
+            json!({
+                "host_id": { "type": "string" },
+                "target_id": { "type": "string" },
+                "action": { "type": "string", "enum": ["home", "back", "recents", "lock_screen", "ctrl_alt_del"] },
+                "idem_key": { "type": "string" }
+            }),
+            &["action"],
+        ),
     ]
 }
 
@@ -3757,7 +4475,7 @@ mod tests {
     #[tokio::test]
     async fn schema_security_gate_enforces_28_annotated_tools_zero_secrets_and_blocks_ui_namespace() {
         let tools = build_mcp_tool_definitions();
-        assert_eq!(tools.len(), 28, "must expose all 28 kuku_* tools");
+        assert_eq!(tools.len(), 33, "must expose all 33 kuku_* tools");
 
         let forbidden_prop_names = ["pin", "security_pin", "password", "secret", "access_token"];
         for t in &tools {
@@ -4242,7 +4960,7 @@ mod tests {
             .handle_jsonrpc_value(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
             .await
             .unwrap();
-        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 28);
+        assert_eq!(listed["result"]["tools"].as_array().unwrap().len(), 33);
 
         // 2. list_devices & capabilities
         let devs = call(3, "kuku_list_devices", json!({})).await;

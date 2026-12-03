@@ -1017,6 +1017,7 @@ struct SubscriberStreamSpec {
 #[derive(Default)]
 struct TargetSharedStreamState {
     subscribers: HashMap<String, SubscriberStreamSpec>,
+    subscriber_seqs: HashMap<String, u32>,
     applied_hw_fps: u32,
     applied_hw_bps: u32,
     applied_hw_max_h: Option<u32>,
@@ -1026,6 +1027,50 @@ struct TargetSharedStreamState {
     force_keyframe: bool,
     sw_h264_failed: bool,
     worker_running: bool,
+}
+
+impl TargetSharedStreamState {
+    /// Evicts frames from `shared_ring` that every active `want_shared_sw_enc` subscriber has
+    /// already consumed (`seq <= min_consumed_seq`), and returns the true unconsumed backlog count.
+    ///
+    /// NOTE: Previously `shared_ring.len()` was used directly as `ring_backlog` while
+    /// `take_shared_frame` cloned without popping, causing `ring_backlog` to reach `12` after
+    /// 12 P-frames (~150ms of window dragging on Windows) and permanently deadlocking at 0 FPS!
+    fn prune_consumed_and_unconsumed_backlog(&mut self) -> usize {
+        let mut min_seq: Option<u32> = None;
+        let mut max_seq: u32 = 0;
+        for (sid, spec) in &self.subscribers {
+            if !spec.want_shared_sw_enc {
+                continue;
+            }
+            let seq = self.subscriber_seqs.get(sid).copied().unwrap_or(0);
+            max_seq = max_seq.max(seq);
+            min_seq = Some(match min_seq {
+                Some(cur) => cur.min(seq),
+                None => seq,
+            });
+        }
+        let mut eff_min = min_seq.unwrap_or(0);
+        // Never allow a stalled secondary subscriber (>24 frames behind) to freeze active viewers;
+        // advance the eviction watermark and request a fresh IDR so the lagging viewer resyncs cleanly.
+        if max_seq > eff_min && max_seq.saturating_sub(eff_min) > 24 {
+            eff_min = max_seq.saturating_sub(8);
+            self.force_keyframe = true;
+        }
+        if eff_min > 0 {
+            while self
+                .shared_ring
+                .front()
+                .is_some_and(|f| f.seq <= eff_min)
+            {
+                self.shared_ring.pop_front();
+            }
+        }
+        self.shared_ring
+            .iter()
+            .filter(|f| f.seq > eff_min)
+            .count()
+    }
 }
 
 struct SharedStreamHub {
@@ -1155,10 +1200,14 @@ impl SharedStreamHub {
             for (tid, st) in guard.iter_mut() {
                 if tid != target_id {
                     st.subscribers.remove(session_id);
+                    st.subscriber_seqs.remove(session_id);
                 }
             }
             let st = guard.entry(target_id.to_owned()).or_default();
             let is_new_sub = !st.subscribers.contains_key(session_id);
+            if is_new_sub {
+                st.subscriber_seqs.entry(session_id.to_owned()).or_insert(0);
+            }
             if is_new_sub && !st.worker_running {
                 // Clear any stale encoder failure flag when a new viewer joins so H.264 can recover cleanly.
                 st.sw_h264_failed = false;
@@ -1245,6 +1294,7 @@ impl SharedStreamHub {
             let mut consecutive_enc_errors: u8 = 0;
             let mut next_tick = tokio::time::Instant::now();
             let mut last_motion_at = Instant::now();
+            let mut backlog_stall_since: Option<Instant> = None;
 
             loop {
                 let step_cfg = {
@@ -1266,16 +1316,33 @@ impl SharedStreamHub {
                         st.shared_ring.clear();
                         break;
                     }
-                    let force_kf = std::mem::replace(&mut st.force_keyframe, false)
+                    let mut force_kf = std::mem::replace(&mut st.force_keyframe, false)
                         || next_out_seq == 0;
-                    let ring_backlog = st.shared_ring.len();
+                    let ring_backlog = st.prune_consumed_and_unconsumed_backlog();
+                    if ring_backlog >= 12 && !force_kf {
+                        let stalled_too_long = backlog_stall_since
+                            .get_or_insert_with(Instant::now)
+                            .elapsed()
+                            >= Duration::from_millis(180);
+                        if stalled_too_long {
+                            // Safety valve: even if a subscriber's socket temporarily stalls, never
+                            // freeze the encode worker indefinitely — clear stale queued P-frames
+                            // and emit a fresh IDR keyframe so live recovery is instantaneous.
+                            st.shared_ring.clear();
+                            force_kf = true;
+                            backlog_stall_since = None;
+                        }
+                    } else {
+                        backlog_stall_since = None;
+                    }
+                    let eff_backlog = if force_kf { 0 } else { ring_backlog };
                     (
                         agg_eff_fps.clamp(12, 144),
                         agg_bps,
                         agg_max_h,
                         all_hevc,
                         force_kf,
-                        ring_backlog,
+                        eff_backlog,
                     )
                 };
 
@@ -1302,10 +1369,10 @@ impl SharedStreamHub {
                 let job = tokio::task::spawn_blocking(move || {
                     let t_cap = Instant::now();
                     let Some((w, h, s, rot, rgba)) = b_clone.latest_rgba_frame(&tid_clone) else {
-                        return (enc_take, false, None, false, prev_cap_seq);
+                        return (enc_take, false, Vec::new(), false, prev_cap_seq);
                     };
                     if s == prev_cap_seq && !eff_force_kf {
-                        return (enc_take, false, None, true, s);
+                        return (enc_take, false, Vec::new(), true, s);
                     }
                     let capture_tenths_ms = duration_to_tenths_ms(t_cap.elapsed());
                     let t_enc = Instant::now();
@@ -1321,7 +1388,7 @@ impl SharedStreamHub {
                         .ok();
                     }
                     let Some(ref mut enc) = enc_take else {
-                        return (None, true, None, false, s);
+                        return (None, true, Vec::new(), false, s);
                     };
                     let out_codec = if enc.is_hevc() {
                         VideoFrameCodec::HevcAnnexB
@@ -1333,7 +1400,8 @@ impl SharedStreamHub {
                     match enc.encode_rgba_scaled(&rgba, w, h, max_h, eff_force_kf) {
                         Ok((annex_b, is_key, out_w, out_h)) if !annex_b.is_empty() => {
                             let encode_tenths_ms = duration_to_tenths_ms(t_enc.elapsed());
-                            let unit = SharedEncodedVideoUnit {
+                            let mut units = Vec::with_capacity(2);
+                            units.push(SharedEncodedVideoUnit {
                                 codec: out_codec,
                                 width: out_w,
                                 height: out_h,
@@ -1343,17 +1411,34 @@ impl SharedStreamHub {
                                 annex_b: Arc::new(annex_b),
                                 capture_tenths_ms,
                                 encode_tenths_ms,
-                            };
-                            (enc_take, false, Some(unit), false, s)
+                            });
+                            while let Some((extra_b, extra_key, extra_w, extra_h)) =
+                                enc.take_pending_output()
+                            {
+                                if !extra_b.is_empty() {
+                                    units.push(SharedEncodedVideoUnit {
+                                        codec: out_codec,
+                                        width: extra_w,
+                                        height: extra_h,
+                                        seq: 0,
+                                        rot,
+                                        keyframe: extra_key,
+                                        annex_b: Arc::new(extra_b),
+                                        capture_tenths_ms: 0,
+                                        encode_tenths_ms: 0,
+                                    });
+                                }
+                            }
+                            (enc_take, false, units, false, s)
                         }
-                        Ok(_) => (enc_take, false, None, true, s),
-                        Err(_) => (None, true, None, false, s),
+                        Ok(_) => (enc_take, false, Vec::new(), true, s),
+                        Err(_) => (None, true, Vec::new(), false, s),
                     }
                 })
                 .await;
 
                 match job {
-                    Ok((ret_enc, fatal_err, unit_opt, unchanged, cap_seq)) => {
+                    Ok((ret_enc, fatal_err, units, unchanged, cap_seq)) => {
                         encoder = ret_enc;
                         encoder_hevc = encoder.as_ref().is_some_and(|e| e.is_hevc());
                         last_captured_seq = cap_seq;
@@ -1374,20 +1459,23 @@ impl SharedStreamHub {
                             continue;
                         }
                         consecutive_enc_errors = 0;
-                        if let Some(mut unit) = unit_opt {
+                        if !units.is_empty() {
                             last_motion_at = Instant::now();
-                            next_out_seq = next_out_seq.wrapping_add(1).max(1);
-                            unit.seq = next_out_seq;
                             let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(st) = guard.get_mut(&target_id) {
-                                if unit.keyframe {
-                                    st.shared_ring.clear();
-                                } else if st.shared_ring.len() >= 64 {
-                                    st.shared_ring.clear();
-                                    st.force_keyframe = true;
-                                    continue;
+                                let _ = st.prune_consumed_and_unconsumed_backlog();
+                                for mut unit in units {
+                                    next_out_seq = next_out_seq.wrapping_add(1).max(1);
+                                    unit.seq = next_out_seq;
+                                    if unit.keyframe {
+                                        st.shared_ring.clear();
+                                    } else if st.shared_ring.len() >= 64 {
+                                        st.shared_ring.clear();
+                                        st.force_keyframe = true;
+                                        break;
+                                    }
+                                    st.shared_ring.push_back(unit);
                                 }
-                                st.shared_ring.push_back(unit);
                             }
                             hub.frame_notify.notify_waiters();
                         } else if unchanged {
@@ -1429,9 +1517,18 @@ impl SharedStreamHub {
             .unwrap_or(false)
     }
 
-    fn take_shared_frame(&self, target_id: &str, after_seq: u32) -> Option<SharedEncodedVideoUnit> {
+    fn take_shared_frame(
+        &self,
+        session_id: &str,
+        target_id: &str,
+        after_seq: u32,
+    ) -> Option<SharedEncodedVideoUnit> {
         let mut guard = self.targets.lock().ok()?;
         let st = guard.get_mut(target_id)?;
+        if after_seq > 0 {
+            st.subscriber_seqs.insert(session_id.to_owned(), after_seq);
+            let _ = st.prune_consumed_and_unconsumed_backlog();
+        }
         if st.shared_ring.is_empty() {
             if after_seq == 0 {
                 st.force_keyframe = true;
@@ -1440,18 +1537,40 @@ impl SharedStreamHub {
         }
         let chosen = if after_seq == 0 {
             st.shared_ring.iter().rev().find(|f| f.keyframe).cloned()
+        } else if let Some(kf) = st
+            .shared_ring
+            .iter()
+            .rev()
+            .find(|f| f.seq > after_seq && f.keyframe)
+            .cloned()
+        {
+            Some(kf)
         } else {
-            st.shared_ring
-                .iter()
-                .rev()
-                .find(|f| f.seq > after_seq && f.keyframe)
-                .or_else(|| st.shared_ring.iter().find(|f| f.seq > after_seq))
-                .cloned()
+            let expected_next = after_seq.wrapping_add(1);
+            match st.shared_ring.iter().find(|f| f.seq > after_seq) {
+                Some(next_f) if next_f.seq == expected_next => Some(next_f.clone()),
+                Some(_) => {
+                    // An intermediate P-frame was evicted while this subscriber lagged; request a
+                    // fresh IDR keyframe instead of sending an un-decodable orphan P-frame!
+                    st.force_keyframe = true;
+                    None
+                }
+                None => None,
+            }
         };
         if chosen.is_none() && after_seq == 0 {
             st.force_keyframe = true;
         }
         chosen
+    }
+
+    fn mark_shared_frame_sent(&self, session_id: &str, target_id: &str, sent_seq: u32) {
+        if let Ok(mut guard) = self.targets.lock()
+            && let Some(st) = guard.get_mut(target_id)
+        {
+            st.subscriber_seqs.insert(session_id.to_owned(), sent_seq);
+            let _ = st.prune_consumed_and_unconsumed_backlog();
+        }
     }
 
     fn remove_session(&self, session_id: &str) {
@@ -1460,6 +1579,8 @@ impl SharedStreamHub {
             let mut guard = self.targets.lock().unwrap_or_else(|e| e.into_inner());
             guard.retain(|_, st| {
                 st.subscribers.remove(session_id);
+                st.subscriber_seqs.remove(session_id);
+                let _ = st.prune_consumed_and_unconsumed_backlog();
                 !st.subscribers.is_empty() || st.worker_running
             });
             if guard.is_empty() {
@@ -1952,6 +2073,19 @@ async fn serve_krp_ws_stream(
                             qos.on_ack(ack, now_ack);
                         }
                     } else if authenticated && let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                        if e2ee_transcript_id.is_none() {
+                            next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
+                            if next_input_ack_seq == 0 {
+                                next_input_ack_seq = 1;
+                            }
+                            let ack = InputAckPacket {
+                                action_seq: next_input_ack_seq,
+                                status: InputAckStatus::RejectedPermission,
+                                native_tenths_ms: 0,
+                            };
+                            let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack.encode().to_vec()));
+                            continue;
+                        }
                         let resolved_tid = subscribed_target
                             .clone()
                             .or_else(|| active_input_target.clone())
@@ -2176,6 +2310,19 @@ async fn serve_krp_ws_stream(
                                 }
                             }
                         } else if authenticated && let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                            if e2ee_transcript_id.is_none() {
+                                next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
+                                if next_input_ack_seq == 0 {
+                                    next_input_ack_seq = 1;
+                                }
+                                let ack = InputAckPacket {
+                                    action_seq: next_input_ack_seq,
+                                    status: InputAckStatus::RejectedPermission,
+                                    native_tenths_ms: 0,
+                                };
+                                let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack.encode().to_vec()));
+                                continue;
+                            }
                             let resolved_tid = subscribed_target
                                 .clone()
                                 .or_else(|| active_input_target.clone())
@@ -2686,7 +2833,9 @@ async fn serve_krp_ws_stream(
                             if video_tx.capacity() == 0 || !qos.can_send(Instant::now(), is_lan_direct) {
                                 break;
                             }
-                            let Some(unit) = stream_hub.take_shared_frame(tid, last_sent_seq) else {
+                            let Some(unit) =
+                                stream_hub.take_shared_frame(&session_id, tid, last_sent_seq)
+                            else {
                                 break;
                             };
                             qos.record_stage_timings(unit.capture_tenths_ms, unit.encode_tenths_ms);
@@ -2717,6 +2866,7 @@ async fn serve_krp_ws_stream(
                                 .is_ok()
                             {
                                 last_sent_seq = unit.seq;
+                                stream_hub.mark_shared_frame_sent(&session_id, tid, last_sent_seq);
                                 sent_preencoded_h264 = true;
                             } else {
                                 break;
@@ -2899,6 +3049,19 @@ async fn serve_krp_ws_stream(
                                 qos.on_ack(ack, Instant::now());
                             }
                         } else if let Ok(pkt) = KrpInputPacket::decode(&bin) {
+                            if e2ee_transcript_id.is_none() {
+                                next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
+                                if next_input_ack_seq == 0 {
+                                    next_input_ack_seq = 1;
+                                }
+                                let ack = InputAckPacket {
+                                    action_seq: next_input_ack_seq,
+                                    status: InputAckStatus::RejectedPermission,
+                                    native_tenths_ms: 0,
+                                };
+                                let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(ack.encode().to_vec()));
+                                continue;
+                            }
                             let resolved_tid = subscribed_target
                                 .clone()
                                 .or_else(|| active_input_target.clone())
@@ -3450,9 +3613,7 @@ async fn handle_rpc_text(
         );
     }
 
-    let is_loopback_peer = peer_ip.is_some_and(|ip| ip.is_loopback());
     if e2ee_transcript_id.is_none()
-        && !is_loopback_peer
         && matches!(
             req,
             KrpRpcRequest::CheckTerminalEnvironment { .. }
@@ -3468,12 +3629,30 @@ async fn handle_rpc_text(
                 | KrpRpcRequest::OpenLoopbackTunnel { .. }
                 | KrpRpcRequest::LoopbackTunnelWrite { .. }
                 | KrpRpcRequest::CloseLoopbackTunnel { .. }
+                | KrpRpcRequest::ListFiles { .. }
+                | KrpRpcRequest::CreateDir { .. }
+                | KrpRpcRequest::DeleteFile { .. }
+                | KrpRpcRequest::UploadPackageInit { .. }
+                | KrpRpcRequest::UploadPackageChunk { .. }
+                | KrpRpcRequest::UploadPackageCommit { .. }
+                | KrpRpcRequest::DownloadFileInit { .. }
+                | KrpRpcRequest::DownloadFileChunk { .. }
+                | KrpRpcRequest::DownloadFileClose { .. }
+                | KrpRpcRequest::CaptureThumbnail { .. }
+                | KrpRpcRequest::InspectUiTree { .. }
+                | KrpRpcRequest::GetClipboard { .. }
+                | KrpRpcRequest::SetClipboard { .. }
+                | KrpRpcRequest::SendKeyCombo { .. }
+                | KrpRpcRequest::SignOutHostAccount
+                | KrpRpcRequest::SetDisplayResolution { .. }
+                | KrpRpcRequest::CreateVirtualDisplay { .. }
+                | KrpRpcRequest::RemoveVirtualDisplay { .. }
         )
     {
         return (
             vec![KrpRpcMessage::Error {
                 code: "e2ee_required".into(),
-                message: "Remote Terminal and MCP commands require an end-to-end encrypted KRP session".into(),
+                message: "Sensitive KRP RPCs (terminal, files, clipboard, capture, UI tree, display, key combos) require an end-to-end encrypted KRP session".into(),
             }],
             false,
         );
@@ -6328,17 +6507,20 @@ impl VideoQosController {
             return;
         }
         // Proactive host-side unacked stall auto-recovery: if the controller stops ACKing new
-        // H.264 frames for `>= 320ms` while `>= 8` frames are in flight (e.g. dropped PLI or
-        // legacy controller stuck on a missing P-frame gap), emit an FEC-protected IDR cleanly!
+        // H.264 frames for `>= stall_thresh` while `>= 6` frames are in flight OR the byte window
+        // is full (`>= 2` large motion P-frames blocking `can_send`), emit an FEC-protected IDR cleanly!
+        let stall_thresh =
+            Duration::from_millis(((self.latest_rtt_ms * 2.5) as u64).clamp(320, 900));
         if !self.deferred_pli_pending
             && self.h264_active
             && self.peer_supports_ack
-            && self.in_flight.len() >= 8
+            && (self.in_flight.len() >= 6
+                || (self.in_flight.len() >= 2 && !self.can_send(now, false)))
             && self
                 .in_flight
                 .front()
                 .is_some_and(|&(_, oldest_ts, _)| {
-                    now.saturating_duration_since(oldest_ts) >= Duration::from_millis(320)
+                    now.saturating_duration_since(oldest_ts) >= stall_thresh
                 })
             && self
                 .last_pli_keyframe_at
@@ -7444,5 +7626,184 @@ mod tests {
 
         client.disconnect();
         let _ = stop_tx.send(true);
+    }
+
+    #[test]
+    fn shared_stream_hub_continuous_motion_never_stalls_after_12_p_frames() {
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(PinAuthUdpHost);
+        let hub = SharedStreamHub::for_backend(&backend);
+        let tid = "display-0";
+        let sid = "win-drag-viewer-1";
+
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.entry(tid.to_owned()).or_default();
+            st.subscribers.insert(
+                sid.to_owned(),
+                SubscriberStreamSpec {
+                    moving_fps: 120,
+                    eff_fps: 120,
+                    target_bps: 12_000_000,
+                    max_height: 0,
+                    accepts_h264: true,
+                    accepts_hevc: false,
+                    want_shared_sw_enc: true,
+                },
+            );
+            st.subscriber_seqs.insert(sid.to_owned(), 0);
+        }
+
+        let mut last_sent_seq = 0u32;
+        // Push 1 IDR keyframe followed by 200 consecutive P-frames (simulating continuous
+        // Windows window dragging inside a 720-frame GOP without any new IDR).
+        for seq in 1..=201u32 {
+            let is_kf = seq == 1;
+            {
+                let mut guard = hub.targets.lock().unwrap();
+                let st = guard.get_mut(tid).unwrap();
+                let backlog = st.prune_consumed_and_unconsumed_backlog();
+                assert!(
+                    backlog < 12,
+                    "SharedStreamHub ring_backlog must never hit the 12-frame deadlock threshold at seq={seq} (got {backlog})"
+                );
+                if is_kf {
+                    st.shared_ring.clear();
+                }
+                st.shared_ring.push_back(SharedEncodedVideoUnit {
+                    codec: VideoFrameCodec::H264AnnexB,
+                    width: 1920,
+                    height: 1080,
+                    seq,
+                    rot: 0,
+                    keyframe: is_kf,
+                    annex_b: Arc::new(vec![0, 0, 0, 1, if is_kf { 0x65 } else { 0x41 }, seq as u8]),
+                    capture_tenths_ms: 8,
+                    encode_tenths_ms: 15,
+                });
+            }
+
+            let taken = hub
+                .take_shared_frame(sid, tid, last_sent_seq)
+                .unwrap_or_else(|| panic!("frame seq={seq} must be available"));
+            assert_eq!(taken.seq, seq);
+            assert_eq!(taken.keyframe, is_kf);
+            last_sent_seq = taken.seq;
+            hub.mark_shared_frame_sent(sid, tid, last_sent_seq);
+
+            let guard = hub.targets.lock().unwrap();
+            let st = guard.get(tid).unwrap();
+            assert_eq!(
+                st.shared_ring.len(),
+                0,
+                "consumed frame seq={seq} must be evicted immediately"
+            );
+        }
+        assert_eq!(last_sent_seq, 201);
+        hub.remove_session(sid);
+    }
+
+    #[test]
+    fn shared_stream_hub_stalled_secondary_viewer_never_freezes_active_viewer_or_emits_orphan_p_frame() {
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(PinAuthUdpHost);
+        let hub = SharedStreamHub::for_backend(&backend);
+        let tid = "display-0";
+        let fast_sid = "fast-viewer";
+        let stalled_sid = "stalled-viewer";
+
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.entry(tid.to_owned()).or_default();
+            for sid in [fast_sid, stalled_sid] {
+                st.subscribers.insert(
+                    sid.to_owned(),
+                    SubscriberStreamSpec {
+                        moving_fps: 60,
+                        eff_fps: 60,
+                        target_bps: 8_000_000,
+                        max_height: 0,
+                        accepts_h264: true,
+                        accepts_hevc: false,
+                        want_shared_sw_enc: true,
+                    },
+                );
+                st.subscriber_seqs.insert(sid.to_owned(), 0);
+            }
+        }
+
+        // Frame 1 (IDR) consumed by both viewers
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.get_mut(tid).unwrap();
+            st.shared_ring.push_back(SharedEncodedVideoUnit {
+                codec: VideoFrameCodec::H264AnnexB,
+                width: 1920,
+                height: 1080,
+                seq: 1,
+                rot: 0,
+                keyframe: true,
+                annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
+                capture_tenths_ms: 5,
+                encode_tenths_ms: 10,
+            });
+        }
+        let f1_fast = hub.take_shared_frame(fast_sid, tid, 0).unwrap();
+        hub.mark_shared_frame_sent(fast_sid, tid, f1_fast.seq);
+        let f1_slow = hub.take_shared_frame(stalled_sid, tid, 0).unwrap();
+        hub.mark_shared_frame_sent(stalled_sid, tid, f1_slow.seq);
+
+        // Now `stalled_sid` freezes at seq=1 while `fast_sid` drags windows across seq=2..=50
+        let mut fast_last = 1u32;
+        for seq in 2..=50u32 {
+            {
+                let mut guard = hub.targets.lock().unwrap();
+                let st = guard.get_mut(tid).unwrap();
+                let _ = st.prune_consumed_and_unconsumed_backlog();
+                st.shared_ring.push_back(SharedEncodedVideoUnit {
+                    codec: VideoFrameCodec::H264AnnexB,
+                    width: 1920,
+                    height: 1080,
+                    seq,
+                    rot: 0,
+                    keyframe: false,
+                    annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, seq as u8]),
+                    capture_tenths_ms: 5,
+                    encode_tenths_ms: 10,
+                });
+            }
+            let unit = hub.take_shared_frame(fast_sid, tid, fast_last).unwrap();
+            assert_eq!(unit.seq, seq);
+            fast_last = unit.seq;
+            hub.mark_shared_frame_sent(fast_sid, tid, fast_last);
+        }
+
+        // `stalled_sid` wakes up at after_seq=1 after P-frame seq=2 was evicted (>24 behind):
+        // it must NOT receive an orphan P-frame (e.g. seq=43) and must trigger `force_keyframe`.
+        assert!(hub.take_shared_frame(stalled_sid, tid, 1).is_none());
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.get_mut(tid).unwrap();
+            assert!(st.force_keyframe, "lagging viewer gap must request a fresh IDR");
+            st.force_keyframe = false;
+            st.shared_ring.clear();
+            st.shared_ring.push_back(SharedEncodedVideoUnit {
+                codec: VideoFrameCodec::H264AnnexB,
+                width: 1920,
+                height: 1080,
+                seq: 51,
+                rot: 0,
+                keyframe: true,
+                annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
+                capture_tenths_ms: 5,
+                encode_tenths_ms: 10,
+            });
+        }
+        let resynced = hub
+            .take_shared_frame(stalled_sid, tid, 1)
+            .expect("lagging viewer must resync on fresh IDR seq=51");
+        assert_eq!(resynced.seq, 51);
+        assert!(resynced.keyframe);
+
+        hub.remove_session(fast_sid);
+        hub.remove_session(stalled_sid);
     }
 }

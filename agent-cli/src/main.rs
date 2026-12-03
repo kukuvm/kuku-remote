@@ -81,6 +81,9 @@ pub struct AgentDaemonConfig {
     pub mcp_allow_file_read: bool,
     #[serde(default)]
     pub mcp_allow_file_write: bool,
+    /// Optional non-root Unix username to drop privileges to when spawning interactive shells.
+    #[serde(default)]
+    pub run_shell_as_user: Option<String>,
 }
 
 fn ensure_dir_0700(data_dir: &Path) -> Result<(), String> {
@@ -115,6 +118,7 @@ impl AgentDaemonConfig {
             mcp_allow_terminal_exec: true,
             mcp_allow_file_read: true,
             mcp_allow_file_write: false,
+            run_shell_as_user: None,
         };
         fresh.save_atomic(data_dir)?;
         Ok(fresh)
@@ -1015,6 +1019,9 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                 println!("  SAS Code    : {}-{}  (verify on your phone / PC)", &sas[..3], &sas[3..]);
                 println!("  Pairing ID  : {}", created.qr_id);
                 println!("  Pairing URI : {qr_uri}");
+                if let Some(qr_art) = render_qr_half_blocks(&qr_uri) {
+                    println!("\n{qr_art}");
+                }
                 println!("\nOpen KuKu Remote on your signed-in phone or PC -> Scan / Paste Pairing URI to authorize (valid 3m)...");
 
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
@@ -1726,6 +1733,299 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Pure-Rust QR Code (Model 2, Byte Mode, ECC-L, Versions 1..=12) rendered using UTF-8 half-block
+/// characters (`▀`, `▄`, `█`, ` `) so headless server operators can scan the pairing URI directly
+/// from any SSH / TTY console without external crates.
+fn render_qr_half_blocks(payload: &str) -> Option<String> {
+    let data = payload.as_bytes();
+    // (version, total_codewords, ec_per_block, g1_blocks, g1_data_cw, g2_blocks, g2_data_cw, align_centers)
+    #[allow(clippy::type_complexity)]
+    const SPECS: &[(usize, usize, usize, usize, usize, usize, usize, &[usize])] = &[
+        (1, 26, 7, 1, 19, 0, 0, &[]),
+        (2, 44, 10, 1, 34, 0, 0, &[6, 18]),
+        (3, 70, 15, 1, 55, 0, 0, &[6, 22]),
+        (4, 100, 20, 1, 80, 0, 0, &[6, 26]),
+        (5, 134, 26, 1, 108, 0, 0, &[6, 30]),
+        (6, 172, 18, 2, 68, 0, 0, &[6, 34]),
+        (7, 196, 20, 2, 78, 0, 0, &[6, 22, 38]),
+        (8, 242, 24, 2, 97, 0, 0, &[6, 24, 42]),
+        (9, 292, 30, 2, 116, 0, 0, &[6, 26, 46]),
+        (10, 346, 18, 2, 68, 2, 69, &[6, 28, 50]),
+        (11, 404, 20, 4, 81, 0, 0, &[6, 30, 54]),
+        (12, 466, 24, 2, 92, 2, 93, &[6, 32, 58]),
+    ];
+
+    let spec = SPECS.iter().find(|&&(ver, _, _, g1b, g1d, g2b, g2d, _)| {
+        let cap_bytes = g1b * g1d + g2b * g2d;
+        let hdr_bits = 4 + if ver <= 9 { 8 } else { 16 };
+        (hdr_bits + data.len() * 8) <= cap_bytes * 8
+    })?;
+    let (ver, _total_cw, ec_len, g1_blocks, g1_dcw, g2_blocks, g2_dcw, align) = *spec;
+    let total_data_cw = g1_blocks * g1_dcw + g2_blocks * g2_dcw;
+
+    // 1. Encode byte-mode bitstream
+    let mut bits: Vec<bool> = Vec::with_capacity(total_data_cw * 8);
+    let push_bits = |v: &mut Vec<bool>, val: usize, n: usize| {
+        for i in (0..n).rev() {
+            v.push(((val >> i) & 1) != 0);
+        }
+    };
+    push_bits(&mut bits, 0b0100, 4); // Byte mode
+    push_bits(&mut bits, data.len(), if ver <= 9 { 8 } else { 16 });
+    for &b in data {
+        push_bits(&mut bits, b as usize, 8);
+    }
+    let term = (total_data_cw * 8).saturating_sub(bits.len()).min(4);
+    push_bits(&mut bits, 0, term);
+    while !bits.len().is_multiple_of(8) {
+        bits.push(false);
+    }
+    let mut codewords: Vec<u8> = Vec::with_capacity(total_data_cw);
+    for chunk in bits.chunks(8) {
+        let mut byte = 0u8;
+        for &bit in chunk {
+            byte = (byte << 1) | u8::from(bit);
+        }
+        codewords.push(byte);
+    }
+    let mut pad_toggle = false;
+    while codewords.len() < total_data_cw {
+        codewords.push(if pad_toggle { 0x11 } else { 0xEC });
+        pad_toggle = !pad_toggle;
+    }
+
+    // 2. GF(256) Reed-Solomon ECC
+    let gf_mul = |mut a: u8, mut b: u8| -> u8 {
+        let mut res = 0u8;
+        for _ in 0..8 {
+            if (b & 1) != 0 {
+                res ^= a;
+            }
+            let hi = (a & 0x80) != 0;
+            a <<= 1;
+            if hi {
+                a ^= 0x1D;
+            }
+            b >>= 1;
+        }
+        res
+    };
+    let mut poly = vec![1u8];
+    let mut root = 1u8;
+    for _ in 0..ec_len {
+        let mut next = vec![0u8; poly.len() + 1];
+        for (i, &c) in poly.iter().enumerate() {
+            next[i] ^= c;
+            next[i + 1] ^= gf_mul(c, root);
+        }
+        poly = next;
+        root = gf_mul(root, 2);
+    }
+    let rs_encode = |block: &[u8]| -> Vec<u8> {
+        let mut rem = vec![0u8; ec_len];
+        for &b in block {
+            let factor = b ^ rem[0];
+            rem.rotate_left(1);
+            rem[ec_len - 1] = 0;
+            for (r, &g) in rem.iter_mut().zip(poly.iter().skip(1)) {
+                *r ^= gf_mul(g, factor);
+            }
+        }
+        rem
+    };
+
+    let mut data_blocks: Vec<&[u8]> = Vec::with_capacity(g1_blocks + g2_blocks);
+    let mut ec_blocks: Vec<Vec<u8>> = Vec::with_capacity(g1_blocks + g2_blocks);
+    let mut offset = 0usize;
+    for _ in 0..g1_blocks {
+        let b = &codewords[offset..offset + g1_dcw];
+        offset += g1_dcw;
+        ec_blocks.push(rs_encode(b));
+        data_blocks.push(b);
+    }
+    for _ in 0..g2_blocks {
+        let b = &codewords[offset..offset + g2_dcw];
+        offset += g2_dcw;
+        ec_blocks.push(rs_encode(b));
+        data_blocks.push(b);
+    }
+
+    let max_dcw = g1_dcw.max(g2_dcw);
+    let mut interleaved: Vec<u8> = Vec::with_capacity(total_data_cw + ec_blocks.len() * ec_len);
+    for i in 0..max_dcw {
+        for b in &data_blocks {
+            if i < b.len() {
+                interleaved.push(b[i]);
+            }
+        }
+    }
+    for i in 0..ec_len {
+        for eb in &ec_blocks {
+            interleaved.push(eb[i]);
+        }
+    }
+
+    // 3. Matrix layout
+    let size = ver * 4 + 17;
+    let mut modules = vec![vec![false; size]; size];
+    let mut is_fn = vec![vec![false; size]; size];
+    let mut set_fn = |r: usize, c: usize, dark: bool| {
+        if r < size && c < size {
+            modules[r][c] = dark;
+            is_fn[r][c] = true;
+        }
+    };
+
+    // Finder patterns + separators
+    for &(fr, fc) in &[(0usize, 0usize), (0, size - 7), (size - 7, 0)] {
+        for dr in -1isize..=7 {
+            for dc in -1isize..=7 {
+                let r = fr as isize + dr;
+                let c = fc as isize + dc;
+                if r >= 0 && r < size as isize && c >= 0 && c < size as isize {
+                    let in_box = (0..=6).contains(&dr) && (0..=6).contains(&dc);
+                    let dark = in_box
+                        && (dr == 0
+                            || dr == 6
+                            || dc == 0
+                            || dc == 6
+                            || ((2..=4).contains(&dr) && (2..=4).contains(&dc)));
+                    set_fn(r as usize, c as usize, dark);
+                }
+            }
+        }
+    }
+
+    // Timing patterns
+    for i in 8..(size - 8) {
+        set_fn(6, i, i % 2 == 0);
+        set_fn(i, 6, i % 2 == 0);
+    }
+
+    // Alignment patterns
+    for &ar in align {
+        for &ac in align {
+            let overlaps_finder = (ar < 9 && (ac < 9 || ac >= size - 8))
+                || (ar >= size - 8 && ac < 9);
+            if overlaps_finder {
+                continue;
+            }
+            for dr in -2isize..=2 {
+                for dc in -2isize..=2 {
+                    let dark = dr.abs().max(dc.abs()) != 1;
+                    set_fn((ar as isize + dr) as usize, (ac as isize + dc) as usize, dark);
+                }
+            }
+        }
+    }
+
+    // Dark module + reserve format info areas
+    set_fn(size - 8, 8, true);
+    for i in 0..9 {
+        if i != 6 {
+            set_fn(8, i, false);
+            set_fn(i, 8, false);
+        }
+    }
+    for i in 0..8 {
+        set_fn(8, size - 1 - i, false);
+        set_fn(size - 1 - i, 8, false);
+    }
+    // Version info for ver >= 7
+    if ver >= 7 {
+        let mut v_rem = ver as u32;
+        for _ in 0..12 {
+            v_rem = (v_rem << 1) ^ ((v_rem >> 11) * 0x1F25);
+        }
+        let v_bits = ((ver as u32) << 12) | v_rem;
+        for i in 0..18 {
+            let dark = ((v_bits >> i) & 1) != 0;
+            let a = size - 11 + (i % 3);
+            let b = i / 3;
+            set_fn(a, b, dark);
+            set_fn(b, a, dark);
+        }
+    }
+
+    // Place data bits with mask 0 ((r + c) % 2 == 0)
+    let mut bit_idx = 0usize;
+    let total_bits = interleaved.len() * 8;
+    let mut right = size as isize - 1;
+    let mut upward = true;
+    while right >= 1 {
+        if right == 6 {
+            right -= 1;
+        }
+        for step in 0..size {
+            let r = if upward { size - 1 - step } else { step };
+            for dx in 0..2isize {
+                let c = (right - dx) as usize;
+                if !is_fn[r][c] {
+                    let raw_bit = if bit_idx < total_bits {
+                        ((interleaved[bit_idx / 8] >> (7 - (bit_idx % 8))) & 1) != 0
+                    } else {
+                        false
+                    };
+                    bit_idx += 1;
+                    let mask = (r + c).is_multiple_of(2);
+                    modules[r][c] = raw_bit ^ mask;
+                }
+            }
+        }
+        upward = !upward;
+        right -= 2;
+    }
+
+    // Format info for ECC-L (01) + Mask 0 (000) => data=0b01000, BCH+XOR = 0x77C4
+    let fmt: u16 = 0x77C4;
+    for (i, row) in modules.iter_mut().enumerate().take(6) {
+        row[8] = ((fmt >> i) & 1) != 0;
+    }
+    modules[7][8] = ((fmt >> 6) & 1) != 0;
+    modules[8][8] = ((fmt >> 7) & 1) != 0;
+    modules[8][7] = ((fmt >> 8) & 1) != 0;
+    for i in 9..15 {
+        modules[8][14 - i] = ((fmt >> i) & 1) != 0;
+    }
+    for i in 0..8 {
+        modules[8][size - 1 - i] = ((fmt >> i) & 1) != 0;
+    }
+    for i in 8..15 {
+        modules[size - 15 + i][8] = ((fmt >> i) & 1) != 0;
+    }
+
+    // 4. Render with 2-module quiet zone using UTF-8 half-block glyphs (inverted for dark terminals:
+    //    light modules = bright blocks, dark modules = space/background, or standard dark=█ on light).
+    //    Using white quiet zone (`█` = light, ` ` = dark) scans cleanly on dark terminal backgrounds!
+    let quiet = 2usize;
+    let total = size + quiet * 2;
+    let is_light = |r: usize, c: usize| -> bool {
+        if r < quiet || c < quiet || r >= quiet + size || c >= quiet + size {
+            true
+        } else {
+            !modules[r - quiet][c - quiet]
+        }
+    };
+    let mut out = String::new();
+    let mut r = 0usize;
+    while r < total {
+        out.push_str("  ");
+        for c in 0..total {
+            let top = is_light(r, c);
+            let bot = if r + 1 < total { is_light(r + 1, c) } else { true };
+            out.push(match (top, bot) {
+                (true, true) => '█',
+                (true, false) => '▀',
+                (false, true) => '▄',
+                (false, false) => ' ',
+            });
+        }
+        out.push('\n');
+        r += 2;
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1772,5 +2072,14 @@ mod tests {
         assert!(audit_raw.contains("[REDACTED]"));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tty_half_block_qr_renders_for_pairing_uri() {
+        let uri = "kukuremote://qrlogin?v=1&id=qr-123456&dev=kcsrv-abcdef123456&cloud=https%3A%2F%2Fcloud.kukuvm.com";
+        let rendered = render_qr_half_blocks(uri).expect("QR should render for pairing URI");
+        assert!(rendered.contains('█'));
+        assert!(rendered.contains('▀') || rendered.contains('▄'));
+        assert!(rendered.lines().count() >= 15);
     }
 }

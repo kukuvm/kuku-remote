@@ -457,6 +457,7 @@ fn clear_cached_reconnect_ticket(endpoint: &str, host_id: &str) {
 pub struct KrpRemoteClient {
     pub addr: String,
     pub via_relay: bool,
+    pub e2ee_active: bool,
     pub transport_kind: TransportPathKind,
     pub handshake_rtt_ms: u32,
     live_rtt_ms: AtomicU32,
@@ -664,8 +665,9 @@ impl KrpRemoteClient {
         // E2EE (`X25519 + HKDF-SHA256 + ChaCha20-Poly1305`):
         // - Over ALL Relays (`via_relay == true`): 100% mandatory (`15s` handshake budget, zero plaintext fallback).
         // - Over DirectP2p (`!via_relay`): negotiated with `>= v0.1.8.0017` hosts in 1 RTT (`<3ms` LAN),
-        //   while seamlessly falling back on the same open socket if a legacy `<= v0.1.8.0016` screen-only
-        //   host ignores `0x7E` (`150ms` LAN / `300ms` WAN), ensuring 100% Direct P2P success across versions!
+        //   with generous `450ms` LAN / `1200ms` WAN headroom (`docs/11` §4.1) so modern peers reliably
+        //   complete X25519 E2EE negotiation even under packet jitter, while falling back on the same
+        //   open socket only if a legacy `<= v0.1.8.0016` screen-only host ignores `0x7E`.
         let is_lan_endpoint = !via_relay && {
             let host_str = endpoint
                 .trim()
@@ -688,9 +690,9 @@ impl KrpRemoteClient {
         let e2ee_wait = if via_relay {
             Duration::from_secs(15)
         } else if is_lan_endpoint {
-            Duration::from_millis(150)
+            Duration::from_millis(450)
         } else {
-            Duration::from_millis(300)
+            Duration::from_millis(1200)
         };
         let (mut e2ee_tx, mut e2ee_rx, e2ee_tid) = {
             let (hs, init_frame) = crate::e2ee::E2eeClientHandshake::start()?;
@@ -1052,6 +1054,7 @@ impl KrpRemoteClient {
         let client = Arc::new(Self {
             addr: endpoint.to_owned(),
             via_relay,
+            e2ee_active: e2ee_tid.is_some(),
             transport_kind,
             handshake_rtt_ms,
             live_rtt_ms: AtomicU32::new(handshake_rtt_ms),
@@ -1828,6 +1831,11 @@ impl KrpRemoteClient {
 
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` if this KRP session completed X25519 + ChaCha20-Poly1305 E2EE negotiation.
+    pub fn is_e2ee(&self) -> bool {
+        self.e2ee_active
     }
 
     pub fn live_rtt_ms(&self) -> u32 {

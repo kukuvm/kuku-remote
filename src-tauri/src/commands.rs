@@ -5700,3 +5700,25 @@ pub fn sync_ui_preferences(
     let _ = tauri::Emitter::emit(&app, "kuku-ui-preferences-updated", &saved);
     saved
 }
+
+#[tauri::command]
+pub fn get_mcp_audit_recent(
+    limit: Option<usize>,
+    state: State<'_, RemoteAppState>,
+) -> Vec<serde_json::Value> {
+    let max_lines = limit.unwrap_or(50).clamp(1, 200);
+    let path = state.data_dir.join("mcp_audit.jsonl");
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..]
+        .iter()
+        .rev()
+        .map(|line| {
+            serde_json::from_str::<serde_json::Value>(line)
+                .unwrap_or_else(|_| serde_json::json!({ "raw": line }))
+        })
+        .collect()
+}

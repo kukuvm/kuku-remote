@@ -35,10 +35,17 @@ export interface VtStyledSpan {
   isCursor?: boolean;
 }
 
+export interface VtShellMark {
+  kind: "A" | "B" | "C" | "D";
+  exitCode?: number;
+}
+
 export interface VtFeedEvents {
   bell: boolean;
   oscTitle: string | null;
   oscClipboard: string | null;
+  oscCwd: string | null;
+  shellMark: VtShellMark | null;
   detectedAuthUrl: string | null;
   detectedLocalhostPort: number | null;
 }
@@ -140,6 +147,15 @@ export class VtClientEngine {
   public appCursorKeys = false;
   public syncOutputActive = false;
   public oscTitle = "";
+  public cwd = "";
+  public lastExitCode: number | null = null;
+  public onCwdChange?: (cwd: string) => void;
+  public onShellMark?: (mark: VtShellMark) => void;
+
+  private mouseMode1000 = false;
+  private mouseMode1002 = false;
+  private mouseMode1003 = false;
+  private mouseSgr1006 = false;
 
   private primaryGrid: VtCell[][];
   private altGrid: VtCell[][];
@@ -178,6 +194,12 @@ export class VtClientEngine {
     this.bracketedPaste = false;
     this.appCursorKeys = false;
     this.syncOutputActive = false;
+    this.mouseMode1000 = false;
+    this.mouseMode1002 = false;
+    this.mouseMode1003 = false;
+    this.mouseSgr1006 = false;
+    this.cwd = "";
+    this.lastExitCode = null;
     this.currentStyle = DEFAULT_STYLE;
     this.scrollTop = 0;
     this.scrollBottom = this.rows - 1;
@@ -229,6 +251,8 @@ export class VtClientEngine {
         bell: false,
         oscTitle: null,
         oscClipboard: null,
+        oscCwd: null,
+        shellMark: null,
         detectedAuthUrl: null,
         detectedLocalhostPort: null,
       };
@@ -251,6 +275,8 @@ export class VtClientEngine {
       bell: false,
       oscTitle: null,
       oscClipboard: null,
+      oscCwd: null,
+      shellMark: null,
       detectedAuthUrl: null,
       detectedLocalhostPort: null,
     };
@@ -507,6 +533,41 @@ export class VtClientEngine {
       const clean = body.slice(0, 160);
       this.oscTitle = clean;
       events.oscTitle = clean;
+    } else if (code === "7") {
+      // OSC 7: `file://hostname/path/to/cwd`
+      const trimmed = body.trim();
+      let parsedPath = trimmed;
+      if (trimmed.toLowerCase().startsWith("file://")) {
+        const afterScheme = trimmed.slice(7);
+        const slashIdx = afterScheme.indexOf("/");
+        parsedPath = slashIdx >= 0 ? afterScheme.slice(slashIdx) : "/";
+      }
+      try {
+        parsedPath = decodeURIComponent(parsedPath);
+      } catch {
+        // Keep raw path if percent-encoding is malformed
+      }
+      if (parsedPath) {
+        this.cwd = parsedPath.slice(0, 512);
+        events.oscCwd = this.cwd;
+        this.onCwdChange?.(this.cwd);
+      }
+    } else if (code === "133") {
+      // OSC 133: FinalTerm / Shell Integration marks (`A`, `B`, `C`, `D;<exit>`)
+      const parts = body.split(";");
+      const kindRaw = (parts[0] ?? "").trim();
+      if (kindRaw === "A" || kindRaw === "B" || kindRaw === "C" || kindRaw === "D") {
+        const mark: VtShellMark = { kind: kindRaw };
+        if (kindRaw === "D" && parts.length >= 2 && parts[1].trim() !== "") {
+          const parsedExit = Number.parseInt(parts[1].trim(), 10);
+          if (Number.isFinite(parsedExit)) {
+            mark.exitCode = parsedExit;
+            this.lastExitCode = parsedExit;
+          }
+        }
+        events.shellMark = mark;
+        this.onShellMark?.(mark);
+      }
     } else if (code === "52") {
       const semi2 = body.indexOf(";");
       const b64 = semi2 >= 0 ? body.slice(semi2 + 1).trim() : body.trim();
@@ -553,6 +614,14 @@ export class VtClientEngine {
           this.appCursorKeys = enable;
         } else if (mode === 25) {
           this.cursorVisible = enable;
+        } else if (mode === 1000) {
+          this.mouseMode1000 = enable;
+        } else if (mode === 1002) {
+          this.mouseMode1002 = enable;
+        } else if (mode === 1003) {
+          this.mouseMode1003 = enable;
+        } else if (mode === 1006) {
+          this.mouseSgr1006 = enable;
         } else if (mode === 2004) {
           this.bracketedPaste = enable;
         } else if (mode === 2026) {
@@ -829,6 +898,46 @@ export class VtClientEngine {
 
   public isAlternateScreen(): boolean {
     return this.inAltScreen;
+  }
+
+  public isMouseTrackingEnabled(): boolean {
+    return this.mouseMode1000 || this.mouseMode1002 || this.mouseMode1003;
+  }
+
+  public isBracketedPasteEnabled(): boolean {
+    return this.bracketedPaste;
+  }
+
+  public encodeMouseEvent(
+    button: number,
+    col1Based: number,
+    row1Based: number,
+    pressed: boolean,
+    wheel?: "up" | "down"
+  ): string | null {
+    if (!this.isMouseTrackingEnabled()) return null;
+    const col = Math.max(1, Math.min(this.cols, col1Based | 0));
+    const row = Math.max(1, Math.min(this.rows, row1Based | 0));
+    let cb: number;
+    let isPress = pressed;
+    if (wheel === "up") {
+      cb = 64;
+      isPress = true;
+    } else if (wheel === "down") {
+      cb = 65;
+      isPress = true;
+    } else {
+      cb = button === 1 ? 1 : button === 2 ? 2 : 0;
+    }
+    if (this.mouseSgr1006) {
+      return `\x1b[<${cb};${col};${row}${isPress ? "M" : "m"}`;
+    }
+    const x10Btn = !isPress && !wheel ? 3 : cb;
+    return `\x1b[M${String.fromCharCode(
+      32 + x10Btn,
+      32 + Math.min(223, col),
+      32 + Math.min(223, row)
+    )}`;
   }
 
   public scrollbackLength(): number {

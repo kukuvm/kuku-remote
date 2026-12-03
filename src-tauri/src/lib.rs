@@ -20,6 +20,7 @@ pub mod desktop_tray;
 pub mod frame_ws;
 pub mod mcp;
 pub mod ota_updater;
+pub mod pin_vault;
 pub mod qr_login;
 pub mod win_service;
 
@@ -709,16 +710,64 @@ fn resolve_remote_data_dir() -> PathBuf {
     dir
 }
 
-fn load_bookmarks(data_dir: &Path) -> Vec<SavedHostBookmark> {
-    fs::read_to_string(data_dir.join("hosts.json"))
+pub(crate) fn load_bookmarks(data_dir: &Path) -> Vec<SavedHostBookmark> {
+    let mut list: Vec<SavedHostBookmark> = fs::read_to_string(data_dir.join("hosts.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut needs_migration = false;
+    for bm in &mut list {
+        if let Some(raw_pin) = bm.security_pin.as_deref() {
+            let trimmed = raw_pin.trim();
+            if trimmed.is_empty() {
+                bm.security_pin = None;
+                continue;
+            }
+            match pin_vault::open_pin(data_dir, trimmed) {
+                Ok((plain, was_cleartext)) => {
+                    if was_cleartext {
+                        needs_migration = true;
+                    }
+                    bm.security_pin = if plain.is_empty() { None } else { Some(plain) };
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        host_id = %bm.host_id,
+                        error = %err,
+                        "failed to decrypt saved host PIN; clearing unreadable entry"
+                    );
+                    bm.security_pin = None;
+                }
+            }
+        }
+    }
+    if needs_migration {
+        let snapshot = list.clone();
+        pin_vault::with_migrate_lock(data_dir, || {
+            save_bookmarks(data_dir, &snapshot);
+        });
+    }
+    list
 }
 
 pub(crate) fn save_bookmarks(data_dir: &Path, list: &[SavedHostBookmark]) {
-    if let Ok(json) = serde_json::to_string_pretty(list) {
-        let _ = fs::write(data_dir.join("hosts.json"), json);
+    let sealed_list: Vec<SavedHostBookmark> = list
+        .iter()
+        .cloned()
+        .map(|mut bm| {
+            if let Some(raw_pin) = bm.security_pin.as_deref() {
+                let trimmed = raw_pin.trim();
+                if trimmed.is_empty() {
+                    bm.security_pin = None;
+                } else if let Ok(sealed) = pin_vault::seal_pin(data_dir, trimmed) {
+                    bm.security_pin = Some(sealed);
+                }
+            }
+            bm
+        })
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&sealed_list) {
+        let _ = pin_vault::atomic_write_string(&data_dir.join("hosts.json"), &json);
     }
 }
 
@@ -1847,9 +1896,11 @@ pub fn run() {
             commands::paste_image_to_remote_terminal,
             commands::set_agent_terminal_and_mcp_options,
             mcp::get_mcp_gateway_status,
+            mcp::set_mcp_gateway_enabled,
             mcp::get_mcp_control_states,
             mcp::set_mcp_allow_operate,
             mcp::set_mcp_human_pause,
+            commands::get_mcp_audit_recent,
             commands::send_remote_multitouch,
             commands::send_remote_pointer,
             commands::send_remote_wheel,

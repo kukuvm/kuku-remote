@@ -410,9 +410,17 @@ export async function compressAvatarImageFile(
         return { dataUrl, byteLength: Math.floor((b64.length * 3) / 4) };
       }
     }
-    const fallback = encodeAt(96, "image/jpeg", 0.45);
-    const b64 = fallback.slice(fallback.indexOf(",") + 1);
-    return { dataUrl: fallback, byteLength: Math.floor((b64.length * 3) / 4) };
+    const fallback96 = encodeAt(96, "image/jpeg", 0.45);
+    if (fallback96.length <= MAX_URI_LEN) {
+      const b64 = fallback96.slice(fallback96.indexOf(",") + 1);
+      return { dataUrl: fallback96, byteLength: Math.floor((b64.length * 3) / 4) };
+    }
+    const fallback64 = encodeAt(64, "image/jpeg", 0.35);
+    if (fallback64.length <= MAX_URI_LEN) {
+      const b64 = fallback64.slice(fallback64.indexOf(",") + 1);
+      return { dataUrl: fallback64, byteLength: Math.floor((b64.length * 3) / 4) };
+    }
+    throw new Error("Avatar image is still too large after compression (max ~28 KB). Please choose a simpler image.");
   } finally {
     URL.revokeObjectURL(objectUrl);
   }

@@ -635,6 +635,76 @@ pub fn verify_host_transcript_signature(
     verifying_key.verify(&msg, &sig).is_ok()
 }
 
+const PIN_VAULT_PREFIX: &str = "enc:v1:";
+const PIN_VAULT_AAD: &[u8] = b"kuku-pin-vault-v1";
+
+/// Returns `true` if `stored` is already sealed by `seal_secret_at_rest` (`"enc:v1:<nonce>:<ct>"`).
+pub fn is_sealed_secret_at_rest(stored: &str) -> bool {
+    stored.trim().starts_with(PIN_VAULT_PREFIX)
+}
+
+/// Seals a UTF-8 secret (`security_pin`) with ChaCha20-Poly1305 AEAD using a 32-byte machine-local
+/// master key, encoding as `"enc:v1:<hex_nonce_24>:<hex_ct_and_tag>"`.
+pub fn seal_secret_at_rest(key_32: &[u8; 32], plaintext: &str) -> Result<String, String> {
+    use ring::rand::SecureRandom;
+    if is_sealed_secret_at_rest(plaintext) {
+        return Ok(plaintext.trim().to_owned());
+    }
+    let rng = SystemRandom::new();
+    let mut nonce_bytes = [0u8; 12];
+    rng.fill(&mut nonce_bytes)
+        .map_err(|_| "failed to generate AEAD nonce".to_owned())?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, key_32)
+        .map_err(|_| "failed to initialize ChaCha20-Poly1305 vault key".to_owned())?;
+    let key = LessSafeKey::new(unbound);
+    let mut in_out = plaintext.as_bytes().to_vec();
+    let tag = key
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(PIN_VAULT_AAD),
+            &mut in_out,
+        )
+        .map_err(|_| "ChaCha20-Poly1305 vault seal failed".to_owned())?;
+    in_out.extend_from_slice(tag.as_ref());
+    Ok(format!(
+        "{PIN_VAULT_PREFIX}{}:{}",
+        hex_encode(&nonce_bytes),
+        hex_encode(&in_out)
+    ))
+}
+
+/// Opens a secret previously sealed by `seal_secret_at_rest`.
+pub fn open_secret_at_rest(key_32: &[u8; 32], encoded: &str) -> Result<String, String> {
+    let trimmed = encoded.trim();
+    let Some(rest) = trimmed.strip_prefix(PIN_VAULT_PREFIX) else {
+        return Err("secret is not in enc:v1 format".to_owned());
+    };
+    let Some((nonce_hex, ct_hex)) = rest.split_once(':') else {
+        return Err("malformed enc:v1 secret envelope".to_owned());
+    };
+    let nonce_vec = kuku_proto::hex_decode_vec(nonce_hex)
+        .map_err(|_| "invalid hex nonce in enc:v1 secret".to_owned())?;
+    let nonce_arr: [u8; 12] = nonce_vec
+        .try_into()
+        .map_err(|_| "invalid nonce length in enc:v1 secret".to_owned())?;
+    let mut ct_and_tag = kuku_proto::hex_decode_vec(ct_hex)
+        .map_err(|_| "invalid hex ciphertext in enc:v1 secret".to_owned())?;
+    let unbound = UnboundKey::new(&CHACHA20_POLY1305, key_32)
+        .map_err(|_| "failed to initialize ChaCha20-Poly1305 vault key".to_owned())?;
+    let key = LessSafeKey::new(unbound);
+    let plain = key
+        .open_in_place(
+            Nonce::assume_unique_for_key(nonce_arr),
+            Aad::from(PIN_VAULT_AAD),
+            &mut ct_and_tag,
+        )
+        .map_err(|_| "ChaCha20-Poly1305 vault authentication failed".to_owned())?;
+    let out = String::from_utf8(plain.to_vec())
+        .map_err(|_| "decrypted vault secret is not valid UTF-8".to_owned())?;
+    zeroize_bytes(&mut ct_and_tag);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

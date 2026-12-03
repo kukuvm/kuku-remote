@@ -308,15 +308,66 @@ pub fn create_windows_remote_shortcut(
     png_bytes: Option<&[u8]>,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
-    let mut icon_line = String::new();
+    let mut ico_path_opt: Option<PathBuf> = None;
     if let Some(png) = png_bytes {
         let ico_dir = out_dir.join(".kuku-icons");
         let _ = fs::create_dir_all(&ico_dir);
         let ico_path = ico_dir.join(format!("{slug}.ico"));
         if fs::write(&ico_path, wrap_png_in_ico(png)).is_ok() {
-            icon_line = format!("IconFile={}\r\nIconIndex=0\r\n", ico_path.display());
+            ico_path_opt = Some(ico_path);
         }
     }
+
+    #[cfg(target_os = "windows")]
+    {
+        let lnk_path = out_dir.join(format!("{display_name}.lnk"));
+        let esc_ps = |s: &str| s.replace('\'', "''");
+        let target_exe = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(str::to_owned));
+        let mut ps = format!(
+            "$ws = New-Object -ComObject WScript.Shell; $sc = $ws.CreateShortcut('{}'); ",
+            esc_ps(&lnk_path.to_string_lossy())
+        );
+        if let Some(exe) = target_exe {
+            ps.push_str(&format!(
+                "$sc.TargetPath = '{}'; $sc.Arguments = '{}'; ",
+                esc_ps(&exe),
+                esc_ps(scheme_url)
+            ));
+        } else {
+            ps.push_str(&format!(
+                "$sc.TargetPath = 'explorer.exe'; $sc.Arguments = '{}'; ",
+                esc_ps(scheme_url)
+            ));
+        }
+        if let Some(ref ico) = ico_path_opt {
+            ps.push_str(&format!(
+                "$sc.IconLocation = '{},0'; ",
+                esc_ps(&ico.to_string_lossy())
+            ));
+        }
+        ps.push_str("$sc.Save();");
+        let ok = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &ps,
+            ])
+            .status()
+            .is_ok_and(|s| s.success() && lnk_path.is_file());
+        if ok {
+            return Ok(lnk_path);
+        }
+    }
+
+    let icon_line = ico_path_opt
+        .as_ref()
+        .map(|p| format!("IconFile={}\r\nIconIndex=0\r\n", p.display()))
+        .unwrap_or_default();
     let url_shortcut = format!(
         "[InternetShortcut]\r\nURL={scheme_url}\r\n{icon_line}"
     );

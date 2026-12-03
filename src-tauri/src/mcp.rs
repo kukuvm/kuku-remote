@@ -75,6 +75,8 @@ pub fn resolve_or_create_mcp_token(data_dir: &Path) -> String {
 
 static EPHEMERAL_FD_PINS: std::sync::OnceLock<std::sync::Mutex< std::collections::HashMap<String, String> >> =
     std::sync::OnceLock::new();
+static MCP_GATEWAY_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
 
 fn take_ephemeral_fd_pin(host_id_or_addr: &str) -> Option<String> {
     EPHEMERAL_FD_PINS
@@ -119,7 +121,49 @@ fn consume_ephemeral_cred_fd_once() {
 }
 
 #[cfg(not(unix))]
-fn consume_ephemeral_cred_fd_once() {}
+fn consume_ephemeral_cred_fd_once() {
+    use std::io::Read;
+
+    let mut raw = Vec::with_capacity(512);
+    if let Ok(mut pipe_path) = std::env::var("KUKU_MCP_CRED_PIPE") {
+        // SAFETY: Called once at MCP adapter startup before worker threads read env vars.
+        unsafe {
+            std::env::remove_var("KUKU_MCP_CRED_PIPE");
+        }
+        let trimmed = pipe_path.trim();
+        if !trimmed.is_empty()
+            && let Ok(mut file) = std::fs::File::open(trimmed)
+        {
+            let _ = (&mut file).take(4096).read_to_end(&mut raw);
+        }
+        kuku_remote::zeroize_string(&mut pipe_path);
+    }
+    if raw.is_empty()
+        && let Ok(mut env_cred) = std::env::var("KUKU_MCP_EPHEMERAL_CRED")
+    {
+        // SAFETY: Called once at MCP adapter startup before worker threads read env vars.
+        unsafe {
+            std::env::remove_var("KUKU_MCP_EPHEMERAL_CRED");
+        }
+        raw.extend_from_slice(env_cred.as_bytes());
+        kuku_remote::zeroize_string(&mut env_cred);
+    }
+    if !raw.is_empty()
+        && let Ok(val) = serde_json::from_slice::<Value>(&raw)
+        && let Some(map) = EPHEMERAL_FD_PINS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .ok()
+            .as_mut()
+        && let (Some(h), Some(p)) = (
+            val.get("host_id").and_then(|v| v.as_str()),
+            val.get("pin").and_then(|v| v.as_str()),
+        )
+    {
+        map.insert(h.trim().to_owned(), p.trim().to_owned());
+    }
+    kuku_remote::zeroize_bytes(&mut raw);
+}
 
 fn ct_eq_ascii(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
@@ -553,6 +597,15 @@ async fn handle_mcp_http_conn(
         return write_http_json(&mut w, "404 Not Found", &json!({ "error": "NOT_FOUND" })).await;
     }
 
+    if !MCP_GATEWAY_ENABLED.load(std::sync::atomic::Ordering::SeqCst) {
+        return write_http_json(
+            &mut w,
+            "503 Service Unavailable",
+            &json!({ "error": "MCP_GATEWAY_DISABLED" }),
+        )
+        .await;
+    }
+
     // Per MCP 2025-03-26 Streamable HTTP spec, GET/DELETE on /mcp when standalone SSE is not
     // offered MUST return 405 Method Not Allowed (not 404).
     if method != "POST" {
@@ -786,8 +839,9 @@ pub fn get_mcp_gateway_status(state: State<'_, RemoteAppState>) -> RemoteMcpGate
         .ok()
         .and_then(|g| g.as_ref().map(|e| e.ui_allow_agent_operate()))
         .unwrap_or(true);
+    let gateway_enabled = MCP_GATEWAY_ENABLED.load(std::sync::atomic::Ordering::SeqCst);
     RemoteMcpGatewayStatus {
-        running: port > 0,
+        running: port > 0 && gateway_enabled,
         port,
         http_url,
         protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
@@ -805,6 +859,15 @@ pub fn get_mcp_control_states(state: State<'_, RemoteAppState>) -> Vec<Value> {
             return eng.ui_list_control_states();
         }
     Vec::new()
+}
+
+#[tauri::command]
+pub fn set_mcp_gateway_enabled(
+    enabled: bool,
+    state: State<'_, RemoteAppState>,
+) -> RemoteMcpGatewayStatus {
+    MCP_GATEWAY_ENABLED.store(enabled, std::sync::atomic::Ordering::SeqCst);
+    get_mcp_gateway_status(state)
 }
 
 #[tauri::command]
