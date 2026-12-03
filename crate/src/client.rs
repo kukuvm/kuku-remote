@@ -650,6 +650,33 @@ impl KrpRemoteClient {
         account_token: Option<String>,
         account_user_id: Option<String>,
     ) -> Result<Arc<Self>, String> {
+        // Heap-box the full KRP WebSocket + X25519 E2EE + RPC handshake state machine so
+        // callers (`smart_connect_mesh_node`, relay failover, and Android's 1 MiB IPC thread)
+        // never materialize large nested futures on the stack.
+        Box::pin(Self::connect_internal_unboxed(
+            endpoint,
+            via_relay,
+            transport_kind,
+            client_name,
+            client_platform,
+            security_pin,
+            account_token,
+            account_user_id,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_internal_unboxed(
+        endpoint: &str,
+        via_relay: bool,
+        transport_kind: TransportPathKind,
+        client_name: &str,
+        client_platform: &str,
+        security_pin: Option<String>,
+        account_token: Option<String>,
+        account_user_id: Option<String>,
+    ) -> Result<Arc<Self>, String> {
         let (stream, leftover, relay_caps) = client_ws_connect_with_caps(endpoint, "/krp")
             .await
             .map_err(|err| format!("failed to connect to {endpoint}: {err}"))?;
@@ -2288,6 +2315,24 @@ impl KrpRemoteClient {
         transfer_kind: Option<&str>,
         dest_dir: Option<&str>,
     ) -> Result<(Option<String>, String, bool), String> {
+        Box::pin(self.upload_chunked_internal_unboxed(
+            package_path,
+            target_id,
+            auto_launch,
+            transfer_kind,
+            dest_dir,
+        ))
+        .await
+    }
+
+    async fn upload_chunked_internal_unboxed(
+        &self,
+        package_path: &Path,
+        target_id: &str,
+        auto_launch: bool,
+        transfer_kind: Option<&str>,
+        dest_dir: Option<&str>,
+    ) -> Result<(Option<String>, String, bool), String> {
         let meta = fs::metadata(package_path)
             .map_err(|e| format!("unable to stat {}: {e}", package_path.display()))?;
         let total_bytes = meta.len();
@@ -2825,6 +2870,15 @@ impl KrpRemoteClient {
 
     /// Downloads a remote file in 256 KiB chunks to `local_dir/<remote_file_name>` and verifies SHA-256.
     pub async fn download_remote_file_to_dir(
+        &self,
+        target_id: &str,
+        remote_path: &str,
+        local_dir: &Path,
+    ) -> Result<(String, u64), String> {
+        Box::pin(self.download_remote_file_to_dir_unboxed(target_id, remote_path, local_dir)).await
+    }
+
+    async fn download_remote_file_to_dir_unboxed(
         &self,
         target_id: &str,
         remote_path: &str,

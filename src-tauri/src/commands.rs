@@ -142,6 +142,25 @@ pub async fn sign_in_pioneer_account(
     cloud_url: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<AccountSessionView, String> {
+    Box::pin(sign_in_pioneer_account_inner(
+        email,
+        password,
+        display_name,
+        mode,
+        cloud_url,
+        state,
+    ))
+    .await
+}
+
+async fn sign_in_pioneer_account_inner(
+    email: String,
+    password: Option<String>,
+    display_name: Option<String>,
+    mode: Option<String>,
+    cloud_url: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<AccountSessionView, String> {
     let clean = email.trim().to_owned();
     if !clean.contains('@') || clean.len() < 5 {
         return Err("please enter a valid email address".into());
@@ -586,12 +605,15 @@ pub async fn confirm_qr_login_uri(
     idle_timeout_mins: Option<u32>,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
-    crate::qr_login::confirm_qr_login_from_mobile(
-        &qr_uri,
-        &trust_mode,
-        idle_timeout_mins.unwrap_or(30),
-        &state,
-    )
+    Box::pin(async move {
+        crate::qr_login::confirm_qr_login_from_mobile(
+            &qr_uri,
+            &trust_mode,
+            idle_timeout_mins.unwrap_or(30),
+            &state,
+        )
+        .await
+    })
     .await
 }
 
@@ -719,6 +741,12 @@ pub async fn list_cloud_mesh_nodes(state: State<'_, RemoteAppState>) -> Result<V
 
 #[tauri::command]
 pub async fn refresh_cloud_policy(state: State<'_, RemoteAppState>) -> Result<AccountSessionView, String> {
+    Box::pin(refresh_cloud_policy_inner(state)).await
+}
+
+async fn refresh_cloud_policy_inner(
+    state: State<'_, RemoteAppState>,
+) -> Result<AccountSessionView, String> {
     let (url_opt, token_opt, cur_dev) = state
         .account
         .read()
@@ -758,6 +786,12 @@ pub async fn refresh_cloud_policy(state: State<'_, RemoteAppState>) -> Result<Ac
 
 #[tauri::command]
 pub async fn refresh_cloud_session(
+    state: State<'_, RemoteAppState>,
+) -> Result<AccountSessionView, String> {
+    Box::pin(refresh_cloud_session_inner(state)).await
+}
+
+async fn refresh_cloud_session_inner(
     state: State<'_, RemoteAppState>,
 ) -> Result<AccountSessionView, String> {
     let (url_opt, refresh_opt) = state
@@ -817,6 +851,14 @@ pub async fn refresh_cloud_session(
 
 #[tauri::command]
 pub async fn update_account_profile(
+    display_name: Option<String>,
+    avatar: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<AccountSessionView, String> {
+    Box::pin(update_account_profile_inner(display_name, avatar, state)).await
+}
+
+async fn update_account_profile_inner(
     display_name: Option<String>,
     avatar: Option<String>,
     state: State<'_, RemoteAppState>,
@@ -1015,6 +1057,21 @@ pub async fn connect_cloud_relay_node(
     preferred_official_node_id: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<ConnectedHostView, String> {
+    Box::pin(connect_cloud_relay_node_inner(
+        target_device_id,
+        security_pin,
+        preferred_official_node_id,
+        state,
+    ))
+    .await
+}
+
+async fn connect_cloud_relay_node_inner(
+    target_device_id: String,
+    security_pin: Option<String>,
+    preferred_official_node_id: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<ConnectedHostView, String> {
     if target_device_id.trim() == state.device_id {
         return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
@@ -1156,6 +1213,23 @@ pub fn remove_self_hosted_relay(
 
 #[tauri::command]
 pub async fn connect_self_hosted_room_node(
+    ws_url: String,
+    room_id: String,
+    access_token: Option<String>,
+    security_pin: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<ConnectedHostView, String> {
+    Box::pin(connect_self_hosted_room_node_inner(
+        ws_url,
+        room_id,
+        access_token,
+        security_pin,
+        state,
+    ))
+    .await
+}
+
+async fn connect_self_hosted_room_node_inner(
     ws_url: String,
     room_id: String,
     access_token: Option<String>,
@@ -1307,6 +1381,14 @@ pub async fn set_private_cloud_config(
     access_key: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<PrivateCloudStatusView, String> {
+    Box::pin(set_private_cloud_config_inner(node_addr, access_key, state)).await
+}
+
+async fn set_private_cloud_config_inner(
+    node_addr: String,
+    access_key: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<PrivateCloudStatusView, String> {
     let clean_ws = kuku_proto::normalize_private_node_ws_url(&node_addr)?;
     let clean_key = kuku_proto::validate_self_hosted_access_key(access_key.as_deref())?;
     probe_private_node_connection(&clean_ws, Some(&clean_key)).await?;
@@ -1352,6 +1434,19 @@ pub async fn list_private_cloud_peers(
 
 #[tauri::command]
 pub async fn connect_private_cloud_peer_id(
+    peer_id: String,
+    security_pin: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<ConnectedHostView, String> {
+    Box::pin(connect_private_cloud_peer_id_inner(
+        peer_id,
+        security_pin,
+        state,
+    ))
+    .await
+}
+
+async fn connect_private_cloud_peer_id_inner(
     peer_id: String,
     security_pin: Option<String>,
     state: State<'_, RemoteAppState>,
@@ -1540,6 +1635,27 @@ pub async fn smart_connect_mesh_node(
     force_reconnect: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<ConnectedHostView, String> {
+    // Heap-box on entry so Android's 1 MiB JVM WebView IPC thread (`Ipc.kt` -> `tokio::spawn`)
+    // never constructs or copies a large connection state machine on stack (`SIGSEGV` guard).
+    Box::pin(smart_connect_mesh_node_inner(
+        node,
+        security_pin,
+        self_hosted_relay_id,
+        preferred_official_node_id,
+        force_reconnect,
+        state,
+    ))
+    .await
+}
+
+async fn smart_connect_mesh_node_inner(
+    node: MeshNodeSummary,
+    security_pin: Option<String>,
+    self_hosted_relay_id: Option<String>,
+    preferred_official_node_id: Option<String>,
+    force_reconnect: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<ConnectedHostView, String> {
     if node.device_id.trim() == state.device_id {
         return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
@@ -1651,6 +1767,19 @@ pub async fn reset_remote_network_stack(
     only_if_nic_changed: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<bool, String> {
+    Box::pin(reset_remote_network_stack_inner(
+        evict_host_id,
+        only_if_nic_changed,
+        state,
+    ))
+    .await
+}
+
+async fn reset_remote_network_stack_inner(
+    evict_host_id: Option<String>,
+    only_if_nic_changed: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<bool, String> {
     let cur_hash = compute_local_nic_hash_uncached();
     let prev_hash = state
         .last_net_reset_nic_hash
@@ -1694,6 +1823,13 @@ pub fn list_saved_bookmarks(state: State<'_, RemoteAppState>) -> Vec<SavedHostBo
 
 #[tauri::command]
 pub async fn scan_lan_hosts(
+    timeout_ms: Option<u64>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<kuku_remote::DiscoveredPeer>, String> {
+    Box::pin(scan_lan_hosts_inner(timeout_ms, state)).await
+}
+
+async fn scan_lan_hosts_inner(
     timeout_ms: Option<u64>,
     state: State<'_, RemoteAppState>,
 ) -> Result<Vec<kuku_remote::DiscoveredPeer>, String> {
@@ -1754,6 +1890,15 @@ fn format_host_port(raw_addr: &str, default_port: u16) -> String {
 
 #[tauri::command]
 pub async fn connect_remote_host(
+    addr: String,
+    security_pin: Option<String>,
+    remember: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<ConnectedHostView, String> {
+    Box::pin(connect_remote_host_inner(addr, security_pin, remember, state)).await
+}
+
+async fn connect_remote_host_inner(
     addr: String,
     security_pin: Option<String>,
     remember: bool,
@@ -2083,6 +2228,14 @@ pub async fn reconnect_host_via_relay(
     security_pin: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<ConnectedHostView, String> {
+    Box::pin(reconnect_host_via_relay_inner(host_id, security_pin, state)).await
+}
+
+async fn reconnect_host_via_relay_inner(
+    host_id: String,
+    security_pin: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<ConnectedHostView, String> {
     let pin_opt = security_pin
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
@@ -2210,6 +2363,23 @@ fn compute_local_nic_hash_cached() -> u64 {
 /// closing the paid/shared Relay WebSocket (`0ms` black screen, `0 B/s` residual relay traffic).
 #[tauri::command]
 pub async fn try_silent_upgrade_connection(
+    host_id: String,
+    security_pin: Option<String>,
+    force_safe_relay: Option<bool>,
+    nic_changed: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Option<ConnectedHostView>, String> {
+    Box::pin(try_silent_upgrade_connection_inner(
+        host_id,
+        security_pin,
+        force_safe_relay,
+        nic_changed,
+        state,
+    ))
+    .await
+}
+
+async fn try_silent_upgrade_connection_inner(
     host_id: String,
     security_pin: Option<String>,
     force_safe_relay: Option<bool>,
@@ -2876,6 +3046,13 @@ pub async fn ensure_remote_app_ready(
     launch: RemoteAppLaunchUri,
     state: State<'_, RemoteAppState>,
 ) -> Result<ConnectedHostView, String> {
+    Box::pin(ensure_remote_app_ready_inner(launch, state)).await
+}
+
+async fn ensure_remote_app_ready_inner(
+    launch: RemoteAppLaunchUri,
+    state: State<'_, RemoteAppState>,
+) -> Result<ConnectedHostView, String> {
     let existing = get_client(&state, &launch.host).ok();
     let client = match existing {
         Some(c) if c.is_connected() => c,
@@ -3078,6 +3255,23 @@ pub async fn install_local_package_to_remote(
     auto_launch: bool,
     state: State<'_, RemoteAppState>,
 ) -> Result<RemoteInstallOutcome, String> {
+    Box::pin(install_local_package_to_remote_inner(
+        host_id,
+        target_id,
+        package_path,
+        auto_launch,
+        state,
+    ))
+    .await
+}
+
+async fn install_local_package_to_remote_inner(
+    host_id: String,
+    target_id: String,
+    package_path: String,
+    auto_launch: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<RemoteInstallOutcome, String> {
     let client = get_client(&state, &host_id)?;
     let path = PathBuf::from(&package_path);
     let (package_name, detail, instant_dedup_hit) = client
@@ -3093,6 +3287,23 @@ pub async fn install_local_package_to_remote(
 /// Streams any local file to a remote `KuKuVM` VM or physical Android phone's directory.
 #[tauri::command]
 pub async fn push_local_file_to_remote(
+    host_id: String,
+    target_id: String,
+    file_path: String,
+    dest_dir: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<RemoteInstallOutcome, String> {
+    Box::pin(push_local_file_to_remote_inner(
+        host_id,
+        target_id,
+        file_path,
+        dest_dir,
+        state,
+    ))
+    .await
+}
+
+async fn push_local_file_to_remote_inner(
     host_id: String,
     target_id: String,
     file_path: String,
@@ -3344,6 +3555,23 @@ pub async fn delete_remote_file(
 /// Downloads a remote file in 256 KiB chunks into `local_dir` (defaulting to local Downloads/home).
 #[tauri::command]
 pub async fn pull_remote_file_to_local(
+    host_id: String,
+    target_id: String,
+    remote_path: String,
+    local_dir: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<RemoteInstallOutcome, String> {
+    Box::pin(pull_remote_file_to_local_inner(
+        host_id,
+        target_id,
+        remote_path,
+        local_dir,
+        state,
+    ))
+    .await
+}
+
+async fn pull_remote_file_to_local_inner(
     host_id: String,
     target_id: String,
     remote_path: String,
@@ -4799,6 +5027,12 @@ pub(crate) fn official_update_cloud_base_url(state: &RemoteAppState) -> String {
 pub async fn check_app_update(
     state: State<'_, RemoteAppState>,
 ) -> Result<kuku_remote::AppUpdateCheckView, String> {
+    Box::pin(check_app_update_inner(state)).await
+}
+
+async fn check_app_update_inner(
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::AppUpdateCheckView, String> {
     let base = official_update_cloud_base_url(&state);
     let slot = current_update_platform_slot();
     let native_ver = kuku_proto::native_build_version();
@@ -4892,6 +5126,13 @@ pub fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn download_and_install_app_update(
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    Box::pin(download_and_install_app_update_inner(app, state)).await
+}
+
+async fn download_and_install_app_update_inner(
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> Result<String, String> {
@@ -5132,6 +5373,32 @@ pub async fn open_remote_terminal(
     persistent: Option<bool>,
     state: State<'_, RemoteAppState>,
 ) -> Result<crate::RemoteTerminalAttachedView, String> {
+    Box::pin(open_remote_terminal_inner(
+        host_id,
+        target_id,
+        custom_title,
+        shell,
+        cols,
+        rows,
+        cwd,
+        persistent,
+        state,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_remote_terminal_inner(
+    host_id: String,
+    target_id: String,
+    custom_title: Option<String>,
+    shell: Option<String>,
+    cols: u16,
+    rows: u16,
+    cwd: Option<String>,
+    persistent: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::RemoteTerminalAttachedView, String> {
     let client = get_client(&state, &host_id)?;
     let (summary, term_num, hydrate_mode, payload) = client
         .open_terminal(
@@ -5317,6 +5584,28 @@ pub async fn exec_remote_command(
     timeout_ms: Option<u64>,
     state: State<'_, RemoteAppState>,
 ) -> Result<kuku_remote::ExecCommandOutcome, String> {
+    Box::pin(exec_remote_command_inner(
+        host_id,
+        target_id,
+        command,
+        shell,
+        cwd,
+        timeout_ms,
+        state,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn exec_remote_command_inner(
+    host_id: String,
+    target_id: String,
+    command: String,
+    shell: Option<String>,
+    cwd: Option<String>,
+    timeout_ms: Option<u64>,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_remote::ExecCommandOutcome, String> {
     let client = get_client(&state, &host_id)?;
     client
         .exec_command(
@@ -5376,6 +5665,23 @@ pub async fn bridge_remote_oauth_callback(
 
 #[tauri::command]
 pub async fn paste_image_to_remote_terminal(
+    host_id: String,
+    target_id: String,
+    file_name: Option<String>,
+    image_base64: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    Box::pin(paste_image_to_remote_terminal_inner(
+        host_id,
+        target_id,
+        file_name,
+        image_base64,
+        state,
+    ))
+    .await
+}
+
+async fn paste_image_to_remote_terminal_inner(
     host_id: String,
     target_id: String,
     file_name: Option<String>,
@@ -5563,6 +5869,25 @@ pub async fn submit_anonymous_crash_report(
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> Result<kuku_proto::AnonymousCrashReportResponse, String> {
+    Box::pin(submit_anonymous_crash_report_inner(
+        report_id,
+        consented_fields,
+        user_note,
+        relaunch_after,
+        app,
+        state,
+    ))
+    .await
+}
+
+async fn submit_anonymous_crash_report_inner(
+    report_id: String,
+    consented_fields: Vec<String>,
+    user_note: Option<String>,
+    relaunch_after: Option<bool>,
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+) -> Result<kuku_proto::AnonymousCrashReportResponse, String> {
     let explicit = crate::explicit_crash_dialog_file();
     let pending = kuku_proto::load_pending_crash_report(explicit.as_deref(), &state.data_dir)
         .filter(|r| r.report_id == report_id || explicit.is_some())
@@ -5721,4 +6046,151 @@ pub fn get_mcp_audit_recent(
                 .unwrap_or_else(|_| serde_json::json!({ "raw": line }))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod ipc_stack_budget_tests {
+    use super::*;
+
+    fn ret_sz_1<A1, R>(_: fn(A1) -> R) -> usize {
+        std::mem::size_of::<R>()
+    }
+    fn ret_sz_2<A1, A2, R>(_: fn(A1, A2) -> R) -> usize {
+        std::mem::size_of::<R>()
+    }
+    fn ret_sz_3<A1, A2, A3, R>(_: fn(A1, A2, A3) -> R) -> usize {
+        std::mem::size_of::<R>()
+    }
+    fn ret_sz_4<A1, A2, A3, A4, R>(_: fn(A1, A2, A3, A4) -> R) -> usize {
+        std::mem::size_of::<R>()
+    }
+    fn ret_sz_5<A1, A2, A3, A4, A5, R>(_: fn(A1, A2, A3, A4, A5) -> R) -> usize {
+        std::mem::size_of::<R>()
+    }
+    fn ret_sz_6<A1, A2, A3, A4, A5, A6, R>(_: fn(A1, A2, A3, A4, A5, A6) -> R) -> usize {
+        std::mem::size_of::<R>()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn ret_sz_7<A1, A2, A3, A4, A5, A6, A7, R>(_: fn(A1, A2, A3, A4, A5, A6, A7) -> R) -> usize {
+        std::mem::size_of::<R>()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn ret_sz_9<A1, A2, A3, A4, A5, A6, A7, A8, A9, R>(
+        _: fn(A1, A2, A3, A4, A5, A6, A7, A8, A9) -> R,
+    ) -> usize {
+        std::mem::size_of::<R>()
+    }
+
+    /// Android's `Ipc.kt` dispatches `Rust.ipc(...)` on a 1 MiB JVM `Executors.newSingleThreadExecutor()`
+    /// thread (~800 KiB usable native stack above ART guard pages) and passes the command `Future`
+    /// by value across 4 stack frames (`generate_handler!` -> `respond_async_serialized` ->
+    /// `tauri::async_runtime::spawn` -> `tokio::task::spawn`). Every heavy Tauri async command MUST
+    /// stay `<= 1024 B` so stack overflow (`SIGSEGV` `SEGV_ACCERR`) is impossible.
+    #[test]
+    fn tauri_async_command_futures_stay_under_1kb_for_android_ipc_thread() {
+        type St = State<'static, RemoteAppState>;
+        let checks: &[(&str, usize)] = &[
+            (
+                "smart_connect_mesh_node",
+                ret_sz_6::<_, _, _, _, _, St, _>(smart_connect_mesh_node),
+            ),
+            (
+                "connect_remote_host",
+                ret_sz_4::<_, _, _, St, _>(connect_remote_host),
+            ),
+            (
+                "connect_cloud_relay_node",
+                ret_sz_4::<_, _, _, St, _>(connect_cloud_relay_node),
+            ),
+            (
+                "connect_self_hosted_room_node",
+                ret_sz_5::<_, _, _, _, St, _>(connect_self_hosted_room_node),
+            ),
+            (
+                "connect_private_cloud_peer_id",
+                ret_sz_3::<_, _, St, _>(connect_private_cloud_peer_id),
+            ),
+            (
+                "reconnect_host_via_relay",
+                ret_sz_3::<_, _, St, _>(reconnect_host_via_relay),
+            ),
+            (
+                "try_silent_upgrade_connection",
+                ret_sz_5::<_, _, _, _, St, _>(try_silent_upgrade_connection),
+            ),
+            ("scan_lan_hosts", ret_sz_2::<_, St, _>(scan_lan_hosts)),
+            (
+                "reset_remote_network_stack",
+                ret_sz_3::<_, _, St, _>(reset_remote_network_stack),
+            ),
+            (
+                "sign_in_pioneer_account",
+                ret_sz_6::<_, _, _, _, _, St, _>(sign_in_pioneer_account),
+            ),
+            (
+                "confirm_qr_login_uri",
+                ret_sz_4::<_, _, _, St, _>(confirm_qr_login_uri),
+            ),
+            (
+                "refresh_cloud_policy",
+                ret_sz_1::<St, _>(refresh_cloud_policy),
+            ),
+            (
+                "refresh_cloud_session",
+                ret_sz_1::<St, _>(refresh_cloud_session),
+            ),
+            (
+                "update_account_profile",
+                ret_sz_3::<_, _, St, _>(update_account_profile),
+            ),
+            (
+                "set_private_cloud_config",
+                ret_sz_3::<_, _, St, _>(set_private_cloud_config),
+            ),
+            (
+                "ensure_remote_app_ready",
+                ret_sz_2::<_, St, _>(ensure_remote_app_ready),
+            ),
+            (
+                "install_local_package_to_remote",
+                ret_sz_5::<_, _, _, _, St, _>(install_local_package_to_remote),
+            ),
+            (
+                "push_local_file_to_remote",
+                ret_sz_5::<_, _, _, _, St, _>(push_local_file_to_remote),
+            ),
+            (
+                "pull_remote_file_to_local",
+                ret_sz_5::<_, _, _, _, St, _>(pull_remote_file_to_local),
+            ),
+            ("check_app_update", ret_sz_1::<St, _>(check_app_update)),
+            (
+                "download_and_install_app_update",
+                ret_sz_2::<_, St, _>(download_and_install_app_update),
+            ),
+            (
+                "open_remote_terminal",
+                ret_sz_9::<_, _, _, _, _, _, _, _, St, _>(open_remote_terminal),
+            ),
+            (
+                "exec_remote_command",
+                ret_sz_7::<_, _, _, _, _, _, St, _>(exec_remote_command),
+            ),
+            (
+                "paste_image_to_remote_terminal",
+                ret_sz_5::<_, _, _, _, St, _>(paste_image_to_remote_terminal),
+            ),
+            (
+                "submit_anonymous_crash_report",
+                ret_sz_6::<_, _, _, _, _, St, _>(submit_anonymous_crash_report),
+            ),
+        ];
+
+        for &(name, sz) in checks {
+            assert!(
+                sz <= 1024,
+                "Tauri async command `{name}` Future is {sz} B (> 1024 B limit); wrap in `Box::pin(...)` to prevent Android 1 MiB IPC thread stack overflow!"
+            );
+        }
+    }
 }

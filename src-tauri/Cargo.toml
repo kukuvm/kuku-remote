@@ -20,6 +20,8 @@ flavor-controller = ["role-controller"]
 flavor-agent = ["role-agent"]
 # 3. Website Flagship All-in-One flavor (`com.kukuvm.remote.full`)
 flavor-full = ["role-controller", "role-agent"]
+# Production embedded frontendDist protocol (`tauri://localhost/` instead of `devUrl`)
+custom-protocol = ["tauri/custom-protocol"]
 
 [build-dependencies]
 tauri-build.workspace = true

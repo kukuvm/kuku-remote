@@ -769,6 +769,25 @@ pub async fn download_and_stage_ui_bundle(
     artifact: &kuku_proto::SignedClientOtaArtifact,
     manifest_pubkey_hex: &str,
 ) -> Result<String, String> {
+    Box::pin(download_and_stage_ui_bundle_unboxed(
+        data_dir,
+        cloud_base_url,
+        artifact,
+        manifest_pubkey_hex,
+    ))
+    .await
+}
+
+#[cfg(not(any(
+    target_os = "ios",
+    all(target_os = "android", not(feature = "role-agent"))
+)))]
+async fn download_and_stage_ui_bundle_unboxed(
+    data_dir: &Path,
+    cloud_base_url: &str,
+    artifact: &kuku_proto::SignedClientOtaArtifact,
+    manifest_pubkey_hex: &str,
+) -> Result<String, String> {
     let allow_loop = cloud_base_url.contains("127.0.0.1") || cloud_base_url.contains("localhost");
     let pubkey_hex = resolve_trusted_authority_pubkey(cloud_base_url, manifest_pubkey_hex).await?;
     artifact.verify_with_authority_pubkey(&pubkey_hex, now_epoch_ms(), allow_loop)?;
@@ -868,6 +887,24 @@ pub async fn download_and_stage_ui_bundle(
 /// bundle in-place (~2s) without launching an external NSIS/MSI/DMG installer wizard.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub async fn download_and_apply_desktop_core_patch(
+    app: &tauri::AppHandle,
+    data_dir: &Path,
+    cloud_base_url: &str,
+    artifact: &kuku_proto::SignedClientOtaArtifact,
+    manifest_pubkey_hex: &str,
+) -> Result<String, String> {
+    Box::pin(download_and_apply_desktop_core_patch_unboxed(
+        app,
+        data_dir,
+        cloud_base_url,
+        artifact,
+        manifest_pubkey_hex,
+    ))
+    .await
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn download_and_apply_desktop_core_patch_unboxed(
     app: &tauri::AppHandle,
     data_dir: &Path,
     cloud_base_url: &str,

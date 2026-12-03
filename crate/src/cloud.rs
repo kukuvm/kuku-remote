@@ -747,34 +747,38 @@ impl CloudClient {
     where
         F: Fn(&reqwest::Client) -> reqwest::RequestBuilder,
     {
-        if PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed) {
-            return match build_req(&self.direct_http).send().await {
+        Box::pin(async move {
+            if PREFER_DIRECT_HTTP.load(std::sync::atomic::Ordering::Relaxed) {
+                return match build_req(&self.direct_http).send().await {
+                    Ok(resp) => Ok(resp),
+                    Err(e) if e.is_connect() || e.is_timeout() => {
+                        match build_req(&self.http).send().await {
+                            Ok(resp) => {
+                                PREFER_DIRECT_HTTP
+                                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                                Ok(resp)
+                            }
+                            Err(_) => Err(e),
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+            }
+            match build_req(&self.http).send().await {
                 Ok(resp) => Ok(resp),
                 Err(e) if e.is_connect() || e.is_timeout() => {
-                    match build_req(&self.http).send().await {
+                    match build_req(&self.direct_http).send().await {
                         Ok(resp) => {
-                            PREFER_DIRECT_HTTP.store(false, std::sync::atomic::Ordering::Relaxed);
+                            PREFER_DIRECT_HTTP.store(true, std::sync::atomic::Ordering::Relaxed);
                             Ok(resp)
                         }
                         Err(_) => Err(e),
                     }
                 }
                 Err(e) => Err(e),
-            };
-        }
-        match build_req(&self.http).send().await {
-            Ok(resp) => Ok(resp),
-            Err(e) if e.is_connect() || e.is_timeout() => {
-                match build_req(&self.direct_http).send().await {
-                    Ok(resp) => {
-                        PREFER_DIRECT_HTTP.store(true, std::sync::atomic::Ordering::Relaxed);
-                        Ok(resp)
-                    }
-                    Err(_) => Err(e),
-                }
             }
-            Err(e) => Err(e),
-        }
+        })
+        .await
     }
 
     fn extract_err_message(status: reqwest::StatusCode, text: &str) -> String {
@@ -1647,6 +1651,27 @@ impl CloudClient {
         ipc_abi: u32,
         allow_split_ota: bool,
     ) -> Result<AppUpdateCheckView, String> {
+        Box::pin(self.check_smart_app_update_unboxed(
+            product,
+            platform_slot,
+            native_version,
+            effective_version,
+            ipc_abi,
+            allow_split_ota,
+        ))
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn check_smart_app_update_unboxed(
+        &self,
+        product: &str,
+        platform_slot: &str,
+        native_version: &str,
+        effective_version: &str,
+        ipc_abi: u32,
+        allow_split_ota: bool,
+    ) -> Result<AppUpdateCheckView, String> {
         if !allow_split_ota {
             return self
                 .check_latest_release(product, platform_slot, effective_version)
@@ -1808,6 +1833,19 @@ impl CloudClient {
     }
 
     pub async fn download_verified_release_package(
+        download_url: &str,
+        expected_sha256: &str,
+        dest_path: &std::path::Path,
+    ) -> Result<std::path::PathBuf, String> {
+        Box::pin(Self::download_verified_release_package_unboxed(
+            download_url,
+            expected_sha256,
+            dest_path,
+        ))
+        .await
+    }
+
+    async fn download_verified_release_package_unboxed(
         download_url: &str,
         expected_sha256: &str,
         dest_path: &std::path::Path,
@@ -2286,6 +2324,34 @@ async fn connect_via_relay_paths(
     preferred_self_hosted: Option<&SelfHostedRelayNode>,
     preferred_official_node_id: Option<&str>,
 ) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
+    Box::pin(connect_via_relay_paths_unboxed(
+        cloud,
+        access_token,
+        self_user_id,
+        self_device_id,
+        self_device_name,
+        self_os,
+        target_device_id,
+        security_pin,
+        preferred_self_hosted,
+        preferred_official_node_id,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connect_via_relay_paths_unboxed(
+    cloud: Option<&CloudClient>,
+    access_token: Option<&str>,
+    self_user_id: Option<&str>,
+    self_device_id: &str,
+    self_device_name: &str,
+    self_os: &str,
+    target_device_id: &str,
+    security_pin: Option<String>,
+    preferred_self_hosted: Option<&SelfHostedRelayNode>,
+    preferred_official_node_id: Option<&str>,
+) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
     if !self_device_id.trim().is_empty() && self_device_id.trim() == target_device_id.trim() {
         return Err("self_connection_forbidden: 不能远程连接本机自身".into());
     }
@@ -2457,6 +2523,13 @@ pub async fn probe_official_relay_rtts(
     cloud: &CloudClient,
     access_token: &str,
 ) -> Vec<RelayNodeRttProbe> {
+    Box::pin(probe_official_relay_rtts_unboxed(cloud, access_token)).await
+}
+
+async fn probe_official_relay_rtts_unboxed(
+    cloud: &CloudClient,
+    access_token: &str,
+) -> Vec<RelayNodeRttProbe> {
     let cache = RELAY_RTT_TABLE_CACHE.get_or_init(|| RwLock::new(None));
     if let Ok(guard) = cache.read()
         && let Some((ref base, ref list, ts)) = *guard
@@ -2528,6 +2601,13 @@ pub async fn probe_official_relay_rtts(
 /// Fast cold-start Official Relay RTT probe (`<= 280ms` total budget, exits immediately once `>= 2`
 /// sub-45ms regional edge nodes reply) so even the very first session routes to the nearest node.
 async fn probe_official_relay_rtts_fast(
+    cloud: &CloudClient,
+    access_token: &str,
+) -> Vec<RelayNodeRttProbe> {
+    Box::pin(probe_official_relay_rtts_fast_unboxed(cloud, access_token)).await
+}
+
+async fn probe_official_relay_rtts_fast_unboxed(
     cloud: &CloudClient,
     access_token: &str,
 ) -> Vec<RelayNodeRttProbe> {
@@ -2809,6 +2889,38 @@ fn maybe_spawn_p2p_session_telemetry(
 
 #[allow(clippy::too_many_arguments)]
 async fn smart_connect_mesh_node_internal(
+    cloud: Option<&CloudClient>,
+    access_token: Option<&str>,
+    self_user_id: Option<&str>,
+    self_device_id: &str,
+    self_device_name: &str,
+    self_os: &str,
+    node: &MeshNodeSummary,
+    security_pin: Option<String>,
+    preferred_self_hosted: Option<&SelfHostedRelayNode>,
+    preferred_official_node_id: Option<&str>,
+    direct_only: bool,
+) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
+    // Heap-box the dual-stack Direct-P2P + STUN hole-punch + Relay race state machine so
+    // Tauri IPC commands (especially on Android's 1 MiB WebView IPC thread) stay tiny on stack.
+    Box::pin(smart_connect_mesh_node_internal_unboxed(
+        cloud,
+        access_token,
+        self_user_id,
+        self_device_id,
+        self_device_name,
+        self_os,
+        node,
+        security_pin,
+        preferred_self_hosted,
+        preferred_official_node_id,
+        direct_only,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn smart_connect_mesh_node_internal_unboxed(
     cloud: Option<&CloudClient>,
     access_token: Option<&str>,
     self_user_id: Option<&str>,
@@ -3176,7 +3288,7 @@ async fn smart_connect_mesh_node_internal(
                 extra
             }
         };
-        tokio::pin!(punch_fut);
+        let mut punch_fut = Box::pin(punch_fut);
 
         loop {
             if !wan_launched && set.is_empty() && !lan_beacon_pending {
@@ -3272,7 +3384,7 @@ async fn smart_connect_mesh_node_internal(
     };
     let relay_tiebreak = Duration::from_millis(relay_tiebreak_ms);
 
-    tokio::pin!(direct_p2p_fut);
+    let mut direct_p2p_fut = Box::pin(direct_p2p_fut);
     if !head_start.is_zero() {
         let timer = tokio::time::sleep(head_start);
         tokio::pin!(timer);
@@ -4309,5 +4421,112 @@ mod tests {
         let dead = measure_relay_rtt_ms("ws://127.0.0.1:9").await;
         assert!(dead.is_none(), "unreachable relay port must return None");
         srv.abort();
+    }
+
+    /// Regression guard for Android 1 MiB JVM WebView IPC thread (`Ipc.kt` -> `tokio::spawn`):
+    /// every connection/OTA `Future` returned across crate boundaries MUST be heap-boxed (`<= 1 KiB`)
+    /// so passing unpolled futures by value into `tauri::async_runtime::spawn` can never overflow stack.
+    #[test]
+    fn connection_and_ota_futures_fit_strict_mobile_ipc_stack_budget() {
+        let cloud = CloudClient::new("https://cloud.kukuvm.com");
+        let node = MeshNodeSummary {
+            device_id: "kcremote-target".into(),
+            user_id: "u-1".into(),
+            display_name: "WinHost".into(),
+            os_platform: "windows".into(),
+            node_kind: RemoteNodeKind::WindowsDesktop,
+            apk_flavor: None,
+            online: true,
+            krp_port: 17582,
+            lan_addrs: vec!["192.168.1.10:17582".into()],
+            wan_addrs: vec!["203.0.113.10:17582".into()],
+            requires_pin: false,
+            targets: Vec::new(),
+            last_seen_ms: 0,
+        };
+
+        let smart_fut = smart_connect_mesh_node(
+            Some(&cloud),
+            Some("tok"),
+            Some("u-1"),
+            "ctrl-1",
+            "Phone",
+            "android",
+            &node,
+            None,
+            None,
+            None,
+        );
+        let smart_sz = std::mem::size_of_val(&smart_fut);
+        assert!(
+            smart_sz <= 1024,
+            "smart_connect_mesh_node future too large ({smart_sz} B > 1024 B); risk of Android IPC stack overflow"
+        );
+
+        let p2p_fut = probe_direct_p2p_only(
+            Some(&cloud),
+            Some("tok"),
+            Some("u-1"),
+            "ctrl-1",
+            "Phone",
+            "android",
+            &node,
+            None,
+        );
+        let p2p_sz = std::mem::size_of_val(&p2p_fut);
+        assert!(
+            p2p_sz <= 1024,
+            "probe_direct_p2p_only future too large ({p2p_sz} B > 1024 B)"
+        );
+
+        let direct_cli_fut = crate::client::KrpRemoteClient::connect_with_account(
+            "127.0.0.1:17582",
+            "Phone",
+            "android",
+            None,
+            None,
+            None,
+        );
+        let direct_cli_sz = std::mem::size_of_val(&direct_cli_fut);
+        assert!(
+            direct_cli_sz <= 1024,
+            "KrpRemoteClient::connect_with_account future too large ({direct_cli_sz} B > 1024 B)"
+        );
+
+        let relay_cli_fut = crate::client::KrpRemoteClient::connect_via_relay_with_account(
+            "wss://relay.kukuvm.com/v1/relay/test",
+            TransportPathKind::OfficialRelay,
+            "Phone",
+            "android",
+            None,
+            None,
+            None,
+        );
+        let relay_cli_sz = std::mem::size_of_val(&relay_cli_fut);
+        assert!(
+            relay_cli_sz <= 1024,
+            "KrpRemoteClient::connect_via_relay_with_account future too large ({relay_cli_sz} B > 1024 B)"
+        );
+
+        let ws_fut = crate::ws::client_ws_connect_with_caps("wss://relay.kukuvm.com/krp", "/krp");
+        let ws_sz = std::mem::size_of_val(&ws_fut);
+        assert!(
+            ws_sz <= 512,
+            "client_ws_connect_with_caps future too large ({ws_sz} B > 512 B)"
+        );
+
+        let upd_fut = cloud.check_smart_app_update(
+            "kuku-remote",
+            "android-arm64",
+            "0.1.8.0038",
+            "0.1.8.0038",
+            1,
+            true,
+        );
+        let upd_sz = std::mem::size_of_val(&upd_fut);
+        assert!(
+            upd_sz <= 1024,
+            "check_smart_app_update future too large ({upd_sz} B > 1024 B)"
+        );
     }
 }
