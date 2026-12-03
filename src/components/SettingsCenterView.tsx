@@ -470,7 +470,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   };
 
   const [remoteChangelogs, setRemoteChangelogs] = useState<PublicChangelogEntry[] | null>(null);
+  const [preferPasswordTab, setPreferPasswordTab] = useState(false);
   const isZhLocale = language.toLowerCase().startsWith("zh");
+
+  useEffect(() => {
+    if (agentHostStatus && !agentHostStatus.dynamic_token_enabled && agentHostStatus.has_static_pin) {
+      setPreferPasswordTab(true);
+    } else if (agentHostStatus?.dynamic_token_enabled && !agentHostStatus?.has_static_pin) {
+      setPreferPasswordTab(false);
+    }
+  }, [agentHostStatus?.dynamic_token_enabled, agentHostStatus?.has_static_pin]);
 
   useEffect(() => {
     let cancelled = false;
@@ -1939,122 +1948,193 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </div>
                       )}
 
-                      <div style={{ display: "flex", gap: 6, alignItems: "center", marginTop: 2 }}>
-                        <input
-                          className="kr-input"
-                          type="password"
-                          style={{ flex: 1, minWidth: 0 }}
-                          value={agentPinDraft}
-                          onChange={(e) => setAgentPinDraft(e.target.value)}
-                          placeholder={
-                            agentHostStatus.has_static_pin
-                              ? t("agentShield.pinSetPlaceholderActive")
-                              : t("agentShield.pinSectionLabel")
-                          }
-                        />
-                        <button
-                          className="kr-btn"
-                          disabled={agentPinDraft.trim().length < 8}
-                          onClick={() => onSaveAgentPin(agentPinDraft.trim())}
-                        >
-                          {t("agentShield.pinSetBtn")}
-                        </button>
-                        {agentHostStatus.has_static_pin && (
-                          <button className="kr-btn" onClick={() => onSaveAgentPin(null)}>
-                            {t("agentShield.pinClearBtn")}
-                          </button>
-                        )}
-                      </div>
-
+                      {/* Exclusive 2-Way Credential Mode Switcher ("动态安全码 vs 自定义连接密码 二选一") */}
                       <div
                         style={{
                           borderTop: "1px solid var(--border-subtle)",
-                          paddingTop: 9,
+                          paddingTop: 10,
                           display: "flex",
                           flexDirection: "column",
-                          gap: 7,
+                          gap: 9,
                         }}
                       >
-                        <label
-                          style={{
-                            display: "flex",
-                            alignItems: "center",
-                            justifyContent: "space-between",
-                            gap: 8,
-                            cursor: "pointer",
-                          }}
-                        >
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                              {t("kuku.secDynamicTokenTitle")}
-                            </div>
-                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                              {t("kuku.secDynamicTokenDesc")}
-                            </div>
+                        <div>
+                          <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                            {t("kuku.secCredentialModeTitle")}
                           </div>
-                          <input
-                            type="checkbox"
-                            checked={Boolean(agentHostStatus.dynamic_token_enabled)}
-                            disabled={Boolean(
-                              !agentHostStatus.has_static_pin &&
-                                !agentHostStatus.manual_approval_enabled
-                            )}
-                            onChange={(e) =>
-                              onUpdateSecurityOptions({ dynamicTokenEnabled: e.target.checked })
-                            }
-                          />
-                        </label>
+                          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                            {t("kuku.secCredentialModeSub")}
+                          </div>
+                        </div>
 
-                        {agentHostStatus.dynamic_token_enabled && agentHostStatus.dynamic_token && (
-                          <div
-                            style={{
-                              padding: "8px 10px",
-                              borderRadius: 9,
-                              background: "var(--bg-elevated)",
-                              border: "1px solid var(--accent-border)",
-                              display: "flex",
-                              alignItems: "center",
-                              justifyContent: "space-between",
-                              gap: 8,
-                              flexWrap: "wrap",
-                            }}
-                          >
-                            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                              <span
+                        {(() => {
+                          const isPasswordModeActive = Boolean(
+                            !agentHostStatus.dynamic_token_enabled && agentHostStatus.has_static_pin
+                          );
+                          const showPasswordPanel = isPasswordModeActive || preferPasswordTab;
+                          return (
+                            <>
+                              <div
                                 style={{
-                                  fontSize: 15,
-                                  fontWeight: 700,
-                                  letterSpacing: "0.08em",
-                                  fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                                  color: "var(--accent-text)",
+                                  display: "grid",
+                                  gridTemplateColumns: "1fr 1fr",
+                                  gap: 6,
+                                  padding: 4,
+                                  borderRadius: 10,
+                                  background: "var(--bg-elevated)",
+                                  border: "1px solid var(--border-subtle)",
                                 }}
                               >
-                                {formatDynamicTokenDisplay(agentHostStatus.dynamic_token)}
-                              </span>
-                              <span style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                                {t("kuku.secDynamicTokenTtl", { time: tokenCountdown })}
-                              </span>
-                            </div>
-                            <div style={{ display: "flex", gap: 6 }}>
-                              <button
-                                type="button"
-                                className="kr-btn"
-                                style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
-                                onClick={() => onCopyDynamicToken(agentHostStatus.dynamic_token!)}
-                              >
-                                {t("kuku.secDynamicTokenCopy")}
-                              </button>
-                              <button
-                                type="button"
-                                className="kr-btn"
-                                style={{ height: 28, minHeight: 28, padding: "0 9px", fontSize: 11.5 }}
-                                onClick={onRotateDynamicToken}
-                              >
-                                {t("kuku.secDynamicTokenRotate")}
-                              </button>
-                            </div>
-                          </div>
-                        )}
+                                <button
+                                  type="button"
+                                  className={`kr-btn ${!showPasswordPanel ? "primary" : ""}`}
+                                  style={{ height: 32, minHeight: 32, fontSize: 12, padding: "0 8px" }}
+                                  onClick={() => {
+                                    setPreferPasswordTab(false);
+                                    if (!agentHostStatus.dynamic_token_enabled) {
+                                      onUpdateSecurityOptions({ dynamicTokenEnabled: true });
+                                    }
+                                  }}
+                                >
+                                  {t("kuku.secModeDynamicTab")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`kr-btn ${showPasswordPanel ? "primary" : ""}`}
+                                  style={{ height: 32, minHeight: 32, fontSize: 12, padding: "0 8px" }}
+                                  onClick={() => {
+                                    setPreferPasswordTab(true);
+                                    if (agentHostStatus.has_static_pin && agentHostStatus.dynamic_token_enabled) {
+                                      onUpdateSecurityOptions({ dynamicTokenEnabled: false });
+                                    }
+                                  }}
+                                >
+                                  {t("kuku.secModePasswordTab")}
+                                </button>
+                              </div>
+
+                              {!showPasswordPanel ? (
+                                <div
+                                  style={{
+                                    padding: "10px 12px",
+                                    borderRadius: 9,
+                                    background: "var(--bg-elevated)",
+                                    border: "1px solid var(--accent-border)",
+                                    display: "flex",
+                                    alignItems: "center",
+                                    justifyContent: "space-between",
+                                    gap: 8,
+                                    flexWrap: "wrap",
+                                  }}
+                                >
+                                  <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                                    <span
+                                      style={{
+                                        fontSize: 16,
+                                        fontWeight: 700,
+                                        letterSpacing: "0.08em",
+                                        fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                                        color: "var(--accent-text)",
+                                      }}
+                                    >
+                                      {agentHostStatus.dynamic_token
+                                        ? formatDynamicTokenDisplay(agentHostStatus.dynamic_token)
+                                        : "— — — —"}
+                                    </span>
+                                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                      {t("kuku.secDynamicTokenTtl", { time: tokenCountdown })}
+                                    </span>
+                                  </div>
+                                  <div style={{ display: "flex", gap: 6 }}>
+                                    {agentHostStatus.dynamic_token && (
+                                      <button
+                                        type="button"
+                                        className="kr-btn"
+                                        style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                                        onClick={() => onCopyDynamicToken(agentHostStatus.dynamic_token!)}
+                                      >
+                                        {t("kuku.secDynamicTokenCopy")}
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      className="kr-btn"
+                                      style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                                      onClick={onRotateDynamicToken}
+                                    >
+                                      {t("kuku.secDynamicTokenRotate")}
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div
+                                  style={{
+                                    padding: "10px 12px",
+                                    borderRadius: 9,
+                                    background: "var(--bg-elevated)",
+                                    border: `1px solid ${
+                                      isPasswordModeActive ? "var(--online-border)" : "var(--border-subtle)"
+                                    }`,
+                                    display: "flex",
+                                    flexDirection: "column",
+                                    gap: 8,
+                                  }}
+                                >
+                                  <div
+                                    style={{
+                                      fontSize: 11.5,
+                                      fontWeight: isPasswordModeActive ? 600 : 400,
+                                      color: isPasswordModeActive
+                                        ? "var(--online-text)"
+                                        : "var(--text-secondary)",
+                                      lineHeight: 1.45,
+                                    }}
+                                  >
+                                    {isPasswordModeActive
+                                      ? t("kuku.secModePasswordActiveHint")
+                                      : t("kuku.secModePasswordSetupHint")}
+                                  </div>
+                                  <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                                    <input
+                                      className="kr-input"
+                                      type="password"
+                                      style={{ flex: "1 1 180px", minWidth: 0 }}
+                                      value={agentPinDraft}
+                                      onChange={(e) => setAgentPinDraft(e.target.value)}
+                                      placeholder={
+                                        agentHostStatus.has_static_pin
+                                          ? t("agentShield.pinSetPlaceholderActive")
+                                          : t("agentShield.pinSectionLabel")
+                                      }
+                                    />
+                                    <button
+                                      type="button"
+                                      className="kr-btn primary"
+                                      disabled={agentPinDraft.trim().length < 8}
+                                      onClick={() => {
+                                        onSaveAgentPin(agentPinDraft.trim());
+                                      }}
+                                    >
+                                      {t("kuku.secSaveAndActivatePwdBtn")}
+                                    </button>
+                                    {agentHostStatus.has_static_pin && (
+                                      <button
+                                        type="button"
+                                        className="kr-btn"
+                                        onClick={() => {
+                                          setPreferPasswordTab(false);
+                                          onSaveAgentPin(null);
+                                        }}
+                                      >
+                                        {t("agentShield.pinClearBtn")}
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </>
+                          );
+                        })()}
                       </div>
 
                       <label

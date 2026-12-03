@@ -94,6 +94,98 @@ pub struct PersistedCloudSession {
     pub lease: DeviceMeshLease,
 }
 
+static ACTIVE_CLOUD_LEASE: OnceLock<RwLock<Option<DeviceMeshLease>>> = OnceLock::new();
+static TRUSTED_CLOUD_AUTHORITY_PUBKEY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static CLOUD_AUTHORITY_CACHE_DIR: OnceLock<RwLock<Option<std::path::PathBuf>>> = OnceLock::new();
+
+tokio::task_local! {
+    static SCOPED_EXPECTED_HOST_ID: String;
+}
+
+pub async fn with_expected_target_host_id<F: std::future::Future>(
+    host_id: impl Into<String>,
+    fut: F,
+) -> F::Output {
+    let hid = host_id.into();
+    if hid.trim().is_empty() {
+        fut.await
+    } else {
+        SCOPED_EXPECTED_HOST_ID.scope(hid, fut).await
+    }
+}
+
+pub fn current_expected_target_host_id() -> Option<String> {
+    SCOPED_EXPECTED_HOST_ID
+        .try_with(|s| s.trim().to_owned())
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+pub fn init_cloud_authority_cache_dir(dir: &Path) {
+    if let Ok(mut g) = CLOUD_AUTHORITY_CACHE_DIR
+        .get_or_init(|| RwLock::new(None))
+        .write()
+    {
+        *g = Some(dir.to_path_buf());
+    }
+    if let Ok(raw) = fs::read_to_string(dir.join("cloud_authority_pubkey.txt")) {
+        set_trusted_cloud_authority_pubkey(Some(raw.trim()));
+    }
+}
+
+pub fn set_active_cloud_lease(lease: Option<DeviceMeshLease>) {
+    let lock = ACTIVE_CLOUD_LEASE.get_or_init(|| RwLock::new(None));
+    if let Ok(mut g) = lock.write() {
+        *g = lease;
+    }
+}
+
+pub fn active_cloud_lease() -> Option<DeviceMeshLease> {
+    ACTIVE_CLOUD_LEASE
+        .get_or_init(|| RwLock::new(None))
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+}
+
+pub fn set_trusted_cloud_authority_pubkey(pubkey_hex: Option<&str>) {
+    let Some(clean) = pubkey_hex
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
+    else {
+        return;
+    };
+    let lock = TRUSTED_CLOUD_AUTHORITY_PUBKEY.get_or_init(|| RwLock::new(None));
+    if let Ok(mut g) = lock.write() {
+        *g = Some(clean.clone());
+    }
+    if let Some(dir) = CLOUD_AUTHORITY_CACHE_DIR
+        .get_or_init(|| RwLock::new(None))
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+    {
+        let _ = fs::create_dir_all(&dir);
+        let _ = fs::write(dir.join("cloud_authority_pubkey.txt"), &clean);
+    }
+}
+
+pub fn trusted_cloud_authority_pubkey() -> Option<String> {
+    if let Some(pk) = TRUSTED_CLOUD_AUTHORITY_PUBKEY
+        .get_or_init(|| RwLock::new(None))
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+    {
+        return Some(pk);
+    }
+    CACHED_OFFICIAL_RELAY_CERTS
+        .get_or_init(|| RwLock::new(None))
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|(_, pk, _, _)| pk.clone()))
+}
+
 fn write_private_json_atomic<T: Serialize + ?Sized>(
     dir: &Path,
     filename: &str,
@@ -116,15 +208,21 @@ fn write_private_json_atomic<T: Serialize + ?Sized>(
 }
 
 pub fn save_cloud_session(dir: &Path, session: &PersistedCloudSession) -> Result<(), String> {
+    init_cloud_authority_cache_dir(dir);
+    set_active_cloud_lease(Some(session.lease.clone()));
     write_private_json_atomic(dir, "cloud_session.json", session)
 }
 
 pub fn load_cloud_session(dir: &Path) -> Option<PersistedCloudSession> {
+    init_cloud_authority_cache_dir(dir);
     let raw = fs::read_to_string(dir.join("cloud_session.json")).ok()?;
-    serde_json::from_str(&raw).ok()
+    let parsed: PersistedCloudSession = serde_json::from_str(&raw).ok()?;
+    set_active_cloud_lease(Some(parsed.lease.clone()));
+    Some(parsed)
 }
 
 pub fn clear_cloud_session(dir: &Path) {
+    set_active_cloud_lease(None);
     let _ = fs::remove_file(dir.join("cloud_session.json"));
 }
 
@@ -836,6 +934,7 @@ pub fn cache_official_relay_certs(
     authority_pubkey_hex: Option<&str>,
     certs: Vec<OfficialRelayNodeCert>,
 ) {
+    set_trusted_cloud_authority_pubkey(authority_pubkey_hex);
     if certs.is_empty() {
         return;
     }
@@ -1402,6 +1501,27 @@ impl CloudClient {
         resp.json::<Vec<MeshNodeSummary>>()
             .await
             .map_err(|e| format!("invalid mesh node list: {e}"))
+    }
+
+    pub async fn resolve_mesh_peer(
+        &self,
+        access_token: &str,
+        peer_code: &str,
+    ) -> Result<MeshNodeSummary, String> {
+        let url = format!("{}/v1/mesh/peers/resolve", self.base_url);
+        let body = serde_json::json!({ "peer_code": peer_code.trim() });
+        let resp = self
+            .send_resilient(|c| c.post(&url).bearer_auth(access_token).json(&body))
+            .await
+            .map_err(|e| format!("resolve peer failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<MeshNodeSummary>()
+            .await
+            .map_err(|e| format!("invalid peer summary JSON: {e}"))
     }
 
     pub async fn open_relay_session(
@@ -3139,18 +3259,21 @@ async fn smart_connect_mesh_node_internal(
     // Tauri IPC commands (especially on Android's 1 MiB WebView IPC thread) stay tiny on stack.
     Box::pin(async move {
         let prior_pinned_pk = crate::e2ee::get_global_pinned_host_key(&node.device_id);
-        let (client, kind) = smart_connect_mesh_node_internal_unboxed(
-            cloud,
-            access_token,
-            self_user_id,
-            self_device_id,
-            self_device_name,
-            self_os,
-            node,
-            security_pin,
-            preferred_self_hosted,
-            preferred_official_node_id,
-            direct_only,
+        let (client, kind) = with_expected_target_host_id(
+            node.device_id.clone(),
+            smart_connect_mesh_node_internal_unboxed(
+                cloud,
+                access_token,
+                self_user_id,
+                self_device_id,
+                self_device_name,
+                self_os,
+                node,
+                security_pin,
+                preferred_self_hosted,
+                preferred_official_node_id,
+                direct_only,
+            ),
         )
         .await?;
         let req_hid = node.device_id.trim();
@@ -3189,6 +3312,8 @@ async fn smart_connect_mesh_node_internal(
 
 fn is_terminal_host_auth_error(err: &str) -> bool {
     err.contains("pin_or_token_required")
+        || err.contains("invalid_pin_or_token")
+        || err.contains("unauthorized")
         || err.contains("auth_required")
         || err.contains("rate_limited")
         || err.contains("HOST_IDENTITY_MISMATCH")
@@ -3196,8 +3321,11 @@ fn is_terminal_host_auth_error(err: &str) -> bool {
         || err.contains("cross_account")
         || err.contains("安全码")
         || err.contains("安全密码")
+        || err.contains("连接密码")
         || err.contains("安全令牌")
+        || err.contains("动态口令")
         || err.contains("防爆破")
+        || err.contains("保护锁定")
         || err.contains("被控端已拒绝")
 }
 
@@ -3218,13 +3346,19 @@ async fn smart_connect_mesh_node_internal_unboxed(
     if !self_device_id.trim().is_empty() && self_device_id.trim() == node.device_id.trim() {
         return Err("self_connection_forbidden: 不能远程连接本机自身".into());
     }
-    if let Some(caller_uid) = self_user_id
-        && !node.user_id.is_empty() && caller_uid != node.user_id {
-            return Err(
-                "cross-account control is disabled: target device belongs to another KuKu account"
-                    .into(),
-            );
-        }
+    let has_explicit_pin = security_pin
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_explicit_pin
+        && let Some(caller_uid) = self_user_id
+        && !node.user_id.is_empty()
+        && caller_uid != node.user_id
+    {
+        return Err(
+            "cross-account control is disabled: target device belongs to another KuKu account"
+                .into(),
+        );
+    }
 
     let net_prof = crate::net_profile::active_network_profile();
     let has_cloud_token = cloud.is_some()
@@ -3387,6 +3521,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
     let os_for_p2p = self_os.to_owned();
     let target_for_p2p = node.device_id.clone();
     let pin_for_p2p = security_pin.clone();
+    let has_any_direct_cands = !lan_only_direct.is_empty() || !wan_direct.is_empty();
 
     let direct_p2p_fut = async move {
         let mut tried: HashSet<String> = HashSet::new();
@@ -3428,9 +3563,22 @@ async fn smart_connect_mesh_node_internal_unboxed(
         // Phase 1 (`t=0ms`): Immediately dial physical-NIC same-subnet LAN candidates AND fire
         // instant UDP unicast/broadcast discovery (`<4ms`) so LAN connects at native speed without
         // Clash/Surge/Mihomo `utun` WAN fake SYN-ACK interference!
+        // When `has_explicit_pin` is true, serialize direct KRP `Hello` probes (`1` active at a time)
+        // so a single typo by the user NEVER consumes 4-6 brute-force failure slots in parallel!
+        let mut deferred_pin_addrs: std::collections::VecDeque<String> =
+            std::collections::VecDeque::new();
+        let enqueue_probe = |set: &mut tokio::task::JoinSet<_>,
+                             deferred: &mut std::collections::VecDeque<String>,
+                             addr: String| {
+            if has_explicit_pin && !set.is_empty() {
+                deferred.push_back(addr);
+            } else {
+                spawn_probe(set, addr);
+            }
+        };
         for addr in &lan_only_direct {
             if tried.insert(addr.clone()) {
-                spawn_probe(&mut set, addr.clone());
+                enqueue_probe(&mut set, &mut deferred_pin_addrs, addr.clone());
             }
         }
         let mut lan_beacon_pending = !target_for_p2p.trim().is_empty();
@@ -3445,7 +3593,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
         if wan_launched {
             for addr in &wan_direct {
                 if tried.insert(addr.clone()) {
-                    spawn_probe(&mut set, addr.clone());
+                    enqueue_probe(&mut set, &mut deferred_pin_addrs, addr.clone());
                 }
             }
         }
@@ -3580,18 +3728,28 @@ async fn smart_connect_mesh_node_internal_unboxed(
         let mut punch_fut = Box::pin(punch_fut);
 
         loop {
-            if !wan_launched && set.is_empty() && !lan_beacon_pending {
+            while (!has_explicit_pin || set.is_empty())
+                && let Some(next_addr) = deferred_pin_addrs.pop_front()
+            {
+                spawn_probe(&mut set, next_addr);
+            }
+            if !wan_launched && set.is_empty() && deferred_pin_addrs.is_empty() && !lan_beacon_pending {
                 wan_launched = true;
                 for addr in &wan_direct {
                     if tried.insert(addr.clone()) {
-                        spawn_probe(&mut set, addr.clone());
+                        enqueue_probe(&mut set, &mut deferred_pin_addrs, addr.clone());
                     }
                 }
                 if want_wan_punch {
                     punch_pending = true;
                 }
             }
-            if !punch_pending && !lan_beacon_pending && wan_launched && set.is_empty() {
+            if !punch_pending
+                && !lan_beacon_pending
+                && wan_launched
+                && set.is_empty()
+                && deferred_pin_addrs.is_empty()
+            {
                 return Err::<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String>(
                     best_auth_err.unwrap_or_else(|| "direct P2P unreachable".into()),
                 );
@@ -3601,7 +3759,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     wan_launched = true;
                     for addr in &wan_direct {
                         if tried.insert(addr.clone()) {
-                            spawn_probe(&mut set, addr.clone());
+                            enqueue_probe(&mut set, &mut deferred_pin_addrs, addr.clone());
                         }
                     }
                     if want_wan_punch {
@@ -3615,14 +3773,14 @@ async fn smart_connect_mesh_node_internal_unboxed(
                             && !live_lan_addr.ends_with(":0")
                             && tried.insert(live_lan_addr.clone())
                         {
-                            spawn_probe(&mut set, live_lan_addr);
+                            enqueue_probe(&mut set, &mut deferred_pin_addrs, live_lan_addr);
                         }
                 }
                 extra = &mut punch_fut, if punch_pending => {
                     punch_pending = false;
                     for a in extra {
                         if !a.is_empty() && !a.ends_with(":0") && tried.insert(a.clone()) {
-                            spawn_probe(&mut set, a);
+                            enqueue_probe(&mut set, &mut deferred_pin_addrs, a);
                         }
                     }
                 }
@@ -3668,12 +3826,17 @@ async fn smart_connect_mesh_node_internal_unboxed(
     // - Pure IPv4 WAN (`wan_ipv4_head_start_ms = 0` default) races Direct P2P + STUN Punch + Relay
     //   concurrently at `t=0ms` with `relay_p2p_tiebreak_ms` (`120ms` default) so Symmetric-NAT WAN
     //   connects 380ms faster while Cone-NAT P2P still wins cleanly!
-    let head_start = if same_lan_subnet {
+    let base_head_start = if same_lan_subnet {
         Duration::from_millis(net_prof.lan_head_start_ms as u64)
     } else if has_ipv6_or_cgnat_candidate {
         Duration::from_millis(net_prof.ipv6_head_start_ms as u64)
     } else {
         Duration::from_millis(net_prof.wan_ipv4_head_start_ms as u64)
+    };
+    let head_start = if has_explicit_pin && has_any_direct_cands {
+        base_head_start.max(Duration::from_millis(320))
+    } else {
+        base_head_start
     };
     let relay_tiebreak_ms = if udp_punch_ok && has_cloud_token {
         (net_prof.relay_p2p_tiebreak_ms as u64).max(260)
@@ -3977,6 +4140,14 @@ pub fn spawn_cloud_mesh_agent(
                 }
                 Ok((stream, mut rx_buf)) => {
                     origin_idx = 0;
+                    if trusted_cloud_authority_pubkey().is_none() {
+                        let base_for_pk = active_base_url.clone();
+                        tokio::spawn(async move {
+                            if let Ok(pk) = CloudClient::new(&base_for_pk).fetch_authority_pubkey().await {
+                                set_trusted_cloud_authority_pubkey(Some(&pk));
+                            }
+                        });
+                    }
                     let (mut reader, mut writer) = tokio::io::split(stream);
                 let mut reg_now = registration.clone();
                 if let Some(ref b) = host_backend {

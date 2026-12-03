@@ -333,8 +333,13 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn requires_pin(&self) -> bool;
     fn verify_pin(&self, pin: Option<&str>) -> bool;
     /// Signed-in owner KuKu `user_id`. When `Some`, strict same-account isolation rejects any
-    /// controller not signed into the exact same `user_id` (`"cross_account_forbidden"`).
+    /// controller not signed into the exact same `user_id` unless a valid channel-bound credential is supplied.
     fn bound_account_user_id(&self) -> Option<String> {
+        None
+    }
+    /// Trusted Official Cloud Ed25519 Authority public key (`64` hex chars) used to verify
+    /// `DeviceMeshLease` signatures for same-account Official Node connections.
+    fn trusted_cloud_authority_pubkey(&self) -> Option<String> {
         None
     }
     fn entitlement_policy(&self) -> EntitlementPolicy {
@@ -3686,6 +3691,7 @@ async fn handle_rpc_text(
         controller_pubkey_hex,
         controller_transcript_sig_hex,
         trust_this_device,
+        account_lease,
         ..
     } = &req
     {
@@ -3770,33 +3776,81 @@ async fn handle_rpc_text(
                 true,
             );
         }
-        if let Some(host_uid) = backend.bound_account_user_id()
-            && account_user_id.as_deref() != Some(host_uid.as_str())
-        {
-            *authenticated = false;
-            *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
-            let _ = auth_failures.record_pin_failure(peer_ip, verified_ctrl_pubkey.as_deref());
-            backend.on_security_event(
-                "auth_cross_account_blocked",
-                session_id,
-                Some(&format!("client={client_name} platform={client_platform}")),
-            );
-            let fatal = *failed_auth_attempts >= 3;
-            return (
-                vec![KrpRpcMessage::Error {
-                    code: "cross_account_forbidden".into(),
-                    message: "cross-account control is disabled: only devices signed into the same KuKu account may connect".into(),
-                }],
-                fatal,
-            );
+        let supplied_bound_proof = pin_channel_binding_hex
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let is_cross_account = backend
+            .bound_account_user_id()
+            .as_deref()
+            .is_some_and(|host_uid| account_user_id.as_deref() != Some(host_uid));
+
+        // Cross-account / unsigned-in callers WITHOUT an explicit password/security-code proof
+        // (and not already enrolled in `trusted_controllers.json`) are rejected immediately!
+        // Callers who DO supply `pin_channel_binding_hex` (`密码连接`: Peer ID / IP + Security Code or Custom Password)
+        // proceed into strict channel-bound credential verification below!
+        if is_cross_account && supplied_bound_proof.is_none() {
+            let pre_trusted = verified_ctrl_pubkey
+                .as_deref()
+                .and_then(|pk| backend.verify_trusted_controller(pk));
+            if pre_trusted.is_none() {
+                *authenticated = false;
+                *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
+                let _ = auth_failures.record_pin_failure(peer_ip, verified_ctrl_pubkey.as_deref());
+                backend.on_security_event(
+                    "auth_cross_account_blocked",
+                    session_id,
+                    Some(&format!("client={client_name} platform={client_platform}")),
+                );
+                let fatal = *failed_auth_attempts >= 3;
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "cross_account_forbidden".into(),
+                        message: "cross-account control is disabled: only devices signed into the same KuKu account may connect (or supply a valid Security Code / Password)".into(),
+                    }],
+                    fatal,
+                );
+            }
         }
 
+        // Cryptographically verify `DeviceMeshLease` against Official Cloud's Ed25519 Authority key:
+        // raw unsigned `Hello.account_user_id` strings NEVER satisfy same-account verification!
+        let verified_cloud_uid: Option<&str> = if !effective_self_hosted {
+            match (
+                account_lease.as_deref(),
+                backend.trusted_cloud_authority_pubkey(),
+            ) {
+                (Some(lease), Some(auth_pk))
+                    if lease
+                        .verify_with_authority_pubkey(&auth_pk, crate::cloud::now_epoch_ms())
+                        .is_ok()
+                        && account_user_id
+                            .as_deref()
+                            .is_none_or(|u| u == lease.user_id.as_str()) =>
+                {
+                    Some(lease.user_id.as_str())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         let mut trusted_enrolled = false;
-        let needs_verify = backend.requires_verification_for(
-            account_user_id.as_deref(),
-            effective_self_hosted,
-            is_lan,
-        );
+        let needs_verify = is_cross_account
+            || backend.requires_verification_for(
+                verified_cloud_uid,
+                effective_self_hosted,
+                is_lan,
+            );
+        if !needs_verify
+            && trust_this_device.unwrap_or(true)
+            && let Some(ref cpk) = verified_ctrl_pubkey
+        {
+            trusted_enrolled = backend
+                .enroll_trusted_controller(client_id, cpk, client_name, client_platform)
+                .is_some();
+        }
         if needs_verify {
             let (host_id_for_reconn, _, _) = backend.host_identity();
             // Step A: Fast zero-prompt path for ALREADY paired local-whitelist devices (`Ed25519`

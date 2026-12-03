@@ -31,14 +31,16 @@ pub use client::{
 pub use cloud::{
     AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
     PersistedCloudSession, PrivateNodeAnnounceMeta, RelayRateLimiter, StandbySelfHostedConfig,
-    cached_private_node_peers, clear_cloud_session, clear_standby_self_hosted,
-    connect_self_hosted_room, http_base_to_ws_signal, list_private_node_peers, load_cloud_session,
+    active_cloud_lease, cached_private_node_peers, clear_cloud_session, clear_standby_self_hosted,
+    connect_self_hosted_room, http_base_to_ws_signal, init_cloud_authority_cache_dir,
+    list_private_node_peers, load_cloud_session,
     load_self_hosted_relays, load_standby_self_hosted, measure_relay_rtt_ms, now_epoch_ms,
     probe_direct_p2p_only, probe_private_node_connection, register_trusted_self_hosted_ws_urls,
     reset_network_transports, save_cloud_session, save_self_hosted_relays,
-    save_standby_self_hosted, select_nearest_official_relay_node, smart_connect_mesh_node,
-    spawn_cloud_mesh_agent, spawn_private_node_standby_worker, spawn_standby_self_hosted_relay,
-    warmup_nearest_official_relay_nodes,
+    save_standby_self_hosted, select_nearest_official_relay_node, set_active_cloud_lease,
+    set_trusted_cloud_authority_pubkey, smart_connect_mesh_node, spawn_cloud_mesh_agent,
+    spawn_private_node_standby_worker, spawn_standby_self_hosted_relay,
+    trusted_cloud_authority_pubkey, warmup_nearest_official_relay_nodes,
 };
 pub use discovery::{
     DiscoveredPeer, detect_local_lan_ips, scan_lan_peers, spawn_lan_discovery_responder,

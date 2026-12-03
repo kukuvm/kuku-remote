@@ -377,6 +377,11 @@ impl LocalAgentHostBackend {
             .ok();
         let trusted_controllers = kuku_remote::TrustedControllerVault::load_or_create(&host_data_dir)
             .unwrap_or_else(|_| kuku_remote::TrustedControllerVault::in_memory());
+        let initial_dynamic_enabled = if decrypted_pin.is_some() {
+            saved_sec.dynamic_token_enabled
+        } else {
+            true
+        };
         let initial_host_name = saved_sec
             .custom_device_name
             .as_deref()
@@ -393,7 +398,7 @@ impl LocalAgentHostBackend {
             security_config_file,
             bound_user_id: RwLock::new(initial_bound_user_id),
             security_pin: RwLock::new(decrypted_pin),
-            dynamic_token_enabled: AtomicBool::new(saved_sec.dynamic_token_enabled),
+            dynamic_token_enabled: AtomicBool::new(initial_dynamic_enabled),
             dynamic_token_state: Mutex::new(DynamicTokenState::new_fresh(now_ms)),
             manual_approval_enabled: AtomicBool::new(saved_sec.manual_approval_enabled),
             require_verify_for_same_account: AtomicBool::new(saved_sec.require_verify_for_same_account),
@@ -1010,13 +1015,26 @@ impl LocalAgentHostBackend {
     }
 
     pub fn set_security_pin(&self, pin: Option<String>) {
+        let cleaned = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let has_custom_pwd = cleaned.is_some();
         if let Ok(mut g) = self.security_pin.write() {
-            *g = pin.filter(|s| !s.trim().is_empty());
+            *g = cleaned;
+        }
+        // Exclusive 2-way credential mode ("二选一"):
+        // - Saving a custom password activates Custom Password mode (`dynamic_token_enabled = false`).
+        // - Clearing the custom password switches back to 5-minute Dynamic Security Code mode (`true`).
+        self.dynamic_token_enabled
+            .store(!has_custom_pwd, Ordering::SeqCst);
+        if !has_custom_pwd
+            && let Ok(mut st) = self.dynamic_token_state.lock()
+        {
+            st.ensure_current(now_epoch_ms());
         }
         kuku_remote::clear_host_auth_brute_force_lockout(&self.host_id);
         kuku_remote::rotate_host_reconnect_secret_epoch();
         self.persist_security_settings();
         self.record_local_audit("security_pin_updated", "local_ui", None);
+        self.notify_guard_ui_changed();
     }
 
     pub fn set_security_options(
@@ -1038,11 +1056,13 @@ impl LocalAgentHostBackend {
         if let Some(v) = require_verify_for_same_account {
             self.require_verify_for_same_account.store(v, Ordering::SeqCst);
         }
-        // Zero Server-Trust: always keep at least one local verification mechanism active
-        if !self.has_static_pin() && !self.manual_approval_enabled.load(Ordering::SeqCst) {
+        // Zero Server-Trust: if no custom password is set, keep 5-minute Dynamic Security Code active
+        if !self.has_static_pin() {
             self.dynamic_token_enabled.store(true, Ordering::SeqCst);
         }
+        kuku_remote::clear_host_auth_brute_force_lockout(&self.host_id);
         self.persist_security_settings();
+        self.notify_guard_ui_changed();
     }
 
     pub fn rotate_dynamic_token_now(&self) {
@@ -1053,6 +1073,7 @@ impl LocalAgentHostBackend {
         kuku_remote::clear_host_auth_brute_force_lockout(&self.host_id);
         kuku_remote::rotate_host_reconnect_secret_epoch();
         self.persist_security_settings();
+        self.notify_guard_ui_changed();
     }
 
     pub fn set_self_hosted_enforced(&self, enforced: bool) {
@@ -1071,12 +1092,13 @@ impl LocalAgentHostBackend {
             .unwrap_or(false)
     }
 
-    /// Zero Server-Trust invariant: whenever neither a static Security Code nor Manual Approval
-    /// is configured, the 5-minute rotating local `dynamic_token` (`XXXX-XXXX`) is automatically
-    /// active so remote hosting NEVER operates with zero local credentials.
+    /// Exclusive 2-way credential mode ("二选一"):
+    /// - Returns `true` when 5-minute Dynamic Security Code mode is active (default, or whenever no
+    ///   custom password has been configured).
+    /// - Returns `false` when Custom Static Password mode is active (`has_static_pin() == true` and
+    ///   `dynamic_token_enabled == false`).
     pub fn effective_dynamic_token_enabled(&self) -> bool {
-        self.dynamic_token_enabled.load(Ordering::SeqCst)
-            || (!self.has_static_pin() && !self.manual_approval_enabled.load(Ordering::SeqCst))
+        self.dynamic_token_enabled.load(Ordering::SeqCst) || !self.has_static_pin()
     }
 
     pub fn has_any_active_verification(&self) -> bool {
@@ -1828,14 +1850,30 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.verify_pin_or_token(pin)
     }
 
+    fn trusted_cloud_authority_pubkey(&self) -> Option<String> {
+        kuku_remote::trusted_cloud_authority_pubkey()
+    }
+
     fn requires_verification_for(
         &self,
-        _client_account_uid: Option<&str>,
-        _is_self_hosted: bool,
+        verified_client_account_uid: Option<&str>,
+        is_self_hosted: bool,
         _is_lan: bool,
     ) -> bool {
-        // Zero Server-Trust: Cloud `account_user_id` NEVER bypasses local credential or paired
-        // `Ed25519` controller whitelist verification.
+        if is_self_hosted || self.self_hosted_enforced.load(Ordering::SeqCst) {
+            return true;
+        }
+        if self.require_verify_for_same_account.load(Ordering::SeqCst) {
+            return true;
+        }
+        if let (Some(client_uid), Some(host_uid)) = (
+            verified_client_account_uid.map(str::trim).filter(|s| !s.is_empty()),
+            self.bound_account_user_id(),
+        ) && !host_uid.starts_with("private:")
+            && client_uid == host_uid
+        {
+            return false;
+        }
         true
     }
 
@@ -1916,16 +1954,21 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let Some(given) = credential.map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
         };
+        if self.effective_dynamic_token_enabled() {
+            if let Ok(mut st) = self.dynamic_token_state.lock()
+                && st.matches(given, now_epoch_ms())
+            {
+                return true;
+            }
+            return false;
+        }
         if let Ok(guard) = self.security_pin.read()
             && let Some(ref expected) = *guard
-                && !expected.trim().is_empty() && given == expected.trim() {
-                    return true;
-                }
-        if self.effective_dynamic_token_enabled()
-            && let Ok(mut st) = self.dynamic_token_state.lock()
-                && st.matches(given, now_epoch_ms()) {
-                    return true;
-                }
+            && !expected.trim().is_empty()
+            && given == expected.trim()
+        {
+            return true;
+        }
         false
     }
 
@@ -1934,15 +1977,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if clean.is_empty() {
             return Some(false);
         }
-        if let Ok(guard) = self.security_pin.read()
-            && let Some(ref expected) = *guard
-                && !expected.trim().is_empty()
-                    && kuku_remote::verify_exact_pin_channel_binding(transcript_id, clean, expected)
-                {
-                    return Some(true);
-                }
-        if self.effective_dynamic_token_enabled()
-            && let Ok(mut st) = self.dynamic_token_state.lock() {
+        if self.effective_dynamic_token_enabled() {
+            if let Ok(mut st) = self.dynamic_token_state.lock() {
                 let now = now_epoch_ms();
                 st.ensure_current(now);
                 if kuku_remote::verify_dynamic_token_channel_binding(
@@ -1954,14 +1990,24 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 }
                 if now <= st.prev_grace_until_ms
                     && let Some(ref prev) = st.prev_token
-                        && kuku_remote::verify_dynamic_token_channel_binding(
-                            transcript_id,
-                            clean,
-                            prev,
-                        ) {
-                            return Some(true);
-                        }
+                    && kuku_remote::verify_dynamic_token_channel_binding(
+                        transcript_id,
+                        clean,
+                        prev,
+                    )
+                {
+                    return Some(true);
+                }
             }
+            return Some(false);
+        }
+        if let Ok(guard) = self.security_pin.read()
+            && let Some(ref expected) = *guard
+            && !expected.trim().is_empty()
+            && kuku_remote::verify_exact_pin_channel_binding(transcript_id, clean, expected)
+        {
+            return Some(true);
+        }
         Some(false)
     }
 
@@ -4184,5 +4230,137 @@ mod tests {
         .expect("fresh manual reconnect right after host disconnect must succeed immediately");
         assert!(cli_reconn.is_connected());
         cli_reconn.disconnect();
+    }
+
+    #[tokio::test]
+    async fn signed_lease_same_account_zero_prompt_and_exclusive_credential_modes() {
+        use ed25519_dalek::SigningKey;
+        use kuku_proto::{CLOUD_LEASE_TTL_MS, DeviceMeshLease, EntitlementPolicy, hex_encode};
+
+        let root_dir = temp_staging_dir("exclusive-cred-and-lease");
+        let staging = root_dir.join("staging");
+        let _ = fs::create_dir_all(&staging);
+        let backend = Arc::new(LocalAgentHostBackend::new(
+            "desk-excl-1".into(),
+            "Workstation".into(),
+            "windows".into(),
+            staging,
+            Some("user-same-77".into()),
+        ));
+        let port = backend.start_lan_listener(0);
+        assert_ne!(port, 0);
+
+        // 1. Signed Official Cloud `DeviceMeshLease` under the same account connects with ZERO prompt!
+        let auth_secret = [42u8; 32];
+        let auth_secret_hex = hex_encode(&auth_secret);
+        let auth_pub_hex = hex_encode(&SigningKey::from_bytes(&auth_secret).verifying_key().to_bytes());
+        kuku_remote::set_trusted_cloud_authority_pubkey(Some(&auth_pub_hex));
+
+        let now_ms = now_epoch_ms();
+        let mut lease = DeviceMeshLease {
+            lease_id: "lease-same-1".into(),
+            user_id: "user-same-77".into(),
+            email: "me@kukuvm.com".into(),
+            device_id: "ctrl-phone-1".into(),
+            node_kind: RemoteNodeKind::AndroidDevice,
+            apk_flavor: None,
+            display_name: "My Android".into(),
+            os_platform: "android".into(),
+            public_key_hex: "00".repeat(32),
+            policy: EntitlementPolicy::pioneer_free(),
+            issued_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: now_ms + CLOUD_LEASE_TTL_MS,
+            signature_hex: String::new(),
+        };
+        lease.sign_with_secret_hex(&auth_secret_hex).unwrap();
+        kuku_remote::set_active_cloud_lease(Some(lease));
+
+        let cli_same = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
+            "My Android",
+            "android",
+            None,
+            None,
+            Some("user-same-77".into()),
+        )
+        .await
+        .expect("signed Official Cloud same-account lease must connect with zero prompt");
+        cli_same.disconnect();
+        kuku_remote::set_active_cloud_lease(None);
+        backend.clear_trusted_controllers();
+        kuku_remote::rotate_host_reconnect_secret_epoch();
+
+        // 2. Exclusive 2-way credential mode ("二选一"):
+        // Save a custom password -> automatically switches to Custom Password mode (`dynamic_token = None`).
+        let old_dyn = backend.status_view().dynamic_token.expect("initial dynamic token");
+        backend.set_security_pin(Some("KuKu#8899".into()));
+        let st_pwd = backend.status_view();
+        assert!(st_pwd.has_static_pin);
+        assert!(!st_pwd.dynamic_token_enabled);
+        assert!(st_pwd.dynamic_token.is_none());
+
+        // Old dynamic token MUST be rejected while Custom Password mode is active!
+        assert!(
+            KrpRemoteClient::connect_with_account(
+                &format!("127.0.0.1:{port}"),
+                "Partner PC",
+                "macos",
+                Some(old_dyn),
+                None,
+                Some("partner-user-99".into()),
+            )
+            .await
+            .is_err(),
+            "dynamic token must not be accepted in custom password mode"
+        );
+        backend.clear_trusted_controllers();
+        kuku_remote::clear_host_auth_brute_force_lockout("desk-excl-1");
+
+        // Cross-account Password Connect (`密码连接`) with the active custom password MUST succeed!
+        let cli_pwd = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
+            "Partner PC",
+            "macos",
+            Some("KuKu#8899".into()),
+            None,
+            Some("partner-user-99".into()),
+        )
+        .await
+        .expect("cross-account password connect with custom password must succeed");
+        cli_pwd.disconnect();
+        backend.clear_trusted_controllers();
+        kuku_remote::rotate_host_reconnect_secret_epoch();
+
+        // Switch back to Dynamic Security Code mode -> Custom Password MUST now be rejected!
+        backend.set_security_options(Some(true), None, None);
+        let st_dyn = backend.status_view();
+        assert!(st_dyn.dynamic_token_enabled);
+        let fresh_dyn = st_dyn.dynamic_token.expect("fresh dynamic token");
+        assert!(
+            KrpRemoteClient::connect_with_account(
+                &format!("127.0.0.1:{port}"),
+                "Partner PC",
+                "macos",
+                Some("KuKu#8899".into()),
+                None,
+                Some("partner-user-99".into()),
+            )
+            .await
+            .is_err(),
+            "custom password must not be accepted when dynamic token mode is active"
+        );
+        kuku_remote::clear_host_auth_brute_force_lockout("desk-excl-1");
+
+        let cli_dyn = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
+            "Partner PC",
+            "macos",
+            Some(fresh_dyn),
+            None,
+            Some("partner-user-99".into()),
+        )
+        .await
+        .expect("active dynamic token must succeed");
+        cli_dyn.disconnect();
     }
 }

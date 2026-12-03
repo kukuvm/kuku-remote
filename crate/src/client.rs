@@ -788,7 +788,9 @@ impl KrpRemoteClient {
         if let Some(ref mut raw_secret) = security_pin {
             crate::e2ee::zeroize_string(raw_secret);
         }
-        let cached_reconn = lookup_cached_reconnect_ticket(&format!("ep:{endpoint}"));
+        let cached_reconn = crate::cloud::current_expected_target_host_id()
+            .and_then(|hid| lookup_cached_reconnect_ticket(&format!("hid:{hid}")))
+            .or_else(|| lookup_cached_reconnect_ticket(&format!("ep:{endpoint}")));
         let wire_reconnect_ticket = cached_reconn.map(|raw_t| {
             let bound = crate::e2ee::compute_pin_channel_binding(&tid_val, &raw_t);
             format!("{raw_t}:{bound}")
@@ -797,6 +799,11 @@ impl KrpRemoteClient {
         let ctrl_kp = crate::e2ee::active_controller_identity();
         let controller_pubkey_hex = Some(ctrl_kp.pubkey_hex());
         let controller_transcript_sig_hex = Some(ctrl_kp.sign_transcript(&tid_val, &client_id));
+        let account_lease = account_user_id.as_deref().and_then(|uid| {
+            crate::cloud::active_cloud_lease()
+                .filter(|l| l.user_id == uid)
+                .map(Box::new)
+        });
         let hello = KrpRpcRequest::Hello {
             client_id,
             client_name: client_name.to_owned(),
@@ -810,6 +817,7 @@ impl KrpRemoteClient {
             controller_pubkey_hex,
             controller_transcript_sig_hex,
             trust_this_device: Some(true),
+            account_lease,
         };
         let hello_json = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
         if let Some(ref mut cipher) = e2ee_tx {

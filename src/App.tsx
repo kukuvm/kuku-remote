@@ -920,9 +920,21 @@ export default function App() {
     };
   }, []);
 
+  const isRateLimitedAuthError = useCallback((err: unknown): boolean => {
+    const s = String(err ?? "");
+    return /rate_limited|\u9632\u7206\u7834|\u4fdd\u62a4\u9501\u5b9a|\u9519\u8bef\u6b21\u6570\u8fc7\u591a/i.test(
+      s
+    );
+  }, []);
+
   const isPinAuthError = useCallback((err: unknown): boolean => {
-    const s = String(err);
-    return /pin_or_token_required|invalid_pin_or_token|\u5b89\u5168\u7801|\u5b89\u5168\u5bc6\u7801|\u5b89\u5168\u4ee4\u724c|security pin|security code/i.test(s);
+    const s = String(err ?? "");
+    if (/rate_limited|\u9632\u7206\u7834|\u4fdd\u62a4\u9501\u5b9a/i.test(s)) {
+      return false;
+    }
+    return /pin_or_token_required|invalid_pin_or_token|unauthorized|\u5b89\u5168\u7801|\u5b89\u5168\u5bc6\u7801|\u5b89\u5168\u4ee4\u724c|\u8fde\u63a5\u5bc6\u7801|\u52a8\u6001\u53e3\u4ee4|security pin|security code/i.test(
+      s
+    );
   }, []);
 
   // Mobile Biometrics check + App Lock background re-lock (> 15s in background)
@@ -1094,6 +1106,12 @@ export default function App() {
     agentHostStatus?.host_id || account?.device_id || privateCloud?.device_id || "";
   const selfDeviceIdRef = useRef(selfDeviceId);
   selfDeviceIdRef.current = selfDeviceId;
+  const selectedHostIdRef = useRef<string | null>(selectedHostId);
+  selectedHostIdRef.current = selectedHostId;
+  const pendingConnectRef = useRef(pendingStageConnect);
+  pendingConnectRef.current = pendingStageConnect;
+  const activeSectionRef = useRef(activeSection);
+  activeSectionRef.current = activeSection;
 
   const refreshHosts = useCallback(async () => {
     try {
@@ -1119,7 +1137,7 @@ export default function App() {
         knownConnectedRef.current.delete(hostId);
         if (
           !stageContextActiveRef.current &&
-          selectedHostId === hostId &&
+          selectedHostIdRef.current === hostId &&
           meta.addr
         ) {
           pendingReconnectRef.current.set(hostId, {
@@ -1137,7 +1155,14 @@ export default function App() {
         void remoteApi.scanLanHosts(450).then(setDiscovered).catch(() => {});
       }
 
-      if (windowView.kind !== "vm" && list.length > 0 && !selectedHostId) {
+      if (
+        windowView.kind !== "vm" &&
+        list.length > 0 &&
+        !selectedHostIdRef.current &&
+        !pendingConnectRef.current &&
+        activeSectionRef.current !== "stage"
+      ) {
+        selectedHostIdRef.current = list[0].host_id;
         setSelectedHostId(list[0].host_id);
         if (list[0].targets.length > 0) {
           setSelectedTargetId(list[0].targets[0].id);
@@ -1146,7 +1171,7 @@ export default function App() {
     } catch {
       // ignore in pure web preview
     }
-  }, [selectedHostId, windowView.kind]);
+  }, [windowView.kind]);
 
   useEffect(() => {
     let unlistenManualDisc: (() => void) | undefined;
@@ -1309,20 +1334,29 @@ export default function App() {
       manualDisconnectIdsRef.current.delete(view.host_id);
       pendingReconnectRef.current.delete(view.host_id);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+      selectedHostIdRef.current = view.host_id;
       setSelectedHostId(view.host_id);
+      const chosen =
+        view.targets.length > 0
+          ? (preferredTargetId
+              ? view.targets.find((tg) => tg.id === preferredTargetId)
+              : undefined) ??
+            view.targets.find((tg) => tg.status === "running" || tg.status === "online") ??
+            view.targets[0]
+          : null;
+      if (chosen) {
+        setSelectedTargetId(chosen.id);
+        setRetainedStage({ host: view, target: chosen });
+      }
       if (dest === "terminal") {
         // Switch straight into Remote Terminal without blocking on a redundant host-list IPC round-trip.
         void refreshHosts();
       } else {
         await refreshHosts();
       }
-      if (view.targets.length > 0) {
-        const chosen =
-          (preferredTargetId
-            ? view.targets.find((tg) => tg.id === preferredTargetId)
-            : undefined) ??
-          view.targets.find((tg) => tg.status === "running" || tg.status === "online") ??
-          view.targets[0];
+      selectedHostIdRef.current = view.host_id;
+      setSelectedHostId(view.host_id);
+      if (chosen) {
         setSelectedTargetId(chosen.id);
         if (chosen.capabilities.node_kind === "harmony_os_mobile") {
           setViewOnlyMode(true);
@@ -1358,7 +1392,7 @@ export default function App() {
         }
       }
     },
-    [addWallTarget, refreshHosts]
+    [addWallTarget, refreshHosts, showToast, t]
   );
 
   const cancelPendingConnect = useCallback(() => {
@@ -1373,9 +1407,6 @@ export default function App() {
     async (addr: string, pin?: string | null, labelOverride?: string) => {
       if (!addr.trim()) return;
       const cleanAddr = addr.trim();
-      if (pin && pin.trim()) {
-        savedAddrPinsRef.current.set(cleanAddr, pin.trim());
-      }
       triggerHapticSafe("light");
       const mySeq = ++connectSeqRef.current;
       setConnecting(true);
@@ -1386,6 +1417,7 @@ export default function App() {
         dest: "window",
       });
       if (isMobileClient()) {
+        selectedHostIdRef.current = null;
         setSelectedHostId(null);
         setSelectedTargetId(null);
         setActiveSection("stage");
@@ -1409,6 +1441,10 @@ export default function App() {
         if (isMobileClient()) {
           setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
         }
+        if (isPinAuthError(err) || isRateLimitedAuthError(err)) {
+          savedAddrPinsRef.current.delete(cleanAddr);
+          setPinInput("");
+        }
         if (isPinAuthError(err)) {
           setPinPromptInput("");
           setPinPrompt({ label: labelOverride?.trim() || cleanAddr, addr: cleanAddr });
@@ -1420,7 +1456,7 @@ export default function App() {
         }
       }
     },
-    [activateConnectedHost, formatConnectError, isPinAuthError, showToast]
+    [activateConnectedHost, formatConnectError, isPinAuthError, isRateLimitedAuthError, showToast]
   );
 
   const hasTransitioningTarget = useMemo(
@@ -1500,6 +1536,13 @@ export default function App() {
               setStageReconnectStatus(null);
               setActiveSection("devices");
               showToast(t("kuku.kickedByHostToast"));
+              return;
+            }
+            if (isPinAuthError(err) || isRateLimitedAuthError(err)) {
+              // Never hammer the host in a background loop with an expired/rejected credential!
+              savedAddrPinsRef.current.delete(entry.addr);
+              pendingReconnectRef.current.delete(hostId);
+              setHasPendingReconnect(pendingReconnectRef.current.size > 0);
               return;
             }
             if (entry.attempts % 2 === 0) {
@@ -1851,25 +1894,54 @@ export default function App() {
     return out;
   }, [hosts, wallTargetKeys]);
 
-  const stageEntry = useMemo(
-    () =>
-      wallEntries.find(
-        (e) => e.host.host_id === selectedHostId && e.target.id === selectedTargetId
-      ) ??
-      wallEntries[0] ??
-      null,
-    [wallEntries, selectedHostId, selectedTargetId]
+  const isConnectingOtherHost = Boolean(
+    pendingStageConnect &&
+      (!selectedHostId ||
+        (pendingStageConnect.hostId && pendingStageConnect.hostId !== selectedHostId))
   );
 
-  const liveActiveHost =
-    windowView.kind === "main" && !standaloneReq && (activeSection === "stage" || miniPipOpen)
-      ? stageEntry?.host ?? selectedHostObj
-      : selectedHostObj;
+  const stageEntry = useMemo(() => {
+    if (isConnectingOtherHost) {
+      return null;
+    }
+    if (selectedHostId) {
+      const exactWall = wallEntries.find(
+        (e) =>
+          e.host.host_id === selectedHostId &&
+          (!selectedTargetId || e.target.id === selectedTargetId)
+      );
+      if (exactWall) {
+        return exactWall;
+      }
+      if (selectedHostObj && selectedTargetObj) {
+        return { host: selectedHostObj, target: selectedTargetObj };
+      }
+      if (selectedHostObj && selectedHostObj.targets.length > 0) {
+        return { host: selectedHostObj, target: selectedHostObj.targets[0] };
+      }
+      return null;
+    }
+    return wallEntries[0] ?? null;
+  }, [
+    isConnectingOtherHost,
+    wallEntries,
+    selectedHostId,
+    selectedTargetId,
+    selectedHostObj,
+    selectedTargetObj,
+  ]);
 
-  const liveActiveTarget: RemoteTargetSummary | null =
-    windowView.kind === "main" && !standaloneReq && (activeSection === "stage" || miniPipOpen)
-      ? stageEntry?.target ?? selectedTargetObj
-      : selectedTargetObj;
+  const liveActiveHost = isConnectingOtherHost
+    ? null
+    : windowView.kind === "main" && !standaloneReq && (activeSection === "stage" || miniPipOpen)
+    ? stageEntry?.host ?? selectedHostObj
+    : selectedHostObj;
+
+  const liveActiveTarget: RemoteTargetSummary | null = isConnectingOtherHost
+    ? null
+    : windowView.kind === "main" && !standaloneReq && (activeSection === "stage" || miniPipOpen)
+    ? stageEntry?.target ?? selectedTargetObj
+    : selectedTargetObj;
 
   const stageContextActive =
     windowView.kind === "vm" ||
@@ -1898,21 +1970,20 @@ export default function App() {
     }
   }, [liveActiveHost, liveActiveTarget]);
 
+  const canUseRetainedStage = Boolean(
+    stageContextActive &&
+      !isConnectingOtherHost &&
+      retainedStage &&
+      (!selectedHostId || retainedStage.host.host_id === selectedHostId) &&
+      !manualDisconnectIdsRef.current.has(retainedStage.host.host_id)
+  );
+
   const activeHost: ConnectedHostView | null =
     liveActiveHost ??
-    (stageContextActive &&
-    retainedStage &&
-    !manualDisconnectIdsRef.current.has(retainedStage.host.host_id)
-      ? { ...retainedStage.host, connected: false }
-      : null);
+    (canUseRetainedStage && retainedStage ? { ...retainedStage.host, connected: false } : null);
 
   const activeTarget: RemoteTargetSummary | null =
-    liveActiveTarget ??
-    (stageContextActive &&
-    retainedStage &&
-    !manualDisconnectIdsRef.current.has(retainedStage.host.host_id)
-      ? retainedStage.target
-      : null);
+    liveActiveTarget ?? (canUseRetainedStage && retainedStage ? retainedStage.target : null);
 
   // Refs for network-switch & 5-attempt auto-reconnect handlers so running retry loops read fresh state
   const accountLatestRef = useRef(account);
@@ -4527,7 +4598,17 @@ export default function App() {
     }
     manualDisconnectIdsRef.current.delete(node.device_id);
     const alreadyPairedLocally = bookmarks.some((b) => b.host_id === node.device_id);
-    if (node.requires_pin && !pinInput.trim() && !alreadyPairedLocally) {
+    const isSameAccountOfficial = Boolean(
+      !selectedSelfHostedId &&
+        account?.signed_in &&
+        Boolean(node.user_id) &&
+        !node.user_id.startsWith("private:")
+    );
+    if (
+      node.requires_pin &&
+      !isSameAccountOfficial &&
+      !alreadyPairedLocally
+    ) {
       triggerHapticSafe("light");
       setPinPromptInput("");
       setPinPrompt({
@@ -4553,6 +4634,7 @@ export default function App() {
       (dest === "window" && isMobileClient() && node.os_platform.toLowerCase() !== "linux");
     if (dest === "terminal") {
       if (selectedHostId && selectedHostId !== node.device_id) {
+        selectedHostIdRef.current = null;
         setSelectedHostId(null);
         setSelectedTargetId(null);
       }
@@ -4561,6 +4643,7 @@ export default function App() {
       setActiveSection("transfer");
     } else if (immediateToStage) {
       if (selectedHostId && selectedHostId !== node.device_id) {
+        selectedHostIdRef.current = null;
         setSelectedHostId(null);
         setSelectedTargetId(null);
       }
@@ -4569,7 +4652,7 @@ export default function App() {
     void remoteApi
       .smartConnectMeshNode(
         node,
-        pinInput,
+        "",
         selectedSelfHostedId || null,
         selectedOfficialNodeId || null
       )
@@ -4589,6 +4672,9 @@ export default function App() {
         if (immediateToStage) {
           setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
         }
+        if (isPinAuthError(e) || isRateLimitedAuthError(e)) {
+          setPinInput("");
+        }
         if (isPinAuthError(e)) {
           setPinPromptInput("");
           setPinPrompt({
@@ -4597,9 +4683,7 @@ export default function App() {
             meshTargetId: targetId,
             meshDest: dest,
           });
-          if (!pinInput.trim()) {
-            return;
-          }
+          return;
         }
         showToast(formatConnectError(e));
       })
@@ -5999,7 +6083,7 @@ export default function App() {
           if (!pinPrompt || !pinPromptInput.trim()) return;
           const target = pinPrompt;
           const pin = pinPromptInput.trim();
-          setPinInput(pin);
+          // Never store an ephemeral 5-minute dynamic token into persistent `pinInput` state!
           setPinPrompt(null);
           if (target.retryWithPin) {
             target.retryWithPin(pin);
@@ -6021,6 +6105,7 @@ export default function App() {
               dest === "wall" ||
               (dest === "window" && isMobileClient() && n.os_platform.toLowerCase() !== "linux");
             if (immediateToStage) {
+              selectedHostIdRef.current = null;
               setSelectedHostId(null);
               setSelectedTargetId(null);
               setActiveSection("stage");
@@ -6042,6 +6127,10 @@ export default function App() {
                 setPendingStageConnect(null);
                 if (immediateToStage) {
                   setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
+                }
+                if (isPinAuthError(err)) {
+                  setPinPromptInput("");
+                  setPinPrompt(target);
                 }
                 showToast(formatConnectError(err));
               })
@@ -7212,6 +7301,19 @@ export default function App() {
                 return;
               }
               void handleConnect(addr, savedPin ?? pinInput, label);
+            }}
+            onPromptPasswordConnect={({ label, meshNode, addr }) => {
+              setPinPromptInput("");
+              if (meshNode) {
+                setPinPrompt({
+                  label,
+                  meshNode,
+                  meshTargetId: meshNode.targets[0]?.id,
+                  meshDest: "window",
+                });
+              } else if (addr) {
+                setPinPrompt({ label, addr });
+              }
             }}
             onControlTarget={(hostId, targetId, action) => {
               if (action === "start") {

@@ -491,15 +491,28 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     return list;
   }, [sidebarItems]);
 
-  // Auto-select first available device so NowDevice is immediately populated
+  // Auto-select first available device so NowDevice is immediately populated,
+  // while keeping the same device selected when its key transitions across connect/disconnect.
   useEffect(() => {
     if (sidebarItems.length === 0) {
       setSelectedItemKey(null);
       return;
     }
-    if (!selectedItemKey || !sidebarItems.some((i) => i.key === selectedItemKey)) {
-      setSelectedItemKey(sidebarItems[0].key);
+    if (selectedItemKey && sidebarItems.some((i) => i.key === selectedItemKey)) {
+      return;
     }
+    if (selectedItemKey?.startsWith("dev:")) {
+      const rest = selectedItemKey.slice(4);
+      const sepIdx = rest.lastIndexOf(":");
+      const devId = sepIdx > 0 ? rest.slice(0, sepIdx) : rest;
+      const sameDev = sidebarItems.find((i) => i.key.startsWith(`dev:${devId}:`));
+      if (sameDev) {
+        setSelectedItemKey(sameDev.key);
+        return;
+      }
+    }
+    const preferred = sidebarItems.find((i) => i.group === "my") ?? sidebarItems[0];
+    setSelectedItemKey(preferred.key);
   }, [sidebarItems, selectedItemKey]);
 
   const selectedItem = useMemo(
