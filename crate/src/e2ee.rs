@@ -705,6 +705,843 @@ pub fn open_secret_at_rest(key_32: &[u8; 32], encoded: &str) -> Result<String, S
     Ok(out)
 }
 
+const CTRL_TRANSCRIPT_SIG_DOMAIN: &[u8] = b"kuku-ctrl-auth-v2:";
+pub const DEFAULT_TRUSTED_CONTROLLER_IDLE_TTL_MS: u64 = 90 * 24 * 60 * 60 * 1000;
+
+/// Returns a human-verifiable 14-char uppercase fingerprint (`A1B2-C3D4-E5F6`) of a 32-byte Ed25519 pubkey.
+pub fn ed25519_pubkey_fingerprint(pubkey_hex: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let Ok(raw) = kuku_proto::hex_decode_vec(pubkey_hex.trim()) else {
+        return "INVALID-KEY".to_owned();
+    };
+    if raw.len() != 32 {
+        return "INVALID-KEY".to_owned();
+    }
+    let digest = Sha256::digest(&raw);
+    let h = hex_encode(&digest[..6]).to_ascii_uppercase();
+    format!("{}-{}-{}", &h[0..4], &h[4..8], &h[8..12])
+}
+
+/// Persistent `Ed25519` controller identity keypair stored strictly on the local controller device
+/// (`<data_dir>/controller_ed25519.key`, mode `0600`).
+///
+/// Zero Server-Trust Invariant: The private key NEVER leaves the local device and is NEVER uploaded
+/// to `KuKu Cloud`. Even if Signaling Server is completely compromised, an attacker cannot forge a valid
+/// controller transcript signature to bypass host authentication.
+#[derive(Clone)]
+pub struct ControllerIdentityKeypair {
+    signing_key: ed25519_dalek::SigningKey,
+}
+
+impl ControllerIdentityKeypair {
+    pub fn generate_ephemeral() -> Self {
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut seed);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+        zeroize_bytes(&mut seed);
+        Self { signing_key }
+    }
+
+    pub fn load_or_generate(data_dir: &std::path::Path) -> Result<Self, String> {
+        let key_path = data_dir.join("controller_ed25519.key");
+        if let Ok(mut existing) = std::fs::read(&key_path) {
+            if existing.len() == 32 {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&existing);
+                zeroize_bytes(&mut existing);
+                let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+                zeroize_bytes(&mut seed);
+                return Ok(Self { signing_key });
+            }
+            if let Ok(txt) = std::str::from_utf8(&existing)
+                && let Ok(mut decoded) = kuku_proto::hex_decode_vec(txt.trim())
+            {
+                if decoded.len() == 32 {
+                    let mut seed = [0u8; 32];
+                    seed.copy_from_slice(&decoded);
+                    zeroize_bytes(&mut decoded);
+                    zeroize_bytes(&mut existing);
+                    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+                    zeroize_bytes(&mut seed);
+                    return Ok(Self { signing_key });
+                }
+                zeroize_bytes(&mut decoded);
+            }
+            zeroize_bytes(&mut existing);
+        }
+
+        std::fs::create_dir_all(data_dir)
+            .map_err(|e| format!("unable to create controller key directory: {e}"))?;
+        let mut seed = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut seed);
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+
+        let tmp_path = data_dir.join(format!(
+            ".controller_ed25519.key.tmp.{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| {
+                    zeroize_bytes(&mut seed);
+                    format!("unable to create controller_ed25519.key: {e}")
+                })?;
+            if let Err(e) = f.write_all(&seed).and_then(|_| f.sync_all()) {
+                zeroize_bytes(&mut seed);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("unable to write controller_ed25519.key: {e}"));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            if let Err(e) = std::fs::write(&tmp_path, seed) {
+                zeroize_bytes(&mut seed);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(format!("unable to write controller_ed25519.key: {e}"));
+            }
+        }
+        zeroize_bytes(&mut seed);
+        std::fs::rename(&tmp_path, &key_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("unable to finalize controller_ed25519.key: {e}")
+        })?;
+        Ok(Self { signing_key })
+    }
+
+    pub fn pubkey_hex(&self) -> String {
+        hex_encode(self.signing_key.verifying_key().as_bytes())
+    }
+
+    /// Signs `"kuku-ctrl-auth-v2:" || transcript_id || ":" || client_id`.
+    pub fn sign_transcript(&self, transcript_id: &[u8; 32], client_id: &str) -> String {
+        use ed25519_dalek::Signer;
+        let clean_cid = client_id.trim();
+        let mut msg = Vec::with_capacity(CTRL_TRANSCRIPT_SIG_DOMAIN.len() + 32 + 1 + clean_cid.len());
+        msg.extend_from_slice(CTRL_TRANSCRIPT_SIG_DOMAIN);
+        msg.extend_from_slice(transcript_id);
+        msg.push(b':');
+        msg.extend_from_slice(clean_cid.as_bytes());
+        let sig = self.signing_key.sign(&msg);
+        hex_encode(&sig.to_bytes())
+    }
+}
+
+static GLOBAL_CONTROLLER_ID: std::sync::OnceLock<std::sync::RwLock<ControllerIdentityKeypair>> =
+    std::sync::OnceLock::new();
+
+#[cfg(test)]
+tokio::task_local! {
+    static SCOPED_CONTROLLER_ID: ControllerIdentityKeypair;
+    static SCOPED_PINNED_HOSTS: std::sync::Arc<std::sync::RwLock<PinnedHostsSlot>>;
+}
+
+/// Initializes the process-wide persistent `ControllerIdentityKeypair` from `data_dir` at startup.
+pub fn init_global_controller_identity(data_dir: &std::path::Path) -> ControllerIdentityKeypair {
+    let kp = ControllerIdentityKeypair::load_or_generate(data_dir)
+        .unwrap_or_else(|_| ControllerIdentityKeypair::generate_ephemeral());
+    let lock = GLOBAL_CONTROLLER_ID
+        .get_or_init(|| std::sync::RwLock::new(kp.clone()));
+    if let Ok(mut g) = lock.write() {
+        *g = kp.clone();
+    }
+    kp
+}
+
+/// Returns the active local `ControllerIdentityKeypair` (persistent after `init_global_controller_identity`,
+/// or process-consistent ephemeral in pure library unit tests).
+pub fn active_controller_identity() -> ControllerIdentityKeypair {
+    #[cfg(test)]
+    if let Ok(scoped) = SCOPED_CONTROLLER_ID.try_with(Clone::clone) {
+        return scoped;
+    }
+    let lock = GLOBAL_CONTROLLER_ID
+        .get_or_init(|| std::sync::RwLock::new(ControllerIdentityKeypair::generate_ephemeral()));
+    lock.read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| ControllerIdentityKeypair::generate_ephemeral())
+}
+
+/// Verifies `controller_transcript_sig_hex` against `controller_pubkey_hex`, `e2ee_transcript_id`, and `client_id`.
+pub fn verify_controller_transcript_signature(
+    pubkey_hex: &str,
+    transcript_id: &[u8; 32],
+    client_id: &str,
+    sig_hex: &str,
+) -> bool {
+    use ed25519_dalek::Verifier;
+    let Ok(pk_vec) = kuku_proto::hex_decode_vec(pubkey_hex.trim()) else {
+        return false;
+    };
+    let Ok(sig_vec) = kuku_proto::hex_decode_vec(sig_hex.trim()) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; 32], _> = pk_vec.try_into() else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; 64], _> = sig_vec.try_into() else {
+        return false;
+    };
+    let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(&pk_arr) else {
+        return false;
+    };
+    let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+    let clean_cid = client_id.trim();
+    let mut msg = Vec::with_capacity(CTRL_TRANSCRIPT_SIG_DOMAIN.len() + 32 + 1 + clean_cid.len());
+    msg.extend_from_slice(CTRL_TRANSCRIPT_SIG_DOMAIN);
+    msg.extend_from_slice(transcript_id);
+    msg.push(b':');
+    msg.extend_from_slice(clean_cid.as_bytes());
+    verifying_key.verify(&msg, &sig).is_ok()
+}
+
+fn load_or_create_local_vault_key(data_dir: &std::path::Path) -> Result<[u8; 32], String> {
+    let _ = std::fs::create_dir_all(data_dir);
+    let key_path = data_dir.join(".host_pin_master.key");
+    if let Ok(mut raw) = std::fs::read(&key_path) {
+        if raw.len() == 32 {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&raw);
+            zeroize_bytes(&mut raw);
+            return Ok(key);
+        }
+        if let Ok(txt) = std::str::from_utf8(&raw)
+            && let Ok(mut dec) = kuku_proto::hex_decode_vec(txt.trim())
+        {
+            if dec.len() == 32 {
+                let mut key = [0u8; 32];
+                key.copy_from_slice(&dec);
+                zeroize_bytes(&mut dec);
+                zeroize_bytes(&mut raw);
+                return Ok(key);
+            }
+            zeroize_bytes(&mut dec);
+        }
+        zeroize_bytes(&mut raw);
+    }
+    let mut key = [0u8; 32];
+    rand::RngCore::fill_bytes(&mut rand::rng(), &mut key);
+    let tmp = data_dir.join(format!(
+        ".host_pin_master.key.tmp.{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| format!("create vault key failed: {e}"))?;
+        f.write_all(&key)
+            .and_then(|_| f.sync_all())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("write vault key failed: {e}")
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, key).map_err(|e| format!("write vault key failed: {e}"))?;
+    }
+    std::fs::rename(&tmp, &key_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("finalize vault key failed: {e}")
+    })?;
+    Ok(key)
+}
+
+fn write_atomic_private_text(dest: &std::path::Path, text: &str) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = dest.with_file_name(format!(
+        ".{}.tmp.{}",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("vault"),
+        uuid::Uuid::new_v4().simple()
+    ));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| e.to_string())?;
+        f.write_all(text.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                e.to_string()
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
+    }
+    if std::fs::rename(&tmp, dest).is_err() {
+        let _ = std::fs::remove_file(dest);
+        std::fs::rename(&tmp, dest).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+    }
+    Ok(())
+}
+
+/// Default full capability scope set granted to a personally paired trusted controller.
+pub fn default_trusted_controller_scopes() -> Vec<String> {
+    vec![
+        "desktop_view".to_owned(),
+        "desktop_control".to_owned(),
+        "terminal_exec".to_owned(),
+        "file_transfer".to_owned(),
+    ]
+}
+
+struct TrustedVaultInner {
+    entries: Vec<kuku_proto::TrustedControllerEntry>,
+    last_persist_ms: u64,
+}
+
+/// ChaCha20-Poly1305 AEAD-sealed whitelist of authorized `Ed25519` controller public keys on a host
+/// (`<data_dir>/trusted_controllers.json`).
+pub struct TrustedControllerVault {
+    file_path: Option<std::path::PathBuf>,
+    master_key: [u8; 32],
+    inner: std::sync::Mutex<TrustedVaultInner>,
+}
+
+impl Drop for TrustedControllerVault {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.master_key);
+    }
+}
+
+impl TrustedControllerVault {
+    pub fn in_memory() -> Self {
+        let mut master_key = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rng(), &mut master_key);
+        Self {
+            file_path: None,
+            master_key,
+            inner: std::sync::Mutex::new(TrustedVaultInner {
+                entries: Vec::new(),
+                last_persist_ms: 0,
+            }),
+        }
+    }
+
+    pub fn load_or_create(data_dir: &std::path::Path) -> Result<Self, String> {
+        let master_key = load_or_create_local_vault_key(data_dir)?;
+        let file_path = data_dir.join("trusted_controllers.json");
+        let entries = if let Ok(raw) = std::fs::read_to_string(&file_path) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else if is_sealed_secret_at_rest(trimmed) {
+                open_secret_at_rest(&master_key, trimmed)
+                    .ok()
+                    .and_then(|json| serde_json::from_str(&json).ok())
+                    .unwrap_or_default()
+            } else {
+                serde_json::from_str(trimmed).unwrap_or_default()
+            }
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            file_path: Some(file_path),
+            master_key,
+            inner: std::sync::Mutex::new(TrustedVaultInner {
+                entries,
+                last_persist_ms: 0,
+            }),
+        })
+    }
+
+    fn persist_locked(&self, st: &mut TrustedVaultInner, now_ms: u64) {
+        let Some(ref path) = self.file_path else {
+            return;
+        };
+        if let Ok(json) = serde_json::to_string(&st.entries)
+            && let Ok(sealed) = seal_secret_at_rest(&self.master_key, &json)
+        {
+            let _ = write_atomic_private_text(path, &sealed);
+            st.last_persist_ms = now_ms;
+        }
+    }
+
+    /// Checks whether `pubkey_hex` is actively trusted (`now_ms < expires_at_ms`), refreshing its
+    /// 90-day sliding idle window on match.
+    pub fn verify_and_touch(
+        &self,
+        pubkey_hex: &str,
+        now_ms: u64,
+    ) -> Option<kuku_proto::TrustedControllerEntry> {
+        let clean_pk = pubkey_hex.trim().to_ascii_lowercase();
+        if clean_pk.len() != 64 || !clean_pk.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut guard = self.inner.lock().ok()?;
+        let prev_len = guard.entries.len();
+        guard.entries.retain(|e| now_ms < e.expires_at_ms);
+        let pruned = guard.entries.len() != prev_len;
+
+        let mut matched: Option<kuku_proto::TrustedControllerEntry> = None;
+        for entry in &mut guard.entries {
+            if constant_time_eq_str(&entry.pubkey_hex, &clean_pk) {
+                entry.last_used_at_ms = now_ms;
+                entry.expires_at_ms = now_ms.saturating_add(DEFAULT_TRUSTED_CONTROLLER_IDLE_TTL_MS);
+                matched = Some(entry.clone());
+                break;
+            }
+        }
+        if pruned
+            || (matched.is_some() && now_ms.saturating_sub(guard.last_persist_ms) >= 60_000)
+        {
+            self.persist_locked(&mut guard, now_ms);
+        }
+        matched
+    }
+
+    /// Enrolls or refreshes a verified controller public key in the host's AEAD whitelist.
+    pub fn enroll(
+        &self,
+        controller_id: &str,
+        pubkey_hex: &str,
+        display_name: &str,
+        platform: &str,
+        allowed_scopes: Vec<String>,
+        now_ms: u64,
+    ) -> Option<kuku_proto::TrustedControllerEntry> {
+        let clean_pk = pubkey_hex.trim().to_ascii_lowercase();
+        if clean_pk.len() != 64 || !clean_pk.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        let Ok(pk_bytes) = kuku_proto::hex_decode_vec(&clean_pk) else {
+            return None;
+        };
+        let Ok(pk_arr): Result<[u8; 32], _> = pk_bytes.try_into() else {
+            return None;
+        };
+        if ed25519_dalek::VerifyingKey::from_bytes(&pk_arr).is_err() {
+            return None;
+        }
+        let fp = ed25519_pubkey_fingerprint(&clean_pk);
+        let clean_name: String = display_name.trim().chars().take(64).collect();
+        let eff_name = if clean_name.is_empty() {
+            "KuKu Controller".to_owned()
+        } else {
+            clean_name
+        };
+        let scopes = if allowed_scopes.is_empty() {
+            default_trusted_controller_scopes()
+        } else {
+            allowed_scopes
+        };
+        let mut guard = self.inner.lock().ok()?;
+        guard.entries.retain(|e| now_ms < e.expires_at_ms);
+        if let Some(existing) = guard
+            .entries
+            .iter_mut()
+            .find(|e| constant_time_eq_str(&e.pubkey_hex, &clean_pk))
+        {
+            if !controller_id.trim().is_empty() {
+                existing.controller_id = controller_id.trim().to_owned();
+            }
+            existing.display_name = eff_name;
+            existing.platform = platform.trim().to_ascii_lowercase();
+            existing.allowed_scopes = scopes;
+            existing.last_used_at_ms = now_ms;
+            existing.expires_at_ms = now_ms.saturating_add(DEFAULT_TRUSTED_CONTROLLER_IDLE_TTL_MS);
+            let out = existing.clone();
+            self.persist_locked(&mut guard, now_ms);
+            return Some(out);
+        }
+
+        if guard.entries.len() >= 64 {
+            guard.entries.sort_by_key(|e| e.last_used_at_ms);
+            guard.entries.remove(0);
+        }
+        let entry = kuku_proto::TrustedControllerEntry {
+            controller_id: controller_id.trim().to_owned(),
+            pubkey_hex: clean_pk,
+            pubkey_fingerprint: fp,
+            display_name: eff_name,
+            platform: platform.trim().to_ascii_lowercase(),
+            allowed_scopes: scopes,
+            created_at_ms: now_ms,
+            last_used_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(DEFAULT_TRUSTED_CONTROLLER_IDLE_TTL_MS),
+        };
+        guard.entries.push(entry.clone());
+        self.persist_locked(&mut guard, now_ms);
+        Some(entry)
+    }
+
+    pub fn list_active(&self, now_ms: u64) -> Vec<kuku_proto::TrustedControllerEntry> {
+        let Ok(mut guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let prev = guard.entries.len();
+        guard.entries.retain(|e| now_ms < e.expires_at_ms);
+        if guard.entries.len() != prev {
+            self.persist_locked(&mut guard, now_ms);
+        }
+        let mut out = guard.entries.clone();
+        out.sort_by(|a, b| b.last_used_at_ms.cmp(&a.last_used_at_ms));
+        out
+    }
+
+    pub fn revoke(&self, id_or_pubkey: &str, now_ms: u64) -> bool {
+        let target = id_or_pubkey.trim().to_ascii_lowercase();
+        if target.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let prev = guard.entries.len();
+        guard.entries.retain(|e| {
+            e.pubkey_hex.to_ascii_lowercase() != target
+                && e.controller_id.to_ascii_lowercase() != target
+        });
+        let removed = guard.entries.len() != prev;
+        if removed {
+            self.persist_locked(&mut guard, now_ms);
+        }
+        removed
+    }
+
+    pub fn clear_all(&self, now_ms: u64) -> usize {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        let n = guard.entries.len();
+        if n > 0 {
+            guard.entries.clear();
+            self.persist_locked(&mut guard, now_ms);
+        }
+        n
+    }
+}
+
+struct PinnedHostsSlot {
+    initialized: bool,
+    file_path: Option<std::path::PathBuf>,
+    master_key: Option<[u8; 32]>,
+    map: std::collections::HashMap<String, String>,
+}
+
+static GLOBAL_PINNED_HOSTS: std::sync::OnceLock<std::sync::RwLock<PinnedHostsSlot>> =
+    std::sync::OnceLock::new();
+
+fn pinned_hosts_slot() -> &'static std::sync::RwLock<PinnedHostsSlot> {
+    GLOBAL_PINNED_HOSTS.get_or_init(|| {
+        std::sync::RwLock::new(PinnedHostsSlot {
+            initialized: false,
+            file_path: None,
+            master_key: None,
+            map: std::collections::HashMap::new(),
+        })
+    })
+}
+
+fn with_active_pinned_hosts_slot<R>(
+    f: impl FnOnce(&std::sync::RwLock<PinnedHostsSlot>) -> R,
+) -> R {
+    #[cfg(test)]
+    if let Ok(scoped) = SCOPED_PINNED_HOSTS.try_with(std::sync::Arc::clone) {
+        return f(&scoped);
+    }
+    f(pinned_hosts_slot())
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct ScopedControllerSandbox {
+    pinned: std::sync::Arc<std::sync::RwLock<PinnedHostsSlot>>,
+    keypair: ControllerIdentityKeypair,
+}
+
+#[cfg(test)]
+impl ScopedControllerSandbox {
+    pub(crate) fn from_dir(data_dir: &std::path::Path) -> Self {
+        let keypair = ControllerIdentityKeypair::load_or_generate(data_dir)
+            .unwrap_or_else(|_| ControllerIdentityKeypair::generate_ephemeral());
+        let key_opt = load_or_create_local_vault_key(data_dir).ok();
+        let file_path = data_dir.join("pinned_hosts.json");
+        let loaded: std::collections::HashMap<String, String> = std::fs::read_to_string(&file_path)
+            .ok()
+            .and_then(|raw| {
+                let t = raw.trim();
+                if t.is_empty() {
+                    None
+                } else if is_sealed_secret_at_rest(t) {
+                    let k = key_opt.as_ref()?;
+                    let plain = open_secret_at_rest(k, t).ok()?;
+                    serde_json::from_str(&plain).ok()
+                } else {
+                    serde_json::from_str(t).ok()
+                }
+            })
+            .unwrap_or_default();
+        let mut map = std::collections::HashMap::new();
+        for (k, v) in loaded {
+            if !k.trim().is_empty() && v.trim().len() == 64 {
+                map.insert(k.trim().to_owned(), v.trim().to_ascii_lowercase());
+            }
+        }
+        Self {
+            keypair,
+            pinned: std::sync::Arc::new(std::sync::RwLock::new(PinnedHostsSlot {
+                initialized: true,
+                file_path: Some(file_path),
+                master_key: key_opt,
+                map,
+            })),
+        }
+    }
+
+    pub(crate) async fn run<F: std::future::Future>(&self, fut: F) -> F::Output {
+        SCOPED_CONTROLLER_ID
+            .scope(
+                self.keypair.clone(),
+                SCOPED_PINNED_HOSTS.scope(std::sync::Arc::clone(&self.pinned), fut),
+            )
+            .await
+    }
+}
+
+/// Initializes the persistent TOFU `Ed25519` host public-key pinning table (`<data_dir>/pinned_hosts.json`).
+pub fn init_global_pinned_hosts(data_dir: &std::path::Path) {
+    let key_opt = load_or_create_local_vault_key(data_dir).ok();
+    let file_path = data_dir.join("pinned_hosts.json");
+    let loaded: std::collections::HashMap<String, String> = std::fs::read_to_string(&file_path)
+        .ok()
+        .and_then(|raw| {
+            let t = raw.trim();
+            if t.is_empty() {
+                None
+            } else if is_sealed_secret_at_rest(t) {
+                let k = key_opt.as_ref()?;
+                let plain = open_secret_at_rest(k, t).ok()?;
+                serde_json::from_str(&plain).ok()
+            } else {
+                serde_json::from_str(t).ok()
+            }
+        })
+        .unwrap_or_default();
+    if let Ok(mut g) = pinned_hosts_slot().write() {
+        g.initialized = true;
+        g.file_path = Some(file_path);
+        g.master_key = key_opt;
+        for (k, v) in loaded {
+            if !k.trim().is_empty() && v.trim().len() == 64 {
+                g.map.insert(k.trim().to_owned(), v.trim().to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+fn persist_pinned_hosts_locked(g: &PinnedHostsSlot) {
+    let Some(ref path) = g.file_path else {
+        return;
+    };
+    let Ok(json) = serde_json::to_string(&g.map) else {
+        return;
+    };
+    if let Some(ref key) = g.master_key
+        && let Ok(sealed) = seal_secret_at_rest(key, &json)
+    {
+        let _ = write_atomic_private_text(path, &sealed);
+        return;
+    }
+    let _ = write_atomic_private_text(path, &json);
+}
+
+/// Verifies `presented_pubkey_hex` against `expected_hint` (if any) AND against the local TOFU
+/// `pinned_hosts.json` store (when initialized), pinning on first trust.
+pub fn verify_or_pin_global_host_key(
+    host_id: &str,
+    presented_pubkey_hex: &str,
+    expected_hint: Option<&str>,
+) -> Result<(), String> {
+    let clean_hid = host_id.trim();
+    let clean_presented = presented_pubkey_hex.trim().to_ascii_lowercase();
+    if clean_presented.len() != 64 || !clean_presented.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("HOST_IDENTITY_MISMATCH: 被控端未返回有效的 Ed25519 主机身份公钥".into());
+    }
+    if let Some(hint) = expected_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let clean_hint = hint.to_ascii_lowercase();
+        if clean_hint.len() == 64 && !constant_time_eq_str(&clean_presented, &clean_hint) {
+            return Err(format!(
+                "HOST_IDENTITY_MISMATCH: 被控设备公钥指纹不匹配（期望 {}，实际 {}），已自动阻断疑似中间人劫持连接！",
+                ed25519_pubkey_fingerprint(&clean_hint),
+                ed25519_pubkey_fingerprint(&clean_presented),
+            ));
+        }
+    }
+    if clean_hid.is_empty() {
+        return Ok(());
+    }
+    with_active_pinned_hosts_slot(|slot| {
+        if let Ok(g) = slot.read() {
+            if !g.initialized {
+                return Ok(());
+            }
+            if let Some(existing) = g.map.get(clean_hid) {
+                if constant_time_eq_str(existing, &clean_presented) {
+                    return Ok(());
+                }
+                return Err(format!(
+                    "HOST_IDENTITY_MISMATCH: 设备 [{}] 的本机公钥已发生异常变更（原指纹 {} -> 现指纹 {}），疑似遭受中间人攻击或重装系统！如需重新信任请先移除旧保存设备。",
+                    clean_hid,
+                    ed25519_pubkey_fingerprint(existing),
+                    ed25519_pubkey_fingerprint(&clean_presented),
+                ));
+            }
+        }
+        if let Ok(mut g) = slot.write()
+            && g.initialized
+        {
+            if let Some(existing) = g.map.get(clean_hid) {
+                if !constant_time_eq_str(existing, &clean_presented) {
+                    return Err("HOST_IDENTITY_MISMATCH: 被控设备公钥指纹冲突，已阻断连接".into());
+                }
+                return Ok(());
+            }
+            g.map.insert(clean_hid.to_owned(), clean_presented);
+            persist_pinned_hosts_locked(&g);
+        }
+        Ok(())
+    })
+}
+
+/// Returns the locally pinned `Ed25519` public key hex for `host_id` if `init_global_pinned_hosts`
+/// has been initialized and `host_id` is already pinned.
+pub fn get_global_pinned_host_key(host_id: &str) -> Option<String> {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    with_active_pinned_hosts_slot(|slot| {
+        let g = slot.read().ok()?;
+        if !g.initialized {
+            return None;
+        }
+        g.map.get(clean).cloned()
+    })
+}
+
+/// Removes a pinned host public key (invoked when the user explicitly deletes a saved bookmark or resets trust).
+pub fn remove_global_pinned_host_key(host_id: &str) {
+    let clean = host_id.trim();
+    if clean.is_empty() {
+        return;
+    }
+    with_active_pinned_hosts_slot(|slot| {
+        if let Ok(mut g) = slot.write()
+            && g.map.remove(clean).is_some()
+        {
+            persist_pinned_hosts_locked(&g);
+        }
+    });
+}
+
+/// Appends a scrubbed JSON-Lines security event to `<data_dir>/security_audit.jsonl` (`0600` on Unix,
+/// rotating automatically at `2 MiB`).
+pub fn append_security_audit_record(
+    data_dir: &std::path::Path,
+    event: &str,
+    session_id: &str,
+    detail: Option<&str>,
+) {
+    use std::io::Write;
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let clean_detail = detail.map(|d| {
+        let mut s: String = d.chars().filter(|c| !c.is_control()).take(260).collect();
+        for marker in ["pin=", "password=", "token=", "secret=", "Bearer "] {
+            if let Some(pos) = s.find(marker) {
+                s.replace_range(pos + marker.len().., "[REDACTED]");
+            }
+        }
+        s
+    });
+    let rec = kuku_proto::SecurityAuditRecord {
+        ts_ms,
+        event: event.trim().to_owned(),
+        session_id: session_id.trim().to_owned(),
+        detail: clean_detail,
+    };
+    let Ok(mut line) = serde_json::to_string(&rec) else {
+        return;
+    };
+    line.push('\n');
+    let _ = std::fs::create_dir_all(data_dir);
+    let audit_path = data_dir.join("security_audit.jsonl");
+    if let Ok(meta) = std::fs::metadata(&audit_path)
+        && meta.len() >= 2 * 1024 * 1024
+    {
+        let _ = std::fs::rename(&audit_path, data_dir.join("security_audit.jsonl.1"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&audit_path)
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&audit_path)
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+}
+
+/// Reads the newest `limit` records (newest first) from `<data_dir>/security_audit.jsonl`.
+pub fn read_recent_security_audit_records(
+    data_dir: &std::path::Path,
+    limit: usize,
+) -> Vec<kuku_proto::SecurityAuditRecord> {
+    let cap = limit.clamp(1, 500);
+    let Ok(raw) = std::fs::read_to_string(data_dir.join("security_audit.jsonl")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<kuku_proto::SecurityAuditRecord> = raw
+        .lines()
+        .rev()
+        .filter_map(|l| serde_json::from_str::<kuku_proto::SecurityAuditRecord>(l.trim()).ok())
+        .take(cap)
+        .collect();
+    out.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

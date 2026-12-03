@@ -458,8 +458,8 @@
     "permGateHint": "开启本机被控前，请先完成下方授权：{missing}",
     "stoppedToast": "已紧急切断全部远控连接与息屏防窥。",
     "resumedToast": "已开启本机被控安全监听。",
-    "pinSectionLabel": "安全码（4–16 位，可选）",
-    "pinSetPlaceholderActive": "安全码已设置（输入新安全码可覆盖）",
+    "pinSectionLabel": "安全密码（8–32 位，含字母+数字/符号）",
+    "pinSetPlaceholderActive": "安全密码已设置（输入新密码可覆盖）",
     "pinSetBtn": "保存安全码",
     "pinClearBtn": "清除",
     "pinUpdatedToast": "被控端安全码设置已更新。",
@@ -796,8 +796,8 @@
     "secDynamicTokenTtl": "{time} 后自动刷新",
     "secManualApprovalTitle": "手动接收被控申请",
     "secManualApprovalDesc": "远控连入时在被控端弹窗提示，手动同意后才建立连接",
-    "secSameAccountVerifyTitle": "本人同账号连接也要求安全验证",
-    "secSameAccountVerifyDesc": "默认同账号免输安全码；开启后同账号连接也需验证",
+    "secSameAccountVerifyTitle": "每次连接均强制输入密码（禁用设备白名单）",
+    "secSameAccountVerifyDesc": "零信任默认首次验证后绑定主控公钥免密重连；开启后每次均需重新输入",
     "selfHostedEnforcedBanner": "安全第一：检测到自建节点配置，已强制开启被控安全验证（安全码 / 5分钟动态令牌 / 手动同意必开其一）。",
     "selfHostedMandatoryTag": "自建节点连接 · 强制安全核验",
     "incomingApprovalTitle": "收到远程控制接入申请",
@@ -1198,5 +1198,19 @@
     "presetDragon": "青霄灵龙",
     "presetOrigami": "棱镜千纸鹤",
     "decodeErr": "无法解码所选图片，请更换 JPG / PNG / WebP 图片"
+  },
+  "zeroTrust": {
+    "badge": "零信任端到端加密防护",
+    "trustedTitle": "已配对主控设备白名单 ({count})",
+    "trustedDesc": "仅通过本机安全密码、动态令牌或手动允许验证过的设备公钥才可免密接入（服务器无法伪造）",
+    "trustedEmpty": "暂无已配对免密设备，首次使用密码或动态令牌连接后将自动记录公钥指纹。",
+    "revokeBtn": "移除信任",
+    "clearAllBtn": "清空全部",
+    "fingerprintLabel": "公钥指纹：{fp}",
+    "auditTitle": "本机安全审计日志",
+    "auditShowBtn": "查看记录",
+    "auditHideBtn": "收起记录",
+    "auditRefreshBtn": "刷新",
+    "auditEmpty": "暂无安全审计事件记录。"
   }
 }

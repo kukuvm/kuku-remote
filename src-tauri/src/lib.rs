@@ -300,6 +300,8 @@ pub struct AgentHostStatusView {
     pub active_pty_sessions: u32,
     #[serde(default)]
     pub host_identity_pubkey_hex: Option<String>,
+    #[serde(default)]
+    pub trusted_controller_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -425,6 +427,8 @@ impl RemoteAppState {
     fn with_data_dir_opts(data_dir: PathBuf, publish_cloud_mesh: bool) -> Self {
         let _ = fs::create_dir_all(&data_dir);
         kuku_remote::init_network_profile_cache(&data_dir);
+        let _ = kuku_remote::init_global_controller_identity(&data_dir);
+        kuku_remote::init_global_pinned_hosts(&data_dir);
         let device_id = load_or_init_device_id(&data_dir);
         let device_pubkey_hex = load_or_init_device_pubkey_hex(&data_dir);
         let bookmarks = load_bookmarks(&data_dir);
@@ -1954,6 +1958,10 @@ pub fn run() {
             commands::set_agent_security_options,
             commands::rotate_agent_dynamic_token,
             commands::resolve_incoming_control_approval,
+            commands::list_trusted_controllers,
+            commands::revoke_trusted_controller,
+            commands::clear_trusted_controllers,
+            commands::list_security_audit_logs,
             commands::get_desktop_permissions,
             commands::request_desktop_permission,
             commands::get_macos_prelogin_status,

@@ -922,7 +922,7 @@ export default function App() {
 
   const isPinAuthError = useCallback((err: unknown): boolean => {
     const s = String(err);
-    return /pin_or_token_required|invalid_pin_or_token|\u5b89\u5168\u7801|\u5b89\u5168\u4ee4\u724c|security pin|security code/i.test(s);
+    return /pin_or_token_required|invalid_pin_or_token|\u5b89\u5168\u7801|\u5b89\u5168\u5bc6\u7801|\u5b89\u5168\u4ee4\u724c|security pin|security code/i.test(s);
   }, []);
 
   // Mobile Biometrics check + App Lock background re-lock (> 15s in background)
@@ -2730,8 +2730,12 @@ export default function App() {
       return h264Decoder;
     };
 
+    let codecProbePending = h264CodecRef.current === null;
+    const preProbeH264Queue: ArrayBuffer[] = [];
+
     void probeWebCodecsH264().then((support) => {
       if (cancelled) return;
+      codecProbePending = false;
       h264CodecRef.current = support;
       const isAndroidOrWindowsClient =
         typeof navigator !== "undefined" && /(?:Android|Windows)/i.test(navigator.userAgent);
@@ -2743,8 +2747,15 @@ export default function App() {
         !isAndroidOrWindowsClient && preferH264 && support?.hevcCodec && !hevcRuntimeFailedRef.current
       );
       if (preferH264 && support) {
-        ensureH264Decoder(support);
+        const dec = ensureH264Decoder(support);
+        while (preProbeH264Queue.length > 0) {
+          const queued = preProbeH264Queue.shift();
+          if (queued) {
+            dec.decodePacket(queued);
+          }
+        }
       } else {
+        preProbeH264Queue.length = 0;
         setActiveCodecLabel("RGB565-Fast");
       }
       const reqFps = Math.max(15, targetStreamFps || activeTargetRefresh || 60);
@@ -2845,6 +2856,16 @@ export default function App() {
         const support = h264CodecRef.current;
         if (support && !h264RuntimeFailedRef.current) {
           ensureH264Decoder(support).decodePacket(buf);
+        } else if (codecProbePending && !h264RuntimeFailedRef.current) {
+          // Buffer early H.264 packets while `probeWebCodecsH264()` is still resolving so fast
+          // loopback WS startup never prematurely downgrades the session to 10fps RGB565!
+          const flags = dv.getUint32(16, true);
+          if ((flags & 1) !== 0) {
+            preProbeH264Queue.length = 0;
+          }
+          if (preProbeH264Queue.length < 16) {
+            preProbeH264Queue.push(buf);
+          }
         } else {
           h264RuntimeFailedRef.current = true;
           void remoteApi
@@ -4505,7 +4526,8 @@ export default function App() {
       // ignore
     }
     manualDisconnectIdsRef.current.delete(node.device_id);
-    if (node.requires_pin && !pinInput.trim()) {
+    const alreadyPairedLocally = bookmarks.some((b) => b.host_id === node.device_id);
+    if (node.requires_pin && !pinInput.trim() && !alreadyPairedLocally) {
       triggerHapticSafe("light");
       setPinPromptInput("");
       setPinPrompt({
@@ -4575,6 +4597,9 @@ export default function App() {
             meshTargetId: targetId,
             meshDest: dest,
           });
+          if (!pinInput.trim()) {
+            return;
+          }
         }
         showToast(formatConnectError(e));
       })

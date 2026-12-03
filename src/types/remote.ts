@@ -153,6 +153,7 @@ export interface MeshNodeSummary {
   os_platform: string;
   node_kind: RemoteNodeKind;
   apk_flavor?: AndroidApkFlavor | null;
+  public_key_hex?: string | null;
   online: boolean;
   krp_port: number;
   lan_addrs: string[];
@@ -555,6 +556,30 @@ export interface AgentHostStatusView {
   mcp_allow_gui_input?: boolean;
   active_pty_sessions?: number;
   host_identity_pubkey_hex?: string | null;
+  trusted_controller_count?: number;
+}
+
+export interface TrustedControllerEntry {
+  controller_id: string;
+  pubkey_hex: string;
+  pubkey_fingerprint: string;
+  display_name: string;
+  platform: string;
+  allowed_scopes: string[];
+  created_at_ms: number;
+  last_used_at_ms: number;
+  expires_at_ms: number;
+}
+
+export interface SecurityAuditRecord {
+  ts_ms: number;
+  event: string;
+  session_id: string;
+  client_name?: string | null;
+  client_platform?: string | null;
+  controller_fingerprint?: string | null;
+  peer_desc?: string | null;
+  detail?: string | null;
 }
 
 export interface PublicChangelogEntry {

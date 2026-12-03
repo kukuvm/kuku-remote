@@ -34,7 +34,200 @@ use crate::ws::{
     client_ws_connect_with_caps, is_private_lan_ip, try_pop_ws_frame_stateful, write_ws_frame,
 };
 
-type PeerAuthFailureMap = Arc<Mutex<HashMap<IpAddr, (u8, Instant)>>>;
+struct BruteForceBucket {
+    failures: u32,
+    last_failure_at: Instant,
+    locked_until: Option<Instant>,
+}
+
+struct AuthBruteForceState {
+    global_failures: u32,
+    global_last_failure_at: Option<Instant>,
+    global_locked_until: Option<Instant>,
+    buckets: HashMap<String, BruteForceBucket>,
+}
+
+/// Per-backend PIN/token brute-force circuit breaker shared across ALL transport paths
+/// (LAN TCP, WAN UDP, Official Cloud Relay `peer_ip == None`, and Self-Hosted Relay).
+///
+/// Key security property: Only blocks untrusted credential-guessing attempts; controllers already
+/// enrolled in `trusted_controllers.json` authenticate via `Ed25519` private-key signatures BEFORE
+/// this gate and can NEVER be locked out by an attacker spamming invalid PINs!
+pub struct AuthBruteForceGuard {
+    state: Mutex<AuthBruteForceState>,
+}
+
+static GLOBAL_BRUTE_GUARDS: std::sync::OnceLock<Mutex<HashMap<String, Arc<AuthBruteForceGuard>>>> =
+    std::sync::OnceLock::new();
+
+impl AuthBruteForceGuard {
+    pub fn for_backend(backend: &Arc<dyn RemoteHostBackend>) -> Arc<Self> {
+        let (host_id, _, _) = backend.host_identity();
+        Self::for_host_id(&host_id)
+    }
+
+    pub fn for_host_id(host_id: &str) -> Arc<Self> {
+        let key = host_id.trim().to_owned();
+        let map_mutex = GLOBAL_BRUTE_GUARDS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = map.get(&key) {
+            return Arc::clone(existing);
+        }
+        if map.len() > 256 {
+            map.clear();
+        }
+        let guard = Arc::new(Self {
+            state: Mutex::new(AuthBruteForceState {
+                global_failures: 0,
+                global_last_failure_at: None,
+                global_locked_until: None,
+                buckets: HashMap::new(),
+            }),
+        });
+        map.insert(key, Arc::clone(&guard));
+        guard
+    }
+
+    fn lockout_duration_for_count(failures: u32) -> Option<Duration> {
+        if failures >= 20 {
+            Some(Duration::from_secs(60 * 60))
+        } else if failures >= 10 {
+            Some(Duration::from_secs(15 * 60))
+        } else if failures >= 5 {
+            Some(Duration::from_secs(60))
+        } else {
+            None
+        }
+    }
+
+    fn bucket_key(ip: Option<IpAddr>, ctrl_pubkey_hex: Option<&str>) -> String {
+        if let Some(ip_addr) = ip {
+            match ip_addr {
+                IpAddr::V4(v4) => {
+                    let o = v4.octets();
+                    if v4.is_loopback() {
+                        format!("lo:{v4}")
+                    } else {
+                        format!("v4:{}.{}.{}", o[0], o[1], o[2])
+                    }
+                }
+                IpAddr::V6(v6) => {
+                    let s = v6.segments();
+                    if v6.is_loopback() {
+                        "lo:::1".to_owned()
+                    } else {
+                        format!("v6:{:x}:{:x}:{:x}", s[0], s[1], s[2])
+                    }
+                }
+            }
+        } else if let Some(pk) = ctrl_pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            format!("relay_pk:{}", &pk[..pk.len().min(16)].to_ascii_lowercase())
+        } else {
+            "relay:anonymous".to_owned()
+        }
+    }
+
+    /// Returns remaining lockout seconds (`Some(secs)`) if PIN/token verification is currently frozen.
+    pub fn check_pin_lockout_remaining_secs(
+        &self,
+        ip: Option<IpAddr>,
+        ctrl_pubkey_hex: Option<&str>,
+    ) -> Option<u64> {
+        let now = Instant::now();
+        let Ok(guard) = self.state.lock() else {
+            return None;
+        };
+        if let Some(until) = guard.global_locked_until
+            && until > now
+        {
+            return Some(until.duration_since(now).as_secs().max(1));
+        }
+        let bkey = Self::bucket_key(ip, ctrl_pubkey_hex);
+        if let Some(b) = guard.buckets.get(&bkey)
+            && let Some(until) = b.locked_until
+            && until > now
+        {
+            return Some(until.duration_since(now).as_secs().max(1));
+        }
+        None
+    }
+
+    /// Records an invalid PIN/token attempt across both the source bucket and the global host counter.
+    pub fn record_pin_failure(
+        &self,
+        ip: Option<IpAddr>,
+        ctrl_pubkey_hex: Option<&str>,
+    ) -> (u32, Option<u64>) {
+        let now = Instant::now();
+        let Ok(mut guard) = self.state.lock() else {
+            return (1, None);
+        };
+        if guard
+            .global_last_failure_at
+            .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_secs(15 * 60))
+        {
+            guard.global_failures = 0;
+            guard.global_locked_until = None;
+        }
+        guard.global_failures = guard.global_failures.saturating_add(1);
+        guard.global_last_failure_at = Some(now);
+        if let Some(dur) = Self::lockout_duration_for_count(guard.global_failures) {
+            guard.global_locked_until = Some(now + dur);
+        }
+
+        if guard.buckets.len() > 1024 {
+            guard.buckets.retain(|_, b| {
+                now.saturating_duration_since(b.last_failure_at) < Duration::from_secs(60 * 60)
+            });
+        }
+        let bkey = Self::bucket_key(ip, ctrl_pubkey_hex);
+        let entry = guard.buckets.entry(bkey).or_insert(BruteForceBucket {
+            failures: 0,
+            last_failure_at: now,
+            locked_until: None,
+        });
+        if now.saturating_duration_since(entry.last_failure_at) >= Duration::from_secs(15 * 60) {
+            entry.failures = 0;
+            entry.locked_until = None;
+        }
+        entry.failures = entry.failures.saturating_add(1);
+        entry.last_failure_at = now;
+        if let Some(dur) = Self::lockout_duration_for_count(entry.failures) {
+            entry.locked_until = Some(now + dur);
+        }
+        let (entry_failures, entry_locked_until) = (entry.failures, entry.locked_until);
+        let max_f = guard.global_failures.max(entry_failures);
+        let lock_secs = guard
+            .global_locked_until
+            .into_iter()
+            .chain(entry_locked_until)
+            .filter(|&u| u > now)
+            .map(|u| u.duration_since(now).as_secs().max(1))
+            .max();
+        (max_f, lock_secs)
+    }
+
+    pub fn clear_bucket(&self, ip: Option<IpAddr>, ctrl_pubkey_hex: Option<&str>) {
+        let bkey = Self::bucket_key(ip, ctrl_pubkey_hex);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.buckets.remove(&bkey);
+        }
+    }
+
+    pub fn reset_all(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.global_failures = 0;
+            guard.global_last_failure_at = None;
+            guard.global_locked_until = None;
+            guard.buckets.clear();
+        }
+    }
+}
+
+/// Resets PIN brute-force counters for `host_id` (invoked when the local host owner updates or rotates credentials).
+pub fn clear_host_auth_brute_force_lockout(host_id: &str) {
+    AuthBruteForceGuard::for_host_id(host_id).reset_all();
+}
 
 fn host_reconnect_secret() -> &'static [u8; 32] {
     static SECRET: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
@@ -68,11 +261,19 @@ pub fn rotate_host_reconnect_secret_epoch() {
     HOST_RECONNECT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn mint_host_reconnect_ticket(host_id: &str, account_uid: Option<&str>) -> String {
+fn mint_host_reconnect_ticket(
+    host_id: &str,
+    account_uid: Option<&str>,
+    ctrl_pubkey_hex: Option<&str>,
+) -> String {
     let exp = now_unix_secs().saturating_add(HOST_RECONNECT_TICKET_TTL_SECS);
     let epoch = HOST_RECONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     let uid = account_uid.unwrap_or("-");
-    let payload = format!("krp-reconn-v1:{epoch}:{host_id}:{uid}:{exp}");
+    let cpk = ctrl_pubkey_hex
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64)
+        .unwrap_or_else(|| "-".to_owned());
+    let payload = format!("krp-reconn-v2:{epoch}:{host_id}:{uid}:{cpk}:{exp}");
     let sig = kuku_proto::hmac_sha256_hex(host_reconnect_secret(), payload.as_bytes());
     format!("{exp}.{sig}")
 }
@@ -80,18 +281,27 @@ fn mint_host_reconnect_ticket(host_id: &str, account_uid: Option<&str>) -> Strin
 fn verify_host_reconnect_ticket(
     host_id: &str,
     account_uid: Option<&str>,
+    verified_ctrl_pubkey_hex: Option<&str>,
     supplied: Option<&str>,
     e2ee_transcript_id: Option<&[u8; 32]>,
 ) -> bool {
+    let Some(tid) = e2ee_transcript_id else {
+        return false;
+    };
+    let Some(cpk) = verified_ctrl_pubkey_hex
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| s.len() == 64)
+    else {
+        return false;
+    };
     let Some(raw) = supplied.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    let (base_ticket, bound_proof) = match e2ee_transcript_id {
-        Some(_) => match raw.split_once(':') {
-            Some((t, p)) => (t.trim(), Some(p.trim())),
-            None => return false,
-        },
-        None => (raw, None),
+    let Some((base_ticket, bound_proof)) = raw
+        .split_once(':')
+        .map(|(t, p)| (t.trim(), p.trim()))
+    else {
+        return false;
     };
     let Some((exp_s, sig_hex)) = base_ticket.split_once('.') else {
         return false;
@@ -104,57 +314,16 @@ fn verify_host_reconnect_ticket(
     }
     let epoch = HOST_RECONNECT_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
     let uid = account_uid.unwrap_or("-");
-    let payload = format!("krp-reconn-v1:{epoch}:{host_id}:{uid}:{exp}");
+    let payload = format!("krp-reconn-v2:{epoch}:{host_id}:{uid}:{cpk}:{exp}");
     let expected_sig = kuku_proto::hmac_sha256_hex(host_reconnect_secret(), payload.as_bytes());
     if !crate::e2ee::verify_exact_pin_channel_binding(
         &[0x4Bu8; 32],
-        & crate::e2ee::compute_pin_channel_binding(&[0x4Bu8; 32], &sig_hex.to_ascii_lowercase()),
+        &crate::e2ee::compute_pin_channel_binding(&[0x4Bu8; 32], &sig_hex.to_ascii_lowercase()),
         &expected_sig,
     ) {
         return false;
     }
-    if let (Some(tid), Some(proof)) = (e2ee_transcript_id, bound_proof) {
-        return crate::e2ee::verify_exact_pin_channel_binding(tid, proof, base_ticket);
-    }
-    true
-}
-
-fn is_peer_rate_limited(map: &PeerAuthFailureMap, ip: Option<IpAddr>) -> bool {
-    let Some(ip) = ip else {
-        return false;
-    };
-    let Ok(guard) = map.lock() else {
-        return false;
-    };
-    if let Some(&(count, started)) = guard.get(&ip) {
-        return count >= 8 && started.elapsed() < Duration::from_secs(300);
-    }
-    false
-}
-
-fn record_peer_auth_failure(map: &PeerAuthFailureMap, ip: Option<IpAddr>) {
-    let Some(ip) = ip else {
-        return;
-    };
-    let Ok(mut guard) = map.lock() else {
-        return;
-    };
-    if guard.len() > 1024 {
-        guard.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(300));
-    }
-    let entry = guard.entry(ip).or_insert((0, Instant::now()));
-    if entry.1.elapsed() >= Duration::from_secs(300) {
-        *entry = (1, Instant::now());
-    } else {
-        entry.0 = entry.0.saturating_add(1);
-    }
-}
-
-fn clear_peer_auth_failures(map: &PeerAuthFailureMap, ip: Option<IpAddr>) {
-    if let Some(ip) = ip
-        && let Ok(mut guard) = map.lock() {
-            guard.remove(&ip);
-        }
+    crate::e2ee::verify_exact_pin_channel_binding(tid, bound_proof, base_ticket)
 }
 
 /// Pluggable backend implemented by `KuKuVM` (wrapping `VmManager` + `AdbClient`) or by an
@@ -343,33 +512,46 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn send_key_combo(&self, _target_id: &str, _combo: &str) -> Result<String, String> {
         Err("key_combo_unsupported".into())
     }
-    /// Context-aware security gate (`安全第一`):
-    /// - Self-hosted nodes (`is_self_hosted == true`) MUST ALWAYS verify via security code,
-    ///   5-minute rotating token, or manual approval.
-    /// - Same-account Official Cloud / LAN may skip unless the user enabled same-account verification.
-    /// - Unbound LAN connections MUST ALWAYS verify.
+    /// Zero Server-Trust Security Gate (`安全第一`):
+    /// Always requires end-to-end controller verification (enrolled `Ed25519` controller signature
+    /// in `trusted_controllers.json`, E2EE transcript-bound Security Code / 5-minute dynamic token,
+    /// or explicit manual host approval). Cloud `account_user_id` equality alone NEVER bypasses
+    /// host-local verification, ensuring full Signaling Server compromise cannot control online clients!
     fn requires_verification_for(
         &self,
-        client_account_uid: Option<&str>,
-        is_self_hosted: bool,
-        is_lan: bool,
+        _client_account_uid: Option<&str>,
+        _is_self_hosted: bool,
+        _is_lan: bool,
     ) -> bool {
-        if is_self_hosted {
-            return true;
-        }
-        if let Some(host_uid) = self.bound_account_user_id() {
-            if host_uid.starts_with("private:") {
-                return true;
-            }
-            if client_account_uid == Some(host_uid.as_str()) {
-                return self.requires_pin();
-            }
-        }
-        if is_lan {
-            return self.bound_account_user_id().is_none() || self.requires_pin();
-        }
-        self.requires_pin()
+        true
     }
+    /// Checks whether `pubkey_hex` belongs to a trusted `Ed25519` controller enrolled on this host.
+    fn verify_trusted_controller(
+        &self,
+        _pubkey_hex: &str,
+    ) -> Option<kuku_proto::TrustedControllerEntry> {
+        None
+    }
+    /// Enrolls a verified controller's `Ed25519` public key into this host's local AEAD whitelist.
+    fn enroll_trusted_controller(
+        &self,
+        _controller_id: &str,
+        _pubkey_hex: &str,
+        _client_name: &str,
+        _client_platform: &str,
+    ) -> Option<kuku_proto::TrustedControllerEntry> {
+        None
+    }
+    /// Enforces fine-grained capability scopes (`"desktop_view"`, `"desktop_control"`, `"terminal_exec"`, `"file_transfer"`).
+    fn check_controller_scope(
+        &self,
+        _controller_pubkey_hex: Option<&str>,
+        _scope: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    /// Records a security-sensitive event (brute-force lockout, unauthorized attempt, pairing) into `security_audit.jsonl`.
+    fn on_security_event(&self, _event: &str, _session_id: &str, _detail: Option<&str>) {}
     /// Verifies either the user's static Security Code (`安全码`) or the 5-minute rotating dynamic token (`安全令牌`).
     fn verify_pin_or_token(&self, credential: Option<&str>) -> bool {
         self.verify_pin(credential)
@@ -716,7 +898,10 @@ pub fn spawn_krp_host_server(
                 socket2::Domain::IPV4
             };
             if let Ok(sock) = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP)) {
-                let _ = sock.set_reuse_address(true);
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = sock.set_reuse_address(true);
+                }
                 let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
                 let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
                 if target_sa.is_ipv6() {
@@ -758,7 +943,10 @@ pub fn spawn_krp_host_server(
         .ok()
         .and_then(|s6| {
             let _ = s6.set_only_v6(true);
-            let _ = s6.set_reuse_address(true);
+            #[cfg(not(target_os = "windows"))]
+            {
+                let _ = s6.set_reuse_address(true);
+            }
             let _ = s6.set_send_buffer_size(4 * 1024 * 1024);
             let _ = s6.set_recv_buffer_size(4 * 1024 * 1024);
             let sa6 = std::net::SocketAddr::new(
@@ -775,7 +963,8 @@ pub fn spawn_krp_host_server(
         None
     };
 
-    let auth_failures: PeerAuthFailureMap = Arc::new(Mutex::new(HashMap::new()));
+    let auth_failures = AuthBruteForceGuard::for_backend(&backend);
+    let pre_auth_sem = Arc::new(tokio::sync::Semaphore::new(8));
 
     if !bind_ip.is_loopback() && port > 0 {
         crate::portmap::spawn_router_port_mapper(port, shutdown_rx.clone());
@@ -817,6 +1006,10 @@ pub fn spawn_krp_host_server(
                 }, if udp_stream_rx.is_some() => res_u,
             };
             if let Some(incoming) = accepted {
+                let Ok(pre_permit) = Arc::clone(&pre_auth_sem).try_acquire_owned() else {
+                    // Drop excess concurrent unauthenticated connection floods immediately (Slowloris defense)
+                    continue;
+                };
                 let backend_clone = Arc::clone(&backend);
                 let conn_shutdown = shutdown_rx.clone();
                 let fail_map = Arc::clone(&auth_failures);
@@ -834,6 +1027,7 @@ pub fn spawn_krp_host_server(
                                 fail_map,
                                 conn_shutdown,
                                 udp_clone,
+                                pre_permit,
                             )
                             .await;
                         });
@@ -850,6 +1044,7 @@ pub fn spawn_krp_host_server(
                                 fail_map,
                                 conn_shutdown,
                                 udp_clone,
+                                pre_permit,
                             )
                             .await;
                         });
@@ -862,16 +1057,24 @@ pub fn spawn_krp_host_server(
     Ok(port)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_krp_udp_stream_connection(
     udp_stream: crate::udp_stream::UdpReliableStream,
     backend: Arc<dyn RemoteHostBackend>,
     is_lan: bool,
     peer_ip: Option<IpAddr>,
-    auth_failures: PeerAuthFailureMap,
+    auth_failures: Arc<AuthBruteForceGuard>,
     shutdown_rx: watch::Receiver<bool>,
     udp_mux: Option<Arc<crate::udp_fast::HostUdpMux>>,
+    pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> std::io::Result<()> {
-    let (_path, raw_stream) = crate::ws::accept_ws_upgrade_stream(udp_stream).await?;
+    let (_path, raw_stream) = tokio::time::timeout(
+        Duration::from_secs(3),
+        crate::ws::accept_ws_upgrade_stream(udp_stream),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "pre-auth WS upgrade timeout"))??;
+    drop(pre_auth_permit);
     serve_krp_ws_stream(
         WsStream::Udp(raw_stream),
         Vec::with_capacity(16 * 1024),
@@ -890,17 +1093,25 @@ async fn handle_krp_udp_stream_connection(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_krp_connection(
     stream: TcpStream,
     backend: Arc<dyn RemoteHostBackend>,
     is_lan: bool,
     peer_ip: Option<IpAddr>,
-    auth_failures: PeerAuthFailureMap,
+    auth_failures: Arc<AuthBruteForceGuard>,
     shutdown_rx: watch::Receiver<bool>,
     udp_mux: Option<Arc<crate::udp_fast::HostUdpMux>>,
+    pre_auth_permit: tokio::sync::OwnedSemaphorePermit,
 ) -> std::io::Result<()> {
     crate::ws::configure_low_latency_tcp(&stream);
-    let (_path, raw_stream) = accept_ws_upgrade(stream).await?;
+    let (_path, raw_stream) =
+        tokio::time::timeout(Duration::from_secs(3), accept_ws_upgrade(stream))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "pre-auth WS upgrade timeout")
+            })??;
+    drop(pre_auth_permit);
     serve_krp_ws_stream(
         WsStream::Plain(raw_stream),
         Vec::with_capacity(16 * 1024),
@@ -945,6 +1156,7 @@ pub async fn connect_host_to_relay_ws_with_paired_notify(
     } else {
         None
     };
+    let auth_guard = AuthBruteForceGuard::for_backend(&backend);
     serve_krp_ws_stream(
         stream,
         leftover,
@@ -952,7 +1164,7 @@ pub async fn connect_host_to_relay_ws_with_paired_notify(
         backend,
         false,
         None,
-        Arc::new(Mutex::new(HashMap::new())),
+        auth_guard,
         policy_override,
         None,
         on_paired,
@@ -1641,7 +1853,7 @@ async fn serve_krp_ws_stream(
     backend: Arc<dyn RemoteHostBackend>,
     is_lan: bool,
     peer_ip: Option<IpAddr>,
-    auth_failures: PeerAuthFailureMap,
+    auth_failures: Arc<AuthBruteForceGuard>,
     policy_override: Option<EntitlementPolicy>,
     shutdown_rx: Option<watch::Receiver<bool>>,
     mut on_paired: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1677,13 +1889,18 @@ async fn serve_krp_ws_stream(
 
     let is_loopback = peer_ip.is_some_and(|ip| ip.is_loopback());
     let is_self_hosted_relay = mask_outbound && policy_override.is_none();
-    // Strictly require E2EE on ALL Relay sessions (`mask_outbound == true`).
-    // On DirectP2p (`!mask_outbound`), modern `>= 0.1.8.0017` clients negotiate E2EE (`0x7E` -> `0x7F`),
-    // while Terminal & MCP RPCs/frames strictly require `e2ee_transcript_id.is_some() || is_loopback`!
-    let require_e2ee = mask_outbound;
+    // Mandatory End-to-End Encryption (`X25519 + HKDF-SHA256 + ChaCha20-Poly1305`) on ALL paths
+    // (LAN TCP, WAN P2P, Official Relay, Self-Hosted Relay) — zero plaintext fallback permitted!
+    let require_e2ee = true;
+    let mut pre_auth_started_at: Option<Instant> = if !mask_outbound || !rx_buf.is_empty() {
+        Some(Instant::now())
+    } else {
+        None
+    };
     let mut rx_cipher: Option<crate::e2ee::KrpE2eeHalfCipher> = None;
     let mut e2ee_transcript_id: Option<[u8; 32]> = None;
     let mut authenticated = false;
+    let mut authenticated_ctrl_pubkey: Option<String> = None;
     let mut authenticated_client_name = String::new();
     let mut authenticated_client_platform = String::new();
     let mut failed_auth_attempts: u8 = 0;
@@ -2006,6 +2223,19 @@ async fn serve_krp_ws_stream(
         if writer_handle.is_finished() {
             break;
         }
+        if !authenticated
+            && let Some(t0) = pre_auth_started_at
+        {
+            let max_pre_auth = if backend.allows_manual_approval() {
+                Duration::from_secs(36)
+            } else {
+                Duration::from_secs(8)
+            };
+            if t0.elapsed() > max_pre_auth {
+                let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
+                break;
+            }
+        }
         if let Some(ref rx) = shutdown_rx
             && *rx.borrow() {
                 let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
@@ -2073,7 +2303,14 @@ async fn serve_krp_ws_stream(
                             qos.on_ack(ack, now_ack);
                         }
                     } else if authenticated && let Ok(pkt) = KrpInputPacket::decode(&bin) {
-                        if e2ee_transcript_id.is_none() {
+                        if e2ee_transcript_id.is_none()
+                            || backend
+                                .check_controller_scope(
+                                    authenticated_ctrl_pubkey.as_deref(),
+                                    "desktop_control",
+                                )
+                                .is_err()
+                        {
                             next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
                             if next_input_ack_seq == 0 {
                                 next_input_ack_seq = 1;
@@ -2266,7 +2503,13 @@ async fn serve_krp_ws_stream(
                             bin.first().copied(),
                             Some(OP_TERM_DATA | OP_TERM_RESIZE | OP_TERM_ACK | OP_TERM_SIGNAL)
                         ) {
-                            if (rx_cipher.is_some() || is_loopback)
+                            if rx_cipher.is_some()
+                                && backend
+                                    .check_controller_scope(
+                                        authenticated_ctrl_pubkey.as_deref(),
+                                        "terminal_exec",
+                                    )
+                                    .is_ok()
                                 && let Some(pty_mgr) = backend.pty_manager()
                             {
                                 match bin.first().copied().unwrap_or(0) {
@@ -2394,6 +2637,7 @@ async fn serve_krp_ws_stream(
                         &auth_failures,
                         policy_override.as_ref(),
                         &mut authenticated,
+                        &mut authenticated_ctrl_pubkey,
                         &mut authenticated_client_name,
                         &mut authenticated_client_platform,
                         &mut failed_auth_attempts,
@@ -3116,6 +3360,9 @@ async fn serve_krp_ws_stream(
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
+                        if !authenticated {
+                            pre_auth_started_at.get_or_insert_with(Instant::now);
+                        }
                         if let Some(tx) = on_paired.take() {
                             let _ = tx.send(());
                         }
@@ -3323,6 +3570,57 @@ fn is_safe_upload_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
+    match req {
+        KrpRpcRequest::Hello { .. }
+        | KrpRpcRequest::ListTargets
+        | KrpRpcRequest::ListApps { .. }
+        | KrpRpcRequest::ListDisplayModes { .. }
+        | KrpRpcRequest::GetSystemTelemetry { .. }
+        | KrpRpcRequest::UnsubscribeStream
+        | KrpRpcRequest::SetStreamQuality { .. }
+        | KrpRpcRequest::SetAutoClipboard { .. } => None,
+        KrpRpcRequest::SubscribeStream { .. }
+        | KrpRpcRequest::CaptureThumbnail { .. }
+        | KrpRpcRequest::InspectUiTree { .. } => Some("desktop_view"),
+        KrpRpcRequest::StartTarget { .. }
+        | KrpRpcRequest::StopTarget { .. }
+        | KrpRpcRequest::CloneTarget { .. }
+        | KrpRpcRequest::LaunchApp { .. }
+        | KrpRpcRequest::EnsureAppReady { .. }
+        | KrpRpcRequest::SetBlackoutKeepAwake { .. }
+        | KrpRpcRequest::GetClipboard { .. }
+        | KrpRpcRequest::SetClipboard { .. }
+        | KrpRpcRequest::SendKeyCombo { .. }
+        | KrpRpcRequest::SignOutHostAccount
+        | KrpRpcRequest::SetDisplayResolution { .. }
+        | KrpRpcRequest::CreateVirtualDisplay { .. }
+        | KrpRpcRequest::RemoveVirtualDisplay { .. } => Some("desktop_control"),
+        KrpRpcRequest::UploadPackageInit { .. }
+        | KrpRpcRequest::UploadPackageChunk { .. }
+        | KrpRpcRequest::UploadPackageCommit { .. }
+        | KrpRpcRequest::ListFiles { .. }
+        | KrpRpcRequest::CreateDir { .. }
+        | KrpRpcRequest::DeleteFile { .. }
+        | KrpRpcRequest::DownloadFileInit { .. }
+        | KrpRpcRequest::DownloadFileChunk { .. }
+        | KrpRpcRequest::DownloadFileClose { .. } => Some("file_transfer"),
+        KrpRpcRequest::CheckTerminalEnvironment { .. }
+        | KrpRpcRequest::VerifyTerminalAccess { .. }
+        | KrpRpcRequest::OpenLocalTerminalCoView { .. }
+        | KrpRpcRequest::ListTerminals { .. }
+        | KrpRpcRequest::OpenTerminal { .. }
+        | KrpRpcRequest::AttachTerminal { .. }
+        | KrpRpcRequest::DetachTerminal { .. }
+        | KrpRpcRequest::RenameTerminal { .. }
+        | KrpRpcRequest::CloseTerminal { .. }
+        | KrpRpcRequest::ExecCommand { .. }
+        | KrpRpcRequest::OpenLoopbackTunnel { .. }
+        | KrpRpcRequest::LoopbackTunnelWrite { .. }
+        | KrpRpcRequest::CloseLoopbackTunnel { .. } => Some("terminal_exec"),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_rpc_text(
     txt: &str,
@@ -3334,9 +3632,10 @@ async fn handle_rpc_text(
     is_self_hosted_relay: bool,
     e2ee_transcript_id: Option<&[u8; 32]>,
     peer_ip: Option<IpAddr>,
-    auth_failures: &PeerAuthFailureMap,
+    auth_failures: &Arc<AuthBruteForceGuard>,
     policy_override: Option<&EntitlementPolicy>,
     authenticated: &mut bool,
+    authenticated_ctrl_pubkey: &mut Option<String>,
     authenticated_client_name: &mut String,
     authenticated_client_platform: &mut String,
     failed_auth_attempts: &mut u8,
@@ -3380,13 +3679,25 @@ async fn handle_rpc_text(
         client_id,
         client_name,
         client_platform,
-        security_pin,
+        security_pin: _,
         account_user_id,
         pin_channel_binding_hex,
         reconnect_ticket,
+        controller_pubkey_hex,
+        controller_transcript_sig_hex,
+        trust_this_device,
         ..
     } = &req
     {
+        let Some(tid) = e2ee_transcript_id else {
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: "e2ee_required".into(),
+                    message: "KRP Hello requires an established X25519 end-to-end encrypted channel".into(),
+                }],
+                true,
+            );
+        };
         let (self_host_id, _, _) = backend.host_identity();
         if !client_id.trim().is_empty() && client_id.trim() == self_host_id {
             return (
@@ -3406,15 +3717,38 @@ async fn handle_rpc_text(
                 true,
             );
         }
-        if is_peer_rate_limited(auth_failures, peer_ip) {
-            return (
-                vec![KrpRpcMessage::Error {
-                    code: "rate_limited".into(),
-                    message: "too many invalid authentication attempts from this address; wait 5 minutes".into(),
-                }],
-                true,
-            );
-        }
+
+        // Verify optional controller Ed25519 transcript attestation (`kuku-ctrl-auth-v2`)
+        let verified_ctrl_pubkey: Option<String> = match (
+            controller_pubkey_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            controller_transcript_sig_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(pk), Some(sig)) => {
+                if !crate::e2ee::verify_controller_transcript_signature(pk, tid, client_id, sig) {
+                    backend.on_security_event(
+                        "auth_invalid_controller_sig",
+                        session_id,
+                        Some(&format!("client={client_name}")),
+                    );
+                    return (
+                        vec![KrpRpcMessage::Error {
+                            code: "invalid_controller_signature".into(),
+                            message: "主控端设备 Ed25519 身份签名校验失败，已拦截可疑连接".into(),
+                        }],
+                        true,
+                    );
+                }
+                Some(pk.to_ascii_lowercase())
+            }
+            _ => None,
+        };
+
         let is_private_scope = account_user_id
             .as_deref()
             .is_some_and(|u| u.starts_with("private:"))
@@ -3424,75 +3758,117 @@ async fn handle_rpc_text(
                 .is_some_and(|u| u.starts_with("private:"));
         let effective_self_hosted = is_self_hosted_relay || is_private_scope;
 
-        if is_lan
-            && backend.bound_account_user_id().is_none()
+        if backend.bound_account_user_id().is_none()
             && !backend.requires_pin()
             && !backend.allows_manual_approval()
         {
             return (
                 vec![KrpRpcMessage::Error {
                     code: "auth_required".into(),
-                    message: "host is not signed in to KuKu Cloud and has no security code/token configured; sign in or enable a security code first".into(),
+                    message: "host is not signed in to KuKu Cloud and has no security PIN/token configured; enable a Security PIN or Dynamic Token first".into(),
                 }],
                 true,
             );
         }
         if let Some(host_uid) = backend.bound_account_user_id()
-            && account_user_id.as_deref() != Some(host_uid.as_str()) {
-                *authenticated = false;
-                *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
-                record_peer_auth_failure(auth_failures, peer_ip);
-                let fatal = *failed_auth_attempts >= 5;
-                return (
-                    vec![KrpRpcMessage::Error {
-                        code: "cross_account_forbidden".into(),
-                        message: "cross-account control is disabled: only devices signed into the same KuKu account may connect".into(),
-                    }],
-                    fatal,
-                );
-            }
+            && account_user_id.as_deref() != Some(host_uid.as_str())
+        {
+            *authenticated = false;
+            *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
+            let _ = auth_failures.record_pin_failure(peer_ip, verified_ctrl_pubkey.as_deref());
+            backend.on_security_event(
+                "auth_cross_account_blocked",
+                session_id,
+                Some(&format!("client={client_name} platform={client_platform}")),
+            );
+            let fatal = *failed_auth_attempts >= 3;
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: "cross_account_forbidden".into(),
+                    message: "cross-account control is disabled: only devices signed into the same KuKu account may connect".into(),
+                }],
+                fatal,
+            );
+        }
 
+        let mut trusted_enrolled = false;
         let needs_verify = backend.requires_verification_for(
             account_user_id.as_deref(),
             effective_self_hosted,
             is_lan,
         );
         if needs_verify {
-            let supplied_raw_pin = security_pin
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let supplied_bound_proof = pin_channel_binding_hex
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let supplied_any_credential =
-                supplied_bound_proof.is_some() || (e2ee_transcript_id.is_none() && supplied_raw_pin.is_some());
-
             let (host_id_for_reconn, _, _) = backend.host_identity();
+            // Step A: Fast zero-prompt path for ALREADY paired local-whitelist devices (`Ed25519`
+            // private key proof) or valid `controller_pubkey`-bound 15m reconnect tickets.
+            // Checked BEFORE PIN brute-force lockout so attackers spamming wrong PINs can NEVER DoS
+            // the legitimate owner's paired phone/laptop!
             let verified_by_reconn = verify_host_reconnect_ticket(
                 &host_id_for_reconn,
                 account_user_id.as_deref(),
+                verified_ctrl_pubkey.as_deref(),
                 reconnect_ticket.as_deref(),
-                e2ee_transcript_id,
+                Some(tid),
             );
-            let verified_by_secret = if verified_by_reconn {
-                true
-            } else if let Some(tid) = e2ee_transcript_id {
-                // Over E2EE relay sessions, ONLY accept transcript-bound HMAC proofs so an active
-                // X25519 MITM relay cannot forward or replay credentials across two legs!
-                match supplied_bound_proof {
+            let existing_trusted = verified_ctrl_pubkey
+                .as_deref()
+                .and_then(|pk| backend.verify_trusted_controller(pk));
+            if existing_trusted.is_some() {
+                trusted_enrolled = true;
+            }
+
+            if !verified_by_reconn && existing_trusted.is_none() {
+                // Step B: Untrusted controller — enforce global + subnet PIN brute-force lockout!
+                if let Some(rem_secs) = auth_failures
+                    .check_pin_lockout_remaining_secs(peer_ip, verified_ctrl_pubkey.as_deref())
+                {
+                    backend.on_security_event(
+                        "auth_brute_force_locked",
+                        session_id,
+                        Some(&format!("client={client_name} retry_after_s={rem_secs}")),
+                    );
+                    return (
+                        vec![KrpRpcMessage::Error {
+                            code: "rate_limited".into(),
+                            message: format!(
+                                "检测到多次错误安全密码尝试，新设备口令验证已保护锁定（请 {rem_secs} 秒后重试；已信任配对设备不受影响）"
+                            ),
+                        }],
+                        true,
+                    );
+                }
+
+                let supplied_bound_proof = pin_channel_binding_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let verified_by_pin = match supplied_bound_proof {
                     Some(proof) => backend.verify_pin_channel_bound(tid, proof).unwrap_or(false),
                     None => false,
-                }
-            } else if supplied_raw_pin.is_some() {
-                backend.verify_pin_or_token(supplied_raw_pin)
-            } else {
-                false
-            };
+                };
 
-            if !verified_by_secret {
-                if !supplied_any_credential && backend.allows_manual_approval() {
+                if verified_by_pin {
+                    auth_failures.clear_bucket(peer_ip, verified_ctrl_pubkey.as_deref());
+                    if trust_this_device.unwrap_or(true)
+                        && let Some(ref cpk) = verified_ctrl_pubkey
+                    {
+                        trusted_enrolled = backend
+                            .enroll_trusted_controller(
+                                client_id,
+                                cpk,
+                                client_name,
+                                client_platform,
+                            )
+                            .is_some();
+                    }
+                    backend.on_security_event(
+                        "auth_pin_verified",
+                        session_id,
+                        Some(&format!(
+                            "client={client_name} enrolled={trusted_enrolled}"
+                        )),
+                    );
+                } else if supplied_bound_proof.is_none() && backend.allows_manual_approval() {
                     let base_peer = peer_ip.map(|ip| ip.to_string()).unwrap_or_else(|| {
                         if effective_self_hosted {
                             "self-hosted-relay".into()
@@ -3500,10 +3876,14 @@ async fn handle_rpc_text(
                             "cloud-relay".into()
                         }
                     });
-                    let peer_desc = match e2ee_transcript_id {
-                        Some(tid) => format!("{base_peer} [E2EE #{}]", crate::e2ee::transcript_sas_code(tid)),
-                        None => base_peer,
-                    };
+                    let fp_suffix = verified_ctrl_pubkey
+                        .as_deref()
+                        .map(|pk| format!(" · Key {}", crate::e2ee::ed25519_pubkey_fingerprint(pk)))
+                        .unwrap_or_default();
+                    let peer_desc = format!(
+                        "{base_peer} [E2EE #{}{fp_suffix}]",
+                        crate::e2ee::transcript_sas_code(tid)
+                    );
                     if let Some(rx) = backend.enqueue_manual_approval(
                         client_name,
                         client_platform,
@@ -3517,6 +3897,11 @@ async fn handle_rpc_text(
                             .unwrap_or(false);
                         if !approved {
                             *authenticated = false;
+                            backend.on_security_event(
+                                "auth_manual_rejected",
+                                session_id,
+                                Some(&format!("client={client_name}")),
+                            );
                             return (
                                 vec![KrpRpcMessage::Error {
                                     code: "manual_rejected".into(),
@@ -3525,41 +3910,74 @@ async fn handle_rpc_text(
                                 true,
                             );
                         }
+                        if trust_this_device.unwrap_or(true)
+                            && let Some(ref cpk) = verified_ctrl_pubkey
+                        {
+                            trusted_enrolled = backend
+                                .enroll_trusted_controller(
+                                    client_id,
+                                    cpk,
+                                    client_name,
+                                    client_platform,
+                                )
+                                .is_some();
+                        }
+                        backend.on_security_event(
+                            "auth_manual_approved",
+                            session_id,
+                            Some(&format!("client={client_name} enrolled={trusted_enrolled}")),
+                        );
                     } else {
                         *authenticated = false;
                         return (
                             vec![KrpRpcMessage::Error {
                                 code: "pin_or_token_required".into(),
-                                message: "pin_or_token_required: 请输入被控端安全码或 5 分钟动态安全令牌".into(),
+                                message: "pin_or_token_required: 请输入被控端安全密码或 5 分钟动态安全令牌".into(),
                             }],
                             false,
                         );
                     }
-                } else if !supplied_any_credential {
+                } else if supplied_bound_proof.is_none() {
                     *authenticated = false;
+                    if !backend.requires_pin() && !backend.allows_manual_approval() {
+                        return (
+                            vec![KrpRpcMessage::Error {
+                                code: "auth_required".into(),
+                                message: "auth_required: 被控端尚未开启安全密码、动态口令或手动确认，零信任防线已拒绝未授权连接（请在被控端安全中心配置验证方式）".into(),
+                            }],
+                            true,
+                        );
+                    }
                     return (
                         vec![KrpRpcMessage::Error {
                             code: "pin_or_token_required".into(),
-                            message: if effective_self_hosted {
-                                "pin_or_token_required: 自建节点强制开启安全验证，请输入安全码或 5 分钟动态安全令牌".into()
-                            } else {
-                                "pin_or_token_required: 请输入被控端安全码或 5 分钟动态安全令牌".into()
-                            },
+                            message: "pin_or_token_required: 零信任安全校验已启用，首次连接此设备请输入被控端安全密码或 5 分钟动态安全令牌".into(),
                         }],
                         false,
                     );
                 } else {
                     *authenticated = false;
                     *failed_auth_attempts = failed_auth_attempts.saturating_add(1);
-                    record_peer_auth_failure(auth_failures, peer_ip);
-                    let fatal = *failed_auth_attempts >= 5;
+                    let (_total_fail, lock_secs) = auth_failures
+                        .record_pin_failure(peer_ip, verified_ctrl_pubkey.as_deref());
+                    backend.on_security_event(
+                        "auth_pin_failed",
+                        session_id,
+                        Some(&format!(
+                            "client={client_name} locked_s={}",
+                            lock_secs.unwrap_or(0)
+                        )),
+                    );
+                    let fatal = *failed_auth_attempts >= 3 || lock_secs.is_some();
                     return (
                         vec![KrpRpcMessage::Error {
                             code: if fatal { "rate_limited".into() } else { "unauthorized".into() },
-                            message: if fatal {
-                                "安全码或安全令牌连续错误次数过多，连接已关闭".into()
+                            message: if let Some(ls) = lock_secs {
+                                format!("安全密码或动态令牌错误次数过多，已触发防爆破保护锁定 {ls} 秒")
+                            } else if fatal {
+                                "安全密码或动态令牌连续错误次数过多，连接已关闭".into()
                             } else {
-                                "安全码或动态安全令牌错误".into()
+                                "安全密码或动态安全令牌错误".into()
                             },
                         }],
                         fatal,
@@ -3568,6 +3986,7 @@ async fn handle_rpc_text(
             }
         }
         *authenticated = true;
+        *authenticated_ctrl_pubkey = verified_ctrl_pubkey.clone();
         let trimmed_name = client_name.trim();
         *authenticated_client_name = if trimmed_name.is_empty() {
             "KuKu Controller".to_owned()
@@ -3576,14 +3995,17 @@ async fn handle_rpc_text(
         };
         *authenticated_client_platform = client_platform.trim().to_ascii_lowercase();
         *failed_auth_attempts = 0;
-        clear_peer_auth_failures(auth_failures, peer_ip);
         let (host_id, host_name, host_platform) = backend.host_identity();
-        let reconn = mint_host_reconnect_ticket(&host_id, account_user_id.as_deref());
+        let reconn = mint_host_reconnect_ticket(
+            &host_id,
+            account_user_id.as_deref(),
+            verified_ctrl_pubkey.as_deref(),
+        );
         let id_kp = backend
             .host_identity_keypair()
             .unwrap_or_else(|| fallback_host_identity_keypair());
         let host_identity_pubkey_hex = Some(id_kp.pubkey_hex());
-        let host_transcript_sig_hex = e2ee_transcript_id.map(|tid| id_kp.sign_transcript(tid));
+        let host_transcript_sig_hex = Some(id_kp.sign_transcript(tid));
         return (
             vec![KrpRpcMessage::Welcome {
                 host_id,
@@ -3598,6 +4020,7 @@ async fn handle_rpc_text(
                 network_profile: Some(crate::net_profile::active_network_profile()),
                 host_identity_pubkey_hex,
                 host_transcript_sig_hex,
+                trusted_device_enrolled: trusted_enrolled,
             }],
             false,
         );
@@ -3613,46 +4036,29 @@ async fn handle_rpc_text(
         );
     }
 
-    if e2ee_transcript_id.is_none()
-        && matches!(
-            req,
-            KrpRpcRequest::CheckTerminalEnvironment { .. }
-                | KrpRpcRequest::VerifyTerminalAccess { .. }
-                | KrpRpcRequest::OpenLocalTerminalCoView { .. }
-                | KrpRpcRequest::ListTerminals { .. }
-                | KrpRpcRequest::OpenTerminal { .. }
-                | KrpRpcRequest::AttachTerminal { .. }
-                | KrpRpcRequest::DetachTerminal { .. }
-                | KrpRpcRequest::RenameTerminal { .. }
-                | KrpRpcRequest::CloseTerminal { .. }
-                | KrpRpcRequest::ExecCommand { .. }
-                | KrpRpcRequest::OpenLoopbackTunnel { .. }
-                | KrpRpcRequest::LoopbackTunnelWrite { .. }
-                | KrpRpcRequest::CloseLoopbackTunnel { .. }
-                | KrpRpcRequest::ListFiles { .. }
-                | KrpRpcRequest::CreateDir { .. }
-                | KrpRpcRequest::DeleteFile { .. }
-                | KrpRpcRequest::UploadPackageInit { .. }
-                | KrpRpcRequest::UploadPackageChunk { .. }
-                | KrpRpcRequest::UploadPackageCommit { .. }
-                | KrpRpcRequest::DownloadFileInit { .. }
-                | KrpRpcRequest::DownloadFileChunk { .. }
-                | KrpRpcRequest::DownloadFileClose { .. }
-                | KrpRpcRequest::CaptureThumbnail { .. }
-                | KrpRpcRequest::InspectUiTree { .. }
-                | KrpRpcRequest::GetClipboard { .. }
-                | KrpRpcRequest::SetClipboard { .. }
-                | KrpRpcRequest::SendKeyCombo { .. }
-                | KrpRpcRequest::SignOutHostAccount
-                | KrpRpcRequest::SetDisplayResolution { .. }
-                | KrpRpcRequest::CreateVirtualDisplay { .. }
-                | KrpRpcRequest::RemoveVirtualDisplay { .. }
-        )
-    {
+    if e2ee_transcript_id.is_none() {
         return (
             vec![KrpRpcMessage::Error {
                 code: "e2ee_required".into(),
-                message: "Sensitive KRP RPCs (terminal, files, clipboard, capture, UI tree, display, key combos) require an end-to-end encrypted KRP session".into(),
+                message: "All KRP RPC commands require an established end-to-end encrypted KRP session".into(),
+            }],
+            true,
+        );
+    }
+
+    if let Some(req_scope) = required_scope_for_rpc(&req)
+        && let Err(scope_err) =
+            backend.check_controller_scope(authenticated_ctrl_pubkey.as_deref(), req_scope)
+    {
+        backend.on_security_event(
+            "scope_denied",
+            session_id,
+            Some(&format!("scope={req_scope} err={scope_err}")),
+        );
+        return (
+            vec![KrpRpcMessage::Error {
+                code: "scope_denied".into(),
+                message: scope_err,
             }],
             false,
         );
@@ -6252,10 +6658,13 @@ impl VideoQosController {
         } else {
             self.rtx_budget.refill(now, est_bps);
         }
-        // Sustained TCP send-buffer saturation detection: require consecutive slow socket writes
-        // (`>= 55ms`, or `>= 120ms` emergency) so single IDR bursts never prematurely step down FPS!
+        // Sustained TCP send-buffer saturation detection: require BOTH slow socket writes
+        // (`>= 55ms`, or `>= 120ms` emergency) AND low instantaneous socket drain goodput
+        // (`< 8 Mbps`) so large crisp IDR keyframes on healthy links never step down FPS!
         if self.preset == StreamQualityPreset::Auto {
-            if send_dur >= Duration::from_millis(55) {
+            let send_us = (send_dur.as_micros() as u64).max(1);
+            let instant_bps = ((sent_bytes as u64).saturating_mul(8_000_000)) / send_us;
+            if send_dur >= Duration::from_millis(55) && instant_bps < 8_000_000 {
                 self.slow_send_streak = self.slow_send_streak.saturating_add(1);
                 let emergency = send_dur >= Duration::from_millis(120);
                 if (self.slow_send_streak >= 2 || emergency)
@@ -6701,47 +7110,47 @@ impl VideoQosController {
             StreamQualityPreset::Auto => {
                 if is_lan && !is_relay {
                     let lan_ceil = if cfg!(target_os = "windows") {
-                        16_000_000
+                        24_000_000
                     } else {
                         60_000_000
                     };
                     let lan_top = prof
                         .lan_auto_bitrate_kbps
                         .saturating_mul(1000)
-                        .clamp(6_000_000, lan_ceil);
+                        .clamp(8_000_000, lan_ceil);
                     match self.quality_tier {
                         0 => lan_top,
-                        1 => (lan_top * 2 / 3).max(12_000_000),
-                        2 => (lan_top * 7 / 16).max(8_000_000),
-                        3 => 5_000_000,
-                        4 => 3_500_000,
-                        _ => 2_600_000,
+                        1 => (lan_top * 3 / 4).max(14_000_000),
+                        2 => (lan_top / 2).max(10_000_000),
+                        3 => 6_500_000,
+                        4 => 4_500_000,
+                        _ => 3_200_000,
                     }
                 } else if !is_relay {
                     let wan_base = prof
                         .wan_p2p_auto_bitrate_kbps
                         .saturating_mul(1000)
-                        .clamp(2_400_000, 35_000_000);
+                        .clamp(3_000_000, 35_000_000);
                     match self.quality_tier {
                         0 => (wan_base * 5 / 4).min(28_000_000),
                         1 => wan_base,
-                        2 => (wan_base * 3 / 4).max(5_000_000),
-                        3 => 3_500_000,
-                        4 => 2_600_000,
-                        _ => 2_200_000,
+                        2 => (wan_base * 3 / 4).max(6_000_000),
+                        3 => 4_500_000,
+                        4 => 3_200_000,
+                        _ => 2_600_000,
                     }
                 } else {
                     let relay_base = prof
                         .relay_auto_bitrate_kbps
                         .saturating_mul(1000)
-                        .clamp(2_200_000, 30_000_000);
+                        .clamp(3_000_000, 30_000_000);
                     match self.quality_tier {
                         0 => (relay_base * 4 / 3).min(24_000_000),
                         1 => relay_base,
-                        2 => (relay_base * 3 / 4).max(4_500_000),
-                        3 => 3_200_000,
-                        4 => 2_500_000,
-                        _ => 2_200_000,
+                        2 => (relay_base * 3 / 4).max(5_500_000),
+                        3 => 4_200_000,
+                        4 => 3_200_000,
+                        _ => 2_600_000,
                     }
                 }
             }
@@ -7459,6 +7868,20 @@ mod tests {
         assert!(qos.target_h264_bitrate_bps(true, false, false) >= 2_200_000);
         assert_eq!(qos.effective_stream_fps(60, true), 10);
         assert!(!qos.has_pending_keyframe_request());
+
+        // Fast links flushing a large crisp IDR keyframe (260 KB in 125ms = 17.0 Mbps >= 8 Mbps)
+        // must NEVER false-trigger socket backpressure downswitching!
+        let mut fast_idr_qos = VideoQosController::new_for_link(true);
+        fast_idr_qos.set_h264_mode(true);
+        for step in 1..=4u32 {
+            fast_idr_qos.record_sent_with_backpressure(
+                step,
+                260 * 1024,
+                Duration::from_millis(125),
+                t0 + Duration::from_millis(u64::from(step) * 200),
+            );
+        }
+        assert_eq!(fast_idr_qos.quality_tier(), 1);
 
         // Establish peer ACK support and verify host pauses sending once 4 crisp frames are in flight
         qos.on_ack(

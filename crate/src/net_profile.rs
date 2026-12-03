@@ -9,9 +9,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use kuku_proto::DynamicNetworkProfile;
+use kuku_proto::{DynamicNetworkProfile, OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX, SignedCloudEndpointDirective};
 
 struct NetProfileSlot {
     profile: DynamicNetworkProfile,
@@ -56,13 +56,19 @@ pub fn init_network_profile_cache(data_dir: &Path) -> DynamicNetworkProfile {
     DynamicNetworkProfile::default()
 }
 
-/// Applies an incoming `DynamicNetworkProfile` if `force` is true (direct Cloud pull/push) or if
-/// `incoming.revision >= current.revision` (peer-to-peer KRP propagation), persisting to disk.
+/// Applies an incoming unsigned `DynamicNetworkProfile` if `force` is true (direct Cloud pull/push)
+/// or if `incoming.revision >= current.revision` (peer-to-peer KRP propagation), persisting to disk.
+///
+/// Zero Server-Trust Invariant: Unsigned profiles NEVER modify `preferred_cloud_base_url` or
+/// `fallback_cloud_base_urls`; only [`apply_verified_endpoint_directive`] (verified against the
+/// air-gapped offline `OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX`) may update control-plane endpoints.
 pub fn apply_network_profile(incoming: DynamicNetworkProfile, force: bool) -> DynamicNetworkProfile {
-    let clean = incoming.sanitized();
+    let mut clean = incoming.sanitized_untrusted();
     let mut persist_target: Option<(PathBuf, String)> = None;
     let current = if let Ok(mut g) = slot().write() {
         if force || clean.revision >= g.profile.revision {
+            clean.preferred_cloud_base_url = g.profile.preferred_cloud_base_url.clone();
+            clean.fallback_cloud_base_urls = g.profile.fallback_cloud_base_urls.clone();
             g.profile = clean;
             if let Some(ref p) = g.cache_path
                 && let Ok(json) = serde_json::to_string_pretty(&g.profile) {
@@ -81,6 +87,56 @@ pub fn apply_network_profile(incoming: DynamicNetworkProfile, force: bool) -> Dy
         let _ = fs::write(path, json);
     }
     current
+}
+
+/// Verifies `directive` strictly against the compiled-in offline [`OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX`]
+/// (never trusting any dynamically fetched server key) before updating `preferred_cloud_base_url`.
+pub fn apply_verified_endpoint_directive(
+    directive: &SignedCloudEndpointDirective,
+    allow_loopback: bool,
+) -> Result<DynamicNetworkProfile, String> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    directive.verify_with_authority_pubkey(
+        OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX,
+        now_ms,
+        allow_loopback,
+    )?;
+    let mut persist_target: Option<(PathBuf, String)> = None;
+    let out = if let Ok(mut g) = slot().write() {
+        g.profile.preferred_cloud_base_url = Some(
+            directive
+                .primary_cloud_base_url
+                .trim()
+                .trim_end_matches('/')
+                .to_owned(),
+        );
+        g.profile.fallback_cloud_base_urls = directive
+            .fallback_cloud_base_urls
+            .iter()
+            .map(|u| u.trim().trim_end_matches('/').to_owned())
+            .filter(|u| !u.is_empty())
+            .take(6)
+            .collect();
+        g.profile.revision = g.profile.revision.saturating_add(1);
+        if let Some(ref p) = g.cache_path
+            && let Ok(json) = serde_json::to_string_pretty(&g.profile)
+        {
+            persist_target = Some((p.clone(), json));
+        }
+        g.profile.clone()
+    } else {
+        return Err("network profile lock poisoned".into());
+    };
+    if let Some((path, json)) = persist_target {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::write(path, json);
+    }
+    Ok(out)
 }
 
 /// Fetches the latest `DynamicNetworkProfile` from `GET {cloud_base_url}/v1/public/network-profile`

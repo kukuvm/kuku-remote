@@ -735,9 +735,9 @@ pub async fn resolve_trusted_authority_pubkey(
     manifest_pubkey_hex: &str,
 ) -> Result<String, String> {
     let clean_url = cloud_base_url.trim().to_ascii_lowercase();
-    let is_loopback = clean_url.starts_with("http://127.0.0.1")
-        || clean_url.starts_with("http://localhost");
-    if is_loopback && cfg!(any(test, debug_assertions)) {
+    let is_loopback =
+        clean_url.starts_with("http://127.0.0.1") || clean_url.starts_with("http://localhost");
+    if is_loopback && cfg!(test) {
         if let Ok(fetched) = kuku_remote::CloudClient::new(cloud_base_url)
             .fetch_authority_pubkey()
             .await
@@ -802,6 +802,12 @@ async fn download_and_stage_ui_bundle_unboxed(
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
+    let current_disp_ver = kuku_proto::app_display_version();
+    if !kuku_proto::is_newer_semver(&clean_ver, &current_disp_ver) {
+        return Err(format!(
+            "OTA_DOWNGRADE_BLOCKED: 拒绝安装旧版或同版本前端热更包（当前 {current_disp_ver}，目标 {clean_ver}）"
+        ));
+    }
     let archive_dest = data_dir
         .join("updates")
         .join(format!("ui-bundle-{clean_ver}.tar.gz"));
@@ -920,6 +926,12 @@ async fn download_and_apply_desktop_core_patch_unboxed(
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
+    let native_ver = kuku_proto::native_build_version();
+    if !kuku_proto::is_newer_semver(&clean_ver, &native_ver) {
+        return Err(format!(
+            "OTA_DOWNGRADE_BLOCKED: 拒绝安装旧版或同版本核心补丁（当前 {native_ver}，目标 {clean_ver}）"
+        ));
+    }
     let patch_dest = data_dir
         .join("updates")
         .join(format!("core-patch-{}-{clean_ver}.pkg", artifact.platform));

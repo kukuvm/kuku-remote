@@ -1414,6 +1414,30 @@ export const remoteApi = {
     });
   },
 
+  listTrustedControllers() {
+    return invoke<import("../types/remote").TrustedControllerEntry[]>(
+      "list_trusted_controllers"
+    );
+  },
+
+  revokeTrustedController(idOrPubkey: string) {
+    return invoke<import("../types/remote").TrustedControllerEntry[]>(
+      "revoke_trusted_controller",
+      { idOrPubkey }
+    );
+  },
+
+  clearTrustedControllers() {
+    return invoke<number>("clear_trusted_controllers");
+  },
+
+  listSecurityAuditLogs(limit = 60) {
+    return invoke<import("../types/remote").SecurityAuditRecord[]>(
+      "list_security_audit_logs",
+      { limit }
+    );
+  },
+
   startDesktopQrLogin(cloudUrl?: string | null) {
     return invoke<import("../types/remote").DesktopQrLoginChallengeView>(
       "start_desktop_qr_login",

@@ -128,18 +128,85 @@ pub fn clear_cloud_session(dir: &Path) {
     let _ = fs::remove_file(dir.join("cloud_session.json"));
 }
 
+static TRUSTED_SELF_HOSTED_AUTHORITIES: OnceLock<RwLock<HashSet<String>>> = OnceLock::new();
+
+fn extract_ws_authority(ws_url: &str) -> String {
+    let trimmed = ws_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("wss://")
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    without_scheme
+        .split(['/', '?'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn extract_ws_path(ws_url: &str) -> &str {
+    let trimmed = ws_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("wss://")
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .unwrap_or(trimmed);
+    match without_scheme.find('/') {
+        Some(idx) => {
+            let rest = &without_scheme[idx..];
+            rest.split('?').next().unwrap_or(rest)
+        }
+        None => "/",
+    }
+}
+
+/// Registers customer-configured self-hosted relay `ws_url` authorities in the process-local allowlist
+/// so `SignalEnvelope::RelayOpen { is_self_hosted: true }` can ONLY dial private RFC1918 LAN relays
+/// that this host explicitly configured on local disk.
+pub fn register_trusted_self_hosted_ws_urls<I, S>(urls: I)
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let lock = TRUSTED_SELF_HOSTED_AUTHORITIES.get_or_init(|| RwLock::new(HashSet::new()));
+    if let Ok(mut g) = lock.write() {
+        for u in urls {
+            let auth = extract_ws_authority(u.as_ref());
+            if !auth.is_empty() {
+                g.insert(auth);
+            }
+        }
+    }
+}
+
+fn is_trusted_local_self_hosted_authority(ws_url: &str) -> bool {
+    let auth = extract_ws_authority(ws_url);
+    if auth.is_empty() {
+        return false;
+    }
+    TRUSTED_SELF_HOSTED_AUTHORITIES
+        .get_or_init(|| RwLock::new(HashSet::new()))
+        .read()
+        .map(|g| g.contains(&auth))
+        .unwrap_or(false)
+}
+
 /// Saves customer self-hosted relay nodes strictly on local disk (`self_hosted_relays.json`).
 /// Never transmitted to or managed by `KuKu Cloud`.
 pub fn save_self_hosted_relays(dir: &Path, nodes: &[SelfHostedRelayNode]) -> Result<(), String> {
+    register_trusted_self_hosted_ws_urls(nodes.iter().map(|n| n.ws_url.as_str()));
     write_private_json_atomic(dir, "self_hosted_relays.json", nodes)
 }
 
 /// Reads customer self-hosted relay nodes stored strictly on local disk.
 pub fn load_self_hosted_relays(dir: &Path) -> Vec<SelfHostedRelayNode> {
-    fs::read_to_string(dir.join("self_hosted_relays.json"))
+    let out: Vec<SelfHostedRelayNode> = fs::read_to_string(dir.join("self_hosted_relays.json"))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    register_trusted_self_hosted_ws_urls(out.iter().map(|n| n.ws_url.as_str()));
+    out
 }
 
 /// Optional zero-Cloud standby self-hosted relay configuration saved locally on a Host
@@ -154,12 +221,15 @@ pub struct StandbySelfHostedConfig {
 }
 
 pub fn save_standby_self_hosted(dir: &Path, cfg: &StandbySelfHostedConfig) -> Result<(), String> {
+    register_trusted_self_hosted_ws_urls(std::iter::once(cfg.ws_url.as_str()));
     write_private_json_atomic(dir, "standby_self_hosted.json", cfg)
 }
 
 pub fn load_standby_self_hosted(dir: &Path) -> Option<StandbySelfHostedConfig> {
     let raw = fs::read_to_string(dir.join("standby_self_hosted.json")).ok()?;
-    serde_json::from_str(&raw).ok()
+    let parsed: StandbySelfHostedConfig = serde_json::from_str(&raw).ok()?;
+    register_trusted_self_hosted_ws_urls(std::iter::once(parsed.ws_url.as_str()));
+    Some(parsed)
 }
 
 pub fn clear_standby_self_hosted(dir: &Path) {
@@ -289,6 +359,7 @@ pub async fn list_private_node_peers(
             os_platform: p.os_platform,
             node_kind: p.node_kind,
             apk_flavor: p.apk_flavor,
+            public_key_hex: None,
             online: p.online,
             krp_port: p.krp_port,
             lan_addrs: p.lan_addrs,
@@ -319,6 +390,7 @@ pub fn spawn_private_node_standby_worker(
 ) -> watch::Sender<bool> {
     let (shut_tx, mut shut_rx) = watch::channel(false);
     let clean_ws = cfg.ws_url.trim().trim_end_matches('/').to_owned();
+    register_trusted_self_hosted_ws_urls(std::iter::once(clean_ws.as_str()));
     let http_base = ws_to_http_base(&clean_ws);
     let (host_id, _, _) = backend.host_identity();
     let peer_code = derive_peer_code(&host_id);
@@ -478,9 +550,9 @@ pub async fn connect_self_hosted_room(
     .await
 }
 
-/// Blocks SSRF against loopback, cloud-metadata (`169.254.0.0/16`), and (for Official Cloud tickets)
-/// internal RFC1918 LAN addresses when connected to a public `KuKu Cloud` server.
-fn is_ssrf_internal_ws_target(ws_url: &str, is_self_hosted: bool) -> bool {
+/// Blocks SSRF against loopback, cloud-metadata (`169.254.0.0/16`), broadcast/multicast, and
+/// internal RFC1918 / IPv6-ULA LAN addresses unless explicitly whitelisted on local disk.
+fn is_ssrf_internal_ws_target(ws_url: &str, allow_trusted_local_self_hosted: bool) -> bool {
     let trimmed = ws_url.trim();
     let without_scheme = trimmed
         .strip_prefix("wss://")
@@ -495,30 +567,192 @@ fn is_ssrf_internal_ws_target(ws_url: &str, is_self_hosted: bool) -> bool {
     .trim()
     .to_ascii_lowercase();
 
-    if host.is_empty() || host == "localhost" || host.ends_with(".localhost") || host == "0.0.0.0" {
+    if host.is_empty()
+        || host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host == "0.0.0.0"
+    {
         return true;
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         match ip {
             std::net::IpAddr::V4(v4) => {
-                if v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_multicast() {
+                if v4.is_loopback()
+                    || v4.is_unspecified()
+                    || v4.is_link_local()
+                    || v4.is_multicast()
+                    || v4.is_broadcast()
+                    || v4.is_documentation()
+                {
                     return true;
                 }
-                if !is_self_hosted && v4.is_private() {
+                if v4.is_private()
+                    && !(allow_trusted_local_self_hosted
+                        && is_trusted_local_self_hosted_authority(ws_url))
+                {
                     return true;
                 }
             }
             std::net::IpAddr::V6(v6) => {
-                if v6.is_loopback() || v6.is_unspecified() || v6.is_unicast_link_local() || v6.is_multicast() {
+                if v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_unicast_link_local()
+                    || v6.is_multicast()
+                {
                     return true;
                 }
-                if !is_self_hosted && v6.is_unique_local() {
+                if v6.is_unique_local()
+                    && !(allow_trusted_local_self_hosted
+                        && is_trusted_local_self_hosted_authority(ws_url))
+                {
                     return true;
                 }
             }
         }
     }
     false
+}
+
+/// Validates a `SignalEnvelope::RelayOpen` dial target before the host opens an outbound WebSocket:
+/// 1. Requires `ws://` or `wss://` scheme and `/v1/relay/` path prefix (blocks arbitrary HTTP/WS SSRF paths).
+/// 2. Blocks all loopback, cloud-metadata, link-local, and (unless locally configured in `self_hosted_relays.json`
+///    / `standby_self_hosted.json`) private RFC1918 / IPv6-ULA LAN targets when `!cloud_is_local`.
+/// 3. For Official Relays (`!is_self_hosted`), if `relay_cert` is attached or `CACHED_OFFICIAL_RELAY_CERTS`
+///    has verified node certs, enforces URL prefix / authority match.
+fn is_relay_open_target_allowed(
+    active_base_url: &str,
+    relay_ws_url: &str,
+    is_self_hosted: bool,
+    relay_cert: Option<&OfficialRelayNodeCert>,
+    cloud_is_local: bool,
+) -> bool {
+    let clean = relay_ws_url.trim();
+    if !(clean.starts_with("wss://") || clean.starts_with("ws://")) {
+        return false;
+    }
+    let path = extract_ws_path(clean);
+    if !path.starts_with("/v1/relay/") {
+        return false;
+    }
+    if !cloud_is_local && is_ssrf_internal_ws_target(clean, is_self_hosted) {
+        return false;
+    }
+    if is_self_hosted {
+        return true;
+    }
+    let target_auth = extract_ws_authority(clean);
+    if target_auth.is_empty() {
+        return false;
+    }
+    if let Some(cert) = relay_cert {
+        if extract_ws_authority(&cert.ws_url) != target_auth {
+            return false;
+        }
+        let cached_auth_pk = CACHED_OFFICIAL_RELAY_CERTS
+            .get()
+            .and_then(|lk| lk.read().ok())
+            .and_then(|g| {
+                g.as_ref().and_then(|(b, pk, _, _)| {
+                    if b == active_base_url.trim().trim_end_matches('/') {
+                        pk.clone()
+                    } else {
+                        None
+                    }
+                })
+            });
+        if let Some(pk) = cached_auth_pk
+            && cert
+                .verify_with_authority_pubkey(&pk, now_epoch_ms())
+                .is_err()
+        {
+            return false;
+        }
+        return true;
+    }
+    if !cloud_is_local
+        && let Some(cached) = cached_official_relay_certs(active_base_url, Duration::from_secs(600))
+        && !cached.is_empty()
+    {
+        return cached
+            .iter()
+            .any(|c| extract_ws_authority(&c.ws_url) == target_auth);
+    }
+    true
+}
+
+/// Filters `PunchHoleOffer.peer_addrs` to at most 4 safe unicast endpoints (`port >= 1024`),
+/// dropping broadcast, multicast, loopback, link-local, privileged ports, and non-local RFC1918 LAN IPs
+/// so a compromised signaling server cannot use online hosts as UDP/TCP reflection amplifiers or LAN scanners.
+fn sanitize_punch_hole_candidates(raw: &[String], cloud_is_local: bool) -> Vec<String> {
+    let local_prefixes: HashSet<[u8; 3]> = crate::discovery::detect_local_lan_ips(0)
+        .iter()
+        .filter_map(|s| match s.parse::<std::net::SocketAddr>().ok()?.ip() {
+            std::net::IpAddr::V4(v4) => {
+                let o = v4.octets();
+                Some([o[0], o[1], o[2]])
+            }
+            std::net::IpAddr::V6(_) => None,
+        })
+        .collect();
+    let mut out = Vec::with_capacity(4);
+    for cand in raw {
+        if out.len() >= 4 {
+            break;
+        }
+        let trimmed = cand.trim();
+        let (is_udp, body) = match trimmed.strip_prefix("udp://") {
+            Some(b) => (true, b),
+            None => (false, trimmed),
+        };
+        let Ok(sa) = body.parse::<std::net::SocketAddr>() else {
+            continue;
+        };
+        if sa.port() < 1024 {
+            continue;
+        }
+        let ip_ok = match sa.ip() {
+            std::net::IpAddr::V4(v4) => {
+                if v4.is_unspecified()
+                    || v4.is_broadcast()
+                    || v4.is_multicast()
+                    || v4.is_link_local()
+                    || v4.is_documentation()
+                {
+                    false
+                } else if v4.is_loopback() {
+                    cloud_is_local
+                } else if v4.is_private() {
+                    let o = v4.octets();
+                    cloud_is_local || local_prefixes.contains(&[o[0], o[1], o[2]])
+                } else {
+                    true
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() {
+                    false
+                } else if v6.is_loopback() || v6.is_unique_local() {
+                    cloud_is_local
+                } else {
+                    true
+                }
+            }
+        };
+        if !ip_ok {
+            continue;
+        }
+        let canonical = if is_udp {
+            format!("udp://{sa}")
+        } else {
+            sa.to_string()
+        };
+        if !out.contains(&canonical) {
+            out.push(canonical);
+        }
+    }
+    out
 }
 
 /// Converts `http(s)://host:port` to `ws(s)://host:port/v1/signal`.
@@ -2903,20 +3137,68 @@ async fn smart_connect_mesh_node_internal(
 ) -> Result<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String> {
     // Heap-box the dual-stack Direct-P2P + STUN hole-punch + Relay race state machine so
     // Tauri IPC commands (especially on Android's 1 MiB WebView IPC thread) stay tiny on stack.
-    Box::pin(smart_connect_mesh_node_internal_unboxed(
-        cloud,
-        access_token,
-        self_user_id,
-        self_device_id,
-        self_device_name,
-        self_os,
-        node,
-        security_pin,
-        preferred_self_hosted,
-        preferred_official_node_id,
-        direct_only,
-    ))
+    Box::pin(async move {
+        let prior_pinned_pk = crate::e2ee::get_global_pinned_host_key(&node.device_id);
+        let (client, kind) = smart_connect_mesh_node_internal_unboxed(
+            cloud,
+            access_token,
+            self_user_id,
+            self_device_id,
+            self_device_name,
+            self_os,
+            node,
+            security_pin,
+            preferred_self_hosted,
+            preferred_official_node_id,
+            direct_only,
+        )
+        .await?;
+        let req_hid = node.device_id.trim();
+        if !req_hid.is_empty() && client.host_id != req_hid {
+            if prior_pinned_pk.is_none() {
+                crate::e2ee::remove_global_pinned_host_key(&client.host_id);
+            }
+            client.disconnect();
+            return Err(format!(
+                "HOST_IDENTITY_MISMATCH: 目标设备标识不匹配（期望 {req_hid}，实际 {}），已自动阻断可疑重定向连接",
+                client.host_id
+            ));
+        }
+        if prior_pinned_pk.is_none()
+            && let Some(expected_pk) = node
+                .public_key_hex
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.len() == 64)
+        {
+            let actual_pk = client.host_identity_pubkey_hex.as_deref().unwrap_or("");
+            if let Err(err) = crate::e2ee::verify_or_pin_global_host_key(
+                &client.host_id,
+                actual_pk,
+                Some(expected_pk),
+            ) {
+                crate::e2ee::remove_global_pinned_host_key(&client.host_id);
+                client.disconnect();
+                return Err(err);
+            }
+        }
+        Ok((client, kind))
+    })
     .await
+}
+
+fn is_terminal_host_auth_error(err: &str) -> bool {
+    err.contains("pin_or_token_required")
+        || err.contains("auth_required")
+        || err.contains("rate_limited")
+        || err.contains("HOST_IDENTITY_MISMATCH")
+        || err.contains("cross-account")
+        || err.contains("cross_account")
+        || err.contains("安全码")
+        || err.contains("安全密码")
+        || err.contains("安全令牌")
+        || err.contains("防爆破")
+        || err.contains("被控端已拒绝")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3052,14 +3334,20 @@ async fn smart_connect_mesh_node_internal_unboxed(
             if !lan_only_direct.contains(a) {
                 lan_only_direct.push(a.clone());
             }
-            if let Ok(sa) = a.parse::<std::net::SocketAddr>()
-                && sa.port() != kuku_proto::DEFAULT_KRP_PORT {
+            if let Ok(sa) = a.parse::<std::net::SocketAddr>() {
+                let fallback_port = if node.krp_port > 0 {
+                    node.krp_port
+                } else {
+                    kuku_proto::DEFAULT_KRP_PORT
+                };
+                if sa.port() != fallback_port {
                     let std_port_cand =
-                        std::net::SocketAddr::new(sa.ip(), kuku_proto::DEFAULT_KRP_PORT).to_string();
+                        std::net::SocketAddr::new(sa.ip(), fallback_port).to_string();
                     if !lan_only_direct.contains(&std_port_cand) {
                         lan_only_direct.push(std_port_cand);
                     }
                 }
+            }
         } else if !wan_direct.contains(a) {
             wan_direct.push(a.clone());
         }
@@ -3103,6 +3391,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
     let direct_p2p_fut = async move {
         let mut tried: HashSet<String> = HashSet::new();
         let mut set = tokio::task::JoinSet::new();
+        let mut best_auth_err: Option<String> = None;
         let spawn_probe = |set: &mut tokio::task::JoinSet<_>, addr: String| {
             let cname = dname_for_p2p.clone();
             let cos = os_for_p2p.clone();
@@ -3304,7 +3593,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             }
             if !punch_pending && !lan_beacon_pending && wan_launched && set.is_empty() {
                 return Err::<(Arc<crate::client::KrpRemoteClient>, TransportPathKind), String>(
-                    "direct P2P unreachable".into(),
+                    best_auth_err.unwrap_or_else(|| "direct P2P unreachable".into()),
                 );
             }
             tokio::select! {
@@ -3341,16 +3630,25 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     if let Some(Ok(Ok(probe_res))) = res {
                         match probe_res {
                             Ok(client) => {
+                                if !target_for_p2p.trim().is_empty()
+                                    && client.host_id != target_for_p2p.trim()
+                                {
+                                    client.disconnect();
+                                    continue;
+                                }
                                 set.abort_all();
                                 return Ok((client, TransportPathKind::DirectP2p));
                             }
-                            Err(err) if err.contains("pin_or_token_required")
-                                || err.contains("安全码")
-                                || err.contains("安全令牌")
-                                || err.contains("被控端已拒绝") =>
-                            {
-                                set.abort_all();
-                                return Err(err);
+                            Err(err) if is_terminal_host_auth_error(&err) => {
+                                let is_cross = err.contains("cross-account")
+                                    || err.contains("cross_account");
+                                if !is_cross {
+                                    set.abort_all();
+                                    return Err(err);
+                                }
+                                if best_auth_err.is_none() {
+                                    best_auth_err = Some(err);
+                                }
                             }
                             Err(_) => {}
                         }
@@ -3393,6 +3691,7 @@ async fn smart_connect_mesh_node_internal_unboxed(
             res = &mut direct_p2p_fut => {
                 match res {
                     Ok(ok) => return Ok(ok),
+                    Err(err) if is_terminal_host_auth_error(&err) => return Err(err),
                     Err(_) => p2p_exhausted = true,
                 }
             }
@@ -3444,6 +3743,9 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     Ok(ok)
                 }
                 Err(p2p_err) => {
+                    if is_terminal_host_auth_error(&p2p_err) {
+                        return Err(p2p_err);
+                    }
                     if same_lan_subnet {
                         kuku_proto::record_diag(
                             kuku_proto::DiagLevel::Warn,
@@ -3713,6 +4015,11 @@ pub fn spawn_cloud_mesh_agent(
                 let (broker_tx, mut broker_rx) = mpsc::unbounded_channel::<SignalBrokerCmd>();
                 let mut punch_waiters: HashMap<String, oneshot::Sender<Result<Vec<String>, String>>> =
                     HashMap::new();
+                let mut relay_open_window: std::collections::VecDeque<Instant> =
+                    std::collections::VecDeque::with_capacity(8);
+                let mut punch_offer_window: std::collections::VecDeque<Instant> =
+                    std::collections::VecDeque::with_capacity(8);
+                let relay_dial_slots = Arc::new(tokio::sync::Semaphore::new(8));
                 let broker_key = (
                     active_base_url.trim().trim_end_matches('/').to_owned(),
                     access_token.clone(),
@@ -3820,37 +4127,15 @@ pub fn spawn_cloud_mesh_agent(
                                             let _ = crate::net_profile::apply_network_profile(network_profile, true);
                                         }
                                         SignalEnvelope::CloudEndpointMigrated { directive } => {
-                                            let mut auth_key = CACHED_OFFICIAL_RELAY_CERTS
-                                                .get()
-                                                .and_then(|lk| lk.read().ok())
-                                                .and_then(|g| g.as_ref().and_then(|(_, a, _, _)| a.clone()));
-                                            if auth_key.is_none() {
-                                                auth_key = CloudClient::new(&active_base_url)
-                                                    .fetch_authority_pubkey()
-                                                    .await
-                                                    .ok();
-                                            }
                                             let allow_loopback = active_base_url.contains("127.0.0.1")
                                                 || active_base_url.contains("localhost")
                                                 || active_base_url.contains("[::1]");
-                                            let verified = match auth_key.as_deref() {
-                                                Some(pk) => directive
-                                                    .verify_with_authority_pubkey(
-                                                        pk,
-                                                        now_epoch_ms(),
-                                                        allow_loopback,
-                                                    )
-                                                    .is_ok(),
-                                                None => false,
-                                            };
-                                            if verified {
-                                                let mut prof = crate::net_profile::active_network_profile();
-                                                prof.preferred_cloud_base_url =
-                                                    Some(directive.primary_cloud_base_url.clone());
-                                                prof.fallback_cloud_base_urls =
-                                                    directive.fallback_cloud_base_urls.clone();
-                                                prof.revision = prof.revision.saturating_add(1);
-                                                let _ = crate::net_profile::apply_network_profile(prof, true);
+                                            if crate::net_profile::apply_verified_endpoint_directive(
+                                                &directive,
+                                                allow_loopback,
+                                            )
+                                            .is_ok()
+                                            {
                                                 let new_clean = directive
                                                     .primary_cloud_base_url
                                                     .trim()
@@ -3860,6 +4145,11 @@ pub fn spawn_cloud_mesh_agent(
                                                     let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
                                                     break;
                                                 }
+                                            } else {
+                                                tracing::warn!(
+                                                    primary = %directive.primary_cloud_base_url,
+                                                    "rejected CloudEndpointMigrated directive: failed offline Ed25519 root authority verification"
+                                                );
                                             }
                                         }
                                         SignalEnvelope::RemoteAccountSignOut {
@@ -3889,133 +4179,170 @@ pub fn spawn_cloud_mesh_agent(
                                             host_token,
                                             policy: session_policy,
                                             is_self_hosted,
+                                            relay_cert,
                                             ..
                                         } => {
-                                            let scheme_ok = relay_ws_url.starts_with("wss://")
-                                                || relay_ws_url.starts_with("ws://");
-                                            let host_tok_ok = !host_token.trim().is_empty();
+                                            let now_inst = Instant::now();
+                                            while relay_open_window
+                                                .front()
+                                                .is_some_and(|t| now_inst.duration_since(*t) > Duration::from_secs(10))
+                                            {
+                                                relay_open_window.pop_front();
+                                            }
+                                            let rate_ok = relay_open_window.len() < 6;
+                                            let host_tok_ok = !host_token.trim().is_empty()
+                                                && host_token.len() <= 1024;
                                             let cloud_is_local = cloud_base_url.contains("127.0.0.1")
                                                 || cloud_base_url.contains("localhost")
                                                 || cloud_base_url.contains("[::1]");
-                                            let target_blocked = !cloud_is_local
-                                                && is_ssrf_internal_ws_target(&relay_ws_url, is_self_hosted);
-                                            if scheme_ok && host_tok_ok && !target_blocked
-                                                && let Some(ref b) = host_backend {
-                                                    let sep = if relay_ws_url.contains('?') { '&' } else { '?' };
-                                                    let host_url = format!("{relay_ws_url}{sep}role=host&token={host_token}");
-                                                    let backend_clone = Arc::clone(b);
-                                                    let effective_policy = if is_self_hosted {
-                                                        None
-                                                     } else {
-                                                        Some(session_policy)
-                                                    };
-                                                    tokio::spawn(async move {
-                                                        let _ = connect_host_to_relay_ws(
-                                                            &host_url,
-                                                            backend_clone,
-                                                            effective_policy,
-                                                        )
-                                                        .await;
-                                                    });
-                                                }
+                                            let target_ok = is_relay_open_target_allowed(
+                                                &active_base_url,
+                                                &relay_ws_url,
+                                                is_self_hosted,
+                                                relay_cert.as_ref(),
+                                                cloud_is_local,
+                                            );
+                                            if rate_ok
+                                                && host_tok_ok
+                                                && target_ok
+                                                && let Some(ref b) = host_backend
+                                                && let Ok(permit) = Arc::clone(&relay_dial_slots).try_acquire_owned()
+                                            {
+                                                relay_open_window.push_back(now_inst);
+                                                let sep = if relay_ws_url.contains('?') { '&' } else { '?' };
+                                                let encoded_tok = percent_encode(host_token.trim());
+                                                let host_url = format!("{relay_ws_url}{sep}role=host&token={encoded_tok}");
+                                                let backend_clone = Arc::clone(b);
+                                                let effective_policy = if is_self_hosted {
+                                                    None
+                                                } else {
+                                                    Some(session_policy)
+                                                };
+                                                tokio::spawn(async move {
+                                                    let _permit = permit;
+                                                    let _ = connect_host_to_relay_ws(
+                                                        &host_url,
+                                                        backend_clone,
+                                                        effective_policy,
+                                                    )
+                                                    .await;
+                                                });
+                                            } else if !target_ok {
+                                                tracing::warn!(
+                                                    relay_ws_url = %relay_ws_url,
+                                                    is_self_hosted,
+                                                    "blocked untrusted or SSRF RelayOpen target from signaling channel"
+                                                );
+                                            }
                                         }
                                         SignalEnvelope::PunchHoleOffer {
                                             session_id,
                                             controller_device_id,
                                             peer_addrs,
                                         } => {
-                                            // Tailscale Magicsock + RustDesk multi-layer NAT hole-punch:
-                                            // 1. Fire staggered outbound UDP pinholes DIRECTLY from `HostUdpMux.socket`!
-                                            // 2. Query fresh shared-socket STUN + port-stride + NAT-PMP/UPnP WAN endpoints
-                                            //    and immediately report `PunchHoleReady` so `KuKu Cloud` wakes the controller
-                                            //    AFTER the host's stateful NAT firewall pinhole is open!
-                                            // 3. Also attempt reusable-port TCP simultaneous-open on `host_krp_port`.
-                                            let offer_prof = crate::net_profile::active_network_profile();
-                                            let allow_udp_punch = offer_prof.enable_udp_hole_punch
-                                                && crate::preflight::execute_udp_preflight().allows_wan_punch();
-                                            let allow_tcp_simul = offer_prof.enable_tcp_simul_open;
-                                            let host_krp_port = reg_now.krp_port;
-                                            if allow_udp_punch {
-                                                crate::udp_fast::active_host_punch_towards(&peer_addrs);
+                                            let now_inst = Instant::now();
+                                            while punch_offer_window
+                                                .front()
+                                                .is_some_and(|t| now_inst.duration_since(*t) > Duration::from_secs(10))
+                                            {
+                                                punch_offer_window.pop_front();
                                             }
-                                            for addr_str in peer_addrs.into_iter().take(8) {
-                                                let stripped = addr_str
-                                                    .strip_prefix("udp://")
-                                                    .unwrap_or(addr_str.as_str());
-                                                if addr_str.starts_with("udp://") {
-                                                    continue;
+                                            if punch_offer_window.len() >= 4 {
+                                                tracing::warn!("rate-limited excessive PunchHoleOffer burst on signaling channel");
+                                            } else {
+                                                punch_offer_window.push_back(now_inst);
+                                                let cloud_is_local = cloud_base_url.contains("127.0.0.1")
+                                                    || cloud_base_url.contains("localhost")
+                                                    || cloud_base_url.contains("[::1]");
+                                                let safe_peer_addrs =
+                                                    sanitize_punch_hole_candidates(&peer_addrs, cloud_is_local);
+                                                // Tailscale Magicsock + RustDesk multi-layer NAT hole-punch:
+                                                // 1. Fire staggered outbound UDP pinholes DIRECTLY from `HostUdpMux.socket`!
+                                                // 2. Query fresh shared-socket STUN + port-stride + NAT-PMP/UPnP WAN endpoints
+                                                //    and immediately report `PunchHoleReady` so `KuKu Cloud` wakes the controller
+                                                //    AFTER the host's stateful NAT firewall pinhole is open!
+                                                // 3. Also attempt reusable-port TCP simultaneous-open on `host_krp_port`.
+                                                let offer_prof = crate::net_profile::active_network_profile();
+                                                let allow_udp_punch = offer_prof.enable_udp_hole_punch
+                                                    && crate::preflight::execute_udp_preflight().allows_wan_punch();
+                                                let allow_tcp_simul = offer_prof.enable_tcp_simul_open;
+                                                let host_krp_port = reg_now.krp_port;
+                                                if allow_udp_punch && !safe_peer_addrs.is_empty() {
+                                                    crate::udp_fast::active_host_punch_towards(&safe_peer_addrs);
                                                 }
-                                                if let Ok(sock_addr) = stripped.parse::<std::net::SocketAddr>() {
-                                                    if sock_addr.port() == 0 || sock_addr.ip().is_loopback() {
+                                                for addr_str in safe_peer_addrs {
+                                                    if addr_str.starts_with("udp://") {
                                                         continue;
                                                     }
-                                                    if sock_addr.is_ipv6() && !offer_prof.enable_ipv6_direct {
-                                                        continue;
-                                                    }
-                                                    if allow_tcp_simul {
-                                                        tokio::spawn(async move {
-                                                            let make_sock = || {
-                                                                if sock_addr.is_ipv4() {
-                                                                    tokio::net::TcpSocket::new_v4()
-                                                                } else {
-                                                                    tokio::net::TcpSocket::new_v6()
-                                                                }
-                                                            };
-                                                            if let Ok(s) = make_sock() {
-                                                                let _ = s.set_reuseaddr(true);
-                                                                #[cfg(unix)]
-                                                                let _ = s.set_reuseport(true);
-                                                                let bound_ok = if host_krp_port > 0 {
-                                                                    let bind_local: std::net::SocketAddr =
-                                                                        if sock_addr.is_ipv4() {
-                                                                            ([0, 0, 0, 0], host_krp_port).into()
-                                                                        } else {
-                                                                            ([0u16; 8], host_krp_port).into()
-                                                                        };
-                                                                    s.bind(bind_local).is_ok()
-                                                                } else {
-                                                                    false
+                                                    if let Ok(sock_addr) = addr_str.parse::<std::net::SocketAddr>() {
+                                                        if sock_addr.is_ipv6() && !offer_prof.enable_ipv6_direct {
+                                                            continue;
+                                                        }
+                                                        if allow_tcp_simul {
+                                                            tokio::spawn(async move {
+                                                                let make_sock = || {
+                                                                    if sock_addr.is_ipv4() {
+                                                                        tokio::net::TcpSocket::new_v4()
+                                                                    } else {
+                                                                        tokio::net::TcpSocket::new_v6()
+                                                                    }
                                                                 };
-                                                                if bound_ok {
-                                                                    let _ = tokio::time::timeout(
-                                                                        Duration::from_millis(1150),
-                                                                        s.connect(sock_addr),
-                                                                    )
-                                                                    .await;
-                                                                } else if let Ok(fallback) = make_sock() {
-                                                                    let _ = fallback.set_reuseaddr(true);
-                                                                    let _ = tokio::time::timeout(
-                                                                        Duration::from_millis(1150),
-                                                                        fallback.connect(sock_addr),
-                                                                    )
-                                                                    .await;
+                                                                if let Ok(s) = make_sock() {
+                                                                    let _ = s.set_reuseaddr(true);
+                                                                    #[cfg(unix)]
+                                                                    let _ = s.set_reuseport(true);
+                                                                    let bound_ok = if host_krp_port > 0 {
+                                                                        let bind_local: std::net::SocketAddr =
+                                                                            if sock_addr.is_ipv4() {
+                                                                                ([0, 0, 0, 0], host_krp_port).into()
+                                                                            } else {
+                                                                                ([0u16; 8], host_krp_port).into()
+                                                                            };
+                                                                        s.bind(bind_local).is_ok()
+                                                                    } else {
+                                                                        false
+                                                                    };
+                                                                    if bound_ok {
+                                                                        let _ = tokio::time::timeout(
+                                                                            Duration::from_millis(1150),
+                                                                            s.connect(sock_addr),
+                                                                        )
+                                                                        .await;
+                                                                    } else if let Ok(fallback) = make_sock() {
+                                                                        let _ = fallback.set_reuseaddr(true);
+                                                                        let _ = tokio::time::timeout(
+                                                                            Duration::from_millis(1150),
+                                                                            fallback.connect(sock_addr),
+                                                                        )
+                                                                        .await;
+                                                                    }
                                                                 }
-                                                            }
-                                                        });
-                                                    }
-                                                }
-                                            }
-                                            if host_krp_port > 0 {
-                                                let mut fresh_host_addrs = crate::portmap::active_portmap_wan_addrs();
-                                                if allow_udp_punch {
-                                                    for u in crate::udp_fast::active_host_discover_wan_udp_addrs(
-                                                        true,
-                                                        Duration::from_millis(75),
-                                                    )
-                                                    .await
-                                                    {
-                                                        if !fresh_host_addrs.contains(&u) {
-                                                            fresh_host_addrs.push(u);
+                                                            });
                                                         }
                                                     }
                                                 }
-                                                let ans = SignalEnvelope::PunchHoleReady {
-                                                    target_device_id: controller_device_id,
-                                                    session_id,
-                                                    host_addrs: fresh_host_addrs,
-                                                };
-                                                if let Ok(json) = serde_json::to_string(&ans) {
-                                                    let _ = write_ws_frame(&mut writer, 0x1, json.as_bytes(), true).await;
+                                                if host_krp_port > 0 {
+                                                    let mut fresh_host_addrs = crate::portmap::active_portmap_wan_addrs();
+                                                    if allow_udp_punch {
+                                                        for u in crate::udp_fast::active_host_discover_wan_udp_addrs(
+                                                            true,
+                                                            Duration::from_millis(75),
+                                                        )
+                                                        .await
+                                                        {
+                                                            if !fresh_host_addrs.contains(&u) {
+                                                                fresh_host_addrs.push(u);
+                                                            }
+                                                        }
+                                                    }
+                                                    let ans = SignalEnvelope::PunchHoleReady {
+                                                        target_device_id: controller_device_id,
+                                                        session_id,
+                                                        host_addrs: fresh_host_addrs,
+                                                    };
+                                                    if let Ok(json) = serde_json::to_string(&ans) {
+                                                        let _ = write_ws_frame(&mut writer, 0x1, json.as_bytes(), true).await;
+                                                    }
                                                 }
                                             }
                                         }
@@ -4271,13 +4598,39 @@ mod tests {
         struct DummyHost {
             packets: Arc<Mutex<Vec<kuku_proto::KrpInputPacket>>>,
             owner_uid: Option<String>,
+            trusted: crate::e2ee::TrustedControllerVault,
         }
         impl RemoteHostBackend for DummyHost {
             fn host_identity(&self) -> (String, String, String) {
                 ("h-1".into(), "Local Mac".into(), "macos".into())
             }
-            fn requires_pin(&self) -> bool { false }
-            fn verify_pin(&self, _: Option<&str>) -> bool { true }
+            fn requires_pin(&self) -> bool { true }
+            fn verify_pin(&self, pin: Option<&str>) -> bool { pin == Some("Abc#20269") }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(tid, proof, "Abc#20269"))
+            }
+            fn verify_trusted_controller(
+                &self,
+                pubkey_hex: &str,
+            ) -> Option<kuku_proto::TrustedControllerEntry> {
+                self.trusted.verify_and_touch(pubkey_hex, now_epoch_ms())
+            }
+            fn enroll_trusted_controller(
+                &self,
+                controller_id: &str,
+                pubkey_hex: &str,
+                client_name: &str,
+                client_platform: &str,
+            ) -> Option<kuku_proto::TrustedControllerEntry> {
+                self.trusted.enroll(
+                    controller_id,
+                    pubkey_hex,
+                    client_name,
+                    client_platform,
+                    Vec::new(),
+                    now_epoch_ms(),
+                )
+            }
             fn bound_account_user_id(&self) -> Option<String> { self.owner_uid.clone() }
             fn staging_dir(&self) -> PathBuf { std::env::temp_dir() }
             fn list_targets(&self) -> Vec<RemoteTargetSummary> {
@@ -4307,13 +4660,16 @@ mod tests {
         }
 
         let pkts = Arc::new(Mutex::new(Vec::new()));
+        let trusted = crate::e2ee::TrustedControllerVault::in_memory();
         let (shut_tx, shut_rx) = watch::channel(false);
+        let dummy = Arc::new(DummyHost {
+            packets: Arc::clone(&pkts),
+            owner_uid: Some("u-1".into()),
+            trusted,
+        });
         let bound_port = crate::server::spawn_krp_host_server(
             "127.0.0.1:0",
-            Arc::new(DummyHost {
-                packets: Arc::clone(&pkts),
-                owner_uid: Some("u-1".into()),
-            }),
+            Arc::clone(&dummy) as Arc<dyn RemoteHostBackend>,
             shut_rx,
         )
         .unwrap();
@@ -4324,12 +4680,13 @@ mod tests {
             os_platform: "macos".into(),
             node_kind: RemoteNodeKind::KukuVmInstance,
             apk_flavor: None,
+            public_key_hex: None,
             online: true,
             krp_port: bound_port,
             // Include one dead port AND the real local port -> P2P race picks real port
             lan_addrs: vec!["127.0.0.1:9".into(), format!("127.0.0.1:{bound_port}")],
             wan_addrs: vec![],
-            requires_pin: false,
+            requires_pin: true,
             targets: vec![],
             last_seen_ms: 0,
         };
@@ -4372,7 +4729,48 @@ mod tests {
         .unwrap();
         assert!(direct_cross_err.contains("cross-account"));
 
-        // Matching owner u-1 succeeds via Direct P2P!
+        // Zero Server-Trust: even a caller claiming matching `u-1` (e.g. forged by a compromised
+        // Signaling Server) WITHOUT the Security Code or enrolled Ed25519 controller key MUST be rejected!
+        let unenrolled_same_account_err = smart_connect_mesh_node(
+            None,
+            None,
+            Some("u-1"),
+            "ctrl-forged-by-signaling_server",
+            "Forgedsignaling_server",
+            "linux",
+            &node,
+            None,
+            Some(&bogus_sh),
+            None,
+        )
+        .await
+        .err()
+        .expect("forged same-account without PIN or Ed25519 whitelist must be rejected");
+        assert!(
+            unenrolled_same_account_err.contains("pin_or_token_required"),
+            "unexpected error: {unenrolled_same_account_err}"
+        );
+
+        // First legitimate connection with Security Code enrolls the local Ed25519 controller keypair,
+        // and subsequent connections succeed with 0 PIN prompts via Ed25519 signature!
+        let (first_cli, _) = smart_connect_mesh_node(
+            None,
+            None,
+            Some("u-1"),
+            "ctrl-1",
+            "Tester",
+            "macos",
+            &node,
+            Some("Abc#20269".into()),
+            Some(&bogus_sh),
+            None,
+        )
+        .await
+        .unwrap();
+        first_cli.disconnect();
+        crate::server::rotate_host_reconnect_secret_epoch();
+
+        // Matching owner u-1 with enrolled Ed25519 controller key succeeds via Direct P2P with `security_pin = None`!
         let (client, kind) = smart_connect_mesh_node(
             None,
             None,
@@ -4436,6 +4834,7 @@ mod tests {
             os_platform: "windows".into(),
             node_kind: RemoteNodeKind::WindowsDesktop,
             apk_flavor: None,
+            public_key_hex: None,
             online: true,
             krp_port: 17582,
             lan_addrs: vec!["192.168.1.10:17582".into()],
@@ -4527,6 +4926,76 @@ mod tests {
         assert!(
             upd_sz <= 1024,
             "check_smart_app_update future too large ({upd_sz} B > 1024 B)"
+        );
+    }
+
+    #[test]
+    fn relay_open_ssrf_and_punch_hole_amplification_filters_block_forged_targets() {
+        // Forged `is_self_hosted = true` pointing at an unconfigured LAN router IP MUST be blocked!
+        assert!(
+            !is_relay_open_target_allowed(
+                "https://cloud.kukuvm.com",
+                "ws://192.168.188.1:17690/v1/relay/room-1",
+                true,
+                None,
+                false,
+            ),
+            "unconfigured RFC1918 LAN target in forged RelayOpen(is_self_hosted=true) must be blocked"
+        );
+        // Arbitrary non-relay path SSRF (`/admin/delete`) MUST be blocked even on public domains!
+        assert!(
+            !is_relay_open_target_allowed(
+                "https://cloud.kukuvm.com",
+                "wss://relay.example.com/admin/delete",
+                true,
+                None,
+                false,
+            ),
+            "non-/v1/relay/ path must be blocked"
+        );
+        // Cloud metadata 169.254.169.254 MUST always be blocked!
+        assert!(!is_relay_open_target_allowed(
+            "https://cloud.kukuvm.com",
+            "ws://169.254.169.254/v1/relay/meta",
+            true,
+            None,
+            false,
+        ));
+        // Explicitly locally registered customer self-hosted LAN relay IS allowed on `/v1/relay/*`!
+        register_trusted_self_hosted_ws_urls(["ws://192.168.188.77:17690"]);
+        assert!(is_relay_open_target_allowed(
+            "https://cloud.kukuvm.com",
+            "ws://192.168.188.77:17690/v1/relay/room-ok",
+            true,
+            None,
+            false,
+        ));
+
+        // PunchHoleOffer sanitization drops DNS/NTP/SSH (<1024), loopback, broadcast, multicast,
+        // and caps valid public unicast candidates at 4.
+        let raw_cands = vec![
+            "udp://8.8.8.8:53".to_owned(),
+            "udp://1.1.1.1:123".to_owned(),
+            "127.0.0.1:17582".to_owned(),
+            "udp://255.255.255.255:17582".to_owned(),
+            "udp://224.0.0.1:17582".to_owned(),
+            "udp://169.254.169.254:17582".to_owned(),
+            "udp://198.51.100.10:45000".to_owned(), // RFC5737 documentation -> blocked
+            "udp://1.0.0.1:41001".to_owned(),
+            "1.0.0.2:41002".to_owned(),
+            "udp://1.0.0.3:41003".to_owned(),
+            "1.0.0.4:41004".to_owned(),
+            "udp://1.0.0.5:41005".to_owned(),
+        ];
+        let clean = sanitize_punch_hole_candidates(&raw_cands, false);
+        assert_eq!(
+            clean,
+            vec![
+                "udp://1.0.0.1:41001",
+                "1.0.0.2:41002",
+                "udp://1.0.0.3:41003",
+                "1.0.0.4:41004",
+            ]
         );
     }
 }

@@ -2063,6 +2063,16 @@ pub fn remove_saved_bookmark(
     let hid = host_id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     let ad = addr.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
     if let Ok(mut bms) = state.bookmarks.write() {
+        for bm in bms.iter() {
+            let match_id = hid.as_deref().is_some_and(|h| bm.host_id == h);
+            let match_addr = ad.as_deref().is_some_and(|a| bm.addr == a);
+            if (match_id || match_addr) && !bm.host_id.trim().is_empty() {
+                kuku_remote::remove_global_pinned_host_key(&bm.host_id);
+            }
+        }
+        if let Some(ref h) = hid {
+            kuku_remote::remove_global_pinned_host_key(h);
+        }
         bms.retain(|b| {
             let match_id = hid.as_deref().is_some_and(|h| b.host_id == h);
             let match_addr = ad.as_deref().is_some_and(|a| b.addr == a);
@@ -2553,6 +2563,7 @@ async fn try_silent_upgrade_connection_inner(
         os_platform: existing.host_platform.clone(),
         node_kind: RemoteNodeKind::WindowsDesktop,
         apk_flavor: None,
+        public_key_hex: existing.host_identity_pubkey_hex.clone(),
         online: true,
         krp_port: kuku_proto::DEFAULT_KRP_PORT,
         lan_addrs: Vec::new(),
@@ -3769,6 +3780,7 @@ pub(crate) fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostSt
             mcp_allow_gui_input: false,
             active_pty_sessions: 0,
             host_identity_pubkey_hex: None,
+            trusted_controller_count: 0,
         }
     }
 }
@@ -3793,10 +3805,9 @@ pub async fn set_agent_security_pin(
     #[cfg(feature = "role-agent")]
     {
         let cleaned = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-        if let Some(ref p) = cleaned
-            && (p.len() < 4 || p.len() > 16) {
-                return Err("安全码长度需为 4–16 位字符".into());
-            }
+        if let Some(ref p) = cleaned {
+            kuku_proto::validate_strong_security_pin(p)?;
+        }
         state.agent_backend.set_security_pin(cleaned);
         if state.agent_backend.bound_account_user_id().is_none()
             && !state.agent_backend.has_any_active_verification()
@@ -3875,6 +3886,69 @@ pub async fn resolve_incoming_control_approval(
             .agent_backend
             .resolve_manual_approval(&request_id, approved);
         Ok(state.agent_backend.status_view())
+    }
+}
+
+#[tauri::command]
+pub fn list_trusted_controllers(
+    state: State<'_, RemoteAppState>,
+) -> Vec<kuku_proto::TrustedControllerEntry> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        Vec::new()
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.list_trusted_controllers()
+    }
+}
+
+#[tauri::command]
+pub fn revoke_trusted_controller(
+    id_or_pubkey: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<kuku_proto::TrustedControllerEntry>, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (id_or_pubkey, state);
+        Err("agent host role is not enabled in this edition".into())
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        let _ = state.agent_backend.revoke_trusted_controller(&id_or_pubkey);
+        Ok(state.agent_backend.list_trusted_controllers())
+    }
+}
+
+#[tauri::command]
+pub fn clear_trusted_controllers(
+    state: State<'_, RemoteAppState>,
+) -> Result<usize, String> {
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = state;
+        Err("agent host role is not enabled in this edition".into())
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        Ok(state.agent_backend.clear_trusted_controllers())
+    }
+}
+
+#[tauri::command]
+pub fn list_security_audit_logs(
+    limit: Option<usize>,
+    state: State<'_, RemoteAppState>,
+) -> Vec<kuku_proto::SecurityAuditRecord> {
+    let capped = limit.unwrap_or(80).clamp(1, 300);
+    #[cfg(not(feature = "role-agent"))]
+    {
+        kuku_remote::read_recent_security_audit_records(&state.data_dir, capped)
+    }
+    #[cfg(feature = "role-agent")]
+    {
+        state.agent_backend.list_security_audit_logs(capped)
     }
 }
 
@@ -4076,6 +4150,7 @@ pub(crate) fn stop_all_agent_sessions_inner(
             mcp_allow_gui_input: false,
             active_pty_sessions: 0,
             host_identity_pubkey_hex: None,
+            trusted_controller_count: 0,
         }
     }
 }
