@@ -940,32 +940,44 @@ export class HardwareH264StreamDecoder {
         : Array.from(
             new Set([
               codec,
+              codec.startsWith("avc1.64") ? "avc1.640033" : "avc1.4d4033",
               codec.startsWith("avc1.64") ? "avc1.64002a" : "avc1.4d402a",
               this.fallbackCodec,
+              "avc1.64002a",
+              "avc1.42e02a",
               "avc1.42e028",
             ])
           );
+      const accelAttempts: HardwareAcceleration[] =
+        this.hardwareAcceleration === "prefer-hardware"
+          ? ["prefer-hardware", "no-preference"]
+          : [this.hardwareAcceleration];
       let configured = false;
       let chosenCodec = codec;
-      for (const candidateCodec of codecAttempts) {
-        try {
-          const cfg: VideoDecoderConfig = {
-            codec: candidateCodec,
-            codedWidth: w,
-            codedHeight: h,
-            hardwareAcceleration: this.hardwareAcceleration,
-            optimizeForLatency: true,
-          };
-          if (description) {
-            cfg.description = description;
+      let chosenAccel: HardwareAcceleration = this.hardwareAcceleration;
+      for (const accel of accelAttempts) {
+        for (const candidateCodec of codecAttempts) {
+          try {
+            const cfg: VideoDecoderConfig = {
+              codec: candidateCodec,
+              codedWidth: w,
+              codedHeight: h,
+              hardwareAcceleration: accel,
+              optimizeForLatency: true,
+            };
+            if (description) {
+              cfg.description = description;
+            }
+            dec.configure(cfg);
+            chosenCodec = candidateCodec;
+            chosenAccel = accel;
+            configured = true;
+            break;
+          } catch {
+            // Try next codec string / acceleration variant
           }
-          dec.configure(cfg);
-          chosenCodec = candidateCodec;
-          configured = true;
-          break;
-        } catch {
-          // Try next codec string variant
         }
+        if (configured) break;
       }
       if (!configured) {
         try {
@@ -978,7 +990,7 @@ export class HardwareH264StreamDecoder {
       logDiag(
         "info",
         "video.decoder",
-        `configured ${isHevc ? "HEVC" : "H264"} codec=${chosenCodec} ${w}x${h} hw=${this.hardwareAcceleration}`
+        `configured ${isHevc ? "HEVC" : "H264"} codec=${chosenCodec} ${w}x${h} hw=${chosenAccel}`
       );
       this.decoder = dec;
       this.configuredW = w;

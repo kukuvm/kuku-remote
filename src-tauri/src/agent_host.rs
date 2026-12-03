@@ -210,6 +210,7 @@ pub struct LocalAgentHostBackend {
     host_id: String,
     host_name: RwLock<String>,
     os_platform: String,
+    host_data_dir: PathBuf,
     staging_dir: PathBuf,
     security_config_file: PathBuf,
     bound_user_id: RwLock<Option<String>>,
@@ -219,6 +220,7 @@ pub struct LocalAgentHostBackend {
     manual_approval_enabled: AtomicBool,
     require_verify_for_same_account: AtomicBool,
     self_hosted_enforced: AtomicBool,
+    trusted_controllers: kuku_remote::TrustedControllerVault,
     pending_approval: Mutex<Option<PendingApprovalSlot>>,
     hosting_remembered: AtomicBool,
     remember_hosting_state: AtomicBool,
@@ -373,16 +375,20 @@ impl LocalAgentHostBackend {
         let host_identity_key = HostIdentityKeypair::load_or_generate(&host_data_dir)
             .or_else(|_| Ok::<_, String>(HostIdentityKeypair::generate_ephemeral()))
             .ok();
+        let trusted_controllers = kuku_remote::TrustedControllerVault::load_or_create(&host_data_dir)
+            .unwrap_or_else(|_| kuku_remote::TrustedControllerVault::in_memory());
         let initial_host_name = saved_sec
             .custom_device_name
             .as_deref()
             .and_then(|s| crate::sanitize_custom_device_name(Some(s)))
             .unwrap_or(host_name);
         let now_ms = now_epoch_ms();
+        let mux_dir = host_data_dir.join("kuku-mux");
         Self {
             host_id,
             host_name: RwLock::new(initial_host_name),
             os_platform,
+            host_data_dir,
             staging_dir,
             security_config_file,
             bound_user_id: RwLock::new(initial_bound_user_id),
@@ -392,6 +398,7 @@ impl LocalAgentHostBackend {
             manual_approval_enabled: AtomicBool::new(saved_sec.manual_approval_enabled),
             require_verify_for_same_account: AtomicBool::new(saved_sec.require_verify_for_same_account),
             self_hosted_enforced: AtomicBool::new(false),
+            trusted_controllers,
             pending_approval: Mutex::new(None),
             hosting_remembered: AtomicBool::new(saved_sec.hosting_remembered),
             remember_hosting_state: AtomicBool::new(saved_sec.remember_hosting_state),
@@ -405,7 +412,7 @@ impl LocalAgentHostBackend {
             mcp_allow_screen_capture: AtomicBool::new(saved_sec.mcp_allow_screen_capture),
             mcp_allow_gui_input: AtomicBool::new(saved_sec.mcp_allow_gui_input),
             host_identity_key,
-            pty_mgr: PtySessionManager::with_mux_dir(host_data_dir.join("kuku-mux")),
+            pty_mgr: PtySessionManager::with_mux_dir(mux_dir),
             held_hid_keys: Mutex::new(std::collections::BTreeSet::new()),
             last_desktop_input_ms: AtomicU64::new(0),
             session_kick_epoch: AtomicU64::new(0),
@@ -1006,7 +1013,10 @@ impl LocalAgentHostBackend {
         if let Ok(mut g) = self.security_pin.write() {
             *g = pin.filter(|s| !s.trim().is_empty());
         }
+        kuku_remote::clear_host_auth_brute_force_lockout(&self.host_id);
+        kuku_remote::rotate_host_reconnect_secret_epoch();
         self.persist_security_settings();
+        self.record_local_audit("security_pin_updated", "local_ui", None);
     }
 
     pub fn set_security_options(
@@ -1028,8 +1038,8 @@ impl LocalAgentHostBackend {
         if let Some(v) = require_verify_for_same_account {
             self.require_verify_for_same_account.store(v, Ordering::SeqCst);
         }
-        // Self-hosted nodes MUST ALWAYS keep at least one verification mechanism active
-        if self.self_hosted_enforced.load(Ordering::SeqCst) && !self.has_any_active_verification() {
+        // Zero Server-Trust: always keep at least one local verification mechanism active
+        if !self.has_static_pin() && !self.manual_approval_enabled.load(Ordering::SeqCst) {
             self.dynamic_token_enabled.store(true, Ordering::SeqCst);
         }
         self.persist_security_settings();
@@ -1040,12 +1050,14 @@ impl LocalAgentHostBackend {
             st.rotate_now(now_epoch_ms());
         }
         self.dynamic_token_enabled.store(true, Ordering::SeqCst);
+        kuku_remote::clear_host_auth_brute_force_lockout(&self.host_id);
+        kuku_remote::rotate_host_reconnect_secret_epoch();
         self.persist_security_settings();
     }
 
     pub fn set_self_hosted_enforced(&self, enforced: bool) {
         self.self_hosted_enforced.store(enforced, Ordering::SeqCst);
-        if enforced && !self.has_any_active_verification() {
+        if enforced && !self.has_static_pin() && !self.manual_approval_enabled.load(Ordering::SeqCst) {
             self.dynamic_token_enabled.store(true, Ordering::SeqCst);
             self.persist_security_settings();
         }
@@ -1059,10 +1071,58 @@ impl LocalAgentHostBackend {
             .unwrap_or(false)
     }
 
+    /// Zero Server-Trust invariant: whenever neither a static Security Code nor Manual Approval
+    /// is configured, the 5-minute rotating local `dynamic_token` (`XXXX-XXXX`) is automatically
+    /// active so remote hosting NEVER operates with zero local credentials.
+    pub fn effective_dynamic_token_enabled(&self) -> bool {
+        self.dynamic_token_enabled.load(Ordering::SeqCst)
+            || (!self.has_static_pin() && !self.manual_approval_enabled.load(Ordering::SeqCst))
+    }
+
     pub fn has_any_active_verification(&self) -> bool {
         self.has_static_pin()
-            || self.dynamic_token_enabled.load(Ordering::SeqCst)
+            || self.effective_dynamic_token_enabled()
             || self.manual_approval_enabled.load(Ordering::SeqCst)
+    }
+
+    pub fn list_trusted_controllers(&self) -> Vec<kuku_proto::TrustedControllerEntry> {
+        self.trusted_controllers.list_active(now_epoch_ms())
+    }
+
+    pub fn revoke_trusted_controller(&self, id_or_pubkey: &str) -> bool {
+        let removed = self.trusted_controllers.revoke(id_or_pubkey, now_epoch_ms());
+        if removed {
+            kuku_remote::rotate_host_reconnect_secret_epoch();
+            self.record_local_audit(
+                "trusted_controller_revoked",
+                "local_ui",
+                Some(&format!("target={}", id_or_pubkey.trim())),
+            );
+            self.notify_guard_ui_changed();
+        }
+        removed
+    }
+
+    pub fn clear_trusted_controllers(&self) -> usize {
+        let count = self.trusted_controllers.clear_all(now_epoch_ms());
+        if count > 0 {
+            kuku_remote::rotate_host_reconnect_secret_epoch();
+            self.record_local_audit(
+                "trusted_controllers_cleared",
+                "local_ui",
+                Some(&format!("count={count}")),
+            );
+            self.notify_guard_ui_changed();
+        }
+        count
+    }
+
+    pub fn list_security_audit_logs(&self, limit: usize) -> Vec<kuku_proto::SecurityAuditRecord> {
+        kuku_remote::read_recent_security_audit_records(&self.host_data_dir, limit)
+    }
+
+    fn record_local_audit(&self, event: &str, session_id: &str, detail: Option<&str>) {
+        kuku_remote::append_security_audit_record(&self.host_data_dir, event, session_id, detail);
     }
 
     pub fn resolve_manual_approval(&self, request_id: &str, approved: bool) -> bool {
@@ -1326,10 +1386,7 @@ impl LocalAgentHostBackend {
     }
 
     pub fn requires_pin(&self) -> bool {
-        if self.self_hosted_enforced.load(Ordering::SeqCst) {
-            return true;
-        }
-        self.has_static_pin() || self.dynamic_token_enabled.load(Ordering::SeqCst)
+        self.has_static_pin() || self.effective_dynamic_token_enabled()
     }
 
     #[cfg(target_os = "android")]
@@ -1512,10 +1569,7 @@ impl LocalAgentHostBackend {
         let paused = self.shield_paused.load(Ordering::SeqCst);
         let (screen_capture_granted, input_control_granted) = self.permission_grants();
         let now_ms = now_epoch_ms();
-        let dyn_enabled = self.dynamic_token_enabled.load(Ordering::SeqCst)
-            || (self.self_hosted_enforced.load(Ordering::SeqCst)
-                && !self.has_static_pin()
-                && !self.manual_approval_enabled.load(Ordering::SeqCst));
+        let dyn_enabled = self.effective_dynamic_token_enabled();
         let (dynamic_token, dynamic_token_expires_at_ms) = if dyn_enabled {
             if let Ok(mut st) = self.dynamic_token_state.lock() {
                 st.ensure_current(now_ms);
@@ -1638,6 +1692,7 @@ impl LocalAgentHostBackend {
             mcp_allow_gui_input: self.mcp_allow_gui_input.load(Ordering::SeqCst),
             active_pty_sessions: self.pty_mgr.active_count(),
             host_identity_pubkey_hex: self.host_identity_key.as_ref().map(|k| k.pubkey_hex()),
+            trusted_controller_count: self.trusted_controllers.list_active(now_ms).len(),
         }
     }
 
@@ -1775,43 +1830,98 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn requires_verification_for(
         &self,
-        client_account_uid: Option<&str>,
-        is_self_hosted: bool,
-        is_lan: bool,
+        _client_account_uid: Option<&str>,
+        _is_self_hosted: bool,
+        _is_lan: bool,
     ) -> bool {
-        if is_self_hosted || self.self_hosted_enforced.load(Ordering::SeqCst) {
-            return true;
+        // Zero Server-Trust: Cloud `account_user_id` NEVER bypasses local credential or paired
+        // `Ed25519` controller whitelist verification.
+        true
+    }
+
+    fn verify_trusted_controller(
+        &self,
+        pubkey_hex: &str,
+    ) -> Option<kuku_proto::TrustedControllerEntry> {
+        // When the user explicitly turns on strict per-session verification, bypass the saved
+        // device whitelist so every connection must enter the PIN/token or pass manual approval.
+        if self.require_verify_for_same_account.load(Ordering::SeqCst) {
+            return None;
         }
-        if let Some(host_uid) = self.bound_account_user_id() {
-            if host_uid.starts_with("private:") {
-                return true;
-            }
-            if client_account_uid == Some(host_uid.as_str()) {
-                return self.require_verify_for_same_account.load(Ordering::SeqCst)
-                    && self.has_any_active_verification();
-            }
+        self.trusted_controllers
+            .verify_and_touch(pubkey_hex, now_epoch_ms())
+    }
+
+    fn enroll_trusted_controller(
+        &self,
+        controller_id: &str,
+        pubkey_hex: &str,
+        client_name: &str,
+        client_platform: &str,
+    ) -> Option<kuku_proto::TrustedControllerEntry> {
+        if self.require_verify_for_same_account.load(Ordering::SeqCst) {
+            return None;
         }
-        if is_lan {
-            return true;
+        let enrolled = self.trusted_controllers.enroll(
+            controller_id,
+            pubkey_hex,
+            client_name,
+            client_platform,
+            Vec::new(),
+            now_epoch_ms(),
+        );
+        if let Some(ref e) = enrolled {
+            kuku_remote::append_security_audit_record(
+                &self.host_data_dir,
+                "trusted_controller_enrolled",
+                controller_id,
+                Some(&format!(
+                    "client={} platform={} fp={} scopes={}",
+                    e.display_name,
+                    e.platform,
+                    e.pubkey_fingerprint,
+                    e.allowed_scopes.join(",")
+                )),
+            );
         }
-        self.has_any_active_verification()
+        enrolled
+    }
+
+    fn check_controller_scope(
+        &self,
+        controller_pubkey_hex: Option<&str>,
+        scope: &str,
+    ) -> Result<(), String> {
+        if scope == "terminal_exec" && !self.allows_remote_terminal() {
+            return Err("TERMINAL_DISABLED: 被控端已关闭远程终端访问权限".into());
+        }
+        if let Some(pk) = controller_pubkey_hex
+            && let Some(entry) = self
+                .trusted_controllers
+                .verify_and_touch(pk, now_epoch_ms())
+            && !entry.has_scope(scope)
+        {
+            return Err(format!(
+                "SCOPE_DENIED: 当前主控设备未获授 [{scope}] 能力范围，请在被控端安全中心重新授权"
+            ));
+        }
+        Ok(())
+    }
+
+    fn on_security_event(&self, event: &str, session_id: &str, detail: Option<&str>) {
+        self.record_local_audit(event, session_id, detail);
     }
 
     fn verify_pin_or_token(&self, credential: Option<&str>) -> bool {
         let Some(given) = credential.map(str::trim).filter(|s| !s.is_empty()) else {
-            return !self.has_any_active_verification()
-                && !self.self_hosted_enforced.load(Ordering::SeqCst);
+            return false;
         };
         if let Ok(guard) = self.security_pin.read()
             && let Some(ref expected) = *guard
                 && !expected.trim().is_empty() && given == expected.trim() {
                     return true;
                 }
-        let dyn_on = self.dynamic_token_enabled.load(Ordering::SeqCst)
-            || (self.self_hosted_enforced.load(Ordering::SeqCst)
-                && !self.has_static_pin()
-                && !self.manual_approval_enabled.load(Ordering::SeqCst));
-        if dyn_on
+        if self.effective_dynamic_token_enabled()
             && let Ok(mut st) = self.dynamic_token_state.lock()
                 && st.matches(given, now_epoch_ms()) {
                     return true;
@@ -1831,11 +1941,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 {
                     return Some(true);
                 }
-        let dyn_on = self.dynamic_token_enabled.load(Ordering::SeqCst)
-            || (self.self_hosted_enforced.load(Ordering::SeqCst)
-                && !self.has_static_pin()
-                && !self.manual_approval_enabled.load(Ordering::SeqCst));
-        if dyn_on
+        if self.effective_dynamic_token_enabled()
             && let Ok(mut st) = self.dynamic_token_state.lock() {
                 let now = now_epoch_ms();
                 st.ensure_current(now);
@@ -2061,8 +2167,17 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         };
         if let Ok(mut list) = self.active_controllers.write() {
             list.retain(|s| s.session_id != session_id);
-            list.push(entry);
+            list.push(entry.clone());
         }
+        kuku_remote::append_security_audit_record(
+            &self.host_data_dir,
+            "session_connected",
+            session_id,
+            Some(&format!(
+                "client={} platform={} peer={} relay={is_relay}",
+                entry.client_name, entry.client_platform, entry.peer_addr
+            )),
+        );
         self.last_guard_push_ms.store(now, Ordering::Relaxed);
         self.notify_guard_ui_changed();
     }
@@ -3794,12 +3909,16 @@ mod tests {
         ));
         let port = backend.start_lan_listener(0);
         assert_ne!(port, 0);
+        let dyn_token = backend
+            .status_view()
+            .dynamic_token
+            .expect("Zero-Trust auto-enables 5m dynamic token when static PIN is unset");
 
         let cli = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
             "iPhone / Android Controller",
             "ios",
-            None,
+            Some(dyn_token),
             None,
             Some("owner-42".into()),
         )
@@ -3868,16 +3987,38 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        let ok_cli = KrpRemoteClient::connect_with_account(
+        // Zero Server-Trust: even a forged same-account caller WITHOUT the dynamic token or
+        // enrolled Ed25519 controller key MUST be rejected!
+        let unenrolled_err = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
-            "owner-ctrl",
+            "forged-same-account",
             "macos",
             None,
             None,
             Some("owner-123".into()),
         )
         .await
-        .expect("same-account controller should connect");
+        .err()
+        .expect("unenrolled same-account caller without dynamic token must be rejected");
+        assert!(
+            unenrolled_err.contains("pin_or_token_required"),
+            "unexpected error: {unenrolled_err}"
+        );
+
+        let dyn_token = backend
+            .status_view()
+            .dynamic_token
+            .expect("dynamic token auto-enabled");
+        let ok_cli = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
+            "owner-ctrl",
+            "macos",
+            Some(dyn_token),
+            None,
+            Some("owner-123".into()),
+        )
+        .await
+        .expect("same-account controller with dynamic token should connect");
         assert_eq!(ok_cli.host_id, "agent-2");
 
         backend
@@ -3989,17 +4130,22 @@ mod tests {
         assert!(reloaded.close_to_tray());
         assert!(reloaded.silent_autostart());
 
-        // Connect a controller and verify live session + behavior tracking
+        // Connect a controller with the auto-enabled 5m dynamic token -> enrolls Ed25519 key in vault!
+        let dyn_token = backend
+            .status_view()
+            .dynamic_token
+            .expect("dynamic token auto-enabled");
         let cli = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
             "Xiaomi 15 Pro",
             "android",
-            None,
+            Some(dyn_token),
             None,
             Some("owner-guard".into()),
         )
         .await
         .expect("controller should connect");
+        assert_eq!(backend.list_trusted_controllers().len(), 1);
 
         let st_connected = backend.status_view();
         assert_eq!(st_connected.active_controllers.len(), 1);

@@ -16,7 +16,9 @@ import type {
   PrivateCloudStatusView,
   PublicChangelogEntry,
   RemoteMcpGatewayStatus,
+  SecurityAuditRecord,
   SelfHostedRelayNode,
+  TrustedControllerEntry,
   WindowsPreloginStatus,
 } from "../types/remote";
 import type { AppLockConfig } from "./MobileAppLockOverlay";
@@ -265,6 +267,27 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [mcpAuditExpanded, setMcpAuditExpanded] = useState(false);
   const [mcpAuditEntries, setMcpAuditEntries] = useState<Record<string, unknown>[]>([]);
   const [mcpAuditLoading, setMcpAuditLoading] = useState(false);
+  const [trustedControllers, setTrustedControllers] = useState<TrustedControllerEntry[]>([]);
+  const [secAuditExpanded, setSecAuditExpanded] = useState(false);
+  const [secAuditEntries, setSecAuditEntries] = useState<SecurityAuditRecord[]>([]);
+
+  const refreshTrustedControllers = useCallback(() => {
+    void remoteApi
+      .listTrustedControllers()
+      .then(setTrustedControllers)
+      .catch(() => {});
+  }, []);
+
+  const refreshSecurityAuditLogs = useCallback(() => {
+    void remoteApi
+      .listSecurityAuditLogs(60)
+      .then(setSecAuditEntries)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    refreshTrustedControllers();
+  }, [refreshTrustedControllers, agentHostStatus?.trusted_controller_count]);
 
   const handleToggleMcpHumanPause = useCallback(
     async (forcePause?: boolean) => {
@@ -1931,7 +1954,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         />
                         <button
                           className="kr-btn"
-                          disabled={agentPinDraft.trim().length < 4}
+                          disabled={agentPinDraft.trim().length < 8}
                           onClick={() => onSaveAgentPin(agentPinDraft.trim())}
                         >
                           {t("agentShield.pinSetBtn")}
@@ -1973,8 +1996,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                             type="checkbox"
                             checked={Boolean(agentHostStatus.dynamic_token_enabled)}
                             disabled={Boolean(
-                              agentHostStatus.self_hosted_security_enforced &&
-                                !agentHostStatus.has_static_pin &&
+                              !agentHostStatus.has_static_pin &&
                                 !agentHostStatus.manual_approval_enabled
                             )}
                             onChange={(e) =>
@@ -2096,6 +2118,195 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           }
                         />
                       </label>
+
+                      <div
+                        style={{
+                          borderTop: "1px solid var(--border-subtle)",
+                          paddingTop: 9,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 8,
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                              {t("zeroTrust.trustedTitle", { count: trustedControllers.length })}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                              {t("zeroTrust.trustedDesc")}
+                            </div>
+                          </div>
+                          {trustedControllers.length > 0 && (
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11 }}
+                              onClick={() => {
+                                void remoteApi
+                                  .clearTrustedControllers()
+                                  .then(() => {
+                                    setTrustedControllers([]);
+                                    props.onRefreshAgentStatus?.();
+                                  })
+                                  .catch(() => {});
+                              }}
+                            >
+                              {t("zeroTrust.clearAllBtn")}
+                            </button>
+                          )}
+                        </div>
+
+                        {trustedControllers.length === 0 ? (
+                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                            {t("zeroTrust.trustedEmpty")}
+                          </div>
+                        ) : (
+                          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                            {trustedControllers.map((tc) => (
+                              <div
+                                key={tc.pubkey_hex}
+                                style={{
+                                  padding: "7px 9px",
+                                  borderRadius: 8,
+                                  background: "var(--bg-elevated)",
+                                  border: "1px solid var(--border-subtle)",
+                                  display: "flex",
+                                  alignItems: "center",
+                                  justifyContent: "space-between",
+                                  gap: 8,
+                                }}
+                              >
+                                <div style={{ minWidth: 0 }}>
+                                  <div
+                                    style={{
+                                      fontSize: 12,
+                                      fontWeight: 600,
+                                      overflow: "hidden",
+                                      textOverflow: "ellipsis",
+                                      whiteSpace: "nowrap",
+                                    }}
+                                  >
+                                    {tc.display_name} · {tc.platform.toUpperCase()}
+                                  </div>
+                                  <div
+                                    style={{
+                                      fontSize: 10.5,
+                                      color: "var(--text-muted)",
+                                      fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                                    }}
+                                  >
+                                    {t("zeroTrust.fingerprintLabel", { fp: tc.pubkey_fingerprint })}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  className="kr-btn"
+                                  style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11 }}
+                                  onClick={() => {
+                                    void remoteApi
+                                      .revokeTrustedController(tc.pubkey_hex)
+                                      .then((next) => {
+                                        setTrustedControllers(next);
+                                        props.onRefreshAgentStatus?.();
+                                      })
+                                      .catch(() => {});
+                                  }}
+                                >
+                                  {t("zeroTrust.revokeBtn")}
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+
+                        <div
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            marginTop: 2,
+                          }}
+                        >
+                          <span style={{ fontSize: 12, fontWeight: 600 }}>
+                            {t("zeroTrust.auditTitle")}
+                          </span>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            {secAuditExpanded && (
+                              <button
+                                type="button"
+                                className="kr-btn"
+                                style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
+                                onClick={refreshSecurityAuditLogs}
+                              >
+                                {t("zeroTrust.auditRefreshBtn")}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              style={{ height: 25, minHeight: 25, padding: "0 8px", fontSize: 11 }}
+                              onClick={() => {
+                                const next = !secAuditExpanded;
+                                setSecAuditExpanded(next);
+                                if (next) {
+                                  refreshSecurityAuditLogs();
+                                }
+                              }}
+                            >
+                              {t(secAuditExpanded ? "zeroTrust.auditHideBtn" : "zeroTrust.auditShowBtn")}
+                            </button>
+                          </div>
+                        </div>
+
+                        {secAuditExpanded && (
+                          <div
+                            style={{
+                              maxHeight: 160,
+                              overflowY: "auto",
+                              padding: "6px 8px",
+                              borderRadius: 8,
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--border-subtle)",
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 4,
+                              fontSize: 10.5,
+                              fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                            }}
+                          >
+                            {secAuditEntries.length === 0 ? (
+                              <span style={{ color: "var(--text-muted)" }}>
+                                {t("zeroTrust.auditEmpty")}
+                              </span>
+                            ) : (
+                              secAuditEntries.slice(0, 40).map((ev, idx) => (
+                                <div
+                                  key={`${ev.ts_ms}-${idx}`}
+                                  style={{
+                                    color: "var(--text-secondary)",
+                                    wordBreak: "break-all",
+                                  }}
+                                >
+                                  [{new Date(ev.ts_ms).toLocaleTimeString()}] {ev.event}
+                                  {ev.client_name ? ` · ${ev.client_name}` : ""}
+                                  {ev.controller_fingerprint ? ` (${ev.controller_fingerprint})` : ""}
+                                  {ev.detail ? ` · ${ev.detail}` : ""}
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
 
                       {!isMobile && props.onUpdateTerminalAndMcpOptions && (
                         <div

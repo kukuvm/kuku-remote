@@ -32,13 +32,14 @@ use kuku_proto::{
 use kuku_remote::{
     CloudClient, HostIdentityKeypair, KrpRemoteClient, PersistedCloudSession,
     PrivateNodeAnnounceMeta, PtySessionManager, RemoteHostBackend, StandbySelfHostedConfig,
-    base64_decode, base64_encode, cli_local_mux_has, cli_local_mux_kill, cli_local_mux_list,
+    TrustedControllerVault, append_security_audit_record, base64_decode, base64_encode,
+    clear_host_auth_brute_force_lockout, cli_local_mux_has, cli_local_mux_kill, cli_local_mux_list,
     cli_local_mux_new_or_attach, cli_local_mux_rename, collect_host_system_telemetry,
-    detect_local_lan_ips, load_cloud_session, load_standby_self_hosted, now_epoch_ms,
-    rotate_host_reconnect_secret_epoch, save_cloud_session, save_standby_self_hosted,
-    spawn_cloud_mesh_agent, spawn_krp_host_server, spawn_lan_discovery_responder,
-    spawn_private_node_standby_worker, verify_exact_pin_channel_binding, zeroize_bytes,
-    zeroize_string,
+    detect_local_lan_ips, init_global_controller_identity, init_global_pinned_hosts,
+    load_cloud_session, load_standby_self_hosted, now_epoch_ms, rotate_host_reconnect_secret_epoch,
+    save_cloud_session, save_standby_self_hosted, spawn_cloud_mesh_agent, spawn_krp_host_server,
+    spawn_lan_discovery_responder, spawn_private_node_standby_worker,
+    verify_exact_pin_channel_binding, zeroize_bytes, zeroize_string,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -230,12 +231,29 @@ fn derive_pin_sealing_key(data_dir: &Path) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
+fn generate_strong_random_pin() -> String {
+    use rand::Rng;
+    const LETTERS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    const DIGITS: &[u8] = b"23456789";
+    let mut rng = rand::rng();
+    let mut out = String::with_capacity(11);
+    for idx in 0..10 {
+        if idx == 5 {
+            out.push('-');
+        }
+        let pool = if idx % 3 == 2 { DIGITS } else { LETTERS };
+        out.push(pool[rng.random_range(0..pool.len())] as char);
+    }
+    out
+}
+
 pub fn hash_and_seal_pin(data_dir: &Path, raw_pin: &str) -> Result<(String, String), String> {
     use ring::aead::{LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
     let clean = raw_pin.trim();
-    if clean.len() < 4 || clean.len() > 32 {
-        return Err("PIN length must be between 4 and 32 characters".to_owned());
+    if clean.len() > 32 {
+        return Err("PIN length must be at most 32 characters".to_owned());
     }
+    kuku_proto::validate_strong_security_pin(clean)?;
     let _ = HostIdentityKeypair::load_or_generate(data_dir)?;
     let mut salt_bytes = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::rng(), &mut salt_bytes);
@@ -357,6 +375,7 @@ pub struct HeadlessServerBackend {
     staging_dir: PathBuf,
     cfg: RwLock<AgentDaemonConfig>,
     host_key: HostIdentityKeypair,
+    trusted_controllers: TrustedControllerVault,
     pty_mgr: PtySessionManager,
     kick_epoch: AtomicU64,
     active_sessions: Mutex<Vec<String>>,
@@ -367,12 +386,14 @@ impl HeadlessServerBackend {
         let staging_dir = data_dir.join("staging");
         let _ = fs::create_dir_all(&staging_dir);
         let host_key = HostIdentityKeypair::load_or_generate(&data_dir)?;
+        let trusted_controllers = TrustedControllerVault::load_or_create(&data_dir)?;
         let mux_dir = data_dir.join("kuku-mux");
         Ok(Self {
             data_dir,
             staging_dir,
             cfg: RwLock::new(cfg),
             host_key,
+            trusted_controllers,
             pty_mgr: PtySessionManager::with_mux_dir(mux_dir),
             kick_epoch: AtomicU64::new(0),
             active_sessions: Mutex::new(Vec::new()),
@@ -556,7 +577,7 @@ impl RemoteHostBackend for HeadlessServerBackend {
 
     fn verify_pin(&self, pin: Option<&str>) -> bool {
         let Some(candidate) = pin.map(str::trim).filter(|s| !s.is_empty()) else {
-            return !self.requires_pin();
+            return false;
         };
         let hash_opt = self
             .cfg
@@ -567,6 +588,67 @@ impl RemoteHostBackend for HeadlessServerBackend {
             Some(phc) => verify_argon2_pin(&phc, candidate),
             None => false,
         }
+    }
+
+    fn verify_trusted_controller(
+        &self,
+        pubkey_hex: &str,
+    ) -> Option<kuku_proto::TrustedControllerEntry> {
+        self.trusted_controllers
+            .verify_and_touch(pubkey_hex, now_epoch_ms())
+    }
+
+    fn enroll_trusted_controller(
+        &self,
+        controller_id: &str,
+        pubkey_hex: &str,
+        client_name: &str,
+        client_platform: &str,
+    ) -> Option<kuku_proto::TrustedControllerEntry> {
+        let enrolled = self.trusted_controllers.enroll(
+            controller_id,
+            pubkey_hex,
+            client_name,
+            client_platform,
+            Vec::new(),
+            now_epoch_ms(),
+        );
+        if let Some(ref e) = enrolled {
+            append_audit_event(
+                &self.data_dir,
+                "trusted_controller_enrolled",
+                controller_id,
+                Some(&format!(
+                    "name={} platform={} fp={}",
+                    e.display_name, e.platform, e.pubkey_fingerprint
+                )),
+            );
+        }
+        enrolled
+    }
+
+    fn check_controller_scope(
+        &self,
+        controller_pubkey_hex: Option<&str>,
+        scope: &str,
+    ) -> Result<(), String> {
+        if scope == "terminal_exec" && !self.allows_remote_terminal() {
+            return Err("TERMINAL_DISABLED: remote terminal is disabled on this server".into());
+        }
+        if let Some(pk) = controller_pubkey_hex
+            && let Some(entry) = self
+                .trusted_controllers
+                .verify_and_touch(pk, now_epoch_ms())
+            && !entry.has_scope(scope)
+        {
+            return Err(format!("SCOPE_DENIED: controller lacks '{scope}' permission"));
+        }
+        Ok(())
+    }
+
+    fn on_security_event(&self, event: &str, session_id: &str, detail: Option<&str>) {
+        append_audit_event(&self.data_dir, event, session_id, detail);
+        append_security_audit_record(&self.data_dir, event, session_id, detail);
     }
 
     fn verify_pin_channel_bound(&self, transcript_id: &[u8; 32], proof: &str) -> Option<bool> {
@@ -889,6 +971,7 @@ fn print_usage() {
            kuku-remote-agent bind [--data-dir <dir>] [--name <name>] [--cloud-url <url>] [--email <email> [--password-stdin]]\n\
            kuku-remote-agent private-relay [--data-dir <dir>] --ws-url <ws://host:port> [--key <access_key>]\n\
            kuku-remote-agent status [--data-dir <dir>] [--json]\n\
+           kuku-remote-agent trusted <list|revoke|clear> [id_or_pubkey] [--data-dir <dir>] [--json]\n\
            kuku-remote-agent audit [--data-dir <dir>] [--tail <lines>]\n\
            kuku-remote-agent lterm <list|new|attach|has|kill|rename> [args] [--json]\n\
            kuku-remote-agent term -d <host:port> [--pin <code>] <list|new|has|kill|rename|exec> [args] [--json]\n\
@@ -914,6 +997,9 @@ async fn main() {
         i += 1;
     }
 
+    let _ = init_global_controller_identity(&data_dir);
+    init_global_pinned_hosts(&data_dir);
+
     if let Err(err) = run_cli(subcmd, &args[1..], &data_dir).await {
         eprintln!("error: {err}");
         std::process::exit(1);
@@ -925,11 +1011,16 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
         "set-pin" => {
             let mut cfg = AgentDaemonConfig::load_or_init(data_dir)?;
             if rest.iter().any(|a| a == "--clear") {
-                cfg.pin_argon2_hash = None;
-                cfg.sealed_pin_verifier_b64 = None;
+                let mut next_pin = generate_strong_random_pin();
+                let (phc, sealed) = hash_and_seal_pin(data_dir, &next_pin)?;
+                cfg.pin_argon2_hash = Some(phc);
+                cfg.sealed_pin_verifier_b64 = Some(sealed);
                 cfg.save_atomic(data_dir)?;
-                append_audit_event(data_dir, "pin_cleared", "local_cli", None);
-                println!("PIN cleared.");
+                clear_host_auth_brute_force_lockout(&cfg.device_id);
+                rotate_host_reconnect_secret_epoch();
+                append_audit_event(data_dir, "pin_rotated_random", "local_cli", None);
+                println!("Rotated Security PIN to new random zero-trust PIN: {next_pin}");
+                zeroize_string(&mut next_pin);
                 return Ok(());
             }
             let mut raw_pin = String::new();
@@ -937,7 +1028,7 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                 raw_pin = rest.get(pos + 1).cloned().unwrap_or_default();
             } else {
                 if !rest.iter().any(|a| a == "--stdin") {
-                    eprint!("Enter new Security PIN (4-32 chars): ");
+                    eprint!("Enter new Security PIN (8-32 chars, >=2 character types): ");
                     let _ = std::io::stderr().flush();
                 }
                 std::io::stdin()
@@ -950,9 +1041,75 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
             cfg.pin_argon2_hash = Some(phc);
             cfg.sealed_pin_verifier_b64 = Some(sealed);
             cfg.save_atomic(data_dir)?;
+            clear_host_auth_brute_force_lockout(&cfg.device_id);
+            rotate_host_reconnect_secret_epoch();
             append_audit_event(data_dir, "pin_updated_argon2id", "local_cli", None);
             println!("Security PIN updated (Argon2id + ChaCha20-Poly1305 sealed).");
             Ok(())
+        }
+        "trusted" => {
+            let vault = TrustedControllerVault::load_or_create(data_dir)?;
+            let json_mode = rest.iter().any(|a| a == "--json");
+            let pos: Vec<&str> = rest
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .map(String::as_str)
+                .collect();
+            let action = pos.first().copied().unwrap_or("list");
+            match action {
+                "list" | "ls" => {
+                    let list = vault.list_active(now_epoch_ms());
+                    if json_mode {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into())
+                        );
+                    } else if list.is_empty() {
+                        println!("No trusted Ed25519 controllers enrolled.");
+                    } else {
+                        for e in list {
+                            println!(
+                                "{}\t{}\t{}\t{}",
+                                e.pubkey_fingerprint, e.display_name, e.platform, e.controller_id
+                            );
+                        }
+                    }
+                    Ok(())
+                }
+                "revoke" | "rm" => {
+                    let target = pos
+                        .get(1)
+                        .copied()
+                        .ok_or_else(|| "usage: trusted revoke <controller_id_or_pubkey>".to_owned())?;
+                    let removed = vault.revoke(target, now_epoch_ms());
+                    if removed {
+                        rotate_host_reconnect_secret_epoch();
+                        append_audit_event(
+                            data_dir,
+                            "trusted_controller_revoked",
+                            "local_cli",
+                            Some(&format!("target={target}")),
+                        );
+                    }
+                    println!("revoked={removed}");
+                    Ok(())
+                }
+                "clear" => {
+                    let count = vault.clear_all(now_epoch_ms());
+                    if count > 0 {
+                        rotate_host_reconnect_secret_epoch();
+                        append_audit_event(
+                            data_dir,
+                            "trusted_controllers_cleared",
+                            "local_cli",
+                            Some(&format!("count={count}")),
+                        );
+                    }
+                    println!("cleared={count}");
+                    Ok(())
+                }
+                other => Err(format!("unknown trusted action '{other}' (expected list|revoke|clear)")),
+            }
         }
         "bind" => {
             let mut cfg = AgentDaemonConfig::load_or_init(data_dir)?;
@@ -1604,11 +1761,28 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
 
     let cloud_sess = load_cloud_session(data_dir);
     let standby_sh = load_standby_self_hosted(data_dir);
-    if cloud_sess.is_none() && standby_sh.is_none() && cfg.pin_argon2_hash.is_none() {
-        return Err(
-            "refusing to start unauthenticated daemon: set a PIN ('kuku-remote-agent set-pin'), bind a Cloud account ('bind'), or configure a Private Relay ('private-relay')"
-                .to_owned(),
+    // Zero Server-Trust Invariant: headless Linux servers MUST ALWAYS have a local Argon2id
+    // Security Code configured so even full Cloud Signaling Server compromise cannot open a shell!
+    if cfg.pin_argon2_hash.is_none() || cfg.sealed_pin_verifier_b64.is_none() {
+        if cloud_sess.is_none() && standby_sh.is_none() {
+            return Err(
+                "refusing to start unauthenticated daemon: set a PIN ('kuku-remote-agent set-pin'), bind a Cloud account ('bind'), or configure a Private Relay ('private-relay')"
+                    .to_owned(),
+            );
+        }
+        let mut bootstrap_pin = generate_strong_random_pin();
+        let (phc, sealed) = hash_and_seal_pin(data_dir, &bootstrap_pin)?;
+        cfg.pin_argon2_hash = Some(phc);
+        cfg.sealed_pin_verifier_b64 = Some(sealed);
+        cfg.save_atomic(data_dir)?;
+        eprintln!(
+            "======================================================================\n\
+             [ZERO-TRUST SECURITY] Auto-generated initial Security PIN: {bootstrap_pin}\n\
+             Enter this PIN ONCE when first connecting from your phone/PC to enroll\n\
+             its Ed25519 controller key, or customize via 'kuku-remote-agent set-pin'.\n\
+             ======================================================================"
         );
+        zeroize_string(&mut bootstrap_pin);
     }
 
     let preferred_port = cfg.krp_port;

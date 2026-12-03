@@ -52,6 +52,9 @@ static PORTMAP_STATE: OnceLock<RwLock<PortMapSnapshot>> = OnceLock::new();
 
 /// Returns currently active router-mapped WAN endpoints (`["ip:tcp_port", "udp://ip:udp_port"]`).
 pub fn active_portmap_wan_addrs() -> Vec<String> {
+    if !crate::net_profile::active_network_profile().enable_upnp_portmap {
+        return Vec::new();
+    }
     PORTMAP_STATE
         .get()
         .and_then(|lk| lk.read().ok())
@@ -568,7 +571,12 @@ fn try_upnp_igd(local_v4: Ipv4Addr, krp_port: u16) -> Option<PortMapSnapshot> {
 
 /// Runs one bounded synchronous router port-mapping pass (`NAT-PMP` -> `PCP` -> `UPnP-IGD`).
 pub fn refresh_router_port_mapping_blocking(krp_port: u16) -> Option<PortMapSnapshot> {
-    if krp_port == 0 {
+    if krp_port == 0 || !crate::net_profile::active_network_profile().enable_upnp_portmap {
+        if let Some(lk) = PORTMAP_STATE.get()
+            && let Ok(mut g) = lk.write()
+        {
+            *g = PortMapSnapshot::default();
+        }
         return None;
     }
     let (Some(local_v4), gateways) = discover_candidate_gateways_and_local_v4() else {

@@ -468,6 +468,7 @@ pub struct KrpRemoteClient {
     pub host_name: String,
     pub host_platform: String,
     pub host_identity_pubkey_hex: Option<String>,
+    pub trusted_device_enrolled: bool,
     pub policy: RwLock<EntitlementPolicy>,
     pub targets: RwLock<Vec<RemoteTargetSummary>>,
     pub terminals: RwLock<Vec<RemoteTerminalSummary>>,
@@ -717,11 +718,11 @@ impl KrpRemoteClient {
         let e2ee_wait = if via_relay {
             Duration::from_secs(15)
         } else if is_lan_endpoint {
-            Duration::from_millis(450)
+            Duration::from_secs(4)
         } else {
-            Duration::from_millis(1200)
+            Duration::from_secs(8)
         };
-        let (mut e2ee_tx, mut e2ee_rx, e2ee_tid) = {
+        let (mut e2ee_tx, mut e2ee_rx, e2ee_tid, tid_val) = {
             let (hs, init_frame) = crate::e2ee::E2eeClientHandshake::start()?;
             write_ws_frame(&mut writer, 0x2, &init_frame, true)
                 .await
@@ -753,14 +754,23 @@ impl KrpRemoteClient {
             match wait_res {
                 Ok(Ok(host_accept)) => {
                     let (tx_c, rx_c, tid) = hs.finish(&host_accept)?;
-                    (Some(tx_c), Some(rx_c), Some(tid))
+                    (Some(tx_c), Some(rx_c), Some(tid), tid)
                 }
-                Ok(Err(err)) => return Err(err),
-                Err(_) if !via_relay => {
-                    // Legacy pre-0.1.8.0017 DirectP2p host ignored pre-auth binary 0x7E; socket remains open!
-                    (None, None, None)
+                Ok(Err(err)) => {
+                    if let Some(ref mut raw_secret) = security_pin {
+                        crate::e2ee::zeroize_string(raw_secret);
+                    }
+                    return Err(err);
                 }
-                Err(_) => return Err("E2EE handshake timed out".to_owned()),
+                Err(_) => {
+                    if let Some(ref mut raw_secret) = security_pin {
+                        crate::e2ee::zeroize_string(raw_secret);
+                    }
+                    return Err(
+                        "E2EE handshake timed out (plaintext KRP fallback is strictly forbidden)"
+                            .to_owned(),
+                    );
+                }
             }
         };
 
@@ -770,39 +780,36 @@ impl KrpRemoteClient {
             // Never transmit long-lived Cloud bearer tokens over LAN ws:// or across relay servers.
             None
         };
-        let (wire_security_pin, pin_channel_binding_hex) = if let Some(ref tid) = e2ee_tid {
-            let bound = security_pin
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| crate::e2ee::compute_pin_channel_binding(tid, s));
-            if let Some(ref mut raw_secret) = security_pin {
-                crate::e2ee::zeroize_string(raw_secret);
-            }
-            (None, bound)
-        } else {
-            (security_pin, None)
-        };
+        let pin_channel_binding_hex = security_pin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::e2ee::compute_pin_channel_binding(&tid_val, s));
+        if let Some(ref mut raw_secret) = security_pin {
+            crate::e2ee::zeroize_string(raw_secret);
+        }
         let cached_reconn = lookup_cached_reconnect_ticket(&format!("ep:{endpoint}"));
-        let wire_reconnect_ticket = match (&e2ee_tid, cached_reconn) {
-            (Some(tid), Some(raw_t)) => {
-                // Over E2EE relay sessions, send `<ticket_id>.<channel_bound_hmac>` so a rogue relay
-                // cannot replay or steal the reconnect ticket across a different X25519 session.
-                let bound = crate::e2ee::compute_pin_channel_binding(tid, &raw_t);
-                Some(format!("{raw_t}:{bound}"))
-            }
-            (None, Some(raw_t)) => Some(raw_t),
-            _ => None,
-        };
+        let wire_reconnect_ticket = cached_reconn.map(|raw_t| {
+            let bound = crate::e2ee::compute_pin_channel_binding(&tid_val, &raw_t);
+            format!("{raw_t}:{bound}")
+        });
+        let client_id = uuid::Uuid::new_v4().to_string();
+        let ctrl_kp = crate::e2ee::active_controller_identity();
+        let controller_pubkey_hex = Some(ctrl_kp.pubkey_hex());
+        let controller_transcript_sig_hex = Some(ctrl_kp.sign_transcript(&tid_val, &client_id));
         let hello = KrpRpcRequest::Hello {
-            client_id: uuid::Uuid::new_v4().to_string(),
+            client_id,
             client_name: client_name.to_owned(),
             client_platform: client_platform.to_owned(),
-            security_pin: wire_security_pin,
+            // Plaintext `security_pin` is NEVER transmitted over any KRP link; only `pin_channel_binding_hex` is sent.
+            security_pin: None,
             account_token: wire_account_token,
             account_user_id,
             pin_channel_binding_hex,
             reconnect_ticket: wire_reconnect_ticket,
+            controller_pubkey_hex,
+            controller_transcript_sig_hex,
+            trust_this_device: Some(true),
         };
         let hello_json = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
         if let Some(ref mut cipher) = e2ee_tx {
@@ -874,6 +881,7 @@ impl KrpRemoteClient {
             welcome_net_profile,
             welcome_host_pubkey,
             welcome_host_sig,
+            welcome_trusted_enrolled,
         ) = match welcome_msg {
             KrpRpcMessage::Welcome {
                 host_id,
@@ -887,6 +895,7 @@ impl KrpRemoteClient {
                 network_profile,
                 host_identity_pubkey_hex,
                 host_transcript_sig_hex,
+                trusted_device_enrolled,
                 ..
             } => (
                 host_id,
@@ -900,21 +909,26 @@ impl KrpRemoteClient {
                 network_profile,
                 host_identity_pubkey_hex,
                 host_transcript_sig_hex,
+                trusted_device_enrolled,
             ),
             KrpRpcMessage::Error { message, .. } => return Err(message),
             other => return Err(format!("unexpected handshake message: {other:?}")),
         };
-        if let (Some(tid), Some(pk_hex), Some(sig_hex)) = (
-            e2ee_tid.as_ref(),
-            welcome_host_pubkey.as_deref(),
-            welcome_host_sig.as_deref(),
-        )
-            && !crate::e2ee::verify_host_transcript_signature(pk_hex, tid, sig_hex) {
-                return Err(
-                    "AUTH_HOST_KEY_MISMATCH: Ed25519 host transcript signature verification failed"
-                        .to_owned(),
-                );
-            }
+        let (Some(pk_hex), Some(sig_hex)) =
+            (welcome_host_pubkey.as_deref(), welcome_host_sig.as_deref())
+        else {
+            return Err(
+                "AUTH_HOST_KEY_MISMATCH: host did not provide a signed Ed25519 transcript attestation"
+                    .to_owned(),
+            );
+        };
+        if !crate::e2ee::verify_host_transcript_signature(pk_hex, &tid_val, sig_hex) {
+            return Err(
+                "AUTH_HOST_KEY_MISMATCH: Ed25519 host transcript signature verification failed"
+                    .to_owned(),
+            );
+        }
+        crate::e2ee::verify_or_pin_global_host_key(&host_id, pk_hex, None)?;
         if let Some(prof) = welcome_net_profile {
             let _ = crate::net_profile::apply_network_profile(prof, false);
         }
@@ -1092,6 +1106,7 @@ impl KrpRemoteClient {
             host_name,
             host_platform,
             host_identity_pubkey_hex: welcome_host_pubkey,
+            trusted_device_enrolled: welcome_trusted_enrolled,
             policy: RwLock::new(policy),
             targets: RwLock::new(targets),
             terminals: RwLock::new(Vec::new()),

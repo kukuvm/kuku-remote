@@ -458,8 +458,8 @@
     "permGateHint": "Complete required permissions below before enabling host mode: {missing}",
     "stoppedToast": "All active remote sessions severed.",
     "resumedToast": "Local host protection enabled.",
-    "pinSectionLabel": "Security Code (4-16 chars, optional)",
-    "pinSetPlaceholderActive": "Security Code active (enter new code to replace)",
+    "pinSectionLabel": "Security Code (8-32 chars, >=2 character types)",
+    "pinSetPlaceholderActive": "Security Code active (enter new 8-32 char code to replace)",
     "pinSetBtn": "Save Code",
     "pinClearBtn": "Clear",
     "pinUpdatedToast": "Host security code updated.",
@@ -796,8 +796,8 @@
     "secDynamicTokenTtl": "Rotates in {time}",
     "secManualApprovalTitle": "Manual Control Approval",
     "secManualApprovalDesc": "Prompt on this host to manually accept or reject incoming sessions",
-    "secSameAccountVerifyTitle": "Require Verification for Same Account",
-    "secSameAccountVerifyDesc": "Optional for same-account Cloud mesh; mandatory on self-hosted nodes",
+    "secSameAccountVerifyTitle": "Require PIN on Every Session (Disable Device Pairing)",
+    "secSameAccountVerifyDesc": "Zero-trust pairs verified Ed25519 controller keys by default; enable to prompt every time",
     "selfHostedEnforcedBanner": "Security First: Self-hosted node active — verification (Security Code, 5-min Token, or Manual Approval) is strictly enforced.",
     "selfHostedMandatoryTag": "Self-Hosted Node · Mandatory Security Check",
     "incomingApprovalTitle": "Incoming Remote Control Request",
@@ -1198,5 +1198,19 @@
     "presetDragon": "Azure Loong",
     "presetOrigami": "Prism Crane",
     "decodeErr": "Unable to decode selected image; please choose a JPG, PNG, or WebP file"
+  },
+  "zeroTrust": {
+    "badge": "Zero-Trust End-to-End Guard",
+    "trustedTitle": "Paired Trusted Controllers ({count})",
+    "trustedDesc": "Only Ed25519 device keys verified locally via PIN, token, or approval may reconnect without re-entering credentials",
+    "trustedEmpty": "No paired controllers yet. Connect once with your Security Code or Dynamic Token to enroll.",
+    "revokeBtn": "Revoke",
+    "clearAllBtn": "Revoke All",
+    "fingerprintLabel": "Key Fingerprint: {fp}",
+    "auditTitle": "Local Security Audit Log",
+    "auditShowBtn": "View Logs",
+    "auditHideBtn": "Hide Logs",
+    "auditRefreshBtn": "Refresh",
+    "auditEmpty": "No security audit events recorded yet."
   }
 }

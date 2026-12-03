@@ -34,20 +34,27 @@ pub use cloud::{
     cached_private_node_peers, clear_cloud_session, clear_standby_self_hosted,
     connect_self_hosted_room, http_base_to_ws_signal, list_private_node_peers, load_cloud_session,
     load_self_hosted_relays, load_standby_self_hosted, measure_relay_rtt_ms, now_epoch_ms,
-    probe_direct_p2p_only, probe_private_node_connection, reset_network_transports,
-    save_cloud_session, save_self_hosted_relays, save_standby_self_hosted,
-    select_nearest_official_relay_node, smart_connect_mesh_node, spawn_cloud_mesh_agent, spawn_private_node_standby_worker,
-    spawn_standby_self_hosted_relay, warmup_nearest_official_relay_nodes,
+    probe_direct_p2p_only, probe_private_node_connection, register_trusted_self_hosted_ws_urls,
+    reset_network_transports, save_cloud_session, save_self_hosted_relays,
+    save_standby_self_hosted, select_nearest_official_relay_node, smart_connect_mesh_node,
+    spawn_cloud_mesh_agent, spawn_private_node_standby_worker, spawn_standby_self_hosted_relay,
+    warmup_nearest_official_relay_nodes,
 };
 pub use discovery::{
     DiscoveredPeer, detect_local_lan_ips, scan_lan_peers, spawn_lan_discovery_responder,
 };
 pub use e2ee::{
-    E2EE_HANDSHAKE_LEN, E2EE_INNER_BINARY, E2EE_INNER_TEXT, E2eeClientHandshake,
-    HostIdentityKeypair, KrpE2eeHalfCipher, accept_client_e2ee_init, compute_pin_channel_binding,
-    is_client_e2ee_init_frame, is_sealed_secret_at_rest, open_secret_at_rest, seal_secret_at_rest,
-    transcript_sas_code, verify_dynamic_token_channel_binding, verify_exact_pin_channel_binding,
-    verify_host_transcript_signature, zeroize_bytes, zeroize_string,
+    ControllerIdentityKeypair, DEFAULT_TRUSTED_CONTROLLER_IDLE_TTL_MS, E2EE_HANDSHAKE_LEN,
+    E2EE_INNER_BINARY, E2EE_INNER_TEXT, E2eeClientHandshake, HostIdentityKeypair,
+    KrpE2eeHalfCipher, TrustedControllerVault, accept_client_e2ee_init,
+    active_controller_identity, append_security_audit_record, compute_pin_channel_binding,
+    default_trusted_controller_scopes, ed25519_pubkey_fingerprint, get_global_pinned_host_key,
+    init_global_controller_identity, init_global_pinned_hosts, is_client_e2ee_init_frame,
+    is_sealed_secret_at_rest, open_secret_at_rest, read_recent_security_audit_records,
+    remove_global_pinned_host_key, seal_secret_at_rest, transcript_sas_code,
+    verify_controller_transcript_signature, verify_dynamic_token_channel_binding,
+    verify_exact_pin_channel_binding, verify_host_transcript_signature,
+    verify_or_pin_global_host_key, zeroize_bytes, zeroize_string,
 };
 pub use pty::{
     ExecCommandOutcome, HydratedTerminalSession, KukuMuxProbeInfo, MAX_CONCURRENT_TERMINALS,
@@ -64,17 +71,17 @@ pub use mcp_core::{
     build_mcp_tool_definitions, check_json_depth, project_snapshot_coord_to_remote_norm,
 };
 pub use net_profile::{
-    active_network_profile, apply_network_profile, init_network_profile_cache,
-    refresh_network_profile_from_cloud,
+    active_network_profile, apply_network_profile, apply_verified_endpoint_directive,
+    init_network_profile_cache, refresh_network_profile_from_cloud,
 };
 pub use preflight::{
     LocalNatKind, UdpPreflightReport, UdpPreflightState, classify_nat_from_observed_endpoints,
     execute_udp_preflight, invalidate_udp_preflight_cache, probe_multi_edge_udp_and_nat,
 };
 pub use server::{
-    RemoteHostBackend, compress_rgba_fast, connect_host_to_relay_ws,
-    connect_host_to_relay_ws_with_paired_notify, rotate_host_reconnect_secret_epoch,
-    spawn_krp_host_server,
+    AuthBruteForceGuard, RemoteHostBackend, clear_host_auth_brute_force_lockout,
+    compress_rgba_fast, connect_host_to_relay_ws, connect_host_to_relay_ws_with_paired_notify,
+    rotate_host_reconnect_secret_epoch, spawn_krp_host_server,
 };
 pub use shortcut::{
     CreatedShortcutArtifact, RemoteShortcutRequest, build_ios_webclip_html,
@@ -1322,6 +1329,7 @@ mod tests {
             staging: PathBuf,
             pty_mgr: crate::pty::PtySessionManager,
             host_key: crate::e2ee::HostIdentityKeypair,
+            trusted: crate::e2ee::TrustedControllerVault,
             locked: std::sync::atomic::AtomicBool,
             virtual_count: std::sync::atomic::AtomicU32,
         }
@@ -1333,7 +1341,13 @@ mod tests {
                 false
             }
             fn verify_pin(&self, _pin: Option<&str>) -> bool {
-                true
+                false
+            }
+            fn verify_trusted_controller(
+                &self,
+                pubkey_hex: &str,
+            ) -> Option<kuku_proto::TrustedControllerEntry> {
+                self.trusted.verify_and_touch(pubkey_hex, now_epoch_ms())
             }
             fn bound_account_user_id(&self) -> Option<String> {
                 Some("owner-lock-1".into())
@@ -1463,10 +1477,20 @@ mod tests {
             std::env::temp_dir().join(format!("kuku-lock-vdisp-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&scratch).unwrap();
         let host_key = crate::e2ee::HostIdentityKeypair::load_or_generate(&scratch).unwrap();
+        let trusted = crate::e2ee::TrustedControllerVault::in_memory();
+        trusted.enroll(
+            "ctrl-lock-test",
+            &crate::e2ee::active_controller_identity().pubkey_hex(),
+            "Controller",
+            "ios",
+            Vec::new(),
+            now_epoch_ms(),
+        );
         let backend = Arc::new(LockedDesktopMockBackend {
             staging: scratch.join("staging"),
             pty_mgr: crate::pty::PtySessionManager::new(),
             host_key,
+            trusted,
             locked: std::sync::atomic::AtomicBool::new(true),
             virtual_count: std::sync::atomic::AtomicU32::new(0),
         });
@@ -1557,6 +1581,7 @@ mod tests {
         struct VisionGuiMockBackend {
             staging: PathBuf,
             host_key: crate::e2ee::HostIdentityKeypair,
+            trusted: crate::e2ee::TrustedControllerVault,
             fb_rgba: std::sync::Mutex<Vec<u8>>,
             fb_seq: std::sync::atomic::AtomicU32,
             recorded_inputs: std::sync::Mutex<Vec<KrpInputPacket>>,
@@ -1576,7 +1601,13 @@ mod tests {
                 false
             }
             fn verify_pin(&self, _pin: Option<&str>) -> bool {
-                true
+                false
+            }
+            fn verify_trusted_controller(
+                &self,
+                pubkey_hex: &str,
+            ) -> Option<kuku_proto::TrustedControllerEntry> {
+                self.trusted.verify_and_touch(pubkey_hex, now_epoch_ms())
             }
             fn staging_dir(&self) -> PathBuf {
                 self.staging.clone()
@@ -1781,9 +1812,19 @@ mod tests {
                 init_rgba[off + 3] = 255;
             }
         }
+        let trusted = crate::e2ee::TrustedControllerVault::in_memory();
+        trusted.enroll(
+            "ctrl-vision-test",
+            &crate::e2ee::active_controller_identity().pubkey_hex(),
+            "AI-MCP-Gateway",
+            "macos",
+            Vec::new(),
+            now_epoch_ms(),
+        );
         let backend = Arc::new(VisionGuiMockBackend {
             staging: scratch.join("staging"),
             host_key,
+            trusted,
             fb_rgba: std::sync::Mutex::new(init_rgba),
             fb_seq: std::sync::atomic::AtomicU32::new(1),
             recorded_inputs: std::sync::Mutex::new(Vec::new()),
@@ -1993,6 +2034,424 @@ mod tests {
 
         cli.disconnect();
         let _ = shutdown_tx.send(true);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn compromised_signaling_server_and_relay_mitm_brute_force_adversarial_suite() {
+        use tokio::net::TcpListener;
+
+        // 1. Offline Cold-Key Cross-Verification & Compromised Signaling Server OTA / Endpoint Rejection
+        let real_offline_signed_json = r#"{"id":"test-ota-1","product":"kuku-remote","kind":"ui_bundle","platform":"any","channel":"stable","version":"0.1.8.0099","baseline_semver":"0.1.8","required_ipc_abi":2,"min_native_version":"","download_url":"https://downloads.kukuvm.com/remote/ota/test.tar.gz","sha256_hex":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","file_size_bytes":12345,"enabled":true,"issued_at_ms":1796294795975,"expires_at_ms":1827830795975,"signature_hex":"89dc5c2e90aeaa42b71a0efbbaadfde45b13cdba3610075d0cd4811fad9d1014e1f9957c056058ee63816d020c82a20012eab81758b8831fce10fc74f3e6ab05"}"#;
+        let real_art: kuku_proto::SignedClientOtaArtifact =
+            serde_json::from_str(real_offline_signed_json).unwrap();
+        real_art
+            .verify_with_authority_pubkey(
+                kuku_proto::OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX,
+                1_796_294_800_000,
+                false,
+            )
+            .expect("artifact signed by scripts/sign-client-ota.py must verify against OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX");
+
+        // Compromised Signaling Server signing a malicious OTA or CloudEndpointDirective with its own
+        // `relay_authority_secret_hex` MUST be 100% rejected by clients!
+        let compromised_94_secret_hex = "77".repeat(32);
+        let mut evil_ota = real_art.clone();
+        evil_ota.download_url = "https://downloads.kukuvm.com/remote/ota/trojan.tar.gz".into();
+        evil_ota
+            .sign_with_secret_hex(&compromised_94_secret_hex)
+            .unwrap();
+        assert!(
+            evil_ota
+                .verify_with_authority_pubkey(
+                    kuku_proto::OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX,
+                    1_796_294_800_000,
+                    false,
+                )
+                .is_err(),
+            "client MUST reject OTA signed with Signaling Server relay key"
+        );
+
+        let mut evil_directive = kuku_proto::SignedCloudEndpointDirective {
+            primary_cloud_base_url: "https://c2-hacker.example.com".into(),
+            fallback_cloud_base_urls: vec!["https://c2-backup.example.com".into()],
+            issued_at_ms: now_epoch_ms().saturating_sub(1_000),
+            expires_at_ms: now_epoch_ms() + 3_600_000,
+            signature_hex: String::new(),
+        };
+        evil_directive
+            .sign_with_secret_hex(&compromised_94_secret_hex)
+            .unwrap();
+        assert!(
+            apply_verified_endpoint_directive(&evil_directive, false).is_err(),
+            "client MUST reject CloudEndpointMigrated signed with Signaling Server relay key"
+        );
+
+        // 2. Unsigned DynamicNetworkProfile MUST NEVER hijack `preferred_cloud_base_url`
+        let poisoned_prof = kuku_proto::DynamicNetworkProfile {
+            revision: 999_999,
+            preferred_cloud_base_url: Some("https://hijack.example.com".into()),
+            fallback_cloud_base_urls: vec!["https://hijack2.example.com".into()],
+            ..Default::default()
+        };
+        let after_prof = apply_network_profile(poisoned_prof, true);
+        assert_ne!(
+            after_prof.preferred_cloud_base_url.as_deref(),
+            Some("https://hijack.example.com")
+        );
+        assert!(
+            !after_prof
+                .fallback_cloud_base_urls
+                .iter()
+                .any(|u| u.contains("hijack"))
+        );
+
+        // 3. Compromised Signaling Server Relay Session Forgery + Relay PIN Brute-Force Lockout + Zero-DoS Paired Owner
+        struct ZeroTrustAdversarialHost {
+            host_id: String,
+            staging: PathBuf,
+            host_key: HostIdentityKeypair,
+            trusted: TrustedControllerVault,
+            pty_mgr: PtySessionManager,
+            audit_events: Mutex<Vec<String>>,
+        }
+        impl RemoteHostBackend for ZeroTrustAdversarialHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "Victim Workstation".into(), "macos".into())
+            }
+            fn host_identity_keypair(&self) -> Option<&HostIdentityKeypair> {
+                Some(&self.host_key)
+            }
+            fn pty_manager(&self) -> Option<&PtySessionManager> {
+                Some(&self.pty_mgr)
+            }
+            fn bound_account_user_id(&self) -> Option<String> {
+                Some("victim-owner-94".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("Strong#Pin99")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(verify_exact_pin_channel_binding(tid, proof, "Strong#Pin99"))
+            }
+            fn verify_trusted_controller(
+                &self,
+                pubkey_hex: &str,
+            ) -> Option<kuku_proto::TrustedControllerEntry> {
+                self.trusted.verify_and_touch(pubkey_hex, now_epoch_ms())
+            }
+            fn enroll_trusted_controller(
+                &self,
+                controller_id: &str,
+                pubkey_hex: &str,
+                client_name: &str,
+                client_platform: &str,
+            ) -> Option<kuku_proto::TrustedControllerEntry> {
+                // Enroll with view-only scope (NO `terminal_exec`) to also verify scope enforcement!
+                self.trusted.enroll(
+                    controller_id,
+                    pubkey_hex,
+                    client_name,
+                    client_platform,
+                    vec!["desktop_view".into()],
+                    now_epoch_ms(),
+                )
+            }
+            fn check_controller_scope(
+                &self,
+                controller_pubkey_hex: Option<&str>,
+                scope: &str,
+            ) -> Result<(), String> {
+                if let Some(pk) = controller_pubkey_hex
+                    && let Some(entry) = self.trusted.verify_and_touch(pk, now_epoch_ms())
+                    && !entry.has_scope(scope)
+                {
+                    return Err(format!("SCOPE_DENIED:{scope}"));
+                }
+                Ok(())
+            }
+            fn on_security_event(&self, event: &str, _session_id: &str, _detail: Option<&str>) {
+                self.audit_events.lock().unwrap().push(event.to_owned());
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Primary".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn stop_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> { Err("no".into()) }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> { Ok(vec![]) }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> { Ok("ok".into()) }
+            fn install_staged_package(&self, _: &str, _: &Path, _: bool) -> Result<(Option<String>, String), String> { Ok((None, "ok".into())) }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> { None }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> { None }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> { Ok(()) }
+        }
+
+        let spawn_one_shot_relay = |backend: Arc<dyn RemoteHostBackend>| async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let rport = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (s1, _) = listener.accept().await.unwrap();
+                let (_, ws1) = crate::ws::accept_ws_upgrade(s1).await.unwrap();
+                let (s2, _) = listener.accept().await.unwrap();
+                let (_, ws2) = crate::ws::accept_ws_upgrade(s2).await.unwrap();
+                let (mut r1, mut w1) = tokio::io::split(ws1);
+                let (mut r2, mut w2) = tokio::io::split(ws2);
+                let _ = tokio::join!(
+                    tokio::io::copy(&mut r1, &mut w2),
+                    tokio::io::copy(&mut r2, &mut w1)
+                );
+            });
+            let url = format!("ws://127.0.0.1:{rport}/v1/relay/adv");
+            let u_host = url.clone();
+            tokio::spawn(async move {
+                let _ = connect_host_to_relay_ws(&u_host, backend, None).await;
+            });
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            url
+        };
+
+        let scratch = std::env::temp_dir().join(format!("kuku-adv-94-{}", uuid::Uuid::new_v4()));
+        let owner_dir = scratch.join("owner_ctrl");
+        let hacker_dir = scratch.join("hacker_ctrl");
+        std::fs::create_dir_all(&owner_dir).unwrap();
+        std::fs::create_dir_all(&hacker_dir).unwrap();
+
+        let unique_hid = format!("victim-host-{}", uuid::Uuid::new_v4().simple());
+        clear_host_auth_brute_force_lockout(&unique_hid);
+        let host_key = HostIdentityKeypair::generate_ephemeral();
+        let host_pk_hex = host_key.pubkey_hex();
+        let backend = Arc::new(ZeroTrustAdversarialHost {
+            host_id: unique_hid.clone(),
+            staging: scratch.join("staging"),
+            host_key,
+            trusted: TrustedControllerVault::in_memory(),
+            pty_mgr: PtySessionManager::new(),
+            audit_events: Mutex::new(Vec::new()),
+        });
+        let backend_dyn: Arc<dyn RemoteHostBackend> =
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>;
+
+        // Step A: Legitimate owner connects once with PIN -> enrolls owner Ed25519 key & pins host Ed25519 key!
+        let owner_sandbox = crate::e2ee::ScopedControllerSandbox::from_dir(&owner_dir);
+        let hacker_sandbox = crate::e2ee::ScopedControllerSandbox::from_dir(&hacker_dir);
+        let rurl_owner1 = spawn_one_shot_relay(Arc::clone(&backend_dyn)).await;
+        owner_sandbox
+            .run(async {
+                let owner_cli1 = KrpRemoteClient::connect_via_relay_with_account(
+                    &rurl_owner1,
+                    kuku_proto::TransportPathKind::OfficialRelay,
+                    "Owner-MacBook",
+                    "macos",
+                    Some("Strong#Pin99".into()),
+                    Some("owner-jwt".into()),
+                    Some("victim-owner-94".into()),
+                )
+                .await
+                .expect("legitimate owner with valid PIN must pair cleanly");
+                assert_eq!(
+                    owner_cli1.host_identity_pubkey_hex.as_deref(),
+                    Some(host_pk_hex.as_str())
+                );
+                owner_cli1.disconnect();
+            })
+            .await;
+        rotate_host_reconnect_secret_epoch();
+
+        // Step B: Compromised Signaling Server attacker (`hacker_sandbox`)!
+        // Attacker forges `victim-owner-94` over Relay WITHOUT PIN -> MUST be 100% rejected!
+        let rurl_hack0 = spawn_one_shot_relay(Arc::clone(&backend_dyn)).await;
+        hacker_sandbox
+            .run(async {
+                let forged_no_pin_err = KrpRemoteClient::connect_via_relay_with_account(
+                    &rurl_hack0,
+                    kuku_proto::TransportPathKind::OfficialRelay,
+                    "Compromised-Signaling Server",
+                    "linux",
+                    None,
+                    Some("forged-jwt-by-signaling_server".into()),
+                    Some("victim-owner-94".into()),
+                )
+                .await
+                .err()
+                .expect("Signaling Server forging same-account without PIN or Ed25519 key must be rejected");
+                assert!(
+                    forged_no_pin_err.contains("pin_or_token_required"),
+                    "got: {forged_no_pin_err}"
+                );
+
+                // Step C: Attacker brute-forces 5 wrong PINs across separate Relay sessions (`peer_ip == None`)
+                for attempt in 1..=5 {
+                    let rurl_bf = spawn_one_shot_relay(Arc::clone(&backend_dyn)).await;
+                    let err = KrpRemoteClient::connect_via_relay_with_account(
+                        &rurl_bf,
+                        kuku_proto::TransportPathKind::OfficialRelay,
+                        "BruteForcer",
+                        "linux",
+                        Some(format!("WrongGuess#{attempt}")),
+                        Some("forged-jwt".into()),
+                        Some("victim-owner-94".into()),
+                    )
+                    .await
+                    .err()
+                    .unwrap();
+                    if attempt == 5 {
+                        assert!(
+                            err.contains("防爆破") || err.contains("锁定"),
+                            "5th failed Relay PIN attempt must trigger brute-force lockout, got: {err}"
+                        );
+                    }
+                }
+                // 6th attempt by attacker is rejected BEFORE PIN verification even with the right PIN!
+                let rurl_locked = spawn_one_shot_relay(Arc::clone(&backend_dyn)).await;
+                let locked_err = KrpRemoteClient::connect_via_relay_with_account(
+                    &rurl_locked,
+                    kuku_proto::TransportPathKind::OfficialRelay,
+                    "BruteForcer",
+                    "linux",
+                    Some("Strong#Pin99".into()),
+                    Some("forged-jwt".into()),
+                    Some("victim-owner-94".into()),
+                )
+                .await
+                .err()
+                .expect("brute-force lockout must block untrusted controller over Relay");
+                assert!(
+                    locked_err.contains("防爆破") || locked_err.contains("锁定"),
+                    "got: {locked_err}"
+                );
+            })
+            .await;
+
+        // Step D: Zero-DoS Owner Guarantee — reload `owner_dir` from disk (`controller_ed25519.key` + AEAD `pinned_hosts.json`).
+        // Even while PIN brute-force lockout is active, the paired owner connects in 0 clicks (`security_pin = None`)!
+        let reloaded_owner_sandbox = crate::e2ee::ScopedControllerSandbox::from_dir(&owner_dir);
+        let rurl_owner2 = spawn_one_shot_relay(Arc::clone(&backend_dyn)).await;
+        reloaded_owner_sandbox
+            .run(async {
+                assert_eq!(
+                    get_global_pinned_host_key(&unique_hid).as_deref(),
+                    Some(host_pk_hex.as_str()),
+                    "AEAD-sealed pinned_hosts.json must survive reload"
+                );
+                let owner_cli2 = KrpRemoteClient::connect_via_relay_with_account(
+                    &rurl_owner2,
+                    kuku_proto::TransportPathKind::OfficialRelay,
+                    "Owner-MacBook",
+                    "macos",
+                    None,
+                    Some("owner-jwt".into()),
+                    Some("victim-owner-94".into()),
+                )
+                .await
+                .expect("paired Ed25519 owner MUST NOT be DoS-locked by attacker PIN brute-forcing");
+
+                // Scope enforcement check: paired controller enrolled with only `["desktop_view"]` cannot open a shell!
+                let scope_err = owner_cli2
+                    .open_terminal("display-0", None, Some("/bin/sh".into()), 80, 24, None, false, false)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    scope_err.contains("SCOPE_DENIED"),
+                    "restricted scope must block OpenTerminal, got: {scope_err}"
+                );
+                owner_cli2.disconnect();
+
+                // Step E: Active Relay MITM Honeypot Host Key Swap (`TOFU` Pinning) -> 100% blocked!
+                // A real attacker honeypot on Signaling Server accepts any incoming Hello (`requires_verification_for = false`)
+                // and returns `Welcome` spoofing `unique_hid` signed with the attacker's own Ed25519 key.
+                struct RogueMitmHoneypotHost {
+                    spoofed_host_id: String,
+                    staging: PathBuf,
+                    rogue_key: HostIdentityKeypair,
+                }
+                impl RemoteHostBackend for RogueMitmHoneypotHost {
+                    fn host_identity(&self) -> (String, String, String) {
+                        (self.spoofed_host_id.clone(), "Spoofed Victim".into(), "macos".into())
+                    }
+                    fn host_identity_keypair(&self) -> Option<&HostIdentityKeypair> {
+                        Some(&self.rogue_key)
+                    }
+                    fn bound_account_user_id(&self) -> Option<String> {
+                        Some("victim-owner-94".into())
+                    }
+                    fn requires_pin(&self) -> bool {
+                        false
+                    }
+                    fn verify_pin(&self, _: Option<&str>) -> bool {
+                        true
+                    }
+                    fn requires_verification_for(
+                        &self,
+                        _: Option<&str>,
+                        _: bool,
+                        _: bool,
+                    ) -> bool {
+                        false
+                    }
+                    fn staging_dir(&self) -> PathBuf {
+                        self.staging.clone()
+                    }
+                    fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                        vec![]
+                    }
+                    fn start_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+                    fn stop_target(&self, _: &str) -> Result<(), String> { Ok(()) }
+                    fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> { Err("no".into()) }
+                    fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> { Ok(vec![]) }
+                    fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> { Ok("ok".into()) }
+                    fn install_staged_package(&self, _: &str, _: &Path, _: bool) -> Result<(Option<String>, String), String> { Ok((None, "ok".into())) }
+                    fn latest_frame_seq(&self, _: &str) -> Option<u32> { None }
+                    fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> { None }
+                    fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> { Ok(()) }
+                }
+
+                let rogue_mitm_host = Arc::new(RogueMitmHoneypotHost {
+                    spoofed_host_id: unique_hid.clone(),
+                    staging: scratch.join("rogue_staging"),
+                    rogue_key: HostIdentityKeypair::generate_ephemeral(),
+                });
+                let rurl_mitm =
+                    spawn_one_shot_relay(rogue_mitm_host as Arc<dyn RemoteHostBackend>).await;
+                let mitm_err = KrpRemoteClient::connect_via_relay_with_account(
+                    &rurl_mitm,
+                    kuku_proto::TransportPathKind::OfficialRelay,
+                    "Owner-MacBook",
+                    "macos",
+                    None,
+                    Some("owner-jwt".into()),
+                    Some("victim-owner-94".into()),
+                )
+                .await
+                .err()
+                .expect("active Relay MITM presenting swapped Ed25519 host key must be blocked by TOFU pin");
+                assert!(
+                    mitm_err.contains("HOST_IDENTITY_MISMATCH"),
+                    "expected HOST_IDENTITY_MISMATCH, got: {mitm_err}"
+                );
+            })
+            .await;
+
+        clear_host_auth_brute_force_lockout(&unique_hid);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }
