@@ -72,6 +72,11 @@ interface DeviceDashboardProps {
   ) => void;
   onConnectCloudNode: (node: MeshNodeSummary, targetId?: string, viewOnly?: boolean) => void;
   onConnectAddr: (label: string, addr: string, requiresPin: boolean, savedPin?: string | null) => void;
+  onPromptPasswordConnect?: (params: {
+    label: string;
+    meshNode?: MeshNodeSummary;
+    addr?: string;
+  }) => void;
   onControlTarget: (
     hostId: string,
     targetId: string,
@@ -178,6 +183,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onSelectConnectedTarget,
     onConnectCloudNode,
     onConnectAddr,
+    onPromptPasswordConnect,
     onControlTarget,
     onRefreshHostTargets,
     onDisconnectHost,
@@ -574,7 +580,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
             onClick={onOpenAddModal}
             style={{ height: 36, padding: "0 11px", flexShrink: 0 }}
           >
-            + {t("mobile.addDeviceShortBtn")}
+            {t("hosts.passwordConnectQuickBtn")}
           </button>
           <button
             type="button"
@@ -1705,6 +1711,27 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     }}
                   >
                     {isDesktop ? t("proHome.enterDesktopBtn") : t("proHome.enterPhoneBtn")}
+                  </button>
+                )}
+
+                {canControl && d.kind !== "connected" && onPromptPasswordConnect && (
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{ width: "100%", height: 38 }}
+                    onClick={() => {
+                      setMobileDetail(null);
+                      setSheetDeleteConfirm(false);
+                      if (d.kind === "cloud") {
+                        onPromptPasswordConnect({ label: displayTitle, meshNode: d.node });
+                      } else if (d.kind === "discovered") {
+                        onPromptPasswordConnect({ label: displayTitle, addr: d.peer.addr });
+                      } else if (d.kind === "bookmark") {
+                        onPromptPasswordConnect({ label: displayTitle, addr: d.bookmark.addr });
+                      }
+                    }}
+                  >
+                    {t("hosts.connectWithPasswordAction")}
                   </button>
                 )}
 

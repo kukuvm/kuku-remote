@@ -121,8 +121,6 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
 
   if (!open) return null;
 
-  const hasReadyPrivateNode = Boolean(privateCloud?.enabled || privateNodeInput.trim());
-
   return (
     <div className="kr-modal-backdrop" onClick={onClose}>
       <div
@@ -174,7 +172,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
           </button>
         </div>
 
-        {/* ================= TAB 1: CONNECT BY 9-DIGIT PEER ID (PRIVATE CLOUD) ================= */}
+        {/* ================= TAB 1: PASSWORD / 9-DIGIT PEER ID CONNECT (OFFICIAL + LAN + PRIVATE) ================= */}
         {tab === "peer_id" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {privateCloud?.peer_code && (
@@ -216,7 +214,46 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
               </div>
             )}
 
-            {/* Self-Hosted Private Cloud Node Status or Inline Setup */}
+            {/* Target 9-Digit Peer ID + Security Code / Custom Password */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
+                {t("hosts.connectByPeerIdTitle")}
+              </div>
+              <input
+                className="kr-input"
+                value={peerIdInput}
+                onChange={(e) => setPeerIdInput(e.target.value)}
+                placeholder={t("hosts.peerIdPlaceholder")}
+                style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", fontSize: 13.5 }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && peerIdInput.trim() && !connecting) {
+                    onConnectPeerId();
+                  }
+                }}
+              />
+              <input
+                className="kr-input"
+                type="password"
+                value={pinInput}
+                onChange={(e) => setPinInput(e.target.value)}
+                placeholder={t("hosts.privatePinPlaceholder")}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && peerIdInput.trim() && !connecting) {
+                    onConnectPeerId();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="kr-btn primary"
+                disabled={connecting || privateBusy || !peerIdInput.trim()}
+                onClick={onConnectPeerId}
+              >
+                {connecting ? t("hosts.connectingBtn") : t("hosts.connectByPeerIdAction")}
+              </button>
+            </div>
+
+            {/* Optional Self-Hosted Private Cloud Node Status or Collapsible Setup */}
             {privateCloud?.enabled && !editingPrivateNode ? (
               <div
                 style={{
@@ -262,88 +299,59 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 </button>
               </div>
             ) : (
-              <div
-                style={{
-                  padding: "10px 11px",
-                  borderRadius: 9,
-                  background: "var(--bg-elevated)",
-                  border: "1px solid var(--border-subtle)",
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: 8,
-                }}
+              <details
+                open={editingPrivateNode || Boolean(privateNodeInput.trim())}
+                style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}
               >
-                <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                  {t("hosts.privateNodeSetupHint")}
-                </div>
-                <input
-                  className="kr-input"
-                  value={privateNodeInput}
-                  onChange={(e) => setPrivateNodeInput(e.target.value)}
-                  placeholder={t("hosts.privateNodePlaceholder")}
-                />
-                <div style={{ display: "flex", gap: 6 }}>
+                <summary className="kr-details-toggle">
+                  <span style={{ fontSize: 11.5 }}>{t("hosts.optionalPrivateNodeSummary")}</span>
+                  <span>▾</span>
+                </summary>
+                <div
+                  style={{
+                    marginTop: 8,
+                    padding: "10px 11px",
+                    borderRadius: 9,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                    {t("hosts.privateNodeSetupHint")}
+                  </div>
                   <input
                     className="kr-input"
-                    type="password"
-                    style={{ flex: 1 }}
-                    value={privateKeyInput}
-                    onChange={(e) => setPrivateKeyInput(e.target.value)}
-                    placeholder={t("hosts.privateKeyPlaceholder")}
+                    value={privateNodeInput}
+                    onChange={(e) => setPrivateNodeInput(e.target.value)}
+                    placeholder={t("hosts.privateNodePlaceholder")}
                   />
-                  <button
-                    type="button"
-                    className="kr-btn"
-                    disabled={privateBusy || !privateNodeInput.trim()}
-                    onClick={() => {
-                      onSavePrivateCloud();
-                      setEditingPrivateNode(false);
-                    }}
-                  >
-                    {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
-                  </button>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      className="kr-input"
+                      type="password"
+                      style={{ flex: 1 }}
+                      value={privateKeyInput}
+                      onChange={(e) => setPrivateKeyInput(e.target.value)}
+                      placeholder={t("hosts.privateKeyPlaceholder")}
+                    />
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      disabled={privateBusy || !privateNodeInput.trim()}
+                      onClick={() => {
+                        onSavePrivateCloud();
+                        setEditingPrivateNode(false);
+                      }}
+                    >
+                      {privateBusy ? t("hosts.connectingBtn") : t("hosts.privateCloudSaveBtn")}
+                    </button>
+                  </div>
                 </div>
-              </div>
+              </details>
             )}
-
-            {/* Target 9-Digit Peer ID + Security Code */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-secondary)" }}>
-                {t("hosts.connectByPeerIdTitle")}
-              </div>
-              <input
-                className="kr-input"
-                value={peerIdInput}
-                onChange={(e) => setPeerIdInput(e.target.value)}
-                placeholder={t("hosts.peerIdPlaceholder")}
-                style={{ fontFamily: "ui-monospace, SFMono-Regular, monospace", fontSize: 13.5 }}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && peerIdInput.trim() && hasReadyPrivateNode && !connecting) {
-                    onConnectPeerId();
-                  }
-                }}
-              />
-              <input
-                className="kr-input"
-                type="password"
-                value={pinInput}
-                onChange={(e) => setPinInput(e.target.value)}
-                placeholder={t("hosts.privatePinPlaceholder")}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && peerIdInput.trim() && hasReadyPrivateNode && !connecting) {
-                    onConnectPeerId();
-                  }
-                }}
-              />
-              <button
-                type="button"
-                className="kr-btn primary"
-                disabled={connecting || privateBusy || !peerIdInput.trim() || !hasReadyPrivateNode}
-                onClick={onConnectPeerId}
-              >
-                {connecting ? t("hosts.connectingBtn") : t("hosts.connectByPeerIdAction")}
-              </button>
-            </div>
           </div>
         )}
 

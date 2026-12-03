@@ -776,13 +776,18 @@ pub(crate) fn save_bookmarks(data_dir: &Path, list: &[SavedHostBookmark]) {
 }
 
 fn load_account(data_dir: &Path) -> AccountSessionView {
-    fs::read_to_string(data_dir.join("account.json"))
+    kuku_remote::init_cloud_authority_cache_dir(data_dir);
+    let acc: AccountSessionView = fs::read_to_string(data_dir.join("account.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    kuku_remote::set_active_cloud_lease(acc.lease.clone());
+    acc
 }
 
 pub(crate) fn save_account(data_dir: &Path, acc: &AccountSessionView) {
+    kuku_remote::init_cloud_authority_cache_dir(data_dir);
+    kuku_remote::set_active_cloud_lease(acc.lease.clone());
     if let Ok(json) = serde_json::to_string_pretty(acc) {
         let _ = fs::write(data_dir.join("account.json"), json);
     }

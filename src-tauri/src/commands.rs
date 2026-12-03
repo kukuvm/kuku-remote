@@ -1451,51 +1451,207 @@ async fn connect_private_cloud_peer_id_inner(
     security_pin: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<ConnectedHostView, String> {
-    let clean_code = kuku_proto::normalize_peer_code(&peer_id);
-    if clean_code.is_empty() {
+    let raw_trimmed = peer_id.trim();
+    let clean_code = kuku_proto::normalize_peer_code(raw_trimmed);
+    if clean_code.is_empty() && raw_trimmed.is_empty() {
         return Err("请输入远端设备识别码".into());
     }
     if clean_code == kuku_proto::derive_peer_code(&state.device_id)
-        || clean_code == state.device_id
+        || raw_trimmed == state.device_id
     {
         return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
-    let cfg = state
+
+    let pin_opt = security_pin.filter(|s| !s.trim().is_empty());
+    let lock_key = if clean_code.is_empty() {
+        raw_trimmed
+    } else {
+        clean_code.as_str()
+    };
+    let conn_lock = state.connect_lock_for(&format!("peer:{lock_key}"));
+    let _conn_guard = conn_lock.lock().await;
+
+    // 0. 0ms instant reuse if this host is already connected in `state.clients`.
+    if pin_opt.is_none()
+        && let Ok(map) = state.clients.lock()
+        && let Some(c) = map.values().find(|c| {
+            c.is_connected()
+                && ((!clean_code.is_empty()
+                    && kuku_proto::derive_peer_code(&c.host_id) == clean_code)
+                    || c.host_id == raw_trimmed
+                    || c.host_id == clean_code)
+        })
+    {
+        return Ok(ConnectedHostView {
+            host_id: c.host_id.clone(),
+            host_name: c.host_name.clone(),
+            host_platform: c.host_platform.clone(),
+            addr: c.addr.clone(),
+            connected: true,
+            transport_kind: c.transport_kind,
+            rtt_ms: c.handshake_rtt_ms,
+            policy: c.cached_policy(),
+            targets: c.cached_targets(),
+        });
+    }
+
+    let local_client_name = crate::resolve_local_device_name(&state.data_dir);
+    let sh_cfg_opt = state
         .standby_sh_config
         .read()
         .ok()
         .and_then(|g| g.clone())
-        .or_else(|| load_standby_self_hosted(&state.data_dir))
-        .ok_or_else(|| "请先设置自建私有云节点地址与密钥".to_owned())?;
+        .or_else(|| load_standby_self_hosted(&state.data_dir));
 
-    let pin_opt = security_pin.filter(|s| !s.trim().is_empty());
-    let scope_uid = kuku_proto::private_node_scope_id(cfg.access_token.as_deref());
-    let conn_lock = state.connect_lock_for(&format!("peer:{clean_code}"));
-    let _conn_guard = conn_lock.lock().await;
+    // 1. Official Cloud Password / Security-Code Connect (`密码连接` — works out-of-the-box without Self-Hosted!).
+    let (cloud_url_opt, cloud_tok_opt, self_uid_opt) = state
+        .account
+        .read()
+        .map(|a| {
+            (
+                a.cloud_url.clone(),
+                a.access_token.clone(),
+                a.lease.as_ref().map(|l| l.user_id.clone()),
+            )
+        })
+        .unwrap_or((None, None, None));
 
-    // 0. 0ms instant reuse if this host is already connected in `state.clients`.
-    if let Ok(map) = state.clients.lock()
-        && let Some(c) = map.values().find(|c| {
-            c.is_connected()
-                && (kuku_proto::derive_peer_code(&c.host_id) == clean_code
-                    || c.host_id == clean_code)
-        }) {
-            return Ok(ConnectedHostView {
-                host_id: c.host_id.clone(),
-                host_name: c.host_name.clone(),
-                host_platform: c.host_platform.clone(),
-                addr: c.addr.clone(),
-                connected: true,
-                transport_kind: c.transport_kind,
-                rtt_ms: c.handshake_rtt_ms,
-                policy: c.cached_policy(),
-                targets: c.cached_targets(),
-            });
+    if let (Some(c_url), Some(c_tok)) = (
+        cloud_url_opt.filter(|s| !s.trim().is_empty()),
+        cloud_tok_opt.filter(|s| !s.trim().is_empty()),
+    ) {
+        let cloud_client = CloudClient::new(&c_url);
+        let lookup_key = if clean_code.is_empty() {
+            raw_trimmed
+        } else {
+            clean_code.as_str()
+        };
+        if let Ok(mut matched) = cloud_client.resolve_mesh_peer(&c_tok, lookup_key).await {
+            if matched.lan_addrs.is_empty() {
+                // Probe local LAN beacons in case the partner device is on the same Wi-Fi/LAN!
+                let lan_peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, 260).await;
+                for p in lan_peers {
+                    if p.beacon.host_id == matched.device_id {
+                        matched.lan_addrs.push(p.addr);
+                    }
+                }
+            }
+            let (client, transport_kind) = core_smart_connect(
+                Some(&cloud_client),
+                Some(&c_tok),
+                self_uid_opt.as_deref(),
+                &state.device_id,
+                &local_client_name,
+                current_os_label(),
+                &matched,
+                pin_opt,
+                None,
+                None,
+            )
+            .await?;
+            if client.host_id == state.device_id {
+                client.disconnect();
+                return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+            }
+            let view = ConnectedHostView {
+                host_id: client.host_id.clone(),
+                host_name: client.host_name.clone(),
+                host_platform: client.host_platform.clone(),
+                addr: client.addr.clone(),
+                connected: client.is_connected(),
+                transport_kind,
+                rtt_ms: client.handshake_rtt_ms,
+                policy: client.cached_policy(),
+                targets: client.cached_targets(),
+            };
+            if let Ok(mut map) = state.clients.lock()
+                && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client))
+            {
+                prev.disconnect();
+            }
+            return Ok(view);
+        } else if sh_cfg_opt.is_none() {
+            // Try pure LAN discovery by 9-digit peer code before reporting not found!
+            let lan_peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, 500).await;
+            if let Some(p) = lan_peers.into_iter().find(|p| {
+                (!clean_code.is_empty()
+                    && kuku_proto::derive_peer_code(&p.beacon.host_id) == clean_code)
+                    || p.beacon.host_id == raw_trimmed
+            }) {
+                let client = KrpRemoteClient::connect_with_account(
+                    &p.addr,
+                    &local_client_name,
+                    current_os_label(),
+                    pin_opt,
+                    Some(c_tok),
+                    self_uid_opt,
+                )
+                .await?;
+                let view = ConnectedHostView {
+                    host_id: client.host_id.clone(),
+                    host_name: client.host_name.clone(),
+                    host_platform: client.host_platform.clone(),
+                    addr: client.addr.clone(),
+                    connected: client.is_connected(),
+                    transport_kind: TransportPathKind::DirectP2p,
+                    rtt_ms: client.handshake_rtt_ms,
+                    policy: client.cached_policy(),
+                    targets: client.cached_targets(),
+                };
+                if let Ok(mut map) = state.clients.lock()
+                    && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client))
+                {
+                    prev.disconnect();
+                }
+                return Ok(view);
+            }
+            return Err(
+                "未找到该识别码对应的在线设备（请确认对方已开启允许本机被控，且识别码输入无误）".into(),
+            );
         }
+    }
 
-    let local_client_name = crate::resolve_local_device_name(&state.data_dir);
+    // 2. Self-Hosted Private Cloud (if configured), or pure offline LAN Peer-ID discovery!
+    let Some(cfg) = sh_cfg_opt else {
+        let lan_peers = scan_lan_peers(DEFAULT_DISCOVERY_UDP_PORT, 600).await;
+        if let Some(p) = lan_peers.into_iter().find(|p| {
+            (!clean_code.is_empty()
+                && kuku_proto::derive_peer_code(&p.beacon.host_id) == clean_code)
+                || p.beacon.host_id == raw_trimmed
+        }) {
+            let client = KrpRemoteClient::connect_with_account(
+                &p.addr,
+                &local_client_name,
+                current_os_label(),
+                pin_opt,
+                None,
+                None,
+            )
+            .await?;
+            let view = ConnectedHostView {
+                host_id: client.host_id.clone(),
+                host_name: client.host_name.clone(),
+                host_platform: client.host_platform.clone(),
+                addr: client.addr.clone(),
+                connected: client.is_connected(),
+                transport_kind: TransportPathKind::DirectP2p,
+                rtt_ms: client.handshake_rtt_ms,
+                policy: client.cached_policy(),
+                targets: client.cached_targets(),
+            };
+            if let Ok(mut map) = state.clients.lock()
+                && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client))
+            {
+                prev.disconnect();
+            }
+            return Ok(view);
+        }
+        return Err("请先登录酷酷账号（走官方节点），或在局域网内输入 IP:Port / 配置自建节点".into());
+    };
 
-    // 1. Check fresh cached peer directory (0ms HTTP overhead): if found, race LAN P2P + SelfHostedRelay at t=0ms!
+    let scope_uid = kuku_proto::private_node_scope_id(cfg.access_token.as_deref());
+
+    // 2a. Check fresh cached peer directory (0ms HTTP overhead): if found, race LAN P2P + SelfHostedRelay at t=0ms!
     let cached_match = kuku_remote::cached_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref())
         .and_then(|peers| {
             peers.into_iter().find(|n| {
@@ -2017,7 +2173,16 @@ async fn connect_remote_host_inner(
             prev.disconnect();
         }
 
-    // Persist bookmark ONLY after handshake & identity verification succeed (`docs/11` §8.4)
+    // Persist bookmark ONLY after handshake & identity verification succeed (`docs/11` §8.4).
+    // Never retain transient 5-minute dynamic tokens once `Ed25519` controller pairing is enrolled!
+    let bookmark_pin = if client.trusted_device_enrolled {
+        if let Some(mut p) = clean_pin {
+            kuku_remote::zeroize_string(&mut p);
+        }
+        None
+    } else {
+        clean_pin
+    };
     if remember {
         if let Ok(mut bms) = state.bookmarks.write() {
             bms.retain(|b| b.host_id != view.host_id && b.addr != clean_addr);
@@ -2025,12 +2190,12 @@ async fn connect_remote_host_inner(
                 host_id: view.host_id.clone(),
                 host_name: view.host_name.clone(),
                 addr: clean_addr,
-                security_pin: clean_pin,
+                security_pin: bookmark_pin,
                 host_identity_pubkey_hex: client.host_identity_pubkey_hex.clone(),
             });
             save_bookmarks(&state.data_dir, &bms);
         }
-    } else if let Some(mut p) = clean_pin {
+    } else if let Some(mut p) = bookmark_pin {
         kuku_remote::zeroize_string(&mut p);
     }
 
