@@ -1405,6 +1405,11 @@ mod macos_vt {
             }
         }
 
+        /// Drains any additional already-encoded access units queued from a multi-output hardware MFT tick.
+        pub fn take_pending_output(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
+            None
+        }
+
         /// Hardware-encodes an RGBA8888 frame into Annex-B H.264/HEVC bytes (`(annex_b, is_keyframe)`).
         /// Automatically recreates the compression session if dimensions change.
         pub fn encode_rgba(
@@ -1574,6 +1579,7 @@ mod win_mf {
         reusable_out_sample: Option<IMFSample>,
         cached_sps: Vec<u8>,
         cached_pps: Vec<u8>,
+        pending_outputs: std::collections::VecDeque<(Vec<u8>, bool)>,
         need_input_credits: u32,
         async_empty_streak: u32,
         has_emitted_any_frame: bool,
@@ -1900,6 +1906,7 @@ mod win_mf {
                     reusable_out_sample,
                     cached_sps: Vec::new(),
                     cached_pps: Vec::new(),
+                    pending_outputs: std::collections::VecDeque::with_capacity(8),
                     need_input_credits: 0,
                     async_empty_streak: 0,
                     has_emitted_any_frame: false,
@@ -2022,6 +2029,93 @@ mod win_mf {
             Err("IOSurface zero-copy encode is macOS-only".into())
         }
 
+        fn push_encoded_unit(&mut self, annex_b: Vec<u8>, is_kf: bool) {
+            if is_kf {
+                self.pending_outputs.clear();
+            }
+            self.pending_outputs.push_back((annex_b, is_kf));
+        }
+
+        pub fn take_pending_output(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
+            self.pending_outputs
+                .pop_front()
+                .map(|(b, k)| (b, k, self.width, self.height))
+        }
+
+        unsafe fn drain_sync_outputs(&mut self) -> Result<(), String> {
+            const MFT_OUTPUT_STATUS_INCOMPLETE: u32 = 0x0000_0001;
+            unsafe {
+                for _ in 0..8 {
+                    let alloc_sample: Option<IMFSample> = if self.provides_output_samples {
+                        None
+                    } else {
+                        self.reusable_out_sample.clone()
+                    };
+                    let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: 0,
+                        pSample: ManuallyDrop::new(alloc_sample),
+                        dwStatus: 0,
+                        pEvents: ManuallyDrop::new(None),
+                    }];
+                    let mut status: u32 = 0;
+                    let res = self.transform.ProcessOutput(0, &mut out_data, &mut status);
+                    let dw_status = out_data[0].dwStatus;
+                    let out_sample_opt = ManuallyDrop::take(&mut out_data[0].pSample);
+                    let _ = ManuallyDrop::take(&mut out_data[0].pEvents);
+
+                    match res {
+                        Ok(()) => {
+                            if let Some(out_sample) = out_sample_opt {
+                                let clean_pt = out_sample
+                                    .GetUINT32(&MFSampleExtension_CleanPoint)
+                                    .unwrap_or(0)
+                                    != 0;
+                                let contig = out_sample
+                                    .ConvertToContiguousBuffer()
+                                    .map_err(|e| e.to_string())?;
+                                let mut out_ptr: *mut u8 = ptr::null_mut();
+                                let mut cur_len: u32 = 0;
+                                contig
+                                    .Lock(&mut out_ptr, None, Some(&mut cur_len))
+                                    .map_err(|e| e.to_string())?;
+                                let raw_bytes = if !out_ptr.is_null() && cur_len > 0 {
+                                    std::slice::from_raw_parts(out_ptr, cur_len as usize).to_vec()
+                                } else {
+                                    Vec::new()
+                                };
+                                let _ = contig.Unlock();
+                                if let Some((annex_b, nal_idr)) = super::normalize_mf_h264_annex_b(
+                                    &raw_bytes,
+                                    &mut self.cached_sps,
+                                    &mut self.cached_pps,
+                                ) {
+                                    self.push_encoded_unit(annex_b, nal_idr || clean_pt);
+                                }
+                            }
+                            if (dw_status & MFT_OUTPUT_STATUS_INCOMPLETE) == 0
+                                && !self.pending_outputs.is_empty()
+                            {
+                                // Continue one more iteration in case a queued sample remains,
+                                // breaking cleanly on `MF_E_TRANSFORM_NEED_MORE_INPUT`.
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                            if let Ok(new_out) = self.transform.GetOutputAvailableType(0, 0) {
+                                let _ = self.transform.SetOutputType(0, &new_out, 0);
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            return Err(format!("MFT ProcessOutput failed: {e}"));
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
         pub fn encode_rgba(
             &mut self,
             rgba: &[u8],
@@ -2073,7 +2167,7 @@ mod win_mf {
                 }
 
                 // Zero-intermediate-buffer BT.709 NV12 conversion + downscale directly into `IMFMediaBuffer`!
-                let (ref in_sample, ref in_buf) = self.input_ring[ring_slot];
+                let (in_sample, in_buf) = self.input_ring[ring_slot].clone();
                 let mut dst_ptr: *mut u8 = ptr::null_mut();
                 in_buf
                     .Lock(&mut dst_ptr, None, None)
@@ -2141,7 +2235,7 @@ mod win_mf {
 
                         let mut fed_input = false;
                         if self.need_input_credits > 0 {
-                            if self.transform.ProcessInput(0, in_sample, 0).is_ok() {
+                            if self.transform.ProcessInput(0, &in_sample, 0).is_ok() {
                                 self.need_input_credits -= 1;
                                 fed_input = true;
                             } else {
@@ -2178,7 +2272,6 @@ mod win_mf {
                             }
                         }
 
-                        let mut latest_encoded: Option<(Vec<u8>, bool)> = None;
                         while have_output_count > 0 {
                             have_output_count -= 1;
                             let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
@@ -2223,8 +2316,13 @@ mod win_mf {
                                                         &mut self.cached_pps,
                                                     )
                                                 {
-                                                    latest_encoded =
-                                                        Some((annex_b, nal_idr || clean_pt));
+                                                    // Preserve EVERY emitted P-frame in exact DPB order!
+                                                    // Overwriting an earlier P-frame corrupts the H.264
+                                                    // reference chain during high-motion window drags.
+                                                    self.push_encoded_unit(
+                                                        annex_b,
+                                                        nal_idr || clean_pt,
+                                                    );
                                                 }
                                             }
                                         }
@@ -2241,7 +2339,7 @@ mod win_mf {
                             }
                         }
 
-                        if let Some((annex_b, is_kf)) = latest_encoded {
+                        if let Some((annex_b, is_kf)) = self.pending_outputs.pop_front() {
                             self.async_empty_streak = 0;
                             self.has_emitted_any_frame = true;
                             return Ok((annex_b, is_kf, self.width, self.height));
@@ -2273,77 +2371,23 @@ mod win_mf {
                     }
                 }
 
-                self.transform
-                    .ProcessInput(0, in_sample, 0)
-                    .map_err(|e| format!("MFT ProcessInput failed: {e}"))?;
-
-                for _ in 0..4 {
-                    let alloc_sample: Option<IMFSample> = if self.provides_output_samples {
-                        None
+                const MF_E_NOTACCEPTING_CODE: i32 = 0xC00D_36B5_u32 as i32;
+                if let Err(e) = self.transform.ProcessInput(0, &in_sample, 0) {
+                    if e.code().0 == MF_E_NOTACCEPTING_CODE {
+                        // Drain any uncollected output buffer before retrying `ProcessInput`
+                        // instead of treating `MF_E_NOTACCEPTING` as a fatal MFT reset!
+                        self.drain_sync_outputs()?;
+                        self.transform
+                            .ProcessInput(0, &in_sample, 0)
+                            .map_err(|e2| format!("MFT ProcessInput retry failed: {e2}"))?;
                     } else {
-                        self.reusable_out_sample.clone()
-                    };
-
-                    let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
-                        dwStreamID: 0,
-                        pSample: ManuallyDrop::new(alloc_sample),
-                        dwStatus: 0,
-                        pEvents: ManuallyDrop::new(None),
-                    }];
-                    let mut status: u32 = 0;
-                    let res = self.transform.ProcessOutput(0, &mut out_data, &mut status);
-                    let out_sample_opt = ManuallyDrop::take(&mut out_data[0].pSample);
-                    let _ = ManuallyDrop::take(&mut out_data[0].pEvents);
-
-                    match res {
-                        Ok(()) => {
-                            let Some(out_sample) = out_sample_opt else {
-                                continue;
-                            };
-                            let clean_pt = out_sample
-                                .GetUINT32(&MFSampleExtension_CleanPoint)
-                                .unwrap_or(0)
-                                != 0;
-                            let contig = out_sample
-                                .ConvertToContiguousBuffer()
-                                .map_err(|e| e.to_string())?;
-                            let mut out_ptr: *mut u8 = ptr::null_mut();
-                            let mut cur_len: u32 = 0;
-                            contig
-                                .Lock(&mut out_ptr, None, Some(&mut cur_len))
-                                .map_err(|e| e.to_string())?;
-                            let raw_bytes = if !out_ptr.is_null() && cur_len > 0 {
-                                std::slice::from_raw_parts(out_ptr, cur_len as usize).to_vec()
-                            } else {
-                                Vec::new()
-                            };
-                            let _ = contig.Unlock();
-                            if let Some((annex_b, nal_idr)) = super::normalize_mf_h264_annex_b(
-                                &raw_bytes,
-                                &mut self.cached_sps,
-                                &mut self.cached_pps,
-                            ) {
-                                return Ok((
-                                    annex_b,
-                                    nal_idr || clean_pt,
-                                    self.width,
-                                    self.height,
-                                ));
-                            }
-                        }
-                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                            if let Ok(new_out) = self.transform.GetOutputAvailableType(0, 0) {
-                                let _ = self.transform.SetOutputType(0, &new_out, 0);
-                            }
-                        }
-                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
-                            // Encoder buffered this sample for pipeline warmup; NEVER treat as fatal!
-                            return Ok((Vec::new(), false, self.width, self.height));
-                        }
-                        Err(e) => {
-                            return Err(format!("MFT ProcessOutput failed: {e}"));
-                        }
+                        return Err(format!("MFT ProcessInput failed: {e}"));
                     }
+                }
+
+                self.drain_sync_outputs()?;
+                if let Some((annex_b, is_kf)) = self.pending_outputs.pop_front() {
+                    return Ok((annex_b, is_kf, self.width, self.height));
                 }
                 Ok((Vec::new(), false, self.width, self.height))
             }
@@ -2405,6 +2449,10 @@ mod stub_vt {
             _force_keyframe: bool,
         ) -> Result<(Vec<u8>, bool, u32, u32), String> {
             Err("Hardware H.264 encoder is only available on macOS/Windows hosts".into())
+        }
+
+        pub fn take_pending_output(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
+            None
         }
 
         pub fn encode_rgba(

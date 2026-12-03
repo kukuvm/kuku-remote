@@ -20,6 +20,14 @@ use crate::desktop_host::{self, DesktopInputState, DesktopMonitorInfo};
 
 const DYNAMIC_TOKEN_TTL_MS: u64 = 5 * 60 * 1000;
 
+#[cfg(target_os = "windows")]
+fn win_capture_monotonic_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let base = EPOCH.get_or_init(std::time::Instant::now);
+    // Offset by +1_000_000 µs (1s) so `0` remains an unambiguous wake-reset sentinel.
+    (base.elapsed().as_micros() as u64).saturating_add(1_000_000)
+}
+
 fn default_true() -> bool {
     true
 }
@@ -324,10 +332,44 @@ impl LocalAgentHostBackend {
         let is_desktop = matches!(os_platform.as_str(), "macos" | "windows" | "linux");
         let host_data_dir = staging_dir.parent().unwrap_or(&staging_dir).to_path_buf();
         let security_config_file = host_data_dir.join("host_security.json");
-        let saved_sec: PersistedHostSecuritySettings = fs::read_to_string(&security_config_file)
+        let mut saved_sec: PersistedHostSecuritySettings = fs::read_to_string(&security_config_file)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+        let mut sec_pin_needs_migration = false;
+        let decrypted_pin = saved_sec
+            .security_pin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| match crate::pin_vault::open_pin(&host_data_dir, raw) {
+                Ok((plain, was_cleartext)) => {
+                    if was_cleartext {
+                        sec_pin_needs_migration = true;
+                    }
+                    if plain.is_empty() { None } else { Some(plain) }
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to decrypt host_security.json security_pin; clearing unreadable entry"
+                    );
+                    None
+                }
+            });
+        if sec_pin_needs_migration
+            && let Some(ref plain_pin) = decrypted_pin
+            && let Ok(sealed) = crate::pin_vault::seal_pin(&host_data_dir, plain_pin)
+        {
+            saved_sec.security_pin = Some(sealed);
+            let cfg_clone = saved_sec.clone();
+            let sec_path = security_config_file.clone();
+            crate::pin_vault::with_migrate_lock(&host_data_dir, || {
+                if let Ok(json) = serde_json::to_string_pretty(&cfg_clone) {
+                    let _ = crate::pin_vault::atomic_write_string(&sec_path, &json);
+                }
+            });
+        }
         let host_identity_key = HostIdentityKeypair::load_or_generate(&host_data_dir)
             .or_else(|_| Ok::<_, String>(HostIdentityKeypair::generate_ephemeral()))
             .ok();
@@ -344,7 +386,7 @@ impl LocalAgentHostBackend {
             staging_dir,
             security_config_file,
             bound_user_id: RwLock::new(initial_bound_user_id),
-            security_pin: RwLock::new(saved_sec.security_pin.filter(|s| !s.trim().is_empty())),
+            security_pin: RwLock::new(decrypted_pin),
             dynamic_token_enabled: AtomicBool::new(saved_sec.dynamic_token_enabled),
             dynamic_token_state: Mutex::new(DynamicTokenState::new_fresh(now_ms)),
             manual_approval_enabled: AtomicBool::new(saved_sec.manual_approval_enabled),
@@ -745,9 +787,18 @@ impl LocalAgentHostBackend {
         pin: Option<String>,
         custom_device_name: Option<String>,
     ) {
+        let host_data_dir = self
+            .security_config_file
+            .parent()
+            .unwrap_or(&self.staging_dir);
+        let sealed_pin = pin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|raw| crate::pin_vault::seal_pin(host_data_dir, raw).ok());
         let cfg = PersistedHostSecuritySettings {
             custom_device_name,
-            security_pin: pin,
+            security_pin: sealed_pin,
             dynamic_token_enabled: self.dynamic_token_enabled.load(Ordering::SeqCst),
             manual_approval_enabled: self.manual_approval_enabled.load(Ordering::SeqCst),
             require_verify_for_same_account: self
@@ -766,7 +817,7 @@ impl LocalAgentHostBackend {
             mcp_allow_gui_input: self.mcp_allow_gui_input.load(Ordering::SeqCst),
         };
         if let Ok(json) = serde_json::to_string_pretty(&cfg) {
-            let _ = fs::write(&self.security_config_file, json);
+            let _ = crate::pin_vault::atomic_write_string(&self.security_config_file, &json);
         }
     }
 
@@ -2662,18 +2713,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
             #[cfg(target_os = "windows")]
             {
-                let _ = mon;
+                let _ = (mon, now);
                 let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
-                let now_us = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_micros() as u64)
-                    .unwrap_or(now * 1000);
+                let now_us = win_capture_monotonic_us();
                 let prev_us = self.desktop_last_capture_ms.load(Ordering::Relaxed);
                 let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(15, 144);
                 let min_interval_us = (820_000u64 / u64::from(fps)).max(3_500);
                 // Never run blocking DXGI staging copies on the Tokio async worker thread;
-                // signal readiness using matching microsecond units (`prev_us`) so `spawn_blocking`
-                // runs `latest_rgba_frame` cleanly on every due frame!
+                // signal readiness using monotonic microsecond units (`prev_us`) so `spawn_blocking`
+                // runs `latest_rgba_frame` cleanly on every due frame without NTP skew stalls!
                 if cur_seq == 0 || now_us.saturating_sub(prev_us) >= min_interval_us {
                     return Some(cur_seq.wrapping_add(1).max(1));
                 }
@@ -2727,12 +2775,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
             #[cfg(target_os = "windows")]
             {
+                let _ = now;
                 let _gate = self.desktop_capture_gate.lock().ok();
                 let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
-                let now_us = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_micros() as u64)
-                    .unwrap_or(now * 1000);
+                let now_us = win_capture_monotonic_us();
                 let prev_us = self.desktop_last_capture_ms.load(Ordering::Relaxed);
                 let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(15, 144);
                 // Microsecond-precision cadence (`6944 µs` at 144Hz instead of truncated integer ms)
@@ -3101,10 +3147,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.is_desktop_host() {
             #[cfg(target_os = "windows")]
             {
-                let now_us = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_micros() as u64)
-                    .unwrap_or(0);
+                let now_us = win_capture_monotonic_us();
                 let prev_us = self.desktop_last_capture_ms.load(Ordering::Relaxed);
                 if now_us.saturating_sub(prev_us) >= 20_000 {
                     self.desktop_last_capture_ms.store(0, Ordering::Relaxed);

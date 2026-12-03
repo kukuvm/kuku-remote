@@ -78,7 +78,8 @@ export RUSTFLAGS="${RUSTFLAGS:-} -L native=$OHOS_NDK_HOME/sysroot/usr/lib/aarch6
 cargo build --release --locked -p kuku-remote-ohos --target "$TARGET_TRIPLE"
 
 mkdir -p "$JNI_ARM64_DIR"
-cp "$REPO_ROOT/target/$TARGET_TRIPLE/release/libkuku_remote_ohos.so" "$JNI_ARM64_DIR/libkuku_remote_ohos.so"
+TARGET_ROOT="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+cp "$TARGET_ROOT/$TARGET_TRIPLE/release/libkuku_remote_ohos.so" "$JNI_ARM64_DIR/libkuku_remote_ohos.so"
 "$OHOS_NDK_HOME/llvm/bin/llvm-strip" --strip-unneeded "$JNI_ARM64_DIR/libkuku_remote_ohos.so" || true
 
 # 5. Invoke hvigorw if DevEco command-line tools are available

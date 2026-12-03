@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyTextSafe, isIosClient, remoteApi, triggerHapticSafe } from "../api/remote";
 import { MoonIcon, ScanConnectIcon, SunIcon } from "./Icons";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
@@ -261,6 +261,56 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [syncingNetProfile, setSyncingNetProfile] = useState(false);
   const [mcpGateway, setMcpGateway] = useState<RemoteMcpGatewayStatus | null>(null);
   const [mcpCopiedNotice, setMcpCopiedNotice] = useState(false);
+  const [mcpEmergencyPaused, setMcpEmergencyPaused] = useState(false);
+  const [mcpAuditExpanded, setMcpAuditExpanded] = useState(false);
+  const [mcpAuditEntries, setMcpAuditEntries] = useState<Record<string, unknown>[]>([]);
+  const [mcpAuditLoading, setMcpAuditLoading] = useState(false);
+
+  const handleToggleMcpHumanPause = useCallback(
+    async (forcePause?: boolean) => {
+      const nextPaused = forcePause !== undefined ? forcePause : !mcpEmergencyPaused;
+      try {
+        const states = await remoteApi.getMcpControlStates().catch(() => []);
+        const targetHostIds =
+          states.length > 0
+            ? states.map((s) => s.host_id).filter(Boolean)
+            : ["__global__"];
+        await Promise.all(
+          targetHostIds.map((hid) =>
+            remoteApi.setMcpHumanPause(hid, nextPaused).catch(() => null)
+          )
+        );
+        setMcpEmergencyPaused(nextPaused);
+      } catch {
+        // ignore transient errors
+      }
+    },
+    [mcpEmergencyPaused]
+  );
+
+  const loadMcpAuditLogs = useCallback(async () => {
+    setMcpAuditLoading(true);
+    try {
+      const list = await remoteApi.getMcpAuditRecent(50);
+      setMcpAuditEntries(list);
+    } catch {
+      setMcpAuditEntries([]);
+    } finally {
+      setMcpAuditLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isMobile) return;
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.ctrlKey && ev.altKey && ev.shiftKey && (ev.key === "P" || ev.key === "p")) {
+        ev.preventDefault();
+        void handleToggleMcpHumanPause();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleToggleMcpHumanPause, isMobile]);
   const [macPrelogin, setMacPrelogin] = useState<MacosPreloginStatus | null>(null);
   const [macPreloginBusy, setMacPreloginBusy] = useState(false);
   const [macPreloginMsg, setMacPreloginMsg] = useState<string | null>(null);
@@ -2670,6 +2720,34 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   >
                     <div style={{ minWidth: 0 }}>
                       <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("mcpHost.gatewayEnableTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("mcpHost.gatewayEnableDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={mcpGateway.running}
+                      onChange={(e) => {
+                        void remoteApi
+                          .setMcpGatewayEnabled(e.target.checked)
+                          .then((next) => setMcpGateway(next))
+                          .catch(() => {});
+                      }}
+                    />
+                  </label>
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                         {t("mcpHost.gatewayAllowOperateTitle")}
                       </div>
                       <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
@@ -2687,6 +2765,45 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       }}
                     />
                   </label>
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      padding: "8px 10px",
+                      borderRadius: 8,
+                      border: mcpEmergencyPaused
+                        ? "1px solid rgba(248, 113, 113, 0.55)"
+                        : "1px solid var(--border-subtle)",
+                      background: mcpEmergencyPaused
+                        ? "rgba(239, 68, 68, 0.14)"
+                        : "var(--bg-elevated)",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("mcpHost.humanPauseTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("mcpHost.humanPauseDesc")} (Ctrl+Alt+Shift+P)
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className={mcpEmergencyPaused ? "kr-btn primary" : "kr-btn"}
+                      style={
+                        mcpEmergencyPaused
+                          ? { background: "#dc2626", borderColor: "#ef4444", color: "#fff" }
+                          : undefined
+                      }
+                      onClick={() => void handleToggleMcpHumanPause()}
+                    >
+                      {mcpEmergencyPaused
+                        ? t("mcpHost.humanPauseResumeBtn")
+                        : t("mcpHost.humanPauseBtn")}
+                    </button>
+                  </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                     <button
                       type="button"
@@ -2726,6 +2843,80 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       {t("mcpHost.gatewayCopiedToast")}
                     </div>
                   )}
+                  <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 8 }}>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        style={{ fontSize: 12 }}
+                        onClick={() => {
+                          const next = !mcpAuditExpanded;
+                          setMcpAuditExpanded(next);
+                          if (next) void loadMcpAuditLogs();
+                        }}
+                      >
+                        {mcpAuditExpanded
+                          ? t("mcpHost.auditHideBtn")
+                          : t("mcpHost.auditShowBtn")}
+                      </button>
+                      {mcpAuditExpanded && (
+                        <button
+                          type="button"
+                          className="kr-btn"
+                          style={{ fontSize: 11.5 }}
+                          disabled={mcpAuditLoading}
+                          onClick={() => void loadMcpAuditLogs()}
+                        >
+                          {t("mcpHost.auditRefreshBtn")}
+                        </button>
+                      )}
+                    </div>
+                    {mcpAuditExpanded && (
+                      <div
+                        style={{
+                          marginTop: 8,
+                          maxHeight: 220,
+                          overflowY: "auto",
+                          padding: "8px 10px",
+                          borderRadius: 8,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border-subtle)",
+                          fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                          fontSize: 11,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 5,
+                        }}
+                      >
+                        {mcpAuditEntries.length === 0 ? (
+                          <div style={{ color: "var(--text-muted)" }}>
+                            {t("mcpHost.auditEmpty")}
+                          </div>
+                        ) : (
+                          mcpAuditEntries.map((entry, idx) => (
+                            <div
+                              key={idx}
+                              style={{
+                                borderBottom: "1px solid var(--border-subtle)",
+                                paddingBottom: 4,
+                                wordBreak: "break-all",
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              {JSON.stringify(entry)}
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </>

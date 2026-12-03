@@ -45,9 +45,9 @@ pub use discovery::{
 pub use e2ee::{
     E2EE_HANDSHAKE_LEN, E2EE_INNER_BINARY, E2EE_INNER_TEXT, E2eeClientHandshake,
     HostIdentityKeypair, KrpE2eeHalfCipher, accept_client_e2ee_init, compute_pin_channel_binding,
-    is_client_e2ee_init_frame, transcript_sas_code, verify_dynamic_token_channel_binding,
-    verify_exact_pin_channel_binding, verify_host_transcript_signature, zeroize_bytes,
-    zeroize_string,
+    is_client_e2ee_init_frame, is_sealed_secret_at_rest, open_secret_at_rest, seal_secret_at_rest,
+    transcript_sas_code, verify_dynamic_token_channel_binding, verify_exact_pin_channel_binding,
+    verify_host_transcript_signature, zeroize_bytes, zeroize_string,
 };
 pub use pty::{
     ExecCommandOutcome, HydratedTerminalSession, KukuMuxProbeInfo, MAX_CONCURRENT_TERMINALS,

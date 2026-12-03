@@ -7,10 +7,18 @@ import { Want } from '@kit.AbilityKit';
  * in 1 tap straight from the HarmonyOS home screen.
  */
 export default class RemoteAppFormAbility extends FormExtensionAbility {
-  onAddForm(_want: Want): formBindingData.FormBindingData {
+  onAddForm(want: Want): formBindingData.FormBindingData {
+    const params = (want?.parameters ?? {}) as Record<string, Object>;
+    const title = typeof params['appName'] === 'string' && params['appName'].length > 0
+      ? String(params['appName'])
+      : 'KuKu远程';
+    const launchUrl = typeof params['launchUrl'] === 'string' && params['launchUrl'].startsWith('kukuremote://')
+      ? String(params['launchUrl'])
+      : 'kukuremote://launch?source=form_card';
     return formBindingData.createFormBindingData({
-      title: 'KuKu远程',
+      title,
       subtitle: '点击直达远端虚拟机与电脑桌面',
+      launchUrl,
     });
   }
 

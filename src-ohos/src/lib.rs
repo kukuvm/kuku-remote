@@ -251,17 +251,94 @@ fn load_or_create_device_identity(dir: &Path) -> (String, String) {
     (device_id, pubkey_hex)
 }
 
+fn load_or_create_ohos_pin_key(dir: &Path) -> Result<[u8; 32], String> {
+    use rand::RngCore;
+    let _ = fs::create_dir_all(dir);
+    let key_path = dir.join(".host_pin_master.key");
+    if let Ok(raw) = fs::read(&key_path)
+        && raw.len() == 32
+    {
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&raw);
+        return Ok(key);
+    }
+    let mut key = [0u8; 32];
+    rand::rng().fill_bytes(&mut key);
+    let _ = fs::write(&key_path, key);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(key)
+}
+
 fn load_bookmarks(dir: &Path) -> Vec<SavedHostBookmark> {
-    fs::read_to_string(dir.join(BOOKMARKS_FILE))
+    let mut list: Vec<SavedHostBookmark> = fs::read_to_string(dir.join(BOOKMARKS_FILE))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let mut needs_migration = false;
+    let key_opt = load_or_create_ohos_pin_key(dir).ok();
+    for bm in &mut list {
+        if let Some(raw_pin) = bm.security_pin.as_deref() {
+            let trimmed = raw_pin.trim();
+            if trimmed.is_empty() {
+                bm.security_pin = None;
+                continue;
+            }
+            if kuku_remote::is_sealed_secret_at_rest(trimmed) {
+                if let Some(ref key) = key_opt
+                    && let Ok(plain) = kuku_remote::open_secret_at_rest(key, trimmed)
+                {
+                    bm.security_pin = if plain.is_empty() { None } else { Some(plain) };
+                } else {
+                    bm.security_pin = None;
+                }
+            } else {
+                needs_migration = true;
+            }
+        }
+    }
+    if let Some(mut key) = key_opt {
+        kuku_remote::zeroize_bytes(&mut key);
+    }
+    if needs_migration {
+        save_bookmarks(dir, &list);
+    }
+    list
 }
 
 fn save_bookmarks(dir: &Path, list: &[SavedHostBookmark]) {
     let _ = fs::create_dir_all(dir);
-    if let Ok(s) = serde_json::to_string_pretty(list) {
-        let _ = fs::write(dir.join(BOOKMARKS_FILE), s);
+    let key_opt = load_or_create_ohos_pin_key(dir).ok();
+    let sealed_list: Vec<SavedHostBookmark> = list
+        .iter()
+        .cloned()
+        .map(|mut bm| {
+            if let Some(raw_pin) = bm.security_pin.as_deref() {
+                let trimmed = raw_pin.trim();
+                if trimmed.is_empty() {
+                    bm.security_pin = None;
+                } else if let Some(ref key) = key_opt
+                    && let Ok(sealed) = kuku_remote::seal_secret_at_rest(key, trimmed)
+                {
+                    bm.security_pin = Some(sealed);
+                }
+            }
+            bm
+        })
+        .collect();
+    if let Some(mut key) = key_opt {
+        kuku_remote::zeroize_bytes(&mut key);
+    }
+    if let Ok(s) = serde_json::to_string_pretty(&sealed_list) {
+        let tmp = dir.join(".saved_hosts.json.tmp");
+        if fs::write(&tmp, &s).is_ok() {
+            let _ = fs::rename(&tmp, dir.join(BOOKMARKS_FILE));
+        } else {
+            let _ = fs::write(dir.join(BOOKMARKS_FILE), s);
+        }
     }
 }
 
@@ -570,7 +647,7 @@ impl OhosRemoteRuntime {
                     "flavor": if is_2in1 { AndroidApkFlavor::Full } else { AndroidApkFlavor::Controller },
                     "application_id": "com.kukuvm.remote.hm",
                     "supports_controller_ui": true,
-                    "supports_agent_target": is_2in1,
+                    "supports_agent_target": false,
                     "os_platform": os_platform,
                     "policy": policy,
                 }))
@@ -1214,12 +1291,28 @@ impl OhosRemoteRuntime {
                     kuku_remote::shortcut::sanitize_id_slug(&req.launch_uri.target),
                     kuku_remote::shortcut::sanitize_id_slug(&req.launch_uri.package_name),
                 );
-                Ok(json!({
+                let artifact = json!({
                     "platform": "harmonyos",
                     "path": want.to_string(),
                     "launch_url": scheme_url,
                     "app_user_model_id": aumid,
-                }))
+                    "app_name": req.app_name,
+                });
+                let dir = self.current_files_dir();
+                let _ = fs::create_dir_all(&dir);
+                let sc_path = dir.join("saved_shortcuts.json");
+                let mut saved: Vec<Value> = fs::read_to_string(&sc_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                saved.retain(|v| {
+                    v.get("app_user_model_id").and_then(Value::as_str) != Some(aumid.as_str())
+                });
+                saved.push(artifact.clone());
+                if let Ok(raw) = serde_json::to_string_pretty(&saved) {
+                    let _ = fs::write(&sc_path, raw);
+                }
+                Ok(artifact)
             }
             "register_desktop_app_shortcut" => {
                 let req: RemoteShortcutRequest = serde_json::from_value(
@@ -1477,12 +1570,440 @@ impl OhosRemoteRuntime {
                 serde_json::to_value(kuku_remote::active_network_profile())
                     .map_err(|e| e.to_string())
             }
-            "get_private_cloud_config" => Ok(json!({
-                "configured": false,
-                "node_addr": null,
-                "connected": false,
-                "last_error": null,
-            })),
+            "get_private_cloud_config" => {
+                let dir = self.current_files_dir();
+                if let Some(cfg) = kuku_remote::load_standby_self_hosted(&dir) {
+                    Ok(json!({
+                        "configured": true,
+                        "node_addr": cfg.ws_url,
+                        "connected": true,
+                        "last_error": null,
+                    }))
+                } else {
+                    Ok(json!({
+                        "configured": false,
+                        "node_addr": null,
+                        "connected": false,
+                        "last_error": null,
+                    }))
+                }
+            }
+            "set_private_cloud_config" => {
+                let ws_url = args
+                    .get("wsUrl")
+                    .or_else(|| args.get("nodeAddr"))
+                    .and_then(Value::as_str)
+                    .ok_or("missing wsUrl")?;
+                let clean_ws = kuku_proto::normalize_private_node_ws_url(ws_url)?;
+                let access_token = args
+                    .get("accessToken")
+                    .or_else(|| args.get("token"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let room_id = args
+                    .get("roomId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+                let cfg = kuku_remote::StandbySelfHostedConfig {
+                    ws_url: clean_ws.clone(),
+                    room_id,
+                    access_token,
+                };
+                kuku_remote::save_standby_self_hosted(&self.current_files_dir(), &cfg)?;
+                Ok(json!({
+                    "configured": true,
+                    "node_addr": clean_ws,
+                    "connected": true,
+                    "last_error": null,
+                }))
+            }
+            "clear_private_cloud_config" => {
+                kuku_remote::clear_standby_self_hosted(&self.current_files_dir());
+                Ok(json!({
+                    "configured": false,
+                    "node_addr": null,
+                    "connected": false,
+                    "last_error": null,
+                }))
+            }
+            "list_private_cloud_peers" => {
+                let dir = self.current_files_dir();
+                if let Some(cfg) = kuku_remote::load_standby_self_hosted(&dir) {
+                    let peers = kuku_remote::list_private_node_peers(
+                        &cfg.ws_url,
+                        cfg.access_token.as_deref(),
+                    )
+                    .await
+                    .unwrap_or_else(|_| {
+                        kuku_remote::cached_private_node_peers(
+                            &cfg.ws_url,
+                            cfg.access_token.as_deref(),
+                        )
+                        .unwrap_or_default()
+                    });
+                    serde_json::to_value(peers).map_err(|e| e.to_string())
+                } else {
+                    Ok(json!([]))
+                }
+            }
+            "send_remote_mouse" | "send_remote_pointer" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let relative = args.get("relative").and_then(Value::as_bool).unwrap_or(false);
+                let buttons = args.get("buttons").and_then(Value::as_u64).unwrap_or(0) as u8;
+                let x = args.get("x").or_else(|| args.get("xOrDx")).and_then(Value::as_i64).unwrap_or(0) as i32;
+                let y = args.get("y").or_else(|| args.get("yOrDy")).and_then(Value::as_i64).unwrap_or(0) as i32;
+                self.get_client(host_id)?.send_pointer_mouse(relative, buttons, x, y)?;
+                Ok(Value::Null)
+            }
+            "send_remote_wheel" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let line_units = args.get("lineUnits").and_then(Value::as_bool).unwrap_or(true);
+                let dx = args.get("dx").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let dy = args.get("dy").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                self.get_client(host_id)?.send_wheel_scroll(line_units, dx, dy)?;
+                Ok(Value::Null)
+            }
+            "send_remote_key_combo" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let combo = args.get("combo").and_then(Value::as_str).ok_or("missing combo")?;
+                let detail = self.get_client(host_id)?.send_key_combo(target_id, combo).await?;
+                Ok(json!(detail))
+            }
+            "list_remote_display_modes" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let modes = self.get_client(host_id)?.list_display_modes(target_id).await?;
+                serde_json::to_value(modes).map_err(|e| e.to_string())
+            }
+            "set_remote_display_resolution" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let width = args.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let height = args.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+                let detail = self.get_client(host_id)?.set_display_resolution(target_id, width, height).await?;
+                Ok(json!(detail))
+            }
+            "create_remote_virtual_display" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let width = args.get("width").and_then(Value::as_u64).unwrap_or(1920) as u32;
+                let height = args.get("height").and_then(Value::as_u64).unwrap_or(1080) as u32;
+                let refresh_rate = args.get("refreshRate").and_then(Value::as_u64).unwrap_or(60) as u32;
+                let hi_dpi = args.get("hiDpi").and_then(Value::as_bool).unwrap_or(false);
+                let name = args.get("name").and_then(Value::as_str).map(str::to_owned);
+                let targets = self
+                    .get_client(host_id)?
+                    .create_virtual_display(width, height, refresh_rate, hi_dpi, name)
+                    .await?;
+                serde_json::to_value(targets).map_err(|e| e.to_string())
+            }
+            "remove_remote_virtual_display" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).ok_or("missing targetId")?;
+                let targets = self.get_client(host_id)?.remove_virtual_display(target_id).await?;
+                serde_json::to_value(targets).map_err(|e| e.to_string())
+            }
+            "set_remote_stream_quality" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let preset: kuku_proto::StreamQualityPreset = args
+                    .get("preset")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or(kuku_proto::StreamQualityPreset::Balanced);
+                let max_fps = args.get("maxFps").and_then(Value::as_u64).map(|v| v as u32);
+                let max_height_px = args.get("maxHeightPx").and_then(Value::as_u64).map(|v| v as u32);
+                let bitrate_kbps = args.get("bitrateKbps").and_then(Value::as_u64).map(|v| v as u32);
+                self.get_client(host_id)?
+                    .set_stream_quality(target_id, preset, max_fps, max_height_px, bitrate_kbps)
+                    .await?;
+                Ok(Value::Null)
+            }
+            "get_remote_clipboard" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let text = self.get_client(host_id)?.get_clipboard(target_id).await?;
+                Ok(json!(text))
+            }
+            "set_remote_clipboard" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                self.get_client(host_id)?.set_clipboard(target_id, text).await?;
+                Ok(Value::Null)
+            }
+            "check_remote_terminal_env" | "check_remote_terminal_environment" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let msg = self.get_client(host_id)?.check_terminal_environment(target_id).await?;
+                serde_json::to_value(msg).map_err(|e| e.to_string())
+            }
+            "verify_remote_terminal_access" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let credential = args
+                    .get("credential")
+                    .or_else(|| args.get("password"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let use_security_pin = args.get("useSecurityPin").and_then(Value::as_bool).unwrap_or(false);
+                let msg = self
+                    .get_client(host_id)?
+                    .verify_terminal_access(target_id, credential, use_security_pin)
+                    .await?;
+                serde_json::to_value(msg).map_err(|e| e.to_string())
+            }
+            "open_remote_terminal_co_view" | "open_remote_local_terminal_co_view" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let term_id = args.get("termId").and_then(Value::as_str).ok_or("missing termId")?;
+                let detail = self
+                    .get_client(host_id)?
+                    .open_local_terminal_co_view(target_id, term_id)
+                    .await?;
+                Ok(json!(detail))
+            }
+            "list_remote_terminals" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let list = self.get_client(host_id)?.list_terminals(target_id).await?;
+                serde_json::to_value(list).map_err(|e| e.to_string())
+            }
+            "open_remote_terminal" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let custom_title = args.get("customTitle").and_then(Value::as_str).map(str::to_owned);
+                let shell = args.get("shell").and_then(Value::as_str).map(str::to_owned);
+                let cols = args.get("cols").and_then(Value::as_u64).unwrap_or(100) as u16;
+                let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(30) as u16;
+                let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_owned);
+                let persistent = args.get("persistent").and_then(Value::as_bool).unwrap_or(true);
+                let (summary, term_num, hydrate_mode, payload) = self
+                    .get_client(host_id)?
+                    .open_terminal(target_id, custom_title, shell, cols, rows, cwd, persistent, false)
+                    .await?;
+                Ok(json!({
+                    "summary": summary,
+                    "term_num": term_num,
+                    "hydrate_mode": hydrate_mode,
+                    "payload_base64": kuku_remote::base64_encode(&payload),
+                }))
+            }
+            "poll_remote_terminal_output" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let term_num = args.get("termNum").and_then(Value::as_u64).ok_or("missing termNum")? as u16;
+                let (bytes, latest_offset, exit_info) = self.get_client(host_id)?.drain_terminal_output(term_num);
+                Ok(json!({
+                    "data_base64": kuku_remote::base64_encode(&bytes),
+                    "latest_offset": latest_offset,
+                    "exit_code": exit_info.as_ref().and_then(|(c, _)| *c),
+                    "exit_reason": exit_info.map(|(_, r)| r),
+                }))
+            }
+            "write_remote_terminal" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let term_num = args.get("termNum").and_then(Value::as_u64).ok_or("missing termNum")? as u16;
+                let raw_bytes = if let Some(b64) = args.get("dataBase64").and_then(Value::as_str) {
+                    kuku_remote::base64_decode(b64).unwrap_or_default()
+                } else {
+                    args.get("text").and_then(Value::as_str).unwrap_or("").as_bytes().to_vec()
+                };
+                self.get_client(host_id)?.send_terminal_input(term_num, &raw_bytes)?;
+                Ok(Value::Null)
+            }
+            "resize_remote_terminal" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let term_num = args.get("termNum").and_then(Value::as_u64).ok_or("missing termNum")? as u16;
+                let cols = args.get("cols").and_then(Value::as_u64).unwrap_or(100) as u16;
+                let rows = args.get("rows").and_then(Value::as_u64).unwrap_or(30) as u16;
+                self.get_client(host_id)?.send_terminal_resize(term_num, cols, rows, 0, 0)?;
+                Ok(Value::Null)
+            }
+            "signal_remote_terminal" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let term_num = args.get("termNum").and_then(Value::as_u64).ok_or("missing termNum")? as u16;
+                let sig_str = args.get("signal").and_then(Value::as_str).unwrap_or("sigint").to_ascii_lowercase();
+                let sig = match sig_str.as_str() {
+                    "sigterm" | "term" => kuku_proto::TermSignalCode::SigTerm,
+                    "sigkill" | "kill" => kuku_proto::TermSignalCode::SigKill,
+                    "sighup" | "hup" => kuku_proto::TermSignalCode::SigHup,
+                    _ => kuku_proto::TermSignalCode::SigInt,
+                };
+                self.get_client(host_id)?.send_terminal_signal(term_num, sig)?;
+                Ok(Value::Null)
+            }
+            "close_remote_terminal" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let term_id = args.get("termId").and_then(Value::as_str).ok_or("missing termId")?;
+                let force = args.get("force").and_then(Value::as_bool).unwrap_or(true);
+                let remaining = self.get_client(host_id)?.close_terminal(target_id, term_id, force).await?;
+                serde_json::to_value(remaining).map_err(|e| e.to_string())
+            }
+            "exec_remote_command" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let command = args.get("command").and_then(Value::as_str).ok_or("missing command")?;
+                let shell = args.get("shell").and_then(Value::as_str).map(str::to_owned);
+                let cwd = args.get("cwd").and_then(Value::as_str).map(str::to_owned);
+                let timeout_ms = args.get("timeoutMs").and_then(Value::as_u64);
+                let max_output_bytes = args.get("maxOutputBytes").and_then(Value::as_u64).map(|v| v as u32);
+                let out = self
+                    .get_client(host_id)?
+                    .exec_command(target_id, command, shell, cwd, HashMap::new(), timeout_ms, max_output_bytes, false)
+                    .await?;
+                serde_json::to_value(out).map_err(|e| e.to_string())
+            }
+            "list_remote_files" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let path = args.get("path").and_then(Value::as_str).map(str::to_owned);
+                let listing = self.get_client(host_id)?.list_files(target_id, path.as_deref()).await?;
+                serde_json::to_value(listing).map_err(|e| e.to_string())
+            }
+            "download_remote_file" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let remote_path = args.get("remotePath").and_then(Value::as_str).ok_or("missing remotePath")?;
+                let local_dir = args
+                    .get("localDir")
+                    .and_then(Value::as_str)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.current_files_dir().join("downloads"));
+                let _ = fs::create_dir_all(&local_dir);
+                let (saved_path, bytes) = self
+                    .get_client(host_id)?
+                    .download_remote_file_to_dir(target_id, remote_path, &local_dir)
+                    .await?;
+                Ok(json!({ "saved_path": saved_path, "bytes": bytes }))
+            }
+            "upload_remote_file" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let file_path = args
+                    .get("filePath")
+                    .or_else(|| args.get("localPath"))
+                    .and_then(Value::as_str)
+                    .ok_or("missing filePath")?;
+                let dest_dir = args.get("destDir").and_then(Value::as_str).map(str::to_owned);
+                let (detail, dedup) = self
+                    .get_client(host_id)?
+                    .upload_and_push_file_to(Path::new(file_path), target_id, dest_dir.as_deref())
+                    .await?;
+                Ok(json!({ "detail": detail, "instant_dedup_hit": dedup }))
+            }
+            "install_apk_to_remote" => {
+                let host_id = args.get("hostId").and_then(Value::as_str).ok_or("missing hostId")?;
+                let target_id = args.get("targetId").and_then(Value::as_str).unwrap_or("display-0");
+                let pkg_path = args
+                    .get("packagePath")
+                    .or_else(|| args.get("filePath"))
+                    .and_then(Value::as_str)
+                    .ok_or("missing packagePath")?;
+                let auto_launch = args.get("autoLaunch").and_then(Value::as_bool).unwrap_or(false);
+                let (pkg_opt, detail, dedup) = self
+                    .get_client(host_id)?
+                    .upload_and_install_package(Path::new(pkg_path), target_id, auto_launch)
+                    .await?;
+                Ok(json!({
+                    "package_name": pkg_opt,
+                    "detail": detail,
+                    "instant_dedup_hit": dedup,
+                }))
+            }
+            "create_qr_login_challenge" => {
+                let meta = self.meta.read().map(|g| g.clone()).unwrap_or_default();
+                let device_id = self.device_id.read().map(|g| g.clone()).unwrap_or_default();
+                let public_key_hex = self
+                    .device_pubkey_hex
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                let req = kuku_proto::CloudQrCreateRequest {
+                    device_id,
+                    device_name: meta.device_name,
+                    os_platform: self.os_platform_tag(),
+                    node_kind: self.node_kind(),
+                    apk_flavor: None,
+                    public_key_hex,
+                };
+                let created = CloudClient::new(&self.active_cloud_url()).qr_create(&req).await?;
+                serde_json::to_value(created).map_err(|e| e.to_string())
+            }
+            "poll_qr_login_challenge" => {
+                let qr_id = args.get("qrId").and_then(Value::as_str).ok_or("missing qrId")?;
+                let secret = args.get("secret").and_then(Value::as_str).ok_or("missing secret")?;
+                let st = CloudClient::new(&self.active_cloud_url()).qr_status(qr_id, secret).await?;
+                serde_json::to_value(st).map_err(|e| e.to_string())
+            }
+            "confirm_qr_login_challenge" => {
+                let qr_id = args.get("qrId").and_then(Value::as_str).ok_or("missing qrId")?;
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .ok_or("not signed in")?;
+                let trust_mode = match args.get("trustMode").and_then(Value::as_str) {
+                    Some("temporary") => kuku_proto::DeviceTrustMode::Temporary,
+                    _ => kuku_proto::DeviceTrustMode::Trusted,
+                };
+                let idle_timeout_mins = args
+                    .get("idleTimeoutMins")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(30) as u32;
+                let req = kuku_proto::CloudQrConfirmRequest {
+                    trust_mode,
+                    idle_timeout_mins,
+                };
+                CloudClient::new(&self.active_cloud_url())
+                    .qr_confirm(&tok, qr_id, &req)
+                    .await?;
+                Ok(json!({ "ok": true }))
+            }
+            "request_password_reset_code" => {
+                let email = args.get("email").and_then(Value::as_str).ok_or("missing email")?;
+                let locale = args.get("locale").and_then(Value::as_str).unwrap_or("zh-CN");
+                let res = CloudClient::new(&self.active_cloud_url())
+                    .request_password_reset(email, locale)
+                    .await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            "confirm_password_reset" => {
+                let email = args.get("email").and_then(Value::as_str).ok_or("missing email")?;
+                let code = args.get("code").and_then(Value::as_str).ok_or("missing code")?;
+                let new_password = args.get("newPassword").and_then(Value::as_str).ok_or("missing newPassword")?;
+                CloudClient::new(&self.active_cloud_url())
+                    .confirm_password_reset(email, code, new_password)
+                    .await?;
+                Ok(json!({ "ok": true }))
+            }
+            "change_cloud_password" => {
+                let current_password = args.get("currentPassword").and_then(Value::as_str).ok_or("missing currentPassword")?;
+                let new_password = args.get("newPassword").and_then(Value::as_str).ok_or("missing newPassword")?;
+                let tok = self
+                    .account
+                    .read()
+                    .ok()
+                    .and_then(|a| a.access_token.clone())
+                    .ok_or("not signed in")?;
+                CloudClient::new(&self.active_cloud_url())
+                    .change_password(&tok, current_password, new_password)
+                    .await?;
+                Ok(json!({ "ok": true }))
+            }
+            "check_app_update" => {
+                let ver = kuku_proto::app_display_version();
+                let platform = self.os_platform_tag();
+                let res = CloudClient::new(&self.active_cloud_url())
+                    .check_smart_app_update("kuku-remote", &platform, &ver, &ver, 1, false)
+                    .await?;
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
             "get_mcp_gateway_status" => Ok(json!({
                 "enabled": false,
                 "socket_path": "",
@@ -1880,7 +2401,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(pc_flavor["os_platform"], "harmonyos_2in1");
-            assert_eq!(pc_flavor["supports_agent_target"], true);
+            assert_eq!(pc_flavor["supports_agent_target"], false);
 
             // 3. Single-use ticket issuance
             let ticket_resp: Value = serde_json::from_str(

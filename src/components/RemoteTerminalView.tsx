@@ -131,6 +131,11 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const [oauthBridgeBusy, setOauthBridgeBusy] = useState(false);
   const [ctrlArmed, setCtrlArmed] = useState(false);
   const [altArmed, setAltArmed] = useState(false);
+  const [pendingMultilinePaste, setPendingMultilinePaste] = useState<{
+    pane: "primary" | "split";
+    text: string;
+  } | null>(null);
+  const [skipMultilinePastePrompt, setSkipMultilinePastePrompt] = useState(false);
   const [bootNonce, setBootNonce] = useState(0);
   const [, setRenderTick] = useState(0);
 
@@ -212,7 +217,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       }
       if (attached.payload_base64) {
         const ev = rt.engine.feedBase64(attached.payload_base64);
-        if (ev.oscClipboard && navigator.clipboard?.writeText) {
+        if (ev.oscClipboard && document.hasFocus() && navigator.clipboard?.writeText) {
           void navigator.clipboard.writeText(ev.oscClipboard).catch(() => {});
         }
         if (ev.detectedAuthUrl) rt.detectedAuthUrl = ev.detectedAuthUrl;
@@ -532,7 +537,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           if (poll.data_base64) {
             anyData = true;
             const ev = rt.engine.feedBase64(poll.data_base64);
-            if (ev.oscClipboard && navigator.clipboard?.writeText) {
+            if (ev.oscClipboard && document.hasFocus() && navigator.clipboard?.writeText) {
               void navigator.clipboard.writeText(ev.oscClipboard).catch(() => {});
             }
             if (ev.detectedAuthUrl) {
@@ -611,6 +616,21 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     [activeTermId, splitTermId, host.host_id, onShowToast, t]
   );
 
+  const deliverPasteText = useCallback(
+    (pane: "primary" | "split", rawText: string) => {
+      if (!rawText) return;
+      const tid = pane === "split" ? splitTermId : activeTermId;
+      const rt = tid ? runtimesRef.current.get(tid) : undefined;
+      if (!rt) return;
+      if (!skipMultilinePastePrompt && (rawText.includes("\n") || rawText.includes("\r"))) {
+        setPendingMultilinePaste({ pane, text: rawText });
+        return;
+      }
+      sendTextToPane(pane, rt.engine.encodePastePayload(rawText));
+    },
+    [activeTermId, sendTextToPane, skipMultilinePastePrompt, splitTermId]
+  );
+
   const handlePaneKeyDown = useCallback(
     (pane: "primary" | "split", e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
       if (e.nativeEvent.isComposing) return;
@@ -664,7 +684,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             .readText()
             .then((txt) => {
               if (txt) {
-                sendTextToPane(pane, rt.engine.encodePastePayload(txt));
+                deliverPasteText(pane, txt);
               }
             })
             .catch(() => {});
@@ -692,7 +712,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         sendTextToPane(pane, seq);
       }
     },
-    [activeTermId, altArmed, ctrlArmed, onShowToast, sendTextToPane, splitTermId, t]
+    [activeTermId, altArmed, ctrlArmed, deliverPasteText, onShowToast, sendTextToPane, splitTermId, t]
   );
 
   const handlePanePaste = useCallback(
@@ -735,10 +755,10 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       const txt = e.clipboardData?.getData("text/plain") ?? "";
       if (txt) {
         e.preventDefault();
-        sendTextToPane(pane, rt.engine.encodePastePayload(txt));
+        deliverPasteText(pane, txt);
       }
     },
-    [activeTermId, host.host_id, onShowToast, sendTextToPane, splitTermId, t, target.id]
+    [activeTermId, deliverPasteText, host.host_id, host.host_platform, onShowToast, sendTextToPane, splitTermId, t, target.id]
   );
 
   const handleCloseSession = useCallback(
@@ -1201,17 +1221,47 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                 summary?.shell ||
                 t("terminal.untitledSession")}
             </span>
-            {summary?.cwd ? (
+            {rt?.engine.cwd || summary?.cwd ? (
               <span
+                title={rt?.engine.cwd || summary?.cwd}
                 style={{
-                  color: "#64748b",
+                  color: "#7dd3fc",
+                  background: "rgba(56, 189, 248, 0.1)",
+                  border: "1px solid rgba(56, 189, 248, 0.25)",
+                  borderRadius: 999,
+                  padding: "1px 7px",
+                  fontSize: 10.5,
                   fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
                   overflow: "hidden",
                   textOverflow: "ellipsis",
                   whiteSpace: "nowrap",
+                  maxWidth: 260,
                 }}
               >
-                {summary.cwd}
+                {rt?.engine.cwd || summary?.cwd}
+              </span>
+            ) : null}
+            {rt && rt.engine.lastExitCode !== null ? (
+              <span
+                style={{
+                  padding: "1px 6px",
+                  borderRadius: 999,
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+                  background:
+                    rt.engine.lastExitCode === 0
+                      ? "rgba(16, 185, 129, 0.16)"
+                      : "rgba(239, 68, 68, 0.18)",
+                  border:
+                    rt.engine.lastExitCode === 0
+                      ? "1px solid rgba(16, 185, 129, 0.35)"
+                      : "1px solid rgba(248, 113, 113, 0.4)",
+                  color: rt.engine.lastExitCode === 0 ? "#34d399" : "#fca5a5",
+                  flexShrink: 0,
+                }}
+              >
+                exit {rt.engine.lastExitCode}
               </span>
             ) : null}
           </div>
@@ -1310,11 +1360,55 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           }}
         />
 
-        {/* VT Grid with proportional scroll & Alternate-Screen wheel forwarding */}
+        {/* VT Grid with SGR mouse forwarding, proportional scroll & Alternate-Screen wheel forwarding */}
         <div
+          onMouseDown={(ev) => {
+            if (!rt || !rt.engine.isMouseTrackingEnabled() || ev.shiftKey || ev.altKey) return;
+            const rect = ev.currentTarget.getBoundingClientRect();
+            const fontSizePx = isMobile ? 12.5 : 13.5;
+            const charW = measureMonoCharWidth(fontSizePx);
+            const lineH = isMobile ? 17 : 19;
+            const col = Math.floor((ev.clientX - rect.left - 12) / charW) + 1;
+            const row = Math.floor((ev.clientY - rect.top - 8) / lineH) + 1;
+            const seq = rt.engine.encodeMouseEvent(ev.button, col, row, true);
+            if (seq) {
+              ev.preventDefault();
+              focusTerminalInput(pane, true);
+              sendTextToPane(pane, seq);
+            }
+          }}
+          onMouseUp={(ev) => {
+            if (!rt || !rt.engine.isMouseTrackingEnabled() || ev.shiftKey || ev.altKey) return;
+            const rect = ev.currentTarget.getBoundingClientRect();
+            const fontSizePx = isMobile ? 12.5 : 13.5;
+            const charW = measureMonoCharWidth(fontSizePx);
+            const lineH = isMobile ? 17 : 19;
+            const col = Math.floor((ev.clientX - rect.left - 12) / charW) + 1;
+            const row = Math.floor((ev.clientY - rect.top - 8) / lineH) + 1;
+            const seq = rt.engine.encodeMouseEvent(ev.button, col, row, false);
+            if (seq) {
+              ev.preventDefault();
+              sendTextToPane(pane, seq);
+            }
+          }}
           onWheel={(ev) => {
             if (!rt) return;
             const rawLines = Math.max(1, Math.min(6, Math.round(Math.abs(ev.deltaY) / 36)));
+            if (rt.engine.isMouseTrackingEnabled() && !ev.shiftKey && !ev.altKey) {
+              const rect = ev.currentTarget.getBoundingClientRect();
+              const fontSizePx = isMobile ? 12.5 : 13.5;
+              const charW = measureMonoCharWidth(fontSizePx);
+              const lineH = isMobile ? 17 : 19;
+              const col = Math.floor((ev.clientX - rect.left - 12) / charW) + 1;
+              const row = Math.floor((ev.clientY - rect.top - 8) / lineH) + 1;
+              const wheelDir = ev.deltaY < 0 ? "up" : "down";
+              const seq = rt.engine.encodeMouseEvent(0, col, row, true, wheelDir);
+              if (seq) {
+                ev.preventDefault();
+                sendTextToPane(pane, seq.repeat(Math.min(3, rawLines)));
+                return;
+              }
+            }
             if (rt.engine.isAlternateScreen()) {
               const seq = ev.deltaY < 0
                 ? (rt.engine.appCursorKeys ? "\x1bOA" : "\x1b[A")
@@ -1522,6 +1616,48 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
               }}
             >
               {envInfo.mux_version}
+            </span>
+          ) : null}
+          {focusedRuntime?.engine.cwd ? (
+            <span
+              title={focusedRuntime.engine.cwd}
+              style={{
+                padding: "2px 7px",
+                borderRadius: 999,
+                background: "rgba(56, 189, 248, 0.12)",
+                border: "1px solid rgba(56, 189, 248, 0.28)",
+                color: "#7dd3fc",
+                fontSize: 11,
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                maxWidth: 200,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {focusedRuntime.engine.cwd}
+            </span>
+          ) : null}
+          {focusedRuntime && focusedRuntime.engine.lastExitCode !== null ? (
+            <span
+              style={{
+                padding: "2px 7px",
+                borderRadius: 999,
+                background:
+                  focusedRuntime.engine.lastExitCode === 0
+                    ? "rgba(16, 185, 129, 0.16)"
+                    : "rgba(239, 68, 68, 0.18)",
+                border:
+                  focusedRuntime.engine.lastExitCode === 0
+                    ? "1px solid rgba(16, 185, 129, 0.35)"
+                    : "1px solid rgba(248, 113, 113, 0.4)",
+                color: focusedRuntime.engine.lastExitCode === 0 ? "#34d399" : "#fca5a5",
+                fontSize: 11,
+                fontWeight: 600,
+                fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+              }}
+            >
+              exit {focusedRuntime.engine.lastExitCode}
             </span>
           ) : null}
           {telemetry ? (
@@ -2065,7 +2201,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
                   try {
                     const txt = await navigator.clipboard.readText();
                     if (txt) {
-                      sendTextToPane(focusedPane, focusedRuntime.engine.encodePastePayload(txt));
+                      deliverPasteText(focusedPane, txt);
                     }
                   } catch {
                     // ignore permission error
@@ -2089,6 +2225,127 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           </div>
         </>
       )}
+
+      {/* Multiline Paste Confirmation Guard (`docs/11` §7) */}
+      {pendingMultilinePaste ? (
+        <div
+          onClick={() => setPendingMultilinePaste(null)}
+          style={{
+            position: "fixed",
+            inset: 0,
+            zIndex: 92,
+            background: "rgba(2, 6, 23, 0.74)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            padding: 16,
+          }}
+        >
+          <div
+            onClick={(ev) => ev.stopPropagation()}
+            style={{
+              maxWidth: 480,
+              width: "100%",
+              borderRadius: 14,
+              background: "#0f172a",
+              border: "1px solid rgba(251, 191, 36, 0.42)",
+              padding: "18px 18px",
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+            }}
+          >
+            <div style={{ fontSize: 14.5, fontWeight: 700, color: "#fef3c7" }}>
+              {t("terminal.multilinePasteTitle", {
+                lines: pendingMultilinePaste.text.split(/\r?\n/).length,
+              })}
+            </div>
+            <div style={{ fontSize: 12.5, color: "#94a3b8", lineHeight: 1.5 }}>
+              {t("terminal.multilinePasteDesc")}
+            </div>
+            <pre
+              style={{
+                margin: 0,
+                padding: "8px 10px",
+                borderRadius: 8,
+                background: "#020617",
+                border: "1px solid rgba(148, 163, 184, 0.2)",
+                color: "#e2e8f0",
+                fontSize: 11.5,
+                fontFamily: TERM_FONT_STACK,
+                maxHeight: 180,
+                overflow: "auto",
+                whiteSpace: "pre-wrap",
+                wordBreak: "break-all",
+              }}
+            >
+              {pendingMultilinePaste.text.slice(0, 4000)}
+            </pre>
+            <label
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 7,
+                fontSize: 12,
+                color: "#cbd5e1",
+                cursor: "pointer",
+              }}
+            >
+              <input
+                type="checkbox"
+                checked={skipMultilinePastePrompt}
+                onChange={(ev) => setSkipMultilinePastePrompt(ev.target.checked)}
+              />
+              <span>{t("terminal.multilinePasteSkipSession")}</span>
+            </label>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingMultilinePaste(null);
+                  focusTerminalInput(focusedPane);
+                }}
+                style={{
+                  padding: "7px 14px",
+                  borderRadius: 8,
+                  border: "1px solid rgba(148, 163, 184, 0.28)",
+                  background: "transparent",
+                  color: "#cbd5e1",
+                  fontSize: 12.5,
+                  cursor: "pointer",
+                }}
+              >
+                {t("terminal.closeCancelBtn")}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const req = pendingMultilinePaste;
+                  setPendingMultilinePaste(null);
+                  const tid = req.pane === "split" ? splitTermId : activeTermId;
+                  const rt = tid ? runtimesRef.current.get(tid) : undefined;
+                  if (rt) {
+                    sendTextToPane(req.pane, rt.engine.encodePastePayload(req.text));
+                  }
+                  focusTerminalInput(req.pane);
+                }}
+                style={{
+                  padding: "7px 14px",
+                  borderRadius: 8,
+                  border: "1px solid rgba(56, 189, 248, 0.45)",
+                  background: "rgba(56, 189, 248, 0.22)",
+                  color: "#e0f2fe",
+                  fontSize: 12.5,
+                  fontWeight: 600,
+                  cursor: "pointer",
+                }}
+              >
+                {t("terminal.multilinePasteConfirm")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {/* 3-Way Close Session Modal (`Detach & Keep Running` vs `Close & Terminate Process` vs `Cancel`) */}
       {closePromptSession ? (
