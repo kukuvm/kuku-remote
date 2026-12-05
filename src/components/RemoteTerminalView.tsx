@@ -7,7 +7,7 @@ import {
   type ClipboardEvent as ReactClipboardEvent,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
-import { remoteApi } from "../api/remote";
+import { copyTextSafe, pasteTextSafe, remoteApi } from "../api/remote";
 import type {
   ConnectedHostView,
   RemoteSystemTelemetry,
@@ -145,6 +145,8 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
   const splitInputRef = useRef<HTMLTextAreaElement | null>(null);
   const bootInitializedRef = useRef<string>("");
   const prevHostConnectedRef = useRef<boolean>(host.connected);
+  const reattachingRef = useRef<boolean>(false);
+  const lastPasteAtRef = useRef<number>(0);
 
   const availableShells = useMemo(() => {
     if (envInfo && envInfo.available_shells.length > 0) {
@@ -431,19 +433,24 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       setLifecycleStage("resume");
       return;
     }
-    if (host.connected && (!wasConnected || lifecycleStage === "resume")) {
+    if (host.connected && (!wasConnected || lifecycleStage === "resume") && !reattachingRef.current) {
+      reattachingRef.current = true;
       void (async () => {
-        if (activeTermId) {
-          const ok = await handleAttachExisting(activeTermId, false, true);
-          if (ok) {
-            if (splitTermId) {
-              await handleAttachExisting(splitTermId, true, true);
+        try {
+          if (activeTermId) {
+            const ok = await handleAttachExisting(activeTermId, false, true);
+            if (ok) {
+              if (splitTermId) {
+                await handleAttachExisting(splitTermId, true, true);
+              }
+              setLifecycleStage("ready");
+              return;
             }
-            setLifecycleStage("ready");
-            return;
           }
+          setBootNonce((n) => n + 1);
+        } finally {
+          reattachingRef.current = false;
         }
-        setBootNonce((n) => n + 1);
       })();
     }
   }, [activeTermId, handleAttachExisting, host.connected, lifecycleStage, splitTermId]);
@@ -555,8 +562,19 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
             rt.exitedCode = poll.exit_code ?? rt.exitedCode;
             rt.exitedReason = poll.exit_reason ?? "exited";
           }
-        } catch {
-          // ignore transient poll error during reconnect
+        } catch (pollErr) {
+          // If silent Relay -> Direct P2P upgrade swapped the underlying KRP socket, re-attach seamlessly at knownOffset
+          if (
+            !cancelled &&
+            host.connected &&
+            !reattachingRef.current &&
+            String(pollErr).toLowerCase().includes("no attached terminal")
+          ) {
+            reattachingRef.current = true;
+            void handleAttachExisting(tid, tid === splitTermId, true).finally(() => {
+              reattachingRef.current = false;
+            });
+          }
         }
       }
       if (anyData && !cancelled) {
@@ -572,35 +590,44 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
     };
-  }, [host.host_id, activeTermId, splitTermId, lifecycleStage]);
+  }, [host.connected, host.host_id, activeTermId, splitTermId, lifecycleStage, handleAttachExisting]);
 
-  // Responsive PTY resize observer (`OP_TERM_RESIZE`)
+  // Responsive PTY resize observer (`OP_TERM_RESIZE`), bound whenever `lifecycleStage === "ready"` mounts `primaryBoxRef`
   useEffect(() => {
+    if (lifecycleStage !== "ready") return;
     const el = primaryBoxRef.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
+    if (!el) return;
     let debounce = 0;
+    const syncPtySize = () => {
+      const curEl = primaryBoxRef.current;
+      if (!curEl) return;
+      const rect = curEl.getBoundingClientRect();
+      const pxW = Math.max(0, Math.round(splitTermId ? rect.width / 2 - 12 : rect.width));
+      const pxH = Math.max(0, Math.round(rect.height));
+      const { cols, rows } = computeGridDimensions(Boolean(splitTermId));
+      for (const tid of [activeTermId, splitTermId]) {
+        if (!tid) continue;
+        const rt = runtimesRef.current.get(tid);
+        if (rt && rt.engine.resize(cols, rows)) {
+          void remoteApi
+            .resizeRemoteTerminal(host.host_id, rt.termNum, cols, rows, pxW, pxH)
+            .catch(() => {});
+          setRenderTick((n) => (n + 1) & 0xfffffff);
+        }
+      }
+    };
+    syncPtySize();
+    if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(() => {
       if (debounce) window.clearTimeout(debounce);
-      debounce = window.setTimeout(() => {
-        const { cols, rows } = computeGridDimensions(Boolean(splitTermId));
-        for (const tid of [activeTermId, splitTermId]) {
-          if (!tid) continue;
-          const rt = runtimesRef.current.get(tid);
-          if (rt && rt.engine.resize(cols, rows)) {
-            void remoteApi
-              .resizeRemoteTerminal(host.host_id, rt.termNum, cols, rows)
-              .catch(() => {});
-            setRenderTick((n) => (n + 1) & 0xfffffff);
-          }
-        }
-      }, 90);
+      debounce = window.setTimeout(syncPtySize, 80);
     });
     ro.observe(el);
     return () => {
       if (debounce) window.clearTimeout(debounce);
       ro.disconnect();
     };
-  }, [activeTermId, splitTermId, computeGridDimensions, host.host_id]);
+  }, [lifecycleStage, activeTermId, splitTermId, computeGridDimensions, host.host_id]);
 
   const sendTextToPane = useCallback(
     (pane: "primary" | "split", rawText: string) => {
@@ -643,9 +670,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         isPlainCtrlC
       ) {
         const sel = window.getSelection()?.toString() ?? "";
-        if (sel && navigator.clipboard?.writeText) {
+        if (sel) {
           e.preventDefault();
-          void navigator.clipboard.writeText(sel).catch(() => {});
+          void copyTextSafe(sel);
           if (isPlainCtrlC) {
             window.getSelection()?.removeAllRanges();
           }
@@ -676,19 +703,38 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         }
       }
 
-      // Explicit Ctrl+Shift+V paste for Windows WebView2 & Linux WebKitGTK (which do not fire native onPaste)
-      if (e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === "v" || e.key === "V")) {
+      // Explicit Ctrl+Shift+V & Shift+Insert paste (Windows WebView2 & Linux WebKitGTK do not fire native onPaste)
+      const isCtrlShiftV =
+        e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey && (e.key === "v" || e.key === "V");
+      const isShiftInsert =
+        e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === "Insert";
+      if (isCtrlShiftV || isShiftInsert) {
         e.preventDefault();
-        if (navigator.clipboard?.readText) {
-          void navigator.clipboard
-            .readText()
+        lastPasteAtRef.current = Date.now();
+        void pasteTextSafe()
+          .then((txt) => {
+            if (txt) {
+              deliverPasteText(pane, txt);
+            }
+          })
+          .catch(() => {});
+        return;
+      }
+
+      // macOS Cmd+V fallback when native WebView menu does not dispatch onPaste
+      if (e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && (e.key === "v" || e.key === "V")) {
+        const keyAt = Date.now();
+        window.setTimeout(() => {
+          if (lastPasteAtRef.current >= keyAt) return;
+          lastPasteAtRef.current = Date.now();
+          void pasteTextSafe()
             .then((txt) => {
               if (txt) {
                 deliverPasteText(pane, txt);
               }
             })
             .catch(() => {});
-        }
+        }, 45);
         return;
       }
 
@@ -717,6 +763,11 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
   const handlePanePaste = useCallback(
     async (pane: "primary" | "split", e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+      if (Date.now() - lastPasteAtRef.current < 40) {
+        e.preventDefault();
+        return;
+      }
+      lastPasteAtRef.current = Date.now();
       const tid = pane === "split" ? splitTermId : activeTermId;
       const rt = tid ? runtimesRef.current.get(tid) : undefined;
       if (!rt) return;
@@ -1145,18 +1196,17 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
         onContextMenu={(ev) => {
           ev.preventDefault();
           const sel = window.getSelection()?.toString() ?? "";
-          if (sel && navigator.clipboard?.writeText) {
-            void navigator.clipboard.writeText(sel).catch(() => {});
+          if (sel) {
+            void copyTextSafe(sel);
             window.getSelection()?.removeAllRanges();
             onShowToast(t("terminal.copiedSelection"));
             return;
           }
-          if (rt && navigator.clipboard?.readText) {
-            void navigator.clipboard
-              .readText()
+          if (rt) {
+            void pasteTextSafe()
               .then((txt) => {
                 if (txt) {
-                  sendTextToPane(pane, rt.engine.encodePastePayload(txt));
+                  deliverPasteText(pane, txt);
                 }
               })
               .catch(() => {});
@@ -2197,9 +2247,9 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
               <button
                 type="button"
                 onClick={async () => {
-                  if (!focusedRuntime || !navigator.clipboard?.readText) return;
+                  if (!focusedRuntime) return;
                   try {
-                    const txt = await navigator.clipboard.readText();
+                    const txt = await pasteTextSafe();
                     if (txt) {
                       deliverPasteText(focusedPane, txt);
                     }

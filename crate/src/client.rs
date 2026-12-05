@@ -10,7 +10,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use flate2::read::ZlibDecoder;
@@ -37,6 +37,492 @@ use crate::ws::{
 /// Little-Endian magic `"H264"` (`0x34363248`) prefixed to localhost `frame_ws` hardware-decoded
 /// H.264 Annex-B packets: `[magic(4B), width(4B), height(4B), seq(4B), flags(4B), annex_b...]`.
 pub const LIVE_H264_PACKET_MAGIC: u32 = 0x3436_3248;
+
+/// Payload emitted to the frontend (`"remote-auth-pending"`) when an outbound connection enters
+/// simultaneous host top-right manual approval + interactive security code / password entry.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct AuthPendingNotice {
+    pub attempt_id: String,
+    pub host_id: String,
+    pub host_name: String,
+    pub request_id: String,
+    pub timeout_secs: u16,
+    pub credential_accepted: bool,
+    pub manual_approval_active: bool,
+}
+
+tokio::task_local! {
+    static SCOPED_CONNECT_ATTEMPT_ID: String;
+}
+
+/// Scopes an explicit `attempt_id` across a multi-path connection race (`smart_connect_mesh_node`, etc.).
+pub async fn with_connect_attempt_id<F, T>(attempt_id: String, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    SCOPED_CONNECT_ATTEMPT_ID.scope(attempt_id, fut).await
+}
+
+/// Returns the task-local `attempt_id` if scoped, or `None`.
+pub fn current_connect_attempt_id() -> Option<String> {
+    SCOPED_CONNECT_ATTEMPT_ID
+        .try_with(|id| id.clone())
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+#[allow(clippy::type_complexity)]
+static AUTH_PENDING_NOTIFIER: OnceLock<
+    RwLock<Option<Arc<dyn Fn(AuthPendingNotice) + Send + Sync>>>,
+> = OnceLock::new();
+
+/// Registers the global callback invoked whenever a KRP connection enters `AuthPending`.
+pub fn set_auth_pending_notifier(cb: Arc<dyn Fn(AuthPendingNotice) + Send + Sync>) {
+    let lock = AUTH_PENDING_NOTIFIER.get_or_init(|| RwLock::new(None));
+    if let Ok(mut g) = lock.write() {
+        *g = Some(cb);
+    }
+}
+
+fn auth_pending_notifier() -> Option<Arc<dyn Fn(AuthPendingNotice) + Send + Sync>> {
+    AUTH_PENDING_NOTIFIER
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .and_then(|g| g.clone())
+}
+
+enum PendingAuthCmd {
+    Submit {
+        pin: String,
+        trust_device: Option<bool>,
+        reply_tx: oneshot::Sender<Result<(), String>>,
+    },
+    Cancel,
+}
+
+#[derive(Clone)]
+struct PendingAuthEntry {
+    reg_seq: u64,
+    attempt_id: String,
+    host_id: String,
+    cmd_tx: mpsc::UnboundedSender<PendingAuthCmd>,
+}
+
+struct PendingInteractiveAuthRegistry {
+    next_seq: u64,
+    entries: Vec<PendingAuthEntry>,
+}
+
+static PENDING_AUTH_REGISTRY: OnceLock<Mutex<PendingInteractiveAuthRegistry>> = OnceLock::new();
+
+fn pending_auth_registry() -> &'static Mutex<PendingInteractiveAuthRegistry> {
+    PENDING_AUTH_REGISTRY.get_or_init(|| {
+        Mutex::new(PendingInteractiveAuthRegistry {
+            next_seq: 1,
+            entries: Vec::new(),
+        })
+    })
+}
+
+struct PendingAuthRegistrationGuard {
+    reg_seq: u64,
+}
+
+impl Drop for PendingAuthRegistrationGuard {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = pending_auth_registry().lock() {
+            reg.entries.retain(|e| e.reg_seq != self.reg_seq);
+        }
+    }
+}
+
+fn register_pending_interactive_auth(
+    attempt_id: String,
+    host_id: String,
+    cmd_tx: mpsc::UnboundedSender<PendingAuthCmd>,
+) -> PendingAuthRegistrationGuard {
+    let mut reg = pending_auth_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.entries.retain(|e| !e.cmd_tx.is_closed());
+    let seq = reg.next_seq;
+    reg.next_seq = reg.next_seq.wrapping_add(1).max(1);
+    reg.entries.push(PendingAuthEntry {
+        reg_seq: seq,
+        attempt_id,
+        host_id,
+        cmd_tx,
+    });
+    PendingAuthRegistrationGuard { reg_seq: seq }
+}
+
+/// Submits a Security Code (`安全码`) or Custom Password (`连接密码`) onto an active `AuthPending`
+/// handshake without tearing down the established E2EE channel or cancelling host manual approval
+/// unless verification succeeds.
+pub async fn submit_pending_auth(
+    attempt_id: Option<&str>,
+    host_id: Option<&str>,
+    pin: &str,
+    trust_device: Option<bool>,
+) -> Result<(), String> {
+    let clean_pin = pin.trim().to_owned();
+    if clean_pin.is_empty() {
+        return Err("请输入安全码或连接密码".into());
+    }
+    let att_opt = attempt_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let hid_opt = host_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    Box::pin(async move {
+        let target_tx = {
+            let mut reg = pending_auth_registry()
+                .lock()
+                .map_err(|_| "认证状态注册表繁忙".to_owned())?;
+            reg.entries.retain(|e| !e.cmd_tx.is_closed());
+            let matched = if let Some(ref aid) = att_opt {
+                reg.entries.iter().rev().find(|e| &e.attempt_id == aid)
+            } else {
+                None
+            }
+            .or_else(|| {
+                hid_opt
+                    .as_ref()
+                    .and_then(|hid| reg.entries.iter().rev().find(|e| &e.host_id == hid))
+            })
+            .or_else(|| {
+                if reg.entries.len() == 1 {
+                    reg.entries.last()
+                } else {
+                    None
+                }
+            })
+            .cloned();
+            matched.map(|e| e.cmd_tx)
+        };
+        let Some(cmd_tx) = target_tx else {
+            return Err("当前远控连接验证已结束或超时，请重新发起连接".into());
+        };
+        let (reply_tx, reply_rx) = oneshot::channel();
+        cmd_tx
+            .send(PendingAuthCmd::Submit {
+                pin: clean_pin,
+                trust_device,
+                reply_tx,
+            })
+            .map_err(|_| "远控连接验证通道已关闭，请重新连接".to_owned())?;
+        match tokio::time::timeout(Duration::from_secs(12), reply_rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err("远控连接已关闭".into()),
+            Err(_) => Err("验证响应超时，请重试".into()),
+        }
+    })
+    .await
+}
+
+/// Cancels an active `AuthPending` handshake from the controller side, immediately closing the
+/// underlying WebSocket so the controlled host dismisses its top-right approval banner right away.
+pub fn cancel_pending_auth(attempt_id: Option<&str>, host_id: Option<&str>) -> bool {
+    let att_opt = attempt_id.map(str::trim).filter(|s| !s.is_empty());
+    let hid_opt = host_id.map(str::trim).filter(|s| !s.is_empty());
+    let Ok(mut reg) = pending_auth_registry().lock() else {
+        return false;
+    };
+    reg.entries.retain(|e| !e.cmd_tx.is_closed());
+    let mut cancelled_any = false;
+    let total_len = reg.entries.len();
+    reg.entries.retain(|e| {
+        let should_cancel = if let Some(aid) = att_opt {
+            e.attempt_id == aid
+        } else if let Some(hid) = hid_opt {
+            e.host_id == hid || total_len == 1
+        } else {
+            true
+        };
+        if should_cancel {
+            let _ = e.cmd_tx.send(PendingAuthCmd::Cancel);
+            cancelled_any = true;
+            false
+        } else {
+            true
+        }
+    });
+    cancelled_any
+}
+
+fn format_handshake_rpc_error(code: &str, message: &str) -> String {
+    let c = code.trim();
+    let m = message.trim();
+    if c.is_empty() || c == "unauthorized" || m.contains(c) {
+        m.to_owned()
+    } else {
+        format!("{c}: {m}")
+    }
+}
+
+pub(crate) enum KrpProbeStage {
+    Ready(Arc<KrpRemoteClient>),
+    AuthPending(Box<PendingKrpHandshake>),
+}
+
+impl KrpProbeStage {
+    pub(crate) fn host_id(&self) -> &str {
+        match self {
+            KrpProbeStage::Ready(c) => &c.host_id,
+            KrpProbeStage::AuthPending(p) => &p.host_id,
+        }
+    }
+
+    pub(crate) fn handshake_rtt_ms(&self) -> u32 {
+        match self {
+            KrpProbeStage::Ready(c) => c.handshake_rtt_ms,
+            KrpProbeStage::AuthPending(p) => p.handshake_rtt_ms,
+        }
+    }
+
+    pub(crate) fn abort(self) {
+        match self {
+            KrpProbeStage::Ready(c) => c.disconnect(),
+            KrpProbeStage::AuthPending(p) => drop(p),
+        }
+    }
+
+    pub(crate) async fn finish(self) -> Result<Arc<KrpRemoteClient>, String> {
+        match self {
+            KrpProbeStage::Ready(c) => Ok(c),
+            KrpProbeStage::AuthPending(p) => Box::pin(p.await_welcome()).await,
+        }
+    }
+}
+
+pub(crate) struct PendingKrpHandshake {
+    attempt_id: String,
+    endpoint: String,
+    via_relay: bool,
+    transport_kind: TransportPathKind,
+    shared_udp_transport: Option<Arc<crate::udp_stream::SharedClientUdpTransport>>,
+    relay_caps: Option<kuku_proto::RelayTransportCapabilities>,
+    reader: tokio::io::ReadHalf<crate::ws::WsStream>,
+    writer: tokio::io::WriteHalf<crate::ws::WsStream>,
+    rx_buf: Vec<u8>,
+    rx_frag: Option<(u8, Vec<u8>)>,
+    chunk: Vec<u8>,
+    e2ee_tx: Option<crate::e2ee::KrpE2eeHalfCipher>,
+    e2ee_rx: Option<crate::e2ee::KrpE2eeHalfCipher>,
+    e2ee_tid: Option<[u8; 32]>,
+    tid_val: [u8; 32],
+    handshake_rtt_ms: u32,
+    host_id: String,
+    host_name: String,
+    request_id: String,
+    timeout_secs: u16,
+    credential_accepted: bool,
+    manual_approval_active: bool,
+}
+
+impl PendingKrpHandshake {
+    async fn await_welcome(mut self) -> Result<Arc<KrpRemoteClient>, String> {
+        let notifier = auth_pending_notifier();
+        if notifier.is_none() && !self.manual_approval_active {
+            let _ = write_ws_frame(&mut self.writer, 0x8, &[], true).await;
+            return Err("pin_or_token_required: 请输入被控端安全码或连接密码".into());
+        }
+
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PendingAuthCmd>();
+        let _reg_guard = register_pending_interactive_auth(
+            self.attempt_id.clone(),
+            self.host_id.clone(),
+            cmd_tx,
+        );
+        if let Some(cb) = notifier {
+            cb(AuthPendingNotice {
+                attempt_id: self.attempt_id.clone(),
+                host_id: self.host_id.clone(),
+                host_name: self.host_name.clone(),
+                request_id: self.request_id.clone(),
+                timeout_secs: self.timeout_secs.max(1),
+                credential_accepted: self.credential_accepted,
+                manual_approval_active: self.manual_approval_active,
+            });
+        }
+
+        let wait_secs = u64::from(self.timeout_secs.max(30)).saturating_add(3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+        let mut pending_submit_reply: Option<oneshot::Sender<Result<(), String>>> = None;
+
+        let welcome_msg = 'wait_welcome: loop {
+            while let Some(frame) =
+                try_pop_ws_frame_stateful(&mut self.rx_buf, &mut self.rx_frag)
+                    .map_err(|e| e.to_string())?
+            {
+                match frame {
+                    WsFrame::Ping(p) => {
+                        let _ = write_ws_frame(&mut self.writer, 0xA, &p, true).await;
+                    }
+                    WsFrame::Close => {
+                        let err_msg = "远控连接在等待授权期间已关闭".to_owned();
+                        if let Some(tx) = pending_submit_reply.take() {
+                            let _ = tx.send(Err(err_msg.clone()));
+                        }
+                        return Err(err_msg);
+                    }
+                    WsFrame::Binary(b) if self.e2ee_rx.is_some() => {
+                        let (inner_op, plain) = self
+                            .e2ee_rx
+                            .as_mut()
+                            .expect("e2ee_rx present")
+                            .open(&b)?;
+                        if inner_op == crate::e2ee::E2EE_INNER_TEXT {
+                            let t = String::from_utf8(plain).map_err(|e| e.to_string())?;
+                            let parsed: KrpRpcMessage =
+                                serde_json::from_str(&t).map_err(|e| e.to_string())?;
+                            match parsed {
+                                w @ KrpRpcMessage::Welcome { .. } => {
+                                    if let Some(tx) = pending_submit_reply.take() {
+                                        let _ = tx.send(Ok(()));
+                                    }
+                                    break 'wait_welcome w;
+                                }
+                                KrpRpcMessage::Error { code, message } => {
+                                    if code == "invalid_pin_or_token"
+                                        && let Some(tx) = pending_submit_reply.take()
+                                    {
+                                        let _ = tx.send(Err(message));
+                                        continue;
+                                    }
+                                    let formatted = format_handshake_rpc_error(&code, &message);
+                                    if let Some(tx) = pending_submit_reply.take() {
+                                        let _ = tx.send(Err(formatted.clone()));
+                                    }
+                                    let _ = write_ws_frame(&mut self.writer, 0x8, &[], true).await;
+                                    return Err(formatted);
+                                }
+                                KrpRpcMessage::AuthPending { .. } => {}
+                                other => {
+                                    let err = format!("unexpected auth message: {other:?}");
+                                    if let Some(tx) = pending_submit_reply.take() {
+                                        let _ = tx.send(Err(err.clone()));
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                    WsFrame::Text(_) if self.e2ee_rx.is_some() => {
+                        let err = "rejected unencrypted text frame on E2EE session".to_owned();
+                        if let Some(tx) = pending_submit_reply.take() {
+                            let _ = tx.send(Err(err.clone()));
+                        }
+                        return Err(err);
+                    }
+                    _ => {}
+                }
+            }
+
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(PendingAuthCmd::Cancel) => {
+                            let _ = write_ws_frame(&mut self.writer, 0x8, &[], true).await;
+                            let cancel_err = "connection_cancelled: 已取消远控连接验证".to_owned();
+                            if let Some(tx) = pending_submit_reply.take() {
+                                let _ = tx.send(Err(cancel_err.clone()));
+                            }
+                            return Err(cancel_err);
+                        }
+                        Some(PendingAuthCmd::Submit { mut pin, trust_device, reply_tx }) => {
+                            let binding = crate::e2ee::compute_pin_channel_binding(&self.tid_val, pin.trim());
+                            crate::e2ee::zeroize_string(&mut pin);
+                            let submit_req = KrpRpcRequest::SubmitAuth {
+                                pin_channel_binding_hex: binding,
+                                trust_this_device: trust_device,
+                            };
+                            let submit_json = match serde_json::to_string(&submit_req) {
+                                Ok(j) => j,
+                                Err(e) => {
+                                    let _ = reply_tx.send(Err(e.to_string()));
+                                    continue;
+                                }
+                            };
+                            let send_res = if let Some(ref mut cipher) = self.e2ee_tx {
+                                match cipher.seal(crate::e2ee::E2EE_INNER_TEXT, submit_json.as_bytes()) {
+                                    Ok(sealed) => write_ws_frame(&mut self.writer, 0x2, &sealed, true).await,
+                                    Err(e) => {
+                                        let _ = reply_tx.send(Err(e));
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                write_ws_frame(&mut self.writer, 0x1, submit_json.as_bytes(), true).await
+                            };
+                            if let Err(e) = send_res {
+                                let msg = format!("发送验证凭据失败: {e}");
+                                let _ = reply_tx.send(Err(msg.clone()));
+                                return Err(msg);
+                            }
+                            if let Some(prev_tx) = pending_submit_reply.replace(reply_tx) {
+                                let _ = prev_tx.send(Err("已提交新的验证请求".into()));
+                            }
+                        }
+                        None => {}
+                    }
+                }
+                read_res = reader_read_chunk(&mut self.reader, &mut self.chunk) => {
+                    match read_res {
+                        Ok(0) => {
+                            let err = "被控端已关闭验证连接".to_owned();
+                            if let Some(tx) = pending_submit_reply.take() {
+                                let _ = tx.send(Err(err.clone()));
+                            }
+                            return Err(err);
+                        }
+                        Ok(n) => {
+                            self.rx_buf.extend_from_slice(&self.chunk[..n]);
+                        }
+                        Err(e) => {
+                            if let Some(tx) = pending_submit_reply.take() {
+                                let _ = tx.send(Err(e.clone()));
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    let _ = write_ws_frame(&mut self.writer, 0x8, &[], true).await;
+                    let timeout_err = "manual_rejected: 等待被控端授权超时（30秒）".to_owned();
+                    if let Some(tx) = pending_submit_reply.take() {
+                        let _ = tx.send(Err(timeout_err.clone()));
+                    }
+                    return Err(timeout_err);
+                }
+            }
+        };
+
+        KrpRemoteClient::finalize_connected_session(
+            &self.endpoint,
+            self.via_relay,
+            self.transport_kind,
+            self.shared_udp_transport,
+            self.relay_caps,
+            self.reader,
+            self.writer,
+            self.rx_buf,
+            self.rx_frag,
+            self.chunk,
+            self.e2ee_tx,
+            self.e2ee_rx,
+            self.e2ee_tid,
+            self.tid_val,
+            self.handshake_rtt_ms,
+            welcome_msg,
+        )
+    }
+}
+
+async fn reader_read_chunk(
+    reader: &mut tokio::io::ReadHalf<crate::ws::WsStream>,
+    chunk: &mut [u8],
+) -> Result<usize, String> {
+    reader.read(chunk).await.map_err(|e| e.to_string())
+}
 
 #[derive(Debug, Clone)]
 pub struct DecodedRemoteFrame {
@@ -73,15 +559,78 @@ pub struct RemoteCapturedSnapshot {
 /// traveling on a sibling striped TCP media lane to finish arriving (even across TCP retransmits)
 /// before declaring a genuine sequence gap / requesting an IDR keyframe.
 const STRIPED_REORDER_GRACE: Duration = Duration::from_millis(160);
+/// Grace window (`35ms`) when `UdpVideoReassembler` actively holds fragments for `expected_seq`
+/// so 1-RTT selective NACK/RTX can finish reassembling a multi-packet frame without a PLI burst.
+const UDP_MULTIPACKET_REASM_GRACE: Duration = Duration::from_millis(35);
+/// Micro-reorder grace (`10ms`) when a single newer UDP P-frame arrived with zero fragments of
+/// `expected_seq` in `UdpVideoReassembler` (`0ms` immediate PLI once `hq.len() >= 2`).
+const UDP_SINGLE_PKT_DROP_GRACE: Duration = Duration::from_millis(10);
+
+/// Extracts Annex-B NAL unit payloads (stripped of `00 00 01` / `00 00 00 01` start codes and
+/// trailing zero padding) for lightweight SPS/PPS/VPS/IDR inspection.
+fn split_annex_b_nalus(annex_b: &[u8]) -> Vec<&[u8]> {
+    let len = annex_b.len();
+    let mut nalus = Vec::new();
+    let mut i = 0usize;
+    let mut nal_start: Option<usize> = None;
+
+    while i + 2 < len {
+        if annex_b[i] == 0 && annex_b[i + 1] == 0 {
+            let sc_len = if annex_b[i + 2] == 1 {
+                3
+            } else if i + 3 < len && annex_b[i + 2] == 0 && annex_b[i + 3] == 1 {
+                4
+            } else {
+                0
+            };
+            if sc_len > 0 {
+                if let Some(s) = nal_start {
+                    let mut end = i;
+                    while end > s && annex_b[end - 1] == 0 {
+                        end -= 1;
+                    }
+                    if end > s {
+                        nalus.push(&annex_b[s..end]);
+                    }
+                }
+                nal_start = Some(i + sc_len);
+                i += sc_len;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if let Some(s) = nal_start {
+        let mut end = len;
+        while end > s && annex_b[end - 1] == 0 {
+            end -= 1;
+        }
+        if end > s {
+            nalus.push(&annex_b[s..end]);
+        }
+    }
+    nalus
+}
+
+const MAX_NON_DESTRUCTIVE_H264_RING: usize = 96;
 
 /// Shared lock-free-seq latest frame buffer consumed by UI canvas or `RemotePhoneVmControl`.
 ///
-/// Supports both decoded RGBA frames (single latest slot) and ordered H.264 Annex-B access units
-/// (bounded sorted reorder queue preserving P-frame dependencies across striped parallel TCP lanes).
+/// Supports both decoded RGBA frames (single latest slot) and non-destructive ordered H.264/HEVC
+/// Annex-B access units (retaining from the latest IDR keyframe up to a bounded ring cap with
+/// cached `SPS/PPS`/`VPS` parameter sets so reconnecting or multi-window `frame_ws` viewers never
+/// steal P-frames from each other or feed orphan P-frames to `WebCodecs`).
 pub struct LatestRemoteFrameStore {
     inner: RwLock<Option<DecodedRemoteFrame>>,
     h264_queue: Mutex<VecDeque<(EncodedH264Frame, Instant)>>,
+    #[allow(clippy::type_complexity)]
+    cached_h264_params: Mutex<(Option<Vec<u8>>, Option<Vec<u8>>)>,
+    #[allow(clippy::type_complexity)]
+    cached_hevc_params: Mutex<(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)>,
+    h264_stream_active: AtomicBool,
     last_delivered_h264_seq: AtomicU32,
+    striped_tcp_mode: AtomicBool,
+    reasm_oldest_inflight_seq: AtomicU32,
     last_pli_gap: Mutex<Option<(u32, Instant)>>,
     last_arrival_ms: AtomicU64,
     recent_intervals_ms: Mutex<VecDeque<u64>>,
@@ -93,8 +642,13 @@ impl Default for LatestRemoteFrameStore {
         let (seq_tx, _) = tokio::sync::watch::channel(0u32);
         Self {
             inner: RwLock::new(None),
-            h264_queue: Mutex::new(VecDeque::with_capacity(64)),
+            h264_queue: Mutex::new(VecDeque::with_capacity(MAX_NON_DESTRUCTIVE_H264_RING)),
+            cached_h264_params: Mutex::new((None, None)),
+            cached_hevc_params: Mutex::new((None, None, None)),
+            h264_stream_active: AtomicBool::new(false),
             last_delivered_h264_seq: AtomicU32::new(0),
+            striped_tcp_mode: AtomicBool::new(false),
+            reasm_oldest_inflight_seq: AtomicU32::new(0),
             last_pli_gap: Mutex::new(None),
             last_arrival_ms: AtomicU64::new(0),
             recent_intervals_ms: Mutex::new(VecDeque::with_capacity(32)),
@@ -160,10 +714,12 @@ impl LatestRemoteFrameStore {
 
     pub fn store(&self, frame: DecodedRemoteFrame) {
         self.record_arrival_now();
+        self.h264_stream_active.store(false, Ordering::Relaxed);
         if let Ok(mut hq) = self.h264_queue.lock() {
             hq.clear();
         }
         self.last_delivered_h264_seq.store(0, Ordering::Relaxed);
+        self.reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
         if let Ok(mut g) = self.last_pli_gap.lock() {
             *g = None;
         }
@@ -173,25 +729,187 @@ impl LatestRemoteFrameStore {
         self.seq_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    pub fn store_h264(&self, frame: EncodedH264Frame) {
+    pub fn set_striped_tcp_mode(&self, enabled: bool) {
+        self.striped_tcp_mode.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn is_striped_tcp_mode(&self) -> bool {
+        self.striped_tcp_mode.load(Ordering::Relaxed)
+    }
+
+    pub fn set_reasm_oldest_inflight_seq(&self, seq: u32) {
+        self.reasm_oldest_inflight_seq.store(seq, Ordering::Relaxed);
+    }
+
+    pub fn last_delivered_h264_seq(&self) -> u32 {
+        self.last_delivered_h264_seq.load(Ordering::Relaxed)
+    }
+
+    fn normalize_and_cache_parameter_sets(&self, frame: &mut EncodedH264Frame) -> bool {
+        let nalus = split_annex_b_nalus(&frame.annex_b);
+        if frame.is_hevc {
+            let mut found_vps: Option<&[u8]> = None;
+            let mut found_sps: Option<&[u8]> = None;
+            let mut found_pps: Option<&[u8]> = None;
+            let mut has_irap = false;
+            let mut has_vcl = false;
+            for nalu in nalus {
+                if nalu.len() < 2 {
+                    continue;
+                }
+                let nal_type = (nalu[0] >> 1) & 0x3f;
+                match nal_type {
+                    32 => found_vps = Some(nalu),
+                    33 => found_sps = Some(nalu),
+                    34 => found_pps = Some(nalu),
+                    16..=21 => {
+                        has_irap = true;
+                        has_vcl = true;
+                    }
+                    0..=31 => {
+                        has_vcl = true;
+                    }
+                    _ => {}
+                }
+            }
+            let cached_triple = if let Ok(mut g) = self.cached_hevc_params.lock() {
+                if let Some(v) = found_vps {
+                    g.0 = Some(v.to_vec());
+                }
+                if let Some(s) = found_sps {
+                    g.1 = Some(s.to_vec());
+                }
+                if let Some(p) = found_pps {
+                    g.2 = Some(p.to_vec());
+                }
+                (g.0.clone(), g.1.clone(), g.2.clone())
+            } else {
+                (None, None, None)
+            };
+            if !has_vcl {
+                return false;
+            }
+            if has_irap {
+                frame.keyframe = true;
+            }
+            if frame.keyframe
+                && (found_vps.is_none() || found_sps.is_none() || found_pps.is_none())
+                && let (Some(vps), Some(sps), Some(pps)) = cached_triple
+            {
+                let mut merged =
+                    Vec::with_capacity(12 + vps.len() + sps.len() + pps.len() + frame.annex_b.len());
+                if found_vps.is_none() {
+                    merged.extend_from_slice(&[0, 0, 0, 1]);
+                    merged.extend_from_slice(&vps);
+                }
+                if found_sps.is_none() {
+                    merged.extend_from_slice(&[0, 0, 0, 1]);
+                    merged.extend_from_slice(&sps);
+                }
+                if found_pps.is_none() {
+                    merged.extend_from_slice(&[0, 0, 0, 1]);
+                    merged.extend_from_slice(&pps);
+                }
+                if !frame.annex_b.starts_with(&[0, 0, 1])
+                    && !frame.annex_b.starts_with(&[0, 0, 0, 1])
+                {
+                    merged.extend_from_slice(&[0, 0, 0, 1]);
+                }
+                merged.extend_from_slice(&frame.annex_b);
+                frame.annex_b = Arc::new(merged);
+            }
+            true
+        } else {
+            let mut found_sps: Option<&[u8]> = None;
+            let mut found_pps: Option<&[u8]> = None;
+            let mut has_idr = false;
+            let mut has_vcl = false;
+            for nalu in nalus {
+                if nalu.is_empty() {
+                    continue;
+                }
+                let nal_type = nalu[0] & 0x1f;
+                match nal_type {
+                    7 => found_sps = Some(nalu),
+                    8 => found_pps = Some(nalu),
+                    5 => {
+                        has_idr = true;
+                        has_vcl = true;
+                    }
+                    1..=4 => {
+                        has_vcl = true;
+                    }
+                    _ => {}
+                }
+            }
+            let cached_pair = if let Ok(mut g) = self.cached_h264_params.lock() {
+                if let Some(s) = found_sps {
+                    g.0 = Some(s.to_vec());
+                }
+                if let Some(p) = found_pps {
+                    g.1 = Some(p.to_vec());
+                }
+                (g.0.clone(), g.1.clone())
+            } else {
+                (None, None)
+            };
+            if !has_vcl {
+                // Parameter-set-only access unit: cached above for injection into the next IDR slice.
+                return false;
+            }
+            if has_idr {
+                frame.keyframe = true;
+            }
+            if frame.keyframe
+                && (found_sps.is_none() || found_pps.is_none())
+                && let (Some(sps), Some(pps)) = cached_pair
+            {
+                let mut merged =
+                    Vec::with_capacity(8 + sps.len() + pps.len() + frame.annex_b.len());
+                if found_sps.is_none() {
+                    merged.extend_from_slice(&[0, 0, 0, 1]);
+                    merged.extend_from_slice(&sps);
+                }
+                if found_pps.is_none() {
+                    merged.extend_from_slice(&[0, 0, 0, 1]);
+                    merged.extend_from_slice(&pps);
+                }
+                if !frame.annex_b.starts_with(&[0, 0, 1])
+                    && !frame.annex_b.starts_with(&[0, 0, 0, 1])
+                {
+                    merged.extend_from_slice(&[0, 0, 0, 1]);
+                }
+                merged.extend_from_slice(&frame.annex_b);
+                frame.annex_b = Arc::new(merged);
+            }
+            true
+        }
+    }
+
+    pub fn store_h264(&self, mut frame: EncodedH264Frame) {
         self.record_arrival_now();
-        let delivered = self.last_delivered_h264_seq.load(Ordering::Relaxed);
-        if delivered > 0 && frame.seq <= delivered && !frame.keyframe {
+        self.h264_stream_active.store(true, Ordering::Relaxed);
+        if !self.normalize_and_cache_parameter_sets(&mut frame) {
             return;
         }
         let is_keyframe = frame.keyframe;
         let now = Instant::now();
         if let Ok(mut hq) = self.h264_queue.lock() {
             if is_keyframe {
-                // Drop stale frames strictly older than this IDR keyframe while preserving any
+                // Drop stale GOPs strictly older than this IDR keyframe while preserving any
                 // follow-up P-frames (`seq > frame.seq`) that arrived 1–3ms earlier on a parallel lane!
                 let kf_seq = frame.seq;
                 hq.retain(|(existing, _)| existing.seq >= kf_seq);
+            } else if let Some(newest_kf_seq) =
+                hq.iter().rev().find(|(f, _)| f.keyframe).map(|(f, _)| f.seq)
+                && frame.seq < newest_kf_seq
+            {
+                return;
             }
             if hq.iter().any(|(existing, _)| existing.seq == frame.seq) {
                 return;
             }
-            if hq.len() >= 96 {
+            if hq.len() >= MAX_NON_DESTRUCTIVE_H264_RING {
                 hq.pop_front();
             }
             let insert_pos = hq
@@ -207,89 +925,201 @@ impl LatestRemoteFrameStore {
     }
 
     pub fn has_h264_frames(&self) -> bool {
-        if self.last_delivered_h264_seq.load(Ordering::Relaxed) > 0 {
+        if self.h264_stream_active.load(Ordering::Relaxed)
+            || self.last_delivered_h264_seq.load(Ordering::Relaxed) > 0
+        {
             return true;
         }
         self.h264_queue.lock().map(|g| !g.is_empty()).unwrap_or(false)
     }
 
     pub fn clear_h264(&self) {
+        self.prepare_for_resubscribe(false);
+    }
+
+    /// Resets transient GOP queue state for a new `SubscribeStream` while preserving cached
+    /// `SPS/PPS`/`VPS` parameter sets so immediate re-entry decodes on the very first IDR.
+    pub fn prepare_for_resubscribe(&self, expects_h264_or_hevc: bool) {
+        self.h264_stream_active
+            .store(expects_h264_or_hevc, Ordering::Relaxed);
         if let Ok(mut hq) = self.h264_queue.lock() {
             hq.clear();
         }
+        if expects_h264_or_hevc
+            && let Ok(mut g) = self.inner.write()
+        {
+            *g = None;
+        }
         self.last_delivered_h264_seq.store(0, Ordering::Relaxed);
+        self.reasm_oldest_inflight_seq.store(0, Ordering::Relaxed);
         if let Ok(mut g) = self.last_pli_gap.lock() {
             *g = None;
         }
     }
 
-    /// Returns the next queued H.264 Annex-B packet strictly after `last_seq` (or starting at the
-    /// latest IDR keyframe when `last_seq == 0`), encoded with [`LIVE_H264_PACKET_MAGIC`], and pops
-    /// consumed frames so the reorder buffer only holds future unrendered frames.
-    pub fn encode_next_h264_packet(&self, last_seq: u32) -> (Vec<u8>, u32, bool) {
-        let Ok(mut hq) = self.h264_queue.lock() else {
-            return (Vec::new(), last_seq, false);
+    fn is_slice_contiguous(hq: &VecDeque<(EncodedH264Frame, Instant)>, start_idx: usize) -> bool {
+        hq.iter()
+            .skip(start_idx)
+            .zip(hq.iter().skip(start_idx + 1))
+            .all(|((a, _), (b, _))| b.seq == a.seq.wrapping_add(1))
+    }
+
+    /// Returns `true` when a newly connected `frame_ws` viewer (`last_seq == 0`) needs the host
+    /// to emit a fresh IDR keyframe (either no keyframe is retained in the ring, intermediate
+    /// P-frames are missing, or the retained GOP is more than 16 frames old).
+    pub fn needs_bootstrap_keyframe(&self) -> bool {
+        let Ok(hq) = self.h264_queue.lock() else {
+            return true;
         };
-        if last_seq > 0 {
-            hq.retain(|(existing, _)| existing.seq > last_seq);
+        let Some(kf_idx) = hq.iter().rposition(|(f, _)| f.keyframe) else {
+            return true;
+        };
+        if !Self::is_slice_contiguous(&hq, kf_idx) {
+            return true;
         }
+        let gop_tail_len = hq.len().saturating_sub(kf_idx);
+        gop_tail_len > 16
+    }
+
+    /// Returns `true` when `encode_next_h264_packet(last_seq)` can immediately emit the next frame
+    /// without waiting on network arrival (used by `frame_ws` to drain multi-burst GOPs in `<2ms`).
+    pub fn has_ready_h264_after(&self, last_seq: u32) -> bool {
+        let Ok(hq) = self.h264_queue.lock() else {
+            return false;
+        };
         if hq.is_empty() {
-            return (Vec::new(), last_seq, false);
+            return false;
         }
-        let chosen_idx = if last_seq == 0 {
-            hq.iter().rposition(|(f, _)| f.keyframe)
-        } else {
+        if last_seq == 0 {
             hq.iter()
-                .rposition(|(f, _)| f.seq > last_seq && f.keyframe)
-                .or_else(|| {
-                    let expected = last_seq.wrapping_add(1);
-                    hq.iter().position(|(f, _)| f.seq == expected)
-                })
+                .rposition(|(f, _)| f.keyframe)
+                .is_some_and(|idx| Self::is_slice_contiguous(&hq, idx))
+        } else {
+            let expected = last_seq.wrapping_add(1);
+            hq.iter()
+                .any(|(f, _)| (f.seq > last_seq && f.keyframe) || f.seq == expected)
+        }
+    }
+
+    /// Returns `true` once the store holds either a contiguous IDR-anchored H.264/HEVC GOP
+    /// (`has_ready_h264_after(0)`) or a decoded RGBA frame, ensuring zero-drop client cutover.
+    pub fn has_decodable_initial_frame(&self) -> bool {
+        self.has_ready_h264_after(0)
+            || self.inner.read().ok().is_some_and(|g| g.is_some())
+    }
+
+    fn check_pli_rate_limit(&self, gap_marker: u32) -> bool {
+        if let Ok(mut guard) = self.last_pli_gap.lock() {
+            let due = match *guard {
+                Some((prev_seq, prev_at)) => {
+                    prev_seq != gap_marker || prev_at.elapsed() >= Duration::from_millis(180)
+                }
+                None => true,
+            };
+            if due {
+                *guard = Some((gap_marker, Instant::now()));
+            }
+            due
+        } else {
+            false
+        }
+    }
+
+    /// Non-destructively encodes the next queued H.264/HEVC Annex-B packet strictly after `last_seq`
+    /// (or starting at a complete decodable IDR GOP when `last_seq == 0`), prefixed with
+    /// [`LIVE_H264_PACKET_MAGIC`].
+    ///
+    /// Retaining frames from the latest IDR keyframe in `h264_queue` ensures reconnecting or
+    /// multi-window `frame_ws` sessions never steal P-frames from each other and never feed an
+    /// orphan P-frame as the first chunk to `WebCodecs`.
+    pub fn encode_next_h264_packet(&self, last_seq: u32) -> (Vec<u8>, u32, bool) {
+        let Ok(hq) = self.h264_queue.lock() else {
+            return (Vec::new(), last_seq, false);
         };
+        if last_seq == 0 {
+            if hq.is_empty() {
+                let needs_kf = self.last_delivered_h264_seq.load(Ordering::Relaxed) > 0
+                    && self.check_pli_rate_limit(0);
+                return (Vec::new(), 0, needs_kf);
+            }
+            let valid_kf_idx = hq
+                .iter()
+                .rposition(|(f, _)| f.keyframe)
+                .filter(|&idx| Self::is_slice_contiguous(&hq, idx));
+            let Some(idx) = valid_kf_idx else {
+                // Never feed an orphan P-frame or gapped GOP to a fresh WebCodecs VideoDecoder!
+                let should_pli = self.check_pli_rate_limit(0);
+                return (Vec::new(), 0, should_pli);
+            };
+            let f = &hq[idx].0;
+            let out = Self::encode_magic_h264_packet(f);
+            let delivered_seq = f.seq;
+            drop(hq);
+            self.last_delivered_h264_seq
+                .fetch_max(delivered_seq, Ordering::Relaxed);
+            if let Ok(mut guard) = self.last_pli_gap.lock() {
+                *guard = None;
+            }
+            return (out, delivered_seq, false);
+        }
+
+        let Some(first_future_idx) = hq.iter().position(|(f, _)| f.seq > last_seq) else {
+            return (Vec::new(), last_seq, false);
+        };
+        let expected = last_seq.wrapping_add(1);
+        let chosen_idx = hq
+            .iter()
+            .rposition(|(f, _)| f.seq > last_seq && f.keyframe)
+            .or_else(|| {
+                if hq[first_future_idx].0.seq == expected {
+                    Some(first_future_idx)
+                } else {
+                    None
+                }
+            });
         let Some(idx) = chosen_idx else {
-            let expired = hq
-                .front()
-                .is_some_and(|(_, arrived_at)| arrived_at.elapsed() >= STRIPED_REORDER_GRACE);
+            let future_len = hq.len().saturating_sub(first_future_idx);
+            let first_future_arrived_at = hq[first_future_idx].1;
+            let expired = if self.striped_tcp_mode.load(Ordering::Relaxed) {
+                first_future_arrived_at.elapsed() >= STRIPED_REORDER_GRACE
+            } else if self.reasm_oldest_inflight_seq.load(Ordering::Relaxed) == expected {
+                first_future_arrived_at.elapsed() >= UDP_MULTIPACKET_REASM_GRACE
+            } else if future_len >= 2 {
+                true
+            } else {
+                first_future_arrived_at.elapsed() >= UDP_SINGLE_PKT_DROP_GRACE
+            };
+            drop(hq);
             let gap_marker = last_seq.max(1);
             let should_pli = if expired {
-                if let Ok(mut guard) = self.last_pli_gap.lock() {
-                    let due = match *guard {
-                        Some((prev_seq, prev_at)) => {
-                            prev_seq != gap_marker || prev_at.elapsed() >= Duration::from_millis(200)
-                        }
-                        None => true,
-                    };
-                    if due {
-                        *guard = Some((gap_marker, Instant::now()));
-                    }
-                    due
-                } else {
-                    false
-                }
+                self.check_pli_rate_limit(gap_marker)
             } else {
                 false
             };
             return (Vec::new(), last_seq, should_pli);
         };
-        let (out, delivered_seq) = {
-            let f = &hq[idx].0;
-            let mut buf = Vec::with_capacity(20 + f.annex_b.len());
-            let pkt_flags = u32::from(f.keyframe) | (u32::from(f.is_hevc) << 1);
-            buf.extend_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
-            buf.extend_from_slice(&f.width.to_le_bytes());
-            buf.extend_from_slice(&f.height.to_le_bytes());
-            buf.extend_from_slice(&f.seq.to_le_bytes());
-            buf.extend_from_slice(&pkt_flags.to_le_bytes());
-            buf.extend_from_slice(&f.annex_b);
-            (buf, f.seq)
-        };
-        hq.drain(0..=idx);
+        let f = &hq[idx].0;
+        let out = Self::encode_magic_h264_packet(f);
+        let delivered_seq = f.seq;
+        drop(hq);
         self.last_delivered_h264_seq
-            .store(delivered_seq, Ordering::Relaxed);
+            .fetch_max(delivered_seq, Ordering::Relaxed);
         if let Ok(mut guard) = self.last_pli_gap.lock() {
             *guard = None;
         }
         (out, delivered_seq, false)
+    }
+
+    fn encode_magic_h264_packet(f: &EncodedH264Frame) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(20 + f.annex_b.len());
+        let pkt_flags = u32::from(f.keyframe) | (u32::from(f.is_hevc) << 1);
+        buf.extend_from_slice(&LIVE_H264_PACKET_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&f.width.to_le_bytes());
+        buf.extend_from_slice(&f.height.to_le_bytes());
+        buf.extend_from_slice(&f.seq.to_le_bytes());
+        buf.extend_from_slice(&pkt_flags.to_le_bytes());
+        buf.extend_from_slice(&f.annex_b);
+        buf
     }
 
     pub fn latest_seq(&self) -> Option<u32> {
@@ -500,6 +1330,7 @@ pub struct KrpRemoteClient {
     active_stream_sub: Mutex<Option<(String, u32, Vec<VideoFrameCodec>)>>,
     #[allow(clippy::type_complexity)]
     active_quality: Mutex<Option<(String, StreamQualityPreset, Option<u32>, Option<u32>, Option<u32>)>>,
+    active_cursor_capture: Mutex<Option<(String, bool)>>,
     auto_clipboard_enabled: AtomicBool,
 }
 
@@ -640,6 +1471,49 @@ impl KrpRemoteClient {
         .await
     }
 
+    pub(crate) async fn connect_probe_with_account(
+        addr: &str,
+        client_name: &str,
+        client_platform: &str,
+        security_pin: Option<String>,
+        account_token: Option<String>,
+        account_user_id: Option<String>,
+    ) -> Result<KrpProbeStage, String> {
+        Box::pin(Self::connect_probe_internal_unboxed(
+            addr,
+            false,
+            TransportPathKind::DirectP2p,
+            client_name,
+            client_platform,
+            security_pin,
+            account_token,
+            account_user_id,
+        ))
+        .await
+    }
+
+    pub(crate) async fn connect_probe_via_relay_with_account(
+        relay_ws_url: &str,
+        transport_kind: TransportPathKind,
+        client_name: &str,
+        client_platform: &str,
+        security_pin: Option<String>,
+        account_token: Option<String>,
+        account_user_id: Option<String>,
+    ) -> Result<KrpProbeStage, String> {
+        Box::pin(Self::connect_probe_internal_unboxed(
+            relay_ws_url,
+            true,
+            transport_kind,
+            client_name,
+            client_platform,
+            security_pin,
+            account_token,
+            account_user_id,
+        ))
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn connect_internal(
         endpoint: &str,
@@ -654,21 +1528,25 @@ impl KrpRemoteClient {
         // Heap-box the full KRP WebSocket + X25519 E2EE + RPC handshake state machine so
         // callers (`smart_connect_mesh_node`, relay failover, and Android's 1 MiB IPC thread)
         // never materialize large nested futures on the stack.
-        Box::pin(Self::connect_internal_unboxed(
-            endpoint,
-            via_relay,
-            transport_kind,
-            client_name,
-            client_platform,
-            security_pin,
-            account_token,
-            account_user_id,
-        ))
+        Box::pin(async move {
+            let stage = Self::connect_probe_internal_unboxed(
+                endpoint,
+                via_relay,
+                transport_kind,
+                client_name,
+                client_platform,
+                security_pin,
+                account_token,
+                account_user_id,
+            )
+            .await?;
+            stage.finish().await
+        })
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn connect_internal_unboxed(
+    async fn connect_probe_internal_unboxed(
         endpoint: &str,
         via_relay: bool,
         transport_kind: TransportPathKind,
@@ -677,7 +1555,10 @@ impl KrpRemoteClient {
         security_pin: Option<String>,
         account_token: Option<String>,
         account_user_id: Option<String>,
-    ) -> Result<Arc<Self>, String> {
+    ) -> Result<KrpProbeStage, String> {
+        let attempt_id = current_connect_attempt_id().unwrap_or_else(|| {
+            format!("att_{}", &uuid::Uuid::new_v4().simple().to_string()[..16])
+        });
         let (stream, leftover, relay_caps) = client_ws_connect_with_caps(endpoint, "/krp")
             .await
             .map_err(|err| format!("failed to connect to {endpoint}: {err}"))?;
@@ -690,12 +1571,6 @@ impl KrpRemoteClient {
         let mut security_pin = security_pin;
         let t_hello = std::time::Instant::now();
 
-        // E2EE (`X25519 + HKDF-SHA256 + ChaCha20-Poly1305`):
-        // - Over ALL Relays (`via_relay == true`): 100% mandatory (`15s` handshake budget, zero plaintext fallback).
-        // - Over DirectP2p (`!via_relay`): negotiated with `>= v0.1.8.0017` hosts in 1 RTT (`<3ms` LAN),
-        //   with generous `450ms` LAN / `1200ms` WAN headroom (`docs/11` §4.1) so modern peers reliably
-        //   complete X25519 E2EE negotiation even under packet jitter, while falling back on the same
-        //   open socket only if a legacy `<= v0.1.8.0016` screen-only host ignores `0x7E`.
         let is_lan_endpoint = !via_relay && {
             let host_str = endpoint
                 .trim()
@@ -799,11 +1674,22 @@ impl KrpRemoteClient {
         let ctrl_kp = crate::e2ee::active_controller_identity();
         let controller_pubkey_hex = Some(ctrl_kp.pubkey_hex());
         let controller_transcript_sig_hex = Some(ctrl_kp.sign_transcript(&tid_val, &client_id));
-        let account_lease = account_user_id.as_deref().and_then(|uid| {
-            crate::cloud::active_cloud_lease()
-                .filter(|l| l.user_id == uid)
-                .map(Box::new)
-        });
+
+        // Always attach `active_cloud_lease()` when valid at `now_epoch_ms()` — even on Self-Hosted
+        // room or private Peer ID paths — upgrading `account_user_id` to `Some(lease.user_id)`!
+        let valid_lease = crate::cloud::active_cloud_lease()
+            .filter(|l| l.is_valid_at(crate::cloud::now_epoch_ms()));
+        let effective_account_uid = match (&valid_lease, account_user_id) {
+            (Some(l), None) => Some(l.user_id.clone()),
+            (Some(l), Some(ref u)) if u.starts_with("private:") || u == &l.user_id => {
+                Some(l.user_id.clone())
+            }
+            (_, other) => other,
+        };
+        let account_lease = valid_lease
+            .filter(|l| effective_account_uid.as_deref() == Some(l.user_id.as_str()))
+            .map(Box::new);
+
         let hello = KrpRpcRequest::Hello {
             client_id,
             client_name: client_name.to_owned(),
@@ -811,13 +1697,14 @@ impl KrpRemoteClient {
             // Plaintext `security_pin` is NEVER transmitted over any KRP link; only `pin_channel_binding_hex` is sent.
             security_pin: None,
             account_token: wire_account_token,
-            account_user_id,
+            account_user_id: effective_account_uid,
             pin_channel_binding_hex,
             reconnect_ticket: wire_reconnect_ticket,
             controller_pubkey_hex,
             controller_transcript_sig_hex,
             trust_this_device: Some(true),
             account_lease,
+            interactive_auth: true,
         };
         let hello_json = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
         if let Some(ref mut cipher) = e2ee_tx {
@@ -831,7 +1718,7 @@ impl KrpRemoteClient {
                 .map_err(|e| format!("handshake send error: {e}"))?;
         }
 
-        let welcome_msg = tokio::time::timeout(Duration::from_secs(34), async {
+        let first_msg = tokio::time::timeout(Duration::from_secs(34), async {
             loop {
                 while let Some(frame) =
                     try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag).map_err(|e| e.to_string())?
@@ -876,6 +1763,97 @@ impl KrpRemoteClient {
         .await
         .map_err(|_| "KRP handshake timed out".to_owned())??;
         let handshake_rtt_ms = t_hello.elapsed().as_millis().min(u32::MAX as u128) as u32;
+
+        match first_msg {
+            KrpRpcMessage::AuthPending {
+                host_id,
+                host_name,
+                request_id,
+                timeout_secs,
+                credential_accepted,
+                manual_approval_active,
+            } => {
+                if let Some(expected_hid) = crate::cloud::current_expected_target_host_id() {
+                    let clean_exp = expected_hid.trim();
+                    if !clean_exp.is_empty() && host_id != clean_exp {
+                        let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
+                        return Err(format!(
+                            "HOST_IDENTITY_MISMATCH: 目标设备标识不匹配（期望 {clean_exp}，实际 {host_id}）"
+                        ));
+                    }
+                }
+                Ok(KrpProbeStage::AuthPending(Box::new(PendingKrpHandshake {
+                    attempt_id,
+                    endpoint: endpoint.to_owned(),
+                    via_relay,
+                    transport_kind,
+                    shared_udp_transport,
+                    relay_caps,
+                    reader,
+                    writer,
+                    rx_buf,
+                    rx_frag,
+                    chunk,
+                    e2ee_tx,
+                    e2ee_rx,
+                    e2ee_tid,
+                    tid_val,
+                    handshake_rtt_ms,
+                    host_id,
+                    host_name,
+                    request_id,
+                    timeout_secs,
+                    credential_accepted,
+                    manual_approval_active,
+                })))
+            }
+            KrpRpcMessage::Error { code, message } => {
+                let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
+                Err(format_handshake_rpc_error(&code, &message))
+            }
+            welcome_msg => {
+                let client = Self::finalize_connected_session(
+                    endpoint,
+                    via_relay,
+                    transport_kind,
+                    shared_udp_transport,
+                    relay_caps,
+                    reader,
+                    writer,
+                    rx_buf,
+                    rx_frag,
+                    chunk,
+                    e2ee_tx,
+                    e2ee_rx,
+                    e2ee_tid,
+                    tid_val,
+                    handshake_rtt_ms,
+                    welcome_msg,
+                )?;
+                Ok(KrpProbeStage::Ready(client))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_connected_session(
+        endpoint: &str,
+        via_relay: bool,
+        transport_kind: TransportPathKind,
+        shared_udp_transport: Option<Arc<crate::udp_stream::SharedClientUdpTransport>>,
+        relay_caps: Option<kuku_proto::RelayTransportCapabilities>,
+        mut reader: tokio::io::ReadHalf<crate::ws::WsStream>,
+        mut writer: tokio::io::WriteHalf<crate::ws::WsStream>,
+        mut rx_buf: Vec<u8>,
+        mut rx_frag: Option<(u8, Vec<u8>)>,
+        mut chunk: Vec<u8>,
+        mut e2ee_tx: Option<crate::e2ee::KrpE2eeHalfCipher>,
+        mut e2ee_rx: Option<crate::e2ee::KrpE2eeHalfCipher>,
+        e2ee_tid: Option<[u8; 32]>,
+        tid_val: [u8; 32],
+        handshake_rtt_ms: u32,
+        welcome_msg: KrpRpcMessage,
+    ) -> Result<Arc<Self>, String> {
 
         let (
             host_id,
@@ -1099,6 +2077,22 @@ impl KrpRemoteClient {
                     }
                 }
 
+        let effective_relay_lanes = if via_relay && e2ee_tid.is_some() {
+            let desired_lanes = crate::net_profile::active_network_profile()
+                .relay_parallel_lanes
+                .clamp(1, 8);
+            match relay_caps.as_ref() {
+                Some(caps) if caps.protocol_version >= 2 => {
+                    desired_lanes.min(caps.max_parallel_lanes.clamp(1, 8))
+                }
+                _ => 1,
+            }
+        } else {
+            1
+        };
+        let multi_lane_relay = via_relay && effective_relay_lanes > 1;
+        frames.set_striped_tcp_mode(multi_lane_relay);
+
         let (term_notify_tx, _) = watch::channel(0u64);
         let client = Arc::new(Self {
             addr: endpoint.to_owned(),
@@ -1144,6 +2138,7 @@ impl KrpRemoteClient {
             prev_rgb565: Mutex::new(None),
             active_stream_sub: Mutex::new(None),
             active_quality: Mutex::new(None),
+            active_cursor_capture: Mutex::new(None),
             auto_clipboard_enabled: AtomicBool::new(false),
         });
 
@@ -1365,6 +2360,7 @@ impl KrpRemoteClient {
                     *last_udp_rx = Instant::now();
                     let newly_activated = !cli_udp.udp_active.swap(true, Ordering::Relaxed);
                     if newly_activated {
+                        cli_udp.frames.set_striped_tcp_mode(false);
                         let confirm_ms = session_started_at.elapsed().as_millis() as u64;
                         if let Ok(confirm_pkt) = crate::udp_fast::seal_client_probe_with_rx_state(
                             &ep_rx.cipher,
@@ -1392,6 +2388,9 @@ impl KrpRemoteClient {
                         | crate::udp_fast::UDP_PKT_VIDEO_RTX
                         | crate::udp_fast::UDP_PKT_VIDEO_FEC_PARITY => {
                             let outcome = reasm.push_datagram(kind, plain, Instant::now());
+                            cli_udp
+                                .frames
+                                .set_reasm_oldest_inflight_seq(reasm.oldest_inflight_seq());
                             for (nack_seq, missing_idxs) in outcome.nack_requests {
                                 if let Ok(nack_pkt) = crate::udp_fast::seal_client_video_nack(
                                     &ep_rx.cipher,
@@ -1411,7 +2410,7 @@ impl KrpRemoteClient {
                                 cli_udp
                                     .pending_ack_flags
                                     .fetch_or(VIDEO_ACK_FLAG_UDP_LOSS_HINT, Ordering::Relaxed);
-                                if last_pli_at.elapsed() >= Duration::from_millis(450) {
+                                if last_pli_at.elapsed() >= Duration::from_millis(180) {
                                     *last_pli_at = Instant::now();
                                     let _ = cli_udp.request_keyframe_with_loss_hint();
                                 }
@@ -1439,6 +2438,9 @@ impl KrpRemoteClient {
                         _ = tlp_tick.tick(), if reasm.has_inflight() => {
                             let rtt = cli_udp.live_rtt_ms.load(Ordering::Relaxed);
                             let tlp_nacks = reasm.poll_tail_loss_nacks(Instant::now(), rtt);
+                            cli_udp
+                                .frames
+                                .set_reasm_oldest_inflight_seq(reasm.oldest_inflight_seq());
                             for (nack_seq, missing_idxs) in tlp_nacks {
                                 if let Ok(nack_pkt) = crate::udp_fast::seal_client_video_nack(
                                     &ep_rx.cipher,
@@ -1490,6 +2492,8 @@ impl KrpRemoteClient {
                                 Ok(Err(_)) => {
                                     // OS interface switch invalidated previous UDP socket: self-heal onto new route!
                                     cli_udp.udp_active.store(false, Ordering::Relaxed);
+                                    cli_udp.frames.set_striped_tcp_mode(multi_lane_relay);
+                                    cli_udp.frames.set_reasm_oldest_inflight_seq(0);
                                     if !cli_udp.rebind_udp_fast_path() {
                                         break;
                                     }
@@ -1497,6 +2501,8 @@ impl KrpRemoteClient {
                                 _ => {
                                     if last_udp_rx.elapsed() >= Duration::from_millis(4500) {
                                         cli_udp.udp_active.store(false, Ordering::Relaxed);
+                                        cli_udp.frames.set_striped_tcp_mode(multi_lane_relay);
+                                        cli_udp.frames.set_reasm_oldest_inflight_seq(0);
                                         let _ = cli_udp.rebind_udp_fast_path();
                                     }
                                 }
@@ -1522,15 +2528,7 @@ impl KrpRemoteClient {
         if via_relay
             && let Some(tid) = e2ee_tid
         {
-            let desired_lanes = crate::net_profile::active_network_profile()
-                .relay_parallel_lanes
-                .clamp(1, 8);
-            let effective_lanes = match relay_caps.as_ref() {
-                Some(caps) if caps.protocol_version >= 2 => {
-                    desired_lanes.min(caps.max_parallel_lanes.clamp(1, 8))
-                }
-                _ => 1,
-            };
+            let effective_lanes = effective_relay_lanes;
             for lane_idx in 0..effective_lanes {
                 let Some(media_url) =
                     crate::e2ee::derive_media_relay_lane_ws_url(endpoint, lane_idx)
@@ -2104,7 +3102,9 @@ impl KrpRemoteClient {
         if let Ok(mut sub) = self.active_stream_sub.lock() {
             *sub = Some((target_id.to_owned(), max_fps, accepted_codecs.clone()));
         }
-        self.frames.clear_h264();
+        let expects_hw = accepted_codecs.contains(&VideoFrameCodec::H264AnnexB)
+            || accepted_codecs.contains(&VideoFrameCodec::HevcAnnexB);
+        self.frames.prepare_for_resubscribe(expects_hw);
         let clamped_fps = self.cached_policy().effective_fps(max_fps, !self.via_relay);
         let _ = self
             .call_rpc(
@@ -2180,8 +3180,9 @@ impl KrpRemoteClient {
         if !self.is_connected() {
             return Err("remote peer disconnected".into());
         }
+        let acked_seq = self.frames.last_delivered_h264_seq();
         let ack = VideoFrameAck {
-            acked_seq: 0,
+            acked_seq,
             flags: VIDEO_ACK_FLAG_REQUEST_KEYFRAME | extra_flags,
             render_delay_ms: 0,
             ..Default::default()
@@ -2454,21 +3455,32 @@ impl KrpRemoteClient {
         self.dead_tx.subscribe()
     }
 
+    pub fn send_hid_key_with_locks(
+        &self,
+        usb_hid_usage: u16,
+        pressed: bool,
+        modifiers: u8,
+        lock_flags: u8,
+    ) -> Result<(), String> {
+        let encoded = KrpInputPacket::HidKey {
+            usb_hid_usage,
+            pressed,
+            modifiers,
+            lock_flags,
+        }
+        .encode();
+        self.high_tx
+            .send(OutboundItem::Binary(encoded))
+            .map_err(|_| "remote connection closed".to_owned())
+    }
+
     pub fn send_hid_key_with_modifiers(
         &self,
         usb_hid_usage: u16,
         pressed: bool,
         modifiers: u8,
     ) -> Result<(), String> {
-        let encoded = KrpInputPacket::HidKey {
-            usb_hid_usage,
-            pressed,
-            modifiers,
-        }
-        .encode();
-        self.high_tx
-            .send(OutboundItem::Binary(encoded))
-            .map_err(|_| "remote connection closed".to_owned())
+        self.send_hid_key_with_locks(usb_hid_usage, pressed, modifiers, 0)
     }
 
     pub fn send_hid_key(&self, usb_hid_usage: u16, pressed: bool) -> Result<(), String> {
@@ -2588,33 +3600,70 @@ impl KrpRemoteClient {
         }
     }
 
-    /// Clones active stream subscription, quality settings, and clipboard sync from `prev` onto `self`
-    /// and pre-warms the first keyframe so hot-swapping from Relay to Direct P2P has 0ms black screen!
+    /// Clones active stream subscription (`target_id`, `max_fps`, `prefer_h264`/`prefer_hevc`),
+    /// stream quality (`preset`, `max_fps`, `max_height_px`, `bitrate_kbps`), `cursor_capture`,
+    /// and `auto_clipboard` from `prev` onto `self`, then waits briefly (up to `120ms`) for
+    /// `self.frames` to receive its initial IDR keyframe so hot-swapping from Relay to Direct P2P
+    /// experiences `0ms` video freeze.
     pub async fn clone_stream_state_from(&self, prev: &KrpRemoteClient) {
+        if let Ok(mut cur) = self.latest_cursor.write() {
+            *cur = prev.latest_cursor_shape();
+        }
+        if prev.viewer_sends_acks.load(Ordering::Relaxed) {
+            self.viewer_sends_acks.store(true, Ordering::Relaxed);
+        }
         if prev.auto_clipboard_enabled.load(Ordering::Relaxed) {
             let _ = self.set_auto_clipboard(true).await;
         }
+        let cursor_opt = prev
+            .active_cursor_capture
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         let sub_opt = prev.active_stream_sub.lock().ok().and_then(|g| g.clone());
-        if let Some((tid, max_fps, codecs)) = sub_opt
-            && self
+        if let Some((tid, max_fps, codecs)) = sub_opt {
+            let mut seq_rx = self.frames.subscribe_seq();
+            if self
                 .subscribe_stream_with_codecs(&tid, max_fps, codecs)
                 .await
                 .is_ok()
             {
                 if let Some((q_tid, preset, q_fps, q_h, q_br)) =
                     prev.active_quality.lock().ok().and_then(|g| g.clone())
-                    && q_tid == tid {
-                        let _ = self.set_stream_quality(&tid, preset, q_fps, q_h, q_br).await;
-                    }
-                let _ = self.request_keyframe();
-                let deadline = Instant::now() + Duration::from_millis(420);
-                while Instant::now() < deadline {
-                    if self.frames.latest_seq().is_some() {
+                    && q_tid == tid
+                {
+                    let _ = self.set_stream_quality(&tid, preset, q_fps, q_h, q_br).await;
+                }
+                if let Some((ref cc_tid, capture_cursor)) = cursor_opt {
+                    let _ = self.set_cursor_capture(cc_tid, capture_cursor).await;
+                }
+                if !self.frames.has_decodable_initial_frame() {
+                    let _ = self.request_keyframe();
+                }
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(120);
+                while !self.frames.has_decodable_initial_frame() {
+                    if tokio::time::timeout_at(deadline, seq_rx.changed())
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
-                    tokio::time::sleep(Duration::from_millis(15)).await;
                 }
+            } else if let Some((ref cc_tid, capture_cursor)) = cursor_opt {
+                let _ = self.set_cursor_capture(cc_tid, capture_cursor).await;
             }
+        } else {
+            if let Some((q_tid, preset, q_fps, q_h, q_br)) =
+                prev.active_quality.lock().ok().and_then(|g| g.clone())
+            {
+                let _ = self
+                    .set_stream_quality(&q_tid, preset, q_fps, q_h, q_br)
+                    .await;
+            }
+            if let Some((cc_tid, capture_cursor)) = cursor_opt {
+                let _ = self.set_cursor_capture(&cc_tid, capture_cursor).await;
+            }
+        }
     }
 
     pub async fn send_key_combo(&self, target_id: &str, combo: &str) -> Result<String, String> {
@@ -2631,6 +3680,41 @@ impl KrpRemoteClient {
             KrpRpcMessage::ActionOk { detail, .. } => Ok(detail),
             other => Err(format!("unexpected SendKeyCombo reply: {other:?}")),
         }
+    }
+
+    pub async fn set_cursor_capture(
+        &self,
+        target_id: &str,
+        capture_cursor: bool,
+    ) -> Result<(), String> {
+        if let Ok(mut g) = self.active_cursor_capture.lock() {
+            *g = Some((target_id.to_owned(), capture_cursor));
+        }
+        match self
+            .call_rpc(
+                KrpRpcRequest::SetCursorCapture {
+                    target_id: target_id.to_owned(),
+                    capture_cursor,
+                },
+                5,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { .. } => Ok(()),
+            other => Err(format!("unexpected SetCursorCapture reply: {other:?}")),
+        }
+    }
+
+    /// Releases all held pointer buttons, modifiers, and touch slots locally and dispatches
+    /// `KrpInputPacket::ReleaseAll` + `SendKeyCombo("release_all_modifiers")` to the host.
+    pub async fn release_all_modifiers_and_inputs(&self, target_id: &str) -> Result<(), String> {
+        if !self.is_connected() {
+            return Ok(());
+        }
+        self.release_held_inputs_now();
+        let _ = self.send_input_now(&KrpInputPacket::ReleaseAll);
+        let _ = self.send_key_combo(target_id, "release_all_modifiers").await;
+        Ok(())
     }
 
     pub async fn set_auto_clipboard(&self, enabled: bool) -> Result<(), String> {
@@ -2811,6 +3895,7 @@ impl KrpRemoteClient {
                 usb_hid_usage: modifier_usage,
                 pressed: false,
                 modifiers: 0,
+                lock_flags: 0,
             });
         }
         let mut release_slots = Vec::with_capacity(10);
@@ -3998,10 +5083,12 @@ mod tests {
             is_hevc: false,
             annex_b: Arc::new(vec![0, 0, 0, 1, 0x41]),
         });
-        if let Ok(mut hq) = store.h264_queue.lock()
-            && let Some(front) = hq.front_mut()
-        {
-            front.1 = Instant::now() - Duration::from_millis(300);
+        if let Ok(mut hq) = store.h264_queue.lock() {
+            for (f, ts) in hq.iter_mut() {
+                if f.seq > 10 {
+                    *ts = Instant::now() - Duration::from_millis(300);
+                }
+            }
         }
 
         let (pkt1, seq1, pli1) = store.encode_next_h264_packet(10);
@@ -4019,5 +5106,216 @@ mod tests {
         }
         let (_, _, pli3) = store.encode_next_h264_packet(10);
         assert!(pli3, "persistent gap after 200ms MUST retry PLI instead of deadlocking");
+    }
+
+    #[test]
+    fn h264_store_sub10ms_udp_single_packet_pli_and_multipacket_reasm_grace() {
+        let store = LatestRemoteFrameStore::default();
+        assert!(!store.is_striped_tcp_mode());
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 20,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
+        });
+        let (_, delivered, _) = store.encode_next_h264_packet(0);
+        assert_eq!(delivered, 20);
+        assert_eq!(store.last_delivered_h264_seq(), 20);
+
+        // Case 1: Single-packet P-frame seq=21 dropped, seq=22 arrives (`hq.len() == 1`, `reasm == 0`).
+        // Fresh arrival (<10ms) holds briefly; at >=10ms emits PLI without blanking last_seq=20.
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 22,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 22]),
+        });
+        let (_, hold_seq, early_pli) = store.encode_next_h264_packet(20);
+        assert_eq!(hold_seq, 20);
+        assert!(!early_pli);
+
+        // Once a second newer P-frame seq=23 arrives (`hq.len() >= 2`, `reasm == 0`), 0ms immediate PLI fires!
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 23,
+            rotation_deg: 0,
+            keyframe: false,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 23]),
+        });
+        let (empty_pkt, kept_seq, imm_pli) = store.encode_next_h264_packet(20);
+        assert!(empty_pkt.is_empty());
+        assert_eq!(kept_seq, 20);
+        assert!(imm_pli, "2 newer frames with 0 reassembly state must trigger 0ms immediate PLI");
+
+        // Case 2: Multi-packet frame seq=25 actively reassembling (`reasm_oldest_inflight_seq == 25`)
+        // must wait 35ms for 1-RTT NACK/RTX even when `hq.len() >= 2`!
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 24,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x65]),
+        });
+        let (_, d24, _) = store.encode_next_h264_packet(20);
+        assert_eq!(d24, 24);
+        store.set_reasm_oldest_inflight_seq(25);
+        for s in [26u32, 27] {
+            store.store_h264(EncodedH264Frame {
+                width: 1920,
+                height: 1080,
+                seq: s,
+                rotation_deg: 0,
+                keyframe: false,
+                is_hevc: false,
+                annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, s as u8]),
+            });
+        }
+        if let Ok(mut hq) = store.h264_queue.lock() {
+            for (f, ts) in hq.iter_mut() {
+                if f.seq > 24 {
+                    *ts = Instant::now() - Duration::from_millis(18);
+                }
+            }
+        }
+        let (_, _, reasm_wait_pli) = store.encode_next_h264_packet(24);
+        assert!(!reasm_wait_pli, "active multi-packet reassembly within 35ms must not emit PLI");
+        if let Ok(mut hq) = store.h264_queue.lock() {
+            for (f, ts) in hq.iter_mut() {
+                if f.seq > 24 {
+                    *ts = Instant::now() - Duration::from_millis(40);
+                }
+            }
+        }
+        let (_, _, reasm_exp_pli) = store.encode_next_h264_packet(24);
+        assert!(reasm_exp_pli, "multi-packet reassembly exceeding 35ms must emit PLI");
+
+        // Case 3: Striped TCP mode holds for 160ms across parallel TCP lanes
+        store.set_reasm_oldest_inflight_seq(0);
+        store.set_striped_tcp_mode(true);
+        if let Ok(mut g) = store.last_pli_gap.lock() {
+            *g = None;
+        }
+        if let Ok(mut hq) = store.h264_queue.lock() {
+            for (f, ts) in hq.iter_mut() {
+                if f.seq > 24 {
+                    *ts = Instant::now() - Duration::from_millis(60);
+                }
+            }
+        }
+        let (_, _, tcp_hold_pli) = store.encode_next_h264_packet(24);
+        assert!(!tcp_hold_pli, "striped TCP mode must wait 160ms before PLI");
+    }
+
+    #[test]
+    fn non_destructive_h264_ring_serves_concurrent_readers_and_injects_cached_sps_pps_on_resubscribe() {
+        let store = LatestRemoteFrameStore::default();
+        let idr_with_sps_pps = vec![
+            0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28, // SPS (nal_type = 7)
+            0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, // PPS (nal_type = 8)
+            0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, // IDR (nal_type = 5)
+        ];
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 1,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            annex_b: Arc::new(idr_with_sps_pps),
+        });
+        for seq in 2..=41u32 {
+            store.store_h264(EncodedH264Frame {
+                width: 1920,
+                height: 1080,
+                seq,
+                rotation_deg: 0,
+                keyframe: false,
+                is_hevc: false,
+                annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, seq as u8]),
+            });
+        }
+
+        // Reader 1 drains seq=1..=41
+        let mut r1_seq = 0u32;
+        for expected in 1..=41u32 {
+            let (pkt, next_seq, needs_kf) = store.encode_next_h264_packet(r1_seq);
+            assert!(!needs_kf);
+            assert!(!pkt.is_empty());
+            assert_eq!(next_seq, expected);
+            if expected == 1 {
+                let flags = u32::from_le_bytes([pkt[16], pkt[17], pkt[18], pkt[19]]);
+                assert_eq!(flags & 1, 1, "first packet must be marked keyframe");
+            }
+            r1_seq = next_seq;
+        }
+        assert_eq!(r1_seq, 41);
+
+        // Reader 2 (second window / reconnected frame_ws at last_seq=0) reads the exact same GOP
+        // non-destructively with 0 P-frame gaps!
+        let mut r2_seq = 0u32;
+        for expected in 1..=41u32 {
+            let (pkt, next_seq, needs_kf) = store.encode_next_h264_packet(r2_seq);
+            assert!(!needs_kf, "non-destructive GOP must not report missing keyframe at {expected}");
+            assert!(!pkt.is_empty());
+            assert_eq!(next_seq, expected, "Reader 2 must see 0 P-frame gaps");
+            r2_seq = next_seq;
+        }
+
+        // Evict initial IDR past MAX_NON_DESTRUCTIVE_H264_RING (96): fresh reader at last_seq=0
+        // MUST NOT receive an orphan P-frame and MUST request a keyframe immediately, while
+        // existing Reader 1 continues seamlessly.
+        for seq in 42..=145u32 {
+            store.store_h264(EncodedH264Frame {
+                width: 1920,
+                height: 1080,
+                seq,
+                rotation_deg: 0,
+                keyframe: false,
+                is_hevc: false,
+                annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, (seq & 0xff) as u8]),
+            });
+            let (pkt, next_seq, needs_kf) = store.encode_next_h264_packet(r1_seq);
+            assert!(!needs_kf);
+            assert!(!pkt.is_empty());
+            assert_eq!(next_seq, seq);
+            r1_seq = next_seq;
+        }
+        let (orphan_pkt, boot_seq, boot_needs_kf) = store.encode_next_h264_packet(0);
+        assert!(orphan_pkt.is_empty(), "must NEVER feed orphan P-frame to fresh VideoDecoder");
+        assert_eq!(boot_seq, 0);
+        assert!(boot_needs_kf, "evicted IDR must immediately request a fresh keyframe");
+
+        // Re-subscribe clears stale P-frames while preserving cached SPS/PPS so even a bare IDR
+        // slice (without inline SPS/PPS) is automatically enriched with SPS+PPS!
+        store.prepare_for_resubscribe(true);
+        store.store_h264(EncodedH264Frame {
+            width: 1920,
+            height: 1080,
+            seq: 1,
+            rotation_deg: 0,
+            keyframe: true,
+            is_hevc: false,
+            annex_b: Arc::new(vec![0, 0, 0, 1, 0x65, 0x99, 0xaa]),
+        });
+        let (kf_pkt, kf_seq, kf_pli) = store.encode_next_h264_packet(0);
+        assert!(!kf_pli);
+        assert_eq!(kf_seq, 1);
+        let nalus = split_annex_b_nalus(&kf_pkt[20..]);
+        let nal_types: Vec<u8> = nalus.iter().map(|n| n[0] & 0x1f).collect();
+        assert_eq!(
+            nal_types,
+            vec![7, 8, 5],
+            "re-subscribed IDR must carry cached SPS (7) + PPS (8) + IDR (5)"
+        );
     }
 }

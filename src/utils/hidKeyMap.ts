@@ -116,6 +116,11 @@ export function codeToHidUsage(code: string): number | undefined {
   return CODE_TO_HID[code];
 }
 
+export const HID_LOCK_CAPS_SYNC = 0x01;
+export const HID_LOCK_CAPS_ON = 0x02;
+export const HID_LOCK_NUM_SYNC = 0x04;
+export const HID_LOCK_NUM_ON = 0x08;
+
 export function keyboardEventModifiersMask(e: KeyboardEvent): number {
   let mask = 0;
   if (e.ctrlKey) mask |= 0x01;
@@ -128,6 +133,26 @@ export function keyboardEventModifiersMask(e: KeyboardEvent): number {
 export function isLocalMacClient(): boolean {
   if (typeof navigator === "undefined") return false;
   return /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
+}
+
+/**
+ * Extracts authoritative keyboard lock state (`CapsLock` + desktop `NumLock`) for atomic
+ * single-batch host reconciliation (`OP_INPUT_HID_KEY` optional 6th byte).
+ * Note: macOS WebViews always report `getModifierState("NumLock") === false` even on full-size
+ * numeric keypads, so `HID_LOCK_NUM_SYNC` is emitted strictly on non-Apple desktop clients.
+ */
+export function keyboardEventLockFlags(e: KeyboardEvent): number {
+  let flags = HID_LOCK_CAPS_SYNC;
+  if (typeof e.getModifierState === "function" && e.getModifierState("CapsLock")) {
+    flags |= HID_LOCK_CAPS_ON;
+  }
+  if (!isLocalMacClient() && typeof e.getModifierState === "function") {
+    flags |= HID_LOCK_NUM_SYNC;
+    if (e.getModifierState("NumLock")) {
+      flags |= HID_LOCK_NUM_ON;
+    }
+  }
+  return flags;
 }
 
 /**

@@ -50,7 +50,6 @@ interface DeviceDashboardProps {
   connecting: boolean;
   activeHostId: string | null;
   activeTargetId: string | null;
-  wallTargetKeys: Set<string>;
   onScanLan: () => void;
   onRefreshSync: () => void;
   onOpenAddModal: () => void;
@@ -60,10 +59,9 @@ interface DeviceDashboardProps {
   onEnterCloudTarget: (
     node: MeshNodeSummary,
     targetId: string,
-    dest: "window" | "wall" | "transfer" | "terminal",
+    dest: "window" | "transfer" | "terminal",
     viewOnly?: boolean
   ) => void;
-  onToggleWallTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
   onSelectConnectedTarget: (
     host: ConnectedHostView,
     target: RemoteTargetSummary,
@@ -171,7 +169,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     connecting,
     activeHostId,
     activeTargetId,
-    wallTargetKeys,
     onScanLan: _onScanLan,
     onRefreshSync,
     onOpenAddModal,
@@ -179,7 +176,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onOpenAgentSettings,
     onEnterVmControl,
     onEnterCloudTarget,
-    onToggleWallTarget,
     onSelectConnectedTarget,
     onConnectCloudNode,
     onConnectAddr,
@@ -749,9 +745,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                               entry.kind === "connected"
                                 ? thumbnails[`${entry.host.host_id}:${tg.id}`]
                                 : undefined;
-                            const isOnWall =
-                              entry.kind === "connected" &&
-                              wallTargetKeys.has(`${entry.host.host_id}::${tg.id}`);
                             const openTargetFromCard = () => {
                               if (entry.kind === "connected") {
                                 onEnterVmControl(entry.host.host_id, tg);
@@ -891,16 +884,16 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                   )}
                                 </div>
 
-                                {/* Desktop Only: Screen Wall + Outer Boot/Stop Buttons (hidden on mobile per UX spec) */}
+                                {/* Desktop Only: Remote Control + Outer Boot/Stop Buttons (hidden on mobile per UX spec) */}
                                 <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                                   {entry.kind === "connected" ? (
                                     <>
                                       <button
-                                        className={`kr-btn ${isOnWall ? "active" : "primary"}`}
+                                        className="kr-btn primary"
                                         style={{ flex: 1 }}
-                                        onClick={() => onToggleWallTarget(entry.host, tg)}
+                                        onClick={() => onEnterVmControl(entry.host.host_id, tg)}
                                       >
-                                        {isOnWall ? t("hosts.onWallBtn") : t("hosts.addToWallBtn")}
+                                        {t("hosts.watchStream")}
                                       </button>
                                       {tg.capabilities.android?.supports_vm_lifecycle && (
                                         <button
@@ -918,9 +911,9 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                                       className="kr-btn primary"
                                       style={{ width: "100%" }}
                                       disabled={!entry.node.online || connecting}
-                                      onClick={() => onEnterCloudTarget(entry.node, tg.id, "wall")}
+                                      onClick={() => onEnterCloudTarget(entry.node, tg.id, "window")}
                                     >
-                                      {t("hosts.addToWallBtn")}
+                                      {t("hosts.watchStream")}
                                     </button>
                                   )}
                                 </div>
@@ -1069,18 +1062,6 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           ))}
                           {primaryTarget && (
                             <>
-                              <button
-                                className={`kr-btn ${
-                                  wallTargetKeys.has(`${entry.host.host_id}::${primaryTarget.id}`)
-                                    ? "active"
-                                    : ""
-                                }`}
-                                onClick={() => onToggleWallTarget(entry.host, primaryTarget)}
-                              >
-                                {wallTargetKeys.has(`${entry.host.host_id}::${primaryTarget.id}`)
-                                  ? t("hosts.onWallBtn")
-                                  : t("hosts.addToWallBtn")}
-                              </button>
                               <button
                                 className="kr-btn"
                                 onClick={() => onSelectConnectedTarget(entry.host, primaryTarget, "terminal")}

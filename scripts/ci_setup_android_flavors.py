@@ -30,13 +30,30 @@ FLAVOR_META = {
 }
 
 
+def write_if_changed(path: pathlib.Path, content: str, encoding: str = "utf-8") -> bool:
+    if path.exists() and path.read_text(encoding=encoding) == content:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding=encoding)
+    return True
+
+
+def copy_if_changed(src: pathlib.Path, dst: pathlib.Path) -> bool:
+    src_bytes = src.read_bytes()
+    if dst.exists() and dst.read_bytes() == src_bytes:
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    return True
+
+
 def patch_settings():
     settings_kts = ANDROID_GEN / "settings.gradle.kts"
     settings_groovy = ANDROID_GEN / "settings.gradle"
 
     tauri_settings = ANDROID_GEN / "tauri.settings.gradle"
     if not tauri_settings.exists():
-        tauri_settings.write_text("// Tauri plugin projects placeholder\n", encoding="utf-8")
+        write_if_changed(tauri_settings, "// Tauri plugin projects placeholder\n")
 
     if settings_kts.exists():
         text = settings_kts.read_text(encoding="utf-8")
@@ -45,7 +62,7 @@ def patch_settings():
                 '\ninclude(":tauri-plugin-kuku-android")\n'
                 'project(":tauri-plugin-kuku-android").projectDir = file("../../../plugins/tauri-plugin-kuku-android")\n'
             )
-            settings_kts.write_text(text + snippet, encoding="utf-8")
+            write_if_changed(settings_kts, text + snippet)
     elif settings_groovy.exists():
         text = settings_groovy.read_text(encoding="utf-8")
         if ":tauri-plugin-kuku-android" not in text:
@@ -53,16 +70,37 @@ def patch_settings():
                 "\ninclude ':tauri-plugin-kuku-android'\n"
                 "project(':tauri-plugin-kuku-android').projectDir = file('../../../plugins/tauri-plugin-kuku-android')\n"
             )
-            settings_groovy.write_text(text + snippet, encoding="utf-8")
+            write_if_changed(settings_groovy, text + snippet)
     else:
         raise SystemExit(f"No settings.gradle(.kts) found under {ANDROID_GEN}")
 
 
+def is_community_android_build() -> bool:
+    explicit_comm = os.environ.get("KUKU_COMMUNITY_BUILD", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if explicit_comm:
+        return True
+    explicit_off = os.environ.get("KUKU_OFFICIAL_RELEASE", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if explicit_off:
+        return False
+    return not (REMOTE_ROOT / "oss-overlay").is_dir()
+
+
 def patch_app_gradle(flavor: str):
     app_id, app_label = FLAVOR_META[flavor]
+    if is_community_android_build():
+        app_id = f"{app_id}.oss"
+        app_label = f"{app_label} OSS"
     tauri_build = ANDROID_GEN / "app" / "tauri.build.gradle.kts"
     if not tauri_build.exists():
-        tauri_build.write_text("// Tauri build hook placeholder\n", encoding="utf-8")
+        write_if_changed(tauri_build, "// Tauri build hook placeholder\n")
 
     text = APP_BUILD_GRADLE.read_text(encoding="utf-8")
     text = re.sub(r"compileSdk\s*=\s*\d+", "compileSdk = 36", text)
@@ -113,16 +151,16 @@ def patch_app_gradle(flavor: str):
             'dependencies {\n    implementation(project(":tauri-plugin-kuku-android"))',
             1,
         )
-    APP_BUILD_GRADLE.write_text(text, encoding="utf-8")
+    write_if_changed(APP_BUILD_GRADLE, text)
 
     strings_xml = ANDROID_GEN / "app" / "src" / "main" / "res" / "values" / "strings.xml"
     if strings_xml.exists():
-        strings_xml.write_text(
+        write_if_changed(
+            strings_xml,
             f'<resources>\n'
             f'    <string name="app_name">{app_label}</string>\n'
             f'    <string name="main_activity_title">{app_label}</string>\n'
             f'</resources>\n',
-            encoding="utf-8",
         )
 
 
@@ -130,7 +168,8 @@ def patch_manifest_deeplink():
     xml_dir = ANDROID_GEN / "app" / "src" / "main" / "res" / "xml"
     xml_dir.mkdir(parents=True, exist_ok=True)
     net_cfg = xml_dir / "network_security_config.xml"
-    net_cfg.write_text(
+    write_if_changed(
+        net_cfg,
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<network-security-config>\n'
         '    <base-config cleartextTrafficPermitted="false" />\n'
@@ -142,11 +181,11 @@ def patch_manifest_deeplink():
         '        <domain includeSubdomains="true">kukuota.localhost</domain>\n'
         '    </domain-config>\n'
         '</network-security-config>\n',
-        encoding="utf-8",
     )
 
     file_paths_cfg = xml_dir / "file_paths.xml"
-    file_paths_cfg.write_text(
+    write_if_changed(
+        file_paths_cfg,
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<paths xmlns:android="http://schemas.android.com/apk/res/android">\n'
         '    <files-path name="my_app_files" path="." />\n'
@@ -154,7 +193,6 @@ def patch_manifest_deeplink():
         '    <external-files-path name="my_ext_files" path="." />\n'
         '    <external-path name="my_images" path="." />\n'
         '</paths>\n',
-        encoding="utf-8",
     )
 
     manifest = ANDROID_GEN / "app" / "src" / "main" / "AndroidManifest.xml"
@@ -184,7 +222,7 @@ def patch_manifest_deeplink():
         )
         if "</activity>" in text:
             text = text.replace("</activity>", intent + "        </activity>", 1)
-    manifest.write_text(text, encoding="utf-8")
+    write_if_changed(manifest, text)
 
 
 def patch_plugin_gradle():
@@ -196,7 +234,7 @@ def patch_plugin_gradle():
             '    kotlinOptions {\n        jvmTarget = "17"\n    }',
             "",
         )
-        PLUGIN_GRADLE.write_text(text, encoding="utf-8")
+        write_if_changed(PLUGIN_GRADLE, text)
 
 
 def patch_build_task():
@@ -206,22 +244,23 @@ def patch_build_task():
     for bt in build_src.rglob("BuildTask.kt"):
         text = bt.read_text(encoding="utf-8")
         if 'val executable = """node"""' in text:
-            bt.write_text(
+            write_if_changed(
+                bt,
                 text.replace('val executable = """node"""', 'val executable = """pnpm"""'),
-                encoding="utf-8",
             )
 
 
 def patch_cargo_feature(flavor: str):
     cargo_toml = REMOTE_ROOT / "src-tauri" / "Cargo.toml"
     text = cargo_toml.read_text(encoding="utf-8")
+    feats = f'"flavor-{flavor}", "community-build"' if is_community_android_build() else f'"flavor-{flavor}"'
     updated = re.sub(
-        r'default\s*=\s*\["flavor-[a-z]+"\]',
-        f'default = ["flavor-{flavor}"]',
+        r'default\s*=\s*\[[^\]]*\]',
+        f"default = [{feats}]",
         text,
+        count=1,
     )
-    if updated != text:
-        cargo_toml.write_text(updated, encoding="utf-8")
+    write_if_changed(cargo_toml, updated)
 
 
 def sync_brand_icons():
@@ -232,7 +271,7 @@ def sync_brand_icons():
             target_dir = dst_res / mipmap_dir.name
             target_dir.mkdir(parents=True, exist_ok=True)
             for png in mipmap_dir.glob("*.png"):
-                shutil.copy2(png, target_dir / png.name)
+                copy_if_changed(png, target_dir / png.name)
     values_dir = dst_res / "values"
     if values_dir.exists():
         for xml_file in values_dir.glob("*.xml"):
@@ -243,7 +282,7 @@ def sync_brand_icons():
                     r"\1#18181B\2",
                     txt,
                 )
-                xml_file.write_text(updated, encoding="utf-8")
+                write_if_changed(xml_file, updated)
 
 
 def patch_main_activity():
@@ -260,7 +299,8 @@ def patch_main_activity():
     )
     if not main_kt.parent.exists():
         return
-    main_kt.write_text(
+    write_if_changed(
+        main_kt,
         """package com.kukuvm.remote
 
 import android.content.res.Configuration
@@ -347,7 +387,8 @@ def main():
     patch_cargo_feature(flavor)
     sync_brand_icons()
     patch_main_activity()
-    print(f"Configured Android flavor={flavor} ({FLAVOR_META[flavor][0]}) at {ANDROID_GEN}")
+    resolved_id = f"{FLAVOR_META[flavor][0]}.oss" if is_community_android_build() else FLAVOR_META[flavor][0]
+    print(f"Configured Android flavor={flavor} ({resolved_id}) at {ANDROID_GEN}")
 
 
 if __name__ == "__main__":

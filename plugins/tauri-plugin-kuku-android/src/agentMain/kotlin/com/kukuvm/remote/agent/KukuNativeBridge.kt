@@ -56,6 +56,17 @@ object KukuNativeBridge {
     }
 
     @JvmStatic
+    fun pushAudioPcm16(samples: ShortArray): Boolean {
+        if (!ensureLoaded() || samples.isEmpty()) return false
+        return try {
+            nativePushAudioPcm16(samples)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @JvmStatic
     fun onAudioPcm24k(pcmBytes: ByteArray): Boolean {
         if (!ensureLoaded() || pcmBytes.isEmpty()) return false
         return try {
@@ -73,10 +84,18 @@ object KukuNativeBridge {
         screenOff: Boolean,
         batteryPercent: Int,
         charging: Boolean,
+        maxRefreshHz: Int = 120,
     ) {
         if (!ensureLoaded()) return
         try {
-            nativeOnAgentStatus(capturing, a11yGranted, screenOff, batteryPercent, charging)
+            nativeOnAgentStatus(
+                capturing,
+                a11yGranted,
+                screenOff,
+                batteryPercent,
+                charging,
+                maxRefreshHz.coerceIn(30, 120),
+            )
         } catch (_: Throwable) {
         }
     }
@@ -100,6 +119,17 @@ object KukuNativeBridge {
             else -> PointerPhase.CANCEL
         }
         return svc.dispatchNormalizedTouch(pointerId, phase, normX, normY)
+    }
+
+    @JvmStatic
+    fun dispatchWheelScrollFromNative(
+        anchorNormX: Float,
+        anchorNormY: Float,
+        deltaNormX: Float,
+        deltaNormY: Float,
+    ): Boolean {
+        val svc = KukuAccessibilityService.instance ?: return false
+        return svc.dispatchNormalizedWheelScroll(anchorNormX, anchorNormY, deltaNormX, deltaNormY)
     }
 
     @JvmStatic
@@ -158,6 +188,9 @@ object KukuNativeBridge {
     )
 
     @JvmStatic
+    private external fun nativePushAudioPcm16(samples: ShortArray)
+
+    @JvmStatic
     private external fun nativeOnAudioPcm24k(pcmBytes: ByteArray)
 
     @JvmStatic
@@ -167,5 +200,6 @@ object KukuNativeBridge {
         screenOff: Boolean,
         batteryPercent: Int,
         charging: Boolean,
+        maxRefreshHz: Int,
     )
 }

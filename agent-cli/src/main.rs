@@ -572,7 +572,32 @@ impl RemoteHostBackend for HeadlessServerBackend {
         self.cfg
             .read()
             .map(|c| c.pin_argon2_hash.is_some() || c.sealed_pin_verifier_b64.is_some())
-            .unwrap_or(true)
+            .unwrap_or(false)
+    }
+
+    fn has_credential_auth(&self) -> bool {
+        self.requires_pin()
+    }
+
+    fn trusted_cloud_authority_pubkey(&self) -> Option<String> {
+        kuku_remote::trusted_cloud_authority_pubkey()
+    }
+
+    fn requires_verification_for(
+        &self,
+        verified_client_account_uid: Option<&str>,
+        _is_self_hosted: bool,
+        _is_lan: bool,
+    ) -> bool {
+        if let (Some(client_uid), Some(host_uid)) = (
+            verified_client_account_uid.map(str::trim).filter(|s| !s.is_empty()),
+            self.bound_account_user_id(),
+        ) && !host_uid.starts_with("private:")
+            && client_uid == host_uid
+        {
+            return false;
+        }
+        true
     }
 
     fn verify_pin(&self, pin: Option<&str>) -> bool {
@@ -962,6 +987,57 @@ fn compute_sas_code_6(pubkey_hex: &str, qr_id: &str) -> String {
     format!("{num:06}")
 }
 
+/// Computes exponential reconnect backoff (`1_000ms` base -> `30_000ms` cap) with `±20%` bounded
+/// jitter (`800ms..=36_000ms`) so server fleets never thunder-herd Cloud/Relay endpoints after
+/// transient network partitions.
+pub fn compute_signal_backoff_ms(attempt: u32, jitter_seed: u64) -> u64 {
+    const BASE_MS: u64 = 1_000;
+    const MAX_CAP_MS: u64 = 30_000;
+    let shift = attempt.min(5);
+    let exp_ms = BASE_MS.saturating_mul(1u64 << shift).min(MAX_CAP_MS);
+    // Mix `jitter_seed` via SplitMix64 into `[-200, +200]` permille (`0.80x ..= 1.20x`).
+    let mut z = jitter_seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    let permille = 800u64 + (z % 401);
+    ((exp_ms.saturating_mul(permille)) / 1_000).clamp(800, 36_000)
+}
+
+fn read_live_daemon_pid(data_dir: &Path) -> Option<u32> {
+    let raw = fs::read_to_string(data_dir.join("daemon.pid")).ok()?;
+    let pid = raw.trim().parse::<u32>().ok().filter(|&p| p > 1)?;
+    #[cfg(unix)]
+    {
+        let alive = unsafe {
+            libc::kill(pid as libc::pid_t, 0) == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+        };
+        if !alive {
+            return None;
+        }
+    }
+    Some(pid)
+}
+
+fn detect_systemd_unit_installed() -> Option<String> {
+    for candidate in [
+        PathBuf::from("/etc/systemd/system/kuku-remote-agent.service"),
+        PathBuf::from("/lib/systemd/system/kuku-remote-agent.service"),
+    ] {
+        if candidate.is_file() {
+            return Some(candidate.display().to_string());
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let user_unit = home.join(".config/systemd/user/kuku-remote-agent.service");
+        if user_unit.is_file() {
+            return Some(user_unit.display().to_string());
+        }
+    }
+    None
+}
+
 fn print_usage() {
     eprintln!(
         "kuku-remote-agent v{} — Headless E2EE Remote Terminal & MCP Server Agent\n\n\
@@ -970,13 +1046,14 @@ fn print_usage() {
            kuku-remote-agent set-pin [--data-dir <dir>] [--stdin | --pin <code> | --clear]\n\
            kuku-remote-agent bind [--data-dir <dir>] [--name <name>] [--cloud-url <url>] [--email <email> [--password-stdin]]\n\
            kuku-remote-agent private-relay [--data-dir <dir>] --ws-url <ws://host:port> [--key <access_key>]\n\
-           kuku-remote-agent status [--data-dir <dir>] [--json]\n\
+           kuku-remote-agent status | --status [--data-dir <dir>] [--json]\n\
+           kuku-remote-agent doctor | --doctor [--data-dir <dir>] [--json]\n\
            kuku-remote-agent trusted <list|revoke|clear> [id_or_pubkey] [--data-dir <dir>] [--json]\n\
            kuku-remote-agent audit [--data-dir <dir>] [--tail <lines>]\n\
            kuku-remote-agent lterm <list|new|attach|has|kill|rename> [args] [--json]\n\
            kuku-remote-agent term -d <host:port> [--pin <code>] <list|new|has|kill|rename|exec> [args] [--json]\n\
            kuku-remote-agent kick-all [--data-dir <dir>]\n\
-           kuku-remote-agent systemd-install [--data-dir <dir>] [--write <unit_path>]\n",
+           kuku-remote-agent systemd-install [--data-dir <dir>] [--user] [--write <unit_path>]\n",
         env!("KUKU_NATIVE_BUILD_VERSION")
     );
 }
@@ -987,8 +1064,17 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let subcmd = args.first().map(String::as_str).unwrap_or("help");
 
+    if matches!(subcmd, "--version" | "-V" | "version") {
+        println!("kuku-remote-agent {}", env!("KUKU_NATIVE_BUILD_VERSION"));
+        return;
+    }
+    if matches!(subcmd, "--help" | "-h" | "help") {
+        print_usage();
+        return;
+    }
+
     let mut data_dir = resolve_default_data_dir();
-    let mut i = 1usize;
+    let mut i = 0usize;
     while i < args.len() {
         if args[i] == "--data-dir" && i + 1 < args.len() {
             data_dir = PathBuf::from(&args[i + 1]);
@@ -999,8 +1085,10 @@ async fn main() {
 
     let _ = init_global_controller_identity(&data_dir);
     init_global_pinned_hosts(&data_dir);
+    kuku_remote::init_cloud_authority_cache_dir(&data_dir);
 
-    if let Err(err) = run_cli(subcmd, &args[1..], &data_dir).await {
+    let rest = args.get(1..).unwrap_or(&[]);
+    if let Err(err) = run_cli(subcmd, rest, &data_dir).await {
         eprintln!("error: {err}");
         std::process::exit(1);
     }
@@ -1183,42 +1271,55 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
 
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
                 let mut announced_scan = false;
+                let mut poll_err_attempt = 0u32;
                 while tokio::time::Instant::now() < deadline {
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
-                    if let Ok(st) = cli.qr_status(&created.qr_id, &created.secret).await {
-                        if st.status == "scanned" && !announced_scan {
-                            announced_scan = true;
-                            println!(
-                                "  [Scanned] {} — please tap Confirm on your device...",
-                                st.scanner_email.as_deref().unwrap_or("authorized device")
-                            );
+                    let sleep_ms = if poll_err_attempt == 0 {
+                        1_500
+                    } else {
+                        compute_signal_backoff_ms(poll_err_attempt.saturating_sub(1), now_epoch_ms())
+                            .min(6_000)
+                    };
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    match cli.qr_status(&created.qr_id, &created.secret).await {
+                        Ok(st) => {
+                            poll_err_attempt = 0;
+                            if st.status == "scanned" && !announced_scan {
+                                announced_scan = true;
+                                println!(
+                                    "  [Scanned] {} — please tap Confirm on your device...",
+                                    st.scanner_email.as_deref().unwrap_or("authorized device")
+                                );
+                            }
+                            if let Some(resp) = st.login {
+                                save_cloud_session(
+                                    data_dir,
+                                    &PersistedCloudSession {
+                                        cloud_base_url: cloud_url.clone(),
+                                        access_token: resp.access_token,
+                                        refresh_token: resp.refresh_token,
+                                        lease: resp.lease.clone(),
+                                    },
+                                )?;
+                                cfg.bound_user_id = Some(resp.lease.user_id.clone());
+                                cfg.save_atomic(data_dir)?;
+                                append_audit_event(
+                                    data_dir,
+                                    "cloud_qr_bound",
+                                    "local_cli",
+                                    Some(&format!("user_id={}", resp.lease.user_id)),
+                                );
+                                println!(
+                                    "  [Confirmed] Bound {} ({}) to KuKu Cloud account {}.",
+                                    cfg.host_name, cfg.device_id, resp.lease.email
+                                );
+                                return Ok(());
+                            }
+                            if st.status == "expired" {
+                                break;
+                            }
                         }
-                        if let Some(resp) = st.login {
-                            save_cloud_session(
-                                data_dir,
-                                &PersistedCloudSession {
-                                    cloud_base_url: cloud_url.clone(),
-                                    access_token: resp.access_token,
-                                    refresh_token: resp.refresh_token,
-                                    lease: resp.lease.clone(),
-                                },
-                            )?;
-                            cfg.bound_user_id = Some(resp.lease.user_id.clone());
-                            cfg.save_atomic(data_dir)?;
-                            append_audit_event(
-                                data_dir,
-                                "cloud_qr_bound",
-                                "local_cli",
-                                Some(&format!("user_id={}", resp.lease.user_id)),
-                            );
-                            println!(
-                                "  [Confirmed] Bound {} ({}) to KuKu Cloud account {}.",
-                                cfg.host_name, cfg.device_id, resp.lease.email
-                            );
-                            return Ok(());
-                        }
-                        if st.status == "expired" {
-                            break;
+                        Err(_) => {
+                            poll_err_attempt = poll_err_attempt.saturating_add(1);
                         }
                     }
                 }
@@ -1308,25 +1409,55 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
             );
             Ok(())
         }
-        "status" => {
+        "status" | "--status" => {
             let cfg = AgentDaemonConfig::load_or_init(data_dir)?;
             let host_key = HostIdentityKeypair::load_or_generate(data_dir)?;
             let cloud = load_cloud_session(data_dir);
             let sh = load_standby_self_hosted(data_dir);
             let peer_code = derive_peer_code(&cfg.device_id);
+            let daemon_pid = read_live_daemon_pid(data_dir);
+            let lan_addrs = if cfg.krp_port > 0 {
+                detect_local_lan_ips(cfg.krp_port)
+            } else {
+                Vec::new()
+            };
+            let trusted_count = TrustedControllerVault::load_or_create(data_dir)
+                .map(|v| v.list_active(now_epoch_ms()).len())
+                .unwrap_or(0);
+            let local_mux_count = cli_local_mux_list(&data_dir.join("kuku-mux"))
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let pubkey_hex = host_key.pubkey_hex();
+            let pubkey_fp = kuku_remote::ed25519_pubkey_fingerprint(&pubkey_hex);
+            let systemd_unit = detect_systemd_unit_installed();
+            let pin_ready =
+                cfg.pin_argon2_hash.is_some() && cfg.sealed_pin_verifier_b64.is_some();
+
             let status_json = serde_json::json!({
                 "version": env!("KUKU_NATIVE_BUILD_VERSION"),
+                "daemon_running": daemon_pid.is_some(),
+                "daemon_pid": daemon_pid,
                 "device_id": cfg.device_id,
                 "peer_code": peer_code,
                 "host_name": cfg.host_name,
-                "ed25519_pubkey_hex": host_key.pubkey_hex(),
+                "ed25519_pubkey_hex": pubkey_hex,
+                "ed25519_fingerprint": pubkey_fp,
                 "krp_port": cfg.krp_port,
+                "lan_addrs": lan_addrs,
                 "filesystem_scope": cfg.filesystem_scope,
-                "pin_configured": cfg.pin_argon2_hash.is_some(),
+                "pin_configured": pin_ready,
+                "trusted_controller_count": trusted_count,
+                "active_local_mux_sessions": local_mux_count,
                 "allow_remote_terminal": cfg.allow_remote_terminal,
                 "mcp_allowed": cfg.mcp_allowed,
+                "mcp_scopes": {
+                    "terminal_exec": cfg.mcp_allow_terminal_exec,
+                    "file_read": cfg.mcp_allow_file_read,
+                    "file_write": cfg.mcp_allow_file_write,
+                },
                 "cloud_bound_email": cloud.as_ref().map(|c| c.lease.email.clone()),
                 "private_relay_ws": sh.as_ref().map(|s| s.ws_url.clone()),
+                "systemd_unit_path": systemd_unit,
                 "data_dir": data_dir.display().to_string(),
             });
             if rest.iter().any(|a| a == "--json") {
@@ -1339,13 +1470,48 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                     "KuKu Remote Headless Agent v{}",
                     env!("KUKU_NATIVE_BUILD_VERSION")
                 );
+                println!(
+                    "  Daemon State   : {}",
+                    match daemon_pid {
+                        Some(pid) => format!("running (PID {pid})"),
+                        None => "stopped (start via 'kuku-remote-agent daemon' or systemd)".to_owned(),
+                    }
+                );
                 println!("  Device ID      : {} (Peer ID: {})", cfg.device_id, peer_code);
                 println!("  Hostname       : {}", cfg.host_name);
-                println!("  Ed25519 PubKey : {}", host_key.pubkey_hex());
-                println!("  LAN KRP Port   : {}", cfg.krp_port);
+                println!("  Ed25519 PubKey : {} ({pubkey_fp})", pubkey_hex);
+                println!(
+                    "  LAN Endpoints  : {}",
+                    if lan_addrs.is_empty() {
+                        format!("port {}", cfg.krp_port)
+                    } else {
+                        lan_addrs.join(", ")
+                    }
+                );
                 println!("  FS Scope       : {}", cfg.filesystem_scope);
-                println!("  Security PIN   : {}", if cfg.pin_argon2_hash.is_some() { "enabled (Argon2id)" } else { "not set" });
-                println!("  MCP Automation : {}", if cfg.mcp_allowed { "enabled" } else { "disabled" });
+                println!(
+                    "  Security PIN   : {}",
+                    if pin_ready {
+                        "enabled (Argon2id + ChaCha20-Poly1305 channel-bound)"
+                    } else {
+                        "not set (run 'kuku-remote-agent set-pin')"
+                    }
+                );
+                println!("  Trusted Peers  : {trusted_count} enrolled Ed25519 controller(s)");
+                println!("  Mux Sessions   : {local_mux_count} local session(s)");
+                println!(
+                    "  MCP Automation : {}",
+                    if cfg.mcp_allowed {
+                        format!(
+                            "enabled (exec={}, read={}, write={})",
+                            cfg.mcp_allow_terminal_exec,
+                            cfg.mcp_allow_file_read,
+                            cfg.mcp_allow_file_write
+                        )
+                    } else {
+                        "disabled".to_owned()
+                    }
+                );
                 println!(
                     "  Cloud Binding  : {}",
                     cloud
@@ -1359,9 +1525,15 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                         .map(|s| s.ws_url.clone())
                         .unwrap_or_else(|| "not configured".to_owned())
                 );
+                println!(
+                    "  Systemd Unit   : {}",
+                    systemd_unit.unwrap_or_else(|| "not installed (see 'systemd-install')".to_owned())
+                );
+                println!("  Data Dir       : {}", data_dir.display());
             }
             Ok(())
         }
+        "doctor" | "--doctor" => run_doctor_cli(rest, data_dir),
         "audit" => {
             let mut tail_lines = 50usize;
             let mut j = 0usize;
@@ -1711,6 +1883,350 @@ async fn run_remote_term_cli(rest: &[String], data_dir: &Path) -> Result<(), Str
     out
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct DoctorCheckItem {
+    id: &'static str,
+    status: &'static str, // "pass" | "warn" | "fail"
+    summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    remediation: Option<String>,
+}
+
+fn collect_doctor_checks(data_dir: &Path) -> Result<Vec<DoctorCheckItem>, String> {
+    let cfg = AgentDaemonConfig::load_or_init(data_dir)?;
+    let mut checks = Vec::with_capacity(7);
+
+    // 1. Data directory & file permissions (`0700` / `0600`)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(data_dir)
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0);
+        let cfg_mode = fs::metadata(data_dir.join("agent_config.json"))
+            .map(|m| m.permissions().mode() & 0o777)
+            .unwrap_or(0o600);
+        if (dir_mode & 0o077) == 0 && (cfg_mode & 0o077) == 0 {
+            checks.push(DoctorCheckItem {
+                id: "data_dir_permissions",
+                status: "pass",
+                summary: format!(
+                    "Data directory {} hardened (dir {:04o}, config {:04o})",
+                    data_dir.display(),
+                    dir_mode,
+                    cfg_mode
+                ),
+                remediation: None,
+            });
+        } else {
+            checks.push(DoctorCheckItem {
+                id: "data_dir_permissions",
+                status: "warn",
+                summary: format!(
+                    "Permissive mode on {} (dir {:04o}, config {:04o})",
+                    data_dir.display(),
+                    dir_mode,
+                    cfg_mode
+                ),
+                remediation: Some(format!(
+                    "chmod 700 '{}' && chmod 600 '{}'/*",
+                    data_dir.display(),
+                    data_dir.display()
+                )),
+            });
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        checks.push(DoctorCheckItem {
+            id: "data_dir_permissions",
+            status: "pass",
+            summary: format!("Data directory {} initialized", data_dir.display()),
+            remediation: None,
+        });
+    }
+
+    // 2. Host Ed25519 identity keypair
+    match HostIdentityKeypair::load_or_generate(data_dir) {
+        Ok(hk) => {
+            let fp = kuku_remote::ed25519_pubkey_fingerprint(&hk.pubkey_hex());
+            checks.push(DoctorCheckItem {
+                id: "host_identity_key",
+                status: "pass",
+                summary: format!("Ed25519 host identity key valid (fingerprint {fp})"),
+                remediation: None,
+            });
+        }
+        Err(e) => {
+            checks.push(DoctorCheckItem {
+                id: "host_identity_key",
+                status: "fail",
+                summary: format!("Ed25519 host identity key unreadable: {e}"),
+                remediation: Some(format!(
+                    "Inspect ownership and permissions of '{}/host_ed25519.key'",
+                    data_dir.display()
+                )),
+            });
+        }
+    }
+
+    // 3. Zero-trust Argon2id + ChaCha20-Poly1305 channel-binding PIN
+    let pin_valid = match (
+        cfg.pin_argon2_hash.as_deref(),
+        cfg.sealed_pin_verifier_b64.as_deref(),
+    ) {
+        (Some(phc), Some(sealed)) => {
+            PasswordHash::new(phc.trim()).is_ok()
+                && unseal_pin_for_channel_binding(data_dir, sealed).is_some_and(|mut s| {
+                    let ok = !s.is_empty();
+                    zeroize_string(&mut s);
+                    ok
+                })
+        }
+        _ => false,
+    };
+    if pin_valid {
+        checks.push(DoctorCheckItem {
+            id: "zero_trust_pin",
+            status: "pass",
+            summary: "Argon2id + ChaCha20-Poly1305 channel-binding PIN verified".to_owned(),
+            remediation: None,
+        });
+    } else {
+        checks.push(DoctorCheckItem {
+            id: "zero_trust_pin",
+            status: "warn",
+            summary: "Security PIN is not configured yet (auto-generated on daemon start if bound)".to_owned(),
+            remediation: Some("Run 'kuku-remote-agent set-pin' to set a strong Security PIN".to_owned()),
+        });
+    }
+
+    // 4. Cloud Mesh or Private Relay connectivity binding
+    let cloud = load_cloud_session(data_dir);
+    let sh = load_standby_self_hosted(data_dir);
+    if let Some(ref c) = cloud {
+        checks.push(DoctorCheckItem {
+            id: "connectivity_binding",
+            status: "pass",
+            summary: format!("Bound to Cloud account {} ({})", c.lease.email, c.cloud_base_url),
+            remediation: None,
+        });
+    } else if let Some(ref s) = sh {
+        checks.push(DoctorCheckItem {
+            id: "connectivity_binding",
+            status: "pass",
+            summary: format!("Configured for Private Self-Hosted Relay ({})", s.ws_url),
+            remediation: None,
+        });
+    } else if pin_valid {
+        checks.push(DoctorCheckItem {
+            id: "connectivity_binding",
+            status: "pass",
+            summary: "LAN-only zero-cloud mode ready (PIN configured)".to_owned(),
+            remediation: None,
+        });
+    } else {
+        checks.push(DoctorCheckItem {
+            id: "connectivity_binding",
+            status: "fail",
+            summary: "Neither Cloud account, Private Relay, nor Security PIN is configured".to_owned(),
+            remediation: Some(
+                "Run 'kuku-remote-agent bind', 'kuku-remote-agent private-relay --ws-url ...', or 'kuku-remote-agent set-pin'".to_owned(),
+            ),
+        });
+    }
+
+    // 5. Login shell, PTY multiplexer (`/dev/ptmx`) & UTF-8 locale readiness
+    let mux_dir = data_dir.join("kuku-mux");
+    let mux_probe = kuku_remote::probe_terminal_mux_info(Some(&mux_dir));
+    let lang = std::env::var("LANG")
+        .or_else(|_| std::env::var("LC_CTYPE"))
+        .unwrap_or_default();
+    let utf8_ok = lang.to_ascii_uppercase().contains("UTF-8") || lang.to_ascii_uppercase().contains("UTF8");
+    #[cfg(unix)]
+    let pty_dev_ok = Path::new("/dev/ptmx").exists();
+    #[cfg(not(unix))]
+    let pty_dev_ok = true;
+
+    if pty_dev_ok && !mux_probe.default_shell.is_empty() {
+        checks.push(DoctorCheckItem {
+            id: "pty_and_locale",
+            status: "pass",
+            summary: format!(
+                "PTY ready · shell={} · mux={} · locale={}",
+                mux_probe.default_shell,
+                mux_probe.mux_backend,
+                if utf8_ok { lang } else { "auto-fallback C.UTF-8".to_owned() }
+            ),
+            remediation: None,
+        });
+    } else {
+        checks.push(DoctorCheckItem {
+            id: "pty_and_locale",
+            status: "fail",
+            summary: "Pseudo-terminal device (/dev/ptmx) or login shell unavailable".to_owned(),
+            remediation: Some("Ensure devpts is mounted at /dev/pts and /dev/ptmx is accessible".to_owned()),
+        });
+    }
+
+    // 6. LAN Interfaces & KRP Port State
+    let daemon_pid = read_live_daemon_pid(data_dir);
+    let lan_addrs = if cfg.krp_port > 0 {
+        detect_local_lan_ips(cfg.krp_port)
+    } else {
+        Vec::new()
+    };
+    if cfg.krp_port == 0 {
+        checks.push(DoctorCheckItem {
+            id: "network_and_port",
+            status: "pass",
+            summary: "Outbound-only relay mode (krp_port=0, zero inbound listening sockets)".to_owned(),
+            remediation: None,
+        });
+    } else if let Some(pid) = daemon_pid {
+        checks.push(DoctorCheckItem {
+            id: "network_and_port",
+            status: "pass",
+            summary: format!(
+                "Daemon active (PID {pid}) · LAN endpoints: {}",
+                if lan_addrs.is_empty() {
+                    format!("0.0.0.0:{}", cfg.krp_port)
+                } else {
+                    lan_addrs.join(", ")
+                }
+            ),
+            remediation: None,
+        });
+    } else {
+        match std::net::TcpListener::bind(("0.0.0.0", cfg.krp_port)) {
+            Ok(sock) => {
+                drop(sock);
+                checks.push(DoctorCheckItem {
+                    id: "network_and_port",
+                    status: "pass",
+                    summary: format!(
+                        "Port {} is available · LAN endpoints: {}",
+                        cfg.krp_port,
+                        if lan_addrs.is_empty() {
+                            "loopback".to_owned()
+                        } else {
+                            lan_addrs.join(", ")
+                        }
+                    ),
+                    remediation: None,
+                });
+            }
+            Err(e) => {
+                checks.push(DoctorCheckItem {
+                    id: "network_and_port",
+                    status: "warn",
+                    summary: format!(
+                        "Preferred port {} is already in use ({e}); daemon will fall back to an ephemeral port",
+                        cfg.krp_port
+                    ),
+                    remediation: Some("Specify '--port <u16>' or stop the conflicting process".to_owned()),
+                });
+            }
+        }
+    }
+
+    // 7. Systemd persistent service installation
+    if let Some(unit_path) = detect_systemd_unit_installed() {
+        checks.push(DoctorCheckItem {
+            id: "systemd_service",
+            status: "pass",
+            summary: format!("Systemd service unit installed at {unit_path}"),
+            remediation: None,
+        });
+    } else {
+        checks.push(DoctorCheckItem {
+            id: "systemd_service",
+            status: "warn",
+            summary: "Systemd unit not installed (daemon will not auto-start across reboots)".to_owned(),
+            remediation: Some(
+                "Run 'sudo kuku-remote-agent systemd-install --write /etc/systemd/system/kuku-remote-agent.service && sudo systemctl enable --now kuku-remote-agent'".to_owned(),
+            ),
+        });
+    }
+
+    Ok(checks)
+}
+
+fn run_doctor_cli(rest: &[String], data_dir: &Path) -> Result<(), String> {
+    let checks = collect_doctor_checks(data_dir)?;
+    let fail_count = checks.iter().filter(|c| c.status == "fail").count();
+    let warn_count = checks.iter().filter(|c| c.status == "warn").count();
+    if rest.iter().any(|a| a == "--json") {
+        let report = serde_json::json!({
+            "version": env!("KUKU_NATIVE_BUILD_VERSION"),
+            "healthy": fail_count == 0,
+            "fail_count": fail_count,
+            "warn_count": warn_count,
+            "checks": checks,
+        });
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    } else {
+        println!(
+            "KuKu Remote Agent Doctor v{} ({})",
+            env!("KUKU_NATIVE_BUILD_VERSION"),
+            data_dir.display()
+        );
+        for item in &checks {
+            let badge = match item.status {
+                "pass" => "[PASS]",
+                "warn" => "[WARN]",
+                _ => "[FAIL]",
+            };
+            println!("  {badge} {:<22} {}", item.id, item.summary);
+            if let Some(ref hint) = item.remediation {
+                println!("         -> Fix: {hint}");
+            }
+        }
+    }
+    if fail_count > 0 {
+        Err(format!(
+            "doctor detected {fail_count} blocking issue(s); follow the remediation steps above"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn spawn_server_cloud_mesh(
+    cs: &PersistedCloudSession,
+    device_id: &str,
+    host_name: &str,
+    bound_port: u16,
+    backend: &Arc<HeadlessServerBackend>,
+    backend_dyn: &Arc<dyn RemoteHostBackend>,
+) -> kuku_remote::CloudMeshHandle {
+    let lan_addrs = if bound_port > 0 {
+        detect_local_lan_ips(bound_port)
+    } else {
+        Vec::new()
+    };
+    let reg = MeshDeviceRegistration {
+        device_id: device_id.to_owned(),
+        display_name: host_name.to_owned(),
+        os_platform: "linux".to_owned(),
+        node_kind: RemoteNodeKind::LinuxServer,
+        apk_flavor: None,
+        public_key_hex: backend.host_key.pubkey_hex(),
+        krp_port: bound_port,
+        lan_addrs,
+        wan_addrs: Vec::new(),
+        requires_pin: backend.requires_pin(),
+        targets: backend.list_targets(),
+    };
+    spawn_cloud_mesh_agent(
+        cs.cloud_base_url.clone(),
+        cs.access_token.clone(),
+        reg,
+        cs.lease.policy.clone(),
+        Some(Arc::clone(backend_dyn)),
+    )
+}
+
 async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
     let mut cfg = AgentDaemonConfig::load_or_init(data_dir)?;
     let mut changed = false;
@@ -1829,35 +2345,19 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
         0
     };
 
-    let _cloud_handle = cloud_sess.map(|cs| {
-        let lan_addrs = if bound_port > 0 {
-            detect_local_lan_ips(bound_port)
-        } else {
-            Vec::new()
-        };
-        let reg = MeshDeviceRegistration {
-            device_id: device_id.clone(),
-            display_name: host_name.clone(),
-            os_platform: "linux".to_owned(),
-            node_kind: RemoteNodeKind::LinuxServer,
-            apk_flavor: None,
-            public_key_hex: backend.host_key.pubkey_hex(),
-            krp_port: bound_port,
-            lan_addrs,
-            wan_addrs: Vec::new(),
-            requires_pin: backend.requires_pin(),
-            targets: backend.list_targets(),
-        };
-        spawn_cloud_mesh_agent(
-            cs.cloud_base_url,
-            cs.access_token,
-            reg,
-            cs.lease.policy.clone(),
-            Some(Arc::clone(&backend_dyn)),
+    let mut active_cloud_sess = cloud_sess;
+    let mut cloud_handle = active_cloud_sess.as_ref().map(|cs| {
+        spawn_server_cloud_mesh(
+            cs,
+            &device_id,
+            &host_name,
+            bound_port,
+            &backend,
+            &backend_dyn,
         )
     });
 
-    let _private_sh_tx = standby_sh.map(|sh_cfg| {
+    let private_sh_tx = standby_sh.map(|sh_cfg| {
         spawn_private_node_standby_worker(
             sh_cfg,
             PrivateNodeAnnounceMeta {
@@ -1869,11 +2369,18 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
         )
     });
 
+    let pid_file = data_dir.join("daemon.pid");
+    let _ = write_file_0600_atomic(&pid_file, format!("{}\n", std::process::id()).as_bytes());
+
     append_audit_event(
         data_dir,
         "daemon_started",
         "system",
-        Some(&format!("port={bound_port} peer_code={}", derive_peer_code(&device_id))),
+        Some(&format!(
+            "pid={} port={bound_port} peer_code={}",
+            std::process::id(),
+            derive_peer_code(&device_id)
+        )),
     );
     eprintln!(
         "kuku-remote-agent online · host={} · id={} (Peer ID: {}) · port={} · pubkey={}",
@@ -1886,24 +2393,180 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
 
     let kick_file = data_dir.join("kick.signal");
     let mut ticker = tokio::time::interval(Duration::from_millis(800));
-    loop {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                break;
-            }
-            _ = ticker.tick() => {
-                if kick_file.exists() {
-                    let _ = fs::remove_file(&kick_file);
-                    backend.kick_all_controllers("cli_kick_signal");
+    let mut signal_backoff_attempt: u32 = 0;
+    let mut next_signal_retry_at = tokio::time::Instant::now() + Duration::from_secs(6);
+
+    #[cfg(unix)]
+    let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(|e| format!("failed to register SIGTERM handler: {e}"))?;
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(|e| format!("failed to register SIGHUP handler: {e}"))?;
+
+    let stop_reason: &'static str = loop {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    break "sigint";
+                }
+                _ = sigterm.recv() => {
+                    break "sigterm";
+                }
+                _ = sighup.recv() => {
+                    if let Ok(reloaded) = AgentDaemonConfig::load_or_init(data_dir)
+                        && let Ok(mut g) = backend.cfg.write()
+                    {
+                        *g = reloaded;
+                        append_audit_event(data_dir, "config_reloaded_sighup", "system", None);
+                    }
+                }
+                _ = ticker.tick() => {
+                    if kick_file.exists() {
+                        let _ = fs::remove_file(&kick_file);
+                        backend.kick_all_controllers("cli_kick_signal");
+                    }
+                    if let Some(ref handle) = cloud_handle {
+                        if handle.is_online() {
+                            signal_backoff_attempt = 0;
+                            next_signal_retry_at =
+                                tokio::time::Instant::now() + Duration::from_secs(5);
+                        } else if tokio::time::Instant::now() >= next_signal_retry_at {
+                            let seed = now_epoch_ms()
+                                ^ u64::from(std::process::id())
+                                ^ u64::from(signal_backoff_attempt);
+                            let delay_ms =
+                                compute_signal_backoff_ms(signal_backoff_attempt, seed);
+                            signal_backoff_attempt = signal_backoff_attempt.saturating_add(1);
+                            next_signal_retry_at =
+                                tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+
+                            let mut rotated_handle: Option<kuku_remote::CloudMeshHandle> = None;
+                            if handle.is_auth_expired()
+                                && let Some(ref cs) = active_cloud_sess
+                                && !cs.refresh_token.trim().is_empty()
+                                && let Ok(refreshed) = CloudClient::new(&cs.cloud_base_url)
+                                    .refresh_session(&cs.refresh_token, &device_id)
+                                    .await
+                            {
+                                let updated_cs = PersistedCloudSession {
+                                    cloud_base_url: cs.cloud_base_url.clone(),
+                                    access_token: refreshed.access_token,
+                                    refresh_token: refreshed.refresh_token,
+                                    lease: refreshed.lease,
+                                };
+                                let _ = save_cloud_session(data_dir, &updated_cs);
+                                handle.shutdown();
+                                rotated_handle = Some(spawn_server_cloud_mesh(
+                                    &updated_cs,
+                                    &device_id,
+                                    &host_name,
+                                    bound_port,
+                                    &backend,
+                                    &backend_dyn,
+                                ));
+                                active_cloud_sess = Some(updated_cs);
+                                signal_backoff_attempt = 0;
+                                append_audit_event(
+                                    data_dir,
+                                    "cloud_session_refreshed",
+                                    "system",
+                                    None,
+                                );
+                            }
+                            if let Some(new_h) = rotated_handle {
+                                cloud_handle = Some(new_h);
+                            } else {
+                                kuku_remote::reset_network_transports();
+                                handle.reconnect_now();
+                            }
+                        }
+                    }
                 }
             }
         }
-    }
+        #[cfg(not(unix))]
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    break "sigint";
+                }
+                _ = ticker.tick() => {
+                    if kick_file.exists() {
+                        let _ = fs::remove_file(&kick_file);
+                        backend.kick_all_controllers("cli_kick_signal");
+                    }
+                    if let Some(ref handle) = cloud_handle {
+                        if handle.is_online() {
+                            signal_backoff_attempt = 0;
+                        } else if tokio::time::Instant::now() >= next_signal_retry_at {
+                            let delay_ms = compute_signal_backoff_ms(
+                                signal_backoff_attempt,
+                                now_epoch_ms(),
+                            );
+                            signal_backoff_attempt = signal_backoff_attempt.saturating_add(1);
+                            next_signal_retry_at =
+                                tokio::time::Instant::now() + Duration::from_millis(delay_ms);
 
+                            let mut rotated_handle: Option<kuku_remote::CloudMeshHandle> = None;
+                            if handle.is_auth_expired()
+                                && let Some(ref cs) = active_cloud_sess
+                                && !cs.refresh_token.trim().is_empty()
+                                && let Ok(refreshed) = CloudClient::new(&cs.cloud_base_url)
+                                    .refresh_session(&cs.refresh_token, &device_id)
+                                    .await
+                            {
+                                let updated_cs = PersistedCloudSession {
+                                    cloud_base_url: cs.cloud_base_url.clone(),
+                                    access_token: refreshed.access_token,
+                                    refresh_token: refreshed.refresh_token,
+                                    lease: refreshed.lease,
+                                };
+                                let _ = save_cloud_session(data_dir, &updated_cs);
+                                handle.shutdown();
+                                rotated_handle = Some(spawn_server_cloud_mesh(
+                                    &updated_cs,
+                                    &device_id,
+                                    &host_name,
+                                    bound_port,
+                                    &backend,
+                                    &backend_dyn,
+                                ));
+                                active_cloud_sess = Some(updated_cs);
+                                signal_backoff_attempt = 0;
+                                append_audit_event(
+                                    data_dir,
+                                    "cloud_session_refreshed",
+                                    "system",
+                                    None,
+                                );
+                            }
+                            if let Some(new_h) = rotated_handle {
+                                cloud_handle = Some(new_h);
+                            } else {
+                                kuku_remote::reset_network_transports();
+                                handle.reconnect_now();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    eprintln!("kuku-remote-agent shutting down cleanly ({stop_reason})...");
     let _ = shutdown_tx.send(true);
+    if let Some(ref handle) = cloud_handle {
+        handle.shutdown();
+    }
+    if let Some(ref sh_tx) = private_sh_tx {
+        let _ = sh_tx.send(true);
+    }
+    let _ = fs::remove_file(&pid_file);
+    tokio::time::sleep(Duration::from_millis(60)).await;
     let _ = EntitlementPolicy::default();
     let _ = std::io::BufReader::new(std::io::stdin()).bytes();
-    append_audit_event(data_dir, "daemon_stopped", "system", None);
+    append_audit_event(data_dir, "daemon_stopped", "system", Some(stop_reason));
     Ok(())
 }
 
@@ -2255,5 +2918,93 @@ mod tests {
         assert!(rendered.contains('█'));
         assert!(rendered.contains('▀') || rendered.contains('▄'));
         assert!(rendered.lines().count() >= 15);
+    }
+
+    #[tokio::test]
+    async fn headless_server_fail_closes_without_pin_and_allows_signed_same_account() {
+        let dir =
+            std::env::temp_dir().join(format!("kuku-agent-cli-failclosed-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let mut cfg = AgentDaemonConfig::load_or_init(&dir).unwrap();
+        cfg.bound_user_id = Some("owner-srv-1".into());
+        cfg.save_atomic(&dir).unwrap();
+
+        let backend = Arc::new(HeadlessServerBackend::new(dir.clone(), cfg).unwrap());
+        assert!(!backend.has_credential_auth());
+        assert!(!backend.allows_manual_approval());
+        assert!(!backend.requires_verification_for(Some("owner-srv-1"), true, false));
+        assert!(backend.requires_verification_for(Some("stranger-2"), false, true));
+
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            shut_rx,
+        )
+        .unwrap();
+
+        let err = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
+            "Stranger",
+            "macos",
+            None,
+            None,
+            Some("stranger-2".into()),
+        )
+        .await
+        .err()
+        .expect("headless server without PIN or manual approval must fail-close");
+        assert!(
+            err.contains("remote_control_disabled") || err.contains("拒绝远控连接"),
+            "unexpected fail-closed error: {err}"
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exponential_signal_backoff_scales_caps_and_jitters_cleanly() {
+        for seed in 0..32u64 {
+            let b0 = compute_signal_backoff_ms(0, seed);
+            let b2 = compute_signal_backoff_ms(2, seed);
+            let b9 = compute_signal_backoff_ms(9, seed);
+            assert!((800..=1_200).contains(&b0), "attempt 0 out of bounds: {b0}");
+            assert!((3_200..=4_800).contains(&b2), "attempt 2 out of bounds: {b2}");
+            assert!((24_000..=36_000).contains(&b9), "capped attempt out of bounds: {b9}");
+        }
+        let distinct: std::collections::HashSet<u64> =
+            (1..=16).map(|s| compute_signal_backoff_ms(3, s)).collect();
+        assert!(distinct.len() >= 6, "jitter must spread fleet reconnect times");
+    }
+
+    #[test]
+    fn doctor_reports_missing_binding_then_passes_once_pin_is_configured() {
+        let dir =
+            std::env::temp_dir().join(format!("kuku-agent-cli-doctor-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+
+        let initial = collect_doctor_checks(&dir).unwrap();
+        assert!(
+            initial
+                .iter()
+                .any(|c| c.id == "connectivity_binding" && c.status == "fail"),
+            "fresh unconfigured directory must flag missing connectivity/PIN"
+        );
+
+        let mut cfg = AgentDaemonConfig::load_or_init(&dir).unwrap();
+        let (phc, sealed) = hash_and_seal_pin(&dir, "Doctor#2026").unwrap();
+        cfg.pin_argon2_hash = Some(phc);
+        cfg.sealed_pin_verifier_b64 = Some(sealed);
+        cfg.krp_port = 0;
+        cfg.save_atomic(&dir).unwrap();
+
+        let ready = collect_doctor_checks(&dir).unwrap();
+        assert!(
+            ready.iter().all(|c| c.status != "fail"),
+            "doctor must report zero hard failures once zero-trust PIN is sealed: {ready:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

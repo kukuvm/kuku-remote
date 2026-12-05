@@ -3,11 +3,97 @@ export type TranslateFn = (
   params?: Record<string, string | number>
 ) => string;
 
+function extractCooldownSeconds(raw: string): number | null {
+  const m =
+    /(?:retry_after_s=|locked_s=|in\s+|after\s+|\u8bf7\s*)(\d{1,4})\s*(?:s|sec|seconds|\u79d2)?/i.exec(
+      raw
+    ) ?? /\b(\d{1,4})\s*(?:s|sec|seconds|\u79d2)\b/i.exec(raw);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+export function isPermissionDeniedError(err: unknown): boolean {
+  const raw = String(err ?? "");
+  return /PERMISSION_DENIED|permission denied|access is denied|operation not permitted|os error 13|os error 5|\u62d2\u7edd\u8bbf\u95ee|\u6743\u9650\u4e0d\u8db3/i.test(
+    raw
+  );
+}
+
 export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   const raw = String(err ?? "").trim();
-  if (!raw) return t("terminal.openFailed");
+  if (!raw) return t("errors.genericOperationFailed");
+
+  // 1. Authentication, Cooldown & Manual Approval
+  if (/AUTH_COOLDOWN|rate_limited|auth_brute_force_locked/i.test(raw)) {
+    const secs = extractCooldownSeconds(raw);
+    return secs != null ? t("errors.authCooldown", { sec: secs }) : t("errors.authCooldownNoSec");
+  }
+  if (
+    /HOST_UNCONFIGURED_SECURITY|remote_control_disabled|auth_remote_control_disabled/i.test(raw)
+  ) {
+    return t("errors.hostUnconfiguredSecurity");
+  }
+  if (
+    /MANUAL_APPROVAL_TIMEOUT|manual_approval_timeout|auth_manual_timeout/i.test(raw) ||
+    (/manual_rejected|MANUAL_APPROVAL_REJECTED/i.test(raw) &&
+      /timeout|\u8d85\u65f6/i.test(raw))
+  ) {
+    return t("errors.manualApprovalTimeout");
+  }
+  if (/MANUAL_APPROVAL_REJECTED|manual_rejected|auth_manual_rejected/i.test(raw)) {
+    return t("errors.manualApprovalRejected");
+  }
+  if (/PIN_OR_TOKEN_REQUIRED|pin_or_token_required/i.test(raw)) {
+    return t("errors.pinOrTokenRequired");
+  }
+  if (/INVALID_PIN_OR_TOKEN|invalid_pin_or_token|\bunauthorized\b/i.test(raw)) {
+    return t("errors.invalidPinOrToken");
+  }
+  if (
+    /E2EE_REQUIRED|e2ee_required|HOST_IDENTITY_MISMATCH|host_identity_mismatch|invalid_controller_signature|INVALID_CONTROLLER_SIGNATURE/i.test(
+      raw
+    )
+  ) {
+    return t("errors.e2eeOrIdentityMismatch");
+  }
+
+  // 2. Host Shield, Routing & Session Lifecycle
+  if (/AGENT_SHIELD_PAUSED|agent_shield_paused/i.test(raw)) {
+    return t("errors.agentShieldPaused");
+  }
+  if (/target_hosting_disabled|TARGET_HOSTING_DISABLED/i.test(raw)) {
+    return t("kuku.targetHostingDisabledToast");
+  }
+  if (/kicked_by_host_user|KICKED_BY_HOST_USER/i.test(raw)) {
+    return t("kuku.kickedByHostToast");
+  }
+  if (
+    /target_offline_signaling|TARGET_OFFLINE_SIGNALING|not currently connected to signaling gateway/i.test(
+      raw
+    )
+  ) {
+    return t("kuku.targetOfflineSignalingToast");
+  }
+  if (/self_connection_forbidden|SELF_CONNECTION_FORBIDDEN/i.test(raw)) {
+    return t("kuku.selfConnectionForbiddenToast");
+  }
+  if (/cross_account_forbidden|CROSS_ACCOUNT_FORBIDDEN|cross-account control is disabled/i.test(raw)) {
+    return t("kuku.crossAccountForbiddenToast");
+  }
+  if (/RELAY_QUOTA_EXCEEDED|relay_quota_exceeded|BPU_INSUFFICIENT/i.test(raw)) {
+    return t("errors.relayQuotaExceeded");
+  }
+
+  // 3. Terminal & MCP Capabilities
   if (raw.includes("PERM_TERMINAL_DISABLED")) {
     return t("terminal.errTerminalDisabled");
+  }
+  if (raw.includes("PERM_MCP_DISABLED")) {
+    return t("errors.mcpDisabled");
+  }
+  if (raw.includes("PERM_PRIVILEGED_PORT_BLOCKED")) {
+    return t("errors.privilegedPortBlocked");
   }
   if (raw.includes("HOST_USER_NOT_LOGGED_IN")) {
     return t("terminal.errHostUserNotLoggedIn");
@@ -21,16 +107,21 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (raw.includes("TERM_VERIFY_FAILED")) {
     return t("terminal.errVerifyFailed");
   }
-  if (raw.includes("PLATFORM_CAP_UNSUPPORTED")) {
+  if (raw.includes("PLATFORM_CAP_UNSUPPORTED") || raw.includes("CAPABILITY_UNSUPPORTED")) {
     return t("terminal.errPlatformUnsupported");
   }
   if (raw.includes("SESSION_TERMINAL_LIMIT")) {
     return t("terminal.errSessionLimit");
   }
+
+  // 4. Virtual Display & Resolution Errors
   if (raw.includes("VIRTUAL_DISPLAY_LIMIT_REACHED")) {
     return t("stage.errVirtualDisplayLimit");
   }
-  if (raw.includes("VIRTUAL_DISPLAY_IDD_MISSING")) {
+  if (
+    raw.includes("VIRTUAL_DISPLAY_IDD_MISSING") ||
+    raw.includes("VIRTUAL_DISPLAY_DRIVER_MISSING")
+  ) {
     return t("stage.errVirtualDisplayIddMissing");
   }
   if (
@@ -52,9 +143,42 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (
     raw.includes("VIRTUAL_DISPLAY_CREATE_FAILED") ||
     raw.includes("VIRTUAL_DISPLAY_REMOVE_FAILED") ||
-    raw.includes("VIRTUAL_DISPLAY_ENABLE_FAILED")
+    raw.includes("VIRTUAL_DISPLAY_ENABLE_FAILED") ||
+    /create_virtual_display_failed|remove_virtual_display_failed/i.test(raw)
   ) {
     return t("stage.errVirtualDisplayFailed");
   }
-  return raw;
+  if (/set_display_resolution_failed|display_modes_failed/i.test(raw)) {
+    return t("errors.displayResolutionFailed");
+  }
+
+  // 5. File Transfer & Transport Errors
+  if (/path traversal|PATH_TRAVERSAL_FORBIDDEN/i.test(raw)) {
+    return t("errors.pathTraversalForbidden");
+  }
+  if (/exceeds 16 GiB safety limit|FILE_TOO_LARGE/i.test(raw)) {
+    return t("errors.fileTooLarge");
+  }
+  if (isPermissionDeniedError(raw)) {
+    return t("errors.permissionDenied");
+  }
+  if (
+    /remote RPC timed out|REMOTE_RPC_TIMED_OUT|pre-auth WS upgrade timeout/i.test(raw)
+  ) {
+    return t("errors.rpcTimedOut");
+  }
+  if (
+    /^(?:disconnected|remote peer disconnected|remote connection closed|relay_session_expired)$/i.test(
+      raw
+    )
+  ) {
+    return t("errors.peerDisconnected");
+  }
+
+  // 6. Never leak bare snake_case / UPPER_SNAKE_CASE error codes to end users
+  const stripped = raw.replace(/^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+:\s*/, "").trim();
+  if (/^[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+$/.test(stripped)) {
+    return t("errors.genericOperationFailed");
+  }
+  return stripped || t("errors.genericOperationFailed");
 }

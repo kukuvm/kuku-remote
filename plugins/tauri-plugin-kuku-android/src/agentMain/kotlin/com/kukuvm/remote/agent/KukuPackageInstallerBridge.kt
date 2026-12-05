@@ -27,14 +27,22 @@ data class InstallSessionStatus(
 )
 
 private fun balAllowedBundle(): Bundle? {
-    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-        ActivityOptions.makeBasic()
-            .setPendingIntentBackgroundActivityStartMode(
-                ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED,
-            )
-            .toBundle()
-    } else {
-        null
+    return when {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA -> {
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(
+                    ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOW_ALWAYS,
+                )
+                .toBundle()
+        }
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE -> {
+            @Suppress("DEPRECATION")
+            val legacyMode = ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
+            ActivityOptions.makeBasic()
+                .setPendingIntentBackgroundActivityStartMode(legacyMode)
+                .toBundle()
+        }
+        else -> null
     }
 }
 

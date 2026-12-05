@@ -19,6 +19,14 @@
     {
       "name": "form_desc",
       "value": "一键全屏直连远端 KuKuVM 或安卓手机上的应用"
+    },
+    {
+      "name": "camera_perm_reason",
+      "value": "用于扫描桌面端登录二维码及配对识别码"
+    },
+    {
+      "name": "bg_perm_reason",
+      "value": "用于在同屏协助或远程连接期间保持稳定推流与网络会话"
     }
   ]
 }

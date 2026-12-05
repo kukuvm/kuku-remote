@@ -12,13 +12,20 @@ import android.os.Process
 import android.provider.Settings
 import android.util.Rational
 import android.webkit.WebView
-import kotlin.math.roundToInt
 
 /**
  * Native Android OS-level Picture-in-Picture (floating window outside app) bridge shared across
  * `controller`, `agent`, and `full` flavors.
+ *
+ * Strictly clamps aspect ratios to Android's valid `[100:239, 239:100]` [Rational] range so
+ * extreme 32:9 / 48:9 ultrawide desktop monitors or tall foldable screens never trigger
+ * `IllegalArgumentException` in [PictureInPictureParams.Builder.setAspectRatio].
  */
 object KukuPipBridge {
+    private val MIN_PIP_RATIONAL = Rational(100, 239)
+    private val MAX_PIP_RATIONAL = Rational(239, 100)
+    private val DEFAULT_PIP_RATIONAL = Rational(16, 9)
+
     @Volatile
     var autoEnterEligible: Boolean = false
 
@@ -29,29 +36,23 @@ object KukuPipBridge {
     var aspectHeight: Int = 9
 
     fun isPipSupported(activity: Activity): Boolean {
-        return activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            activity.packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
     }
 
     fun isPipPermissionAllowed(context: Context): Boolean {
         val appOps = context.getSystemService(AppOpsManager::class.java) ?: return true
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            appOps.unsafeCheckOpNoThrow(
-                AppOpsManager.OPSTR_PICTURE_IN_PICTURE,
-                Process.myUid(),
-                context.packageName,
-            )
-        } else {
-            @Suppress("DEPRECATION")
-            appOps.checkOpNoThrow(
-                AppOpsManager.OPSTR_PICTURE_IN_PICTURE,
-                Process.myUid(),
-                context.packageName,
-            )
-        }
+        @Suppress("DEPRECATION")
+        val mode = appOps.unsafeCheckOpNoThrow(
+            AppOpsManager.OPSTR_PICTURE_IN_PICTURE,
+            Process.myUid(),
+            context.packageName,
+        )
         return mode == AppOpsManager.MODE_ALLOWED || mode == AppOpsManager.MODE_DEFAULT
     }
 
     fun openPipPermissionSettings(activity: Activity) {
+        if (activity.isFinishing || activity.isDestroyed) return
         val pkgUri = Uri.parse("package:${activity.packageName}")
         val pipIntent = Intent("android.settings.PICTURE_IN_PICTURE_SETTINGS", pkgUri).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -70,12 +71,26 @@ object KukuPipBridge {
         }
     }
 
-    private fun clampedRational(width: Int, height: Int): Rational {
-        val w = if (width > 0) width else 16
-        val h = if (height > 0) height else 9
-        val ratio = (w.toFloat() / h.toFloat()).coerceIn(0.45f, 2.35f)
-        val num = (ratio * 1000f).roundToInt().coerceIn(450, 2350)
-        return Rational(num, 1000)
+    fun clampedRational(width: Int, height: Int): Rational {
+        if (width <= 0 || height <= 0) {
+            return DEFAULT_PIP_RATIONAL
+        }
+        // Normalize oversized dimensions before constructing Rational so GCD & Parcel math never overflow
+        var w = width.toLong()
+        var h = height.toLong()
+        while (w > 65_536L || h > 65_536L) {
+            w = (w + 1L) ushr 1
+            h = (h + 1L) ushr 1
+        }
+        val candidate = Rational(w.toInt().coerceAtLeast(1), h.toInt().coerceAtLeast(1))
+        if (candidate.isNaN || candidate.isInfinite || candidate.isZero) {
+            return DEFAULT_PIP_RATIONAL
+        }
+        return when {
+            candidate < MIN_PIP_RATIONAL -> MIN_PIP_RATIONAL
+            candidate > MAX_PIP_RATIONAL -> MAX_PIP_RATIONAL
+            else -> candidate
+        }
     }
 
     fun buildParams(width: Int, height: Int, autoEnter: Boolean): PictureInPictureParams {
@@ -94,9 +109,10 @@ object KukuPipBridge {
             aspectWidth = width
             aspectHeight = height
         }
-        if (!isPipSupported(activity)) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (!isPipSupported(activity) || activity.isFinishing || activity.isDestroyed) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S || activity.isInPictureInPictureMode) {
             activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
                 runCatching {
                     val allowed = eligible && isPipPermissionAllowed(activity)
                     activity.setPictureInPictureParams(buildParams(aspectWidth, aspectHeight, allowed))
@@ -112,7 +128,7 @@ object KukuPipBridge {
     )
 
     fun enterPipNow(activity: Activity, width: Int, height: Int): EnterPipOutcome {
-        if (!isPipSupported(activity)) {
+        if (!isPipSupported(activity) || activity.isFinishing || activity.isDestroyed) {
             return EnterPipOutcome(entered = false, permissionRequired = false, supported = false)
         }
         if (width > 0 && height > 0) {
@@ -125,7 +141,7 @@ object KukuPipBridge {
         }
         val ok = runCatching {
             activity.enterPictureInPictureMode(
-                buildParams(aspectWidth, aspectHeight, autoEnterEligible)
+                buildParams(aspectWidth, aspectHeight, autoEnterEligible),
             )
         }.getOrDefault(false)
         return EnterPipOutcome(entered = ok, permissionRequired = false, supported = true)
@@ -133,6 +149,7 @@ object KukuPipBridge {
 
     fun maybeEnterOnUserLeave(activity: Activity) {
         if (!autoEnterEligible || activity.isInPictureInPictureMode) return
+        if (activity.isFinishing || activity.isDestroyed) return
         if (!isPipSupported(activity) || !isPipPermissionAllowed(activity)) return
         runCatching {
             activity.enterPictureInPictureMode(buildParams(aspectWidth, aspectHeight, true))

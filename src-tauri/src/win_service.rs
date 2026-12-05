@@ -129,11 +129,11 @@ pub fn notify_prelogin_agent_yield_on_windows() {
     let _ = fs::create_dir_all(&dir);
     let yield_flag = dir.join("user_session_yield.flag");
     let _ = fs::write(&yield_flag, b"yield");
-    for _ in 0..24 {
+    for _ in 0..96 {
         if !prelogin_flag.exists() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
     let _ = fs::remove_file(&yield_flag);
 }
@@ -249,7 +249,7 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
         ])
         .output();
 
-    let bin_arg = format!("binPath= \"\\\"{exe}\\\" --windows-service\"");
+    let bin_value = format!("\"{exe}\" --windows-service");
     let exists = get_windows_prelogin_status().service_installed;
     if exists {
         let _ = std::process::Command::new("sc")
@@ -262,7 +262,8 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
             .args([
                 "config",
                 WINDOWS_SERVICE_NAME,
-                &bin_arg,
+                "binPath=",
+                &bin_value,
                 "start=",
                 "auto",
                 "obj=",
@@ -273,22 +274,11 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
             .output()
             .map_err(|e| format!("failed to invoke sc config: {e}"))?;
         if !cfg_out.status.success() {
-            // Legacy note: `sc.exe` expects `binPath=` and value as separate args on Win10/11!
-            let _ = std::process::Command::new("sc")
-                .creation_flags(CREATE_NO_WINDOW)
-                .args([
-                    "config",
-                    WINDOWS_SERVICE_NAME,
-                    "binPath=",
-                    &format!("\"{exe}\" --windows-service"),
-                    "start=",
-                    "auto",
-                    "obj=",
-                    "LocalSystem",
-                    "DisplayName=",
-                    "KuKu Remote Pre-Login Service",
-                ])
-                .output();
+            let msg = String::from_utf8_lossy(&cfg_out.stdout);
+            return Err(format!(
+                "failed to reconfigure Windows service: {}",
+                msg.trim()
+            ));
         }
     } else {
         let create_out = std::process::Command::new("sc")
@@ -297,7 +287,7 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
                 "create",
                 WINDOWS_SERVICE_NAME,
                 "binPath=",
-                &format!("\"{exe}\" --windows-service"),
+                &bin_value,
                 "start=",
                 "auto",
                 "obj=",
@@ -603,20 +593,12 @@ pub fn run_headless_loginwindow_agent() {
         refresh_headless_session_if_needed(&state).await;
         crate::commands::force_start_loginwindow_hosting(&state);
 
-        let mut last_lan_addrs = {
-            #[cfg(feature = "role-agent")]
-            {
-                state.agent_backend.lan_addrs_if_listening()
-            }
-            #[cfg(not(feature = "role-agent"))]
-            {
-                Vec::<String>::new()
-            }
-        };
+        #[cfg(feature = "role-agent")]
+        let mut last_lan_addrs = state.agent_backend.lan_addrs_if_listening();
 
         let mut tick: u64 = 0;
         loop {
-            tokio::time::sleep(std::time::Duration::from_millis(160)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
             tick = tick.wrapping_add(1);
 
             if yield_flag.exists() {
@@ -624,7 +606,7 @@ pub fn run_headless_loginwindow_agent() {
             }
 
             // Re-sync LAN addresses & Cloud Mesh when Ethernet/Wi-Fi finishes DHCP after reboot
-            if tick.is_multiple_of(25) {
+            if tick.is_multiple_of(100) {
                 #[cfg(feature = "role-agent")]
                 {
                     let cur_addrs = state.agent_backend.lan_addrs_if_listening();
@@ -639,6 +621,9 @@ pub fn run_headless_loginwindow_agent() {
         }
 
         sync_cloud_session_back_to_user_dir(&sys_dir);
+        crate::desktop_host::set_privacy_blackout(false);
+        crate::desktop_host::restore_all_display_resolutions();
+        crate::desktop_host::release_all_modifiers();
         let _ = crate::commands::stop_all_agent_sessions_inner(&state, "user_session_takeover");
         let _ = fs::remove_file(&listening_flag);
         let _ = fs::remove_file(&yield_flag);
@@ -694,6 +679,19 @@ static SERVICE_STOP_REQUESTED: std::sync::atomic::AtomicBool =
 #[cfg(target_os = "windows")]
 static SERVICE_STATUS_HANDLE_RAW: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
+#[cfg(target_os = "windows")]
+static SERVICE_WAKE_PAIR: std::sync::OnceLock<(std::sync::Mutex<bool>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+#[cfg(target_os = "windows")]
+fn notify_service_loop_wakeup() {
+    let pair = SERVICE_WAKE_PAIR
+        .get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    if let Ok(mut ready) = pair.0.lock() {
+        *ready = true;
+        pair.1.notify_all();
+    }
+}
 
 #[cfg(target_os = "windows")]
 pub fn run_windows_service_entry() {
@@ -730,7 +728,8 @@ unsafe extern "system" fn kuku_service_ctrl_handler(
 ) -> u32 {
     use windows::Win32::Foundation::NO_ERROR;
     use windows::Win32::System::Services::{
-        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+        SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SESSIONCHANGE, SERVICE_CONTROL_SHUTDOWN,
+        SERVICE_CONTROL_STOP,
     };
 
     if control == SERVICE_CONTROL_STOP || control == SERVICE_CONTROL_SHUTDOWN {
@@ -738,6 +737,9 @@ unsafe extern "system" fn kuku_service_ctrl_handler(
         let handoff = PathBuf::from(HANDOFF_DIR);
         let _ = fs::create_dir_all(&handoff);
         let _ = fs::write(handoff.join("user_session_yield.flag"), b"service_stop");
+        notify_service_loop_wakeup();
+    } else if control == SERVICE_CONTROL_SESSIONCHANGE {
+        notify_service_loop_wakeup();
     } else if control == SERVICE_CONTROL_INTERROGATE {
         return NO_ERROR.0;
     }
@@ -924,6 +926,7 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                 unsafe {
                     let _ = CloseHandle(h);
                 }
+                let _ = fs::remove_file(&uac_ep_path);
                 uac_helper_proc = None;
             }
         }
@@ -960,12 +963,12 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
                 }
             } else {
                 if worker_proc.is_some() {
-                    // Security & privacy guardrail: once an interactive user signs in, give at most
-                    // ~4s for graceful handoff via `user_session_yield.flag`, then unconditionally
-                    // terminate the headless SYSTEM pre-login worker so it NEVER lingers invisibly
-                    // inside another user's desktop session.
+                    // Keep `--loginwindow-agent` streaming seamlessly across the Windows 11
+                    // "Welcome" (`欢迎`) profile initialization phase until the user-session
+                    // `kuku-remote-app.exe --autostart` signals `user_session_yield.flag` (with a
+                    // ~25s hard safety ceiling so SYSTEM worker never lingers if autostart is off).
                     logged_in_ticks = logged_in_ticks.saturating_add(1);
-                    if yield_flag.exists() || logged_in_ticks >= 8 {
+                    if yield_flag.exists() || logged_in_ticks >= 55 {
                         let _ = fs::write(&yield_flag, b"user_logged_in");
                         sync_cloud_session_back_to_user_dir(&PathBuf::from(
                             WINDOWS_SYSTEM_HOST_DATA_DIR,
@@ -1001,7 +1004,17 @@ unsafe extern "system" fn kuku_service_main(_argc: u32, _argv: *mut windows::cor
             }
         }
 
-        std::thread::sleep(std::time::Duration::from_millis(450));
+        let wake_pair = SERVICE_WAKE_PAIR
+            .get_or_init(|| (std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let mut g = wake_pair.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !*g && !SERVICE_STOP_REQUESTED.load(std::sync::atomic::Ordering::SeqCst) {
+            let (ng, _) = wake_pair
+                .1
+                .wait_timeout(g, std::time::Duration::from_millis(450))
+                .unwrap_or_else(|e| e.into_inner());
+            g = ng;
+        }
+        *g = false;
     }
 
     report_scm_state(SERVICE_STOP_PENDING, 0);
@@ -1051,10 +1064,32 @@ struct UacBridgeEndpoint {
 }
 
 #[cfg(target_os = "windows")]
+fn is_pid_alive_win32(pid: u32) -> bool {
+    use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
+    };
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(h) => {
+                let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+                let _ = CloseHandle(h);
+                alive
+            }
+            // `ERROR_ACCESS_DENIED` on a `SYSTEM` helper PID proves the kernel process object exists.
+            Err(e) => e.code() == E_ACCESSDENIED,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn load_uac_bridge_endpoint() -> Option<(u16, [u8; 32], u32)> {
     let raw = fs::read_to_string(uac_bridge_endpoint_path()).ok()?;
     let ep: UacBridgeEndpoint = serde_json::from_str(&raw).ok()?;
-    if ep.port == 0 {
+    if ep.port == 0 || !is_pid_alive_win32(ep.pid) {
         return None;
     }
     let tok_vec = kuku_proto::hex_decode_vec(&ep.token_hex).ok()?;
@@ -1114,27 +1149,39 @@ impl UacDesktopCaptureManager {
         monitor: crate::desktop_host::DesktopMonitorInfo,
         force_full: bool,
     ) -> crate::desktop_host::UacHelperCaptureOutcome {
-        let cur_desk =
-            crate::desktop_host::query_active_input_desktop_name().unwrap_or_else(|| "Active".into());
-        let need_respawn = self.tx.is_none() || !self.bound_desktop.eq_ignore_ascii_case(&cur_desk);
+        let cur_desk_opt = crate::desktop_host::query_active_input_desktop_name();
+        let need_respawn = self.tx.is_none()
+            || cur_desk_opt
+                .as_deref()
+                .is_some_and(|d| !self.bound_desktop.eq_ignore_ascii_case(d));
         if need_respawn {
             self.tx = None;
+            self.bound_desktop.clear();
             let (tx, rx) = std::sync::mpsc::sync_channel::<UacCaptureDispatch>(2);
-            let expected_desk = cur_desk.clone();
+            let (bind_tx, bind_rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
             std::thread::spawn(move || {
                 // Bind brand-new OS thread (0 HWNDs, 0 hooks) BEFORE any GDI/DXGI call!
-                if crate::desktop_host::bind_fresh_thread_to_active_input_desktop().is_none() {
+                let Some(actual_desk) =
+                    crate::desktop_host::bind_fresh_thread_to_active_input_desktop()
+                else {
+                    let _ = bind_tx.send(None);
                     return;
-                }
-                let _ = expected_desk;
+                };
+                let _ = bind_tx.send(Some(actual_desk));
                 let mut state = crate::desktop_host::UacBoundCaptureState::new();
                 while let Ok(req) = rx.recv() {
                     let out = state.capture(&req.monitor, req.force_full);
                     let _ = req.reply.send(out);
                 }
             });
-            self.bound_desktop = cur_desk;
-            self.tx = Some(tx);
+            if let Ok(Some(bound_name)) =
+                bind_rx.recv_timeout(std::time::Duration::from_millis(250))
+            {
+                self.bound_desktop = bound_name;
+                self.tx = Some(tx);
+            } else {
+                return crate::desktop_host::UacHelperCaptureOutcome::Unavailable;
+            }
         }
         let (rtx, rrx) = std::sync::mpsc::sync_channel(1);
         let Some(ref tx) = self.tx else {
@@ -1149,10 +1196,17 @@ impl UacDesktopCaptureManager {
             .is_err()
         {
             self.tx = None;
+            self.bound_desktop.clear();
             return crate::desktop_host::UacHelperCaptureOutcome::Unavailable;
         }
-        rrx.recv_timeout(std::time::Duration::from_millis(220))
-            .unwrap_or(crate::desktop_host::UacHelperCaptureOutcome::Unavailable)
+        match rrx.recv_timeout(std::time::Duration::from_millis(650)) {
+            Ok(out) => out,
+            Err(_) => {
+                self.tx = None;
+                self.bound_desktop.clear();
+                crate::desktop_host::UacHelperCaptureOutcome::Unavailable
+            }
+        }
     }
 }
 
@@ -1172,16 +1226,24 @@ impl UacDesktopInputManager {
     }
 
     fn ensure_worker(&mut self) -> Option<&std::sync::mpsc::SyncSender<UacInputJob>> {
-        let cur_desk =
-            crate::desktop_host::query_active_input_desktop_name().unwrap_or_else(|| "Active".into());
-        let need_respawn = self.tx.is_none() || !self.bound_desktop.eq_ignore_ascii_case(&cur_desk);
+        let cur_desk_opt = crate::desktop_host::query_active_input_desktop_name();
+        let need_respawn = self.tx.is_none()
+            || cur_desk_opt
+                .as_deref()
+                .is_some_and(|d| !self.bound_desktop.eq_ignore_ascii_case(d));
         if need_respawn {
             self.tx = None;
+            self.bound_desktop.clear();
             let (tx, rx) = std::sync::mpsc::sync_channel::<UacInputJob>(32);
+            let (bind_tx, bind_rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
             std::thread::spawn(move || {
-                if crate::desktop_host::bind_fresh_thread_to_active_input_desktop().is_none() {
+                let Some(actual_desk) =
+                    crate::desktop_host::bind_fresh_thread_to_active_input_desktop()
+                else {
+                    let _ = bind_tx.send(None);
                     return;
-                }
+                };
+                let _ = bind_tx.send(Some(actual_desk));
                 let mut input_state = crate::desktop_host::DesktopInputState::default();
                 while let Ok(job) = rx.recv() {
                     match job {
@@ -1204,9 +1266,14 @@ impl UacDesktopInputManager {
                         }
                     }
                 }
+                crate::desktop_host::release_all_modifiers();
             });
-            self.bound_desktop = cur_desk;
-            self.tx = Some(tx);
+            if let Ok(Some(bound_name)) =
+                bind_rx.recv_timeout(std::time::Duration::from_millis(60))
+            {
+                self.bound_desktop = bound_name;
+                self.tx = Some(tx);
+            }
         }
         self.tx.as_ref()
     }
@@ -1229,10 +1296,17 @@ impl UacDesktopInputManager {
             .is_err()
         {
             self.tx = None;
+            self.bound_desktop.clear();
             return false;
         }
-        rrx.recv_timeout(std::time::Duration::from_millis(180))
-            .unwrap_or(false)
+        match rrx.recv_timeout(std::time::Duration::from_millis(120)) {
+            Ok(ok) => ok,
+            Err(_) => {
+                self.tx = None;
+                self.bound_desktop.clear();
+                false
+            }
+        }
     }
 
     fn send_combo(&mut self, combo: String) -> Result<String, String> {
@@ -1245,10 +1319,17 @@ impl UacDesktopInputManager {
             .is_err()
         {
             self.tx = None;
+            self.bound_desktop.clear();
             return Err("uac_input_worker_disconnected".into());
         }
-        rrx.recv_timeout(std::time::Duration::from_millis(250))
-            .unwrap_or_else(|_| Err("uac_combo_timeout".into()))
+        match rrx.recv_timeout(std::time::Duration::from_millis(200)) {
+            Ok(res) => res,
+            Err(_) => {
+                self.tx = None;
+                self.bound_desktop.clear();
+                Err("uac_combo_timeout".into())
+            }
+        }
     }
 }
 
@@ -1280,10 +1361,15 @@ pub fn run_windows_uac_helper() {
     };
     let ep_path = uac_bridge_endpoint_path();
     let tmp_path = ep_path.with_extension("json.tmp");
-    if let Ok(bytes) = serde_json::to_vec(&ep)
-        && fs::write(&tmp_path, bytes).is_ok()
-    {
-        let _ = fs::rename(&tmp_path, &ep_path);
+    if let Ok(bytes) = serde_json::to_vec(&ep) {
+        if fs::write(&tmp_path, &bytes).is_ok() {
+            if fs::rename(&tmp_path, &ep_path).is_err() {
+                let _ = fs::write(&ep_path, &bytes);
+                let _ = fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = fs::write(&ep_path, &bytes);
+        }
     }
 
     let cap_mgr = Arc::new(Mutex::new(UacDesktopCaptureManager::new()));
@@ -1426,8 +1512,6 @@ pub fn run_windows_uac_helper() {
 
 #[cfg(target_os = "windows")]
 struct UacClientSlot {
-    port: u16,
-    token: [u8; 32],
     stream: std::net::TcpStream,
 }
 
@@ -1440,8 +1524,48 @@ static UAC_INPUT_CLIENT_CONN: std::sync::OnceLock<std::sync::Mutex<Option<UacCli
     std::sync::OnceLock::new();
 
 #[cfg(target_os = "windows")]
+static UAC_LAST_CONNECT_FAIL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static UAC_AVAIL_PROBE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(target_os = "windows")]
+static UAC_AVAIL_PROBE_VAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "windows")]
+fn uac_monotonic_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
+}
+
+/// Fast non-blocking check returning whether the elevated `--uac-helper` loopback bridge is
+/// currently reachable (`0` disk I/O when already connected or within the 200ms negative-cache TTL).
+#[cfg(target_os = "windows")]
+pub fn is_uac_bridge_available_fast() -> bool {
+    use std::sync::atomic::Ordering;
+    if !crate::desktop_host::is_process_elevated() {
+        return false;
+    }
+    if let Some(lk) = UAC_CAPTURE_CLIENT_CONN.get()
+        && let Ok(g) = lk.lock()
+        && g.is_some()
+    {
+        return true;
+    }
+    let now_ms = uac_monotonic_ms().max(1);
+    let prev_ms = UAC_AVAIL_PROBE_MS.load(Ordering::Relaxed);
+    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) < 200 {
+        return UAC_AVAIL_PROBE_VAL.load(Ordering::Relaxed);
+    }
+    let avail = load_uac_bridge_endpoint().is_some();
+    UAC_AVAIL_PROBE_VAL.store(avail, Ordering::Relaxed);
+    UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
+    avail
+}
+
+#[cfg(target_os = "windows")]
 fn with_uac_bridge_stream<T, F>(
     slot_cell: &'static std::sync::OnceLock<std::sync::Mutex<Option<UacClientSlot>>>,
+    read_timeout_ms: u64,
     mut op_fn: F,
 ) -> Option<T>
 where
@@ -1449,44 +1573,66 @@ where
 {
     use std::io::Write;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+    use std::sync::atomic::Ordering;
 
-    let (port, token, _) = load_uac_bridge_endpoint()?;
+    if !crate::desktop_host::is_process_elevated() {
+        return None;
+    }
     let lock = slot_cell.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = lock.lock().ok()?;
 
-    for attempt in 0..2 {
-        let need_connect = match guard.as_ref() {
-            Some(slot) => slot.port != port || slot.token != token,
-            None => true,
-        };
-        if need_connect {
-            *guard = None;
-            let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
-            let mut stream =
-                TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(120)).ok()?;
-            let _ = stream.set_nodelay(true);
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(260)));
-            let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(180)));
-            stream.write_all(&token).ok()?;
-            *guard = Some(UacClientSlot {
-                port,
-                token,
-                stream,
-            });
-        }
-        if let Some(slot) = guard.as_mut() {
-            match op_fn(&mut slot.stream) {
-                Ok(val) => return Some(val),
-                Err(_) => {
-                    *guard = None;
-                    if attempt == 1 {
-                        return None;
-                    }
-                }
+    // Fast path: reuse live authenticated loopback socket with 0 disk I/O!
+    if let Some(slot) = guard.as_mut() {
+        match op_fn(&mut slot.stream) {
+            Ok(val) => return Some(val),
+            Err(_) => {
+                *guard = None;
             }
         }
     }
-    None
+
+    // Bounded negative-cache backoff (80ms) so VBlank & Input threads NEVER stall when
+    // `--uac-helper` is absent or restarting.
+    let now_ms = uac_monotonic_ms().max(1);
+    let last_fail = UAC_LAST_CONNECT_FAIL_MS.load(Ordering::Relaxed);
+    if last_fail > 0 && now_ms.saturating_sub(last_fail) < 80 {
+        return None;
+    }
+
+    let Some((port, token, _)) = load_uac_bridge_endpoint() else {
+        UAC_LAST_CONNECT_FAIL_MS.store(now_ms, Ordering::Relaxed);
+        UAC_AVAIL_PROBE_VAL.store(false, Ordering::Relaxed);
+        UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
+        return None;
+    };
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80))
+    else {
+        UAC_LAST_CONNECT_FAIL_MS.store(now_ms, Ordering::Relaxed);
+        return None;
+    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(read_timeout_ms)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(80)));
+    if stream.write_all(&token).is_err() {
+        UAC_LAST_CONNECT_FAIL_MS.store(now_ms, Ordering::Relaxed);
+        return None;
+    }
+    UAC_LAST_CONNECT_FAIL_MS.store(0, Ordering::Relaxed);
+    UAC_AVAIL_PROBE_VAL.store(true, Ordering::Relaxed);
+    UAC_AVAIL_PROBE_MS.store(now_ms, Ordering::Relaxed);
+
+    match op_fn(&mut stream) {
+        Ok(val) => {
+            *guard = Some(UacClientSlot { stream });
+            Some(val)
+        }
+        Err(_) => {
+            UAC_LAST_CONNECT_FAIL_MS.store(uac_monotonic_ms().max(1), Ordering::Relaxed);
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -1496,6 +1642,9 @@ pub fn uac_bridge_capture_monitor(
 ) -> Option<crate::desktop_host::UacHelperCaptureOutcome> {
     use std::io::{Read, Write};
 
+    if !crate::desktop_host::is_process_elevated() {
+        return None;
+    }
     let payload = serde_json::to_vec(&UacCaptureReqPayload {
         monitor: monitor.clone(),
         force_full,
@@ -1505,7 +1654,7 @@ pub fn uac_bridge_capture_monitor(
     req_hdr[0] = UAC_OP_CAPTURE;
     req_hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
 
-    with_uac_bridge_stream(&UAC_CAPTURE_CLIENT_CONN, |stream| {
+    with_uac_bridge_stream(&UAC_CAPTURE_CLIENT_CONN, 750, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(&payload)?;
         let mut tag = [0u8; 1];
@@ -1542,6 +1691,9 @@ pub fn uac_bridge_dispatch_input(
 ) -> bool {
     use std::io::{Read, Write};
 
+    if !crate::desktop_host::is_process_elevated() {
+        return false;
+    }
     let Ok(mon_bytes) = serde_json::to_vec(monitor) else {
         return false;
     };
@@ -1552,7 +1704,7 @@ pub fn uac_bridge_dispatch_input(
     req_hdr[1..5].copy_from_slice(&(total_len as u32).to_le_bytes());
     let mlen_le = (mon_bytes.len() as u32).to_le_bytes();
 
-    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, |stream| {
+    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, 100, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(&mlen_le)?;
         stream.write_all(&mon_bytes)?;
@@ -1568,12 +1720,15 @@ pub fn uac_bridge_dispatch_input(
 pub fn uac_bridge_send_key_combo(combo: &str) -> Option<Result<String, String>> {
     use std::io::{Read, Write};
 
+    if !crate::desktop_host::is_process_elevated() {
+        return None;
+    }
     let cb = combo.as_bytes();
     let mut req_hdr = [0u8; 5];
     req_hdr[0] = UAC_OP_COMBO;
     req_hdr[1..5].copy_from_slice(&(cb.len() as u32).to_le_bytes());
 
-    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, |stream| {
+    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, 200, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(cb)?;
         let mut rhdr = [0u8; 5];

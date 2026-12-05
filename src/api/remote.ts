@@ -78,6 +78,24 @@ export function isHarmonyOsHost(): boolean {
   return typeof window !== "undefined" && Boolean(window.__KUKU_OHOS__);
 }
 
+export function getCurrentWindowLabel(): string {
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    try {
+      return getCurrentWindow().label || "";
+    } catch {
+      return "";
+    }
+  }
+  return "";
+}
+
+function hasNativeRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || Boolean(window.__KUKU_OHOS__))
+  );
+}
+
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (typeof window !== "undefined" && window.__KUKU_OHOS__) {
     const raw = await window.__KUKU_OHOS__.invoke(cmd, JSON.stringify(args ?? {}));
@@ -428,6 +446,109 @@ export const remoteApi = {
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
       remember,
     });
+  },
+
+  submitPendingConnectAuth(params: {
+    attemptId?: string | null;
+    hostId?: string | null;
+    securityPin: string;
+    trustDevice?: boolean;
+  }): Promise<void> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("submit_pending_connect_auth", {
+      attemptId: params.attemptId ?? null,
+      hostId: params.hostId ?? null,
+      securityPin: params.securityPin,
+      trustDevice: params.trustDevice ?? true,
+    });
+  },
+
+  cancelPendingConnectAuth(params: {
+    attemptId?: string | null;
+    hostId?: string | null;
+  }): Promise<void> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("cancel_pending_connect_auth", {
+      attemptId: params.attemptId ?? null,
+      hostId: params.hostId ?? null,
+    }).catch(() => {});
+  },
+
+  setNativePointerLock(locked: boolean, fixXPct = 0.5, fixYPct = 0.5): Promise<boolean> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve(false);
+    }
+    return invoke<boolean>("set_native_pointer_lock", {
+      locked,
+      fixXPct,
+      fixYPct,
+    })
+      .then((ok) => Boolean(ok))
+      .catch(() => false);
+  },
+
+  setRemoteCursorCapture(
+    hostId: string,
+    targetId: string,
+    captureCursor: boolean
+  ): Promise<void> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("set_remote_cursor_capture", {
+      hostId,
+      targetId,
+      captureCursor,
+    }).catch(() => {});
+  },
+
+  releaseRemoteModifiers(hostId: string, targetId: string): Promise<void> {
+    if (!hasNativeRuntime()) {
+      return Promise.resolve();
+    }
+    return invoke<void>("release_remote_modifiers", {
+      hostId,
+      targetId,
+    }).catch(() => {});
+  },
+
+  async getWindowFullscreen(): Promise<boolean> {
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      try {
+        return await getCurrentWindow().isFullscreen();
+      } catch {
+        // fall back to DOM fullscreen state
+      }
+    }
+    return typeof document !== "undefined" ? Boolean(document.fullscreenElement) : false;
+  },
+
+  async setWindowFullscreen(fullscreen: boolean): Promise<boolean> {
+    if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+      try {
+        await getCurrentWindow().setFullscreen(fullscreen);
+        return await getCurrentWindow().isFullscreen();
+      } catch {
+        // fall back to DOM fullscreen API
+      }
+    }
+    if (typeof document !== "undefined") {
+      try {
+        if (fullscreen && !document.fullscreenElement) {
+          await document.documentElement.requestFullscreen?.();
+        } else if (!fullscreen && document.fullscreenElement) {
+          await document.exitFullscreen?.();
+        }
+      } catch {
+        // ignore fullscreen errors
+      }
+      return Boolean(document.fullscreenElement);
+    }
+    return false;
   },
 
   disconnectRemoteHost(hostId: string): Promise<void> {
@@ -950,16 +1071,21 @@ export const remoteApi = {
     hostId: string,
     usbHidUsage: number,
     pressed: boolean,
-    modifiers = 0
+    modifiers = 0,
+    lockFlags = 0
   ): Promise<void> {
     const ws = getOpenFrameSocket(hostId);
     if (ws) {
-      const buf = new ArrayBuffer(5);
+      const cleanLocks = lockFlags & 0xff;
+      const buf = new ArrayBuffer(cleanLocks !== 0 ? 6 : 5);
       const dv = new DataView(buf);
       dv.setUint8(0, 0x02); // OP_INPUT_HID_KEY
       dv.setUint16(1, usbHidUsage & 0xffff, true);
       dv.setUint8(3, pressed ? 1 : 0);
       dv.setUint8(4, modifiers & 0xff);
+      if (cleanLocks !== 0) {
+        dv.setUint8(5, cleanLocks);
+      }
       ws.send(new Uint8Array(buf));
       return Promise.resolve();
     }
@@ -968,6 +1094,7 @@ export const remoteApi = {
       usbHidUsage,
       pressed,
       modifiers,
+      lockFlags: lockFlags || undefined,
     });
   },
 
@@ -1388,11 +1515,25 @@ export const remoteApi = {
     });
   },
 
-  setAgentSecurityOptions(opts: {
-    dynamicTokenEnabled?: boolean;
-    manualApprovalEnabled?: boolean;
-    requireVerifyForSameAccount?: boolean;
-  }): Promise<AgentHostStatusView> {
+  setAgentSecurityOptions(
+    optsOrDynamic:
+      | {
+          dynamicTokenEnabled?: boolean;
+          manualApprovalEnabled?: boolean;
+          requireVerifyForSameAccount?: boolean;
+        }
+      | boolean,
+    manualApprovalEnabled?: boolean,
+    requireVerifyForSameAccount?: boolean
+  ): Promise<AgentHostStatusView> {
+    const opts =
+      typeof optsOrDynamic === "boolean"
+        ? {
+            dynamicTokenEnabled: optsOrDynamic,
+            manualApprovalEnabled: manualApprovalEnabled ?? true,
+            requireVerifyForSameAccount: requireVerifyForSameAccount ?? false,
+          }
+        : optsOrDynamic;
     return invoke<AgentHostStatusView>("set_agent_security_options", {
       dynamicTokenEnabled: opts.dynamicTokenEnabled ?? null,
       manualApprovalEnabled: opts.manualApprovalEnabled ?? null,
@@ -1406,12 +1547,38 @@ export const remoteApi = {
 
   resolveIncomingControlApproval(
     requestId: string,
-    approved: boolean
+    approved: boolean,
+    trustDevice = approved
   ): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("resolve_incoming_control_approval", {
       requestId,
       approved,
-    });
+      trustDevice,
+    }).catch(() =>
+      invoke<AgentHostStatusView>("resolve_manual_approval", {
+        requestId,
+        approved,
+        trustDevice,
+      })
+    );
+  },
+
+  resolveManualApproval(
+    requestId: string,
+    approved: boolean,
+    trustDevice = approved
+  ): Promise<AgentHostStatusView> {
+    return invoke<AgentHostStatusView>("resolve_incoming_control_approval", {
+      requestId,
+      approved,
+      trustDevice,
+    }).catch(() =>
+      invoke<AgentHostStatusView>("resolve_manual_approval", {
+        requestId,
+        approved,
+        trustDevice,
+      })
+    );
   },
 
   listTrustedControllers() {
@@ -1436,6 +1603,34 @@ export const remoteApi = {
       "list_security_audit_logs",
       { limit }
     );
+  },
+
+  listControlOAuthProviders(cloudUrl?: string | null) {
+    return invoke<import("../types/remote").PublicOAuthProviderBrief[]>(
+      "list_control_oauth_providers",
+      { cloudUrl: cloudUrl ?? null }
+    );
+  },
+
+  startControlAppSsoLogin(providerHint?: string | null, cloudUrl?: string | null) {
+    return invoke<import("../types/remote").AppSsoChallengeView>(
+      "start_control_app_sso_login",
+      {
+        providerHint: providerHint ?? null,
+        cloudUrl: cloudUrl ?? null,
+      }
+    );
+  },
+
+  pollControlAppSsoLogin(ticketId: string) {
+    return invoke<import("../types/remote").AppSsoChallengeView>(
+      "poll_control_app_sso_login",
+      { ticketId }
+    );
+  },
+
+  cancelControlAppSsoLogin() {
+    return invoke<void>("cancel_control_app_sso_login");
   },
 
   startDesktopQrLogin(cloudUrl?: string | null) {

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { triggerHapticSafe } from "../api/remote";
 
 interface MobileKeyboardDockProps {
@@ -24,6 +24,11 @@ interface PcKeyDef {
   span?: number;
   repeatable?: boolean;
 }
+
+const MOD_BIT_CTRL = 0x01;
+const MOD_BIT_SHIFT = 0x02;
+const MOD_BIT_ALT = 0x04;
+const MOD_BIT_META = 0x08;
 
 const PAGE1_ROW1: PcKeyDef[] = [
   { top: "_", main: "-", usage: 0x2d },
@@ -85,14 +90,36 @@ const PAGE1_ROW5: PcKeyDef[] = [
   { main: "B", usage: 0x05 },
   { main: "N", usage: 0x11 },
   { main: "M", usage: 0x10 },
-  { main: "Space", usage: 0x2c, span: 2 },
+  { main: "Space", usage: 0x2c, span: 2, repeatable: true },
   { main: "Enter", usage: 0x28, span: 2 },
+];
+
+const FUNCTION_KEYS_F1_F12: PcKeyDef[] = [
+  { main: "F1", usage: 0x3a },
+  { main: "F2", usage: 0x3b },
+  { main: "F3", usage: 0x3c },
+  { main: "F4", usage: 0x3d },
+  { main: "F5", usage: 0x3e },
+  { main: "F6", usage: 0x3f },
+  { main: "F7", usage: 0x40 },
+  { main: "F8", usage: 0x41 },
+  { main: "F9", usage: 0x42 },
+  { main: "F10", usage: 0x43 },
+  { main: "F11", usage: 0x44 },
+  { main: "F12", usage: 0x45 },
+];
+
+const ARROW_KEYS_CLUSTER: PcKeyDef[] = [
+  { main: "◀", usage: 0x50, repeatable: true },
+  { main: "▼", usage: 0x51, repeatable: true },
+  { main: "▲", usage: 0x52, repeatable: true },
+  { main: "▶", usage: 0x4f, repeatable: true },
 ];
 
 const PAGE2_ROWS: Array<Array<PcKeyDef | null>> = [
   [
     { main: "Esc", usage: 0x29 },
-    { main: "Tab", usage: 0x2b },
+    { main: "Tab", usage: 0x2b, repeatable: true },
     { top: "~", main: "`", usage: 0x35 },
     { main: "PrtScr", usage: 0x46 },
     { main: "ScrLK", usage: 0x47 },
@@ -104,7 +131,7 @@ const PAGE2_ROWS: Array<Array<PcKeyDef | null>> = [
     { main: "F3", usage: 0x3c },
     { main: "Ins", usage: 0x49 },
     { main: "Home", usage: 0x4a },
-    { main: "PgUp", usage: 0x4b },
+    { main: "PgUp", usage: 0x4b, repeatable: true },
   ],
   [
     { main: "F4", usage: 0x3d },
@@ -112,7 +139,7 @@ const PAGE2_ROWS: Array<Array<PcKeyDef | null>> = [
     { main: "F6", usage: 0x3f },
     { main: "Del", usage: 0x4c, repeatable: true },
     { main: "End", usage: 0x4d },
-    { main: "PgDn", usage: 0x4e },
+    { main: "PgDn", usage: 0x4e, repeatable: true },
   ],
   [
     { main: "F7", usage: 0x40 },
@@ -134,6 +161,129 @@ const PAGE2_ROWS: Array<Array<PcKeyDef | null>> = [
 
 const IME_SENTINEL = "\u200B\u200B";
 
+const SHIFTED_SYMBOL_TO_HID: Record<string, number> = {
+  "!": 0x1e,
+  "@": 0x1f,
+  "#": 0x20,
+  $: 0x21,
+  "%": 0x22,
+  "^": 0x23,
+  "&": 0x24,
+  "*": 0x25,
+  "(": 0x26,
+  ")": 0x27,
+  _: 0x2d,
+  "+": 0x2e,
+  "{": 0x2f,
+  "}": 0x30,
+  "|": 0x31,
+  ":": 0x33,
+  '"': 0x34,
+  "~": 0x35,
+  "<": 0x36,
+  ">": 0x37,
+  "?": 0x38,
+};
+
+const UNSHIFTED_SYMBOL_TO_HID: Record<string, number> = {
+  "-": 0x2d,
+  "=": 0x2e,
+  "[": 0x2f,
+  "]": 0x30,
+  "\\": 0x31,
+  ";": 0x33,
+  "'": 0x34,
+  "`": 0x35,
+  ",": 0x36,
+  ".": 0x37,
+  "/": 0x38,
+  " ": 0x2c,
+  "\t": 0x2b,
+  "\n": 0x28,
+  "\r": 0x28,
+};
+
+/**
+ * Maps a single ASCII character typed on the native iOS/Android soft keyboard while a desktop
+ * modifier (`Ctrl` / `Alt` / `Cmd/Win`) is latched into a USB HID Usage Page `0x07` keystroke.
+ */
+function mapAsciiCharToHidChord(ch: string): { usage: number; extraMod: number } | null {
+  if (ch.length !== 1) return null;
+  const code = ch.charCodeAt(0);
+  if (code >= 97 && code <= 122) {
+    return { usage: 0x04 + (code - 97), extraMod: 0 };
+  }
+  if (code >= 65 && code <= 90) {
+    return { usage: 0x04 + (code - 65), extraMod: MOD_BIT_SHIFT };
+  }
+  if (code === 48) {
+    return { usage: 0x27, extraMod: 0 };
+  }
+  if (code >= 49 && code <= 57) {
+    return { usage: 0x1e + (code - 49), extraMod: 0 };
+  }
+  const unshifted = UNSHIFTED_SYMBOL_TO_HID[ch];
+  if (unshifted !== undefined) {
+    return { usage: unshifted, extraMod: 0 };
+  }
+  const shifted = SHIFTED_SYMBOL_TO_HID[ch];
+  if (shifted !== undefined) {
+    return { usage: shifted, extraMod: MOD_BIT_SHIFT };
+  }
+  return null;
+}
+
+/**
+ * Maps DOM `KeyboardEvent.key` for attached iPad Magic Keyboard / Bluetooth Keyboard navigation
+ * and function keys while the Direct-IME capture surface is focused.
+ */
+function mapDomSpecialKeyToHid(key: string): number | null {
+  switch (key) {
+    case "Escape":
+      return 0x29;
+    case "Tab":
+      return 0x2b;
+    case "Delete":
+      return 0x4c;
+    case "Insert":
+      return 0x49;
+    case "Home":
+      return 0x4a;
+    case "End":
+      return 0x4d;
+    case "PageUp":
+      return 0x4b;
+    case "PageDown":
+      return 0x4e;
+    case "ArrowRight":
+      return 0x4f;
+    case "ArrowLeft":
+      return 0x50;
+    case "ArrowDown":
+      return 0x51;
+    case "ArrowUp":
+      return 0x52;
+    default: {
+      if (key.startsWith("F") && key.length <= 3) {
+        const fnNum = Number(key.slice(1));
+        if (Number.isInteger(fnNum) && fnNum >= 1 && fnNum <= 12) {
+          return 0x3a + (fnNum - 1);
+        }
+      }
+      return null;
+    }
+  }
+}
+
+/**
+ * Commercial-grade mobile & 120Hz ProMotion iPadOS Virtual Keyboard Dock (`docs/08` §6.3, `docs/kuku-remote/ui-spec.md` §3.2):
+ * - Deduplicated WebKit (`WKWebView`) & Blink CJK/Pinyin IME composition pipeline (`onCompositionStart` /
+ *   `onCompositionEnd` microtask drain) that never double-sends committed candidates or leaks raw Pinyin letters.
+ * - Non-blurring Quick Desktop Strip above the native OS soft keyboard (`Esc`, `Tab`, `Ctrl`, `Alt/Option`,
+ *   `Win/⌘`, `Shift`, auto-repeating `◀ ▼ ▲ ▶`, `Del`, `F1..F12`) + chord translation when typing on OS IME.
+ * - Multi-touch modifier hold + one-shot Combo Mode + responsive single-view iPad Pro wide layout (`>= 700px`).
+ * - Real-time `visualViewport` overlap & `env(safe-area-inset-*)` adaptation across iPhone & iPadOS modes.
+ */
 export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   const {
     t,
@@ -145,6 +295,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     stickyModifiers,
     onSetModifiers,
     onTapHidKey,
+    onHoldHidKey,
     onDirectText,
     onObstaclePxChange,
     onClose,
@@ -153,32 +304,113 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   const [tab, setTab] = useState<"ime" | "pc">("ime");
   const [pcPage, setPcPage] = useState<0 | 1>(0);
   const [comboMode, setComboMode] = useState(false);
+  const [imeFnExpanded, setImeFnExpanded] = useState(false);
+  const [heldModMask, setHeldModMask] = useState(0);
+  const [measuredVvInsetPx, setMeasuredVvInsetPx] = useState(0);
+  const [isWideTabletDeck, setIsWideTabletDeck] = useState(false);
 
   const dockRootRef = useRef<HTMLDivElement | null>(null);
   const imeRef = useRef<HTMLTextAreaElement | null>(null);
+
+  // CJK / Pinyin IME state machine refs (prevents iOS WKWebView compositionend + input double-send)
   const composingRef = useRef(false);
+  const compositionDrainQueuedRef = useRef(false);
+  const pendingCompositionDataRef = useRef("");
+  const justEndedCompositionAtRef = useRef(0);
+  const lastBackspaceKeyDownAtRef = useRef(0);
+
+  // Pointer & auto-repeat state refs
   const swipeStartXRef = useRef<number | null>(null);
-  const repeatTimerRef = useRef<number>(0);
-  const repeatIntervalRef = useRef<number>(0);
+  const swipeStartYRef = useRef<number | null>(null);
+  const repeatDelayTimerRef = useRef<number>(0);
+  const repeatTickTimerRef = useRef<number>(0);
+  const activeRepeatPointerIdRef = useRef<number | null>(null);
+  const repeatOriginRectRef = useRef<DOMRect | null>(null);
 
-  const stopKeyRepeat = () => {
-    if (repeatTimerRef.current) {
-      window.clearTimeout(repeatTimerRef.current);
-      repeatTimerRef.current = 0;
-    }
-    if (repeatIntervalRef.current) {
-      window.clearInterval(repeatIntervalRef.current);
-      repeatIntervalRef.current = 0;
-    }
-  };
+  // Multi-touch held modifier state refs
+  const heldModMaskRef = useRef(0);
+  const chordConsumedWhileModHeldRef = useRef(false);
+  const stickyModifiersRef = useRef(stickyModifiers);
+  stickyModifiersRef.current = stickyModifiers;
+  const comboModeRef = useRef(comboMode);
+  comboModeRef.current = comboMode;
 
-  useEffect(() => {
-    return () => stopKeyRepeat();
+  const onTapHidKeyRef = useRef(onTapHidKey);
+  onTapHidKeyRef.current = onTapHidKey;
+  const onSetModifiersRef = useRef(onSetModifiers);
+  onSetModifiersRef.current = onSetModifiers;
+  const onHoldHidKeyRef = useRef(onHoldHidKey);
+  onHoldHidKeyRef.current = onHoldHidKey;
+
+  const stopKeyRepeat = useCallback(() => {
+    if (repeatDelayTimerRef.current) {
+      window.clearTimeout(repeatDelayTimerRef.current);
+      repeatDelayTimerRef.current = 0;
+    }
+    if (repeatTickTimerRef.current) {
+      window.clearTimeout(repeatTickTimerRef.current);
+      repeatTickTimerRef.current = 0;
+    }
+    activeRepeatPointerIdRef.current = null;
+    repeatOriginRectRef.current = null;
   }, []);
 
-  const focusHiddenIme = () => {
+  const releaseAllHeldModifiers = useCallback(() => {
+    const prev = heldModMaskRef.current;
+    if (prev === 0) return;
+    heldModMaskRef.current = 0;
+    setHeldModMask(0);
+    chordConsumedWhileModHeldRef.current = false;
+    const holdCb = onHoldHidKeyRef.current;
+    if (holdCb) {
+      if (prev & MOD_BIT_CTRL) holdCb(0xe0, false, 0);
+      if (prev & MOD_BIT_SHIFT) holdCb(0xe1, false, 0);
+      if (prev & MOD_BIT_ALT) holdCb(0xe2, false, 0);
+      if (prev & MOD_BIT_META) holdCb(0xe3, false, 0);
+    }
+    if (!comboModeRef.current) {
+      onSetModifiersRef.current(0);
+    }
+  }, []);
+
+  useEffect(() => {
+    const handleGlobalInterrupt = () => {
+      stopKeyRepeat();
+      releaseAllHeldModifiers();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState !== "visible") {
+        handleGlobalInterrupt();
+      }
+    };
+    window.addEventListener("blur", handleGlobalInterrupt);
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      stopKeyRepeat();
+      releaseAllHeldModifiers();
+      window.removeEventListener("blur", handleGlobalInterrupt);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [stopKeyRepeat, releaseAllHeldModifiers]);
+
+  const resetImeSentinel = useCallback(() => {
     const el = imeRef.current;
     if (!el) return;
+    if (el.value !== IME_SENTINEL) {
+      el.value = IME_SENTINEL;
+    }
+    try {
+      el.setSelectionRange(IME_SENTINEL.length, IME_SENTINEL.length);
+    } catch {
+      // ignore on older WebViews
+    }
+  }, []);
+
+  const focusHiddenIme = useCallback(() => {
+    const el = imeRef.current;
+    if (!el) return;
+    composingRef.current = false;
+    pendingCompositionDataRef.current = "";
     el.value = IME_SENTINEL;
     el.focus({ preventScroll: true });
     try {
@@ -186,14 +418,19 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     } catch {
       // ignore on older WebViews
     }
-  };
+  }, []);
 
   useEffect(() => {
     if (!open) {
       stopKeyRepeat();
+      releaseAllHeldModifiers();
       setComboMode(false);
-      if (stickyModifiers !== 0) {
-        onSetModifiers(0);
+      setImeFnExpanded(false);
+      setMeasuredVvInsetPx(0);
+      composingRef.current = false;
+      pendingCompositionDataRef.current = "";
+      if (stickyModifiersRef.current !== 0) {
+        onSetModifiersRef.current(0);
       }
       onObstaclePxChange?.(0);
       imeRef.current?.blur();
@@ -202,23 +439,79 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     if (tab === "ime") {
       const id = window.setTimeout(focusHiddenIme, 35);
       return () => window.clearTimeout(id);
-    } else {
-      imeRef.current?.blur();
     }
-  }, [open, tab]);
+    imeRef.current?.blur();
+    return undefined;
+  }, [open, tab, focusHiddenIme, onObstaclePxChange, releaseAllHeldModifiers, stopKeyRepeat]);
+
+  // Real-time `visualViewport` keyboard/QuickType height & iPad wide-layout observer
+  useEffect(() => {
+    if (!open) return undefined;
+    const vv = window.visualViewport;
+    let rafId = 0;
+
+    const measureViewportAndDeck = () => {
+      rafId = 0;
+      const dockEl = dockRootRef.current;
+      const parentEl = (dockEl?.offsetParent as HTMLElement | null) ?? document.documentElement;
+      const parentRect = parentEl.getBoundingClientRect();
+      const availWidth = cssRotated90 ? parentRect.height : parentRect.width;
+      setIsWideTabletDeck(availWidth >= 700);
+
+      // Prevent iOS WKWebView from shifting document scroll when hidden textarea is focused
+      if (tab === "ime" && (window.scrollY !== 0 || window.scrollX !== 0)) {
+        window.scrollTo(0, 0);
+      }
+
+      if (!vv) {
+        setMeasuredVvInsetPx(0);
+        return;
+      }
+
+      const vvBottom = vv.offsetTop + vv.height;
+      const rawOverlap = Math.max(0, Math.round(parentRect.bottom - vvBottom));
+      const maxSafeInset = Math.max(0, Math.round((cssRotated90 ? parentRect.width : parentRect.height) - 64));
+      // Captures both full docked iPhone/iPad keyboards AND iPadOS 44–55px QuickType predictive bars
+      const clampedOverlap = rawOverlap > 8 ? Math.min(rawOverlap, maxSafeInset) : 0;
+      setMeasuredVvInsetPx((prev) => (prev === clampedOverlap ? prev : clampedOverlap));
+    };
+
+    const scheduleMeasure = () => {
+      if (rafId !== 0) return;
+      rafId = window.requestAnimationFrame(measureViewportAndDeck);
+    };
+
+    measureViewportAndDeck();
+    vv?.addEventListener("resize", scheduleMeasure);
+    vv?.addEventListener("scroll", scheduleMeasure);
+    window.addEventListener("resize", scheduleMeasure, { passive: true });
+    window.addEventListener("orientationchange", scheduleMeasure);
+
+    return () => {
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+      }
+      vv?.removeEventListener("resize", scheduleMeasure);
+      vv?.removeEventListener("scroll", scheduleMeasure);
+      window.removeEventListener("resize", scheduleMeasure);
+      window.removeEventListener("orientationchange", scheduleMeasure);
+    };
+  }, [open, tab, cssRotated90]);
+
+  const effectiveKeyboardInsetPx =
+    tab === "ime" ? Math.max(0, keyboardInsetPx > 0 ? keyboardInsetPx : measuredVvInsetPx) : 0;
 
   useEffect(() => {
-    if (!onObstaclePxChange) return;
+    if (!onObstaclePxChange) return undefined;
     if (!open) {
       onObstaclePxChange(0);
-      return;
+      return undefined;
     }
     const syncObstacle = () => {
       const dockEl = dockRootRef.current;
       const rect = dockEl ? dockEl.getBoundingClientRect() : null;
-      const dockH = rect ? Math.round(cssRotated90 ? rect.width : rect.height) : 42;
-      const imePx = tab === "ime" ? Math.max(0, keyboardInsetPx) : 0;
-      onObstaclePxChange(imePx + dockH);
+      const dockH = rect ? Math.round(cssRotated90 ? rect.width : rect.height) : 74;
+      onObstaclePxChange(effectiveKeyboardInsetPx + dockH);
     };
     syncObstacle();
     let ro: ResizeObserver | null = null;
@@ -229,44 +522,207 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     return () => {
       ro?.disconnect();
     };
-  }, [open, tab, keyboardInsetPx, pcPage, cssRotated90, onObstaclePxChange]);
+  }, [open, tab, effectiveKeyboardInsetPx, pcPage, imeFnExpanded, isWideTabletDeck, cssRotated90, onObstaclePxChange]);
 
   if (!open) return null;
 
-  const resetImeSentinel = () => {
-    const el = imeRef.current;
-    if (!el) return;
-    el.value = IME_SENTINEL;
-    try {
-      el.setSelectionRange(IME_SENTINEL.length, IME_SENTINEL.length);
-    } catch {
-      // ignore
+  const dispatchTextOrModifiedChord = (text: string) => {
+    if (!text) return;
+    const activeMods = (comboMode ? stickyModifiers : stickyModifiers) | heldModMaskRef.current;
+    if (activeMods !== 0 && text.length === 1) {
+      const chord = mapAsciiCharToHidChord(text);
+      if (chord) {
+        chordConsumedWhileModHeldRef.current = true;
+        onTapHidKey(chord.usage, activeMods | chord.extraMod);
+        if (stickyModifiers !== 0 || comboMode) {
+          onSetModifiers(heldModMaskRef.current);
+          setComboMode(false);
+        }
+        return;
+      }
     }
-  };
-
-  const triggerPcKey = (usage: number) => {
-    triggerHapticSafe("light");
-    const activeMods = comboMode ? stickyModifiers : 0;
-    onTapHidKey(usage, activeMods);
-    // Single-use Combo Mode: automatically exit comboMode & clear modifiers right after 1 chord
-    // so subsequent normal keypresses NEVER misfire accidental shortcuts (`Ctrl+W` / `Cmd+Q`).
-    if (comboMode || stickyModifiers !== 0) {
-      onSetModifiers(0);
-      setComboMode(false);
-    }
-  };
-
-  const handleModifierClick = (bit: number, standaloneHidUsage: number) => {
-    triggerHapticSafe("medium");
-    if (!comboMode) {
-      // When Combo Mode is NOT checked, tapping a modifier sends its standalone key tap
-      // (e.g. Win/Cmd opens Start Menu, Shift switches IME) without sticky-latching!
-      onTapHidKey(standaloneHidUsage, 0);
+    if (text === "\n" || text === "\r\n") {
+      onTapHidKey(0x28, activeMods);
+      if (stickyModifiers !== 0 || comboMode) {
+        onSetModifiers(heldModMaskRef.current);
+        setComboMode(false);
+      }
       return;
     }
+    onDirectText(text);
+  };
+
+  /**
+   * Single-source-of-truth IME commit drain:
+   * On iOS `WKWebView`, `compositionend` fires BEFORE the final `input` (`onChange`) event, whereas
+   * on Blink `input` fires before `compositionend`. Draining `el.value` once and resetting to
+   * `IME_SENTINEL` ensures whichever callback runs second sees an empty sentinel and never double-sends.
+   */
+  const drainImeTextareaValue = (fallbackCommitted?: string) => {
+    const el = imeRef.current;
+    if (!el || composingRef.current) return;
+
+    const raw = el.value;
+    if (raw.length < IME_SENTINEL.length && !raw.replace(/\u200B/g, "")) {
+      if (performance.now() - lastBackspaceKeyDownAtRef.current > 28) {
+        const deletedCount = Math.max(1, IME_SENTINEL.length - raw.length);
+        for (let i = 0; i < deletedCount; i++) {
+          onTapHidKey(0x2a, heldModMaskRef.current);
+        }
+      }
+      resetImeSentinel();
+      pendingCompositionDataRef.current = "";
+      return;
+    }
+
+    const clean = raw.replace(/\u200B/g, "");
+    const payload = clean || fallbackCommitted || "";
+    pendingCompositionDataRef.current = "";
+    resetImeSentinel();
+
+    if (payload) {
+      dispatchTextOrModifiedChord(payload);
+    }
+  };
+
+  const startAutoRepeat = (usage: number) => {
+    stopKeyRepeat();
+    let repeatCount = 0;
+    const scheduleNextTick = () => {
+      const intervalMs = repeatCount >= 8 ? 36 : 55;
+      repeatTickTimerRef.current = window.setTimeout(() => {
+        repeatCount += 1;
+        // Preserve physically held modifiers (e.g. Shift+Arrow selection, Ctrl/Opt+Arrow word jump)
+        onTapHidKeyRef.current(usage, heldModMaskRef.current);
+        scheduleNextTick();
+      }, intervalMs);
+    };
+    repeatDelayTimerRef.current = window.setTimeout(scheduleNextTick, 280);
+  };
+
+  const triggerKeyPress = (usage: number) => {
+    triggerHapticSafe("light");
+    const latchedMods = comboMode ? stickyModifiers : stickyModifiers;
+    const activeMods = latchedMods | heldModMaskRef.current;
+    if (heldModMaskRef.current !== 0) {
+      chordConsumedWhileModHeldRef.current = true;
+    }
+    onTapHidKey(usage, activeMods);
+    // Single-use latched modifiers: clear sticky/combo latch right after 1 chord while keeping
+    // any physically held multi-touch modifier finger active.
+    if (comboMode || stickyModifiers !== heldModMaskRef.current) {
+      onSetModifiers(heldModMaskRef.current);
+      if (comboMode) {
+        setComboMode(false);
+      }
+    }
+  };
+
+  const toggleImeQuickModifier = (bit: number) => {
+    triggerHapticSafe("medium");
     const next = stickyModifiers ^ bit;
     onSetModifiers(next);
   };
+
+  const handlePcModifierPointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    bit: number,
+    standaloneUsage: number
+  ) => {
+    e.stopPropagation();
+    e.preventDefault();
+    triggerHapticSafe("medium");
+
+    if (comboMode) {
+      const next = stickyModifiers ^ bit;
+      onSetModifiers(next);
+      return;
+    }
+
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    if ((heldModMaskRef.current & bit) === 0) {
+      chordConsumedWhileModHeldRef.current = false;
+      const nextHeld = heldModMaskRef.current | bit;
+      heldModMaskRef.current = nextHeld;
+      setHeldModMask(nextHeld);
+      onHoldHidKey?.(standaloneUsage, true, nextHeld);
+      onSetModifiers(stickyModifiers | nextHeld);
+    }
+  };
+
+  const handlePcModifierPointerUp = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    bit: number,
+    standaloneUsage: number
+  ) => {
+    e.stopPropagation();
+    if (comboMode) return;
+    if ((heldModMaskRef.current & bit) === 0) return;
+
+    const wasChordUsed = chordConsumedWhileModHeldRef.current;
+    const nextHeld = heldModMaskRef.current & ~bit;
+    heldModMaskRef.current = nextHeld;
+    setHeldModMask(nextHeld);
+    if (nextHeld === 0) {
+      chordConsumedWhileModHeldRef.current = false;
+    }
+    onHoldHidKey?.(standaloneUsage, false, nextHeld);
+    onSetModifiers(nextHeld);
+
+    // Quick standalone tap without chord (e.g. Win opens Start Menu, Shift switches remote IME)
+    if (!wasChordUsed) {
+      onTapHidKey(standaloneUsage, 0);
+    }
+  };
+
+  const handlePcModifierPointerCancel = (bit: number, standaloneUsage: number) => {
+    if ((heldModMaskRef.current & bit) === 0) return;
+    const nextHeld = heldModMaskRef.current & ~bit;
+    heldModMaskRef.current = nextHeld;
+    setHeldModMask(nextHeld);
+    if (nextHeld === 0) {
+      chordConsumedWhileModHeldRef.current = false;
+    }
+    onHoldHidKey?.(standaloneUsage, false, nextHeld);
+    if (!comboMode) {
+      onSetModifiers(nextHeld);
+    }
+  };
+
+  const bindRepeatablePointerHandlers = (key: PcKeyDef) => ({
+    onPointerDown: (e: React.PointerEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      e.preventDefault();
+      stopKeyRepeat();
+      triggerKeyPress(key.usage);
+      if (key.repeatable) {
+        activeRepeatPointerIdRef.current = e.pointerId;
+        repeatOriginRectRef.current = e.currentTarget.getBoundingClientRect();
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+        startAutoRepeat(key.usage);
+      }
+    },
+    onPointerMove: (e: React.PointerEvent<HTMLButtonElement>) => {
+      if (activeRepeatPointerIdRef.current !== e.pointerId) return;
+      const rect = repeatOriginRectRef.current;
+      if (!rect) return;
+      const slop = 24;
+      if (
+        e.clientX < rect.left - slop ||
+        e.clientX > rect.right + slop ||
+        e.clientY < rect.top - slop ||
+        e.clientY > rect.bottom + slop
+      ) {
+        stopKeyRepeat();
+      }
+    },
+    onPointerUp: (e: React.PointerEvent<HTMLButtonElement>) => {
+      e.stopPropagation();
+      stopKeyRepeat();
+    },
+    onPointerCancel: () => stopKeyRepeat(),
+    onLostPointerCapture: () => stopKeyRepeat(),
+  });
 
   const renderPcKey = (key: PcKeyDef, extraStyle?: React.CSSProperties) => (
     <button
@@ -274,48 +730,61 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       type="button"
       className="kr-kuku-pckey"
       style={extraStyle}
-      onPointerDown={(e) => {
-        e.stopPropagation();
-        e.preventDefault();
-        stopKeyRepeat();
-        triggerPcKey(key.usage);
-        if (key.repeatable) {
-          repeatTimerRef.current = window.setTimeout(() => {
-            repeatIntervalRef.current = window.setInterval(() => {
-              // One-shot sticky modifiers were already consumed on initial press (`triggerPcKey`),
-              // so repeats emit pure unmodified Backspace/Arrow/Tab strokes!
-              onTapHidKey(key.usage, 0);
-            }, 65);
-          }, 340);
-        }
-      }}
-      onPointerUp={(e) => {
-        e.stopPropagation();
-        stopKeyRepeat();
-      }}
-      onPointerCancel={stopKeyRepeat}
-      onPointerLeave={stopKeyRepeat}
+      {...bindRepeatablePointerHandlers(key)}
     >
       {key.top && <span className="kr-kuku-pckey-top">{key.top}</span>}
       <span className="kr-kuku-pckey-main">{key.main}</span>
     </button>
   );
 
-  const imeActive = Boolean(softKeyboardVisible || keyboardInsetPx > 0);
+  const imeActive = Boolean(softKeyboardVisible || effectiveKeyboardInsetPx > 0);
+  const activeVisualModMask = (comboMode ? stickyModifiers : stickyModifiers) | heldModMask;
+
+  const quickBarBtnBaseStyle: React.CSSProperties = {
+    height: 30,
+    minWidth: 0,
+    padding: "0 2px",
+    borderRadius: 7,
+    border: "1px solid rgba(255, 255, 255, 0.14)",
+    background: "rgba(45, 48, 60, 0.68)",
+    color: "#f4f4f5",
+    fontSize: 11.5,
+    fontWeight: 600,
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    cursor: "pointer",
+    userSelect: "none",
+    WebkitUserSelect: "none",
+    touchAction: "manipulation",
+    whiteSpace: "nowrap",
+  };
+
+  const quickBarModActiveStyle: React.CSSProperties = {
+    ...quickBarBtnBaseStyle,
+    background: "linear-gradient(135deg, rgba(99, 102, 241, 0.9), rgba(6, 182, 212, 0.8))",
+    borderColor: "rgba(103, 232, 249, 0.85)",
+    color: "#ffffff",
+  };
 
   return (
     <div
       ref={dockRootRef}
       className="kr-kuku-kbd-dock kr-kuku-floating-ctl"
       style={{
-        bottom:
-          tab === "ime" && keyboardInsetPx > 0 && !cssRotated90
-            ? `${keyboardInsetPx}px`
-            : 0,
+        position: "absolute",
+        left: 0,
         right:
-          tab === "ime" && keyboardInsetPx > 0 && cssRotated90
-            ? `${keyboardInsetPx}px`
+          tab === "ime" && effectiveKeyboardInsetPx > 0 && cssRotated90
+            ? `${effectiveKeyboardInsetPx}px`
             : 0,
+        bottom:
+          tab === "ime" && effectiveKeyboardInsetPx > 0 && !cssRotated90
+            ? `${effectiveKeyboardInsetPx}px`
+            : 0,
+        zIndex: 32,
+        paddingLeft: "max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))",
+        paddingRight: "max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))",
         paddingBottom:
           tab === "ime" && imeActive
             ? 0
@@ -323,7 +792,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       }}
       onPointerDown={(e) => e.stopPropagation()}
     >
-      {/* Hidden Direct-Streaming OS IME Capture Surface (Zero Visible Text Box!) */}
+      {/* Hidden Direct-Streaming OS IME Capture Surface (anchored near top so iOS WKWebView never scrolls) */}
       <textarea
         ref={imeRef}
         aria-label="Direct IME Input"
@@ -337,7 +806,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
         style={{
           position: "fixed",
           left: 16,
-          top: "35%",
+          top: 8,
           width: 1,
           height: 1,
           fontSize: 16,
@@ -354,59 +823,97 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
         }}
         onCompositionStart={() => {
           composingRef.current = true;
+          pendingCompositionDataRef.current = "";
+        }}
+        onCompositionUpdate={(e) => {
+          composingRef.current = true;
+          if (e.data) {
+            pendingCompositionDataRef.current = e.data;
+          }
         }}
         onCompositionEnd={(e) => {
           composingRef.current = false;
-          const committed = e.data || e.currentTarget.value.replace(/\u200B/g, "");
-          if (committed) {
-            onDirectText(committed);
+          justEndedCompositionAtRef.current = performance.now();
+          const committedFromEvent = e.data || pendingCompositionDataRef.current;
+          pendingCompositionDataRef.current = committedFromEvent;
+          if (!compositionDrainQueuedRef.current) {
+            compositionDrainQueuedRef.current = true;
+            queueMicrotask(() => {
+              compositionDrainQueuedRef.current = false;
+              drainImeTextareaValue(pendingCompositionDataRef.current);
+            });
           }
-          resetImeSentinel();
         }}
         onChange={(e) => {
-          if (composingRef.current) return;
-          const raw = e.currentTarget.value;
-          if (raw.length < IME_SENTINEL.length && !raw.replace(/\u200B/g, "")) {
-            const deletedCount = Math.max(1, IME_SENTINEL.length - raw.length);
-            for (let i = 0; i < deletedCount; i++) {
-              onTapHidKey(0x2a, 0);
-            }
-            resetImeSentinel();
+          const nativeEv = e.nativeEvent as InputEvent | undefined;
+          if (composingRef.current || nativeEv?.isComposing) {
             return;
           }
-          const clean = raw.replace(/\u200B/g, "");
-          if (!clean) {
-            resetImeSentinel();
-            return;
-          }
-          if (clean === "\n" || clean === "\r\n") {
-            onTapHidKey(0x28, 0);
-          } else {
-            onDirectText(clean);
-          }
-          resetImeSentinel();
+          drainImeTextareaValue();
         }}
         onKeyDown={(e) => {
-          if (composingRef.current) return;
+          if (composingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
+            return;
+          }
+          const sinceCompEndMs = performance.now() - justEndedCompositionAtRef.current;
+
           if (e.key === "Backspace") {
+            if (sinceCompEndMs < 36) return;
             const clean = e.currentTarget.value.replace(/\u200B/g, "");
             if (!clean) {
               e.preventDefault();
-              onTapHidKey(0x2a, 0);
+              lastBackspaceKeyDownAtRef.current = performance.now();
+              onTapHidKey(0x2a, stickyModifiers | heldModMaskRef.current);
+              if (stickyModifiers !== 0) onSetModifiers(0);
               resetImeSentinel();
             }
-          } else if (e.key === "Enter") {
+            return;
+          }
+
+          if (e.key === "Enter") {
+            if (sinceCompEndMs < 36) return;
             e.preventDefault();
             const clean = e.currentTarget.value.replace(/\u200B/g, "");
-            if (clean) onDirectText(clean);
-            onTapHidKey(0x28, 0);
+            if (clean) {
+              onDirectText(clean);
+            }
+            const enterMods =
+              (e.shiftKey ? MOD_BIT_SHIFT : 0) |
+              (e.ctrlKey ? MOD_BIT_CTRL : 0) |
+              (e.altKey ? MOD_BIT_ALT : 0) |
+              (e.metaKey ? MOD_BIT_META : 0) |
+              stickyModifiers |
+              heldModMaskRef.current;
+            onTapHidKey(0x28, enterMods);
+            if (stickyModifiers !== 0) onSetModifiers(0);
             resetImeSentinel();
-          } else if (e.key === "Tab") {
+            return;
+          }
+
+          const hwMods =
+            (e.ctrlKey ? MOD_BIT_CTRL : 0) |
+            (e.shiftKey ? MOD_BIT_SHIFT : 0) |
+            (e.altKey ? MOD_BIT_ALT : 0) |
+            (e.metaKey ? MOD_BIT_META : 0) |
+            stickyModifiers |
+            heldModMaskRef.current;
+
+          const specialHid = mapDomSpecialKeyToHid(e.key);
+          if (specialHid !== null) {
             e.preventDefault();
-            onTapHidKey(0x2b, 0);
-          } else if (e.key === "Escape") {
-            e.preventDefault();
-            onTapHidKey(0x29, 0);
+            onTapHidKey(specialHid, hwMods);
+            if (stickyModifiers !== 0) onSetModifiers(0);
+            return;
+          }
+
+          if ((e.ctrlKey || e.altKey || e.metaKey) && e.key.length === 1) {
+            const chord = mapAsciiCharToHidChord(e.key);
+            if (chord) {
+              e.preventDefault();
+              onTapHidKey(chord.usage, hwMods | chord.extraMod);
+              if (stickyModifiers !== 0) onSetModifiers(0);
+              resetImeSentinel();
+            }
           }
         }}
       />
@@ -417,6 +924,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
           <button
             type="button"
             className={`kr-kuku-kbd-tab ${tab === "ime" ? "active" : ""}`}
+            onPointerDown={(e) => {
+              if (tab === "ime") e.preventDefault();
+            }}
             onClick={() => {
               setTab("ime");
               focusHiddenIme();
@@ -440,6 +950,8 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
           aria-label="Close Keyboard"
           className="kr-kuku-kbd-close"
           onClick={() => {
+            stopKeyRepeat();
+            releaseAllHeldModifiers();
             imeRef.current?.blur();
             onClose();
           }}
@@ -448,38 +960,177 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
         </button>
       </div>
 
-      {/* Mode 1: Direct IME Hint Strip when OS Soft Keyboard is Collapsed */}
-      {tab === "ime" && !imeActive && (
-        <button
-          type="button"
-          className="kr-kuku-ime-reopen"
-          onClick={focusHiddenIme}
-        >
-          {t("kuku.imeReopenHint")}
-        </button>
+      {/* Mode 1: Zero-Overflow Non-Blurring Quick Desktop Rail + Fn Drawer above System Soft Keyboard */}
+      {tab === "ime" && (
+        <>
+          {imeFnExpanded && (
+            <div
+              role="group"
+              aria-label="Function Keys F1 to F12"
+              style={{
+                display: "grid",
+                gridTemplateColumns: isWideTabletDeck
+                  ? "repeat(15, minmax(0, 1fr))"
+                  : "repeat(5, minmax(0, 1fr))",
+                gap: 4,
+                padding: "5px 6px 2px",
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+            >
+              {FUNCTION_KEYS_F1_F12.map((fnKey) => (
+                <button
+                  key={fnKey.usage}
+                  type="button"
+                  style={quickBarBtnBaseStyle}
+                  {...bindRepeatablePointerHandlers(fnKey)}
+                >
+                  {fnKey.main}
+                </button>
+              ))}
+              <button
+                type="button"
+                style={quickBarBtnBaseStyle}
+                {...bindRepeatablePointerHandlers({ main: "Del", usage: 0x4c, repeatable: true })}
+              >
+                Del
+              </button>
+              <button
+                type="button"
+                style={quickBarBtnBaseStyle}
+                {...bindRepeatablePointerHandlers({ main: "Home", usage: 0x4a })}
+              >
+                Home
+              </button>
+              <button
+                type="button"
+                style={quickBarBtnBaseStyle}
+                {...bindRepeatablePointerHandlers({ main: "End", usage: 0x4d })}
+              >
+                End
+              </button>
+            </div>
+          )}
+
+          <div
+            role="toolbar"
+            aria-label="Desktop Quick Keys"
+            style={{
+              display: "grid",
+              gridTemplateColumns: "repeat(11, minmax(0, 1fr))",
+              gap: 4,
+              padding: "5px 6px",
+            }}
+            onPointerDown={(e) => {
+              // Keep hidden `<textarea>` focused so tapping quick keys never collapses iOS soft keyboard!
+              e.stopPropagation();
+            }}
+          >
+            <button
+              type="button"
+              style={quickBarBtnBaseStyle}
+              {...bindRepeatablePointerHandlers({ main: "Esc", usage: 0x29 })}
+            >
+              Esc
+            </button>
+            <button
+              type="button"
+              style={quickBarBtnBaseStyle}
+              {...bindRepeatablePointerHandlers({ main: "Tab", usage: 0x2b, repeatable: true })}
+            >
+              Tab
+            </button>
+
+            {[
+              { bit: MOD_BIT_CTRL, label: "Ctrl" },
+              { bit: MOD_BIT_ALT, label: isMacTarget ? "Opt" : "Alt" },
+              { bit: MOD_BIT_META, label: isMacTarget ? "⌘" : "Win" },
+              { bit: MOD_BIT_SHIFT, label: "Shift" },
+            ].map((mod) => {
+              const active = (activeVisualModMask & mod.bit) !== 0;
+              return (
+                <button
+                  key={mod.bit}
+                  type="button"
+                  aria-pressed={active}
+                  style={active ? quickBarModActiveStyle : quickBarBtnBaseStyle}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    e.preventDefault();
+                    toggleImeQuickModifier(mod.bit);
+                  }}
+                >
+                  {mod.label}
+                </button>
+              );
+            })}
+
+            {ARROW_KEYS_CLUSTER.map((arrow) => (
+              <button
+                key={arrow.usage}
+                type="button"
+                style={quickBarBtnBaseStyle}
+                {...bindRepeatablePointerHandlers(arrow)}
+              >
+                {arrow.main}
+              </button>
+            ))}
+
+            <button
+              type="button"
+              aria-expanded={imeFnExpanded}
+              style={imeFnExpanded ? quickBarModActiveStyle : quickBarBtnBaseStyle}
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                e.preventDefault();
+                triggerHapticSafe("light");
+                setImeFnExpanded((prev) => !prev);
+              }}
+            >
+              Fn
+            </button>
+          </div>
+
+          {!imeActive && (
+            <button
+              type="button"
+              className="kr-kuku-ime-reopen"
+              onClick={focusHiddenIme}
+            >
+              {t("kuku.imeReopenHint")}
+            </button>
+          )}
+        </>
       )}
 
-      {/* Mode 2: 2-Page Swipable Translucent PC Keyboard */}
+      {/* Mode 2: Translucent Desktop PC Keyboard (Full Single-View on iPad >= 700px, 2-Page Swipable on Phone) */}
       {tab === "pc" && (
         <div
           className="kr-kuku-pc-deck"
           onTouchStart={(e) => {
             swipeStartXRef.current = e.touches[0]?.clientX ?? null;
+            swipeStartYRef.current = e.touches[0]?.clientY ?? null;
           }}
           onTouchEnd={(e) => {
             const sx = swipeStartXRef.current;
+            const sy = swipeStartYRef.current;
             swipeStartXRef.current = null;
-            if (sx === null) return;
+            swipeStartYRef.current = null;
+            if (sx === null || sy === null) return;
             const endX = e.changedTouches[0]?.clientX ?? sx;
+            const endY = e.changedTouches[0]?.clientY ?? sy;
             const dx = endX - sx;
+            const dy = endY - sy;
+            if (Math.abs(dx) <= Math.abs(dy) * 1.2) return;
             if (dx < -38 && pcPage === 0) {
+              stopKeyRepeat();
               setPcPage(1);
             } else if (dx > 38 && pcPage === 1) {
+              stopKeyRepeat();
               setPcPage(0);
             }
           }}
         >
-          {/* Top Modifier Bar: Combo Mode + Control / Shift / Option / Cmd */}
+          {/* Top Modifier Bar: Combo Mode + Esc/Tab (on wide) + Control / Shift / Option / Cmd */}
           <div className="kr-kuku-mod-row">
             <button
               type="button"
@@ -487,8 +1138,8 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               onClick={() => {
                 const next = !comboMode;
                 setComboMode(next);
-                if (!next && stickyModifiers !== 0) {
-                  onSetModifiers(0);
+                if (!next && stickyModifiers !== heldModMaskRef.current) {
+                  onSetModifiers(heldModMaskRef.current);
                 }
               }}
             >
@@ -496,22 +1147,66 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               <span>{t("kuku.comboMode")}</span>
             </button>
 
+            {isWideTabletDeck && (
+              <>
+                <button
+                  type="button"
+                  className="kr-kuku-mod-btn"
+                  style={{ flex: "0 0 52px" }}
+                  {...bindRepeatablePointerHandlers({ main: "Esc", usage: 0x29 })}
+                >
+                  Esc
+                </button>
+                <button
+                  type="button"
+                  className="kr-kuku-mod-btn"
+                  style={{ flex: "0 0 52px" }}
+                  {...bindRepeatablePointerHandlers({ main: "Tab", usage: 0x2b, repeatable: true })}
+                >
+                  Tab
+                </button>
+              </>
+            )}
+
             {[
-              { bit: 0x01, usage: 0xe0, label: "Control" },
-              { bit: 0x02, usage: 0xe1, label: "Shift" },
-              { bit: 0x04, usage: 0xe2, label: isMacTarget ? "Option" : "Alt" },
-              { bit: 0x08, usage: 0xe3, label: isMacTarget ? "⌘" : "Win" },
-            ].map((mod) => (
-              <button
-                key={mod.bit}
-                type="button"
-                className={`kr-kuku-mod-btn ${comboMode && (stickyModifiers & mod.bit) !== 0 ? "active" : ""}`}
-                onClick={() => handleModifierClick(mod.bit, mod.usage)}
-              >
-                {mod.label}
-              </button>
-            ))}
+              { bit: MOD_BIT_CTRL, usage: 0xe0, label: "Control" },
+              { bit: MOD_BIT_SHIFT, usage: 0xe1, label: "Shift" },
+              { bit: MOD_BIT_ALT, usage: 0xe2, label: isMacTarget ? "Option" : "Alt" },
+              { bit: MOD_BIT_META, usage: 0xe3, label: isMacTarget ? "⌘" : "Win" },
+            ].map((mod) => {
+              const isActive = (activeVisualModMask & mod.bit) !== 0;
+              return (
+                <button
+                  key={mod.bit}
+                  type="button"
+                  aria-pressed={isActive}
+                  className={`kr-kuku-mod-btn ${isActive ? "active" : ""}`}
+                  onPointerDown={(e) => handlePcModifierPointerDown(e, mod.bit, mod.usage)}
+                  onPointerUp={(e) => handlePcModifierPointerUp(e, mod.bit, mod.usage)}
+                  onPointerCancel={() => handlePcModifierPointerCancel(mod.bit, mod.usage)}
+                  onLostPointerCapture={() => handlePcModifierPointerCancel(mod.bit, mod.usage)}
+                >
+                  {mod.label}
+                </button>
+              );
+            })}
           </div>
+
+          {/* Wide iPadOS Pro Dedicated Function Row (`F1..F12` + `Del`) */}
+          {isWideTabletDeck && pcPage === 0 && (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(13, minmax(0, 1fr))",
+                gap: 4,
+              }}
+            >
+              {FUNCTION_KEYS_F1_F12.map((fnKey) =>
+                renderPcKey(fnKey, { height: 32 })
+              )}
+              {renderPcKey({ main: "Del", usage: 0x4c, repeatable: true }, { height: 32 })}
+            </div>
+          )}
 
           {pcPage === 0 ? (
             <div className="kr-kuku-pc-page">
@@ -526,6 +1221,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
                     k.span ? { flex: `${k.span * 0.78} 1 0` } : { flex: "1 1 0" }
                   )
                 )}
+                {isWideTabletDeck &&
+                  ARROW_KEYS_CLUSTER.map((arrow) =>
+                    renderPcKey(arrow, { flex: "0.85 1 0" })
+                  )}
               </div>
             </div>
           ) : (
@@ -550,13 +1249,19 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
               type="button"
               aria-label="Keyboard Page 1"
               className={`kr-kuku-page-dot ${pcPage === 0 ? "active" : ""}`}
-              onClick={() => setPcPage(0)}
+              onClick={() => {
+                stopKeyRepeat();
+                setPcPage(0);
+              }}
             />
             <button
               type="button"
               aria-label="Keyboard Page 2"
               className={`kr-kuku-page-dot ${pcPage === 1 ? "active" : ""}`}
-              onClick={() => setPcPage(1)}
+              onClick={() => {
+                stopKeyRepeat();
+                setPcPage(1);
+              }}
             />
           </div>
         </div>

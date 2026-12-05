@@ -339,7 +339,13 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("failed to create autostart directory: {e}"))?;
             }
-            let exe = current_executable_string()?;
+            // Prefer persistent `$APPIMAGE` path over ephemeral `/tmp/.mount_*` FUSE mount path
+            let exe = std::env::var_os("APPIMAGE")
+                .map(PathBuf::from)
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().into_owned())
+                .map(Ok)
+                .unwrap_or_else(current_executable_string)?;
             let content = format_linux_autostart_desktop(&exe);
             fs::write(&desktop, content)
                 .map_err(|e| format!("failed to write XDG autostart file: {e}"))?;

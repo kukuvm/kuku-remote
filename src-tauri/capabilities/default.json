@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "windows": ["main", "settings", "settings-*", "host-guard-banner", "remote-vm-*", "remote-standalone-*"],
+  "windows": ["main", "crash-dialog", "settings", "settings-*", "host-guard-banner", "remote-vm-*", "remote-standalone-*"],
   "permissions": [
     "core:default",
     "core:window:allow-set-fullscreen",

@@ -714,7 +714,7 @@ fn collect_unix_ipv4_ifaces_and_tun_state() -> (Vec<UnixIpv4IfaceEntry>, bool) {
     (entries, tun_detected)
 }
 
-/// When a userspace VPN/Proxy TUN interface (`utun*` / `tun*` / `Wintun` / `198.18.0.0/15` Clash/Surge/Mihomo)
+/// When a userspace VPN/Proxy TUN interface (`utun*` / `tun*` / `Wintun` / `198.18.0.0/15` Fake-IP TUN)
 /// is active on the host, returns the primary physical Ethernet/Wi-Fi NIC `(local_ipv4, optional_ifindex)`.
 pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4Addr, Option<u32>)> {
     #[cfg(unix)]
@@ -766,7 +766,7 @@ pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4
 
 /// Finds the local **physical** NIC `(local_ipv4, optional_ifindex)` on the same subnet as `peer_v4`
 /// across macOS (`IP_BOUND_IF`), Windows (`IP_UNICAST_IF`), and Linux (`IP_UNICAST_IF`), so outbound
-/// LAN TCP/UDP sockets bind directly to Ethernet/Wi-Fi and bypass Clash/Surge/Wintun/tun0.
+/// LAN TCP/UDP sockets bind directly to Ethernet/Wi-Fi and bypass userspace proxy TUN interfaces.
 pub fn find_local_physical_lan_bind_v4(
     peer_v4: std::net::Ipv4Addr,
 ) -> Option<(std::net::Ipv4Addr, Option<u32>)> {
@@ -820,8 +820,8 @@ pub fn find_local_physical_lan_bind_v4(
     }
 }
 
-/// Finds a matching **virtual / SD-WAN / VPN** NIC (`Tailscale`, `ZeroTier`, `WireGuard`, `Radmin`,
-/// corporate `utun`/`Wintun`/`tun0`) on the same subnet as `peer_v4` so connections seamlessly fall
+/// Finds a matching **virtual / SD-WAN / VPN** NIC (`100.64.0.0/10` overlay mesh, virtual L2/L3 adapter,
+/// or corporate `utun`/`Wintun`/`tun0`) on the same subnet as `peer_v4` so connections seamlessly fall
 /// back to virtual-NIC P2P whenever physical-NIC direct reachability is unavailable.
 pub fn find_local_virtual_nic_bind_v4(
     peer_v4: std::net::Ipv4Addr,
@@ -839,7 +839,7 @@ pub fn find_local_virtual_nic_bind_v4(
                 let raw_m = u32::from_be_bytes(e.mask.octets());
                 let mask_u32 = if raw_m == 0 || (raw_m == 0xFFFF_FFFF && is_cgnat_or_sdwan_ipv4(e.ip)) {
                     if is_cgnat_or_sdwan_ipv4(e.ip) {
-                        0xFFC0_0000 // 100.64.0.0/10 Tailscale/SD-WAN point-to-point
+                        0xFFC0_0000 // RFC 6598 100.64.0.0/10 overlay point-to-point
                     } else {
                         0xFFFF_FF00
                     }
@@ -883,7 +883,7 @@ fn is_usable_lan_ipv4(ip: std::net::Ipv4Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_link_local() || ip.is_multicast() {
         return false;
     }
-    // Exclude RFC 2544 benchmarking / Clash & Mihomo Fake-IP TUN pool (198.18.0.0/15).
+    // Exclude RFC 2544 benchmarking / Fake-IP TUN proxy pool (198.18.0.0/15).
     if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
         return false;
     }
@@ -895,8 +895,50 @@ pub fn is_cgnat_or_sdwan_ipv4(ip: std::net::Ipv4Addr) -> bool {
     o[0] == 100 && (64..=127).contains(&o[1])
 }
 
+/// Returns true when `ip` belongs to a virtual mesh overlay ULA (`fd7a:115c:a1e0::/48` or valid
+/// non-FakeIP `fd00::/8` ULA).
+pub fn is_overlay_ula_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    if !is_usable_direct_ipv6(ip) {
+        return false;
+    }
+    (ip.segments()[0] & 0xff00) == 0xfd00
+}
+
+/// Computes a deterministic, port-insensitive 64-bit FNV-1a fingerprint over normalized local NIC IPs.
+/// Ephemeral port changes (`192.168.1.5:0` vs `192.168.1.5:51234`) produce the exact same hash,
+/// while switching Wi-Fi, cellular, IPv6, or virtual overlay interfaces changes the hash immediately.
+pub fn compute_local_nic_fingerprint(local_addrs: &[String]) -> u64 {
+    let mut ips: Vec<String> = Vec::with_capacity(local_addrs.len());
+    for raw in local_addrs {
+        let trimmed = raw.trim().strip_prefix("udp://").unwrap_or(raw.trim());
+        let ip_opt = if let Ok(sa) = trimmed.parse::<SocketAddr>() {
+            Some(sa.ip().to_string())
+        } else if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+            Some(ip.to_string())
+        } else {
+            None
+        };
+        if let Some(ip_str) = ip_opt
+            && !ips.contains(&ip_str)
+        {
+            ips.push(ip_str);
+        }
+    }
+    ips.sort_unstable();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for ip in &ips {
+        for &b in ip.as_bytes() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash ^= u64::from(b'|');
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Returns true when `ip` is a routable Global Unicast IPv6 (`2000::/3`, excluding documentation
-/// `2001:db8::/32` and legacy 6to4/Teredo tunnels) or Unique Local IPv6 (`fc00::/7`, e.g. Tailscale/WireGuard).
+/// `2001:db8::/32` and legacy 6to4/Teredo tunnels) or Unique Local IPv6 (`fc00::/7` virtual mesh ULA).
 pub fn is_usable_direct_ipv6(ip: std::net::Ipv6Addr) -> bool {
     if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip.to_ipv4_mapped().is_some() {
         return false;
@@ -910,8 +952,8 @@ pub fn is_usable_direct_ipv6(ip: std::net::Ipv6Addr) -> bool {
     if (segs[0] == 0x2001 && (segs[1] == 0x0db8 || segs[1] == 0x0000)) || segs[0] == 0x2002 {
         return false;
     }
-    // Exclude Clash / Sing-box Fake-IPv6 pool (fc00::/18, commonly fdfe:dcba:9876::/48 or fc00::/64)
-    // while keeping Tailscale ULA (fd7a:115c:a1e0::/48) and standard fd00::/8 LAN ULA.
+    // Exclude Fake-IPv6 proxy pools (`fc00::/18`, commonly `fdfe:dcba:9876::/48` or `fc00::/64`)
+    // while keeping overlay mesh ULA (`fd7a:115c:a1e0::/48`) and standard `fd00::/8` LAN ULA.
     if segs[0] == 0xfc00 || (segs[0] == 0xfdfe && segs[1] == 0xdcba) {
         return false;
     }
@@ -976,10 +1018,10 @@ fn collect_unix_lan_addrs(krp_port: u16) -> Vec<String> {
                         || name.starts_with("wl");
                     let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
                     let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
-                    let is_tailscale_v6 = v6.segments()[0] == 0xfd7a && v6.segments()[1] == 0x115c;
+                    let is_overlay_v6 = v6.segments()[0] == 0xfd7a && v6.segments()[1] == 0x115c;
                     if sin6.sin6_scope_id == 0
                         && is_usable_direct_ipv6(v6)
-                        && (!is_p2p || is_tailscale_v6)
+                        && (!is_p2p || is_overlay_v6)
                     {
                         let prio = if is_physical_iface { 2 } else { 3 };
                         candidates.push((prio, format!("[{v6}]:{krp_port}")));
@@ -1002,7 +1044,7 @@ fn collect_unix_lan_addrs(krp_port: u16) -> Vec<String> {
 
 /// Detects the machine's active non-loopback, non-FakeIP LAN IPv4 (`"{ip}:{krp_port}"`) and
 /// routable Global/ULA IPv6 (`"[{ipv6}]:{krp_port}"`) addresses, prioritizing physical Wi-Fi/Ethernet
-/// interfaces followed by native ISP IPv6 and Tailscale/WireGuard P2P addresses.
+/// interfaces followed by native ISP IPv6 and virtual overlay P2P addresses.
 pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
     #[cfg(unix)]
     let mut addrs = collect_unix_lan_addrs(krp_port);
@@ -1104,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_direct_global_and_tailscale_ipv6_while_rejecting_link_local_and_fakeip() {
+    fn validates_direct_global_and_overlay_ipv6_while_rejecting_link_local_and_fakeip() {
         assert!(is_usable_direct_ipv6("240e:390:1234:5678::10".parse::<Ipv6Addr>().unwrap()));
         assert!(is_usable_direct_ipv6("2606:4700:4700::1111".parse::<Ipv6Addr>().unwrap()));
         assert!(is_usable_direct_ipv6("fd7a:115c:a1e0::1234".parse::<Ipv6Addr>().unwrap()));

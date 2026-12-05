@@ -787,6 +787,7 @@ export class HardwareH264StreamDecoder {
   private hevcErrorCount = 0;
   private hevcDisabled = false;
   private hasDecodedAnyFrame = false;
+  private decodedFrameCount = 0;
   private fedChunksWithoutOutput = 0;
   private firstChunkFedAt = 0;
   private lastOutputAt = 0;
@@ -835,9 +836,13 @@ export class HardwareH264StreamDecoder {
     this.onHevcFallback = onHevcFallback;
   }
 
+  public getDecodedFrameCount(): number {
+    return this.decodedFrameCount;
+  }
+
   private requestKeyframeThrottled() {
     const now = performance.now();
-    if (now - this.lastKeyframeReqAt >= 120) {
+    if (now - this.lastKeyframeReqAt >= 250) {
       this.lastKeyframeReqAt = now;
       this.onNeedKeyframe();
     }
@@ -885,6 +890,7 @@ export class HardwareH264StreamDecoder {
           const decodeMs = meta ? Math.max(0, Math.round(nowOut - meta.fedAt)) : 4;
           const pktIsHevc = meta?.isHevc ?? isHevc;
           this.hasDecodedAnyFrame = true;
+          this.decodedFrameCount += 1;
           this.lastOutputAt = nowOut;
           this.queueHighSince = 0;
           this.errorCount = 0;
@@ -1117,6 +1123,10 @@ export class HardwareH264StreamDecoder {
       targetCodec = this.cachedCodec;
       targetDesc = this.cachedAvcC;
       chunkBytes = parsed.avccPayload;
+    }
+
+    if (!this.decoder || this.decoder.state !== "configured") {
+      this.waitingForKey = true;
     }
 
     if (this.waitingForKey) {

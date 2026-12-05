@@ -10,9 +10,14 @@ import type {
   MeshNodeSummary,
   PrivateCloudStatusView,
   RemoteAppEntry,
+  RemoteNodeKind,
   RemoteTargetSummary,
   SavedHostBookmark,
 } from "../types/remote";
+import {
+  isDeviceOnScreenWall,
+  type PersistedWallItem,
+} from "../utils/screenWallEngine";
 import {
   DeviceGroupManagerModal,
   useCustomDeviceGroups,
@@ -25,8 +30,16 @@ export interface DesktopSplitHomeProps {
   theme: "dark" | "light";
   onToggleTheme: () => void;
   displayVersion: string;
-  activeSection: "devices" | "stage" | "apps" | "transfer" | "settings" | "terminal" | "assist";
-  onChangeSection: (sec: "devices" | "stage" | "transfer" | "terminal") => void;
+  activeSection:
+    | "devices"
+    | "wall"
+    | "stage"
+    | "apps"
+    | "transfer"
+    | "settings"
+    | "terminal"
+    | "assist";
+  onChangeSection: (sec: "devices" | "wall" | "stage" | "transfer" | "terminal") => void;
   transferSubView?: ReactNode;
   account: AccountSessionView | null;
   privateCloud: PrivateCloudStatusView | null;
@@ -37,7 +50,7 @@ export interface DesktopSplitHomeProps {
   thumbnails: Record<string, string>;
   agentHostStatus: AgentHostStatusView | null;
   wallCount: number;
-  wallTargetKeys: Set<string>;
+  wallPinnedItems: PersistedWallItem[];
   searchQuery: string;
   setSearchQuery: (q: string) => void;
   scanning: boolean;
@@ -53,10 +66,17 @@ export interface DesktopSplitHomeProps {
   onEnterCloudTarget: (
     node: MeshNodeSummary,
     targetId: string,
-    dest: "window" | "wall" | "transfer" | "terminal",
+    dest: "window" | "transfer" | "terminal",
     viewOnly?: boolean
   ) => void;
-  onToggleWallTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
+  onToggleWallPin: (item: {
+    hostId: string;
+    targetId: string;
+    label: string;
+    platform: string;
+    nodeKind?: RemoteNodeKind;
+    savedAddr?: string | null;
+  }) => void;
   onOpenTransferForTarget: (hostId: string, targetId: string) => void;
   onOpenTerminalForTarget: (hostId: string, targetId: string) => void;
   onConnectCloudNode: (node: MeshNodeSummary, targetId?: string, viewOnly?: boolean) => void;
@@ -266,7 +286,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     thumbnails,
     agentHostStatus,
     wallCount,
-    wallTargetKeys,
+    wallPinnedItems,
     searchQuery,
     setSearchQuery,
     scanning,
@@ -280,7 +300,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onSignOut,
     onEnterVmControl,
     onEnterCloudTarget,
-    onToggleWallTarget,
+    onToggleWallPin,
     onOpenTransferForTarget,
     onOpenTerminalForTarget,
     onConnectCloudNode,
@@ -695,9 +715,13 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             </button>
           </div>
 
-          {activeSection === "transfer" ? (
+          {activeSection === "transfer" || activeSection === "wall" ? (
             <div className="kr-pro-tb-context-pill">
-              <span style={{ fontWeight: 600 }}>{t("proHome.toolbarTransfer")}</span>
+              <span style={{ fontWeight: 600 }}>
+                {activeSection === "wall"
+                  ? t("proHome.toolbarWall")
+                  : t("proHome.toolbarTransfer")}
+              </span>
               <button
                 type="button"
                 className="kr-pro-tb-backhome"
@@ -724,8 +748,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         <div className="kr-pro-home-toolbar-right">
           <button
             type="button"
-            className={`kr-pro-tb-action${activeSection === "stage" ? " active" : ""}`}
-            onClick={() => onChangeSection("stage")}
+            className={`kr-pro-tb-action${activeSection === "wall" ? " active" : ""}`}
+            onClick={() => onChangeSection(activeSection === "wall" ? "devices" : "wall")}
           >
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
               <rect x="3" y="3" width="8" height="8" rx="1.5" />
@@ -734,7 +758,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               <rect x="13" y="13" width="8" height="8" rx="1.5" />
             </svg>
             <span>{t("proHome.toolbarWall")}</span>
-            {wallCount > 0 && <span className="kr-pro-tb-dot" />}
+            {wallCount > 0 && <span className="kr-pro-tb-count">{wallCount}</span>}
           </button>
 
           <button
@@ -884,8 +908,12 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         </div>
       </header>
 
-      {/* 2. Main Split Body (`248px BG_Sidebar` + Flexible Content Pane) */}
+      {/* 2. Main Split Body (`248px BG_Sidebar` + Flexible Content Pane, or Full-Bleed Screen Wall) */}
       <div className="kr-pro-split-body">
+        {activeSection === "wall" && transferSubView ? (
+          transferSubView
+        ) : (
+          <>
         <aside className="kr-pro-sidebar">
           <div className="kr-pro-sidebar-search">
             <span className="kr-pro-search-ico">
@@ -1373,10 +1401,18 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     >
                       {agentHostStatus?.dynamic_token
                         ? agentHostStatus.dynamic_token
-                        : agentHostStatus?.has_static_pin
+                        : (agentHostStatus?.has_custom_password ?? agentHostStatus?.has_static_pin)
                         ? t("proHome.assistStaticPinActive")
                         : "— — — —"}
                     </div>
+                    {Boolean(
+                      agentHostStatus?.dynamic_token &&
+                        (agentHostStatus?.has_custom_password ?? agentHostStatus?.has_static_pin)
+                    ) && (
+                      <div style={{ fontSize: 11, color: "var(--online-text)", marginTop: 2 }}>
+                        {t("proHome.assistDualCredentialSub")}
+                      </div>
+                    )}
                   </div>
                   <button type="button" className="kr-btn" onClick={onOpenSettings}>
                     {t("proHome.footerSettings")}
@@ -1428,8 +1464,17 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                 selectedItem.platformKind === "macos" ||
                 selectedItem.platformKind === "linux";
               const onWall =
-                selectedItem.kind === "connected" &&
-                wallTargetKeys.has(`${selectedItem.host.host_id}::${selectedItem.target.id}`);
+                selectedItem.kind === "connected"
+                  ? isDeviceOnScreenWall(
+                      wallPinnedItems,
+                      selectedItem.host.host_id,
+                      selectedItem.target.id
+                    )
+                  : isDeviceOnScreenWall(
+                      wallPinnedItems,
+                      selectedItem.node.device_id,
+                      selectedItem.target?.id ?? "primary"
+                    );
 
               return (
                 <div className="kr-pro-nowdevice">
@@ -1602,16 +1647,27 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       <button
                         type="button"
                         className={`kr-pro-tool-btn${onWall ? " selected" : ""}`}
-                        disabled={!selectedItem.online}
                         onClick={() => {
                           if (selectedItem.kind === "connected") {
-                            onToggleWallTarget(selectedItem.host, selectedItem.target);
-                          } else if (selectedItem.target) {
-                            onEnterCloudTarget(
-                              selectedItem.node,
-                              selectedItem.target.id,
-                              "wall"
-                            );
+                            onToggleWallPin({
+                              hostId: selectedItem.host.host_id,
+                              targetId: selectedItem.target.id,
+                              label: selectedItem.title,
+                              platform: selectedItem.host.host_platform,
+                              nodeKind: selectedItem.target.capabilities.node_kind,
+                              savedAddr: selectedItem.host.addr || null,
+                            });
+                          } else {
+                            onToggleWallPin({
+                              hostId: selectedItem.node.device_id,
+                              targetId: selectedItem.target?.id ?? "primary",
+                              label: selectedItem.title,
+                              platform: selectedItem.node.os_platform,
+                              nodeKind: selectedItem.node.node_kind,
+                              savedAddr: selectedItem.node.lan_addrs[0]
+                                ? `${selectedItem.node.lan_addrs[0]}:${selectedItem.node.krp_port}`
+                                : null,
+                            });
                           }
                         }}
                       >
@@ -2007,6 +2063,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             </div>
           )}
         </main>
+          </>
+        )}
       </div>
 
       {pendingConnect && pendingConnect.dest === "window" && (

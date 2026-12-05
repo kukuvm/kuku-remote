@@ -10,6 +10,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.Process
 import android.os.SystemClock
+import kotlin.math.abs
 import kotlin.math.hypot
 
 enum class PointerPhase {
@@ -28,18 +29,21 @@ enum class GlobalNavAction {
 }
 
 /**
- * Dedicated-thread, zero-cancel Android `AccessibilityService` touch & multi-touch synthesizer.
+ * Dedicated-thread, zero-cancel Android `AccessibilityService` touch, multi-touch, and smooth
+ * mouse-wheel / trackpad scroll synthesizer.
  *
  * Key reliability guarantees:
  * 1. Runs all `dispatchGesture` calls & `GestureResultCallback` continuations on a dedicated
  *    `THREAD_PRIORITY_URGENT_DISPLAY` `HandlerThread` so Chromium WebView UI work on
  *    `Looper.getMainLooper()` never delays gesture callbacks or causes `ACTION_CANCEL`.
- * 2. Buffers fresh single-finger `DOWN` for a brief `32ms` coalesce window:
- *    - Quick clicks / taps / mouse wheel scroll batches where `UP` arrives before slicing starts
- *      are dispatched as a single atomic non-continuing stroke (`willContinue = false`, `48ms` tap
- *      or `95ms` flick) — 0% Binder continuation race, 100% recognized by Android View/Compose/MIUI.
- *    - Drags, swipes, long-presses, and multi-touch pinches seamlessly promote into continuous
- *      `willContinue = true` slices (`55ms` hold / `40ms` final) chained inside `onCompleted`.
+ * 2. Coalesces rapid 120Hz `MOVE` packets through intermediate `waypoints` into smooth curved
+ *    `Path` segments over `28ms` `willContinue = true` slices (interpolated at native VSync by
+ *    Android's `MotionEventGenerator`) without ever cancelling in-flight strokes.
+ * 3. Preserves every `UP` event even during rapid double-taps (`queuedReDown` / `queuedReUp`),
+ *    and terminates cancelled strokes gracefully with `willContinue = false` so other active
+ *    multi-touch fingers are never interrupted.
+ * 4. Synthesizes desktop mouse wheel & trackpad `OP_INPUT_WHEEL_SCROLL` packets into continuous,
+ *    pointer-anchored vertical/horizontal swipe strokes on reserved slot `SCROLL_SLOT`.
  */
 class AccessibilitySlotSynthesizer(
     private val service: AccessibilityService,
@@ -47,6 +51,10 @@ class AccessibilitySlotSynthesizer(
     private class SlotState {
         var active: Boolean = false
         var pendingUp: Boolean = false
+        var queuedReDown: Boolean = false
+        var queuedReUp: Boolean = false
+        var queuedDownX: Float = 0f
+        var queuedDownY: Float = 0f
         var downAtMs: Long = 0L
         var downX: Float = 0f
         var downY: Float = 0f
@@ -54,7 +62,28 @@ class AccessibilitySlotSynthesizer(
         var lastSentY: Float = 0f
         var targetX: Float = 0f
         var targetY: Float = 0f
+        val waypoints = ArrayDeque<Pair<Float, Float>>(MAX_WAYPOINTS_PER_SLICE)
         var stroke: StrokeDescription? = null
+
+        fun clearAll() {
+            active = false
+            pendingUp = false
+            queuedReDown = false
+            queuedReUp = false
+            waypoints.clear()
+            stroke = null
+        }
+
+        fun appendWaypoint(x: Float, y: Float) {
+            val ref = waypoints.lastOrNull() ?: (lastSentX to lastSentY)
+            if (hypot(x - ref.first, y - ref.second) < MIN_WAYPOINT_STEP_PX) {
+                return
+            }
+            if (waypoints.size >= MAX_WAYPOINTS_PER_SLICE) {
+                waypoints.removeFirst()
+            }
+            waypoints.addLast(x to y)
+        }
     }
 
     private val lock = Any()
@@ -67,6 +96,12 @@ class AccessibilitySlotSynthesizer(
     private var pumpScheduled = false
     private var gestureInFlight = false
     private var inFlightStartedMs = 0L
+    private var scrollCarryDx = 0f
+    private var scrollCarryDy = 0f
+    private var scrollMinX = 120f
+    private var scrollMaxX = 960f
+    private var scrollMinY = 240f
+    private var scrollMaxY = 2160f
 
     private val pumpRunnable = Runnable {
         synchronized(lock) {
@@ -75,16 +110,38 @@ class AccessibilitySlotSynthesizer(
         pumpNextSlice()
     }
 
+    private val scrollIdleReleaseRunnable = Runnable {
+        var shouldPump = false
+        synchronized(lock) {
+            val s = slots[SCROLL_SLOT]
+            scrollCarryDx = 0f
+            scrollCarryDy = 0f
+            s.queuedReDown = false
+            s.queuedReUp = false
+            if (s.active && !s.pendingUp) {
+                s.pendingUp = true
+                if (!gestureInFlight) {
+                    pumpScheduled = true
+                    shouldPump = true
+                }
+            }
+        }
+        if (shouldPump) {
+            pumpNextSlice()
+        }
+    }
+
     private val safetyResetRunnable = Runnable {
         var resetNeeded = false
         synchronized(lock) {
             if (gestureInFlight && SystemClock.uptimeMillis() - inFlightStartedMs >= SAFETY_RESET_MS - 30L) {
                 gestureInFlight = false
-                for (s in slots) {
+                for (i in slots.indices) {
+                    val s = slots[i]
                     s.stroke = null
+                    s.waypoints.clear()
                     if (s.pendingUp) {
-                        s.active = false
-                        s.pendingUp = false
+                        promoteQueuedDownOrResetLocked(i, s)
                     }
                 }
                 resetNeeded = hasPendingWorkLocked()
@@ -111,7 +168,7 @@ class AccessibilitySlotSynthesizer(
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return dispatchLegacyTapFallback(phase, sx, sy)
         }
-        val idx = (pointerId and 0x7fffffff) % MAX_SLOTS
+        val idx = (pointerId and 0x7fffffff) % USER_TOUCH_SLOTS
         var scheduleDelayMs = -1L
         var promoteImmediate = false
 
@@ -119,34 +176,54 @@ class AccessibilitySlotSynthesizer(
             val s = slots[idx]
             when (phase) {
                 PointerPhase.DOWN -> {
-                    s.active = true
-                    s.pendingUp = false
-                    s.targetX = sx
-                    s.targetY = sy
-                    if (s.stroke == null) {
-                        s.downAtMs = SystemClock.uptimeMillis()
-                        s.downX = sx
-                        s.downY = sy
-                        s.lastSentX = sx
-                        s.lastSentY = sy
+                    if (s.pendingUp) {
+                        // Never overwrite an un-flushed UP! Queue the re-down cleanly for the next slice.
+                        s.queuedReDown = true
+                        s.queuedReUp = false
+                        s.queuedDownX = sx
+                        s.queuedDownY = sy
+                    } else {
+                        s.active = true
+                        s.pendingUp = false
+                        s.queuedReDown = false
+                        s.queuedReUp = false
+                        s.targetX = sx
+                        s.targetY = sy
+                        if (s.stroke == null) {
+                            s.downAtMs = SystemClock.uptimeMillis()
+                            s.downX = sx
+                            s.downY = sy
+                            s.lastSentX = sx
+                            s.lastSentY = sy
+                            s.waypoints.clear()
+                        } else {
+                            s.appendWaypoint(sx, sy)
+                        }
                     }
                     if (!gestureInFlight && !pumpScheduled) {
                         pumpScheduled = true
-                        scheduleDelayMs = TAP_COALESCE_MS
+                        scheduleDelayMs = if (s.pendingUp) 0L else TAP_COALESCE_MS
                     }
                 }
                 PointerPhase.MOVE -> {
-                    if (!s.active) {
-                        s.active = true
-                        s.pendingUp = false
-                        s.downAtMs = SystemClock.uptimeMillis()
-                        s.downX = sx
-                        s.downY = sy
-                        s.lastSentX = sx
-                        s.lastSentY = sy
+                    if (s.pendingUp && s.queuedReDown) {
+                        s.queuedDownX = sx
+                        s.queuedDownY = sy
+                    } else {
+                        if (!s.active) {
+                            s.active = true
+                            s.pendingUp = false
+                            s.downAtMs = SystemClock.uptimeMillis()
+                            s.downX = sx
+                            s.downY = sy
+                            s.lastSentX = sx
+                            s.lastSentY = sy
+                            s.waypoints.clear()
+                        }
+                        s.appendWaypoint(sx, sy)
+                        s.targetX = sx
+                        s.targetY = sy
                     }
-                    s.targetX = sx
-                    s.targetY = sy
                     if (!gestureInFlight) {
                         if (s.stroke == null && hypot(sx - s.downX, sy - s.downY) >= DRAG_SLOP_PX) {
                             pumpScheduled = true
@@ -158,7 +235,12 @@ class AccessibilitySlotSynthesizer(
                     }
                 }
                 PointerPhase.UP -> {
-                    if (s.active) {
+                    if (s.pendingUp && s.queuedReDown) {
+                        s.queuedDownX = sx
+                        s.queuedDownY = sy
+                        s.queuedReUp = true
+                    } else if (s.active) {
+                        s.appendWaypoint(sx, sy)
                         s.targetX = sx
                         s.targetY = sy
                         s.pendingUp = true
@@ -172,6 +254,7 @@ class AccessibilitySlotSynthesizer(
                         s.lastSentY = sy
                         s.targetX = sx
                         s.targetY = sy
+                        s.waypoints.clear()
                     }
                     if (!gestureInFlight) {
                         pumpScheduled = true
@@ -179,14 +262,134 @@ class AccessibilitySlotSynthesizer(
                     }
                 }
                 PointerPhase.CANCEL -> {
-                    s.active = false
-                    s.pendingUp = false
-                    s.stroke = null
-                    return true
+                    s.queuedReDown = false
+                    s.queuedReUp = false
+                    s.waypoints.clear()
+                    if (s.stroke != null) {
+                        // Finish in-flight stroke gracefully with `willContinue = false` so Android
+                        // does not cancel other concurrent multi-touch fingers!
+                        s.targetX = s.lastSentX
+                        s.targetY = s.lastSentY
+                        s.pendingUp = true
+                        if (!gestureInFlight && !pumpScheduled) {
+                            pumpScheduled = true
+                            promoteImmediate = true
+                        }
+                    } else {
+                        s.clearAll()
+                        return true
+                    }
                 }
             }
         }
 
+        scheduleOrPromotePump(promoteImmediate, scheduleDelayMs)
+        return true
+    }
+
+    fun dispatchScroll(
+        anchorXPx: Float,
+        anchorYPx: Float,
+        deltaXPx: Float,
+        deltaYPx: Float,
+        displayWidthPx: Int = 1080,
+        displayHeightPx: Int = 2400,
+    ): Boolean {
+        if (abs(deltaXPx) < 0.5f && abs(deltaYPx) < 0.5f) return true
+        val dispW = displayWidthPx.coerceAtLeast(360).toFloat()
+        val dispH = displayHeightPx.coerceAtLeast(360).toFloat()
+        val minX = (dispW * 0.10f).coerceAtLeast(8f)
+        val maxX = (dispW * 0.90f).coerceAtLeast(minX + 16f)
+        val minY = (dispH * 0.12f).coerceAtLeast(8f)
+        val maxY = (dispH * 0.88f).coerceAtLeast(minY + 16f)
+        val ax = anchorXPx.coerceIn(minX + 16f, maxX - 16f)
+        val ay = anchorYPx.coerceIn(minY + 16f, maxY - 16f)
+
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            val endX = (ax + deltaXPx).coerceIn(minX, maxX)
+            val endY = (ay + deltaYPx).coerceIn(minY, maxY)
+            val path = Path().apply {
+                moveTo(ax, ay)
+                lineTo(endX, endY)
+            }
+            val gesture = GestureDescription.Builder()
+                .addStroke(StrokeDescription(path, 0L, FLICK_DURATION_MS))
+                .build()
+            return runCatching { service.dispatchGesture(gesture, null, gestureHandler) }.getOrDefault(false)
+        }
+
+        var promoteImmediate = false
+        synchronized(lock) {
+            scrollMinX = minX
+            scrollMaxX = maxX
+            scrollMinY = minY
+            scrollMaxY = maxY
+            val s = slots[SCROLL_SLOT]
+
+            if (s.pendingUp) {
+                s.queuedReDown = true
+                s.queuedReUp = false
+                s.queuedDownX = ax
+                s.queuedDownY = ay
+                scrollCarryDx = (scrollCarryDx + deltaXPx).coerceIn(-dispW * 0.75f, dispW * 0.75f)
+                scrollCarryDy = (scrollCarryDy + deltaYPx).coerceIn(-dispH * 0.75f, dispH * 0.75f)
+            } else if (!s.active) {
+                // Compensate initial Android ViewConfiguration touchSlop (~14px) on the first slice
+                val leadX = if (abs(deltaXPx) >= 1f) deltaXPx + (if (deltaXPx > 0f) 10f else -10f) else 0f
+                val leadY = if (abs(deltaYPx) >= 1f) deltaYPx + (if (deltaYPx > 0f) 10f else -10f) else 0f
+                val nextX = (ax + leadX).coerceIn(minX, maxX)
+                val nextY = (ay + leadY).coerceIn(minY, maxY)
+                s.active = true
+                s.pendingUp = false
+                s.queuedReDown = false
+                s.queuedReUp = false
+                s.downAtMs = SystemClock.uptimeMillis()
+                s.downX = ax
+                s.downY = ay
+                s.lastSentX = ax
+                s.lastSentY = ay
+                s.waypoints.clear()
+                s.appendWaypoint(nextX, nextY)
+                s.targetX = nextX
+                s.targetY = nextY
+                scrollCarryDx = 0f
+                scrollCarryDy = 0f
+            } else {
+                val rawNextX = s.targetX + deltaXPx
+                val rawNextY = s.targetY + deltaYPx
+                val clampedX = rawNextX.coerceIn(minX, maxX)
+                val clampedY = rawNextY.coerceIn(minY, maxY)
+                s.appendWaypoint(clampedX, clampedY)
+                s.targetX = clampedX
+                s.targetY = clampedY
+
+                val remX = rawNextX - clampedX
+                val remY = rawNextY - clampedY
+                if (abs(remX) >= 4f || abs(remY) >= 4f) {
+                    // Virtual finger reached scrollable edge: lift cleanly and continue from anchor!
+                    s.pendingUp = true
+                    s.queuedReDown = true
+                    s.queuedReUp = false
+                    s.queuedDownX = ax
+                    s.queuedDownY = ay
+                    scrollCarryDx = remX.coerceIn(-dispW * 0.6f, dispW * 0.6f)
+                    scrollCarryDy = remY.coerceIn(-dispH * 0.6f, dispH * 0.6f)
+                }
+            }
+
+            if (!gestureInFlight) {
+                pumpScheduled = true
+                promoteImmediate = true
+            }
+        }
+
+        gestureHandler.removeCallbacks(scrollIdleReleaseRunnable)
+        gestureHandler.postDelayed(scrollIdleReleaseRunnable, SCROLL_IDLE_RELEASE_MS)
+        scheduleOrPromotePump(promoteImmediate, -1L)
+        return true
+    }
+
+    private fun scheduleOrPromotePump(promoteImmediate: Boolean, scheduleDelayMs: Long) {
         if (promoteImmediate) {
             gestureHandler.removeCallbacks(pumpRunnable)
             if (Looper.myLooper() == gestureThread.looper) {
@@ -202,7 +405,6 @@ class AccessibilitySlotSynthesizer(
                 gestureHandler.postDelayed(pumpRunnable, scheduleDelayMs)
             }
         }
-        return true
     }
 
     fun performGlobalNav(action: GlobalNavAction): Boolean {
@@ -224,14 +426,15 @@ class AccessibilitySlotSynthesizer(
 
     fun releaseAllPointers() {
         gestureHandler.removeCallbacks(pumpRunnable)
+        gestureHandler.removeCallbacks(scrollIdleReleaseRunnable)
         gestureHandler.removeCallbacks(safetyResetRunnable)
         synchronized(lock) {
             pumpScheduled = false
             gestureInFlight = false
+            scrollCarryDx = 0f
+            scrollCarryDy = 0f
             for (s in slots) {
-                s.active = false
-                s.pendingUp = false
-                s.stroke = null
+                s.clearAll()
             }
         }
     }
@@ -243,9 +446,74 @@ class AccessibilitySlotSynthesizer(
 
     private fun hasPendingWorkLocked(): Boolean {
         for (s in slots) {
-            if (s.active || s.stroke != null) return true
+            if (s.active || s.stroke != null || s.queuedReDown) return true
         }
         return false
+    }
+
+    private fun promoteQueuedDownOrResetLocked(slotIndex: Int, s: SlotState) {
+        s.stroke = null
+        s.waypoints.clear()
+        if (s.queuedReDown) {
+            val qx = s.queuedDownX
+            val qy = s.queuedDownY
+            val alsoUp = s.queuedReUp
+            s.queuedReDown = false
+            s.queuedReUp = false
+            s.active = true
+            s.downAtMs = SystemClock.uptimeMillis()
+            s.downX = qx
+            s.downY = qy
+            s.lastSentX = qx
+            s.lastSentY = qy
+            if (slotIndex == SCROLL_SLOT && (abs(scrollCarryDx) >= 1f || abs(scrollCarryDy) >= 1f)) {
+                val nx = (qx + scrollCarryDx).coerceIn(scrollMinX, scrollMaxX)
+                val ny = (qy + scrollCarryDy).coerceIn(scrollMinY, scrollMaxY)
+                scrollCarryDx = 0f
+                scrollCarryDy = 0f
+                s.appendWaypoint(nx, ny)
+                s.targetX = nx
+                s.targetY = ny
+                s.pendingUp = false
+            } else {
+                s.targetX = qx
+                s.targetY = qy
+                s.pendingUp = alsoUp
+            }
+        } else {
+            s.active = false
+            s.pendingUp = false
+            s.queuedReUp = false
+        }
+    }
+
+    private fun buildSmoothSlotPathLocked(s: SlotState): Pair<Path, Float> {
+        val startX = s.lastSentX
+        val startY = s.lastSentY
+        val endX = s.targetX
+        val endY = s.targetY
+        var prevX = startX
+        var prevY = startY
+        var totalDist = 0f
+        val path = Path().apply {
+            moveTo(startX, startY)
+            while (s.waypoints.isNotEmpty()) {
+                val (wx, wy) = s.waypoints.removeFirst()
+                val seg = hypot(wx - prevX, wy - prevY)
+                if (seg >= 0.4f) {
+                    lineTo(wx, wy)
+                    totalDist += seg
+                    prevX = wx
+                    prevY = wy
+                }
+            }
+            val tailSeg = hypot(endX - prevX, endY - prevY)
+            if (tailSeg >= 0.4f) {
+                lineTo(endX, endY)
+                totalDist += tailSeg
+            }
+        }
+        return path to totalDist
     }
 
     private fun pumpNextSlice() {
@@ -257,25 +525,24 @@ class AccessibilitySlotSynthesizer(
         synchronized(lock) {
             if (gestureInFlight) return
 
-            for (s in slots) {
-                if (!s.active && s.stroke == null) continue
-
-                val startX = s.lastSentX
-                val startY = s.lastSentY
-                val endX = s.targetX
-                val endY = s.targetY
-                val dist = hypot(endX - startX, endY - startY)
-                val path = Path().apply {
-                    moveTo(startX, startY)
-                    if (dist >= 0.4f) {
-                        lineTo(endX, endY)
+            for (i in slots.indices) {
+                val s = slots[i]
+                if (!s.active && s.stroke == null) {
+                    if (s.queuedReDown) {
+                        promoteQueuedDownOrResetLocked(i, s)
+                    } else {
+                        continue
                     }
                 }
+
+                val endX = s.targetX
+                val endY = s.targetY
+                val (path, totalDist) = buildSmoothSlotPathLocked(s)
 
                 val prevStroke = s.stroke
                 if (s.pendingUp) {
                     val dur = if (prevStroke == null) {
-                        if (dist >= DRAG_SLOP_PX) FLICK_DURATION_MS else TAP_DURATION_MS
+                        if (totalDist >= DRAG_SLOP_PX) FLICK_DURATION_MS else TAP_DURATION_MS
                     } else {
                         FINAL_SLICE_MS
                     }
@@ -288,9 +555,7 @@ class AccessibilitySlotSynthesizer(
                     strokeCount++
                     s.lastSentX = endX
                     s.lastSentY = endY
-                    s.stroke = null
-                    s.active = false
-                    s.pendingUp = false
+                    promoteQueuedDownOrResetLocked(i, s)
                 } else {
                     val nextStroke = if (prevStroke == null) {
                         StrokeDescription(path, 0L, HOLD_SLICE_MS, true)
@@ -338,17 +603,22 @@ class AccessibilitySlotSynthesizer(
                         val now = SystemClock.uptimeMillis()
                         synchronized(lock) {
                             gestureInFlight = false
-                            for (s in slots) {
+                            for (i in slots.indices) {
+                                val s = slots[i]
                                 s.stroke = null
+                                s.waypoints.clear()
                                 if (s.pendingUp) {
-                                    if (rescueTap == null &&
+                                    if (i != SCROLL_SLOT &&
+                                        rescueTap == null &&
                                         (now - s.downAtMs) < 240L &&
                                         hypot(s.targetX - s.downX, s.targetY - s.downY) < 14f
                                     ) {
                                         rescueTap = s.targetX to s.targetY
                                     }
-                                    s.active = false
-                                    s.pendingUp = false
+                                    promoteQueuedDownOrResetLocked(i, s)
+                                    if (s.active) {
+                                        retryActive = true
+                                    }
                                 } else if (s.active) {
                                     s.lastSentX = s.targetX
                                     s.lastSentY = s.targetY
@@ -363,8 +633,11 @@ class AccessibilitySlotSynthesizer(
                                 .addStroke(StrokeDescription(tapPath, 0L, TAP_DURATION_MS, false))
                                 .build()
                             runCatching { service.dispatchGesture(tapGesture, null, gestureHandler) }
+                            if (retryActive) {
+                                gestureHandler.postDelayed(pumpRunnable, TAP_DURATION_MS + 8L)
+                            }
                         } else if (retryActive) {
-                            gestureHandler.postDelayed(pumpRunnable, 16L)
+                            gestureHandler.postDelayed(pumpRunnable, 12L)
                         }
                     }
                 },
@@ -378,11 +651,12 @@ class AccessibilitySlotSynthesizer(
             gestureHandler.removeCallbacks(safetyResetRunnable)
             synchronized(lock) {
                 gestureInFlight = false
-                for (s in slots) {
+                for (i in slots.indices) {
+                    val s = slots[i]
                     s.stroke = null
+                    s.waypoints.clear()
                     if (s.pendingUp) {
-                        s.active = false
-                        s.pendingUp = false
+                        promoteQueuedDownOrResetLocked(i, s)
                     }
                 }
             }
@@ -399,12 +673,17 @@ class AccessibilitySlotSynthesizer(
 
     companion object {
         private const val MAX_SLOTS = 10
+        private const val USER_TOUCH_SLOTS = 9
+        private const val SCROLL_SLOT = 9
+        private const val MAX_WAYPOINTS_PER_SLICE = 8
+        private const val MIN_WAYPOINT_STEP_PX = 1.5f
         private const val DRAG_SLOP_PX = 10f
-        private const val TAP_COALESCE_MS = 32L
-        private const val TAP_DURATION_MS = 48L
-        private const val FLICK_DURATION_MS = 95L
-        private const val HOLD_SLICE_MS = 55L
-        private const val FINAL_SLICE_MS = 40L
+        private const val TAP_COALESCE_MS = 24L
+        private const val TAP_DURATION_MS = 44L
+        private const val FLICK_DURATION_MS = 85L
+        private const val HOLD_SLICE_MS = 28L
+        private const val FINAL_SLICE_MS = 24L
+        private const val SCROLL_IDLE_RELEASE_MS = 90L
         private const val SAFETY_RESET_MS = 650L
     }
 }

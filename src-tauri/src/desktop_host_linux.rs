@@ -1,0 +1,5688 @@
+// Linux & Non-Windows/Non-macOS Desktop Host Implementation
+//
+// Commercial-grade zero-build-dep Linux Desktop Host (`RemoteNodeKind::LinuxDesktop`) with
+// clean headless server (`LinuxServer`) & mobile target no-op fallbacks:
+// - Tier-1 X11 / XWayland MIT-SHM (`XShmGetImage`) + `XGetImage` fallback loaded dynamically via
+//   `dlopen("libX11.so.6")` + `dlopen("libXext.so.6")` (zero compile-time `libx11-dev` link dep).
+// - Tier-2 Pure Wayland bounded-rate fallback via `grim -t ppm -` raw binary P6 PPM parser.
+// - Live cursor shape synchronization via `dlopen("libXfixes.so.3")` (`XFixesGetCursorImage`).
+// - Zero-daemon kernel `/dev/uinput` virtual input engine (`LinuxUinputInjector`: Tier 1 on Wayland,
+//   Tier 2 on X11) + `dlopen("libXtst.so.6")` (Tier 1 on X11) + `xdotool` / `ydotool` / `wtype`
+//   graceful CLI fallbacks.
+// - Non-blocking X11/Wayland clipboard (`wl-paste`/`wl-copy`, `xclip`, `xsel`) immune to
+//   background-fork pipe hangs.
+
+use super::*;
+
+#[cfg(any(target_os = "linux", test))]
+use kuku_proto::CursorShapeKind;
+#[cfg(target_os = "linux")]
+use kuku_proto::NavActionCode;
+
+#[cfg(any(target_os = "linux", test))]
+use std::ffi::c_long;
+#[cfg(target_os = "linux")]
+use std::ffi::{CStr, CString, c_char, c_int, c_short, c_uchar, c_uint, c_ulong, c_ushort, c_void};
+#[cfg(target_os = "linux")]
+use std::io::{Read, Write};
+#[cfg(target_os = "linux")]
+use std::process::{Command, Stdio};
+#[cfg(target_os = "linux")]
+use std::ptr;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+#[cfg(target_os = "linux")]
+use std::sync::{Condvar, Mutex, OnceLock};
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
+
+// ============================================================================
+// Pure Cross-Platform Parsers & Pixel/Input Tables (`linux` + `test`)
+// ============================================================================
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn fnv1a_str_id(input: &str) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET;
+    for &b in input.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h.max(1)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn is_virtual_connector_name(name: &str) -> bool {
+    let up = name.trim().to_ascii_uppercase();
+    up.starts_with("VIRTUAL")
+        || up.starts_with("DUMMY")
+        || up.starts_with("HEADLESS")
+        || up.starts_with("VKMS")
+}
+
+/// Parses an `xrandr` geometry token such as `2560x1440+1920+0`, `1920x1080-1920-200`,
+/// or `2560/597x1440/336+0+0` into `(width, height, origin_x, origin_y)`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_xrandr_geometry_token(token: &str) -> Option<(u32, u32, i32, i32)> {
+    let clean = token.trim();
+    let (w_part, rest_after_x) = clean.split_once('x')?;
+    let w_digits = w_part.split('/').next()?;
+    let width = w_digits.parse::<u32>().ok()?;
+    if width < 160 {
+        return None;
+    }
+
+    let first_sign = rest_after_x.find(['+', '-'])?;
+    let h_part = &rest_after_x[..first_sign];
+    let h_digits = h_part.split('/').next()?;
+    let height = h_digits.parse::<u32>().ok()?;
+    if height < 120 {
+        return None;
+    }
+
+    let offsets = &rest_after_x[first_sign..];
+    let second_sign_rel = offsets[1..].find(['+', '-'])?;
+    let split_idx = 1 + second_sign_rel;
+    let x_str = &offsets[..split_idx];
+    let y_str = &offsets[split_idx..];
+    let origin_x = x_str.parse::<i32>().ok()?;
+    let origin_y = y_str.parse::<i32>().ok()?;
+    Some((width, height, origin_x, origin_y))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_refresh_rate_from_mode_line(trimmed: &str) -> Option<u32> {
+    if !trimmed.contains('*') {
+        return None;
+    }
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    // Skip the first token (`2560x1440` or mode name)
+    let mut prev_num: Option<f64> = None;
+    for &tok in tokens.iter().skip(1) {
+        if tok.starts_with('*') {
+            if let Some(rate) = prev_num
+                && rate >= 15.0
+            {
+                return Some((rate.round() as u32).clamp(30, 144));
+            }
+            continue;
+        }
+        if let Some( star_idx ) = tok.find('*') {
+            let num_part = &tok[..star_idx];
+            if let Ok(rate) = num_part.parse::<f64>()
+                && rate >= 15.0
+            {
+                return Some((rate.round() as u32).clamp(30, 144));
+            }
+        }
+        let cleaned = tok.trim_end_matches(['+', '*']);
+        if let Ok(v) = cleaned.parse::<f64>() {
+            prev_num = Some(v);
+        }
+    }
+    None
+}
+
+/// Pure parser for `xrandr --query` output:
+/// - Extracts connected outputs that have an active CRTC `WxH±X±Y` geometry,
+/// - Detects `primary`, virtual outputs, and active `*` refresh rate,
+/// - Sorts deterministically with primary output first, then `(origin_x, origin_y, connector_name)`,
+/// - Assigns stable `display-0`, `display-1`, ... target IDs.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_xrandr_monitors(raw: &str) -> Vec<DesktopMonitorInfo> {
+    struct RawParsedOutput {
+        connector: String,
+        width: u32,
+        height: u32,
+        origin_x: i32,
+        origin_y: i32,
+        refresh_rate: u32,
+        is_primary: bool,
+        is_virtual: bool,
+    }
+
+    let mut outputs: Vec<RawParsedOutput> = Vec::new();
+    let mut cur: Option<RawParsedOutput> = None;
+
+    for line in raw.lines() {
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            if let Some(done) = cur.take() {
+                outputs.push(done);
+            }
+            if !line.contains(" connected") {
+                continue;
+            }
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() < 2 || tokens[1] != "connected" {
+                continue;
+            }
+            let connector = tokens[0].to_owned();
+            let mut is_primary = false;
+            let mut geom: Option<(u32, u32, i32, i32)> = None;
+            for &tok in &tokens[2..] {
+                if tok.starts_with('(') {
+                    break;
+                }
+                if tok == "primary" {
+                    is_primary = true;
+                } else if geom.is_none() {
+                    geom = parse_xrandr_geometry_token(tok);
+                }
+            }
+            if let Some((w, h, ox, oy)) = geom {
+                let is_virtual = is_virtual_connector_name(&connector);
+                cur = Some(RawParsedOutput {
+                    connector,
+                    width: w,
+                    height: h,
+                    origin_x: ox,
+                    origin_y: oy,
+                    refresh_rate: 60,
+                    is_primary,
+                    is_virtual,
+                });
+            }
+        } else if let Some(ref mut active) = cur {
+            let trimmed = line.trim();
+            if trimmed.starts_with("KuKu_") && trimmed.contains('*') {
+                active.is_virtual = true;
+            }
+            if let Some(hz) = parse_refresh_rate_from_mode_line(trimmed) {
+                active.refresh_rate = hz;
+            }
+        }
+    }
+    if let Some(done) = cur.take() {
+        outputs.push(done);
+    }
+    if outputs.is_empty() {
+        return Vec::new();
+    }
+
+    outputs.sort_by(|a, b| {
+        b.is_primary
+            .cmp(&a.is_primary)
+            .then_with(|| a.origin_x.cmp(&b.origin_x))
+            .then_with(|| a.origin_y.cmp(&b.origin_y))
+            .then_with(|| a.connector.cmp(&b.connector))
+    });
+
+    if !outputs.iter().any(|o| o.is_primary)
+        && let Some(first) = outputs.first_mut()
+    {
+        first.is_primary = true;
+    }
+
+    outputs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, o)| {
+            let suffix = if o.is_virtual {
+                " (Virtual)"
+            } else if o.is_primary {
+                " (Primary)"
+            } else {
+                ""
+            };
+            DesktopMonitorInfo {
+                id: format!("display-{idx}"),
+                name: format!("Display {} · {}{suffix}", idx + 1, o.connector),
+                width: o.width,
+                height: o.height,
+                origin_x: o.origin_x,
+                origin_y: o.origin_y,
+                refresh_rate: o.refresh_rate.clamp(30, 144),
+                is_primary: o.is_primary,
+                is_virtual: o.is_virtual,
+                native_id: fnv1a_str_id(&o.connector),
+            }
+        })
+        .collect()
+}
+
+/// Parses `(connector_name, status_txt, modes_txt)` tuples from `/sys/class/drm/card*-*` into
+/// deterministic side-by-side `DesktopMonitorInfo` entries when `xrandr` / Xlib are unavailable.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_drm_sysfs_monitors(entries: &[(String, String, String)]) -> Vec<DesktopMonitorInfo> {
+    let mut connected: Vec<(String, u32, u32, u32)> = Vec::new();
+    for (raw_name, status, modes) in entries {
+        if !status.trim().eq_ignore_ascii_case("connected") {
+            continue;
+        }
+        let short_name = raw_name
+            .split_once('-')
+            .map(|(_, rest)| rest)
+            .unwrap_or(raw_name.as_str())
+            .trim()
+            .to_owned();
+        let mut chosen: Option<(u32, u32, u32)> = None;
+        for line in modes.lines() {
+            let tok = line.trim();
+            let Some((ws, rest)) = tok.split_once('x') else {
+                continue;
+            };
+            let h_end = rest
+                .find(|c: char| !c.is_ascii_digit())
+                .unwrap_or(rest.len());
+            let hs = &rest[..h_end];
+            if let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>())
+                && w >= 320
+                && h >= 240
+            {
+                let hz = rest[h_end..]
+                    .trim_start_matches(['p', 'i', '@', '_'])
+                    .parse::<f64>()
+                    .ok()
+                    .map(|v| (v.round() as u32).clamp(30, 144))
+                    .unwrap_or(60);
+                chosen = Some((w, h, hz));
+                break;
+            }
+        }
+        if let Some((w, h, hz)) = chosen {
+            connected.push((short_name, w, h, hz));
+        }
+    }
+    if connected.is_empty() {
+        return Vec::new();
+    }
+    connected.sort_by(|a, b| {
+        let a_edp = a.0.starts_with("eDP") || a.0.starts_with("DSI");
+        let b_edp = b.0.starts_with("eDP") || b.0.starts_with("DSI");
+        b_edp.cmp(&a_edp).then_with(|| a.0.cmp(&b.0))
+    });
+
+    let mut cur_x: i32 = 0;
+    connected
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (conn, w, h, hz))| {
+            let ox = cur_x;
+            cur_x = cur_x.saturating_add(w as i32);
+            let is_primary = idx == 0;
+            let is_virtual = is_virtual_connector_name(&conn);
+            let suffix = if is_virtual {
+                " (Virtual)"
+            } else if is_primary {
+                " (Primary)"
+            } else {
+                ""
+            };
+            DesktopMonitorInfo {
+                id: format!("display-{idx}"),
+                name: format!("Display {} · {conn}{suffix}", idx + 1),
+                width: w,
+                height: h,
+                origin_x: ox,
+                origin_y: 0,
+                refresh_rate: hz,
+                is_primary,
+                is_virtual,
+                native_id: fnv1a_str_id(&conn),
+            }
+        })
+        .collect()
+}
+
+/// Pure binary Netpbm `P6` (`RGB24` / `RGB48`) parser converting `grim -t ppm -` output directly
+/// into tightly packed `RGBA8888` without any PNG/JPEG codec dependency.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_ppm_p6_to_rgba(ppm: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if ppm.len() < 11 || &ppm[0..2] != b"P6" || !ppm[2].is_ascii_whitespace() && ppm[2] != b'#' {
+        return Err("invalid PPM P6 magic header".into());
+    }
+    let mut pos = 2usize;
+    let mut header_nums = [0u32; 3];
+    for slot in &mut header_nums {
+        while pos < ppm.len() {
+            if ppm[pos] == b'#' {
+                while pos < ppm.len() && ppm[pos] != b'\n' {
+                    pos += 1;
+                }
+            } else if ppm[pos].is_ascii_whitespace() {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        let start = pos;
+        while pos < ppm.len() && ppm[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        if start == pos {
+            return Err("truncated or malformed PPM P6 header".into());
+        }
+        let s = std::str::from_utf8(&ppm[start..pos]).map_err(|_| "invalid PPM ASCII number")?;
+        *slot = s.parse::<u32>().map_err(|_| "PPM dimension overflow")?;
+    }
+    // Exactly one single whitespace character separates `maxval` from raw binary RGB raster bytes.
+    if pos >= ppm.len() || !ppm[pos].is_ascii_whitespace() {
+        return Err("missing single whitespace delimiter after PPM maxval".into());
+    }
+    pos += 1;
+
+    let (width, height, maxval) = (header_nums[0], header_nums[1], header_nums[2]);
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+        return Err(format!("unsupported PPM dimensions {width}x{height}"));
+    }
+    if maxval == 0 || maxval > 65_535 {
+        return Err(format!("unsupported PPM maxval {maxval}"));
+    }
+    let px_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "PPM pixel count overflow".to_owned())?;
+    let rgba_len = px_count
+        .checked_mul(4)
+        .ok_or_else(|| "RGBA buffer size overflow".to_owned())?;
+    let payload = &ppm[pos..];
+
+    let mut rgba = vec![255u8; rgba_len];
+    if maxval <= 255 {
+        let needed = px_count
+            .checked_mul(3)
+            .ok_or_else(|| "RGB buffer size overflow".to_owned())?;
+        if payload.len() < needed {
+            return Err(format!(
+                "truncated PPM P6 raster: expected {needed} bytes, got {}",
+                payload.len()
+            ));
+        }
+        if maxval == 255 {
+            for (src, dst) in payload[..needed]
+                .chunks_exact(3)
+                .zip(rgba.chunks_exact_mut(4))
+            {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
+            }
+        } else {
+            for (src, dst) in payload[..needed]
+                .chunks_exact(3)
+                .zip(rgba.chunks_exact_mut(4))
+            {
+                dst[0] = ((u32::from(src[0]) * 255 + maxval / 2) / maxval) as u8;
+                dst[1] = ((u32::from(src[1]) * 255 + maxval / 2) / maxval) as u8;
+                dst[2] = ((u32::from(src[2]) * 255 + maxval / 2) / maxval) as u8;
+                dst[3] = 255;
+            }
+        }
+    } else {
+        let needed = px_count
+            .checked_mul(6)
+            .ok_or_else(|| "RGB48 buffer size overflow".to_owned())?;
+        if payload.len() < needed {
+            return Err("truncated 16-bit PPM P6 raster".into());
+        }
+        for (src, dst) in payload[..needed]
+            .chunks_exact(6)
+            .zip(rgba.chunks_exact_mut(4))
+        {
+            let r16 = u16::from_be_bytes([src[0], src[1]]) as u32;
+            let g16 = u16::from_be_bytes([src[2], src[3]]) as u32;
+            let b16 = u16::from_be_bytes([src[4], src[5]]) as u32;
+            dst[0] = ((r16 * 255 + maxval / 2) / maxval).min(255) as u8;
+            dst[1] = ((g16 * 255 + maxval / 2) / maxval).min(255) as u8;
+            dst[2] = ((b16 * 255 + maxval / 2) / maxval).min(255) as u8;
+            dst[3] = 255;
+        }
+    }
+    Ok((width, height, rgba))
+}
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct X11RasterFormat {
+    pub width: usize,
+    pub height: usize,
+    pub stride: usize,
+    pub bits_per_pixel: u32,
+    pub red_mask: u32,
+    pub blue_mask: u32,
+}
+
+/// Converts a strided X11 `ZPixmap` buffer (`32-bpp` `BGRX`/`RGBX`, `24-bpp`, or `16-bpp` `RGB565`)
+/// into tightly packed `RGBA8888` (`alpha = 255`), reusing `dst`'s heap allocation across frames.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn swizzle_bgra_to_rgba_into(
+    src: &[u8],
+    fmt: X11RasterFormat,
+    dst: &mut Vec<u8>,
+) -> bool {
+    let X11RasterFormat {
+        width,
+        height,
+        stride: src_stride,
+        bits_per_pixel,
+        red_mask,
+        blue_mask,
+    } = fmt;
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let Some(dst_len) = width.checked_mul(height).and_then(|n| n.checked_mul(4)) else {
+        return false;
+    };
+    dst.resize(dst_len, 255);
+    let dst_row_bytes = width * 4;
+
+    match bits_per_pixel {
+        32 => {
+            let min_row = width * 4;
+            let stride = src_stride.max(min_row);
+            let Some(req) = height
+                .saturating_sub(1)
+                .checked_mul(stride)
+                .and_then(|o| o.checked_add(min_row))
+            else {
+                return false;
+            };
+            if src.len() < req {
+                return false;
+            }
+            let is_rgbx = red_mask == 0x0000_00FF && blue_mask == 0x00FF_0000;
+            for y in 0..height {
+                let s_row = &src[y * stride..y * stride + min_row];
+                let d_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+                if is_rgbx {
+                    for (s, d) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+                        d[0] = s[0];
+                        d[1] = s[1];
+                        d[2] = s[2];
+                        d[3] = 255;
+                    }
+                } else {
+                    super::bgra_to_rgba_u32(s_row, d_row);
+                }
+            }
+            true
+        }
+        24 => {
+            let min_row = width * 3;
+            let stride = src_stride.max(min_row);
+            let Some(req) = height
+                .saturating_sub(1)
+                .checked_mul(stride)
+                .and_then(|o| o.checked_add(min_row))
+            else {
+                return false;
+            };
+            if src.len() < req {
+                return false;
+            }
+            let is_rgb = red_mask == 0x0000_00FF;
+            for y in 0..height {
+                let s_row = &src[y * stride..y * stride + min_row];
+                let d_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+                for (s, d) in s_row.chunks_exact(3).zip(d_row.chunks_exact_mut(4)) {
+                    if is_rgb {
+                        d[0] = s[0];
+                        d[1] = s[1];
+                        d[2] = s[2];
+                    } else {
+                        d[0] = s[2];
+                        d[1] = s[1];
+                        d[2] = s[0];
+                    }
+                    d[3] = 255;
+                }
+            }
+            true
+        }
+        16 => {
+            let min_row = width * 2;
+            let stride = src_stride.max(min_row);
+            let Some(req) = height
+                .saturating_sub(1)
+                .checked_mul(stride)
+                .and_then(|o| o.checked_add(min_row))
+            else {
+                return false;
+            };
+            if src.len() < req {
+                return false;
+            }
+            for y in 0..height {
+                let s_row = &src[y * stride..y * stride + min_row];
+                let d_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+                for (s, d) in s_row.chunks_exact(2).zip(d_row.chunks_exact_mut(4)) {
+                    let px = u16::from_le_bytes([s[0], s[1]]);
+                    let r5 = ((px >> 11) & 0x1F) as u8;
+                    let g6 = ((px >> 5) & 0x3F) as u8;
+                    let b5 = (px & 0x1F) as u8;
+                    d[0] = (r5 << 3) | (r5 >> 2);
+                    d[1] = (g6 << 2) | (g6 >> 4);
+                    d[2] = (b5 << 3) | (b5 >> 2);
+                    d[3] = 255;
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Computes a 64-bit dirty-grid + full-scanline frame digest so unchanged static frames skip
+/// redundant downstream compression while even a 1-pixel terminal cursor blink is detected.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn hash_rgba_dirty_grid(rgba: &[u8], width: u32, height: u32) -> u64 {
+    let base = super::fast_hash_frame_u64(rgba);
+    base ^ ((u64::from(width) << 32) | u64::from(height))
+}
+
+/// Maps USB HID Usage Page `0x07` (`0x04..=0xE7`) to standard X11 `KeySym` (`<X11/keysymdef.h>`).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn hid_usage_to_x11_keysym(usage: u16) -> Option<u32> {
+    let ks = match usage {
+        0x04..=0x1D => 0x0061 + u32::from(usage - 0x04), // XK_a .. XK_z
+        0x1E..=0x26 => 0x0031 + u32::from(usage - 0x1E), // XK_1 .. XK_9
+        0x27 => 0x0030,                                  // XK_0
+        0x28 => 0xFF0D,                                  // XK_Return
+        0x29 => 0xFF1B,                                  // XK_Escape
+        0x2A => 0xFF08,                                  // XK_BackSpace
+        0x2B => 0xFF09,                                  // XK_Tab
+        0x2C => 0x0020,                                  // XK_space
+        0x2D => 0x002D,                                  // XK_minus
+        0x2E => 0x003D,                                  // XK_equal
+        0x2F => 0x005B,                                  // XK_bracketleft
+        0x30 => 0x005D,                                  // XK_bracketright
+        0x31 | 0x32 => 0x005C,                           // XK_backslash
+        0x33 => 0x003B,                                  // XK_semicolon
+        0x34 => 0x0027,                                  // XK_apostrophe
+        0x35 => 0x0060,                                  // XK_grave
+        0x36 => 0x002C,                                  // XK_comma
+        0x37 => 0x002E,                                  // XK_period
+        0x38 => 0x002F,                                  // XK_slash
+        0x39 => 0xFFE5,                                  // XK_Caps_Lock
+        0x3A..=0x45 => 0xFFBE + u32::from(usage - 0x3A), // XK_F1 .. XK_F12
+        0x46 => 0xFF61,                                  // XK_Print
+        0x47 => 0xFF14,                                  // XK_Scroll_Lock
+        0x48 => 0xFF13,                                  // XK_Pause
+        0x49 => 0xFF63,                                  // XK_Insert
+        0x4A => 0xFF50,                                  // XK_Home
+        0x4B => 0xFF55,                                  // XK_Page_Up
+        0x4C => 0xFFFF,                                  // XK_Delete
+        0x4D => 0xFF57,                                  // XK_End
+        0x4E => 0xFF56,                                  // XK_Page_Down
+        0x4F => 0xFF53,                                  // XK_Right
+        0x50 => 0xFF51,                                  // XK_Left
+        0x51 => 0xFF54,                                  // XK_Down
+        0x52 => 0xFF52,                                  // XK_Up
+        0x53 => 0xFF7F,                                  // XK_Num_Lock
+        0x54 => 0xFFAF,                                  // XK_KP_Divide
+        0x55 => 0xFFAA,                                  // XK_KP_Multiply
+        0x56 => 0xFFAD,                                  // XK_KP_Subtract
+        0x57 => 0xFFAB,                                  // XK_KP_Add
+        0x58 => 0xFF8D,                                  // XK_KP_Enter
+        0x59..=0x61 => 0xFFB1 + u32::from(usage - 0x59), // XK_KP_1 .. XK_KP_9
+        0x62 => 0xFFB0,                                  // XK_KP_0
+        0x63 => 0xFFAE,                                  // XK_KP_Decimal
+        0x64 => 0x003C,                                  // XK_less (ISO Non-US backslash)
+        0x65 => 0xFF67,                                  // XK_Menu
+        0x68..=0x73 => 0xFFCA + u32::from(usage - 0x68), // XK_F13 .. XK_F24
+        0x7F => 0x1008_FF12,                             // XF86XK_AudioMute
+        0x80 => 0x1008_FF13,                             // XF86XK_AudioRaiseVolume
+        0x81 => 0x1008_FF11,                             // XF86XK_AudioLowerVolume
+        0xE0 => 0xFFE3,                                  // XK_Control_L
+        0xE1 => 0xFFE1,                                  // XK_Shift_L
+        0xE2 => 0xFFE9,                                  // XK_Alt_L
+        0xE3 => 0xFFEB,                                  // XK_Super_L
+        0xE4 => 0xFFE4,                                  // XK_Control_R
+        0xE5 => 0xFFE2,                                  // XK_Shift_R
+        0xE6 => 0xFFEA,                                  // XK_Alt_R
+        0xE7 => 0xFFEC,                                  // XK_Super_R
+        _ => return None,
+    };
+    Some(ks)
+}
+
+/// Maps USB HID Usage Page `0x07` (`0x04..=0xE7`) to Linux `<linux/input-event-codes.h>` `KEY_*`
+/// codes for pure-Wayland `ydotool` fallback injection.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn hid_usage_to_linux_evdev_keycode(usage: u16) -> Option<u16> {
+    let ev = match usage {
+        0x04 => 30, // KEY_A
+        0x05 => 48, // KEY_B
+        0x06 => 46, // KEY_C
+        0x07 => 32, // KEY_D
+        0x08 => 18, // KEY_E
+        0x09 => 33, // KEY_F
+        0x0A => 34, // KEY_G
+        0x0B => 35, // KEY_H
+        0x0C => 23, // KEY_I
+        0x0D => 36, // KEY_J
+        0x0E => 37, // KEY_K
+        0x0F => 38, // KEY_L
+        0x10 => 50, // KEY_M
+        0x11 => 49, // KEY_N
+        0x12 => 24, // KEY_O
+        0x13 => 25, // KEY_P
+        0x14 => 16, // KEY_Q
+        0x15 => 19, // KEY_R
+        0x16 => 31, // KEY_S
+        0x17 => 20, // KEY_T
+        0x18 => 22, // KEY_U
+        0x19 => 47, // KEY_V
+        0x1A => 17, // KEY_W
+        0x1B => 45, // KEY_X
+        0x1C => 21, // KEY_Y
+        0x1D => 44, // KEY_Z
+        0x1E..=0x26 => 2 + (usage - 0x1E), // KEY_1 .. KEY_9
+        0x27 => 11, // KEY_0
+        0x28 => 28, // KEY_ENTER
+        0x29 => 1,  // KEY_ESC
+        0x2A => 14, // KEY_BACKSPACE
+        0x2B => 15, // KEY_TAB
+        0x2C => 57, // KEY_SPACE
+        0x2D => 12, // KEY_MINUS
+        0x2E => 13, // KEY_EQUAL
+        0x2F => 26, // KEY_LEFTBRACE
+        0x30 => 27, // KEY_RIGHTBRACE
+        0x31 | 0x32 => 43, // KEY_BACKSLASH
+        0x33 => 39, // KEY_SEMICOLON
+        0x34 => 40, // KEY_APOSTROPHE
+        0x35 => 41, // KEY_GRAVE
+        0x36 => 51, // KEY_COMMA
+        0x37 => 52, // KEY_DOT
+        0x38 => 53, // KEY_SLASH
+        0x39 => 58, // KEY_CAPSLOCK
+        0x3A..=0x43 => 59 + (usage - 0x3A), // KEY_F1 .. KEY_F10
+        0x44 => 87, // KEY_F11
+        0x45 => 88, // KEY_F12
+        0x46 => 99, // KEY_SYSRQ
+        0x47 => 70, // KEY_SCROLLLOCK
+        0x48 => 119, // KEY_PAUSE
+        0x49 => 110, // KEY_INSERT
+        0x4A => 102, // KEY_HOME
+        0x4B => 104, // KEY_PAGEUP
+        0x4C => 111, // KEY_DELETE
+        0x4D => 107, // KEY_END
+        0x4E => 109, // KEY_PAGEDOWN
+        0x4F => 106, // KEY_RIGHT
+        0x50 => 105, // KEY_LEFT
+        0x51 => 108, // KEY_DOWN
+        0x52 => 103, // KEY_UP
+        0x53 => 69, // KEY_NUMLOCK
+        0x54 => 98, // KEY_KPSLASH
+        0x55 => 55, // KEY_KPASTERISK
+        0x56 => 74, // KEY_KPMINUS
+        0x57 => 78, // KEY_KPPLUS
+        0x58 => 96, // KEY_KPENTER
+        0x59 => 79, // KEY_KP1
+        0x5A => 80, // KEY_KP2
+        0x5B => 81, // KEY_KP3
+        0x5C => 75, // KEY_KP4
+        0x5D => 76, // KEY_KP5
+        0x5E => 77, // KEY_KP6
+        0x5F => 71, // KEY_KP7
+        0x60 => 72, // KEY_KP8
+        0x61 => 73, // KEY_KP9
+        0x62 => 82, // KEY_KP0
+        0x63 => 83, // KEY_KPDOT
+        0x64 => 86, // KEY_102ND
+        0x65 => 127, // KEY_COMPOSE / MENU
+        0x68..=0x73 => 183 + (usage - 0x68), // KEY_F13 .. KEY_F24
+        0x7F => 113, // KEY_MUTE
+        0x80 => 115, // KEY_VOLUMEUP
+        0x81 => 114, // KEY_VOLUMEDOWN
+        0xE0 => 29,  // KEY_LEFTCTRL
+        0xE1 => 42,  // KEY_LEFTSHIFT
+        0xE2 => 56,  // KEY_LEFTALT
+        0xE3 => 125, // KEY_LEFTMETA
+        0xE4 => 97,  // KEY_RIGHTCTRL
+        0xE5 => 54,  // KEY_RIGHTSHIFT
+        0xE6 => 100, // KEY_RIGHTALT
+        0xE7 => 126, // KEY_RIGHTMETA
+        _ => return None,
+    };
+    Some(ev)
+}
+
+/// Maps printable ASCII characters & control chars to `(evdev_keycode, needs_shift)` so
+/// `TextCommit` can inject ASCII text directly through `/dev/uinput` without external tools.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn ascii_char_to_linux_evdev(ch: char) -> Option<(u16, bool)> {
+    let pair = match ch {
+        '\n' | '\r' => (28, false),       // KEY_ENTER
+        '\t' => (15, false),              // KEY_TAB
+        '\x08' | '\x7f' => (14, false),   // KEY_BACKSPACE
+        ' ' => (57, false),               // KEY_SPACE
+        'a'..='z' => (
+            hid_usage_to_linux_evdev_keycode(0x04 + u16::from(ch as u8 - b'a'))?,
+            false,
+        ),
+        'A'..='Z' => (
+            hid_usage_to_linux_evdev_keycode(0x04 + u16::from(ch.to_ascii_lowercase() as u8 - b'a'))?,
+            true,
+        ),
+        '1'..='9' => (2 + u16::from(ch as u8 - b'1'), false),
+        '0' => (11, false),
+        '!' => (2, true),
+        '@' => (3, true),
+        '#' => (4, true),
+        '$' => (5, true),
+        '%' => (6, true),
+        '^' => (7, true),
+        '&' => (8, true),
+        '*' => (9, true),
+        '(' => (10, true),
+        ')' => (11, true),
+        '-' => (12, false),
+        '_' => (12, true),
+        '=' => (13, false),
+        '+' => (13, true),
+        '[' => (26, false),
+        '{' => (26, true),
+        ']' => (27, false),
+        '}' => (27, true),
+        '\\' => (43, false),
+        '|' => (43, true),
+        ';' => (39, false),
+        ':' => (39, true),
+        '\'' => (40, false),
+        '"' => (40, true),
+        '`' => (41, false),
+        '~' => (41, true),
+        ',' => (51, false),
+        '<' => (51, true),
+        '.' => (52, false),
+        '>' => (52, true),
+        '/' => (53, false),
+        '?' => (53, true),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+/// Maps normalized `0..=65535` monitor-local coordinates onto the compositor's global `0..=65535`
+/// `EV_ABS` (`ABS_X`, `ABS_Y`) desktop bounding box across single- and multi-monitor layouts.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn map_monitor_point_to_uinput_abs(
+    monitor: &DesktopMonitorInfo,
+    all_monitors: &[DesktopMonitorInfo],
+    norm_x: i32,
+    norm_y: i32,
+) -> (i32, i32) {
+    if all_monitors.len() <= 1 {
+        return (norm_x.clamp(0, 65_535), norm_y.clamp(0, 65_535));
+    }
+    let (gx, gy) = super::map_pointer_to_monitor(monitor, norm_x, norm_y);
+    let mut min_x = i64::from(monitor.origin_x);
+    let mut min_y = i64::from(monitor.origin_y);
+    let mut max_r = min_x + i64::from(monitor.width.max(1));
+    let mut max_b = min_y + i64::from(monitor.height.max(1));
+    for m in all_monitors {
+        let mx = i64::from(m.origin_x);
+        let my = i64::from(m.origin_y);
+        min_x = min_x.min(mx);
+        min_y = min_y.min(my);
+        max_r = max_r.max(mx + i64::from(m.width.max(1)));
+        max_b = max_b.max(my + i64::from(m.height.max(1)));
+    }
+    let span_x = ((max_r - min_x - 1).max(1)) as f64;
+    let span_y = ((max_b - min_y - 1).max(1)) as f64;
+    let ux = (((gx - (min_x as f64)) / span_x) * 65_535.0)
+        .round()
+        .clamp(0.0, 65_535.0) as i32;
+    let uy = (((gy - (min_y as f64)) / span_y) * 65_535.0)
+        .round()
+        .clamp(0.0, 65_535.0) as i32;
+    (ux, uy)
+}
+
+/// Returns `true` when the desktop session is Wayland (`XDG_SESSION_TYPE == "wayland"` or pure
+/// `WAYLAND_DISPLAY` without `DISPLAY`), where `/dev/uinput` is Tier 1 ahead of X11 `libXtst`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn should_prefer_uinput_first(
+    xdg_session_type: Option<&str>,
+    has_wayland: bool,
+    has_x11: bool,
+) -> bool {
+    if let Some(st) = xdg_session_type
+        && st.trim().eq_ignore_ascii_case("wayland")
+    {
+        return true;
+    }
+    has_wayland && !has_x11
+}
+
+/// Builds a concise remediation hint when screen capture or GUI input injection is unavailable.
+/// Surfaces `sudo usermod -aG input $USER` ONLY when `!input_ok` (i.e. neither XTest, `/dev/uinput`,
+/// nor `ydotool`/`xdotool` is available).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn format_linux_permission_hint(
+    has_gui: bool,
+    is_wayland: bool,
+    has_x11: bool,
+    screen_ok: bool,
+    input_ok: bool,
+) -> Option<String> {
+    if screen_ok && input_ok {
+        return None;
+    }
+    if !has_gui {
+        return Some(
+            "Headless Linux environment detected (neither DISPLAY nor WAYLAND_DISPLAY is set); Remote Terminal and File Transfer remain active".into(),
+        );
+    }
+    if is_wayland {
+        let mut missing = Vec::new();
+        if !screen_ok {
+            if has_x11 {
+                missing.push("install libX11.so.6 or grim (screen capture)");
+            } else {
+                missing.push("install grim (Wayland screen capture)");
+            }
+        }
+        if !input_ok {
+            missing.push("grant /dev/uinput access via `sudo usermod -aG input $USER` (then re-login) or install ydotool");
+        }
+        return Some(format!(
+            "Wayland session missing permissions/tools: {}",
+            missing.join("; ")
+        ));
+    }
+    let mut missing = Vec::new();
+    if !screen_ok {
+        missing.push("install libX11.so.6 (libx11-6)");
+    }
+    if !input_ok {
+        missing.push(
+            "install libXtst.so.6 (libxtst6), grant /dev/uinput access (`sudo usermod -aG input $USER` and re-login), or install xdotool",
+        );
+    }
+    Some(format!(
+        "X11 session missing permissions/tools: {} (ensure XAUTHORITY / DISPLAY grants local X11 access)",
+        missing.join("; ")
+    ))
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod uinput_abi {
+    use super::c_long;
+
+    pub const UINPUT_MAX_NAME_SIZE: usize = 80;
+    pub const EV_SYN: u16 = 0x00;
+    pub const EV_KEY: u16 = 0x01;
+    pub const EV_REL: u16 = 0x02;
+    pub const EV_ABS: u16 = 0x03;
+
+    pub const SYN_REPORT: u16 = 0x00;
+
+    pub const REL_X: u16 = 0x00;
+    pub const REL_Y: u16 = 0x01;
+    pub const REL_HWHEEL: u16 = 0x06;
+    pub const REL_WHEEL: u16 = 0x08;
+
+    pub const ABS_X: u16 = 0x00;
+    pub const ABS_Y: u16 = 0x01;
+
+    pub const BTN_LEFT: u16 = 0x110;
+    pub const BTN_RIGHT: u16 = 0x111;
+    pub const BTN_MIDDLE: u16 = 0x112;
+    pub const BTN_SIDE: u16 = 0x113;
+    pub const BTN_EXTRA: u16 = 0x114;
+
+    pub const BUS_USB: u16 = 0x03;
+
+    pub const fn uinput_io(nr: u8) -> u64 {
+        (0x55u64 << 8) | (nr as u64)
+    }
+
+    pub const fn uinput_iow<T>(nr: u8) -> u64 {
+        (1u64 << 30)
+            | ((std::mem::size_of::<T>() as u64) << 16)
+            | (0x55u64 << 8)
+            | (nr as u64)
+    }
+
+    pub const UI_DEV_CREATE: u64 = uinput_io(1);
+    pub const UI_DEV_DESTROY: u64 = uinput_io(2);
+    pub const UI_DEV_SETUP: u64 = uinput_iow::<LinuxUinputSetup>(3);
+    pub const UI_ABS_SETUP: u64 = uinput_iow::<LinuxUinputAbsSetup>(4);
+    pub const UI_SET_EVBIT: u64 = uinput_iow::<i32>(100);
+    pub const UI_SET_KEYBIT: u64 = uinput_iow::<i32>(101);
+    pub const UI_SET_RELBIT: u64 = uinput_iow::<i32>(102);
+    pub const UI_SET_ABSBIT: u64 = uinput_iow::<i32>(103);
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LinuxInputId {
+        pub bustype: u16,
+        pub vendor: u16,
+        pub product: u16,
+        pub version: u16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LinuxUinputSetup {
+        pub id: LinuxInputId,
+        pub name: [u8; UINPUT_MAX_NAME_SIZE],
+        pub ff_effects_max: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LinuxInputAbsInfo {
+        pub value: i32,
+        pub minimum: i32,
+        pub maximum: i32,
+        pub fuzz: i32,
+        pub flat: i32,
+        pub resolution: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LinuxUinputAbsSetup {
+        pub code: u16,
+        pub absinfo: LinuxInputAbsInfo,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub struct LinuxInputEvent {
+        pub tv_sec: c_long,
+        pub tv_usec: c_long,
+        pub kind: u16,
+        pub code: u16,
+        pub value: i32,
+    }
+
+    impl LinuxInputEvent {
+        pub const fn new(kind: u16, code: u16, value: i32) -> Self {
+            Self {
+                tv_sec: 0,
+                tv_usec: 0,
+                kind,
+                code,
+                value,
+            }
+        }
+
+        pub const fn syn_report() -> Self {
+            Self::new(EV_SYN, SYN_REPORT, 0)
+        }
+    }
+}
+
+/// Maps printable ASCII characters & control chars to `(base_x11_keysym, needs_shift)` so
+/// `TextCommit` can inject ASCII text directly through `XTest` even without `xdotool`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn ascii_char_to_x11_keysym(ch: char) -> Option<(u32, bool)> {
+    let pair = match ch {
+        '\n' | '\r' => (0xFF0D, false),
+        '\t' => (0xFF09, false),
+        '\x08' | '\x7f' => (0xFF08, false),
+        ' ' => (0x0020, false),
+        'a'..='z' => (ch as u32, false),
+        'A'..='Z' => ((ch.to_ascii_lowercase()) as u32, true),
+        '0'..='9' => (ch as u32, false),
+        '!' => (b'1' as u32, true),
+        '@' => (b'2' as u32, true),
+        '#' => (b'3' as u32, true),
+        '$' => (b'4' as u32, true),
+        '%' => (b'5' as u32, true),
+        '^' => (b'6' as u32, true),
+        '&' => (b'7' as u32, true),
+        '*' => (b'8' as u32, true),
+        '(' => (b'9' as u32, true),
+        ')' => (b'0' as u32, true),
+        '-' => (0x002D, false),
+        '_' => (0x002D, true),
+        '=' => (0x003D, false),
+        '+' => (0x003D, true),
+        '[' => (0x005B, false),
+        '{' => (0x005B, true),
+        ']' => (0x005D, false),
+        '}' => (0x005D, true),
+        '\\' => (0x005C, false),
+        '|' => (0x005C, true),
+        ';' => (0x003B, false),
+        ':' => (0x003B, true),
+        '\'' => (0x0027, false),
+        '"' => (0x0027, true),
+        '`' => (0x0060, false),
+        '~' => (0x0060, true),
+        ',' => (0x002C, false),
+        '<' => (0x002C, true),
+        '.' => (0x002E, false),
+        '>' => (0x002E, true),
+        '/' => (0x002F, false),
+        '?' => (0x002F, true),
+        _ => return None,
+    };
+    Some(pair)
+}
+
+/// Maps Xcursor / XFixes cursor names (`xterm`, `hand2`, `sb_h_double_arrow`, `watch`, etc.)
+/// to `CursorShapeKind`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn classify_xfixes_cursor_name(raw_name: &str) -> Option<CursorShapeKind> {
+    let n = raw_name.trim().to_ascii_lowercase();
+    if n.is_empty() {
+        return None;
+    }
+    let kind = match n.as_str() {
+        "default" | "arrow" | "left_ptr" | "top_left_arrow" => CursorShapeKind::Default,
+        "hand" | "hand1" | "hand2" | "pointer" | "pointing_hand" | "e29285e634086352946a0e7090d73106" => {
+            CursorShapeKind::Pointer
+        }
+        "xterm" | "ibeam" | "text" | "vertical-text" => CursorShapeKind::Text,
+        "crosshair" | "cross" | "tcross" | "cross_reverse" | "diamond_cross" => {
+            CursorShapeKind::Crosshair
+        }
+        "openhand" | "grab" | "fleur" | "all-scroll" | "size_all" | "move" => CursorShapeKind::Grab,
+        "closedhand" | "grabbing" | "dnd-move" | "dnd-none" | "dnd-copy" | "dnd-link" => {
+            CursorShapeKind::Grabbing
+        }
+        "sb_h_double_arrow" | "ew-resize" | "e-resize" | "w-resize" | "col-resize"
+        | "size_hor" | "h_double_arrow" | "split_h" | "left_side" | "right_side" => {
+            CursorShapeKind::EwResize
+        }
+        "sb_v_double_arrow" | "ns-resize" | "n-resize" | "s-resize" | "row-resize"
+        | "size_ver" | "v_double_arrow" | "split_v" | "top_side" | "bottom_side" => {
+            CursorShapeKind::NsResize
+        }
+        "bd_double_arrow" | "nwse-resize" | "nw-resize" | "se-resize" | "size_fdiag"
+        | "top_left_corner" | "bottom_right_corner" => CursorShapeKind::NwseResize,
+        "fd_double_arrow" | "nesw-resize" | "ne-resize" | "sw-resize" | "size_bdiag"
+        | "top_right_corner" | "bottom_left_corner" => CursorShapeKind::NeswResize,
+        "not-allowed" | "crossed_circle" | "forbidden" | "pirate" | "no-drop" | "circle" => {
+            CursorShapeKind::NotAllowed
+        }
+        "watch" | "wait" | "left_ptr_watch" | "progress" | "half-busy" => CursorShapeKind::Wait,
+        "blank" | "none" => CursorShapeKind::Hidden,
+        _ => return None,
+    };
+    Some(kind)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_loginctl_locked_hint(raw: &str) -> Option<bool> {
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let val = t
+            .strip_prefix("LockedHint=")
+            .unwrap_or(t)
+            .trim();
+        if val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("true") {
+            return Some(true);
+        }
+        if val.eq_ignore_ascii_case("no") || val.eq_ignore_ascii_case("false") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Runtime Dynamic Library Bindings (`dlopen` / `dlsym` — Linux Only)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+mod sys_dl {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+
+    pub const RTLD_LAZY: c_int = 0x00001;
+    pub const RTLD_NOW: c_int = 0x00002;
+
+    #[link(name = "dl")]
+    unsafe extern "C" {
+        pub fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        pub fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    unsafe extern "C" {
+        pub fn geteuid() -> u32;
+    }
+
+    pub unsafe fn open_any(candidates: &[&CStr]) -> *mut c_void {
+        for &cand in candidates {
+            let h = unsafe { dlopen(cand.as_ptr(), RTLD_NOW) };
+            if !h.is_null() {
+                return h;
+            }
+            let h_lazy = unsafe { dlopen(cand.as_ptr(), RTLD_LAZY) };
+            if !h_lazy.is_null() {
+                return h_lazy;
+            }
+        }
+        std::ptr::null_mut()
+    }
+
+    pub unsafe fn load_sym<T: Copy>(handle: *mut c_void, sym: &CStr) -> Option<T> {
+        if handle.is_null() {
+            return None;
+        }
+        let raw = unsafe { dlsym(handle, sym.as_ptr()) };
+        if raw.is_null() {
+            None
+        } else {
+            Some(unsafe { std::mem::transmute_copy::<*mut c_void, T>(&raw) })
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct XImageFuncs {
+    create_image: *const c_void,
+    destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> c_int>,
+    get_pixel: *const c_void,
+    put_pixel: *const c_void,
+    sub_image: *const c_void,
+    add_pixel: *const c_void,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct XImage {
+    width: c_int,
+    height: c_int,
+    xoffset: c_int,
+    format: c_int,
+    data: *mut c_char,
+    byte_order: c_int,
+    bitmap_unit: c_int,
+    bitmap_bit_order: c_int,
+    bitmap_pad: c_int,
+    depth: c_int,
+    bytes_per_line: c_int,
+    bits_per_pixel: c_int,
+    red_mask: c_ulong,
+    green_mask: c_ulong,
+    blue_mask: c_ulong,
+    obdata: *mut c_char,
+    f: XImageFuncs,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct XShmSegmentInfo {
+    shmseg: c_ulong,
+    shmid: c_int,
+    shmaddr: *mut c_char,
+    read_only: c_int,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct XFixesCursorImage {
+    x: c_short,
+    y: c_short,
+    width: c_ushort,
+    height: c_ushort,
+    xhot: c_ushort,
+    yhot: c_ushort,
+    cursor_serial: c_ulong,
+    pixels: *mut c_ulong,
+    atom: c_ulong,
+    name: *const c_char,
+}
+
+#[cfg(target_os = "linux")]
+type XErrorHandlerFn = Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>;
+
+#[cfg(target_os = "linux")]
+static X11_TRAP_TRIGGERED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_os = "linux")]
+static X11_TRAP_MUTEX: Mutex<()> = Mutex::new(());
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn x11_nonfatal_error_handler(_dpy: *mut c_void, _err: *mut c_void) -> c_int {
+    X11_TRAP_TRIGGERED.store(true, Ordering::Release);
+    0
+}
+
+#[cfg(target_os = "linux")]
+struct X11Lib {
+    open_display: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    close_display: unsafe extern "C" fn(*mut c_void) -> c_int,
+    default_screen: unsafe extern "C" fn(*mut c_void) -> c_int,
+    root_window: unsafe extern "C" fn(*mut c_void, c_int) -> c_ulong,
+    display_width: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    display_height: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    default_visual: unsafe extern "C" fn(*mut c_void, c_int) -> *mut c_void,
+    default_depth: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    get_geometry: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_int,
+        *mut c_int,
+        *mut c_uint,
+        *mut c_uint,
+        *mut c_uint,
+        *mut c_uint,
+    ) -> c_int,
+    get_image: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        c_int,
+        c_int,
+        c_uint,
+        c_uint,
+        c_ulong,
+        c_int,
+    ) -> *mut XImage,
+    destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> c_int>,
+    flush: unsafe extern "C" fn(*mut c_void) -> c_int,
+    sync: unsafe extern "C" fn(*mut c_void, c_int) -> c_int,
+    free: unsafe extern "C" fn(*mut c_void) -> c_int,
+    set_error_handler: unsafe extern "C" fn(XErrorHandlerFn) -> XErrorHandlerFn,
+    keysym_to_keycode: unsafe extern "C" fn(*mut c_void, c_ulong) -> c_uchar,
+    query_pointer: unsafe extern "C" fn(
+        *mut c_void,
+        c_ulong,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_uint,
+    ) -> c_int,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for X11Lib {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for X11Lib {}
+
+#[cfg(target_os = "linux")]
+impl X11Lib {
+    fn get() -> Option<&'static Self> {
+        static LIB: OnceLock<Option<X11Lib>> = OnceLock::new();
+        LIB.get_or_init(|| unsafe {
+            let h = sys_dl::open_any(&[c"libX11.so.6", c"libX11.so"]);
+            if h.is_null() {
+                return None;
+            }
+            if let Some(init_threads) =
+                sys_dl::load_sym::<unsafe extern "C" fn() -> c_int>(h, c"XInitThreads")
+            {
+                let _ = init_threads();
+            }
+            Some(X11Lib {
+                open_display: sys_dl::load_sym(h, c"XOpenDisplay")?,
+                close_display: sys_dl::load_sym(h, c"XCloseDisplay")?,
+                default_screen: sys_dl::load_sym(h, c"XDefaultScreen")?,
+                root_window: sys_dl::load_sym(h, c"XRootWindow")?,
+                display_width: sys_dl::load_sym(h, c"XDisplayWidth")?,
+                display_height: sys_dl::load_sym(h, c"XDisplayHeight")?,
+                default_visual: sys_dl::load_sym(h, c"XDefaultVisual")?,
+                default_depth: sys_dl::load_sym(h, c"XDefaultDepth")?,
+                get_geometry: sys_dl::load_sym(h, c"XGetGeometry")?,
+                get_image: sys_dl::load_sym(h, c"XGetImage")?,
+                destroy_image: sys_dl::load_sym(h, c"XDestroyImage"),
+                flush: sys_dl::load_sym(h, c"XFlush")?,
+                sync: sys_dl::load_sym(h, c"XSync")?,
+                free: sys_dl::load_sym(h, c"XFree")?,
+                set_error_handler: sys_dl::load_sym(h, c"XSetErrorHandler")?,
+                keysym_to_keycode: sys_dl::load_sym(h, c"XKeysymToKeycode")?,
+                query_pointer: sys_dl::load_sym(h, c"XQueryPointer")?,
+            })
+        })
+        .as_ref()
+    }
+
+    unsafe fn destroy_ximage(&self, img: *mut XImage) {
+        if img.is_null() {
+            return;
+        }
+        if let Some(destroy_fn) = self.destroy_image {
+            unsafe {
+                let _ = destroy_fn(img);
+            }
+        } else if let Some(f_destroy) = unsafe { (*img).f.destroy_image } {
+            unsafe {
+                let _ = f_destroy(img);
+            }
+        }
+    }
+
+    fn with_error_trap<F, R>(&self, f: F) -> (R, bool)
+    where
+        F: FnOnce() -> R,
+    {
+        let _guard = X11_TRAP_MUTEX
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        X11_TRAP_TRIGGERED.store(false, Ordering::Release);
+        let prev = unsafe { (self.set_error_handler)(Some(x11_nonfatal_error_handler)) };
+        let out = f();
+        unsafe {
+            let _ = (self.set_error_handler)(prev);
+        }
+        let had_err = X11_TRAP_TRIGGERED.swap(false, Ordering::AcqRel);
+        (out, had_err)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct XShmLib {
+    query_extension: unsafe extern "C" fn(*mut c_void) -> c_int,
+    create_image: unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        c_uint,
+        c_int,
+        *mut c_char,
+        *mut XShmSegmentInfo,
+        c_uint,
+        c_uint,
+    ) -> *mut XImage,
+    attach: unsafe extern "C" fn(*mut c_void, *mut XShmSegmentInfo) -> c_int,
+    detach: unsafe extern "C" fn(*mut c_void, *mut XShmSegmentInfo) -> c_int,
+    get_image: unsafe extern "C" fn(*mut c_void, c_ulong, *mut XImage, c_int, c_int, c_ulong) -> c_int,
+    shmget: unsafe extern "C" fn(c_int, usize, c_int) -> c_int,
+    shmat: unsafe extern "C" fn(c_int, *const c_void, c_int) -> *mut c_void,
+    shmdt: unsafe extern "C" fn(*const c_void) -> c_int,
+    shmctl: unsafe extern "C" fn(c_int, c_int, *mut c_void) -> c_int,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for XShmLib {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for XShmLib {}
+
+#[cfg(target_os = "linux")]
+impl XShmLib {
+    fn get() -> Option<&'static Self> {
+        static LIB: OnceLock<Option<XShmLib>> = OnceLock::new();
+        LIB.get_or_init(|| unsafe {
+            let h_ext = sys_dl::open_any(&[c"libXext.so.6", c"libXext.so"]);
+            if h_ext.is_null() {
+                return None;
+            }
+            let h_libc = {
+                let main_prog = sys_dl::dlopen(ptr::null(), sys_dl::RTLD_LAZY);
+                if !main_prog.is_null() {
+                    main_prog
+                } else {
+                    sys_dl::open_any(&[c"libc.so.6", c"libc.so"])
+                }
+            };
+            if h_libc.is_null() {
+                return None;
+            }
+            Some(XShmLib {
+                query_extension: sys_dl::load_sym(h_ext, c"XShmQueryExtension")?,
+                create_image: sys_dl::load_sym(h_ext, c"XShmCreateImage")?,
+                attach: sys_dl::load_sym(h_ext, c"XShmAttach")?,
+                detach: sys_dl::load_sym(h_ext, c"XShmDetach")?,
+                get_image: sys_dl::load_sym(h_ext, c"XShmGetImage")?,
+                shmget: sys_dl::load_sym(h_libc, c"shmget")?,
+                shmat: sys_dl::load_sym(h_libc, c"shmat")?,
+                shmdt: sys_dl::load_sym(h_libc, c"shmdt")?,
+                shmctl: sys_dl::load_sym(h_libc, c"shmctl")?,
+            })
+        })
+        .as_ref()
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct XTestLib {
+    query_extension: unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int, *mut c_int, *mut c_int) -> c_int,
+    fake_motion: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_ulong) -> c_int,
+    fake_rel_motion: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_ulong) -> c_int,
+    fake_button: unsafe extern "C" fn(*mut c_void, c_uint, c_int, c_ulong) -> c_int,
+    fake_key: unsafe extern "C" fn(*mut c_void, c_uint, c_int, c_ulong) -> c_int,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for XTestLib {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for XTestLib {}
+
+#[cfg(target_os = "linux")]
+impl XTestLib {
+    fn get() -> Option<&'static Self> {
+        static LIB: OnceLock<Option<XTestLib>> = OnceLock::new();
+        LIB.get_or_init(|| unsafe {
+            let h = sys_dl::open_any(&[c"libXtst.so.6", c"libXtst.so"]);
+            if h.is_null() {
+                return None;
+            }
+            Some(XTestLib {
+                query_extension: sys_dl::load_sym(h, c"XTestQueryExtension")?,
+                fake_motion: sys_dl::load_sym(h, c"XTestFakeMotionEvent")?,
+                fake_rel_motion: sys_dl::load_sym(h, c"XTestFakeRelativeMotionEvent")?,
+                fake_button: sys_dl::load_sym(h, c"XTestFakeButtonEvent")?,
+                fake_key: sys_dl::load_sym(h, c"XTestFakeKeyEvent")?,
+            })
+        })
+        .as_ref()
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct XFixesLib {
+    query_extension: unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int,
+    query_version: unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int,
+    get_cursor_image: unsafe extern "C" fn(*mut c_void) -> *mut XFixesCursorImage,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for XFixesLib {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for XFixesLib {}
+
+#[cfg(target_os = "linux")]
+impl XFixesLib {
+    fn get() -> Option<&'static Self> {
+        static LIB: OnceLock<Option<XFixesLib>> = OnceLock::new();
+        LIB.get_or_init(|| unsafe {
+            let h = sys_dl::open_any(&[c"libXfixes.so.3", c"libXfixes.so"]);
+            if h.is_null() {
+                return None;
+            }
+            Some(XFixesLib {
+                query_extension: sys_dl::load_sym(h, c"XFixesQueryExtension")?,
+                query_version: sys_dl::load_sym(h, c"XFixesQueryVersion")?,
+                get_cursor_image: sys_dl::load_sym(h, c"XFixesGetCursorImage")?,
+            })
+        })
+        .as_ref()
+    }
+}
+
+// ============================================================================
+// Environment &Bounded Subprocess Helpers (`linux`)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+#[cfg(target_os = "linux")]
+fn has_x11_env() -> bool {
+    non_empty_env("DISPLAY").is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn has_wayland_env() -> bool {
+    non_empty_env("WAYLAND_DISPLAY").is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn is_wayland_session() -> bool {
+    let xdg = non_empty_env("XDG_SESSION_TYPE");
+    should_prefer_uinput_first(xdg.as_deref(), has_wayland_env(), has_x11_env())
+}
+
+#[cfg(target_os = "linux")]
+fn has_gui_session() -> bool {
+    has_x11_env() || has_wayland_env()
+}
+
+#[cfg(target_os = "linux")]
+fn command_exists(bin: &str) -> bool {
+    if bin.contains('/') {
+        return std::path::Path::new(bin).is_file();
+    }
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return false;
+    };
+    for dir in std::env::split_paths(&path_os) {
+        let candidate = dir.join(bin);
+        if candidate.is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let start = EPOCH.get_or_init(Instant::now);
+    start.elapsed().as_millis() as u64
+}
+
+/// Runs a subprocess capturing `stdout` (up to `max_bytes`) with a strict wall-clock `timeout`,
+/// killing the child if it hangs so frozen X11/Wayland utilities never stall host worker threads.
+#[cfg(target_os = "linux")]
+fn run_command_stdout_bounded(
+    bin: &str,
+    args: &[&str],
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut child = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+    let _ = std::thread::Builder::new()
+        .name("kuku-cmd-out".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(max_bytes as u64).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                return rx.recv_timeout(Duration::from_millis(200)).ok();
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Writes `stdin_bytes` to a subprocess with `stdout`/`stderr` redirected to `/dev/null` so
+/// clipboard tools (`xclip` / `wl-copy`) that fork background selection-owner daemons never keep
+/// pipes open or block `wait_with_output`.
+#[cfg(target_os = "linux")]
+fn run_command_stdin_detached_safe(bin: &str, args: &[&str], stdin_bytes: &[u8], timeout: Duration) -> bool {
+    let Ok(mut child) = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let payload = stdin_bytes.to_vec();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let _ = std::thread::Builder::new()
+            .name("kuku-cmd-in".into())
+            .spawn(move || {
+                let ok = stdin.write_all(&payload).is_ok() && stdin.flush().is_ok();
+                drop(stdin);
+                let _ = tx.send(ok);
+            });
+        if !rx.recv_timeout(timeout).unwrap_or(false) {
+            let _ = child.kill();
+            let _ = std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return false;
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    // Selection owner stayed resident in foreground after consuming EOF on stdin:
+                    // reap asynchronously without killing so clipboard ownership remains intact.
+                    let _ = std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_x11_display(x11: &X11Lib) -> Option<*mut c_void> {
+    let disp_env = non_empty_env("DISPLAY")?;
+    let c_disp = CString::new(disp_env).ok()?;
+    let (dpy, had_err) = x11.with_error_trap(|| unsafe { (x11.open_display)(c_disp.as_ptr()) });
+    if dpy.is_null() || had_err {
+        if !dpy.is_null() {
+            unsafe {
+                let _ = (x11.close_display)(dpy);
+            }
+        }
+        None
+    } else {
+        Some(dpy)
+    }
+}
+
+// ============================================================================
+// 1. Multi-Monitor Enumeration & Topology Epoch (`list_monitors`)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+static LINUX_TOPOLOGY_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "linux")]
+struct MonitorCacheState {
+    fetched_at: Option<Instant>,
+    topology_sig: u64,
+    monitors: Vec<DesktopMonitorInfo>,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_MONITOR_CACHE: OnceLock<Mutex<MonitorCacheState>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn invalidate_monitor_cache() {
+    if let Some(lk) = LINUX_MONITOR_CACHE.get()
+        && let Ok(mut g) = lk.lock()
+    {
+        g.fetched_at = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_x11_root_monitor() -> Vec<DesktopMonitorInfo> {
+    let Some(x11) = X11Lib::get() else {
+        return Vec::new();
+    };
+    let Some(dpy) = open_x11_display(x11) else {
+        return Vec::new();
+    };
+    let (dims, _) = x11.with_error_trap(|| unsafe {
+        let scr = (x11.default_screen)(dpy);
+        let w = (x11.display_width)(dpy, scr);
+        let h = (x11.display_height)(dpy, scr);
+        let _ = (x11.close_display)(dpy);
+        (w, h)
+    });
+    if dims.0 >= 160 && dims.1 >= 120 {
+        vec![DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "Display 1 · X11 (Primary)".into(),
+            width: dims.0 as u32,
+            height: dims.1 as u32,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            native_id: fnv1a_str_id("X11-Root-0"),
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn probe_drm_sysfs_monitors_live() -> Vec<DesktopMonitorInfo> {
+    let Ok(rd) = std::fs::read_dir("/sys/class/drm") else {
+        return Vec::new();
+    };
+    let mut raw_entries: Vec<(String, String, String)> = Vec::new();
+    for item in rd.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("card") || !name.contains('-') {
+            continue;
+        }
+        let dir = item.path();
+        let Ok(status) = std::fs::read_to_string(dir.join("status")) else {
+            continue;
+        };
+        if let Ok(enabled) = std::fs::read_to_string(dir.join("enabled"))
+            && enabled.trim().eq_ignore_ascii_case("disabled")
+        {
+            continue;
+        }
+        let Ok(modes) = std::fs::read_to_string(dir.join("modes")) else {
+            continue;
+        };
+        raw_entries.push((name, status, modes));
+    }
+    parse_drm_sysfs_monitors(&raw_entries)
+}
+
+#[cfg(target_os = "linux")]
+fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
+    if !has_gui_session() {
+        return Vec::new();
+    }
+    if has_x11_env()
+        && let Some(stdout) =
+            run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)
+    {
+        let txt = String::from_utf8_lossy(&stdout);
+        let parsed = parse_xrandr_monitors(&txt);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    if has_x11_env() {
+        let root_mons = probe_x11_root_monitor();
+        if !root_mons.is_empty() {
+            return root_mons;
+        }
+    }
+    let drm_mons = probe_drm_sysfs_monitors_live();
+    if !drm_mons.is_empty() {
+        return drm_mons;
+    }
+    if has_wayland_env() && command_exists("grim") {
+        // Nested/headless Wayland compositor without DRM sysfs entries: probe geometry via grim PPM header.
+        if let Some(ppm) =
+            run_command_stdout_bounded("grim", &["-t", "ppm", "-"], Duration::from_millis(900), 64 * 1024 * 1024)
+            && let Ok((w, h, _)) = parse_ppm_p6_to_rgba(&ppm)
+        {
+            return vec![DesktopMonitorInfo {
+                id: "display-0".into(),
+                name: "Display 1 · Wayland (Primary)".into(),
+                width: w,
+                height: h,
+                origin_x: 0,
+                origin_y: 0,
+                refresh_rate: 60,
+                is_primary: true,
+                is_virtual: false,
+                native_id: fnv1a_str_id("Wayland-0"),
+            }];
+        }
+    }
+    Vec::new()
+}
+
+pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        if !has_gui_session() {
+            let lk = LINUX_MONITOR_CACHE.get_or_init(|| {
+                Mutex::new(MonitorCacheState {
+                    fetched_at: None,
+                    topology_sig: 0,
+                    monitors: Vec::new(),
+                })
+            });
+            if let Ok(mut g) = lk.lock() {
+                if !g.monitors.is_empty() {
+                    g.monitors.clear();
+                    g.topology_sig = 0;
+                    LINUX_TOPOLOGY_EPOCH.fetch_add(1, Ordering::AcqRel);
+                }
+                g.fetched_at = Some(Instant::now());
+            }
+            return Vec::new();
+        }
+
+        let lk = LINUX_MONITOR_CACHE.get_or_init(|| {
+            Mutex::new(MonitorCacheState {
+                fetched_at: None,
+                topology_sig: 0,
+                monitors: Vec::new(),
+            })
+        });
+        if let Ok(g) = lk.lock()
+            && let Some(ts) = g.fetched_at
+            && ts.elapsed() < Duration::from_millis(1500)
+        {
+            return g.monitors.clone();
+        }
+
+        let fresh = query_monitors_uncached();
+        let sig = super::hash_monitor_topology(&fresh);
+        if let Ok(mut g) = lk.lock() {
+            if g.fetched_at.is_some() && g.topology_sig != sig {
+                LINUX_TOPOLOGY_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
+            g.topology_sig = sig;
+            g.fetched_at = Some(Instant::now());
+            g.monitors = fresh.clone();
+        }
+        fresh
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+pub fn init_process_dpi_awareness() {}
+pub fn sync_host_power_keepawake(_listening: bool, _active_controllers: usize) {}
+
+pub fn monitor_topology_epoch() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = list_monitors();
+        LINUX_TOPOLOGY_EPOCH.load(Ordering::Acquire)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        1
+    }
+}
+
+// ============================================================================
+// Single-Instance File Lock (`flock`)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+static LINUX_SINGLE_INSTANCE_LOCK: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub fn try_acquire_single_instance_or_signal_existing(
+    data_dir: &std::path::Path,
+    allow_multi: bool,
+) -> bool {
+    if allow_multi {
+        return true;
+    }
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+
+    let _ = std::fs::create_dir_all(data_dir);
+    let is_autostart = std::env::args().any(|a| a == "--autostart");
+    let lock_path = data_dir.join("kuku-remote-instance.lock");
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    else {
+        return true;
+    };
+    let locked = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 };
+    if !locked {
+        if !is_autostart {
+            let _ = std::fs::write(data_dir.join("wake.signal"), b"wake");
+        }
+        return false;
+    }
+    let store = LINUX_SINGLE_INSTANCE_LOCK.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = store.lock() {
+        *g = Some(file);
+    }
+    true
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn try_acquire_single_instance_or_signal_existing(
+    _data_dir: &std::path::Path,
+    _allow_multi: bool,
+) -> bool {
+    true
+}
+
+#[cfg(target_os = "linux")]
+pub fn release_single_instance_mutex() {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_UN: i32 = 8;
+    if let Some(store) = LINUX_SINGLE_INSTANCE_LOCK.get()
+        && let Ok(mut g) = store.lock()
+        && let Some(file) = g.take()
+    {
+        unsafe {
+            let _ = flock(file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn release_single_instance_mutex() {}
+
+// ============================================================================
+// 2. Permissions & Diagnostics (`permission_status`)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+fn probe_x11_and_xtest_capabilities() -> (bool, bool) {
+    if !has_x11_env() {
+        return (false, false);
+    }
+    let Some(x11) = X11Lib::get() else {
+        return (false, false);
+    };
+    let Some(dpy) = open_x11_display(x11) else {
+        return (false, false);
+    };
+    let xtest_ok = if let Some(xtst) = XTestLib::get() {
+        let mut ev_b: c_int = 0;
+        let mut err_b: c_int = 0;
+        let mut maj: c_int = 0;
+        let mut min: c_int = 0;
+        let (rc, had_err) = x11.with_error_trap(|| unsafe {
+            (xtst.query_extension)(dpy, &mut ev_b, &mut err_b, &mut maj, &mut min)
+        });
+        rc != 0 && !had_err
+    } else {
+        false
+    };
+    unsafe {
+        let _ = (x11.close_display)(dpy);
+    }
+    (true, xtest_ok)
+}
+
+#[cfg(target_os = "linux")]
+fn build_linux_permission_hint(screen_ok: bool, input_ok: bool) -> Option<String> {
+    format_linux_permission_hint(
+        has_gui_session(),
+        is_wayland_session(),
+        has_x11_env(),
+        screen_ok,
+        input_ok,
+    )
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_INPUT_HINT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+pub fn permission_status() -> DesktopPermissionStatus {
+    #[cfg(target_os = "linux")]
+    {
+        let gui = has_gui_session();
+        let (x11_ok, xtest_ok) = probe_x11_and_xtest_capabilities();
+        let uinput_ok = probe_uinput_writable();
+        let wayland_capture_ok = has_wayland_env() && command_exists("grim");
+        let cli_input_ok =
+            (has_x11_env() && command_exists("xdotool")) || command_exists("ydotool");
+        let screen_ok = gui && (x11_ok || wayland_capture_ok);
+        let input_ok = gui && (xtest_ok || uinput_ok || cli_input_ok);
+        if gui && !input_ok {
+            if !LINUX_INPUT_HINT_LOGGED.swap(true, Ordering::Relaxed)
+                && let Some(hint) = build_linux_permission_hint(screen_ok, false)
+            {
+                tracing::warn!(%hint, "Linux desktop GUI input control unavailable");
+            }
+        } else {
+            LINUX_INPUT_HINT_LOGGED.store(false, Ordering::Relaxed);
+        }
+        let elevated = unsafe { sys_dl::geteuid() == 0 };
+        DesktopPermissionStatus {
+            supported: gui,
+            platform: "linux".to_owned(),
+            screen_capture_granted: screen_ok,
+            input_control_granted: input_ok,
+            is_elevated: elevated,
+            firewall_ready: true,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        DesktopPermissionStatus {
+            supported: false,
+            platform: std::env::consts::OS.to_owned(),
+            screen_capture_granted: false,
+            input_control_granted: false,
+            is_elevated: false,
+            firewall_ready: false,
+        }
+    }
+}
+
+pub fn request_permission(kind: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let st = permission_status();
+        match kind {
+            "screen" | "capture" => st.screen_capture_granted,
+            "accessibility" | "input" => st.input_control_granted,
+            _ => st.screen_capture_granted && st.input_control_granted,
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = kind;
+        false
+    }
+}
+
+// ============================================================================
+// 3. Background Capture Engine (`kuku-linux-cap`: XShmGetImage -> XGetImage -> grim PPM)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+const ZPIXMAP: c_int = 2;
+#[cfg(target_os = "linux")]
+const ALL_PLANES: c_ulong = !0;
+#[cfg(target_os = "linux")]
+const IPC_PRIVATE: c_int = 0;
+#[cfg(target_os = "linux")]
+const IPC_CREAT: c_int = 0o1000;
+#[cfg(target_os = "linux")]
+const IPC_RMID: c_int = 0;
+#[cfg(target_os = "linux")]
+const CAPTURE_IDLE_TIMEOUT_MS: u64 = 3_000;
+
+#[cfg(target_os = "linux")]
+static LINUX_CAPTURE_SEQ: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "linux")]
+static LINUX_TARGET_FPS: AtomicU32 = AtomicU32::new(60);
+#[cfg(target_os = "linux")]
+static LINUX_MAX_HEIGHT: AtomicU32 = AtomicU32::new(0);
+#[cfg(target_os = "linux")]
+static LINUX_LAST_POLL_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(target_os = "linux")]
+struct CapturedRgbaSlot {
+    width: u32,
+    height: u32,
+    seq: u32,
+    rgba: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+struct CaptureControlState {
+    active: bool,
+    force_seed_frame: bool,
+    monitor: Option<DesktopMonitorInfo>,
+    latest_slot: Option<CapturedRgbaSlot>,
+    worker_started: bool,
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_CAPTURE_CTRL: OnceLock<(Mutex<CaptureControlState>, Condvar)> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn capture_ctrl() -> &'static (Mutex<CaptureControlState>, Condvar) {
+    LINUX_CAPTURE_CTRL.get_or_init(|| {
+        (
+            Mutex::new(CaptureControlState {
+                active: false,
+                force_seed_frame: true,
+                monitor: None,
+                latest_slot: None,
+                worker_started: false,
+            }),
+            Condvar::new(),
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+struct ShmSegmentGuard {
+    x11: &'static X11Lib,
+    xshm: &'static XShmLib,
+    dpy: *mut c_void,
+    ximage: *mut XImage,
+    shminfo: Box<XShmSegmentInfo>,
+    width: u32,
+    height: u32,
+    attached: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl ShmSegmentGuard {
+    fn create(
+        x11: &'static X11Lib,
+        xshm: &'static XShmLib,
+        dpy: *mut c_void,
+        visual: *mut c_void,
+        depth: u32,
+        width: u32,
+        height: u32,
+    ) -> Option<Self> {
+        let mut shminfo = Box::new(XShmSegmentInfo {
+            shmseg: 0,
+            shmid: -1,
+            shmaddr: ptr::null_mut(),
+            read_only: 0,
+        });
+        let (ximage, create_err) = x11.with_error_trap(|| unsafe {
+            (xshm.create_image)(
+                dpy,
+                visual,
+                depth,
+                ZPIXMAP,
+                ptr::null_mut(),
+                &mut *shminfo,
+                width,
+                height,
+            )
+        });
+        if ximage.is_null() || create_err {
+            if !ximage.is_null() {
+                unsafe {
+                    (*ximage).data = ptr::null_mut();
+                    x11.destroy_ximage(ximage);
+                }
+            }
+            return None;
+        }
+        let bpl = unsafe { (*ximage).bytes_per_line }.max(0) as usize;
+        let img_h = unsafe { (*ximage).height }.max(0) as usize;
+        let seg_bytes = bpl.checked_mul(img_h)?.max(4096);
+
+        let shmid = unsafe { (xshm.shmget)(IPC_PRIVATE, seg_bytes, IPC_CREAT | 0o600) };
+        if shmid < 0 {
+            unsafe {
+                (*ximage).data = ptr::null_mut();
+                x11.destroy_ximage(ximage);
+            }
+            return None;
+        }
+        let shmaddr = unsafe { (xshm.shmat)(shmid, ptr::null(), 0) };
+        if shmaddr.is_null() || shmaddr == (-1isize as *mut c_void) {
+            unsafe {
+                let _ = (xshm.shmctl)(shmid, IPC_RMID, ptr::null_mut());
+                (*ximage).data = ptr::null_mut();
+                x11.destroy_ximage(ximage);
+            }
+            return None;
+        }
+
+        shminfo.shmid = shmid;
+        shminfo.shmaddr = shmaddr.cast();
+        shminfo.read_only = 0;
+        unsafe {
+            (*ximage).data = shmaddr.cast();
+        }
+
+        let (attach_ok, attach_err) = x11.with_error_trap(|| unsafe {
+            let rc = (xshm.attach)(dpy, &mut *shminfo);
+            let _ = (x11.sync)(dpy, 0);
+            rc != 0
+        });
+        // Mark kernel segment for automatic cleanup once Xorg + this process detach/exit.
+        unsafe {
+            let _ = (xshm.shmctl)(shmid, IPC_RMID, ptr::null_mut());
+        }
+
+        if !attach_ok || attach_err {
+            unsafe {
+                (*ximage).data = ptr::null_mut();
+                x11.destroy_ximage(ximage);
+                let _ = (xshm.shmdt)(shmaddr);
+            }
+            return None;
+        }
+
+        Some(Self {
+            x11,
+            xshm,
+            dpy,
+            ximage,
+            shminfo,
+            width,
+            height,
+            attached: true,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for ShmSegmentGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.attached && !self.dpy.is_null() {
+                let _ = self.x11.with_error_trap(|| {
+                    let _ = (self.xshm.detach)(self.dpy, &mut *self.shminfo);
+                    let _ = (self.x11.sync)(self.dpy, 0);
+                });
+                self.attached = false;
+            }
+            if !self.ximage.is_null() {
+                (*self.ximage).data = ptr::null_mut();
+                self.x11.destroy_ximage(self.ximage);
+                self.ximage = ptr::null_mut();
+            }
+            if !self.shminfo.shmaddr.is_null() {
+                let _ = (self.xshm.shmdt)(self.shminfo.shmaddr.cast());
+                self.shminfo.shmaddr = ptr::null_mut();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct X11CaptureSession {
+    x11: &'static X11Lib,
+    dpy: *mut c_void,
+    root: c_ulong,
+    visual: *mut c_void,
+    depth: u32,
+    shm_supported: bool,
+    shm_guard: Option<ShmSegmentGuard>,
+    xfixes_ready: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl X11CaptureSession {
+    fn open() -> Option<Self> {
+        let x11 = X11Lib::get()?;
+        let dpy = open_x11_display(x11)?;
+        let (meta, had_err) = x11.with_error_trap(|| unsafe {
+            let scr = (x11.default_screen)(dpy);
+            let root = (x11.root_window)(dpy, scr);
+            let vis = (x11.default_visual)(dpy, scr);
+            let depth = (x11.default_depth)(dpy, scr).max(24) as u32;
+            (root, vis, depth)
+        });
+        if had_err || meta.0 == 0 || meta.1.is_null() {
+            unsafe {
+                let _ = (x11.close_display)(dpy);
+            }
+            return None;
+        }
+        let shm_supported = if let Some(xshm) = XShmLib::get() {
+            let (ok, err) = x11.with_error_trap(|| unsafe { (xshm.query_extension)(dpy) != 0 });
+            ok && !err
+        } else {
+            false
+        };
+        let xfixes_ready = if let Some(xf) = XFixesLib::get() {
+            let (ok, err) = x11.with_error_trap(|| unsafe {
+                let mut ev_b: c_int = 0;
+                let mut err_b: c_int = 0;
+                let mut maj: c_int = 0;
+                let mut min: c_int = 0;
+                (xf.query_extension)(dpy, &mut ev_b, &mut err_b) != 0
+                    && (xf.query_version)(dpy, &mut maj, &mut min) != 0
+                    && maj >= 2
+            });
+            ok && !err
+        } else {
+            false
+        };
+        Some(Self {
+            x11,
+            dpy,
+            root: meta.0,
+            visual: meta.1,
+            depth: meta.2,
+            shm_supported,
+            shm_guard: None,
+            xfixes_ready,
+        })
+    }
+
+    fn root_dimensions(&self) -> Option<(u32, u32)> {
+        let mut root_ret: c_ulong = 0;
+        let mut x_ret: c_int = 0;
+        let mut y_ret: c_int = 0;
+        let mut w_ret: c_uint = 0;
+        let mut h_ret: c_uint = 0;
+        let mut bw_ret: c_uint = 0;
+        let mut depth_ret: c_uint = 0;
+        let (rc, had_err) = self.x11.with_error_trap(|| unsafe {
+            (self.x11.get_geometry)(
+                self.dpy,
+                self.root,
+                &mut root_ret,
+                &mut x_ret,
+                &mut y_ret,
+                &mut w_ret,
+                &mut h_ret,
+                &mut bw_ret,
+                &mut depth_ret,
+            )
+        });
+        if rc == 0 || had_err || w_ret < 64 || h_ret < 64 {
+            None
+        } else {
+            Some((w_ret, h_ret))
+        }
+    }
+
+    fn composite_cursor_if_requested(
+        &self,
+        cap_x: i32,
+        cap_y: i32,
+        cap_w: u32,
+        cap_h: u32,
+        rgba: &mut [u8],
+    ) {
+        if !self.xfixes_ready || !super::is_cursor_capture_enabled() {
+            return;
+        }
+        let Some(xf) = XFixesLib::get() else {
+            return;
+        };
+        let (cur_ptr, had_err) =
+            self.x11
+                .with_error_trap(|| unsafe { (xf.get_cursor_image)(self.dpy) });
+        if cur_ptr.is_null() || had_err {
+            if !cur_ptr.is_null() {
+                unsafe {
+                    let _ = (self.x11.free)(cur_ptr.cast());
+                }
+            }
+            return;
+        }
+        unsafe {
+            let cur = &*cur_ptr;
+            let cw = usize::from(cur.width);
+            let ch = usize::from(cur.height);
+            if cw > 0 && ch > 0 && cw <= 256 && ch <= 256 && !cur.pixels.is_null() {
+                let base_x = i32::from(cur.x) - i32::from(cur.xhot) - cap_x;
+                let base_y = i32::from(cur.y) - i32::from(cur.yhot) - cap_y;
+                let pixels = std::slice::from_raw_parts(cur.pixels, cw * ch);
+                for cy in 0..ch {
+                    let dy = base_y + (cy as i32);
+                    if dy < 0 || dy >= (cap_h as i32) {
+                        continue;
+                    }
+                    for cx in 0..cw {
+                        let dx = base_x + (cx as i32);
+                        if dx < 0 || dx >= (cap_w as i32) {
+                            continue;
+                        }
+                        let argb = pixels[cy * cw + cx] as u32;
+                        let a = (argb >> 24) & 0xFF;
+                        if a == 0 {
+                            continue;
+                        }
+                        let r = (argb >> 16) & 0xFF;
+                        let g = (argb >> 8) & 0xFF;
+                        let b = argb & 0xFF;
+                        let off = ((dy as usize) * (cap_w as usize) + (dx as usize)) * 4;
+                        if off + 4 <= rgba.len() {
+                            let inv = 255 - a;
+                            // XFixes pixels are premultiplied ARGB
+                            rgba[off] = (r + (u32::from(rgba[off]) * inv + 127) / 255).min(255) as u8;
+                            rgba[off + 1] =
+                                (g + (u32::from(rgba[off + 1]) * inv + 127) / 255).min(255) as u8;
+                            rgba[off + 2] =
+                                (b + (u32::from(rgba[off + 2]) * inv + 127) / 255).min(255) as u8;
+                            rgba[off + 3] = 255;
+                        }
+                    }
+                }
+            }
+            let _ = (self.x11.free)(cur_ptr.cast());
+        }
+    }
+
+    fn capture_monitor_into(&mut self, mon: &DesktopMonitorInfo, rgba_buf: &mut Vec<u8>) -> Option<(u32, u32)> {
+        let (root_w, root_h) = self.root_dimensions()?;
+        let cap_x = mon.origin_x.clamp(0, (root_w.saturating_sub(1)) as i32);
+        let cap_y = mon.origin_y.clamp(0, (root_h.saturating_sub(1)) as i32);
+        let avail_w = root_w.saturating_sub(cap_x as u32);
+        let avail_h = root_h.saturating_sub(cap_y as u32);
+        let cap_w = mon.width.min(avail_w);
+        let cap_h = mon.height.min(avail_h);
+        if cap_w < 64 || cap_h < 64 {
+            return None;
+        }
+
+        // Tier 1a: MIT-SHM zero-socket-copy shared-memory capture (`XShmGetImage`)
+        if self.shm_supported
+            && let Some(xshm) = XShmLib::get()
+        {
+            let needs_recreate = self
+                .shm_guard
+                .as_ref()
+                .is_none_or(|g| g.width != cap_w || g.height != cap_h);
+            if needs_recreate {
+                self.shm_guard = None;
+                self.shm_guard = ShmSegmentGuard::create(
+                    self.x11,
+                    xshm,
+                    self.dpy,
+                    self.visual,
+                    self.depth,
+                    cap_w,
+                    cap_h,
+                );
+                if self.shm_guard.is_none() {
+                    self.shm_supported = false;
+                }
+            }
+            if let Some(ref guard) = self.shm_guard {
+                let ximg_ptr = guard.ximage;
+                let (ok, had_err) = self.x11.with_error_trap(|| unsafe {
+                    (xshm.get_image)(self.dpy, self.root, ximg_ptr, cap_x, cap_y, ALL_PLANES) != 0
+                });
+                if ok && !had_err {
+                    let converted = unsafe {
+                        let img = &*ximg_ptr;
+                        let bpl = img.bytes_per_line.max(0) as usize;
+                        let total = bpl.saturating_mul(cap_h as usize);
+                        if !img.data.is_null() && total > 0 {
+                            let raw = std::slice::from_raw_parts(img.data.cast::<u8>(), total);
+                            swizzle_bgra_to_rgba_into(
+                                raw,
+                                X11RasterFormat {
+                                    width: cap_w as usize,
+                                    height: cap_h as usize,
+                                    stride: bpl,
+                                    bits_per_pixel: img.bits_per_pixel.max(0) as u32,
+                                    red_mask: img.red_mask as u32,
+                                    blue_mask: img.blue_mask as u32,
+                                },
+                                rgba_buf,
+                            )
+                        } else {
+                            false
+                        }
+                    };
+                    if converted {
+                        self.composite_cursor_if_requested(cap_x, cap_y, cap_w, cap_h, rgba_buf);
+                        return Some((cap_w, cap_h));
+                    }
+                } else {
+                    self.shm_guard = None;
+                    self.shm_supported = false;
+                }
+            }
+        }
+
+        // Tier 1b: Automatic fallback to standard `XGetImage` (e.g. restricted container `/dev/shm`)
+        let (img_ptr, had_err) = self.x11.with_error_trap(|| unsafe {
+            (self.x11.get_image)(
+                self.dpy,
+                self.root,
+                cap_x,
+                cap_y,
+                cap_w,
+                cap_h,
+                ALL_PLANES,
+                ZPIXMAP,
+            )
+        });
+        if img_ptr.is_null() || had_err {
+            if !img_ptr.is_null() {
+                unsafe {
+                    self.x11.destroy_ximage(img_ptr);
+                }
+            }
+            return None;
+        }
+        let converted = unsafe {
+            let img = &*img_ptr;
+            let bpl = img.bytes_per_line.max(0) as usize;
+            let total = bpl.saturating_mul(cap_h as usize);
+            let ok = if !img.data.is_null() && total > 0 {
+                let raw = std::slice::from_raw_parts(img.data.cast::<u8>(), total);
+                swizzle_bgra_to_rgba_into(
+                    raw,
+                    X11RasterFormat {
+                        width: cap_w as usize,
+                        height: cap_h as usize,
+                        stride: bpl,
+                        bits_per_pixel: img.bits_per_pixel.max(0) as u32,
+                        red_mask: img.red_mask as u32,
+                        blue_mask: img.blue_mask as u32,
+                    },
+                    rgba_buf,
+                )
+            } else {
+                false
+            };
+            self.x11.destroy_ximage(img_ptr);
+            ok
+        };
+        if converted {
+            self.composite_cursor_if_requested(cap_x, cap_y, cap_w, cap_h, rgba_buf);
+            Some((cap_w, cap_h))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for X11CaptureSession {
+    fn drop(&mut self) {
+        // Drop MIT-SHM segment before closing Display*
+        self.shm_guard = None;
+        if !self.dpy.is_null() {
+            unsafe {
+                let _ = (self.x11.close_display)(self.dpy);
+            }
+            self.dpy = ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn extract_connector_from_monitor_name(name: &str) -> Option<&str> {
+    let after_dot = name.split("·").nth(1)?.trim();
+    let conn = after_dot.split_whitespace().next()?.trim();
+    if conn.is_empty() || conn.eq_ignore_ascii_case("X11") || conn.eq_ignore_ascii_case("Wayland") {
+        None
+    } else {
+        Some(conn)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn capture_wayland_grim_ppm(mon: &DesktopMonitorInfo) -> Option<(u32, u32, Vec<u8>)> {
+    if !has_wayland_env() || !command_exists("grim") {
+        return None;
+    }
+    const MAX_PPM: usize = 64 * 1024 * 1024;
+    let timeout = Duration::from_millis(650);
+    if let Some(conn) = extract_connector_from_monitor_name(&mon.name)
+        && let Some(ppm) =
+            run_command_stdout_bounded("grim", &["-o", conn, "-t", "ppm", "-"], timeout, MAX_PPM)
+        && let Ok(frame) = parse_ppm_p6_to_rgba(&ppm)
+    {
+        return Some(frame);
+    }
+    let geom = format!("{},{} {}x{}", mon.origin_x, mon.origin_y, mon.width, mon.height);
+    if let Some(ppm) =
+        run_command_stdout_bounded("grim", &["-g", &geom, "-t", "ppm", "-"], timeout, MAX_PPM)
+        && let Ok(frame) = parse_ppm_p6_to_rgba(&ppm)
+    {
+        return Some(frame);
+    }
+    let ppm = run_command_stdout_bounded("grim", &["-t", "ppm", "-"], timeout, MAX_PPM)?;
+    parse_ppm_p6_to_rgba(&ppm).ok()
+}
+
+#[cfg(target_os = "linux")]
+fn linux_capture_worker_loop() {
+    let (lock, cvar) = capture_ctrl();
+    let mut x11_sess: Option<X11CaptureSession> = None;
+    let mut scratch_rgba: Vec<u8> = Vec::new();
+    let mut last_dirty_hash: u64 = 0;
+    let mut has_emitted_seed = false;
+    let mut active_mon_key: (String, u32, u32, i32, i32) = (String::new(), 0, 0, 0, 0);
+
+    loop {
+        let (mon, force_seed) = {
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            loop {
+                let idle_expired = monotonic_ms().saturating_sub(LINUX_LAST_POLL_MS.load(Ordering::Acquire))
+                    > CAPTURE_IDLE_TIMEOUT_MS;
+                if !g.active || g.monitor.is_none() || idle_expired {
+                    g.active = false;
+                    drop(g);
+                    // Tear down X11 MIT-SHM segment & connection immediately on idle/stop (0% CPU).
+                    x11_sess = None;
+                    scratch_rgba.clear();
+                    scratch_rgba.shrink_to_fit();
+                    has_emitted_seed = false;
+                    last_dirty_hash = 0;
+                    let mut parked = lock.lock().unwrap_or_else(|p| p.into_inner());
+                    while !parked.active || parked.monitor.is_none() {
+                        parked = cvar.wait(parked).unwrap_or_else(|p| p.into_inner());
+                    }
+                    g = parked;
+                    continue;
+                }
+                let m = g.monitor.clone().unwrap();
+                let fs = g.force_seed_frame;
+                g.force_seed_frame = false;
+                break (m, fs);
+            }
+        };
+
+        let mon_key = (mon.id.clone(), mon.width, mon.height, mon.origin_x, mon.origin_y);
+        let mon_switched = mon_key != active_mon_key;
+        if mon_switched {
+            active_mon_key = mon_key;
+            has_emitted_seed = false;
+            last_dirty_hash = 0;
+        }
+
+        let tick_start = Instant::now();
+        let mut captured_dims: Option<(u32, u32)> = None;
+        let mut using_wayland_grim = false;
+
+        if has_x11_env() {
+            if x11_sess.is_none() {
+                x11_sess = X11CaptureSession::open();
+            }
+            if let Some(ref mut sess) = x11_sess {
+                captured_dims = sess.capture_monitor_into(&mon, &mut scratch_rgba);
+                if captured_dims.is_none() {
+                    // Display connection dropped or root reconfigured: reopen on next tick.
+                    x11_sess = None;
+                }
+            }
+        }
+
+        if captured_dims.is_none()
+            && let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(&mon)
+        {
+            scratch_rgba = grgba;
+            captured_dims = Some((gw, gh));
+            using_wayland_grim = true;
+        }
+
+        if let Some((raw_w, raw_h)) = captured_dims {
+            let max_short = LINUX_MAX_HEIGHT.load(Ordering::Relaxed);
+            let (out_w, out_h, candidate_rgba) = if let Some(scaled) =
+                super::downscale_rgba_short_edge(raw_w, raw_h, &scratch_rgba, max_short)
+            {
+                scaled
+            } else {
+                (raw_w, raw_h, scratch_rgba.clone())
+            };
+
+            let cur_hash = hash_rgba_dirty_grid(&candidate_rgba, out_w, out_h);
+            let must_emit = !has_emitted_seed || force_seed || cur_hash != last_dirty_hash;
+            if must_emit {
+                last_dirty_hash = cur_hash;
+                has_emitted_seed = true;
+                let mut next_seq = LINUX_CAPTURE_SEQ.load(Ordering::Acquire).wrapping_add(1);
+                if next_seq == 0 {
+                    next_seq = 1;
+                }
+                if let Ok(mut g) = lock.lock() {
+                    g.latest_slot = Some(CapturedRgbaSlot {
+                        width: out_w,
+                        height: out_h,
+                        seq: next_seq,
+                        rgba: candidate_rgba,
+                    });
+                }
+                LINUX_CAPTURE_SEQ.store(next_seq, Ordering::Release);
+            }
+        }
+
+        let req_fps = LINUX_TARGET_FPS.load(Ordering::Relaxed).clamp(5, 120);
+        let eff_fps = if using_wayland_grim {
+            req_fps.min(20)
+        } else {
+            req_fps
+        };
+        let budget = Duration::from_micros(1_000_000 / u64::from(eff_fps.max(1)));
+        let elapsed = tick_start.elapsed();
+        if let Some(rem) = budget.checked_sub(elapsed)
+            && !rem.is_zero()
+        {
+            let g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if g.active && !g.force_seed_frame {
+                let _ = cvar.wait_timeout(g, rem);
+            }
+        }
+    }
+}
+
+pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if !permission_status().screen_capture_granted {
+            return false;
+        }
+        LINUX_LAST_POLL_MS.store(monotonic_ms(), Ordering::Release);
+        LINUX_TARGET_FPS.store(fps.clamp(12, 120), Ordering::Relaxed);
+        let (lock, cvar) = capture_ctrl();
+        let mut spawn_worker = false;
+        if let Ok(mut g) = lock.lock() {
+            let mon_changed = g.monitor.as_ref().is_none_or(|prev| {
+                prev.id != monitor.id
+                    || prev.width != monitor.width
+                    || prev.height != monitor.height
+                    || prev.origin_x != monitor.origin_x
+                    || prev.origin_y != monitor.origin_y
+            });
+            if !g.active || mon_changed {
+                g.force_seed_frame = true;
+            }
+            g.monitor = Some(monitor.clone());
+            g.active = true;
+            if !g.worker_started {
+                g.worker_started = true;
+                spawn_worker = true;
+            }
+        }
+        if spawn_worker {
+            let _ = std::thread::Builder::new()
+                .name("kuku-linux-cap".into())
+                .spawn(linux_capture_worker_loop);
+        }
+        cvar.notify_all();
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (monitor, fps);
+        false
+    }
+}
+
+pub fn stop_capture() {
+    #[cfg(target_os = "linux")]
+    {
+        let (lock, cvar) = capture_ctrl();
+        if let Ok(mut g) = lock.lock() {
+            g.active = false;
+            g.latest_slot = None;
+        }
+        LINUX_CAPTURE_SEQ.store(0, Ordering::Release);
+        cvar.notify_all();
+    }
+}
+
+pub fn set_h264_mode(_enabled: bool) {}
+pub fn set_hevc_mode(_enabled: bool) {}
+pub fn set_h264_bitrate(_bitrate_bps: u32) {}
+
+pub fn set_max_height(max_h: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        let prev = LINUX_MAX_HEIGHT.swap(max_h, Ordering::AcqRel);
+        if prev != max_h {
+            wake_capture(LINUX_TARGET_FPS.load(Ordering::Relaxed));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = max_h;
+    }
+}
+
+pub fn set_capture_fps(fps: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        LINUX_TARGET_FPS.store(fps.clamp(12, 120), Ordering::Relaxed);
+        let (_, cvar) = capture_ctrl();
+        cvar.notify_all();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = fps;
+    }
+}
+
+pub fn request_h264_keyframe() {
+    #[cfg(target_os = "linux")]
+    {
+        let (lock, cvar) = capture_ctrl();
+        if let Ok(mut g) = lock.lock() {
+            g.force_seed_frame = true;
+        }
+        cvar.notify_all();
+    }
+}
+
+pub fn wake_capture(wake_fps: u32) {
+    #[cfg(target_os = "linux")]
+    {
+        LINUX_LAST_POLL_MS.store(monotonic_ms(), Ordering::Release);
+        if wake_fps > 0 {
+            LINUX_TARGET_FPS.store(wake_fps.clamp(12, 120), Ordering::Relaxed);
+        }
+        let (lock, cvar) = capture_ctrl();
+        if let Ok(mut g) = lock.lock() {
+            g.force_seed_frame = true;
+            if !g.active
+                && let Some(first_mon) = g.monitor.clone().or_else(|| list_monitors().into_iter().next())
+            {
+                let needs_spawn = !g.worker_started;
+                g.monitor = Some(first_mon);
+                g.active = true;
+                g.worker_started = true;
+                drop(g);
+                if needs_spawn {
+                    let _ = std::thread::Builder::new()
+                        .name("kuku-linux-cap".into())
+                        .spawn(linux_capture_worker_loop);
+                }
+                cvar.notify_all();
+                return;
+            }
+        }
+        cvar.notify_all();
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = wake_fps;
+    }
+}
+
+pub fn take_captured_video(_after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
+    None
+}
+
+pub fn take_captured_h264(_after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
+    None
+}
+
+pub fn take_captured_audio(_after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8>>)> {
+    None
+}
+
+pub fn latest_capture_seq() -> u32 {
+    #[cfg(target_os = "linux")]
+    {
+        let seq = LINUX_CAPTURE_SEQ.load(Ordering::Acquire);
+        if seq > 0 {
+            LINUX_LAST_POLL_MS.store(monotonic_ms(), Ordering::Release);
+        }
+        seq
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+pub fn latest_h264_seq() -> u32 {
+    0
+}
+
+pub fn take_captured_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
+    #[cfg(target_os = "linux")]
+    {
+        LINUX_LAST_POLL_MS.store(monotonic_ms(), Ordering::Release);
+        let (lock, _) = capture_ctrl();
+        let g = lock.lock().ok()?;
+        let slot = g.latest_slot.as_ref()?;
+        let is_newer =
+            since_seq == 0 || (slot.seq != since_seq && slot.seq.wrapping_sub(since_seq) < 0x8000_0000);
+        if is_newer {
+            Some((slot.width, slot.height, slot.seq, slot.rgba.clone()))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = since_seq;
+        None
+    }
+}
+
+pub(super) fn on_cursor_capture_changed(_enabled: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        request_h264_keyframe();
+    }
+}
+
+// ============================================================================
+// 4. Cursor Shape Synchronization (`libXfixes.so.3` -> `CursorShapeSync`)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+struct X11CursorCache {
+    dpy: *mut c_void,
+    xfixes_supported: bool,
+    last_serial: c_ulong,
+    last_sync: CursorShapeSync,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for X11CursorCache {}
+
+#[cfg(target_os = "linux")]
+static LINUX_CURSOR_STATE: OnceLock<Mutex<Option<X11CursorCache>>> = OnceLock::new();
+
+pub fn current_cursor_shape() -> CursorShapeSync {
+    #[cfg(target_os = "linux")]
+    {
+        if super::is_cursor_capture_enabled() {
+            return CursorShapeSync {
+                shape: CursorShapeKind::EmbeddedInVideo,
+                visible: false,
+                hot_x: 0,
+                hot_y: 0,
+            };
+        }
+        if !has_x11_env() {
+            return CursorShapeSync {
+                shape: CursorShapeKind::Default,
+                visible: true,
+                hot_x: 0,
+                hot_y: 0,
+            };
+        }
+        let (Some(x11), Some(xf)) = (X11Lib::get(), XFixesLib::get()) else {
+            return CursorShapeSync {
+                shape: CursorShapeKind::Default,
+                visible: true,
+                hot_x: 0,
+                hot_y: 0,
+            };
+        };
+
+        let store = LINUX_CURSOR_STATE.get_or_init(|| Mutex::new(None));
+        let Ok(mut guard) = store.lock() else {
+            return CursorShapeSync::default();
+        };
+
+        if guard.is_none()
+            && let Some(dpy) = open_x11_display(x11)
+        {
+            let (ok, err) = x11.with_error_trap(|| unsafe {
+                let mut ev_b: c_int = 0;
+                let mut err_b: c_int = 0;
+                let mut maj: c_int = 0;
+                let mut min: c_int = 0;
+                (xf.query_extension)(dpy, &mut ev_b, &mut err_b) != 0
+                    && (xf.query_version)(dpy, &mut maj, &mut min) != 0
+                    && maj >= 2
+            });
+            *guard = Some(X11CursorCache {
+                dpy,
+                xfixes_supported: ok && !err,
+                last_serial: 0,
+                last_sync: CursorShapeSync {
+                    shape: CursorShapeKind::Default,
+                    visible: true,
+                    hot_x: 0,
+                    hot_y: 0,
+                },
+            });
+        }
+
+        let Some(ref mut st) = *guard else {
+            return CursorShapeSync {
+                shape: CursorShapeKind::Default,
+                visible: true,
+                hot_x: 0,
+                hot_y: 0,
+            };
+        };
+        if !st.xfixes_supported || st.dpy.is_null() {
+            return st.last_sync;
+        }
+
+        let dpy = st.dpy;
+        let (cur_ptr, had_err) = x11.with_error_trap(|| unsafe { (xf.get_cursor_image)(dpy) });
+        if cur_ptr.is_null() || had_err {
+            if !cur_ptr.is_null() {
+                unsafe {
+                    let _ = (x11.free)(cur_ptr.cast());
+                }
+            } else if had_err {
+                unsafe {
+                    let _ = (x11.close_display)(dpy);
+                }
+                *guard = None;
+            }
+            return CursorShapeSync {
+                shape: CursorShapeKind::Default,
+                visible: true,
+                hot_x: 0,
+                hot_y: 0,
+            };
+        }
+
+        unsafe {
+            let cur = &*cur_ptr;
+            if cur.cursor_serial != 0 && cur.cursor_serial == st.last_serial {
+                let cached = st.last_sync;
+                let _ = (x11.free)(cur_ptr.cast());
+                return cached;
+            }
+            let hot_x = cur.xhot;
+            let hot_y = cur.yhot;
+            let named_shape = if !cur.name.is_null() {
+                let c_name = CStr::from_ptr(cur.name).to_string_lossy();
+                classify_xfixes_cursor_name(&c_name)
+            } else {
+                None
+            };
+
+            let w = usize::from(cur.width);
+            let h = usize::from(cur.height);
+            let resolved_shape = if let Some(kind) = named_shape {
+                // Even when named `left_ptr`, verify it is not an all-transparent hidden cursor.
+                if matches!(kind, CursorShapeKind::Default)
+                    && w > 0
+                    && h > 0
+                    && w <= 256
+                    && h <= 256
+                    && !cur.pixels.is_null()
+                {
+                    let px = std::slice::from_raw_parts(cur.pixels, w * h);
+                    if px.iter().all(|&p| ((p as u32) >> 24) < 8) {
+                        CursorShapeKind::Hidden
+                    } else {
+                        kind
+                    }
+                } else {
+                    kind
+                }
+            } else if w > 0 && h > 0 && w <= 128 && h <= 128 && !cur.pixels.is_null() {
+                let px = std::slice::from_raw_parts(cur.pixels, w * h);
+                let vis: Vec<bool> = px.iter().map(|&p| ((p as u32) >> 24) >= 64).collect();
+                super::classify_custom_cursor_mask(
+                    w as i32,
+                    h as i32,
+                    i32::from(hot_x),
+                    i32::from(hot_y),
+                    &vis,
+                )
+            } else {
+                CursorShapeKind::Default
+            };
+
+            let sync = CursorShapeSync {
+                shape: resolved_shape,
+                visible: resolved_shape != CursorShapeKind::Hidden,
+                hot_x,
+                hot_y,
+            };
+            st.last_serial = cur.cursor_serial;
+            st.last_sync = sync;
+            let _ = (x11.free)(cur_ptr.cast());
+            sync
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        CursorShapeSync::default()
+    }
+}
+
+// ============================================================================
+// 5. Input Injection (`libXtst.so.6` + `libX11.so.6` -> `xdotool` / `ydotool` Fallback)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+struct X11InputConn {
+    x11: &'static X11Lib,
+    xtst: &'static XTestLib,
+    dpy: *mut c_void,
+    root: c_ulong,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for X11InputConn {}
+
+#[cfg(target_os = "linux")]
+impl X11InputConn {
+    fn open() -> Option<Self> {
+        let x11 = X11Lib::get()?;
+        let xtst = XTestLib::get()?;
+        let dpy = open_x11_display(x11)?;
+        let (root_and_ok, had_err) = x11.with_error_trap(|| unsafe {
+            let mut ev_b: c_int = 0;
+            let mut err_b: c_int = 0;
+            let mut maj: c_int = 0;
+            let mut min: c_int = 0;
+            let ok = (xtst.query_extension)(dpy, &mut ev_b, &mut err_b, &mut maj, &mut min) != 0;
+            let scr = (x11.default_screen)(dpy);
+            let root = (x11.root_window)(dpy, scr);
+            (ok, root)
+        });
+        if !root_and_ok.0 || had_err {
+            unsafe {
+                let _ = (x11.close_display)(dpy);
+            }
+            return None;
+        }
+        Some(Self {
+            x11,
+            xtst,
+            dpy,
+            root: root_and_ok.1,
+        })
+    }
+
+    fn query_pointer_pos(&self) -> Option<(f64, f64)> {
+        let mut root_ret: c_ulong = 0;
+        let mut child_ret: c_ulong = 0;
+        let mut rx: c_int = 0;
+        let mut ry: c_int = 0;
+        let mut wx: c_int = 0;
+        let mut wy: c_int = 0;
+        let mut mask: c_uint = 0;
+        let (ok, err) = self.x11.with_error_trap(|| unsafe {
+            (self.x11.query_pointer)(
+                self.dpy,
+                self.root,
+                &mut root_ret,
+                &mut child_ret,
+                &mut rx,
+                &mut ry,
+                &mut wx,
+                &mut wy,
+                &mut mask,
+            ) != 0
+        });
+        if ok && !err {
+            Some((f64::from(rx), f64::from(ry)))
+        } else {
+            None
+        }
+    }
+
+    fn resolve_keycode(&self, keysym: u32) -> Option<c_uint> {
+        let kc = unsafe { (self.x11.keysym_to_keycode)(self.dpy, c_ulong::from(keysym)) };
+        if kc != 0 {
+            return Some(c_uint::from(kc));
+        }
+        // European AltGr layouts often map RightAlt to XK_ISO_Level3_Shift (`0xFE03`)
+        if keysym == 0xFFEA {
+            let altgr = unsafe { (self.x11.keysym_to_keycode)(self.dpy, 0xFE03) };
+            if altgr != 0 {
+                return Some(c_uint::from(altgr));
+            }
+        }
+        None
+    }
+
+    fn send_key_sym(&self, keysym: u32, pressed: bool) -> bool {
+        let Some(kc) = self.resolve_keycode(keysym) else {
+            return false;
+        };
+        let (_, had_err) = self.x11.with_error_trap(|| unsafe {
+            let _ = (self.xtst.fake_key)(self.dpy, kc, c_int::from(pressed), 0);
+            let _ = (self.x11.flush)(self.dpy);
+        });
+        !had_err
+    }
+
+    fn tap_combo_keysyms(&self, modifiers: &[u32], main_keysym: u32) -> bool {
+        let mut mod_kcs = Vec::with_capacity(modifiers.len());
+        for &m in modifiers {
+            if let Some(kc) = self.resolve_keycode(m) {
+                mod_kcs.push(kc);
+            }
+        }
+        let Some(main_kc) = self.resolve_keycode(main_keysym) else {
+            return false;
+        };
+        let (_, had_err) = self.x11.with_error_trap(|| unsafe {
+            for &kc in &mod_kcs {
+                let _ = (self.xtst.fake_key)(self.dpy, kc, 1, 0);
+            }
+            let _ = (self.xtst.fake_key)(self.dpy, main_kc, 1, 0);
+            let _ = (self.xtst.fake_key)(self.dpy, main_kc, 0, 0);
+            for &kc in mod_kcs.iter().rev() {
+                let _ = (self.xtst.fake_key)(self.dpy, kc, 0, 0);
+            }
+            let _ = (self.x11.flush)(self.dpy);
+        });
+        !had_err
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for X11InputConn {
+    fn drop(&mut self) {
+        if !self.dpy.is_null() {
+            unsafe {
+                let _ = (self.x11.close_display)(self.dpy);
+            }
+            self.dpy = ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_XTEST_CONN: OnceLock<Mutex<Option<X11InputConn>>> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static LINUX_PIXEL_SCROLL_ACCUM: OnceLock<Mutex<(f32, f32)>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn with_xtest_conn<F, R>(mut f: F) -> Option<R>
+where
+    F: FnMut(&X11InputConn) -> Result<R, ()>,
+{
+    if !has_x11_env() {
+        return None;
+    }
+    let store = LINUX_XTEST_CONN.get_or_init(|| Mutex::new(None));
+    let mut g = store.lock().ok()?;
+    if g.is_none() {
+        *g = X11InputConn::open();
+    }
+    if let Some(ref conn) = *g {
+        if let Ok(val) = f(conn) {
+            return Some(val);
+        }
+        // Reconnect once if Display* encountered a stale socket error
+        *g = X11InputConn::open();
+        if let Some(ref conn2) = *g
+            && let Ok(val) = f(conn2)
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+// ============================================================================
+// 5b. Persistent Zero-Crate Kernel `/dev/uinput` Virtual Input Engine (`linux`)
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+mod sys_uinput {
+    use std::ffi::{c_char, c_int, c_ulong, c_void};
+
+    pub const O_WRONLY: c_int = 0o1;
+    pub const O_NONBLOCK: c_int = 0o4000;
+    pub const O_CLOEXEC: c_int = 0o2_000_000;
+
+    unsafe extern "C" {
+        pub fn open(pathname: *const c_char, flags: c_int) -> c_int;
+        pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
+        pub fn close(fd: c_int) -> c_int;
+    }
+
+    pub fn open_uinput_raw_fd() -> Option<c_int> {
+        for cand in [c"/dev/uinput", c"/dev/input/uinput"] {
+            let fd = unsafe { open(cand.as_ptr(), O_WRONLY | O_NONBLOCK | O_CLOEXEC) };
+            if fd >= 0 {
+                return Some(fd);
+            }
+            let fd_compat = unsafe { open(cand.as_ptr(), O_WRONLY | O_NONBLOCK) };
+            if fd_compat >= 0 {
+                return Some(fd_compat);
+            }
+        }
+        None
+    }
+}
+
+/// Persistent zero-daemon Linux `/dev/uinput` virtual input device:
+/// - `fd` registers `EV_KEY` (`BTN_LEFT..=BTN_EXTRA` + standard Linux `KEY_*` `1..=248`) and
+///   `EV_REL` (`REL_X`, `REL_Y`, `REL_WHEEL`, `REL_HWHEEL`).
+/// - `abs_fd` registers a dedicated absolute pointer (`EV_KEY` `BTN_LEFT..=BTN_EXTRA` + `EV_ABS`
+///   `ABS_X` `0..=65535`, `ABS_Y` `0..=65535` via `uinput_abs_setup` + `UI_ABS_SETUP`) so
+///   `libinput` on GNOME Mutter, KDE KWin, Sway, and Hyprland never disables `ABS_X`/`ABS_Y` due
+///   to `REL_X`/`REL_Y` coexistence on the same node (falling back to single-fd registration if a
+///   second fd cannot be opened).
+/// - Cleanly issues `UI_DEV_DESTROY` + `close(fd)` on `Drop`.
+#[cfg(target_os = "linux")]
+struct LinuxUinputInjector {
+    fd: c_int,
+    abs_fd: c_int,
+    rel_held_buttons: u8,
+    abs_held_buttons: u8,
+    last_abs_xy: Option<(i32, i32)>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxUinputInjector {
+    const MOUSE_BUTTON_MAP: [(u8, u16); 5] = [
+        (0x01, uinput_abi::BTN_LEFT),
+        (0x02, uinput_abi::BTN_RIGHT),
+        (0x04, uinput_abi::BTN_MIDDLE),
+        (0x08, uinput_abi::BTN_SIDE),
+        (0x10, uinput_abi::BTN_EXTRA),
+    ];
+
+    fn make_setup(dev_name: &[u8], product: u16) -> uinput_abi::LinuxUinputSetup {
+        let mut name = [0u8; uinput_abi::UINPUT_MAX_NAME_SIZE];
+        let copy_len = dev_name.len().min(uinput_abi::UINPUT_MAX_NAME_SIZE - 1);
+        name[..copy_len].copy_from_slice(&dev_name[..copy_len]);
+        uinput_abi::LinuxUinputSetup {
+            id: uinput_abi::LinuxInputId {
+                bustype: uinput_abi::BUS_USB,
+                vendor: 0x1d6b,
+                product,
+                version: 0x0001,
+            },
+            name,
+            ff_effects_max: 0,
+        }
+    }
+
+    unsafe fn configure_abs_axes(target_fd: c_int) -> bool {
+        use uinput_abi::{
+            ABS_X, ABS_Y, EV_ABS, LinuxInputAbsInfo, LinuxUinputAbsSetup, UI_ABS_SETUP,
+            UI_SET_ABSBIT, UI_SET_EVBIT,
+        };
+        if unsafe { sys_uinput::ioctl(target_fd, UI_SET_EVBIT as c_ulong, c_int::from(EV_ABS)) } < 0
+        {
+            return false;
+        }
+        for axis in [ABS_X, ABS_Y] {
+            if unsafe { sys_uinput::ioctl(target_fd, UI_SET_ABSBIT as c_ulong, c_int::from(axis)) }
+                < 0
+            {
+                return false;
+            }
+            let abs_setup = LinuxUinputAbsSetup {
+                code: axis,
+                absinfo: LinuxInputAbsInfo {
+                    value: 0,
+                    minimum: 0,
+                    maximum: 65_535,
+                    fuzz: 0,
+                    flat: 0,
+                    resolution: 0,
+                },
+            };
+            if unsafe {
+                sys_uinput::ioctl(
+                    target_fd,
+                    UI_ABS_SETUP as c_ulong,
+                    &abs_setup as *const LinuxUinputAbsSetup,
+                )
+            } < 0
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn open_abs_companion() -> Option<c_int> {
+        use uinput_abi::{EV_KEY, UI_DEV_CREATE, UI_DEV_SETUP, UI_SET_EVBIT, UI_SET_KEYBIT};
+        let afd = sys_uinput::open_uinput_raw_fd()?;
+        let ok = unsafe {
+            let mut valid =
+                sys_uinput::ioctl(afd, UI_SET_EVBIT as c_ulong, c_int::from(EV_KEY)) >= 0;
+            for &(_, btn_code) in &Self::MOUSE_BUTTON_MAP {
+                valid = valid
+                    && sys_uinput::ioctl(afd, UI_SET_KEYBIT as c_ulong, c_int::from(btn_code)) >= 0;
+            }
+            valid = valid && Self::configure_abs_axes(afd);
+            let setup = Self::make_setup(b"KuKu Remote Absolute Pointer", 0x4b56);
+            valid = valid
+                && sys_uinput::ioctl(
+                    afd,
+                    UI_DEV_SETUP as c_ulong,
+                    &setup as *const uinput_abi::LinuxUinputSetup,
+                ) >= 0;
+            valid && sys_uinput::ioctl(afd, UI_DEV_CREATE as c_ulong) >= 0
+        };
+        if ok {
+            Some(afd)
+        } else {
+            unsafe {
+                let _ = sys_uinput::close(afd);
+            }
+            None
+        }
+    }
+
+    fn open() -> Option<Self> {
+        use uinput_abi::{
+            EV_KEY, EV_REL, REL_HWHEEL, REL_WHEEL, REL_X, REL_Y, UI_DEV_CREATE, UI_DEV_SETUP,
+            UI_SET_EVBIT, UI_SET_KEYBIT, UI_SET_RELBIT,
+        };
+        let fd = sys_uinput::open_uinput_raw_fd()?;
+        let abs_companion = Self::open_abs_companion();
+        let ok = unsafe {
+            let mut valid =
+                sys_uinput::ioctl(fd, UI_SET_EVBIT as c_ulong, c_int::from(EV_KEY)) >= 0;
+            for &(_, btn_code) in &Self::MOUSE_BUTTON_MAP {
+                valid = valid
+                    && sys_uinput::ioctl(fd, UI_SET_KEYBIT as c_ulong, c_int::from(btn_code)) >= 0;
+            }
+            for kc in 1u16..=248 {
+                valid = valid
+                    && sys_uinput::ioctl(fd, UI_SET_KEYBIT as c_ulong, c_int::from(kc)) >= 0;
+            }
+            valid =
+                valid && sys_uinput::ioctl(fd, UI_SET_EVBIT as c_ulong, c_int::from(EV_REL)) >= 0;
+            for rel_axis in [REL_X, REL_Y, REL_WHEEL, REL_HWHEEL] {
+                valid = valid
+                    && sys_uinput::ioctl(fd, UI_SET_RELBIT as c_ulong, c_int::from(rel_axis)) >= 0;
+            }
+            // Single-fd fallback if opening a companion fd was disallowed by strict fd limits
+            if abs_companion.is_none() {
+                valid = valid && Self::configure_abs_axes(fd);
+            }
+            let setup = Self::make_setup(b"KuKu Remote Virtual Input", 0x4b55);
+            valid = valid
+                && sys_uinput::ioctl(
+                    fd,
+                    UI_DEV_SETUP as c_ulong,
+                    &setup as *const uinput_abi::LinuxUinputSetup,
+                ) >= 0;
+            valid && sys_uinput::ioctl(fd, UI_DEV_CREATE as c_ulong) >= 0
+        };
+        if !ok {
+            if let Some(afd) = abs_companion {
+                unsafe {
+                    let _ = sys_uinput::ioctl(afd, uinput_abi::UI_DEV_DESTROY as c_ulong);
+                    let _ = sys_uinput::close(afd);
+                }
+            }
+            unsafe {
+                let _ = sys_uinput::close(fd);
+            }
+            return None;
+        }
+        // One-time 25ms settle window on initial device creation so `systemd-udevd` and the
+        // Wayland compositor (`libinput`) finish attaching the new `/dev/input/event*` node.
+        std::thread::sleep(Duration::from_millis(25));
+        Some(Self {
+            fd,
+            abs_fd: abs_companion.unwrap_or(-1),
+            rel_held_buttons: 0,
+            abs_held_buttons: 0,
+            last_abs_xy: None,
+        })
+    }
+
+    fn write_events_raw(target_fd: c_int, events: &[uinput_abi::LinuxInputEvent]) -> bool {
+        if target_fd < 0 || events.is_empty() {
+            return false;
+        }
+        let byte_len = std::mem::size_of_val(events);
+        let written = unsafe {
+            sys_uinput::write(target_fd, events.as_ptr().cast::<c_void>(), byte_len)
+        };
+        written == (byte_len as isize)
+    }
+
+    fn effective_abs_fd(&self) -> c_int {
+        if self.abs_fd >= 0 {
+            self.abs_fd
+        } else {
+            self.fd
+        }
+    }
+
+    fn inject_pointer_abs(&mut self, abs_x: i32, abs_y: i32, buttons: u8) -> bool {
+        use uinput_abi::{ABS_X, ABS_Y, EV_ABS, EV_KEY, LinuxInputEvent};
+        let cx = abs_x.clamp(0, 65_535);
+        let cy = abs_y.clamp(0, 65_535);
+        let afd = self.effective_abs_fd();
+
+        // Balance any button that was previously pressed on `rel` fd and is now released
+        let rel_to_release = self.rel_held_buttons & !buttons;
+        if rel_to_release != 0 && self.abs_fd >= 0 {
+            let mut rel_cleanup = Vec::with_capacity(6);
+            for &(mask, btn_code) in &Self::MOUSE_BUTTON_MAP {
+                if (rel_to_release & mask) != 0 {
+                    rel_cleanup.push(LinuxInputEvent::new(EV_KEY, btn_code, 0));
+                }
+            }
+            rel_cleanup.push(LinuxInputEvent::syn_report());
+            let _ = Self::write_events_raw(self.fd, &rel_cleanup);
+            self.rel_held_buttons &= !rel_to_release;
+        }
+
+        let changed_abs = self.abs_held_buttons ^ buttons;
+        // If clicking at the exact same normalized coordinate as the previous packet, nudge `ABS_X`
+        // by 1 LSB first so kernel `input_handle_abs_event` re-emits absolute warp even if a local
+        // physical mouse moved the compositor cursor in between.
+        if (changed_abs & buttons) != 0 && self.last_abs_xy == Some((cx, cy)) {
+            let nudge = [
+                LinuxInputEvent::new(EV_ABS, ABS_X, cx ^ 1),
+                LinuxInputEvent::syn_report(),
+            ];
+            let _ = Self::write_events_raw(afd, &nudge);
+        }
+
+        let mut batch = Vec::with_capacity(8);
+        batch.push(LinuxInputEvent::new(EV_ABS, ABS_X, cx));
+        batch.push(LinuxInputEvent::new(EV_ABS, ABS_Y, cy));
+        for &(mask, btn_code) in &Self::MOUSE_BUTTON_MAP {
+            if (changed_abs & mask) != 0 {
+                let is_down = i32::from((buttons & mask) != 0);
+                batch.push(LinuxInputEvent::new(EV_KEY, btn_code, is_down));
+            }
+        }
+        batch.push(LinuxInputEvent::syn_report());
+        if Self::write_events_raw(afd, &batch) {
+            self.abs_held_buttons = buttons;
+            self.last_abs_xy = Some((cx, cy));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn inject_pointer_rel(&mut self, dx: i32, dy: i32, buttons: u8) -> bool {
+        use uinput_abi::{EV_KEY, EV_REL, LinuxInputEvent, REL_X, REL_Y};
+        let abs_to_release = self.abs_held_buttons & !buttons;
+        if abs_to_release != 0 && self.abs_fd >= 0 {
+            let mut abs_cleanup = Vec::with_capacity(6);
+            for &(mask, btn_code) in &Self::MOUSE_BUTTON_MAP {
+                if (abs_to_release & mask) != 0 {
+                    abs_cleanup.push(LinuxInputEvent::new(EV_KEY, btn_code, 0));
+                }
+            }
+            abs_cleanup.push(LinuxInputEvent::syn_report());
+            let _ = Self::write_events_raw(self.abs_fd, &abs_cleanup);
+            self.abs_held_buttons &= !abs_to_release;
+        }
+
+        let changed_rel = self.rel_held_buttons ^ buttons;
+        let mut batch = Vec::with_capacity(8);
+        if dx != 0 {
+            batch.push(LinuxInputEvent::new(EV_REL, REL_X, dx));
+        }
+        if dy != 0 {
+            batch.push(LinuxInputEvent::new(EV_REL, REL_Y, dy));
+        }
+        for &(mask, btn_code) in &Self::MOUSE_BUTTON_MAP {
+            if (changed_rel & mask) != 0 {
+                let is_down = i32::from((buttons & mask) != 0);
+                batch.push(LinuxInputEvent::new(EV_KEY, btn_code, is_down));
+            }
+        }
+        if batch.is_empty() {
+            return true;
+        }
+        batch.push(LinuxInputEvent::syn_report());
+        if Self::write_events_raw(self.fd, &batch) {
+            self.rel_held_buttons = buttons;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn inject_wheel(&mut self, sx: i32, sy: i32) -> bool {
+        use uinput_abi::{EV_REL, LinuxInputEvent, REL_HWHEEL, REL_WHEEL};
+        if sx == 0 && sy == 0 {
+            return true;
+        }
+        let mut batch = Vec::with_capacity(3);
+        if sy != 0 {
+            batch.push(LinuxInputEvent::new(EV_REL, REL_WHEEL, sy));
+        }
+        if sx != 0 {
+            batch.push(LinuxInputEvent::new(EV_REL, REL_HWHEEL, sx));
+        }
+        batch.push(LinuxInputEvent::syn_report());
+        Self::write_events_raw(self.fd, &batch)
+    }
+
+    fn inject_key(&mut self, keycode: u16, pressed: bool) -> bool {
+        use uinput_abi::{EV_KEY, LinuxInputEvent};
+        let events = [
+            LinuxInputEvent::new(EV_KEY, keycode, i32::from(pressed)),
+            LinuxInputEvent::syn_report(),
+        ];
+        Self::write_events_raw(self.fd, &events)
+    }
+
+    fn tap_combo_evdev(&mut self, modifiers: &[u16], main_key: Option<u16>) -> bool {
+        use uinput_abi::{EV_KEY, LinuxInputEvent};
+        let mut batch = Vec::with_capacity((modifiers.len() * 2 + 2) * 2);
+        for &m in modifiers {
+            batch.push(LinuxInputEvent::new(EV_KEY, m, 1));
+            batch.push(LinuxInputEvent::syn_report());
+        }
+        if let Some(mk) = main_key {
+            batch.push(LinuxInputEvent::new(EV_KEY, mk, 1));
+            batch.push(LinuxInputEvent::syn_report());
+            batch.push(LinuxInputEvent::new(EV_KEY, mk, 0));
+            batch.push(LinuxInputEvent::syn_report());
+        }
+        for &m in modifiers.iter().rev() {
+            batch.push(LinuxInputEvent::new(EV_KEY, m, 0));
+            batch.push(LinuxInputEvent::syn_report());
+        }
+        Self::write_events_raw(self.fd, &batch)
+    }
+
+    fn exec_ydo_spec_sequence(&mut self, specs: &[&str]) -> bool {
+        use uinput_abi::{EV_KEY, LinuxInputEvent};
+        if specs.is_empty() {
+            return false;
+        }
+        let mut batch = Vec::with_capacity(specs.len() * 2);
+        for &spec in specs {
+            let Some((kc_str, st_str)) = spec.split_once(':') else {
+                return false;
+            };
+            let (Ok(kc), Ok(val)) = (kc_str.parse::<u16>(), st_str.parse::<i32>()) else {
+                return false;
+            };
+            batch.push(LinuxInputEvent::new(EV_KEY, kc, i32::from(val != 0)));
+            batch.push(LinuxInputEvent::syn_report());
+        }
+        Self::write_events_raw(self.fd, &batch)
+    }
+
+    fn inject_ascii_text(&mut self, text: &str) -> bool {
+        use uinput_abi::{EV_KEY, LinuxInputEvent};
+        const KEY_LEFTSHIFT: u16 = 42;
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            let Some((kc, need_shift)) = ascii_char_to_linux_evdev(ch) else {
+                return false;
+            };
+            let mut seq = Vec::with_capacity(8);
+            if need_shift {
+                seq.push(LinuxInputEvent::new(EV_KEY, KEY_LEFTSHIFT, 1));
+                seq.push(LinuxInputEvent::syn_report());
+            }
+            seq.push(LinuxInputEvent::new(EV_KEY, kc, 1));
+            seq.push(LinuxInputEvent::syn_report());
+            seq.push(LinuxInputEvent::new(EV_KEY, kc, 0));
+            seq.push(LinuxInputEvent::syn_report());
+            if need_shift {
+                seq.push(LinuxInputEvent::new(EV_KEY, KEY_LEFTSHIFT, 0));
+                seq.push(LinuxInputEvent::syn_report());
+            }
+            if !Self::write_events_raw(self.fd, &seq) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn release_all_modifiers_and_buttons(&mut self, release_buttons: bool) {
+        use uinput_abi::{EV_KEY, LinuxInputEvent};
+        let mut kbd_batch = Vec::with_capacity(24);
+        for kc in [29u16, 97, 42, 54, 56, 100, 125, 126] {
+            kbd_batch.push(LinuxInputEvent::new(EV_KEY, kc, 0));
+        }
+        if release_buttons && self.rel_held_buttons != 0 {
+            for &(mask, btn_code) in &Self::MOUSE_BUTTON_MAP {
+                if (self.rel_held_buttons & mask) != 0 {
+                    kbd_batch.push(LinuxInputEvent::new(EV_KEY, btn_code, 0));
+                }
+            }
+            self.rel_held_buttons = 0;
+        }
+        kbd_batch.push(LinuxInputEvent::syn_report());
+        let _ = Self::write_events_raw(self.fd, &kbd_batch);
+
+        if release_buttons && self.abs_held_buttons != 0 {
+            let afd = self.effective_abs_fd();
+            let mut abs_batch = Vec::with_capacity(6);
+            for &(mask, btn_code) in &Self::MOUSE_BUTTON_MAP {
+                if (self.abs_held_buttons & mask) != 0 {
+                    abs_batch.push(LinuxInputEvent::new(EV_KEY, btn_code, 0));
+                }
+            }
+            abs_batch.push(LinuxInputEvent::syn_report());
+            let _ = Self::write_events_raw(afd, &abs_batch);
+            self.abs_held_buttons = 0;
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxUinputInjector {
+    fn drop(&mut self) {
+        unsafe {
+            if self.abs_fd >= 0 {
+                let _ = sys_uinput::ioctl(self.abs_fd, uinput_abi::UI_DEV_DESTROY as c_ulong);
+                let _ = sys_uinput::close(self.abs_fd);
+                self.abs_fd = -1;
+            }
+            if self.fd >= 0 {
+                let _ = sys_uinput::ioctl(self.fd, uinput_abi::UI_DEV_DESTROY as c_ulong);
+                let _ = sys_uinput::close(self.fd);
+                self.fd = -1;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_UINPUT_INJECTOR: OnceLock<Mutex<Option<LinuxUinputInjector>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn probe_uinput_writable() -> bool {
+    if let Some(store) = LINUX_UINPUT_INJECTOR.get()
+        && let Ok(g) = store.lock()
+        && g.is_some()
+    {
+        return true;
+    }
+    if let Some(fd) = sys_uinput::open_uinput_raw_fd() {
+        unsafe {
+            let _ = sys_uinput::close(fd);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn with_uinput_injector<F, R>(mut f: F) -> Option<R>
+where
+    F: FnMut(&mut LinuxUinputInjector) -> Result<R, ()>,
+{
+    let store = LINUX_UINPUT_INJECTOR.get_or_init(|| Mutex::new(None));
+    let mut g = store.lock().ok()?;
+    if g.is_none() {
+        *g = LinuxUinputInjector::open();
+    }
+    if let Some(ref mut inj) = *g {
+        if let Ok(val) = f(inj) {
+            return Some(val);
+        }
+        // Recreate once if `/dev/uinput` handle became stale
+        *g = LinuxUinputInjector::open();
+        if let Some(ref mut inj2) = *g
+            && let Ok(val) = f(inj2)
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn with_existing_uinput_injector<F>(f: F) -> bool
+where
+    F: FnOnce(&mut LinuxUinputInjector),
+{
+    let Some(store) = LINUX_UINPUT_INJECTOR.get() else {
+        return false;
+    };
+    let Ok(mut g) = store.lock() else {
+        return false;
+    };
+    if let Some(ref mut inj) = *g {
+        f(inj);
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_fire_and_forget(bin: &str, args: &[&str]) -> bool {
+    if let Ok(mut child) = Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let _ = std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        true
+    } else {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
+    if line_units {
+        let vx = if dx.abs() < 0.05 {
+            0
+        } else {
+            dx.round().clamp(-12.0, 12.0) as i32
+        };
+        let vy = if dy.abs() < 0.05 {
+            0
+        } else {
+            dy.round().clamp(-12.0, 12.0) as i32
+        };
+        return (vx, vy);
+    }
+    let acc_lk = LINUX_PIXEL_SCROLL_ACCUM.get_or_init(|| Mutex::new((0.0, 0.0)));
+    let Ok(mut acc) = acc_lk.lock() else {
+        return (
+            (dx / 32.0).round().clamp(-12.0, 12.0) as i32,
+            (dy / 32.0).round().clamp(-12.0, 12.0) as i32,
+        );
+    };
+    acc.0 = (acc.0 + dx).clamp(-640.0, 640.0);
+    acc.1 = (acc.1 + dy).clamp(-640.0, 640.0);
+    let step_x = (acc.0 / 32.0).trunc() as i32;
+    let step_y = (acc.1 / 32.0).trunc() as i32;
+    acc.0 -= (step_x as f32) * 32.0;
+    acc.1 -= (step_y as f32) * 32.0;
+    (step_x.clamp(-12, 12), step_y.clamp(-12, 12))
+}
+
+/// Best-effort release of all held keyboard modifiers on Linux hosts (`docs/11` §8.4).
+pub fn release_all_modifiers() {
+    #[cfg(target_os = "linux")]
+    {
+        if cfg!(test) {
+            return;
+        }
+        let released_via_uinput =
+            with_existing_uinput_injector(|inj| inj.release_all_modifiers_and_buttons(false));
+        let released_via_xtest = if is_wayland_session() && released_via_uinput {
+            true
+        } else {
+            with_xtest_conn(|conn| {
+                let (_, had_err) = conn.x11.with_error_trap(|| unsafe {
+                    for ks in [
+                        0xFFE3u32, // Control_L
+                        0xFFE4,    // Control_R
+                        0xFFE1,    // Shift_L
+                        0xFFE2,    // Shift_R
+                        0xFFE9,    // Alt_L
+                        0xFFEA,    // Alt_R
+                        0xFE03,    // ISO_Level3_Shift
+                        0xFFEB,    // Super_L
+                        0xFFEC,    // Super_R
+                    ] {
+                        if let Some(kc) = conn.resolve_keycode(ks) {
+                            let _ = (conn.xtst.fake_key)(conn.dpy, kc, 0, 0);
+                        }
+                    }
+                    let _ = (conn.x11.flush)(conn.dpy);
+                });
+                if had_err { Err(()) } else { Ok(()) }
+            })
+            .is_some()
+        };
+
+        if !released_via_uinput && !released_via_xtest {
+            if !is_wayland_session() && has_x11_env() && command_exists("xdotool") {
+                let _ = spawn_fire_and_forget(
+                    "xdotool",
+                    &[
+                        "keyup",
+                        "Control_L",
+                        "Control_R",
+                        "Shift_L",
+                        "Shift_R",
+                        "Alt_L",
+                        "Alt_R",
+                        "Super_L",
+                        "Super_R",
+                    ],
+                );
+            } else if command_exists("ydotool") {
+                let _ = spawn_fire_and_forget(
+                    "ydotool",
+                    &[
+                        "key", "29:0", "97:0", "42:0", "54:0", "56:0", "100:0", "125:0", "126:0",
+                    ],
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn dispatch_input_cli_fallback(
+    monitor: &DesktopMonitorInfo,
+    state: &mut DesktopInputState,
+    packet: &KrpInputPacket,
+    precomputed_wheel: Option<(i32, i32)>,
+) -> Result<(), String> {
+    let has_xdotool = has_x11_env() && command_exists("xdotool");
+    let has_ydotool = command_exists("ydotool");
+    if !has_xdotool && !has_ydotool {
+        let hint = build_linux_permission_hint(permission_status().screen_capture_granted, false)
+            .unwrap_or_else(|| {
+                "Linux desktop GUI input injection unavailable; grant /dev/uinput (`sudo usermod -aG input $USER`) or install libxtst6 / ydotool".into()
+            });
+        return Err(format!("CAPABILITY_UNSUPPORTED: {hint}"));
+    }
+    let use_xdotool = has_xdotool && (!is_wayland_session() || !has_ydotool);
+
+    match packet {
+        KrpInputPacket::PointerMouse {
+            relative,
+            buttons,
+            x_or_dx,
+            y_or_dy,
+        } => {
+            if *relative {
+                if use_xdotool {
+                    let dx_s = x_or_dx.to_string();
+                    let dy_s = y_or_dy.to_string();
+                    let _ = spawn_fire_and_forget(
+                        "xdotool",
+                        &["mousemove_relative", "--", &dx_s, &dy_s],
+                    );
+                } else {
+                    let dx_s = x_or_dx.to_string();
+                    let dy_s = y_or_dy.to_string();
+                    let _ = spawn_fire_and_forget("ydotool", &["mousemove", "--", "-x", &dx_s, "-y", &dy_s]);
+                }
+            } else {
+                let (gx, gy) = super::map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
+                state.last_abs_x = gx;
+                state.last_abs_y = gy;
+                state.seeded_abs = true;
+                let px_s = (gx.round() as i32).to_string();
+                let py_s = (gy.round() as i32).to_string();
+                if use_xdotool {
+                    let _ = spawn_fire_and_forget("xdotool", &["mousemove", "--", &px_s, &py_s]);
+                } else {
+                    let _ = spawn_fire_and_forget(
+                        "ydotool",
+                        &["mousemove", "--absolute", "-x", &px_s, "-y", &py_s],
+                    );
+                }
+            }
+            let changed = state.last_buttons ^ *buttons;
+            state.last_buttons = *buttons;
+            for (mask, x11_btn, ydo_code) in [
+                (0x01u8, "1", ("0x40", "0x80")),
+                (0x02, "3", ("0x41", "0x81")),
+                (0x04, "2", ("0x42", "0x82")),
+                (0x08, "8", ("0x43", "0x83")),
+                (0x10, "9", ("0x44", "0x84")),
+            ] {
+                if (changed & mask) != 0 {
+                    let down = (*buttons & mask) != 0;
+                    if use_xdotool {
+                        let op = if down { "mousedown" } else { "mouseup" };
+                        let _ = spawn_fire_and_forget("xdotool", &[op, x11_btn]);
+                    } else {
+                        let code = if down { ydo_code.0 } else { ydo_code.1 };
+                        let _ = spawn_fire_and_forget("ydotool", &["click", code]);
+                    }
+                }
+            }
+            Ok(())
+        }
+        KrpInputPacket::WheelScroll { line_units, dx, dy } => {
+            let (sx, sy) = precomputed_wheel.unwrap_or_else(|| compute_wheel_clicks(*line_units, *dx, *dy));
+            if use_xdotool {
+                if sy != 0 {
+                    let btn = if sy > 0 { "4" } else { "5" };
+                    let cnt = sy.abs().to_string();
+                    let _ = spawn_fire_and_forget("xdotool", &["click", "--repeat", &cnt, btn]);
+                }
+                if sx != 0 {
+                    let btn = if sx > 0 { "7" } else { "6" };
+                    let cnt = sx.abs().to_string();
+                    let _ = spawn_fire_and_forget("xdotool", &["click", "--repeat", &cnt, btn]);
+                }
+            } else if sy != 0 || sx != 0 {
+                let wx = sx.to_string();
+                let wy = sy.to_string();
+                let _ = spawn_fire_and_forget("ydotool", &["mousemove", "-w", "--", "-x", &wx, "-y", &wy]);
+            }
+            Ok(())
+        }
+        KrpInputPacket::HidKey {
+            usb_hid_usage,
+            pressed,
+            ..
+        } => {
+            if use_xdotool {
+                if let Some(ks) = hid_usage_to_x11_keysym(*usb_hid_usage) {
+                    let sym_hex = format!("0x{ks:04x}");
+                    let op = if *pressed { "keydown" } else { "keyup" };
+                    let _ = spawn_fire_and_forget("xdotool", &[op, &sym_hex]);
+                }
+            } else if let Some(ev_kc) = hid_usage_to_linux_evdev_keycode(*usb_hid_usage) {
+                let spec = format!("{ev_kc}:{}", u8::from(*pressed));
+                let _ = spawn_fire_and_forget("ydotool", &["key", &spec]);
+            }
+            Ok(())
+        }
+        KrpInputPacket::TextCommit(text) => {
+            if !is_wayland_session() && use_xdotool {
+                let _ = run_command_stdout_bounded(
+                    "xdotool",
+                    &["type", "--clearmodifiers", "--delay", "0", "--", text],
+                    Duration::from_millis(1500),
+                    1024,
+                );
+            } else if has_wayland_env() && command_exists("wtype") {
+                let _ = run_command_stdout_bounded(
+                    "wtype",
+                    &["--", text],
+                    Duration::from_millis(1500),
+                    1024,
+                );
+            } else if has_ydotool {
+                let _ = spawn_fire_and_forget("ydotool", &["type", "--", text]);
+            } else if use_xdotool {
+                let _ = run_command_stdout_bounded(
+                    "xdotool",
+                    &["type", "--clearmodifiers", "--delay", "0", "--", text],
+                    Duration::from_millis(1500),
+                    1024,
+                );
+            }
+            Ok(())
+        }
+        KrpInputPacket::NavAction(code) => {
+            if matches!(code, NavActionCode::LockScreen) {
+                let _ = send_key_combo("lock_screen");
+            }
+            Ok(())
+        }
+        KrpInputPacket::Multitouch { normalized, slots } => {
+            if let Some(slot) = slots.first() {
+                let (nx, ny) = if *normalized {
+                    (slot.x as i32, slot.y as i32)
+                } else {
+                    (
+                        ((slot.x as u64 * 65_535) / u64::from(monitor.width.max(1))) as i32,
+                        ((slot.y as u64 * 65_535) / u64::from(monitor.height.max(1))) as i32,
+                    )
+                };
+                let btns = if slot.tracking_id < 0 || slot.pressure == 0 {
+                    0u8
+                } else {
+                    0x01u8
+                };
+                return dispatch_input_cli_fallback(
+                    monitor,
+                    state,
+                    &KrpInputPacket::PointerMouse {
+                        relative: false,
+                        buttons: btns,
+                        x_or_dx: nx,
+                        y_or_dy: ny,
+                    },
+                    None,
+                );
+            }
+            Ok(())
+        }
+        KrpInputPacket::Gamepad { .. } | KrpInputPacket::ReleaseAll => Ok(()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_dispatch_via_uinput(
+    monitor: &DesktopMonitorInfo,
+    state: &mut DesktopInputState,
+    packet: &KrpInputPacket,
+    wheel_clicks: (i32, i32),
+) -> bool {
+    match packet {
+        KrpInputPacket::PointerMouse {
+            relative,
+            buttons,
+            x_or_dx,
+            y_or_dy,
+        } => {
+            let cur_btns = *buttons;
+            if *relative {
+                let ok = with_uinput_injector(|inj| {
+                    if inj.inject_pointer_rel(*x_or_dx, *y_or_dy, cur_btns) {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                })
+                .is_some();
+                if ok {
+                    state.last_buttons = cur_btns;
+                }
+                ok
+            } else {
+                let all_mons = list_monitors();
+                let (abs_x, abs_y) =
+                    map_monitor_point_to_uinput_abs(monitor, &all_mons, *x_or_dx, *y_or_dy);
+                let ok = with_uinput_injector(|inj| {
+                    if inj.inject_pointer_abs(abs_x, abs_y, cur_btns) {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                })
+                .is_some();
+                if ok {
+                    let (gx, gy) = super::map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
+                    state.last_abs_x = gx;
+                    state.last_abs_y = gy;
+                    state.seeded_abs = true;
+                    state.last_buttons = cur_btns;
+                }
+                ok
+            }
+        }
+        KrpInputPacket::WheelScroll { .. } => {
+            let (sx, sy) = wheel_clicks;
+            if sx == 0 && sy == 0 {
+                return true;
+            }
+            with_uinput_injector(|inj| {
+                if inj.inject_wheel(sx, sy) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .is_some()
+        }
+        KrpInputPacket::HidKey {
+            usb_hid_usage,
+            pressed,
+            ..
+        } => {
+            let Some(ev_kc) = hid_usage_to_linux_evdev_keycode(*usb_hid_usage) else {
+                return true;
+            };
+            with_uinput_injector(|inj| {
+                if inj.inject_key(ev_kc, *pressed) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .is_some()
+        }
+        KrpInputPacket::TextCommit(text) => {
+            if text.is_empty() {
+                return true;
+            }
+            if text.chars().all(|c| ascii_char_to_linux_evdev(c).is_some()) {
+                let ok = with_uinput_injector(|inj| {
+                    if inj.inject_ascii_text(text) {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                })
+                .is_some();
+                if ok {
+                    return true;
+                }
+            }
+            if has_wayland_env()
+                && command_exists("wtype")
+                && run_command_stdout_bounded(
+                    "wtype",
+                    &["--", text],
+                    Duration::from_millis(1500),
+                    1024,
+                )
+                .is_some()
+            {
+                return true;
+            }
+            // Non-ASCII UTF-8 text via clipboard stage + uinput Ctrl+V (`KEY_LEFTCTRL=29`, `KEY_V=47`)
+            set_clipboard(text).is_ok()
+                && with_uinput_injector(|inj| {
+                    if inj.tap_combo_evdev(&[29], Some(47)) {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                })
+                .is_some()
+        }
+        KrpInputPacket::NavAction(code) => match code {
+            NavActionCode::LockScreen => {
+                let _ = send_key_combo("lock_screen");
+                true
+            }
+            NavActionCode::WakeScreen => {
+                let _ = send_key_combo("wake_screen");
+                true
+            }
+            NavActionCode::Back => with_uinput_injector(|inj| {
+                if inj.tap_combo_evdev(&[], Some(1)) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .is_some(),
+            NavActionCode::VolumeUp => with_uinput_injector(|inj| {
+                if inj.tap_combo_evdev(&[], Some(115)) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .is_some(),
+            NavActionCode::VolumeDown => with_uinput_injector(|inj| {
+                if inj.tap_combo_evdev(&[], Some(114)) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .is_some(),
+            _ => true,
+        },
+        KrpInputPacket::Gamepad { .. }
+        | KrpInputPacket::Multitouch { .. }
+        | KrpInputPacket::ReleaseAll => true,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_dispatch_via_xtest(
+    monitor: &DesktopMonitorInfo,
+    state: &mut DesktopInputState,
+    packet: &KrpInputPacket,
+    wheel_clicks: (i32, i32),
+) -> bool {
+    match packet {
+        KrpInputPacket::PointerMouse {
+            relative,
+            buttons,
+            x_or_dx,
+            y_or_dy,
+        } => {
+            let prev_btns = state.last_buttons;
+            let cur_btns = *buttons;
+            let changed = prev_btns ^ cur_btns;
+            let ok = with_xtest_conn(|conn| {
+                if *relative {
+                    if !state.seeded_abs && state.last_abs_x == 0.0 && state.last_abs_y == 0.0 {
+                        let (sx, sy) = conn.query_pointer_pos().unwrap_or((
+                            f64::from(monitor.origin_x) + f64::from(monitor.width) * 0.5,
+                            f64::from(monitor.origin_y) + f64::from(monitor.height) * 0.5,
+                        ));
+                        state.last_abs_x = sx;
+                        state.last_abs_y = sy;
+                        state.seeded_abs = true;
+                    }
+                    state.last_abs_x = (state.last_abs_x + f64::from(*x_or_dx)).clamp(
+                        f64::from(monitor.origin_x),
+                        f64::from(monitor.origin_x)
+                            + f64::from(monitor.width.saturating_sub(1).max(1)),
+                    );
+                    state.last_abs_y = (state.last_abs_y + f64::from(*y_or_dy)).clamp(
+                        f64::from(monitor.origin_y),
+                        f64::from(monitor.origin_y)
+                            + f64::from(monitor.height.saturating_sub(1).max(1)),
+                    );
+                } else {
+                    let (gx, gy) = super::map_pointer_to_monitor(monitor, *x_or_dx, *y_or_dy);
+                    state.last_abs_x = gx;
+                    state.last_abs_y = gy;
+                    state.seeded_abs = true;
+                }
+                let px = state.last_abs_x.round() as c_int;
+                let py = state.last_abs_y.round() as c_int;
+                let (_, had_err) = conn.x11.with_error_trap(|| unsafe {
+                    if *relative {
+                        if *x_or_dx != 0 || *y_or_dy != 0 {
+                            let _ = (conn.xtst.fake_rel_motion)(
+                                conn.dpy,
+                                *x_or_dx as c_int,
+                                *y_or_dy as c_int,
+                                0,
+                            );
+                        }
+                    } else {
+                        // `screen = -1` targets global RandR/Xinerama root coordinates across all monitors.
+                        let _ = (conn.xtst.fake_motion)(conn.dpy, -1, px, py, 0);
+                    }
+                    for (mask, btn) in [
+                        (0x01u8, 1u32), // Left
+                        (0x02, 3),      // Right
+                        (0x04, 2),      // Middle
+                        (0x08, 8),      // Back
+                        (0x10, 9),      // Forward
+                    ] {
+                        if (changed & mask) != 0 {
+                            let is_press = c_int::from((cur_btns & mask) != 0);
+                            let _ = (conn.xtst.fake_button)(conn.dpy, btn, is_press, 0);
+                        }
+                    }
+                    let _ = (conn.x11.flush)(conn.dpy);
+                });
+                if had_err { Err(()) } else { Ok(()) }
+            })
+            .is_some();
+            if ok {
+                state.last_buttons = cur_btns;
+            }
+            ok
+        }
+        KrpInputPacket::WheelScroll { .. } => {
+            let (sx, sy) = wheel_clicks;
+            if sx == 0 && sy == 0 {
+                return true;
+            }
+            with_xtest_conn(|conn| {
+                let (_, had_err) = conn.x11.with_error_trap(|| unsafe {
+                    if sy != 0 {
+                        let btn: c_uint = if sy > 0 { 4 } else { 5 };
+                        for _ in 0..sy.unsigned_abs() {
+                            let _ = (conn.xtst.fake_button)(conn.dpy, btn, 1, 0);
+                            let _ = (conn.xtst.fake_button)(conn.dpy, btn, 0, 0);
+                        }
+                    }
+                    if sx != 0 {
+                        let btn: c_uint = if sx > 0 { 7 } else { 6 };
+                        for _ in 0..sx.unsigned_abs() {
+                            let _ = (conn.xtst.fake_button)(conn.dpy, btn, 1, 0);
+                            let _ = (conn.xtst.fake_button)(conn.dpy, btn, 0, 0);
+                        }
+                    }
+                    let _ = (conn.x11.flush)(conn.dpy);
+                });
+                if had_err { Err(()) } else { Ok(()) }
+            })
+            .is_some()
+        }
+        KrpInputPacket::HidKey {
+            usb_hid_usage,
+            pressed,
+            ..
+        } => {
+            let Some(keysym) = hid_usage_to_x11_keysym(*usb_hid_usage) else {
+                return true;
+            };
+            with_xtest_conn(|conn| {
+                if conn.send_key_sym(keysym, *pressed) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .is_some()
+        }
+        KrpInputPacket::TextCommit(text) => {
+            if text.is_empty() {
+                return true;
+            }
+            let all_ascii_typable = text.chars().all(|c| ascii_char_to_x11_keysym(c).is_some());
+            if all_ascii_typable {
+                let ok = with_xtest_conn(|conn| {
+                    let shift_kc = conn.resolve_keycode(0xFFE1);
+                    let (_, had_err) = conn.x11.with_error_trap(|| unsafe {
+                        let mut chars = text.chars().peekable();
+                        while let Some(ch) = chars.next() {
+                            if ch == '\r' && chars.peek() == Some(&'\n') {
+                                let _ = chars.next();
+                            }
+                            if let Some((ks, need_shift)) = ascii_char_to_x11_keysym(ch)
+                                && let Some(kc) = conn.resolve_keycode(ks)
+                            {
+                                if need_shift && let Some(skc) = shift_kc {
+                                    let _ = (conn.xtst.fake_key)(conn.dpy, skc, 1, 0);
+                                }
+                                let _ = (conn.xtst.fake_key)(conn.dpy, kc, 1, 0);
+                                let _ = (conn.xtst.fake_key)(conn.dpy, kc, 0, 0);
+                                if need_shift && let Some(skc) = shift_kc {
+                                    let _ = (conn.xtst.fake_key)(conn.dpy, skc, 0, 0);
+                                }
+                            }
+                        }
+                        let _ = (conn.x11.flush)(conn.dpy);
+                    });
+                    if had_err { Err(()) } else { Ok(()) }
+                })
+                .is_some();
+                if ok {
+                    return true;
+                }
+            } else if has_x11_env()
+                && command_exists("xdotool")
+                && run_command_stdout_bounded(
+                    "xdotool",
+                    &["type", "--clearmodifiers", "--delay", "0", "--", text],
+                    Duration::from_millis(1500),
+                    1024,
+                )
+                .is_some()
+            {
+                return true;
+            }
+            // Unicode fallback when xdotool is absent: stage into clipboard and paste Ctrl+V
+            set_clipboard(text).is_ok()
+                && with_xtest_conn(|conn| {
+                    if conn.tap_combo_keysyms(&[0xFFE3], 0x0076) {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                })
+                .is_some()
+        }
+        KrpInputPacket::NavAction(code) => match code {
+            NavActionCode::LockScreen => {
+                let _ = send_key_combo("lock_screen");
+                true
+            }
+            NavActionCode::WakeScreen => {
+                let _ = send_key_combo("wake_screen");
+                true
+            }
+            NavActionCode::Back => with_xtest_conn(|conn| {
+                if conn.tap_combo_keysyms(&[], 0xFF1B) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .is_some(),
+            NavActionCode::VolumeUp => with_xtest_conn(|conn| {
+                if conn.tap_combo_keysyms(&[], 0x1008_FF13) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .is_some(),
+            NavActionCode::VolumeDown => with_xtest_conn(|conn| {
+                if conn.tap_combo_keysyms(&[], 0x1008_FF11) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .is_some(),
+            _ => true,
+        },
+        KrpInputPacket::Gamepad { .. }
+        | KrpInputPacket::Multitouch { .. }
+        | KrpInputPacket::ReleaseAll => true,
+    }
+}
+
+pub fn dispatch_input(
+    monitor: &DesktopMonitorInfo,
+    state: &mut DesktopInputState,
+    packet: &KrpInputPacket,
+) -> Result<(), String> {
+    if matches!(packet, KrpInputPacket::ReleaseAll) {
+        let held_btns = state.last_buttons;
+        state.last_buttons = 0;
+        state.held_modifier_mask = 0;
+        #[cfg(target_os = "linux")]
+        if !cfg!(test) {
+            let _ = with_existing_uinput_injector(|inj| {
+                inj.release_all_modifiers_and_buttons(true);
+            });
+        }
+        release_all_modifiers();
+        #[cfg(target_os = "linux")]
+        if held_btns != 0 && !cfg!(test) {
+            let _ = with_xtest_conn(|conn| {
+                let (_, had_err) = conn.x11.with_error_trap(|| unsafe {
+                    for (mask, btn) in [
+                        (0x01u8, 1u32),
+                        (0x02, 3),
+                        (0x04, 2),
+                        (0x08, 8),
+                        (0x10, 9),
+                    ] {
+                        if (held_btns & mask) != 0 {
+                            let _ = (conn.xtst.fake_button)(conn.dpy, btn, 0, 0);
+                        }
+                    }
+                    let _ = (conn.x11.flush)(conn.dpy);
+                });
+                if had_err { Err(()) } else { Ok(()) }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (monitor, held_btns);
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if let KrpInputPacket::Multitouch { normalized, slots } = packet {
+            if let Some(slot) = slots.first() {
+                let (nx, ny) = if *normalized {
+                    (slot.x as i32, slot.y as i32)
+                } else {
+                    (
+                        ((slot.x as u64 * 65_535) / u64::from(monitor.width.max(1))) as i32,
+                        ((slot.y as u64 * 65_535) / u64::from(monitor.height.max(1))) as i32,
+                    )
+                };
+                let buttons = if slot.tracking_id < 0 || slot.pressure == 0 {
+                    0u8
+                } else {
+                    0x01u8
+                };
+                return dispatch_input(
+                    monitor,
+                    state,
+                    &KrpInputPacket::PointerMouse {
+                        relative: false,
+                        buttons,
+                        x_or_dx: nx,
+                        y_or_dy: ny,
+                    },
+                );
+            }
+            return Ok(());
+        }
+
+        if let KrpInputPacket::HidKey {
+            usb_hid_usage,
+            pressed,
+            ..
+        } = packet
+            && (0xE0..=0xE7).contains(usb_hid_usage)
+        {
+            let bit = 1u8 << (*usb_hid_usage - 0xE0);
+            if *pressed {
+                state.held_modifier_mask |= bit;
+            } else {
+                state.held_modifier_mask &= !bit;
+            }
+        }
+
+        let wheel_clicks = match packet {
+            KrpInputPacket::WheelScroll { line_units, dx, dy } => {
+                let clicks = compute_wheel_clicks(*line_units, *dx, *dy);
+                if clicks == (0, 0) {
+                    return Ok(());
+                }
+                clicks
+            }
+            _ => (0, 0),
+        };
+
+        // Session-aware input tiering:
+        // - Wayland (`XDG_SESSION_TYPE == "wayland"` or pure `WAYLAND_DISPLAY`):
+        //     Tier 1 `/dev/uinput` (`LinuxUinputInjector`) -> Tier 2 `ydotool`/`wtype` CLI -> Tier 3 XWayland `libXtst`.
+        // - Pure X11 (`XDG_SESSION_TYPE != "wayland"`):
+        //     Tier 1 `libXtst` (`X11InputConn`) -> Tier 2 `/dev/uinput` (`LinuxUinputInjector`) -> Tier 3 `xdotool`/`ydotool`.
+        if is_wayland_session() {
+            if try_dispatch_via_uinput(monitor, state, packet, wheel_clicks) {
+                return Ok(());
+            }
+            if command_exists("ydotool")
+                || (matches!(packet, KrpInputPacket::TextCommit(_)) && command_exists("wtype"))
+            {
+                return dispatch_input_cli_fallback(monitor, state, packet, Some(wheel_clicks));
+            }
+            if try_dispatch_via_xtest(monitor, state, packet, wheel_clicks) {
+                return Ok(());
+            }
+            dispatch_input_cli_fallback(monitor, state, packet, Some(wheel_clicks))
+        } else {
+            if try_dispatch_via_xtest(monitor, state, packet, wheel_clicks) {
+                return Ok(());
+            }
+            if try_dispatch_via_uinput(monitor, state, packet, wheel_clicks) {
+                return Ok(());
+            }
+            dispatch_input_cli_fallback(monitor, state, packet, Some(wheel_clicks))
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (monitor, state, packet);
+        Err("CAPABILITY_UNSUPPORTED: desktop GUI input injection is unavailable on this target".into())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn inject_combo_with_fallback(
+    mods_x11: &[u32],
+    main_x11: Option<u32>,
+    xdo_combo: &str,
+    ydo_keys: &[&str],
+) -> Result<(), String> {
+    let try_xtest = || {
+        with_xtest_conn(|conn| {
+            let ok = if let Some(main_ks) = main_x11 {
+                conn.tap_combo_keysyms(mods_x11, main_ks)
+            } else if let Some(&solo) = mods_x11.first() {
+                conn.tap_combo_keysyms(&[], solo)
+            } else {
+                false
+            };
+            if ok { Ok(()) } else { Err(()) }
+        })
+        .is_some()
+    };
+    let try_uinput = || {
+        !ydo_keys.is_empty()
+            && with_uinput_injector(|inj| {
+                if inj.exec_ydo_spec_sequence(ydo_keys) {
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            })
+            .is_some()
+    };
+
+    if is_wayland_session() {
+        if try_uinput() {
+            return Ok(());
+        }
+        if command_exists("ydotool") && !ydo_keys.is_empty() {
+            let mut args = Vec::with_capacity(1 + ydo_keys.len());
+            args.push("key");
+            args.extend_from_slice(ydo_keys);
+            if spawn_fire_and_forget("ydotool", &args) {
+                return Ok(());
+            }
+        }
+        if try_xtest() {
+            return Ok(());
+        }
+        if has_x11_env()
+            && command_exists("xdotool")
+            && spawn_fire_and_forget("xdotool", &["key", xdo_combo])
+        {
+            return Ok(());
+        }
+    } else {
+        if try_xtest() {
+            return Ok(());
+        }
+        if try_uinput() {
+            return Ok(());
+        }
+        if has_x11_env()
+            && command_exists("xdotool")
+            && spawn_fire_and_forget("xdotool", &["key", xdo_combo])
+        {
+            return Ok(());
+        }
+        if command_exists("ydotool") && !ydo_keys.is_empty() {
+            let mut args = Vec::with_capacity(1 + ydo_keys.len());
+            args.push("key");
+            args.extend_from_slice(ydo_keys);
+            if spawn_fire_and_forget("ydotool", &args) {
+                return Ok(());
+            }
+        }
+    }
+    Err("desktop_key_combo_unavailable".into())
+}
+
+pub fn send_key_combo(combo: &str) -> Result<String, String> {
+    let lower = combo.trim().to_ascii_lowercase();
+    if lower == "release_all_modifiers" || lower == "release_all" {
+        release_all_modifiers();
+        return Ok("released all modifiers".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        match lower.as_str() {
+            "lock_screen" | "win_l" => {
+                if run_command_stdout_bounded(
+                    "loginctl",
+                    &["lock-session"],
+                    Duration::from_millis(900),
+                    1024,
+                )
+                .is_some()
+                    || spawn_fire_and_forget("xdg-screensaver", &["lock"])
+                {
+                    return Ok("locked Linux session".into());
+                }
+                inject_combo_with_fallback(&[0xFFEB], Some(0x006C), "Super_L+l", &["125:1", "38:1", "38:0", "125:0"])?;
+                Ok("sent Super+L lock shortcut".into())
+            }
+            "wake_screen" => {
+                if has_x11_env() && command_exists("xset") {
+                    let _ = spawn_fire_and_forget("xset", &["dpms", "force", "on"]);
+                    let _ = spawn_fire_and_forget("xset", &["s", "reset"]);
+                }
+                Ok("woke Linux display".into())
+            }
+            "ctrl_alt_del" | "task_manager" | "force_quit" => {
+                inject_combo_with_fallback(
+                    &[0xFFE3, 0xFFE9],
+                    Some(0xFFFF),
+                    "Control_L+Alt_L+Delete",
+                    &["29:1", "56:1", "111:1", "111:0", "56:0", "29:0"],
+                )?;
+                Ok("sent Ctrl+Alt+Delete".into())
+            }
+            "alt_tab" | "cmd_tab" => {
+                inject_combo_with_fallback(
+                    &[0xFFE9],
+                    Some(0xFF09),
+                    "Alt_L+Tab",
+                    &["56:1", "15:1", "15:0", "56:0"],
+                )?;
+                Ok("sent Alt+Tab".into())
+            }
+            "super" | "win" | "mission_control" | "win_tab" | "cmd_space" | "spotlight" => {
+                inject_combo_with_fallback(&[0xFFEB], None, "Super_L", &["125:1", "125:0"])?;
+                Ok("sent Super".into())
+            }
+            "win_d" | "show_desktop" => {
+                inject_combo_with_fallback(
+                    &[0xFFEB],
+                    Some(0x0064),
+                    "Super_L+d",
+                    &["125:1", "32:1", "32:0", "125:0"],
+                )?;
+                Ok("sent Super+D".into())
+            }
+            "alt_f4" | "close_window" | "cmd_w" => {
+                inject_combo_with_fallback(
+                    &[0xFFE9],
+                    Some(0xFFC1),
+                    "Alt_L+F4",
+                    &["56:1", "62:1", "62:0", "56:0"],
+                )?;
+                Ok("sent Alt+F4".into())
+            }
+            "screenshot" => {
+                inject_combo_with_fallback(&[0xFF61], None, "Print", &["99:1", "99:0"])?;
+                Ok("sent PrintScreen".into())
+            }
+            "ctrl_c" | "cmd_c" | "copy" => {
+                inject_combo_with_fallback(
+                    &[0xFFE3],
+                    Some(0x0063),
+                    "Control_L+c",
+                    &["29:1", "46:1", "46:0", "29:0"],
+                )?;
+                Ok("sent Ctrl+C".into())
+            }
+            "ctrl_x" | "cmd_x" | "cut" => {
+                inject_combo_with_fallback(
+                    &[0xFFE3],
+                    Some(0x0078),
+                    "Control_L+x",
+                    &["29:1", "45:1", "45:0", "29:0"],
+                )?;
+                Ok("sent Ctrl+X".into())
+            }
+            "ctrl_v" | "cmd_v" | "paste" => {
+                inject_combo_with_fallback(
+                    &[0xFFE3],
+                    Some(0x0076),
+                    "Control_L+v",
+                    &["29:1", "47:1", "47:0", "29:0"],
+                )?;
+                Ok("sent Ctrl+V".into())
+            }
+            "ctrl_a" | "cmd_a" | "select_all" => {
+                inject_combo_with_fallback(
+                    &[0xFFE3],
+                    Some(0x0061),
+                    "Control_L+a",
+                    &["29:1", "30:1", "30:0", "29:0"],
+                )?;
+                Ok("sent Ctrl+A".into())
+            }
+            "ctrl_z" | "cmd_z" | "undo" => {
+                inject_combo_with_fallback(
+                    &[0xFFE3],
+                    Some(0x007A),
+                    "Control_L+z",
+                    &["29:1", "44:1", "44:0", "29:0"],
+                )?;
+                Ok("sent Ctrl+Z".into())
+            }
+            "ctrl_y" | "cmd_shift_z" | "redo" => {
+                inject_combo_with_fallback(
+                    &[0xFFE3, 0xFFE1],
+                    Some(0x007A),
+                    "Control_L+Shift_L+z",
+                    &["29:1", "42:1", "44:1", "44:0", "42:0", "29:0"],
+                )?;
+                Ok("sent Ctrl+Shift+Z".into())
+            }
+            "ctrl_s" | "cmd_s" | "save" => {
+                inject_combo_with_fallback(
+                    &[0xFFE3],
+                    Some(0x0073),
+                    "Control_L+s",
+                    &["29:1", "31:1", "31:0", "29:0"],
+                )?;
+                Ok("sent Ctrl+S".into())
+            }
+            "ctrl_f" | "cmd_f" | "find" => {
+                inject_combo_with_fallback(
+                    &[0xFFE3],
+                    Some(0x0066),
+                    "Control_L+f",
+                    &["29:1", "33:1", "33:0", "29:0"],
+                )?;
+                Ok("sent Ctrl+F".into())
+            }
+            "host_mute_on" => {
+                if !spawn_fire_and_forget("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "1"]) {
+                    let _ = spawn_fire_and_forget("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "1"]);
+                }
+                Ok("muted Linux audio output".into())
+            }
+            "host_mute_off" => {
+                if !spawn_fire_and_forget("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"]) {
+                    let _ = spawn_fire_and_forget("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "0"]);
+                }
+                Ok("unmuted Linux audio output".into())
+            }
+            other => Err(format!("unsupported Linux key combo '{other}'")),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("desktop_key_combo_unsupported".into())
+    }
+}
+
+// ============================================================================
+// 6. Non-Blocking Clipboard & Session Lock State
+// ============================================================================
+
+pub fn get_clipboard() -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        if !has_gui_session() {
+            return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
+        }
+        let candidates: &[(&str, &[&str])] = if has_wayland_env() {
+            &[
+                ("wl-paste", &["--no-newline", "--type", "text/plain;charset=utf-8"]),
+                ("wl-paste", &["--no-newline"]),
+                ("xclip", &["-selection", "clipboard", "-o"]),
+                ("xsel", &["--clipboard", "--output"]),
+            ]
+        } else {
+            &[
+                ("xclip", &["-selection", "clipboard", "-o"]),
+                ("xsel", &["--clipboard", "--output"]),
+                ("wl-paste", &["--no-newline"]),
+            ]
+        };
+        const MAX_CLIP_BYTES: usize = 4 * 1024 * 1024;
+        for &(bin, args) in candidates {
+            if !command_exists(bin) {
+                continue;
+            }
+            if let Some(out) =
+                run_command_stdout_bounded(bin, args, Duration::from_millis(850), MAX_CLIP_BYTES)
+            {
+                return Ok(String::from_utf8_lossy(&out).into_owned());
+            }
+        }
+        Err("CAPABILITY_UNSUPPORTED: install wl-clipboard (Wayland) or xclip / xsel (X11) to read Linux clipboard".into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(String::new())
+    }
+}
+
+pub fn set_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if !has_gui_session() {
+            return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
+        }
+        let candidates: &[(&str, &[&str])] = if has_wayland_env() {
+            &[
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard", "-i"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        } else {
+            &[
+                ("xclip", &["-selection", "clipboard", "-i"]),
+                ("xsel", &["--clipboard", "--input"]),
+                ("wl-copy", &[]),
+            ]
+        };
+        for &(bin, args) in candidates {
+            if !command_exists(bin) {
+                continue;
+            }
+            if run_command_stdin_detached_safe(
+                bin,
+                args,
+                text.as_bytes(),
+                Duration::from_millis(800),
+            ) {
+                return Ok(());
+            }
+        }
+        Err("CAPABILITY_UNSUPPORTED: install wl-clipboard (Wayland) or xclip / xsel (X11) to write Linux clipboard".into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = text;
+        Ok(())
+    }
+}
+
+// ============================================================================
+// 7. Display Modes, Virtual Display, Lock State & Privacy Blackout
+// ============================================================================
+
+#[cfg(target_os = "linux")]
+static LINUX_SAVED_MODES: OnceLock<Mutex<std::collections::HashMap<String, (u32, u32)>>> =
+    OnceLock::new();
+
+#[cfg(target_os = "linux")]
+struct XrandrOutputModes {
+    connector: String,
+    active: (u32, u32),
+    modes: Vec<(u32, u32)>,
+}
+
+#[cfg(target_os = "linux")]
+struct ParsedXrandrOutputEntry {
+    name: String,
+    is_primary: bool,
+    active: (u32, u32),
+    modes: Vec<(u32, u32)>,
+}
+
+#[cfg(target_os = "linux")]
+fn query_xrandr_output_modes(monitor: &DesktopMonitorInfo) -> Option<XrandrOutputModes> {
+    if !has_x11_env() {
+        return None;
+    }
+    let stdout =
+        run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)?;
+    let txt = String::from_utf8_lossy(&stdout);
+    let mut parsed: Vec<ParsedXrandrOutputEntry> = Vec::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_primary = false;
+    let mut cur_active: (u32, u32) = (0, 0);
+    let mut cur_modes: Vec<(u32, u32)> = Vec::new();
+
+    for line in txt.lines() {
+        if !line.starts_with(' ') && !line.starts_with('\t') {
+            if let Some(name) = cur_name.take() {
+                parsed.push(ParsedXrandrOutputEntry {
+                    name,
+                    is_primary: cur_primary,
+                    active: cur_active,
+                    modes: std::mem::take(&mut cur_modes),
+                });
+            }
+            if line.contains(" connected") {
+                let mut it = line.split_whitespace();
+                if let Some(name) = it.next() {
+                    cur_name = Some(name.to_owned());
+                    cur_primary = line.contains(" primary ");
+                    cur_active = (0, 0);
+                }
+            }
+        } else if cur_name.is_some() {
+            let trimmed = line.trim();
+            if let Some(res_tok) = trimmed.split_whitespace().next()
+                && let Some((ws, hs)) = res_tok.split_once('x')
+                && let (Ok(w), Ok(h)) = (ws.parse::<u32>(), hs.parse::<u32>())
+            {
+                if trimmed.contains('*') {
+                    cur_active = (w, h);
+                }
+                if w >= 800 && h >= 600 && !cur_modes.contains(&(w, h)) {
+                    cur_modes.push((w, h));
+                }
+            }
+        }
+    }
+    if let Some(name) = cur_name.take() {
+        parsed.push(ParsedXrandrOutputEntry {
+            name,
+            is_primary: cur_primary,
+            active: cur_active,
+            modes: cur_modes,
+        });
+    }
+    if parsed.is_empty() {
+        return None;
+    }
+    let target_conn = extract_connector_from_monitor_name(&monitor.name);
+    let selected = target_conn
+        .and_then(|tc| parsed.iter().find(|e| e.name == tc))
+        .or_else(|| parsed.iter().find(|e| fnv1a_str_id(&e.name) == monitor.native_id))
+        .or_else(|| parsed.iter().find(|e| e.active == (monitor.width, monitor.height)))
+        .or_else(|| parsed.iter().find(|e| e.is_primary))
+        .or_else(|| parsed.first())?;
+    let active = if selected.active.0 >= 320 && selected.active.1 >= 240 {
+        selected.active
+    } else {
+        (monitor.width, monitor.height)
+    };
+    Some(XrandrOutputModes {
+        connector: selected.name.clone(),
+        active,
+        modes: selected.modes.clone(),
+    })
+}
+
+#[allow(clippy::type_complexity)]
+pub fn list_monitor_display_modes(
+    monitor: &DesktopMonitorInfo,
+) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(info) = query_xrandr_output_modes(monitor) else {
+            let cur = (monitor.width, monitor.height);
+            return Ok((
+                cur,
+                cur,
+                vec![kuku_proto::DisplayResolutionOption {
+                    width: cur.0,
+                    height: cur.1,
+                    is_native: true,
+                }],
+            ));
+        };
+        let mut unique = info.modes;
+        let cur = info.active;
+        let orig = LINUX_SAVED_MODES
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .ok()
+            .and_then(|g| g.get(&info.connector).copied())
+            .unwrap_or(cur);
+        if !unique.contains(&orig) {
+            unique.push(orig);
+        }
+        if !unique.contains(&cur) {
+            unique.push(cur);
+        }
+        unique.sort_by(|a, b| (b.0 as u64 * b.1 as u64).cmp(&(a.0 as u64 * a.1 as u64)));
+        let modes = unique
+            .into_iter()
+            .take(40)
+            .map(|(w, h)| kuku_proto::DisplayResolutionOption {
+                width: w,
+                height: h,
+                is_native: (w, h) == orig,
+            })
+            .collect();
+        Ok((cur, orig, modes))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let cur = (monitor.width, monitor.height);
+        Ok((
+            cur,
+            cur,
+            vec![kuku_proto::DisplayResolutionOption {
+                width: cur.0,
+                height: cur.1,
+                is_native: true,
+            }],
+        ))
+    }
+}
+
+pub fn set_monitor_display_resolution(
+    monitor: &DesktopMonitorInfo,
+    width: u32,
+    height: u32,
+) -> Result<(u32, u32), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(info) = query_xrandr_output_modes(monitor) else {
+            return Err("当前系统暂不支持远程切换物理屏幕分辨率".into());
+        };
+        let out_name = info.connector;
+        let cur = info.active;
+        let modes = info.modes;
+        let saved_lock =
+            LINUX_SAVED_MODES.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        if width == 0 || height == 0 {
+            let saved = saved_lock
+                .lock()
+                .ok()
+                .and_then(|mut g| g.remove(&out_name))
+                .unwrap_or(cur);
+            let mode_arg = format!("{}x{}", saved.0, saved.1);
+            let status = Command::new("xrandr")
+                .args(["--output", &out_name, "--mode", &mode_arg])
+                .status()
+                .map_err(|e| format!("xrandr 恢复分辨率失败: {e}"))?;
+            if !status.success() {
+                return Err(format!("xrandr 恢复分辨率 {mode_arg} 失败"));
+            }
+            invalidate_monitor_cache();
+            return Ok(saved);
+        }
+
+        if let Ok(mut g) = saved_lock.lock() {
+            g.entry(out_name.clone()).or_insert(cur);
+        }
+
+        let (chosen_w, chosen_h) = if modes.contains(&(width, height)) {
+            (width, height)
+        } else if let Some(&(bw, bh)) = modes.iter().min_by(|a, b| {
+            let pa = super::score_display_mode_fit(width, height, a.0, a.1);
+            let pb = super::score_display_mode_fit(width, height, b.0, b.1);
+            pa.partial_cmp(&pb).unwrap_or(std::cmp::Ordering::Equal)
+        }) {
+            (bw, bh)
+        } else {
+            (width, height)
+        };
+
+        let mode_arg = format!("{chosen_w}x{chosen_h}");
+        let status = Command::new("xrandr")
+            .args(["--output", &out_name, "--mode", &mode_arg])
+            .status()
+            .map_err(|e| format!("xrandr 切换分辨率失败: {e}"))?;
+        if !status.success() {
+            return Err(format!("xrandr 不支持切换至 {chosen_w}×{chosen_h}"));
+        }
+        invalidate_monitor_cache();
+        Ok((chosen_w, chosen_h))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (monitor, width, height);
+        Err("当前系统暂不支持远程切换物理屏幕分辨率".into())
+    }
+}
+
+pub fn restore_all_display_resolutions() {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(lock) = LINUX_SAVED_MODES.get()
+            && let Ok(mut g) = lock.lock()
+        {
+            for (out_name, (w, h)) in g.drain() {
+                let mode_arg = format!("{w}x{h}");
+                let _ = Command::new("xrandr")
+                    .args(["--output", &out_name, "--mode", &mode_arg])
+                    .status();
+            }
+        }
+        let _ = remove_virtual_display("all");
+        invalidate_monitor_cache();
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_VIRTUAL_OUTPUTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+pub fn create_virtual_display(
+    width: u32,
+    height: u32,
+    refresh_rate: u32,
+    _hi_dpi: bool,
+    _name: Option<&str>,
+) -> Result<String, String> {
+    #[cfg(target_os = "linux")]
+    {
+        if list_monitors().is_empty() {
+            return Err("CAPABILITY_UNSUPPORTED: Linux desktop screen capture is inactive".into());
+        }
+        let w = width.clamp(800, 3840);
+        let h = height.clamp(600, 2160);
+        let hz = refresh_rate.clamp(30, 144);
+        let Some(stdout) =
+            run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)
+        else {
+            return Err("VIRTUAL_DISPLAY_XRANDR_MISSING: xrandr is unavailable or host is Wayland-only".into());
+        };
+        let txt = String::from_utf8_lossy(&stdout);
+        let mut primary_out: Option<String> = None;
+        let mut disconnected_virt: Option<String> = None;
+        for line in txt.lines() {
+            let trimmed = line.trim();
+            if trimmed.contains(" connected") && primary_out.is_none() {
+                primary_out = trimmed.split_whitespace().next().map(str::to_owned);
+            } else if trimmed.contains(" disconnected")
+                && let Some(name) = trimmed.split_whitespace().next()
+                && is_virtual_connector_name(name)
+            {
+                disconnected_virt = Some(name.to_owned());
+                break;
+            }
+        }
+        let Some(vout) = disconnected_virt else {
+            return Err("VIRTUAL_DISPLAY_NO_FREE_OUTPUT: no disconnected VIRTUAL output exposed by X11 driver".into());
+        };
+        let mode_name = format!("KuKu_{w}x{h}_{hz}");
+        if let Ok(cvt) = Command::new("cvt")
+            .args([w.to_string(), h.to_string(), hz.to_string()])
+            .output()
+        {
+            let cvt_txt = String::from_utf8_lossy(&cvt.stdout);
+            if let Some(modeline) = cvt_txt.lines().find(|l| l.trim_start().starts_with("Modeline")) {
+                let parts: Vec<&str> = modeline.split_whitespace().skip(2).collect();
+                if !parts.is_empty() {
+                    let mut newmode_args = vec!["--newmode", &mode_name];
+                    newmode_args.extend(parts);
+                    let _ = Command::new("xrandr").args(&newmode_args).status();
+                }
+            }
+        }
+        let _ = Command::new("xrandr")
+            .args(["--addmode", &vout, &mode_name])
+            .status();
+        let mut enable_args = vec![
+            "--output".to_owned(),
+            vout.clone(),
+            "--mode".to_owned(),
+            mode_name,
+        ];
+        if let Some(p) = primary_out {
+            enable_args.push("--right-of".into());
+            enable_args.push(p);
+        }
+        let ok = Command::new("xrandr")
+            .args(&enable_args)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            return Err(format!("VIRTUAL_DISPLAY_ENABLE_FAILED: failed to enable virtual output {vout}"));
+        }
+        let store = LINUX_VIRTUAL_OUTPUTS.get_or_init(|| Mutex::new(Vec::new()));
+        if let Ok(mut g) = store.lock()
+            && !g.contains(&vout)
+        {
+            g.push(vout.clone());
+        }
+        invalidate_monitor_cache();
+        let mons = list_monitors();
+        let resolved_id = mons
+            .iter()
+            .find(|m| m.native_id == fnv1a_str_id(&vout))
+            .map(|m| m.id.clone())
+            .unwrap_or_else(|| format!("display-{}", mons.len().saturating_sub(1)));
+        Ok(resolved_id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (width, height, refresh_rate);
+        Err("CAPABILITY_UNSUPPORTED: virtual displays are unavailable on this target".into())
+    }
+}
+
+pub fn remove_virtual_display(_target_id: &str) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let outputs = LINUX_VIRTUAL_OUTPUTS
+            .get()
+            .and_then(|lk| lk.lock().ok())
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for name in outputs {
+            let _ = Command::new("xrandr")
+                .args(["--output", &name, "--off"])
+                .status();
+        }
+        invalidate_monitor_cache();
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
+pub fn query_session_lock_state() -> (bool, bool) {
+    #[cfg(target_os = "linux")]
+    {
+        let logged_in = has_gui_session() || non_empty_env("XDG_SESSION_ID").is_some();
+        if let Some(out) = run_command_stdout_bounded(
+            "loginctl",
+            &["show-session", "auto", "-p", "LockedHint", "--value"],
+            Duration::from_millis(700),
+            4096,
+        ) && let Some(locked) = parse_loginctl_locked_hint(&String::from_utf8_lossy(&out))
+        {
+            return (true, locked);
+        }
+        if let Some(sid) = non_empty_env("XDG_SESSION_ID")
+            && let Some(out) = run_command_stdout_bounded(
+                "loginctl",
+                &["show-session", &sid, "-p", "LockedHint"],
+                Duration::from_millis(700),
+                4096,
+            )
+            && let Some(locked) = parse_loginctl_locked_hint(&String::from_utf8_lossy(&out))
+        {
+            return (true, locked);
+        }
+        (logged_in, false)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (true, false)
+    }
+}
+
+pub fn inspect_ui_tree(
+    _monitor: &DesktopMonitorInfo,
+    _max_depth: u8,
+    _max_nodes: u16,
+    _clickable_only: bool,
+) -> Result<(String, u32, u32, Vec<kuku_proto::UiNodeSummary>, bool), String> {
+    Err("CAPABILITY_UNSUPPORTED: semantic UI tree is not exposed on this desktop environment".into())
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_DIMMED_OUTPUTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+/// Linux X11 Privacy Screen Blackout via hardware CRTC LUT brightness (`xrandr --brightness 0.0`):
+/// Dims physical connected outputs to pure black while keeping the X11 framebuffer 100% visible
+/// to remote capture and mouse/keyboard input completely unaffected.
+pub fn set_privacy_blackout(enabled: bool) {
+    #[cfg(target_os = "linux")]
+    {
+        if cfg!(test) || !has_x11_env() {
+            return;
+        }
+        if enabled && list_monitors().is_empty() {
+            return;
+        }
+        let store = LINUX_DIMMED_OUTPUTS.get_or_init(|| Mutex::new(Vec::new()));
+        if enabled {
+            let mut dimmed = Vec::new();
+            if let Some(stdout) = run_command_stdout_bounded(
+                "xrandr",
+                &["--query"],
+                Duration::from_millis(900),
+                256 * 1024,
+            ) {
+                let txt = String::from_utf8_lossy(&stdout);
+                for line in txt.lines() {
+                    if line.contains(" connected")
+                        && let Some(name) = line.split_whitespace().next()
+                        && Command::new("xrandr")
+                            .args(["--output", name, "--brightness", "0.0"])
+                            .status()
+                            .is_ok_and(|s| s.success())
+                    {
+                        dimmed.push(name.to_owned());
+                    }
+                }
+            }
+            if let Ok(mut g) = store.lock() {
+                *g = dimmed;
+            }
+        } else {
+            let prev = store
+                .lock()
+                .ok()
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if !prev.is_empty() {
+                for name in prev {
+                    let _ = Command::new("xrandr")
+                        .args(["--output", &name, "--brightness", "1.0"])
+                        .status();
+                }
+            } else if let Some(stdout) = run_command_stdout_bounded(
+                "xrandr",
+                &["--query"],
+                Duration::from_millis(900),
+                256 * 1024,
+            ) {
+                let txt = String::from_utf8_lossy(&stdout);
+                for line in txt.lines() {
+                    if line.contains(" connected")
+                        && let Some(name) = line.split_whitespace().next()
+                    {
+                        let _ = Command::new("xrandr")
+                            .args(["--output", name, "--brightness", "1.0"])
+                            .status();
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = enabled;
+    }
+}
+
+// ============================================================================
+// Unit Tests (Cross-Platform Pure Parsers, Swizzle, PPM & KeySym Coverage)
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_xrandr_multi_monitor_primary_first_and_skips_lid_closed_outputs() {
+        let sample = "\
+Screen 0: minimum 8 x 8, current 4480 x 1440, maximum 32767 x 32767
+HDMI-0 connected 1920x1080+0+180 (normal left inverted right x axis y axis) 510mm x 287mm
+   1920x1080     60.00*+  50.00
+DP-0 connected primary 2560x1440+1920+0 (normal left inverted right x axis y axis) 597mm x 336mm
+   2560x1440     59.95 + 143.97*  120.00
+   1920x1080     60.00
+eDP-1 connected (normal left inverted right x axis y axis)
+VIRTUAL1 connected 1600x900+4480-120 (normal left inverted right x axis y axis) 0mm x 0mm
+   KuKu_1600x900_90  89.98 *+
+DP-2 disconnected (normal left inverted right x axis y axis)
+";
+        let mons = parse_xrandr_monitors(sample);
+        assert_eq!(mons.len(), 3);
+
+        // Primary DP-0 must be sorted first as `display-0`
+        assert_eq!(mons[0].id, "display-0");
+        assert!(mons[0].is_primary);
+        assert!(!mons[0].is_virtual);
+        assert_eq!((mons[0].width, mons[0].height), (2560, 1440));
+        assert_eq!((mons[0].origin_x, mons[0].origin_y), (1920, 0));
+        assert_eq!(mons[0].refresh_rate, 144);
+        assert!(mons[0].name.contains("DP-0"));
+
+        // Secondary HDMI-0 sorted next by `(origin_x=0, origin_y=180)`
+        assert_eq!(mons[1].id, "display-1");
+        assert!(!mons[1].is_primary);
+        assert!(!mons[1].is_virtual);
+        assert_eq!((mons[1].width, mons[1].height), (1920, 1080));
+        assert_eq!((mons[1].origin_x, mons[1].origin_y), (0, 180));
+        assert_eq!(mons[1].refresh_rate, 60);
+
+        // Virtual output with negative Y offset and space-separated `*+` rate
+        assert_eq!(mons[2].id, "display-2");
+        assert!(mons[2].is_virtual);
+        assert_eq!((mons[2].width, mons[2].height), (1600, 900));
+        assert_eq!((mons[2].origin_x, mons[2].origin_y), (4480, -120));
+        assert_eq!(mons[2].refresh_rate, 90);
+    }
+
+    #[test]
+    fn parses_drm_sysfs_fallback_monitors_deterministically() {
+        let entries = vec![
+            (
+                "card0-HDMI-A-1".to_owned(),
+                "connected\n".to_owned(),
+                "1920x1080\n1280x720\n".to_owned(),
+            ),
+            (
+                "card0-eDP-1".to_owned(),
+                "connected\n".to_owned(),
+                "2880x1800p120\n1920x1200\n".to_owned(),
+            ),
+            (
+                "card0-DP-2".to_owned(),
+                "disconnected\n".to_owned(),
+                String::new(),
+            ),
+        ];
+        let mons = parse_drm_sysfs_monitors(&entries);
+        assert_eq!(mons.len(), 2);
+        assert_eq!(mons[0].id, "display-0");
+        assert!(mons[0].is_primary);
+        assert_eq!((mons[0].width, mons[0].height, mons[0].refresh_rate), (2880, 1800, 120));
+        assert_eq!(mons[0].origin_x, 0);
+
+        assert_eq!(mons[1].id, "display-1");
+        assert!(!mons[1].is_primary);
+        assert_eq!((mons[1].width, mons[1].height, mons[1].refresh_rate), (1920, 1080, 60));
+        assert_eq!(mons[1].origin_x, 2880);
+    }
+
+    #[test]
+    fn parses_binary_ppm_p6_with_comments_into_rgba() {
+        let mut ppm = b"P6\n# grim raw capture\n3 2\n# max channel value\n255\n".to_vec();
+        ppm.extend_from_slice(&[
+            255, 0, 128,   // (0,0)
+            10, 20, 30,    // (1,0)
+            40, 50, 60,    // (2,0)
+            70, 80, 90,    // (0,1)
+            100, 110, 120, // (1,1)
+            200, 210, 220, // (2,1)
+        ]);
+        let (w, h, rgba) = parse_ppm_p6_to_rgba(&ppm).expect("valid PPM P6 must decode");
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(rgba.len(), 3 * 2 * 4);
+        assert_eq!(&rgba[0..4], &[255, 0, 128, 255]);
+        assert_eq!(&rgba[4..8], &[10, 20, 30, 255]);
+        assert_eq!(&rgba[20..24], &[200, 210, 220, 255]);
+
+        assert!(parse_ppm_p6_to_rgba(b"P3\n2 2\n255\n").is_err());
+        assert!(parse_ppm_p6_to_rgba(b"P6\n4 4\n255\nshort").is_err());
+    }
+
+    #[test]
+    fn swizzles_strided_bgrx_rgbx_and_rgb565_ximages_cleanly() {
+        // 2x2 BGRX with 16-byte padded stride (`width*4 = 8`, `stride = 16`)
+        let mut padded_bgrx = vec![0u8; 2 * 16];
+        // Row 0: pixel(0,0) = B:10, G:20, R:30; pixel(1,0) = B:40, G:50, R:60
+        padded_bgrx[0..8].copy_from_slice(&[10, 20, 30, 0, 40, 50, 60, 128]);
+        // Row 1 at offset 16: pixel(0,1) = B:70, G:80, R:90; pixel(1,1) = B:100, G:110, R:120
+        padded_bgrx[16..24].copy_from_slice(&[70, 80, 90, 255, 100, 110, 120, 0]);
+
+        let mut rgba = Vec::new();
+        assert!(swizzle_bgra_to_rgba_into(
+            &padded_bgrx,
+            X11RasterFormat {
+                width: 2,
+                height: 2,
+                stride: 16,
+                bits_per_pixel: 32,
+                red_mask: 0x00FF_0000,
+                blue_mask: 0x0000_00FF,
+            },
+            &mut rgba,
+        ));
+        assert_eq!(
+            rgba,
+            vec![
+                30, 20, 10, 255, 60, 50, 40, 255, // row 0
+                90, 80, 70, 255, 120, 110, 100, 255, // row 1
+            ]
+        );
+
+        let h1 = hash_rgba_dirty_grid(&rgba, 2, 2);
+        rgba[9] ^= 0x01;
+        let h2 = hash_rgba_dirty_grid(&rgba, 2, 2);
+        assert_ne!(h1, h2, "1-bit pixel delta must change dirty-grid hash");
+    }
+
+    #[test]
+    fn hid_usage_and_cursor_tables_cover_full_keyboard_and_xfixes_shapes() {
+        assert_eq!(hid_usage_to_x11_keysym(0x04), Some(0x0061)); // 'a'
+        assert_eq!(hid_usage_to_x11_keysym(0x1D), Some(0x007A)); // 'z'
+        assert_eq!(hid_usage_to_x11_keysym(0x28), Some(0xFF0D)); // Return
+        assert_eq!(hid_usage_to_x11_keysym(0x3A), Some(0xFFBE)); // F1
+        assert_eq!(hid_usage_to_x11_keysym(0x45), Some(0xFFC9)); // F12
+        assert_eq!(hid_usage_to_x11_keysym(0x4F), Some(0xFF53)); // Right
+        assert_eq!(hid_usage_to_x11_keysym(0x58), Some(0xFF8D)); // KP_Enter
+        assert_eq!(hid_usage_to_x11_keysym(0xE0), Some(0xFFE3)); // Control_L
+        assert_eq!(hid_usage_to_x11_keysym(0xE3), Some(0xFFEB)); // Super_L
+        assert_eq!(hid_usage_to_x11_keysym(0xE7), Some(0xFFEC)); // Super_R
+
+        assert_eq!(hid_usage_to_linux_evdev_keycode(0x04), Some(30)); // KEY_A
+        assert_eq!(hid_usage_to_linux_evdev_keycode(0x28), Some(28)); // KEY_ENTER
+        assert_eq!(hid_usage_to_linux_evdev_keycode(0xE3), Some(125)); // KEY_LEFTMETA
+
+        assert_eq!(ascii_char_to_x11_keysym('A'), Some((b'a' as u32, true)));
+        assert_eq!(ascii_char_to_x11_keysym('@'), Some((b'2' as u32, true)));
+        assert_eq!(ascii_char_to_x11_keysym('/'), Some((0x002F, false)));
+
+        assert_eq!(classify_xfixes_cursor_name("xterm"), Some(CursorShapeKind::Text));
+        assert_eq!(classify_xfixes_cursor_name("hand2"), Some(CursorShapeKind::Pointer));
+        assert_eq!(
+            classify_xfixes_cursor_name("sb_h_double_arrow"),
+            Some(CursorShapeKind::EwResize)
+        );
+        assert_eq!(classify_xfixes_cursor_name("watch"), Some(CursorShapeKind::Wait));
+        assert_eq!(classify_xfixes_cursor_name("crosshair"), Some(CursorShapeKind::Crosshair));
+
+        assert_eq!(parse_loginctl_locked_hint("yes\n"), Some(true));
+        assert_eq!(parse_loginctl_locked_hint("LockedHint=no\n"), Some(false));
+    }
+
+    #[test]
+    fn uinput_kernel_abi_layouts_evdev_ascii_and_wayland_tiering_are_exact() {
+        // Verify exact C `<linux/uinput.h>` struct sizes & `_IOW` ioctl numbers
+        assert_eq!(std::mem::size_of::<uinput_abi::LinuxInputId>(), 8);
+        assert_eq!(std::mem::size_of::<uinput_abi::LinuxUinputSetup>(), 92);
+        assert_eq!(std::mem::size_of::<uinput_abi::LinuxInputAbsInfo>(), 24);
+        assert_eq!(std::mem::size_of::<uinput_abi::LinuxUinputAbsSetup>(), 28);
+        assert_eq!(uinput_abi::UI_DEV_CREATE, 0x5501);
+        assert_eq!(uinput_abi::UI_DEV_DESTROY, 0x5502);
+        assert_eq!(uinput_abi::UI_DEV_SETUP, 0x405c_5503);
+        assert_eq!(uinput_abi::UI_ABS_SETUP, 0x401c_5504);
+        assert_eq!(uinput_abi::UI_SET_EVBIT, 0x4004_5564);
+        assert_eq!(uinput_abi::UI_SET_KEYBIT, 0x4004_5565);
+        assert_eq!(uinput_abi::UI_SET_RELBIT, 0x4004_5566);
+        assert_eq!(uinput_abi::UI_SET_ABSBIT, 0x4004_5567);
+        assert_eq!((uinput_abi::EV_KEY, uinput_abi::EV_REL, uinput_abi::EV_ABS), (1, 2, 3));
+        assert_eq!(
+            (
+                uinput_abi::REL_X,
+                uinput_abi::REL_Y,
+                uinput_abi::REL_HWHEEL,
+                uinput_abi::REL_WHEEL,
+                uinput_abi::ABS_X,
+                uinput_abi::ABS_Y,
+            ),
+            (0, 1, 6, 8, 0, 1)
+        );
+        assert_eq!(
+            [
+                uinput_abi::BTN_LEFT,
+                uinput_abi::BTN_RIGHT,
+                uinput_abi::BTN_MIDDLE,
+                uinput_abi::BTN_SIDE,
+                uinput_abi::BTN_EXTRA,
+                uinput_abi::BUS_USB,
+            ],
+            [0x110, 0x111, 0x112, 0x113, 0x114, 0x03]
+        );
+
+        let syn = uinput_abi::LinuxInputEvent::syn_report();
+        assert_eq!((syn.kind, syn.code, syn.value), (0, 0, 0));
+
+        // F13..F24 evdev codes must stay inside `1..=248`
+        assert_eq!(hid_usage_to_linux_evdev_keycode(0x68), Some(183));
+        assert_eq!(hid_usage_to_linux_evdev_keycode(0x73), Some(194));
+
+        // ASCII -> evdev `(keycode, needs_shift)` mapping
+        assert_eq!(ascii_char_to_linux_evdev('a'), Some((30, false)));
+        assert_eq!(ascii_char_to_linux_evdev('A'), Some((30, true)));
+        assert_eq!(ascii_char_to_linux_evdev('@'), Some((3, true)));
+        assert_eq!(ascii_char_to_linux_evdev('_'), Some((12, true)));
+        assert_eq!(ascii_char_to_linux_evdev('\n'), Some((28, false)));
+
+        // Session tiering: Wayland (even with XWayland DISPLAY) prefers `/dev/uinput` Tier 1;
+        // pure X11 (`XDG_SESSION_TYPE="x11"`) prefers `libXtst` Tier 1.
+        assert!(should_prefer_uinput_first(Some("wayland"), true, true));
+        assert!(should_prefer_uinput_first(Some("Wayland"), true, false));
+        assert!(should_prefer_uinput_first(None, true, false));
+        assert!(!should_prefer_uinput_first(Some("x11"), false, true));
+        assert!(!should_prefer_uinput_first(None, false, true));
+
+        // Multi-monitor `EV_ABS` (`0..=65535`) global compositor coordinate mapping
+        let m0 = DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "DP-1".into(),
+            width: 1920,
+            height: 1080,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 120,
+            is_primary: true,
+            is_virtual: false,
+            native_id: 1,
+        };
+        let m1 = DesktopMonitorInfo {
+            id: "display-1".into(),
+            name: "HDMI-1".into(),
+            width: 1920,
+            height: 1080,
+            origin_x: 1920,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: false,
+            is_virtual: false,
+            native_id: 2,
+        };
+        assert_eq!(
+            map_monitor_point_to_uinput_abs(&m0, std::slice::from_ref(&m0), 32_768, 16_384),
+            (32_768, 16_384)
+        );
+        let (right_x, right_y) =
+            map_monitor_point_to_uinput_abs(&m1, &[m0, m1.clone()], 65_535, 65_535);
+        assert_eq!((right_x, right_y), (65_535, 65_535));
+
+        // Hint surfaces `sudo usermod -aG input $USER` ONLY when `!input_ok`
+        assert!(format_linux_permission_hint(true, true, true, true, true).is_none());
+        let wayland_missing =
+            format_linux_permission_hint(true, true, false, true, false).expect("missing input hint");
+        assert!(wayland_missing.contains("sudo usermod -aG input $USER"));
+        let x11_missing =
+            format_linux_permission_hint(true, false, true, true, false).expect("missing x11 input hint");
+        assert!(x11_missing.contains("sudo usermod -aG input $USER"));
+    }
+}

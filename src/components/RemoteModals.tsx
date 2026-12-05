@@ -571,58 +571,186 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
   );
 }
 
+export interface LivePendingAuthState {
+  attemptId: string;
+  hostId: string;
+  hostName: string;
+  requestId: string;
+  timeoutSecs: number;
+  expiresAtMs: number;
+  credentialAccepted: boolean;
+  manualApprovalActive: boolean;
+}
+
 interface PinPromptModalProps {
   pinPrompt: {
     label: string;
     addr?: string;
     meshNode?: MeshNodeSummary;
+    meshTargetId?: string;
+    meshDest?: "window" | "wall" | "transfer" | "terminal" | "none";
     retryWithPin?: (pin: string) => void;
+    livePending?: LivePendingAuthState;
   } | null;
   pinPromptInput: string;
   setPinPromptInput: (v: string) => void;
+  submitting?: boolean;
+  errorMessage?: string | null;
+  onClearError?: () => void;
   onCancel: () => void;
-  onConfirm: () => void;
-  t: (key: string) => string;
+  onConfirm: (trustDevice?: boolean) => void;
+  t: (key: string, params?: Record<string, string | number>) => string;
 }
 
 export function PinPromptModal({
   pinPrompt,
   pinPromptInput,
   setPinPromptInput,
+  submitting = false,
+  errorMessage = null,
+  onClearError,
   onCancel,
   onConfirm,
   t,
 }: PinPromptModalProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const [trustDevice, setTrustDevice] = useState(true);
+
+  useEffect(() => {
+    if (!pinPrompt?.livePending) return;
+    setNowMs(Date.now());
+    setTrustDevice(true);
+    const id = window.setInterval(() => setNowMs(Date.now()), 500);
+    return () => window.clearInterval(id);
+  }, [pinPrompt?.livePending?.attemptId, pinPrompt?.livePending?.expiresAtMs]);
+
   if (!pinPrompt) return null;
+
+  const live = pinPrompt.livePending;
+  const secLeft = live ? Math.max(0, Math.ceil((live.expiresAtMs - nowMs) / 1000)) : 0;
+  const showCredentialInput = live ? live.credentialAccepted : true;
+
   return (
     <div className="kr-modal-backdrop" onClick={onCancel}>
       <div
         className="kr-card"
-        style={{ width: 360, maxWidth: "100%", display: "flex", flexDirection: "column", gap: 10 }}
+        style={{ width: 400, maxWidth: "94vw", display: "flex", flexDirection: "column", gap: 11 }}
         onClick={(e) => e.stopPropagation()}
       >
-        <div style={{ fontSize: 15, fontWeight: 700 }}>{t("stage.pinModalTitle")}</div>
-        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-          {pinPrompt.label} · {t("stage.pinModalHint")}
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+          <div style={{ fontSize: 15, fontWeight: 700 }}>
+            {live ? t("stage.authPendingTitle") : t("stage.pinModalTitle")}
+          </div>
+          <span style={{ fontSize: 12, color: "var(--text-muted)", fontWeight: 600 }}>
+            {pinPrompt.label}
+          </span>
         </div>
-        <input
-          autoFocus
-          className="kr-input"
-          type="password"
-          value={pinPromptInput}
-          onChange={(e) => setPinPromptInput(e.target.value)}
-          placeholder={t("hosts.pinPlaceholder")}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && pinPromptInput.trim()) onConfirm();
-          }}
-        />
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
-          <button className="kr-btn" onClick={onCancel}>
+
+        {live && live.manualApprovalActive !== false && (
+          <div
+            style={{
+              padding: "9px 11px",
+              borderRadius: 9,
+              background: "var(--accent-soft)",
+              border: "1px solid var(--accent-border)",
+              color: "var(--text-primary)",
+              fontSize: 12.5,
+              lineHeight: 1.5,
+              display: "flex",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            <span
+              style={{
+                width: 8,
+                height: 8,
+                borderRadius: 999,
+                background: "#6366f1",
+                boxShadow: "0 0 0 3px rgba(99, 102, 241, 0.2)",
+                flexShrink: 0,
+              }}
+            />
+            <span style={{ fontVariantNumeric: "tabular-nums" }}>
+              {t("stage.authPendingBanner", { sec: secLeft })}
+            </span>
+          </div>
+        )}
+
+        {showCredentialInput && (
+          <>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+              {live ? t("stage.authPendingInputHint") : `${pinPrompt.label} · ${t("stage.pinModalHint")}`}
+            </div>
+            <input
+              autoFocus
+              className="kr-input"
+              type="password"
+              disabled={submitting}
+              value={pinPromptInput}
+              onChange={(e) => {
+                if (errorMessage) onClearError?.();
+                setPinPromptInput(e.target.value);
+              }}
+              placeholder={t("stage.authDualCodePlaceholder")}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && pinPromptInput.trim() && !submitting) {
+                  onConfirm(trustDevice);
+                }
+              }}
+            />
+            {live && (
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: 11.5,
+                  color: "var(--text-secondary)",
+                  cursor: "pointer",
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={trustDevice}
+                  onChange={(e) => setTrustDevice(e.target.checked)}
+                />
+                <span>{t("stage.authTrustDeviceLabel")}</span>
+              </label>
+            )}
+          </>
+        )}
+
+        {errorMessage && (
+          <div
+            style={{
+              padding: "7px 10px",
+              borderRadius: 8,
+              background: "var(--danger-soft)",
+              border: "1px solid var(--danger-border)",
+              color: "var(--danger-text)",
+              fontSize: 12,
+              lineHeight: 1.45,
+            }}
+          >
+            {errorMessage}
+          </div>
+        )}
+
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
+          <button type="button" className="kr-btn" onClick={onCancel}>
             {t("app.cancel")}
           </button>
-          <button className="kr-btn primary" disabled={!pinPromptInput.trim()} onClick={onConfirm}>
-            {t("stage.pinConfirmBtn")}
-          </button>
+          {showCredentialInput && (
+            <button
+              type="button"
+              className="kr-btn primary"
+              disabled={submitting || !pinPromptInput.trim()}
+              onClick={() => onConfirm(trustDevice)}
+            >
+              {submitting ? t("hosts.connectingBtn") : t("stage.pinConfirmBtn")}
+            </button>
+          )}
         </div>
       </div>
     </div>

@@ -1,0 +1,2379 @@
+// macOS Desktop Host Implementation (`ScreenCaptureKit` + `CoreGraphics`)
+use super::*;
+use std::ffi::c_void;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::ptr;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGSize {
+    width: f64,
+    height: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CGRect {
+    origin: CGPoint,
+    size: CGSize,
+}
+
+const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_EVENT_LEFT_MOUSE_DOWN: u32 = 1;
+const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
+const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
+const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
+const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
+const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
+const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+
+const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
+const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
+const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+const K_CG_MOUSE_BUTTON_X1: u32 = 3;
+const K_CG_MOUSE_BUTTON_X2: u32 = 4;
+
+const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
+const K_CG_MOUSE_EVENT_DELTA_X: u32 = 4;
+const K_CG_MOUSE_EVENT_DELTA_Y: u32 = 5;
+
+const K_CG_SCROLL_UNIT_PIXEL: u32 = 0;
+const K_CG_SCROLL_UNIT_LINE: u32 = 1;
+const K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS: u32 = 88;
+const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1: u32 = 96;
+const K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2: u32 = 97;
+
+const K_CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
+const K_CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
+const K_CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
+const K_CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
+const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+
+static LAST_CAPTURE_SPEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "C" {
+    // From `src/macos_capture.m` (`ScreenCaptureKit` + TCC helpers)
+    fn kuku_macos_preflight_screen_capture() -> i32;
+    fn kuku_macos_probe_screen_capture_live() -> i32;
+    fn kuku_macos_request_screen_capture() -> i32;
+    fn kuku_macos_is_accessibility_trusted() -> i32;
+    fn kuku_macos_prompt_accessibility() -> i32;
+    fn kuku_macos_capture_start(display_id: u32, max_w: u32, max_h: u32, fps: u32) -> i32;
+    fn kuku_macos_capture_stop();
+    fn kuku_macos_capture_is_active() -> i32;
+    fn kuku_macos_capture_set_h264_mode(enabled: i32);
+    fn kuku_macos_capture_set_hevc_mode(enabled: i32);
+    fn kuku_macos_capture_set_h264_bitrate(bitrate_bps: u32);
+    fn kuku_macos_capture_set_max_height(max_h: u32);
+    fn kuku_macos_capture_set_fps(fps: u32);
+    fn kuku_macos_set_shows_cursor(show: bool);
+    fn kuku_macos_capture_request_h264_keyframe();
+    fn kuku_macos_capture_wake(wake_fps: u32);
+    fn kuku_macos_capture_take_video(
+        after_seq: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_seq: *mut u32,
+        out_is_key: *mut u8,
+        out_is_hevc: *mut u8,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn kuku_macos_capture_take_h264(
+        after_seq: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_seq: *mut u32,
+        out_is_key: *mut u8,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn kuku_macos_capture_take_audio_pcm24k(
+        after_seq: u32,
+        out_seq: *mut u32,
+        out_pcm960: *mut i16,
+    ) -> i32;
+    fn kuku_macos_capture_latest_seq() -> u32;
+    fn kuku_macos_capture_latest_h264_seq() -> u32;
+    fn kuku_macos_capture_take_rgba(
+        since_seq: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_seq: *mut u32,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
+    fn kuku_macos_free_buffer(ptr: *mut u8);
+    fn kuku_macos_query_cursor_state(
+        out_kind: *mut u8,
+        out_hot_x: *mut u16,
+        out_hot_y: *mut u16,
+        out_mask32: *mut u8,
+        out_mask_hx: *mut i32,
+        out_mask_hy: *mut i32,
+    ) -> i32;
+    fn kuku_macos_cache_custom_cursor_kind(classified_kind: u8);
+    fn kuku_macos_sync_power_assertion(listening: i32, active_controllers: i32);
+    fn kuku_macos_trigger_dock_action(kind: i32) -> i32;
+    fn kuku_macos_set_privacy_blackout(enabled: i32);
+    fn kuku_macos_capture_notify_display_resized(display_id: u32);
+    fn kuku_macos_copy_all_display_modes(display_id: u32) -> *const c_void;
+    fn kuku_macos_is_virtual_display(display_id: u32) -> i32;
+    fn kuku_macos_create_virtual_display(
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        hi_dpi: i32,
+        custom_name: *const i8,
+        out_display_id: *mut u32,
+    ) -> i32;
+    fn kuku_macos_remove_virtual_display(display_id: u32) -> i32;
+    fn kuku_macos_query_session_lock_state(
+        out_logged_in: *mut i32,
+        out_screen_locked: *mut i32,
+    ) -> i32;
+    fn kuku_macos_inspect_ui_tree_json(
+        mon_origin_x: i32,
+        mon_origin_y: i32,
+        mon_w: u32,
+        mon_h: u32,
+        max_depth: u8,
+        max_nodes: u16,
+        clickable_only: u8,
+    ) -> *mut u8;
+
+    // From CoreGraphics & CoreFoundation
+    fn CGGetActiveDisplayList(
+        max_displays: u32,
+        active_displays: *mut u32,
+        display_count: *mut u32,
+    ) -> i32;
+    fn CGMainDisplayID() -> u32;
+    fn CGDisplayBounds(display: u32) -> CGRect;
+    fn CGDisplayCopyDisplayMode(display: u32) -> *const c_void;
+    fn CGDisplayModeGetWidth(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetHeight(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
+    fn CGDisplayModeGetIOFlags(mode: *const c_void) -> u32;
+    fn CGDisplayModeIsUsableForDesktopGUI(mode: *const c_void) -> bool;
+    fn CGDisplayModeRetain(mode: *const c_void) -> *const c_void;
+    fn CGDisplayModeRelease(mode: *const c_void);
+    fn CGBeginDisplayConfiguration(config: *mut *mut c_void) -> i32;
+    fn CGConfigureDisplayWithDisplayMode(
+        config: *mut c_void,
+        display: u32,
+        mode: *const c_void,
+        options: *const c_void,
+    ) -> i32;
+    fn CGCompleteDisplayConfiguration(config: *mut c_void, option: u32) -> i32;
+    fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
+    fn CGRestorePermanentDisplayConfiguration();
+    fn CFArrayGetCount(the_array: *const c_void) -> isize;
+    fn CFArrayGetValueAtIndex(the_array: *const c_void, idx: isize) -> *const c_void;
+    fn CGEventCreateMouseEvent(
+        source: *const c_void,
+        mouse_type: u32,
+        mouse_cursor_position: CGPoint,
+        mouse_button: u32,
+    ) -> *mut c_void;
+    fn CGEventCreateScrollWheelEvent2(
+        source: *const c_void,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> *mut c_void;
+    fn CGEventSourceCreate(state_id: i32) -> *mut c_void;
+    fn CGEventCreate(source: *const c_void) -> *mut c_void;
+    fn CGEventGetLocation(event: *const c_void) -> CGPoint;
+    fn CGEventSetType(event: *mut c_void, event_type: u32);
+    fn CGEventCreateKeyboardEvent(
+        source: *const c_void,
+        virtual_key: u16,
+        key_down: bool,
+    ) -> *mut c_void;
+    fn CGEventKeyboardSetUnicodeString(
+        event: *mut c_void,
+        string_length: usize,
+        unicode_string: *const u16,
+    );
+    fn CGEventSetFlags(event: *mut c_void, flags: u64);
+    fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
+    fn CGEventSetDoubleValueField(event: *mut c_void, field: u32, value: f64);
+    fn CGEventPost(tap: u32, event: *mut c_void);
+    fn CFRelease(cf: *const c_void);
+}
+
+pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    let st = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if st != 0 || count == 0 {
+        return vec![DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "macOS Display 1".into(),
+            width: 1440,
+            height: 900,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 60,
+            is_primary: true,
+            is_virtual: false,
+            native_id: unsafe { CGMainDisplayID() } as u64,
+        }];
+    }
+    let main_id = unsafe { CGMainDisplayID() };
+    let mut out = Vec::with_capacity(count as usize);
+    for (idx, &did) in ids.iter().take(count as usize).enumerate() {
+        let bounds = unsafe { CGDisplayBounds(did) };
+        let hz = unsafe {
+            let mode = CGDisplayCopyDisplayMode(did);
+            if !mode.is_null() {
+                let rate = CGDisplayModeGetRefreshRate(mode);
+                CGDisplayModeRelease(mode);
+                if rate >= 30.0 {
+                    (rate.round() as u32).clamp(30, 144)
+                } else {
+                    60
+                }
+            } else {
+                60
+            }
+        };
+        let is_primary = did == main_id;
+        let is_virtual = unsafe { kuku_macos_is_virtual_display(did) != 0 };
+        out.push(DesktopMonitorInfo {
+            id: format!("display-{idx}"),
+            name: if is_virtual {
+                format!("Display {} (Virtual)", idx + 1)
+            } else if is_primary {
+                format!("Display {} (Primary)", idx + 1)
+            } else {
+                format!("Display {}", idx + 1)
+            },
+            width: (bounds.size.width.round().max(320.0)) as u32,
+            height: (bounds.size.height.round().max(240.0)) as u32,
+            origin_x: bounds.origin.x.round() as i32,
+            origin_y: bounds.origin.y.round() as i32,
+            refresh_rate: hz,
+            is_primary,
+            is_virtual,
+            native_id: did as u64,
+        });
+    }
+    out
+}
+
+pub fn create_virtual_display(
+    width: u32,
+    height: u32,
+    refresh_rate: u32,
+    hi_dpi: bool,
+    name: Option<&str>,
+) -> Result<String, String> {
+    let cname = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| std::ffi::CString::new(s).ok());
+    let name_ptr = cname.as_ref().map_or(ptr::null(), |c| c.as_ptr());
+    let mut out_did = 0u32;
+    let rc = unsafe {
+        kuku_macos_create_virtual_display(
+            width.clamp(800, 3840),
+            height.clamp(600, 2160),
+            refresh_rate.clamp(30, 144),
+            if hi_dpi { 1 } else { 0 },
+            name_ptr,
+            &mut out_did,
+        )
+    };
+    match rc {
+        0 if out_did != 0 => {
+            invalidate_monitor_topology_cache();
+            let mons = list_monitors();
+            let found_id = mons
+                .iter()
+                .find(|m| m.native_id == u64::from(out_did))
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| format!("display-{}", mons.len().saturating_sub(1)));
+            Ok(found_id)
+        }
+        -1 => Err("VIRTUAL_DISPLAY_OS_UNSUPPORTED: CGVirtualDisplay is unavailable on this macOS version".into()),
+        -2 => Err("VIRTUAL_DISPLAY_LIMIT_REACHED: maximum of 4 virtual displays reached".into()),
+        _ => Err("VIRTUAL_DISPLAY_CREATE_FAILED: failed to create macOS virtual display".into()),
+    }
+}
+
+pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
+    if target_id.trim().eq_ignore_ascii_case("all") || target_id.trim().is_empty() {
+        let _ = unsafe { kuku_macos_remove_virtual_display(0) };
+        invalidate_monitor_topology_cache();
+        return Ok(());
+    }
+    let mons = list_monitors();
+    let target = mons
+        .iter()
+        .find(|m| m.id == target_id)
+        .or_else(|| mons.iter().rev().find(|m| m.is_virtual))
+        .ok_or_else(|| "VIRTUAL_DISPLAY_NOT_FOUND: no virtual display found".to_owned())?;
+    if !target.is_virtual {
+        return Err("VIRTUAL_DISPLAY_PHYSICAL_PROTECTED: physical displays cannot be removed".into());
+    }
+    let rc = unsafe { kuku_macos_remove_virtual_display(target.native_id as u32) };
+    if rc == 0 {
+        invalidate_monitor_topology_cache();
+        Ok(())
+    } else {
+        Err("VIRTUAL_DISPLAY_REMOVE_FAILED: failed to remove virtual display".into())
+    }
+}
+
+pub fn query_session_lock_state() -> (bool, bool) {
+    let mut logged_in = 1i32;
+    let mut locked = 0i32;
+    unsafe {
+        let _ = kuku_macos_query_session_lock_state(&mut logged_in, &mut locked);
+    }
+    (logged_in != 0, locked != 0)
+}
+
+#[derive(serde::Deserialize)]
+struct MacUiTreeJson {
+    root_window: String,
+    #[serde(default)]
+    truncated: bool,
+    #[serde(default)]
+    nodes: Vec<kuku_proto::UiNodeSummary>,
+}
+
+pub fn inspect_ui_tree(
+    monitor: &DesktopMonitorInfo,
+    max_depth: u8,
+    max_nodes: u16,
+    clickable_only: bool,
+) -> Result<(String, u32, u32, Vec<kuku_proto::UiNodeSummary>, bool), String> {
+    let ptr = unsafe {
+        kuku_macos_inspect_ui_tree_json(
+            monitor.origin_x,
+            monitor.origin_y,
+            monitor.width,
+            monitor.height,
+            max_depth.clamp(1, 12),
+            max_nodes.clamp(8, 256),
+            u8::from(clickable_only),
+        )
+    };
+    if ptr.is_null() {
+        return Err("CAPABILITY_UNSUPPORTED: macOS Accessibility permission is not granted for UI tree inspection".into());
+    }
+    let json_str = unsafe {
+        let cstr = std::ffi::CStr::from_ptr(ptr.cast());
+        let s = cstr.to_string_lossy().into_owned();
+        kuku_macos_free_buffer(ptr);
+        s
+    };
+    let parsed: MacUiTreeJson = serde_json::from_str(&json_str)
+        .map_err(|e| format!("failed to parse macOS AX UI tree: {e}"))?;
+    Ok((
+        parsed.root_window,
+        monitor.width,
+        monitor.height,
+        parsed.nodes,
+        parsed.truncated,
+    ))
+}
+
+const K_CG_CONFIGURE_FOR_APP_ONLY: u32 = 0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MacDisplayModeSpec {
+    width: u32,
+    height: u32,
+    pixel_width: u32,
+    pixel_height: u32,
+    refresh_rate_milli: u32,
+    io_flags: u32,
+}
+
+impl MacDisplayModeSpec {
+    #[inline]
+    fn is_hidpi(self) -> bool {
+        self.pixel_width > self.width || self.pixel_height > self.height
+    }
+}
+
+struct MacSavedDisplayMode {
+    mode_ref: usize,
+    spec: MacDisplayModeSpec,
+}
+
+static MAC_SAVED_MODES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<u32, MacSavedDisplayMode>>,
+> = std::sync::OnceLock::new();
+
+unsafe fn read_cg_mode_spec(mode: *const c_void) -> Option<MacDisplayModeSpec> {
+    if mode.is_null() {
+        return None;
+    }
+    let w = unsafe { CGDisplayModeGetWidth(mode) } as u32;
+    let h = unsafe { CGDisplayModeGetHeight(mode) } as u32;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let px_w = (unsafe { CGDisplayModeGetPixelWidth(mode) } as u32).max(w);
+    let px_h = (unsafe { CGDisplayModeGetPixelHeight(mode) } as u32).max(h);
+    let hz = unsafe { CGDisplayModeGetRefreshRate(mode) };
+    let refresh_rate_milli = if hz >= 10.0 {
+        (hz * 1000.0).round() as u32
+    } else {
+        60_000
+    };
+    let io_flags = unsafe { CGDisplayModeGetIOFlags(mode) };
+    Some(MacDisplayModeSpec {
+        width: w,
+        height: h,
+        pixel_width: px_w,
+        pixel_height: px_h,
+        refresh_rate_milli,
+        io_flags,
+    })
+}
+
+/// Selects the best candidate index to restore `saved` cleanly without ever leaving a Retina
+/// HiDPI display in blurry `1x` (`pixel_width == width`) low-DPI mode:
+/// - Tier 4: Exact logical `width × height` + exact Retina `pixel_width × pixel_height` + exact `io_flags`.
+/// - Tier 3: Exact logical `width × height` + exact Retina `pixel_width × pixel_height`.
+/// - Tier 2: Exact logical `width × height` + matching `is_hidpi()` scaling class.
+/// - Tier 1: Exact logical `width × height` (only when no matching DPI class exists).
+fn select_best_restore_mode_index(
+    saved: &MacDisplayModeSpec,
+    candidates: &[MacDisplayModeSpec],
+) -> Option<usize> {
+    let mut best_idx: Option<usize> = None;
+    let mut best_key: (u8, u64, u64, u32) = (0, 0, 0, 0);
+
+    for (idx, c) in candidates.iter().enumerate() {
+        if c.width != saved.width || c.height != saved.height {
+            continue;
+        }
+        let tier: u8 = if c.pixel_width == saved.pixel_width
+            && c.pixel_height == saved.pixel_height
+            && c.io_flags == saved.io_flags
+        {
+            4
+        } else if c.pixel_width == saved.pixel_width && c.pixel_height == saved.pixel_height {
+            3
+        } else if c.is_hidpi() == saved.is_hidpi() {
+            2
+        } else {
+            1
+        };
+        let hz_diff = c.refresh_rate_milli.abs_diff(saved.refresh_rate_milli);
+        let hz_closeness = u64::from(u32::MAX - hz_diff);
+        let px_area = u64::from(c.pixel_width) * u64::from(c.pixel_height);
+        let key = (tier, hz_closeness, px_area, c.refresh_rate_milli);
+        if best_idx.is_none() || key > best_key {
+            best_idx = Some(idx);
+            best_key = key;
+        }
+    }
+    best_idx
+}
+
+/// Selects the best candidate index for a requested `(req_w, req_h)` resolution, strongly
+/// preferring `2x` Retina HiDPI modes (`pixel_width > width`) over blurry `1x` modes whenever
+/// available (exposed via `kCGDisplayShowDuplicateLowResolutionModes: @YES`).
+fn select_best_target_mode_index(
+    req_w: u32,
+    req_h: u32,
+    prefer_hidpi: bool,
+    candidates: &[MacDisplayModeSpec],
+) -> Option<usize> {
+    let mut best_exact: Option<(usize, u64)> = None;
+    for (idx, c) in candidates.iter().enumerate() {
+        if c.width == req_w && c.height == req_h {
+            let hidpi_match = if prefer_hidpi {
+                c.is_hidpi()
+            } else {
+                !c.is_hidpi()
+            };
+            let hidpi_bonus: u64 = if hidpi_match {
+                20_000_000
+            } else if c.is_hidpi() {
+                10_000_000
+            } else {
+                0
+            };
+            let px_bonus = ((u64::from(c.pixel_width) * u64::from(c.pixel_height)) / 1024).min(5_000_000);
+            let hz_bonus = u64::from(c.refresh_rate_milli.clamp(30_000, 240_000));
+            let score = hidpi_bonus + px_bonus + hz_bonus;
+            if best_exact.is_none_or(|(_, b)| score > b) {
+                best_exact = Some((idx, score));
+            }
+        }
+    }
+    if let Some((idx, _)) = best_exact {
+        return Some(idx);
+    }
+
+    let mut best_fit: Option<(usize, f64)> = None;
+    for (idx, c) in candidates.iter().enumerate() {
+        if !(800..=3840).contains(&c.width) || !(600..=2400).contains(&c.height) {
+            continue;
+        }
+        let hz = (f64::from(c.refresh_rate_milli) / 1000.0).clamp(30.0, 144.0);
+        let hidpi_adj = if prefer_hidpi && c.is_hidpi() {
+            0.25
+        } else if c.is_hidpi() {
+            0.04
+        } else {
+            0.0
+        };
+        let pen = super::score_display_mode_fit(req_w, req_h, c.width, c.height)
+            - hidpi_adj
+            - (hz * 0.0001);
+        if best_fit.is_none_or(|(_, b)| pen < b) {
+            best_fit = Some((idx, pen));
+        }
+    }
+    best_fit.map(|(idx, _)| idx)
+}
+
+unsafe fn apply_cg_display_mode_for_app(did: u32, mode_ptr: *const c_void) -> Result<(), i32> {
+    if mode_ptr.is_null() {
+        return Err(-1);
+    }
+    let mut cfg: *mut c_void = ptr::null_mut();
+    let begin_rc = unsafe { CGBeginDisplayConfiguration(&mut cfg) };
+    if begin_rc != 0 || cfg.is_null() {
+        return Err(begin_rc);
+    }
+    let cfg_rc = unsafe { CGConfigureDisplayWithDisplayMode(cfg, did, mode_ptr, ptr::null()) };
+    if cfg_rc != 0 {
+        let _ = unsafe { CGCancelDisplayConfiguration(cfg) };
+        return Err(cfg_rc);
+    }
+    // Use `kCGConfigureForAppOnly` (`0`) so macOS WindowServer automatically reverts to the user's
+    // permanent Retina HiDPI mode even if the host process is force-killed (`SIGKILL`)!
+    let done_rc = unsafe { CGCompleteDisplayConfiguration(cfg, K_CG_CONFIGURE_FOR_APP_ONLY) };
+    if done_rc != 0 {
+        return Err(done_rc);
+    }
+    Ok(())
+}
+
+unsafe fn verify_display_restored_to_saved(did: u32, saved: &MacDisplayModeSpec) -> bool {
+    let cur = unsafe { CGDisplayCopyDisplayMode(did) };
+    if cur.is_null() {
+        return false;
+    }
+    let cur_spec = unsafe { read_cg_mode_spec(cur) };
+    unsafe { CGDisplayModeRelease(cur) };
+    let Some(cs) = cur_spec else {
+        return false;
+    };
+    if cs.width != saved.width || cs.height != saved.height {
+        return false;
+    }
+    if saved.is_hidpi() && (!cs.is_hidpi() || cs.pixel_width < saved.pixel_width) {
+        return false;
+    }
+    true
+}
+
+unsafe fn restore_single_macos_display(did: u32, saved: &MacSavedDisplayMode) -> bool {
+    let direct_ptr = saved.mode_ref as *const c_void;
+    let direct_ok = unsafe { apply_cg_display_mode_for_app(did, direct_ptr).is_ok() }
+        && unsafe { verify_display_restored_to_saved(did, &saved.spec) };
+    if direct_ok {
+        return true;
+    }
+
+    // Fallback when a cached `CGDisplayModeRef` handle became stale across sleep/wake/hotplug or
+    // failed to engage HiDPI backing: re-enumerate all modes (with duplicate HiDPI modes enabled!)
+    // and match exact `pixel_width × pixel_height × width × height × refresh_rate`.
+    let arr = unsafe { kuku_macos_copy_all_display_modes(did) };
+    if arr.is_null() {
+        return false;
+    }
+    let n = unsafe { CFArrayGetCount(arr) };
+    let mut ptrs: Vec<*const c_void> = Vec::new();
+    let mut specs: Vec<MacDisplayModeSpec> = Vec::new();
+    for i in 0..n {
+        let m = unsafe { CFArrayGetValueAtIndex(arr, i) };
+        if m.is_null() || !unsafe { CGDisplayModeIsUsableForDesktopGUI(m) } {
+            continue;
+        }
+        if let Some(sp) = unsafe { read_cg_mode_spec(m) } {
+            ptrs.push(m);
+            specs.push(sp);
+        }
+    }
+    let mut fallback_ok = false;
+    if let Some(best_idx) = select_best_restore_mode_index(&saved.spec, &specs) {
+        let retained = unsafe { CGDisplayModeRetain(ptrs[best_idx]) };
+        unsafe { CFRelease(arr) };
+        if !retained.is_null() {
+            fallback_ok = unsafe { apply_cg_display_mode_for_app(did, retained).is_ok() }
+                && unsafe { verify_display_restored_to_saved(did, &saved.spec) };
+            unsafe { CGDisplayModeRelease(retained) };
+        }
+    } else {
+        unsafe { CFRelease(arr) };
+    }
+    fallback_ok
+}
+
+#[allow(clippy::type_complexity)]
+pub fn list_monitor_display_modes(
+    monitor: &DesktopMonitorInfo,
+) -> Result<((u32, u32), (u32, u32), Vec<kuku_proto::DisplayResolutionOption>), String> {
+    let did = monitor.native_id as u32;
+    let cur_bounds = unsafe { CGDisplayBounds(did) };
+    let cur = (
+        (cur_bounds.size.width.round().max(320.0)) as u32,
+        (cur_bounds.size.height.round().max(240.0)) as u32,
+    );
+    let orig = MAC_SAVED_MODES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&did).map(|m| (m.spec.width, m.spec.height)))
+        .unwrap_or(cur);
+
+    let mut unique: Vec<(u32, u32)> = Vec::new();
+    unsafe {
+        let arr = kuku_macos_copy_all_display_modes(did);
+        if !arr.is_null() {
+            let n = CFArrayGetCount(arr);
+            for i in 0..n {
+                let m = CFArrayGetValueAtIndex(arr, i);
+                if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                    continue;
+                }
+                let w = CGDisplayModeGetWidth(m) as u32;
+                let h = CGDisplayModeGetHeight(m) as u32;
+                if w >= 800 && h >= 600 && !unique.contains(&(w, h)) {
+                    unique.push((w, h));
+                }
+            }
+            CFRelease(arr);
+        }
+    }
+    if !unique.contains(&orig) {
+        unique.push(orig);
+    }
+    if !unique.contains(&cur) {
+        unique.push(cur);
+    }
+    unique.sort_by(|a, b| (b.0 as u64 * b.1 as u64).cmp(&(a.0 as u64 * a.1 as u64)));
+    let modes = unique
+        .into_iter()
+        .take(40)
+        .map(|(w, h)| kuku_proto::DisplayResolutionOption {
+            width: w,
+            height: h,
+            is_native: (w, h) == orig,
+        })
+        .collect();
+    Ok((cur, orig, modes))
+}
+
+pub fn set_monitor_display_resolution(
+    monitor: &DesktopMonitorInfo,
+    width: u32,
+    height: u32,
+) -> Result<(u32, u32), String> {
+    let did = monitor.native_id as u32;
+    let saved_lock =
+        MAC_SAVED_MODES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    if width == 0 || height == 0 {
+        let saved_opt = saved_lock.lock().ok().and_then(|mut g| g.remove(&did));
+        if let Some(saved) = saved_opt {
+            unsafe {
+                let restored = restore_single_macos_display(did, &saved);
+                if !restored {
+                    CGRestorePermanentDisplayConfiguration();
+                }
+                CGDisplayModeRelease(saved.mode_ref as *const c_void);
+                invalidate_monitor_topology_cache();
+                kuku_macos_capture_notify_display_resized(did);
+            }
+            return Ok((saved.spec.width, saved.spec.height));
+        }
+        let b = unsafe { CGDisplayBounds(did) };
+        return Ok((b.size.width.round() as u32, b.size.height.round() as u32));
+    }
+
+    // Save exact original CGDisplayModeRef + Retina pixel/refresh/flag fingerprint before first switch
+    let mut prefer_hidpi = false;
+    if let Ok(mut guard) = saved_lock.lock() {
+        if let Some(existing) = guard.get(&did) {
+            prefer_hidpi = existing.spec.is_hidpi();
+        } else {
+            unsafe {
+                let cur_mode = CGDisplayCopyDisplayMode(did);
+                if !cur_mode.is_null() {
+                    if let Some(spec) = read_cg_mode_spec(cur_mode) {
+                        prefer_hidpi = spec.is_hidpi();
+                        guard.insert(
+                            did,
+                            MacSavedDisplayMode {
+                                mode_ref: cur_mode as usize,
+                                spec,
+                            },
+                        );
+                    } else {
+                        CGDisplayModeRelease(cur_mode);
+                    }
+                }
+            }
+        }
+    }
+
+    let chosen_w;
+    let chosen_h;
+    unsafe {
+        let arr = kuku_macos_copy_all_display_modes(did);
+        if arr.is_null() {
+            return Err("无法枚举 macOS 显示器分辨率列表".into());
+        }
+        let n = CFArrayGetCount(arr);
+        let mut mode_ptrs: Vec<*const c_void> = Vec::new();
+        let mut mode_specs: Vec<MacDisplayModeSpec> = Vec::new();
+        let mut any_hidpi_available = false;
+        for i in 0..n {
+            let m = CFArrayGetValueAtIndex(arr, i);
+            if m.is_null() || !CGDisplayModeIsUsableForDesktopGUI(m) {
+                continue;
+            }
+            if let Some(sp) = read_cg_mode_spec(m) {
+                if sp.is_hidpi() {
+                    any_hidpi_available = true;
+                }
+                mode_ptrs.push(m);
+                mode_specs.push(sp);
+            }
+        }
+        let want_hidpi = prefer_hidpi || any_hidpi_available;
+        let Some(best_idx) =
+            select_best_target_mode_index(width, height, want_hidpi, &mode_specs)
+        else {
+            CFRelease(arr);
+            return Err(format!("当前显示器不支持 {width}×{height} 分辨率"));
+        };
+        chosen_w = mode_specs[best_idx].width;
+        chosen_h = mode_specs[best_idx].height;
+        let retained = CGDisplayModeRetain(mode_ptrs[best_idx]);
+        CFRelease(arr);
+
+        let apply_res = apply_cg_display_mode_for_app(did, retained);
+        CGDisplayModeRelease(retained);
+        if let Err(rc) = apply_res {
+            return Err(format!("切换分辨率失败 (CGError {rc})"));
+        }
+        invalidate_monitor_topology_cache();
+        kuku_macos_capture_notify_display_resized(did);
+    }
+    Ok((chosen_w, chosen_h))
+}
+
+pub fn restore_all_display_resolutions() {
+    let removed_vd = unsafe { kuku_macos_remove_virtual_display(0) == 0 };
+    if removed_vd {
+        invalidate_monitor_topology_cache();
+    }
+    let Some(lock) = MAC_SAVED_MODES.get() else {
+        return;
+    };
+    let drained: Vec<(u32, MacSavedDisplayMode)> = match lock.lock() {
+        Ok(mut g) => g.drain().collect(),
+        Err(_) => return,
+    };
+    if drained.is_empty() {
+        return;
+    }
+    unsafe {
+        let mut all_verified = true;
+        for (did, saved) in &drained {
+            if !restore_single_macos_display(*did, saved) {
+                all_verified = false;
+            }
+        }
+        if !all_verified {
+            CGRestorePermanentDisplayConfiguration();
+        }
+        for (_, saved) in drained {
+            CGDisplayModeRelease(saved.mode_ref as *const c_void);
+        }
+        invalidate_monitor_topology_cache();
+        kuku_macos_capture_notify_display_resized(0);
+    }
+}
+
+pub fn init_process_dpi_awareness() {}
+
+pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
+    if cfg!(test) {
+        return;
+    }
+    let active_i32 = active_controllers.min(i32::MAX as usize) as i32;
+    unsafe {
+        kuku_macos_sync_power_assertion(i32::from(listening), active_i32);
+    }
+}
+
+static MONITOR_TOPOLOGY_CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, u64)>> =
+    std::sync::OnceLock::new();
+
+fn invalidate_monitor_topology_cache() {
+    if let Some(lk) = MONITOR_TOPOLOGY_CACHE.get()
+        && let Ok(mut g) = lk.lock()
+    {
+        g.0 = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(10))
+            .unwrap_or_else(std::time::Instant::now);
+    }
+}
+
+pub fn monitor_topology_epoch() -> u64 {
+    let lk = MONITOR_TOPOLOGY_CACHE.get_or_init(|| {
+        let init_sig = super::hash_monitor_topology(&list_monitors());
+        std::sync::Mutex::new((std::time::Instant::now(), init_sig))
+    });
+    if let Ok(mut g) = lk.lock() {
+        if g.0.elapsed() >= std::time::Duration::from_millis(1200) {
+            g.0 = std::time::Instant::now();
+            g.1 = super::hash_monitor_topology(&list_monitors());
+        }
+        return g.1;
+    }
+    1
+}
+
+static MAC_SINGLE_INSTANCE_LOCK: std::sync::OnceLock<std::sync::Mutex<Option<std::fs::File>>> =
+    std::sync::OnceLock::new();
+
+pub fn try_acquire_single_instance_or_signal_existing(
+    data_dir: &std::path::Path,
+    allow_multi: bool,
+) -> bool {
+    if allow_multi {
+        return true;
+    }
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+
+    let _ = std::fs::create_dir_all(data_dir);
+    let is_loginwindow = std::env::args().any(|a| a == "--loginwindow-agent");
+    let is_autostart = std::env::args().any(|a| a == "--autostart");
+    let lock_name = if is_loginwindow {
+        "kuku-remote-loginwindow.lock"
+    } else {
+        "kuku-remote-instance.lock"
+    };
+    let lock_path = data_dir.join(lock_name);
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+    else {
+        return true;
+    };
+    let locked = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 };
+    if !locked {
+        if !is_autostart && !is_loginwindow {
+            let _ = std::fs::write(data_dir.join("wake.signal"), b"wake");
+        }
+        return false;
+    }
+    let store = MAC_SINGLE_INSTANCE_LOCK.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut g) = store.lock() {
+        *g = Some(file);
+    }
+    true
+}
+
+pub fn release_single_instance_mutex() {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_UN: i32 = 8;
+    if let Some(store) = MAC_SINGLE_INSTANCE_LOCK.get()
+        && let Ok(mut g) = store.lock()
+            && let Some(file) = g.take() {
+                unsafe {
+                    let _ = flock(file.as_raw_fd(), LOCK_UN);
+                }
+            }
+}
+
+pub fn permission_status() -> DesktopPermissionStatus {
+    DesktopPermissionStatus {
+        supported: true,
+        platform: "macos".into(),
+        screen_capture_granted: unsafe { kuku_macos_preflight_screen_capture() != 0 },
+        input_control_granted: unsafe { kuku_macos_is_accessibility_trusted() != 0 },
+        is_elevated: true,
+        firewall_ready: true,
+    }
+}
+
+pub fn request_permission(kind: &str) -> bool {
+    match kind {
+        "screen" | "capture" => {
+            if unsafe { kuku_macos_probe_screen_capture_live() != 0 } {
+                return true;
+            }
+            // Never call `tccutil reset` here: resetting TCC wipes existing user grants!
+            let ok = unsafe { kuku_macos_request_screen_capture() != 0 };
+            if !ok {
+                let _ = Command::new("open")
+                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
+                    .spawn();
+            }
+            ok
+        }
+        "accessibility" | "input" => {
+            if unsafe { kuku_macos_is_accessibility_trusted() != 0 } {
+                return true;
+            }
+            let ok = unsafe { kuku_macos_prompt_accessibility() != 0 };
+            if !ok {
+                let _ = Command::new("open")
+                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                    .spawn();
+            }
+            ok
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn on_cursor_capture_changed(enabled: bool) {
+    unsafe { kuku_macos_set_shows_cursor(enabled) };
+}
+
+fn ensure_capture_alive_if_permitted() {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        if kuku_macos_capture_is_active() != 0 || kuku_macos_preflight_screen_capture() == 0 {
+            return;
+        }
+        kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled());
+        let packed = LAST_CAPTURE_SPEC.load(std::sync::atomic::Ordering::Acquire);
+        let (did, fps) = if packed != 0 {
+            let d = (packed >> 32) as u32;
+            let f = (packed & 0xFFFF_FFFF) as u32;
+            (
+                if d != 0 { d } else { CGMainDisplayID() },
+                f.clamp(30, 144),
+            )
+        } else {
+            (CGMainDisplayID(), 60)
+        };
+        let _ = kuku_macos_capture_start(did, 1920, 1200, fps);
+    }
+}
+
+pub fn ensure_capture_started(monitor: &DesktopMonitorInfo, fps: u32) -> bool {
+    unsafe { kuku_macos_set_shows_cursor(super::is_cursor_capture_enabled()) };
+    let desired_fps = fps.max(monitor.refresh_rate.clamp(30, 144)).clamp(30, 144);
+    let did = monitor.native_id as u32;
+    LAST_CAPTURE_SPEC.store(
+        (u64::from(did) << 32) | u64::from(desired_fps),
+        std::sync::atomic::Ordering::Release,
+    );
+    let rc = unsafe { kuku_macos_capture_start(did, 1920, 1200, desired_fps) };
+    rc == 0
+}
+
+pub fn stop_capture() {
+    unsafe { kuku_macos_capture_stop() };
+}
+
+pub fn set_h264_mode(enabled: bool) {
+    unsafe { kuku_macos_capture_set_h264_mode(i32::from(enabled)) };
+}
+
+pub fn set_hevc_mode(enabled: bool) {
+    unsafe { kuku_macos_capture_set_hevc_mode(i32::from(enabled)) };
+}
+
+pub fn set_h264_bitrate(bitrate_bps: u32) {
+    unsafe { kuku_macos_capture_set_h264_bitrate(bitrate_bps) };
+}
+
+pub fn set_max_height(max_h: u32) {
+    unsafe { kuku_macos_capture_set_max_height(max_h) };
+}
+
+pub fn set_capture_fps(fps: u32) {
+    unsafe { kuku_macos_capture_set_fps(fps) };
+}
+
+pub fn request_h264_keyframe() {
+    ensure_capture_alive_if_permitted();
+    unsafe { kuku_macos_capture_request_h264_keyframe() };
+}
+
+pub fn wake_capture(wake_fps: u32) {
+    unsafe { kuku_macos_capture_wake(wake_fps) };
+}
+
+pub fn take_captured_video(after_seq: u32) -> Option<(bool, u32, u32, u32, bool, Vec<u8>)> {
+    ensure_capture_alive_if_permitted();
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut seq = 0u32;
+    let mut is_key = 0u8;
+    let mut is_hevc = 0u8;
+    let mut ptr_out: *mut u8 = ptr::null_mut();
+    let mut len_out: usize = 0;
+    let ok = unsafe {
+        kuku_macos_capture_take_video(
+            after_seq,
+            &mut w,
+            &mut h,
+            &mut seq,
+            &mut is_key,
+            &mut is_hevc,
+            &mut ptr_out,
+            &mut len_out,
+        )
+    };
+    if ok != 1 || ptr_out.is_null() || len_out == 0 {
+        return None;
+    }
+    let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
+    unsafe { kuku_macos_free_buffer(ptr_out) };
+    Some((is_hevc != 0, w, h, seq, is_key != 0, data))
+}
+
+struct MacEncodedAudioState {
+    last_raw_seq: u32,
+    encoder: kuku_proto::ImaAdpcmStereoEncoder,
+    ring: std::collections::VecDeque<(u32, std::sync::Arc<Vec<u8>>)>,
+}
+
+static MAC_AUDIO_STATE: std::sync::OnceLock<std::sync::Mutex<MacEncodedAudioState>> =
+    std::sync::OnceLock::new();
+
+pub fn take_captured_audio(after_seq: u32) -> Option<(u32, std::sync::Arc<Vec<u8>>)> {
+    let lock = MAC_AUDIO_STATE.get_or_init(|| {
+        std::sync::Mutex::new(MacEncodedAudioState {
+            last_raw_seq: 0,
+            encoder: kuku_proto::ImaAdpcmStereoEncoder::new(24_000),
+            ring: std::collections::VecDeque::with_capacity(32),
+        })
+    });
+    let mut st = lock.lock().ok()?;
+    let mut pcm = [0i16; 960];
+    for _ in 0..8 {
+        let mut raw_seq = 0u32;
+        let ok = unsafe {
+            kuku_macos_capture_take_audio_pcm24k(
+                st.last_raw_seq,
+                &mut raw_seq,
+                pcm.as_mut_ptr(),
+            )
+        };
+        if ok != 1 || raw_seq == 0 {
+            break;
+        }
+        st.last_raw_seq = raw_seq;
+        if let Some(pkt) = st.encoder.encode_frame(&pcm) {
+            let enc_seq = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+            while st.ring.len() >= 28 {
+                st.ring.pop_front();
+            }
+            st.ring.push_back((enc_seq, std::sync::Arc::new(pkt)));
+        }
+    }
+    if st.ring.is_empty() {
+        return None;
+    }
+    if after_seq == 0 {
+        return st.ring.back().cloned();
+    }
+    st.ring
+        .iter()
+        .find(|(s, _)| s.wrapping_sub(after_seq) < 0x8000_0000 && *s != after_seq)
+        .cloned()
+}
+
+pub fn take_captured_h264(after_seq: u32) -> Option<(u32, u32, u32, bool, Vec<u8>)> {
+    ensure_capture_alive_if_permitted();
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut seq = 0u32;
+    let mut is_key = 0u8;
+    let mut ptr_out: *mut u8 = ptr::null_mut();
+    let mut len_out: usize = 0;
+    let ok = unsafe {
+        kuku_macos_capture_take_h264(
+            after_seq,
+            &mut w,
+            &mut h,
+            &mut seq,
+            &mut is_key,
+            &mut ptr_out,
+            &mut len_out,
+        )
+    };
+    if ok != 1 || ptr_out.is_null() || len_out == 0 {
+        return None;
+    }
+    let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
+    unsafe { kuku_macos_free_buffer(ptr_out) };
+    Some((w, h, seq, is_key != 0, data))
+}
+
+pub fn latest_capture_seq() -> u32 {
+    unsafe { kuku_macos_capture_latest_seq() }
+}
+
+pub fn latest_h264_seq() -> u32 {
+    unsafe { kuku_macos_capture_latest_h264_seq() }
+}
+
+pub fn take_captured_rgba(since_seq: u32) -> Option<(u32, u32, u32, Vec<u8>)> {
+    ensure_capture_alive_if_permitted();
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut seq = 0u32;
+    let mut ptr_out: *mut u8 = ptr::null_mut();
+    let mut len_out: usize = 0;
+    let ok = unsafe {
+        kuku_macos_capture_take_rgba(
+            since_seq,
+            &mut w,
+            &mut h,
+            &mut seq,
+            &mut ptr_out,
+            &mut len_out,
+        )
+    };
+    if ok != 1 || ptr_out.is_null() || len_out == 0 {
+        return None;
+    }
+    let data = unsafe { std::slice::from_raw_parts(ptr_out, len_out).to_vec() };
+    unsafe { kuku_macos_free_buffer(ptr_out) };
+    Some((w, h, seq, data))
+}
+
+fn now_monotonic_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Converts KRP wheel scroll deltas into Quartz `CGEventCreateScrollWheelEvent2` parameters
+/// `(units, wheel1_y, wheel2_x, is_continuous, precise_dy, precise_dx)`:
+/// - `line_units = true`: discrete notched mouse wheel (`kCGScrollEventUnitLine`, `is_continuous = false`),
+///   preserving small fractional notches (`|d| >= 0.05` -> `±1` line) without rounding to `0`.
+/// - `line_units = false`: smooth pixel-accurate trackpad / 2-finger gesture (`kCGScrollEventUnitPixel`,
+///   `is_continuous = true`), preserving exact sub-pixel `f64` `PointDeltaAxis1/2` values so gentle
+///   `< 0.5px` trackpad glides never stall in a rounding deadzone and never invert direction.
+fn quantize_macos_scroll_wheel(
+    line_units: bool,
+    dx: f32,
+    dy: f32,
+) -> Option<(u32, i32, i32, bool, f64, f64)> {
+    if !dx.is_finite() || !dy.is_finite() || (dx.abs() < 0.005 && dy.abs() < 0.005) {
+        return None;
+    }
+    if line_units {
+        let quantize_line = |v: f32| -> i32 {
+            if v.abs() < 0.05 {
+                0
+            } else {
+                let r = v.round().clamp(-120.0, 120.0) as i32;
+                if r != 0 {
+                    r
+                } else if v > 0.0 {
+                    1
+                } else {
+                    -1
+                }
+            }
+        };
+        let wy = quantize_line(dy);
+        let wx = quantize_line(dx);
+        if wy == 0 && wx == 0 {
+            return None;
+        }
+        Some((
+            K_CG_SCROLL_UNIT_LINE,
+            wy,
+            wx,
+            false,
+            f64::from(wy),
+            f64::from(wx),
+        ))
+    } else {
+        let py = f64::from(dy).clamp(-2400.0, 2400.0);
+        let px = f64::from(dx).clamp(-2400.0, 2400.0);
+        let quantize_px = |v: f64| -> i32 {
+            if v.abs() < 0.05 {
+                0
+            } else {
+                let r = v.round() as i32;
+                if r != 0 {
+                    r
+                } else if v > 0.0 {
+                    1
+                } else {
+                    -1
+                }
+            }
+        };
+        let wy = quantize_px(py);
+        let wx = quantize_px(px);
+        if wy == 0 && wx == 0 && py.abs() < 0.05 && px.abs() < 0.05 {
+            return None;
+        }
+        Some((K_CG_SCROLL_UNIT_PIXEL, wy, wx, true, py, px))
+    }
+}
+
+fn post_mouse_event_with_flags(
+    ev_type: u32,
+    pt: CGPoint,
+    button: u32,
+    click_state: Option<i64>,
+    rel_delta: Option<(i64, i64)>,
+    cg_flags: u64,
+) {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        let src = CGEventSourceCreate(1);
+        let ev = CGEventCreateMouseEvent(src, ev_type, pt, button);
+        if !ev.is_null() {
+            if let Some(cs) = click_state {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_CLICK_STATE, cs);
+            }
+            if let Some((dx, dy)) = rel_delta {
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_X, dx);
+                CGEventSetIntegerValueField(ev, K_CG_MOUSE_EVENT_DELTA_Y, dy);
+            }
+            if cg_flags != 0 {
+                CGEventSetFlags(ev, cg_flags);
+            }
+            CGEventPost(K_CG_HID_EVENT_TAP, ev);
+            CFRelease(ev.cast());
+        }
+        if !src.is_null() {
+            CFRelease(src);
+        }
+    }
+}
+
+/// Resolves live global Quartz point bounds `(origin_x, origin_y, width, height)` for `monitor`,
+/// preserving negative `origin_x` / `origin_y` when an external display is arranged to the left
+/// of or above the primary display in macOS System Settings -> Displays.
+fn resolve_live_monitor_bounds_f64(monitor: &DesktopMonitorInfo) -> (f64, f64, f64, f64) {
+    if !cfg!(test) && monitor.native_id != 0 {
+        let b = unsafe { CGDisplayBounds(monitor.native_id as u32) };
+        if b.size.width >= 64.0
+            && b.size.height >= 64.0
+            && b.origin.x.is_finite()
+            && b.origin.y.is_finite()
+        {
+            return (b.origin.x, b.origin.y, b.size.width, b.size.height);
+        }
+    }
+    (
+        f64::from(monitor.origin_x),
+        f64::from(monitor.origin_y),
+        f64::from(monitor.width.max(1)),
+        f64::from(monitor.height.max(1)),
+    )
+}
+
+/// Maps absolute (`0..=65535`) or relative (`dx, dy`) KRP pointer coordinates onto global Quartz
+/// display space `[origin_x, origin_x + width - 1] × [origin_y, origin_y + height - 1]` with zero
+/// clamping to `>= 0.0` so monitors arranged left of or above `CGMainDisplayID()` are pixel-exact.
+#[allow(clippy::too_many_arguments)]
+fn compute_macos_pointer_target(
+    origin_x: f64,
+    origin_y: f64,
+    width: f64,
+    height: f64,
+    relative: bool,
+    x_or_dx: i32,
+    y_or_dy: i32,
+    state: &mut DesktopInputState,
+    live_cursor: Option<(f64, f64)>,
+) -> (f64, f64) {
+    let span_x = (width - 1.0).max(0.0);
+    let span_y = (height - 1.0).max(0.0);
+    let max_x = origin_x + span_x;
+    let max_y = origin_y + span_y;
+
+    let (gx, gy) = if relative {
+        let out_of_target_bounds = !state.seeded_abs
+            || state.last_abs_x < origin_x
+            || state.last_abs_x > max_x
+            || state.last_abs_y < origin_y
+            || state.last_abs_y > max_y;
+        if out_of_target_bounds {
+            if let Some((cx, cy)) = live_cursor
+                && cx >= origin_x
+                && cx <= max_x
+                && cy >= origin_y
+                && cy <= max_y
+            {
+                state.last_abs_x = cx;
+                state.last_abs_y = cy;
+            } else {
+                state.last_abs_x = (origin_x + width * 0.5).clamp(origin_x, max_x);
+                state.last_abs_y = (origin_y + height * 0.5).clamp(origin_y, max_y);
+            }
+            state.seeded_abs = true;
+        }
+        (
+            (state.last_abs_x + f64::from(x_or_dx)).clamp(origin_x, max_x),
+            (state.last_abs_y + f64::from(y_or_dy)).clamp(origin_y, max_y),
+        )
+    } else {
+        let nx = f64::from(x_or_dx.clamp(0, 65_535)) / 65_535.0;
+        let ny = f64::from(y_or_dy.clamp(0, 65_535)) / 65_535.0;
+        (origin_x + nx * span_x, origin_y + ny * span_y)
+    };
+    state.last_abs_x = gx;
+    state.last_abs_y = gy;
+    state.seeded_abs = true;
+    (gx, gy)
+}
+
+fn post_mouse_event_ex(
+    ev_type: u32,
+    pt: CGPoint,
+    button: u32,
+    click_state: Option<i64>,
+    rel_delta: Option<(i64, i64)>,
+) {
+    post_mouse_event_with_flags(ev_type, pt, button, click_state, rel_delta, 0);
+}
+
+fn modifiers_to_cg_flags(modifiers: u8) -> u64 {
+    let mut f = 0u64;
+    if (modifiers & (0x01 | 0x10)) != 0 {
+        f |= K_CG_EVENT_FLAG_CONTROL;
+    }
+    if (modifiers & (0x02 | 0x20)) != 0 {
+        f |= K_CG_EVENT_FLAG_SHIFT;
+    }
+    if (modifiers & (0x04 | 0x40)) != 0 {
+        f |= K_CG_EVENT_FLAG_ALTERNATE;
+    }
+    if (modifiers & (0x08 | 0x80)) != 0 {
+        f |= K_CG_EVENT_FLAG_COMMAND;
+    }
+    f
+}
+
+fn current_quartz_cursor_pos() -> Option<(f64, f64)> {
+    unsafe {
+        let ev = CGEventCreate(ptr::null());
+        if ev.is_null() {
+            return None;
+        }
+        let pt = CGEventGetLocation(ev);
+        CFRelease(ev.cast());
+        Some((pt.x, pt.y))
+    }
+}
+
+/// Unconditionally releases all held macOS modifier keys (`Cmd`, `Shift`, `Option`, `Control`)
+/// and clears global HID modifier flags (`kCGEventFlagsChanged` = `0`; `docs/11` §8.4).
+pub fn release_all_modifiers() {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        let src = CGEventSourceCreate(1);
+        for kc in [55u16, 54, 56, 60, 58, 61, 59, 62] {
+            let ev = CGEventCreateKeyboardEvent(src, kc, false);
+            if !ev.is_null() {
+                CGEventSetFlags(ev, 0);
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev.cast());
+            }
+        }
+        let flags_ev = CGEventCreateKeyboardEvent(src, 55, false);
+        if !flags_ev.is_null() {
+            CGEventSetType(flags_ev, K_CG_EVENT_FLAGS_CHANGED);
+            CGEventSetFlags(flags_ev, 0);
+            CGEventPost(K_CG_HID_EVENT_TAP, flags_ev);
+            CFRelease(flags_ev.cast());
+        }
+        if !src.is_null() {
+            CFRelease(src);
+        }
+    }
+}
+
+/// Computes the integer `CGEvent` mouse delta `(K_CG_MOUSE_EVENT_DELTA_X, K_CG_MOUSE_EVENT_DELTA_Y)`
+/// for both relative and absolute pointer packets so macOS WindowServer reliably clears
+/// `[NSCursor setHiddenUntilMouseMoves:YES]` and updates hover cursor shapes in Controller Cursor mode.
+fn compute_macos_mouse_event_delta(
+    relative: bool,
+    raw_xy: (i32, i32),
+    prev_abs: Option<(f64, f64)>,
+    target_pt: (f64, f64),
+) -> Option<(i64, i64)> {
+    if relative {
+        Some((i64::from(raw_xy.0), i64::from(raw_xy.1)))
+    } else {
+        let (dx, dy) = if let Some((prev_x, prev_y)) = prev_abs {
+            (
+                (target_pt.0 - prev_x).round() as i64,
+                (target_pt.1 - prev_y).round() as i64,
+            )
+        } else {
+            (1, 0)
+        };
+        if dx != 0 || dy != 0 {
+            Some((dx, dy))
+        } else {
+            None
+        }
+    }
+}
+
+/// Posts a zero-displacement `kCGEventMouseMoved` with non-zero `K_CG_MOUSE_EVENT_DELTA_X = 1`
+/// at the exact current Quartz cursor position so macOS WindowServer immediately clears
+/// `[NSCursor setHiddenUntilMouseMoves:YES]` after synthetic keystrokes in Locked Mouse mode
+/// (`showsCursor = YES`) without moving the cursor by even a single pixel.
+fn unobscure_cursor_after_keystroke_if_captured(
+    monitor: &DesktopMonitorInfo,
+    state: &DesktopInputState,
+) {
+    if cfg!(test) || !super::is_cursor_capture_enabled() || state.last_buttons != 0 {
+        return;
+    }
+    let (px, py) = if state.seeded_abs {
+        (state.last_abs_x, state.last_abs_y)
+    } else if let Some(cur) = current_quartz_cursor_pos() {
+        cur
+    } else {
+        let (ox, oy, mw, mh) = resolve_live_monitor_bounds_f64(monitor);
+        (ox + mw * 0.5, oy + mh * 0.5)
+    };
+    post_mouse_event_with_flags(
+        K_CG_EVENT_MOUSE_MOVED,
+        CGPoint { x: px, y: py },
+        K_CG_MOUSE_BUTTON_LEFT,
+        None,
+        Some((1, 0)),
+        modifiers_to_cg_flags(state.held_modifier_mask),
+    );
+}
+
+pub fn dispatch_input(
+    monitor: &DesktopMonitorInfo,
+    state: &mut DesktopInputState,
+    packet: &KrpInputPacket,
+) -> Result<(), String> {
+    match packet {
+        KrpInputPacket::PointerMouse {
+            relative,
+            buttons,
+            x_or_dx,
+            y_or_dy,
+        } => {
+            let (ox, oy, mw, mh) = resolve_live_monitor_bounds_f64(monitor);
+            let prev_abs = state.seeded_abs.then_some((state.last_abs_x, state.last_abs_y));
+            let live_cur = if *relative && !cfg!(test) {
+                current_quartz_cursor_pos()
+            } else {
+                None
+            };
+            let (gx, gy) = compute_macos_pointer_target(
+                ox,
+                oy,
+                mw,
+                mh,
+                *relative,
+                *x_or_dx,
+                *y_or_dy,
+                state,
+                live_cur,
+            );
+            let pt = CGPoint { x: gx, y: gy };
+            let prev = state.last_buttons;
+            let cur = *buttons;
+            let changed = prev ^ cur;
+
+            let rel_delta =
+                compute_macos_mouse_event_delta(*relative, (*x_or_dx, *y_or_dy), prev_abs, (gx, gy));
+            let cg_flags = modifiers_to_cg_flags(state.held_modifier_mask);
+
+            if (changed & 0x01) != 0 {
+                if (cur & 0x01) != 0 {
+                    let now_ms = now_monotonic_ms();
+                    let dist = (gx - state.last_left_down_x).hypot(gy - state.last_left_down_y);
+                    if state.last_left_down_ms > 0
+                        && now_ms.saturating_sub(state.last_left_down_ms) <= 460
+                        && dist <= 8.0
+                    {
+                        state.left_click_count = (state.left_click_count + 1).min(3);
+                    } else {
+                        state.left_click_count = 1;
+                    }
+                    state.last_left_down_ms = now_ms;
+                    state.last_left_down_x = gx;
+                    state.last_left_down_y = gy;
+                    post_mouse_event_with_flags(
+                        K_CG_EVENT_LEFT_MOUSE_DOWN,
+                        pt,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                        Some(state.left_click_count),
+                        rel_delta,
+                        cg_flags,
+                    );
+                } else {
+                    let cs = state.left_click_count.max(1);
+                    post_mouse_event_with_flags(
+                        K_CG_EVENT_LEFT_MOUSE_UP,
+                        pt,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                        Some(cs),
+                        rel_delta,
+                        cg_flags,
+                    );
+                }
+            }
+            if (changed & 0x02) != 0 {
+                let ev = if (cur & 0x02) != 0 {
+                    K_CG_EVENT_RIGHT_MOUSE_DOWN
+                } else {
+                    K_CG_EVENT_RIGHT_MOUSE_UP
+                };
+                post_mouse_event_with_flags(ev, pt, K_CG_MOUSE_BUTTON_RIGHT, Some(1), rel_delta, cg_flags);
+            }
+            if (changed & 0x04) != 0 {
+                let ev = if (cur & 0x04) != 0 {
+                    K_CG_EVENT_OTHER_MOUSE_DOWN
+                } else {
+                    K_CG_EVENT_OTHER_MOUSE_UP
+                };
+                post_mouse_event_with_flags(ev, pt, K_CG_MOUSE_BUTTON_CENTER, Some(1), rel_delta, cg_flags);
+            }
+            if (changed & 0x08) != 0 {
+                let ev = if (cur & 0x08) != 0 {
+                    K_CG_EVENT_OTHER_MOUSE_DOWN
+                } else {
+                    K_CG_EVENT_OTHER_MOUSE_UP
+                };
+                post_mouse_event_with_flags(ev, pt, K_CG_MOUSE_BUTTON_X1, Some(1), rel_delta, cg_flags);
+            }
+            if (changed & 0x10) != 0 {
+                let ev = if (cur & 0x10) != 0 {
+                    K_CG_EVENT_OTHER_MOUSE_DOWN
+                } else {
+                    K_CG_EVENT_OTHER_MOUSE_UP
+                };
+                post_mouse_event_with_flags(ev, pt, K_CG_MOUSE_BUTTON_X2, Some(1), rel_delta, cg_flags);
+            }
+            if changed == 0 {
+                if (cur & 0x01) != 0 {
+                    post_mouse_event_with_flags(
+                        K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                        pt,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                        Some(state.left_click_count.max(1)),
+                        rel_delta,
+                        cg_flags,
+                    );
+                } else if (cur & 0x02) != 0 {
+                    post_mouse_event_with_flags(
+                        K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+                        pt,
+                        K_CG_MOUSE_BUTTON_RIGHT,
+                        None,
+                        rel_delta,
+                        cg_flags,
+                    );
+                } else if (cur & 0x04) != 0 {
+                    post_mouse_event_with_flags(
+                        K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                        pt,
+                        K_CG_MOUSE_BUTTON_CENTER,
+                        None,
+                        rel_delta,
+                        cg_flags,
+                    );
+                } else {
+                    post_mouse_event_with_flags(
+                        K_CG_EVENT_MOUSE_MOVED,
+                        pt,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                        None,
+                        rel_delta,
+                        cg_flags,
+                    );
+                }
+            }
+            state.last_buttons = cur;
+        }
+        KrpInputPacket::Multitouch { normalized, slots } => {
+            // Mobile phone controlling a macOS desktop: map primary finger to Left Mouse.
+            if let Some(slot) = slots.first() {
+                let (nx, ny) = if *normalized {
+                    (slot.x as i32, slot.y as i32)
+                } else {
+                    (
+                        ((u64::from(slot.x) * 65_535)
+                            / u64::from(monitor.width.saturating_sub(1).max(1)))
+                            as i32,
+                        ((u64::from(slot.y) * 65_535)
+                            / u64::from(monitor.height.saturating_sub(1).max(1)))
+                            as i32,
+                    )
+                };
+                let buttons = if slot.tracking_id < 0 || slot.pressure == 0 {
+                    0u8
+                } else {
+                    0x01u8
+                };
+                let synthetic = KrpInputPacket::PointerMouse {
+                    relative: false,
+                    buttons,
+                    x_or_dx: nx,
+                    y_or_dy: ny,
+                };
+                return dispatch_input(monitor, state, &synthetic);
+            }
+        }
+        KrpInputPacket::WheelScroll { line_units, dx, dy } => {
+            if let Some((unit, wy, wx, is_continuous, py, px)) =
+                quantize_macos_scroll_wheel(*line_units, *dx, *dy)
+                && !cfg!(test)
+            {
+                let flags = modifiers_to_cg_flags(state.held_modifier_mask);
+                unsafe {
+                    let src = CGEventSourceCreate(1);
+                    let ev = CGEventCreateScrollWheelEvent2(src, unit, 2, wy, wx, 0);
+                    if !ev.is_null() {
+                        CGEventSetIntegerValueField(
+                            ev,
+                            K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS,
+                            i64::from(is_continuous),
+                        );
+                        if is_continuous {
+                            CGEventSetDoubleValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1,
+                                py,
+                            );
+                            CGEventSetDoubleValueField(
+                                ev,
+                                K_CG_SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2,
+                                px,
+                            );
+                        }
+                        if flags != 0 {
+                            CGEventSetFlags(ev, flags);
+                        }
+                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CFRelease(ev.cast());
+                    }
+                    if !src.is_null() {
+                        CFRelease(src);
+                    }
+                }
+            }
+        }
+        KrpInputPacket::HidKey {
+            usb_hid_usage,
+            pressed,
+            modifiers,
+            ..
+        } => {
+            if (0xE0..=0xE7).contains(usb_hid_usage) {
+                let bit = 1u8 << (*usb_hid_usage - 0xE0);
+                if *pressed {
+                    state.held_modifier_mask |= bit;
+                } else {
+                    state.held_modifier_mask &= !bit;
+                }
+            }
+            if let Some(kc) = hid_usage_to_macos_keycode(*usb_hid_usage) {
+                let flags = modifiers_to_cg_flags(*modifiers | state.held_modifier_mask);
+                unsafe {
+                    // kCGEventSourceStateHIDSystemState = 1 ensures clean delivery without inheriting
+                    // stale host modifier state across AppKit, Electron, and terminal apps.
+                    let src = CGEventSourceCreate(1);
+                    let ev = CGEventCreateKeyboardEvent(src, kc, *pressed);
+                    if !ev.is_null() {
+                        CGEventSetFlags(ev, flags);
+                        CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                        CFRelease(ev.cast());
+                    }
+                    if !src.is_null() {
+                        CFRelease(src);
+                    }
+                }
+                unobscure_cursor_after_keystroke_if_captured(monitor, state);
+            }
+        }
+        KrpInputPacket::TextCommit(text) => {
+            unsafe {
+                let src = CGEventSourceCreate(1);
+                let mut utf16_run: Vec<u16> = Vec::new();
+                let flush_run = |buf: &mut Vec<u16>| {
+                    if buf.is_empty() {
+                        return;
+                    }
+                    for chunk in buf.chunks(16) {
+                        let down = CGEventCreateKeyboardEvent(src, 0, true);
+                        if !down.is_null() {
+                            CGEventSetFlags(down, 0);
+                            CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                            CGEventPost(K_CG_HID_EVENT_TAP, down);
+                            CFRelease(down.cast());
+                        }
+                        let up = CGEventCreateKeyboardEvent(src, 0, false);
+                        if !up.is_null() {
+                            CGEventSetFlags(up, 0);
+                            CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                            CGEventPost(K_CG_HID_EVENT_TAP, up);
+                            CFRelease(up.cast());
+                        }
+                    }
+                    buf.clear();
+                };
+                let tap_key = |keycode: u16| {
+                    let down = CGEventCreateKeyboardEvent(src, keycode, true);
+                    if !down.is_null() {
+                        CGEventSetFlags(down, 0);
+                        CGEventPost(K_CG_HID_EVENT_TAP, down);
+                        CFRelease(down.cast());
+                    }
+                    let up = CGEventCreateKeyboardEvent(src, keycode, false);
+                    if !up.is_null() {
+                        CGEventSetFlags(up, 0);
+                        CGEventPost(K_CG_HID_EVENT_TAP, up);
+                        CFRelease(up.cast());
+                    }
+                };
+                let mut chars = text.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    match ch {
+                        '\r' => {
+                            if chars.peek() == Some(&'\n') {
+                                let _ = chars.next();
+                            }
+                            flush_run(&mut utf16_run);
+                            tap_key(0x24); // Return
+                        }
+                        '\n' => {
+                            flush_run(&mut utf16_run);
+                            tap_key(0x24); // Return
+                        }
+                        '\t' => {
+                            flush_run(&mut utf16_run);
+                            tap_key(0x30); // Tab
+                        }
+                        '\x08' | '\x7f' => {
+                            flush_run(&mut utf16_run);
+                            tap_key(0x33); // Backspace
+                        }
+                        _ => {
+                            let mut tmp = [0u16; 2];
+                            utf16_run.extend_from_slice(ch.encode_utf16(&mut tmp));
+                        }
+                    }
+                }
+                flush_run(&mut utf16_run);
+                if !src.is_null() {
+                    CFRelease(src);
+                }
+            }
+            if !text.is_empty() {
+                unobscure_cursor_after_keystroke_if_captured(monitor, state);
+            }
+        }
+        KrpInputPacket::NavAction(code) => match code {
+            NavActionCode::LockScreen => {
+                let _ = Command::new("pmset").arg("displaysleepnow").spawn();
+            }
+            NavActionCode::WakeScreen => {
+                let _ = Command::new("caffeinate").args(["-u", "-t", "2"]).spawn();
+            }
+            NavActionCode::Back => {
+                // Escape key
+                let _ = dispatch_input(
+                    monitor,
+                    state,
+                    &KrpInputPacket::HidKey {
+                        usb_hid_usage: 0x29,
+                        pressed: true,
+                        modifiers: 0,
+                        lock_flags: 0,
+                    },
+                );
+                let _ = dispatch_input(
+                    monitor,
+                    state,
+                    &KrpInputPacket::HidKey {
+                        usb_hid_usage: 0x29,
+                        pressed: false,
+                        modifiers: 0,
+                        lock_flags: 0,
+                    },
+                );
+            }
+            _ => {}
+        },
+        KrpInputPacket::Gamepad { .. } => {}
+        KrpInputPacket::ReleaseAll => {
+            release_all_modifiers();
+            state.held_modifier_mask = 0;
+            let held_btns = state.last_buttons;
+            state.last_buttons = 0;
+            if held_btns != 0 && !cfg!(test) {
+                let (rx, ry) = if state.seeded_abs {
+                    (state.last_abs_x, state.last_abs_y)
+                } else {
+                    current_quartz_cursor_pos().unwrap_or((
+                        (monitor.origin_x as f64) + (monitor.width as f64) * 0.5,
+                        (monitor.origin_y as f64) + (monitor.height as f64) * 0.5,
+                    ))
+                };
+                let pt = CGPoint { x: rx, y: ry };
+                if (held_btns & 0x01) != 0 {
+                    post_mouse_event_ex(
+                        K_CG_EVENT_LEFT_MOUSE_UP,
+                        pt,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                        Some(1),
+                        None,
+                    );
+                }
+                if (held_btns & 0x02) != 0 {
+                    post_mouse_event_ex(
+                        K_CG_EVENT_RIGHT_MOUSE_UP,
+                        pt,
+                        K_CG_MOUSE_BUTTON_RIGHT,
+                        Some(1),
+                        None,
+                    );
+                }
+                if (held_btns & 0x04) != 0 {
+                    post_mouse_event_ex(
+                        K_CG_EVENT_OTHER_MOUSE_UP,
+                        pt,
+                        K_CG_MOUSE_BUTTON_CENTER,
+                        Some(1),
+                        None,
+                    );
+                }
+                if (held_btns & 0x08) != 0 {
+                    post_mouse_event_ex(
+                        K_CG_EVENT_OTHER_MOUSE_UP,
+                        pt,
+                        K_CG_MOUSE_BUTTON_X1,
+                        Some(1),
+                        None,
+                    );
+                }
+                if (held_btns & 0x10) != 0 {
+                    post_mouse_event_ex(
+                        K_CG_EVENT_OTHER_MOUSE_UP,
+                        pt,
+                        K_CG_MOUSE_BUTTON_X2,
+                        Some(1),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn get_clipboard() -> Result<String, String> {
+    let out = Command::new("pbpaste")
+        .output()
+        .map_err(|e| format!("pbpaste failed: {e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+pub fn set_clipboard(text: &str) -> Result<(), String> {
+    let mut child = Command::new("pbcopy")
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("pbcopy failed: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    let _ = child.wait();
+    Ok(())
+}
+
+pub fn current_cursor_shape() -> CursorShapeSync {
+    if super::is_cursor_capture_enabled() {
+        return CursorShapeSync {
+            shape: CursorShapeKind::EmbeddedInVideo,
+            visible: true,
+            hot_x: 0,
+            hot_y: 0,
+        };
+    }
+    let mut raw_kind = 0u8;
+    let mut hot_x = 0u16;
+    let mut hot_y = 0u16;
+    let mut mask_u8 = [0u8; 32 * 32];
+    let mut mask_hx = 0i32;
+    let mut mask_hy = 0i32;
+    let rc = unsafe {
+        kuku_macos_query_cursor_state(
+            &mut raw_kind,
+            &mut hot_x,
+            &mut hot_y,
+            mask_u8.as_mut_ptr(),
+            &mut mask_hx,
+            &mut mask_hy,
+        )
+    };
+    let shape = if rc == 2 {
+        let mut vis = [false; 32 * 32];
+        for (dst, &src) in vis.iter_mut().zip(mask_u8.iter()) {
+            *dst = src != 0;
+        }
+        let classified = super::classify_custom_cursor_mask(32, 32, mask_hx, mask_hy, &vis);
+        unsafe {
+            kuku_macos_cache_custom_cursor_kind(classified as u8);
+        }
+        classified
+    } else {
+        CursorShapeKind::from_u8(raw_kind).unwrap_or(CursorShapeKind::Default)
+    };
+    CursorShapeSync {
+        shape,
+        visible: shape != CursorShapeKind::Hidden,
+        hot_x,
+        hot_y,
+    }
+}
+
+fn tap_macos_combo(keycode: u16, flags: u64) {
+    unsafe {
+        let src = CGEventSourceCreate(1);
+        let down = CGEventCreateKeyboardEvent(src, keycode, true);
+        if !down.is_null() {
+            CGEventSetFlags(down, flags);
+            CGEventPost(K_CG_HID_EVENT_TAP, down);
+            CFRelease(down.cast());
+        }
+        let up = CGEventCreateKeyboardEvent(src, keycode, false);
+        if !up.is_null() {
+            CGEventSetFlags(up, flags);
+            CGEventPost(K_CG_HID_EVENT_TAP, up);
+            CFRelease(up.cast());
+        }
+        if !src.is_null() {
+            CFRelease(src);
+        }
+    }
+}
+
+pub fn send_key_combo(combo: &str) -> Result<String, String> {
+    match combo.trim().to_ascii_lowercase().as_str() {
+        "lock_screen" | "win_l" => {
+            let _ = Command::new("pmset").arg("displaysleepnow").spawn();
+            Ok("locked macOS display".into())
+        }
+        "wake_screen" => {
+            let _ = Command::new("caffeinate").args(["-u", "-t", "2"]).spawn();
+            Ok("woke macOS display".into())
+        }
+        "host_mute_on" => {
+            let _ = Command::new("osascript")
+                .args(["-e", "set volume with output muted"])
+                .spawn();
+            Ok("muted macOS host output".into())
+        }
+        "host_mute_off" => {
+            let _ = Command::new("osascript")
+                .args(["-e", "set volume without output muted"])
+                .spawn();
+            Ok("unmuted macOS host output".into())
+        }
+        "screenshot" => {
+            tap_macos_combo(0x14, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_SHIFT); // Cmd+Shift+3
+            Ok("captured macOS screenshot".into())
+        }
+        "alt_tab" | "cmd_tab" => {
+            tap_macos_combo(0x30, K_CG_EVENT_FLAG_COMMAND); // Cmd+Tab
+            Ok("sent Cmd+Tab".into())
+        }
+        "cmd_space" | "spotlight" => {
+            tap_macos_combo(0x31, K_CG_EVENT_FLAG_COMMAND); // Cmd+Space
+            Ok("sent Cmd+Space".into())
+        }
+        "mission_control" | "win_tab" => {
+            unsafe {
+                let _ = kuku_macos_trigger_dock_action(1);
+            }
+            Ok("triggered macOS Mission Control".into())
+        }
+        "win_d" | "show_desktop" => {
+            unsafe {
+                let _ = kuku_macos_trigger_dock_action(2);
+            }
+            Ok("triggered macOS Show Desktop".into())
+        }
+        "task_manager" | "ctrl_alt_del" | "force_quit" => {
+            // Cmd+Option+Esc opens macOS Force Quit Applications window
+            tap_macos_combo(0x35, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_ALTERNATE);
+            Ok("sent Force Quit (Cmd+Option+Esc)".into())
+        }
+        "ctrl_c" | "cmd_c" | "copy" => {
+            tap_macos_combo(0x08, K_CG_EVENT_FLAG_COMMAND);
+            Ok("sent Cmd+C".into())
+        }
+        "ctrl_x" | "cmd_x" | "cut" => {
+            tap_macos_combo(0x07, K_CG_EVENT_FLAG_COMMAND);
+            Ok("sent Cmd+X".into())
+        }
+        "ctrl_v" | "cmd_v" | "paste" => {
+            tap_macos_combo(0x09, K_CG_EVENT_FLAG_COMMAND);
+            Ok("sent Cmd+V".into())
+        }
+        "ctrl_a" | "cmd_a" | "select_all" => {
+            tap_macos_combo(0x00, K_CG_EVENT_FLAG_COMMAND);
+            Ok("sent Cmd+A".into())
+        }
+        "ctrl_z" | "cmd_z" | "undo" => {
+            tap_macos_combo(0x06, K_CG_EVENT_FLAG_COMMAND);
+            Ok("sent Cmd+Z".into())
+        }
+        "ctrl_y" | "cmd_shift_z" | "redo" => {
+            tap_macos_combo(0x06, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_SHIFT);
+            Ok("sent Cmd+Shift+Z".into())
+        }
+        "ctrl_s" | "cmd_s" | "save" => {
+            tap_macos_combo(0x01, K_CG_EVENT_FLAG_COMMAND);
+            Ok("sent Cmd+S".into())
+        }
+        "ctrl_f" | "cmd_f" | "find" => {
+            tap_macos_combo(0x03, K_CG_EVENT_FLAG_COMMAND);
+            Ok("sent Cmd+F".into())
+        }
+        "close_window" | "cmd_w" | "alt_f4" => {
+            tap_macos_combo(0x0D, K_CG_EVENT_FLAG_COMMAND);
+            Ok("sent Cmd+W".into())
+        }
+        "minimize_window" | "cmd_m" => {
+            tap_macos_combo(0x2E, K_CG_EVENT_FLAG_COMMAND);
+            Ok("sent Cmd+M".into())
+        }
+        "release_all_modifiers" | "release_all" => {
+            release_all_modifiers();
+            Ok("released all macOS modifiers".into())
+        }
+        other => Err(format!("unsupported macOS key combo '{other}'")),
+    }
+}
+
+pub fn set_privacy_blackout(enabled: bool) {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        kuku_macos_set_privacy_blackout(if enabled { 1 } else { 0 });
+    }
+}
+
+#[cfg(test)]
+mod macos_host_tests {
+    use super::*;
+
+    #[test]
+    fn macos_scroll_quantizer_distinguishes_line_wheel_and_subpixel_trackpad_deltas() {
+        assert!(quantize_macos_scroll_wheel(false, 0.0, 0.0).is_none());
+        assert!(quantize_macos_scroll_wheel(true, 0.01, -0.01).is_none());
+
+        // Gentle trackpad glide (`dy = -0.35` px) must NOT round to 0; must set `is_continuous = true`
+        // and preserve exact floating-point `precise_dy = -0.35`.
+        let (unit, wy, wx, cont, py, px) =
+            quantize_macos_scroll_wheel(false, 0.0, -0.35).expect("sub-pixel trackpad glide");
+        assert_eq!(unit, K_CG_SCROLL_UNIT_PIXEL);
+        assert_eq!((wy, wx), (-1, 0));
+        assert!(cont);
+        assert!((py + 0.35).abs() < 1e-5);
+        assert!(px.abs() < 1e-6);
+
+        // Discrete mouse wheel notch (`line_units = true`, `dy = -2.5` lines) must set `is_continuous = false`
+        let (l_unit, l_wy, l_wx, l_cont, _, _) =
+            quantize_macos_scroll_wheel(true, 0.4, -2.5).expect("discrete wheel notch");
+        assert_eq!(l_unit, K_CG_SCROLL_UNIT_LINE);
+        assert_eq!((l_wy, l_wx), (-3, 1));
+        assert!(!l_cont);
+    }
+
+    #[test]
+    fn macos_cursor_shape_query_and_scroll_dispatch_succeed_cleanly() {
+        let sync = current_cursor_shape();
+        if sync.shape == CursorShapeKind::Hidden {
+            assert!(!sync.visible);
+        } else {
+            assert!(sync.visible);
+        }
+
+        let mon = DesktopMonitorInfo {
+            id: "display-0".into(),
+            name: "Display 1".into(),
+            width: 1920,
+            height: 1200,
+            origin_x: 0,
+            origin_y: 0,
+            refresh_rate: 120,
+            is_primary: true,
+            is_virtual: false,
+            native_id: 1,
+        };
+        let mut st = DesktopInputState::default();
+        assert!(
+            dispatch_input(
+                &mon,
+                &mut st,
+                &KrpInputPacket::WheelScroll {
+                    line_units: false,
+                    dx: 1.25,
+                    dy: -18.5,
+                }
+            )
+            .is_ok()
+        );
+        assert!(
+            dispatch_input(
+                &mon,
+                &mut st,
+                &KrpInputPacket::WheelScroll {
+                    line_units: true,
+                    dx: 0.0,
+                    dy: 3.0,
+                }
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn macos_pointer_dispatch_preserves_negative_origin_secondary_monitors_abs_and_rel() {
+        // Secondary external monitor arranged to the LEFT of and ABOVE Primary Display `(0, 0)`
+        let neg_mon = DesktopMonitorInfo {
+            id: "display-1".into(),
+            name: "Display 2 (Left-Top)".into(),
+            width: 2560,
+            height: 1440,
+            origin_x: -2560,
+            origin_y: -1440,
+            refresh_rate: 120,
+            is_primary: false,
+            is_virtual: false,
+            native_id: 2,
+        };
+        let mut st = DesktopInputState::default();
+
+        // 1. Absolute top-left `(0, 0)` -> exact `(-2560.0, -1440.0)` with zero `>= 0.0` clamping
+        dispatch_input(
+            &neg_mon,
+            &mut st,
+            &KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0,
+                x_or_dx: 0,
+                y_or_dy: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!((st.last_abs_x.round() as i32, st.last_abs_y.round() as i32), (-2560, -1440));
+
+        // 2. Absolute bottom-right `(65535, 65535)` -> exact `(-1.0, -1.0)` adjacent to primary `(0, 0)`
+        dispatch_input(
+            &neg_mon,
+            &mut st,
+            &KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0x01,
+                x_or_dx: 65_535,
+                y_or_dy: 65_535,
+            },
+        )
+        .unwrap();
+        assert_eq!((st.last_abs_x.round() as i32, st.last_abs_y.round() as i32), (-1, -1));
+        assert_eq!(st.left_click_count, 1);
+
+        // 3. Relative trackpad seeding when switching from Primary `(800, 500)` to negative monitor:
+        // must re-seed at negative monitor's center `(-1280, -720)` instead of snapping to `(-1, -1)`!
+        let mut rel_st = DesktopInputState {
+            seeded_abs: true,
+            last_abs_x: 800.0,
+            last_abs_y: 500.0,
+            ..DesktopInputState::default()
+        };
+        let (rx, ry) = compute_macos_pointer_target(
+            -2560.0,
+            -1440.0,
+            2560.0,
+            1440.0,
+            true,
+            -20,
+            15,
+            &mut rel_st,
+            Some((800.0, 500.0)),
+        );
+        assert_eq!((rx.round() as i32, ry.round() as i32), (-1280 - 20, -720 + 15));
+
+        // 4. Relative motion stays bounded within `[-2560..-1, -1440..-1]` without clamping to `0`
+        let (bx, by) = compute_macos_pointer_target(
+            -2560.0,
+            -1440.0,
+            2560.0,
+            1440.0,
+            true,
+            -5000,
+            5000,
+            &mut rel_st,
+            None,
+        );
+        assert_eq!((bx.round() as i32, by.round() as i32), (-2560, -1));
+    }
+
+    #[test]
+    fn macos_abs_pointer_delta_clears_hidden_until_mouse_moves_and_tracks_motion() {
+        let mut st = DesktopInputState::default();
+        assert!(!st.seeded_abs);
+
+        // First unseeded absolute event emits `(1, 0)` so WindowServer clears `setHiddenUntilMouseMoves`
+        let prev0 = st.seeded_abs.then_some((st.last_abs_x, st.last_abs_y));
+        let (gx0, gy0) =
+            compute_macos_pointer_target(0.0, 0.0, 1920.0, 1080.0, false, 32_768, 32_768, &mut st, None);
+        assert_eq!(
+            compute_macos_mouse_event_delta(false, (32_768, 32_768), prev0, (gx0, gy0)),
+            Some((1, 0))
+        );
+
+        // Subsequent stationary click at the exact same target emits `None` (`dx == 0 && dy == 0`)
+        let prev1 = st.seeded_abs.then_some((st.last_abs_x, st.last_abs_y));
+        let (gx1, gy1) =
+            compute_macos_pointer_target(0.0, 0.0, 1920.0, 1080.0, false, 32_768, 32_768, &mut st, None);
+        assert_eq!(
+            compute_macos_mouse_event_delta(false, (32_768, 32_768), prev1, (gx1, gy1)),
+            None
+        );
+
+        // Moving to bottom-right `(65535, 65535)` -> `(1919, 1079)` emits exact integer delta
+        let prev2 = st.seeded_abs.then_some((st.last_abs_x, st.last_abs_y));
+        let (gx2, gy2) =
+            compute_macos_pointer_target(0.0, 0.0, 1920.0, 1080.0, false, 65_535, 65_535, &mut st, None);
+        let (px2, py2) = prev2.expect("seeded");
+        let expected_dx = (gx2 - px2).round() as i64;
+        let expected_dy = (gy2 - py2).round() as i64;
+        assert!(expected_dx > 0 && expected_dy > 0);
+        assert_eq!(
+            compute_macos_mouse_event_delta(false, (65_535, 65_535), prev2, (gx2, gy2)),
+            Some((expected_dx, expected_dy))
+        );
+
+        // Relative mode always preserves explicit `(dx, dy)`
+        assert_eq!(
+            compute_macos_mouse_event_delta(true, (-7, 13), Some((gx2, gy2)), (gx2 - 7.0, gy2 + 13.0)),
+            Some((-7, 13))
+        );
+    }
+
+    #[test]
+    fn macos_hidpi_mode_selection_and_restore_never_downgrade_retina_to_1x() {
+        let saved_retina = MacDisplayModeSpec {
+            width: 1512,
+            height: 982,
+            pixel_width: 3024,
+            pixel_height: 1964,
+            refresh_rate_milli: 120_000,
+            io_flags: 0x07,
+        };
+        let candidates = [
+            // Blurry 1x mode with identical logical width x height
+            MacDisplayModeSpec {
+                width: 1512,
+                height: 982,
+                pixel_width: 1512,
+                pixel_height: 982,
+                refresh_rate_milli: 120_000,
+                io_flags: 0x07,
+            },
+            // 60Hz 2x HiDPI mode
+            MacDisplayModeSpec {
+                width: 1512,
+                height: 982,
+                pixel_width: 3024,
+                pixel_height: 1964,
+                refresh_rate_milli: 60_000,
+                io_flags: 0x07,
+            },
+            // Exact 120Hz ProMotion 2x HiDPI mode
+            saved_retina,
+            // 1280x720 1x vs 2x HiDPI
+            MacDisplayModeSpec {
+                width: 1280,
+                height: 720,
+                pixel_width: 1280,
+                pixel_height: 720,
+                refresh_rate_milli: 120_000,
+                io_flags: 0x07,
+            },
+            MacDisplayModeSpec {
+                width: 1280,
+                height: 720,
+                pixel_width: 2560,
+                pixel_height: 1440,
+                refresh_rate_milli: 120_000,
+                io_flags: 0x07,
+            },
+        ];
+
+        assert_eq!(select_best_restore_mode_index(&saved_retina, &candidates), Some(2));
+        assert_eq!(select_best_target_mode_index(1280, 720, true, &candidates), Some(4));
+
+        // Live display mode enumeration smoke check (read-only)
+        let mons = list_monitors();
+        assert!(!mons.is_empty());
+        let (_, _, listed) = list_monitor_display_modes(&mons[0]).expect("enumerate macOS modes");
+        assert!(!listed.is_empty());
+    }
+}

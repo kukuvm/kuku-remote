@@ -20,12 +20,16 @@ if [[ ! -d "$APP_PATH" ]]; then
   exit 1
 fi
 
-bash "$REPO_ROOT/scripts/bundle-macos-kuku-mux.sh" "$APP_PATH"
+if [[ "${KUKU_SKIP_APP_RESIGN:-0}" != "1" ]]; then
+  bash "$REPO_ROOT/scripts/bundle-macos-kuku-mux.sh" "$APP_PATH"
 
-echo "==> Signing KuKu Remote.app with Identifier=com.kukuvm.remote (identity: $SIGN_IDENTITY)..."
-find "$APP_PATH" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
-codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.kukuvm.remote" "$APP_PATH"
-codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+  echo "==> Signing KuKu Remote.app with Identifier=com.kukuvm.remote (identity: $SIGN_IDENTITY)..."
+  find "$APP_PATH" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
+  codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "com.kukuvm.remote" "$APP_PATH"
+  codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+else
+  echo "==> Reusing pre-bundled & verified KuKu Remote.app signature (KUKU_SKIP_APP_RESIGN=1)..."
+fi
 
 CS_INFO="$(codesign -dvvv "$APP_PATH" 2>&1)"
 if ! grep -q "Identifier=com.kukuvm.remote" <<<"$CS_INFO"; then
@@ -74,7 +78,11 @@ hdiutil verify "$OUT_DMG"
 # Mountpoints must live under /tmp (macOS refuses hdiutil -mountpoint on external volumes like /workspace)
 VERIFY_MNT="$(mktemp -d "/tmp/kuku-remote-dmg-verify.XXXXXX")"
 hdiutil attach -readonly -nobrowse -mountpoint "$VERIFY_MNT" "$OUT_DMG" >/dev/null
-codesign --verify --deep --strict --verbose=2 "$VERIFY_MNT/KuKu Remote.app"
+if [[ "${KUKU_SKIP_APP_RESIGN:-0}" == "1" ]]; then
+  codesign --verify --strict "$VERIFY_MNT/KuKu Remote.app"
+else
+  codesign --verify --deep --strict --verbose=2 "$VERIFY_MNT/KuKu Remote.app"
+fi
 MNT_CS_INFO="$(codesign -dvvv "$VERIFY_MNT/KuKu Remote.app" 2>&1)"
 grep -q "Identifier=com.kukuvm.remote" <<<"$MNT_CS_INFO"
 ! grep -q "Info.plist=not bound" <<<"$MNT_CS_INFO"

@@ -34,6 +34,7 @@ export interface RemoteSessionLiveMeta {
   fec_recovered?: number;
   quality_tier?: number;
   session_state?: "connected" | "degraded" | "still" | string;
+  targets_hash?: number;
 }
 export type RemoteNodeKind =
   | "kuku_vm_instance"
@@ -112,6 +113,27 @@ export interface AccountSessionView {
   cloud_error?: string | null;
   trust_mode?: "trusted" | "temporary" | string;
   temp_idle_timeout_mins?: number;
+}
+
+export interface PublicOAuthProviderBrief {
+  provider_code: string;
+  display_name: string;
+  icon_url: string;
+}
+
+export interface AppSsoChallengeView {
+  ticket_id: string;
+  verification_code: string;
+  authorize_url: string;
+  control_origin: string;
+  expires_at_ms: number;
+  status: "pending" | "approved" | "expired" | "cancelled" | string;
+  approved_email: string | null;
+  approved_name: string | null;
+  trust_mode: string;
+  idle_timeout_mins: number;
+  session: AccountSessionView | null;
+  oauth_providers: PublicOAuthProviderBrief[];
 }
 
 export interface DesktopQrLoginChallengeView {
@@ -473,6 +495,8 @@ export interface FileTransferJob {
   status: "running" | "done" | "error";
   detail?: string;
   dedupHit?: boolean;
+  speedBps?: number;
+  elapsedMs?: number;
 }
 
 export interface BuiltinKeymapSummary {
@@ -529,6 +553,7 @@ export interface AgentHostStatusView {
   active_controllers?: ActiveControllerSessionView[];
   requires_pin?: boolean;
   has_static_pin?: boolean;
+  has_custom_password?: boolean;
   dynamic_token_enabled?: boolean;
   dynamic_token?: string | null;
   dynamic_token_expires_at_ms?: number;
@@ -536,6 +561,7 @@ export interface AgentHostStatusView {
   require_verify_for_same_account?: boolean;
   self_hosted_security_enforced?: boolean;
   pending_approval?: PendingControlApprovalView | null;
+  pending_approvals?: PendingControlApprovalView[];
   restricted_settings_likely?: boolean;
   harmony_os_compat?: boolean;
   harmony_os_version?: string | null;
@@ -716,6 +742,27 @@ export interface AppUpdateCheckView {
   is_major_baseline_update?: boolean;
   native_version?: string;
   active_ui_version?: string | null;
+  target_changelog?: PublicChangelogEntry | null;
+}
+
+export interface RemoteAuthPendingEvent {
+  attempt_id: string;
+  host_id: string;
+  host_name: string;
+  request_id: string;
+  timeout_secs: number;
+  credential_accepted: boolean;
+  manual_approval_active: boolean;
+}
+
+export interface AppUpdateProgressEvent {
+  stage: "downloading" | "verifying" | "applying" | "done" | "error";
+  version: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  speed_bps: number;
+  detail?: string | null;
 }
 
 export interface RemoteMcpGatewayStatus {

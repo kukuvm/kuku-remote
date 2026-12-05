@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   copyTextSafe,
+  getCurrentWindowLabel,
   isIosClient,
   listenHostEvent as listen,
   pasteTextSafe,
@@ -9,6 +10,7 @@ import {
 } from "./api/remote";
 import { CrispFrameRenderer } from "./utils/crispCanvas";
 import { logDiag } from "./utils/diagLogger";
+import { localizeRemoteError } from "./utils/errorLocalizer";
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
 import {
   HardwareH264StreamDecoder,
@@ -19,6 +21,7 @@ import {
 import {
   adaptHidForTargetDesktop,
   codeToHidUsage,
+  keyboardEventLockFlags,
   keyboardEventModifiersMask,
 } from "./utils/hidKeyMap";
 import {
@@ -43,13 +46,21 @@ import {
   MoonIcon,
   RemoteAssistPlusIcon,
   ScanConnectIcon,
-  ScreenWallIcon,
-  SettingsGearIcon,
   SunIcon,
   UserAvatarIcon,
 } from "./components/Icons";
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
 import { DesktopSplitHome } from "./components/DesktopSplitHome";
+import { ScreenWallGridView } from "./components/ScreenWallGridView";
+import {
+  loadScreenWallConfig,
+  reconcileConnectedWallTargets,
+  saveScreenWallConfig,
+  SCREEN_WALL_STORAGE_KEY,
+  toggleScreenWallItem,
+  type ResolvedWallTile,
+  type ScreenWallConfig,
+} from "./utils/screenWallEngine";
 import { HostGuardFloatingWindow, InAppHostGuardStrip } from "./components/HostGuardBanner";
 import { CrashReportDialog } from "./components/CrashReportDialog";
 import { RemoteStageView } from "./components/RemoteStageView";
@@ -71,13 +82,32 @@ import {
   AddDeviceModal,
   PinPromptModal,
   VmSwitchGuardModal,
+  type LivePendingAuthState,
   type VmSwitchGuardState,
 } from "./components/RemoteModals";
 import {
   DesktopQrLoginPanel,
-  IncomingApprovalModal,
   MobileQrScannerModal,
 } from "./components/QrLoginAndScanModals";
+import { ControlCenterSsoSection } from "./components/ControlCenterSsoSection";
+import { QuickExitController } from "./utils/quickExitDetector";
+import {
+  loadStageShortcutPreferences,
+  saveStageShortcutPreferences,
+  STAGE_PREFS_STORAGE_KEY,
+  STAGE_PREFS_SYNC_EVENT,
+  type StageShortcutPreferences,
+} from "./utils/stageViewportPreferences";
+import {
+  DEFAULT_STAGE_VIEWPORT_STATE,
+  projectClientToStageNorm,
+  stepCustomPhysicalScale,
+  stepLockedEdgeAutoPan,
+  zoomStageAtAnchor,
+  type EdgePushGlowState,
+  type StageViewportMetrics,
+  type StageViewportState,
+} from "./utils/stageViewportEngine";
 import {
   AppLockSetupModal,
   loadAppLockConfig,
@@ -103,7 +133,9 @@ import type {
   PrivateCloudStatusView,
   RemoteAppEntry,
   RemoteAppLaunchUri,
+  RemoteAuthPendingEvent,
   RemoteMcpControlState,
+  RemoteNodeKind,
   RemoteTargetSummary,
   SavedHostBookmark,
   SelfHostedRelayNode,
@@ -116,8 +148,6 @@ type QueryWindowView =
   | { kind: "host-guard" }
   | { kind: "crash" }
   | { kind: "vm"; hostId: string; targetId: string };
-
-const WALL_TARGETS_STORAGE_KEY = "kuku-remote-wall-targets";
 
 const CURSOR_KIND_CSS_MAP: readonly string[] = [
   "default",
@@ -136,12 +166,43 @@ const CURSOR_KIND_CSS_MAP: readonly string[] = [
 ];
 
 function cursorShapeByteToCss(shape: number, visible: boolean): string {
-  // Never return `"none"` here: desktop capture deliberately omits the host OS cursor (`showsCursor = NO`),
-  // so Windows "Hide pointer while typing" (`SPI_GETMOUSEVANISH`) or macOS `setHiddenUntilMouseMoves`
-  // would otherwise erase the ONLY cursor visible to the controller!
+  // Only hide the local CSS cursor when the remote host explicitly embedded the cursor inside the
+  // H.264 video stream (`CursorShapeKind::EmbeddedInVideo`, `shape === 13`). When the remote OS
+  // hides its own cursor (`!visible` or `CursorShapeKind::Hidden`, `shape === 12`, e.g. macOS
+  // `setHiddenUntilMouseMoves` on typing or headless Mac), return `"default"` so Controller Cursor
+  // mode (`showsCursor = false` on host) never leaves zero visible cursors on screen.
+  if (shape === 13) return "none";
   if (!visible || shape === 12) return "default";
-  const mapped = CURSOR_KIND_CSS_MAP[shape];
-  return mapped && mapped !== "none" ? mapped : "default";
+  return CURSOR_KIND_CSS_MAP[shape] ?? "default";
+}
+
+function isTauriRuntime(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    ("__TAURI_INTERNALS__" in window || Boolean(window.__KUKU_OHOS__))
+  );
+}
+
+function blurFocusedStageControlElement(): void {
+  if (typeof document === "undefined") return;
+  const activeEl = document.activeElement;
+  if (!(activeEl instanceof HTMLElement)) return;
+  const tag = activeEl.tagName.toLowerCase();
+  if (
+    tag !== "body" &&
+    tag !== "html" &&
+    tag !== "input" &&
+    tag !== "textarea" &&
+    tag !== "select" &&
+    !activeEl.isContentEditable
+  ) {
+    activeEl.blur();
+  }
+}
+
+function isLocalMacClient(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Mac|Macintosh/i.test(navigator.platform || navigator.userAgent) && !isIosClient();
 }
 
 function parseQueryWindowView(): QueryWindowView {
@@ -250,7 +311,7 @@ export default function App() {
   const genericFileInputRef = useRef<HTMLInputElement | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [activeSection, setActiveSection] = useState<
-    "devices" | "stage" | "apps" | "transfer" | "settings" | "terminal" | "assist"
+    "devices" | "wall" | "stage" | "apps" | "transfer" | "settings" | "terminal" | "assist"
   >("devices");
   const [assistTargetInput, setAssistTargetInput] = useState("");
   const [assistCodeInput, setAssistCodeInput] = useState("");
@@ -299,7 +360,47 @@ export default function App() {
   const [smartMacWinMap, setSmartMacWinMap] = useState<boolean>(true);
   const [stickyModifiers, setStickyModifiers] = useState<number>(0);
   const stickyModifiersRef = useRef<number>(0);
-  const heldHidUsagesRef = useRef<Set<number>>(new Set());
+  const heldHidUsagesRef = useRef<Map<string, number>>(new Map());
+  const [stageViewportState, setStageViewportState] = useState<StageViewportState>(
+    DEFAULT_STAGE_VIEWPORT_STATE
+  );
+  const stageViewportStateRef = useRef<StageViewportState>(DEFAULT_STAGE_VIEWPORT_STATE);
+  stageViewportStateRef.current = stageViewportState;
+  const stageMetricsRef = useRef<StageViewportMetrics | null>(null);
+  const minimapCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const activeRendererRef = useRef<CrispFrameRenderer | null>(null);
+  const wantPixelatedRef = useRef<boolean>(false);
+  const wantMinimapVisibleRef = useRef<boolean>(false);
+  const [handToolActive, setHandToolActive] = useState<boolean>(false);
+  const handToolActiveRef = useRef<boolean>(false);
+  handToolActiveRef.current = handToolActive;
+  const [spacePanHeld, setSpacePanHeld] = useState<boolean>(false);
+  const spacePanHeldRef = useRef<boolean>(false);
+  spacePanHeldRef.current = spacePanHeld;
+  const [stageShortcutPrefs, setStageShortcutPrefs] = useState<StageShortcutPreferences>(() =>
+    loadStageShortcutPreferences()
+  );
+  const stageShortcutPrefsRef = useRef<StageShortcutPreferences>(stageShortcutPrefs);
+  stageShortcutPrefsRef.current = stageShortcutPrefs;
+  const quickExitRef = useRef<QuickExitController>(new QuickExitController());
+  const [edgePushGlow, setEdgePushGlow] = useState<EdgePushGlowState>({
+    left: 0,
+    right: 0,
+    top: 0,
+    bottom: 0,
+  });
+  const [stageHudToast, setStageHudToast] = useState<string | null>(null);
+  const stageHudToastTimerRef = useRef<number>(0);
+  const [toolbarForceRevealed, setToolbarForceRevealed] = useState<boolean>(false);
+  const toolbarForceTimerRef = useRef<number>(0);
+  const [forceExitFullscreenNonce, setForceExitFullscreenNonce] = useState<number>(0);
+  const relativeMouseLockedRef = useRef<boolean>(false);
+  const intentionalUnlockRef = useRef<boolean>(false);
+  const nativePointerLockActiveRef = useRef<boolean>(false);
+  const relRemainderRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const edgeCompRemainderRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const lockedRemoteCursorNormRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
+  const heldMouseButtonsRef = useRef<number>(0);
   const touchGestureRef = useRef<{
     pointers: Map<number, { x: number; y: number; startX: number; startY: number; downAt: number }>;
     moved: boolean;
@@ -451,15 +552,14 @@ export default function App() {
   const rebindCanvasBridgeRef = useRef<(() => void) | null>(null);
   const isAndroidMobile =
     typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent);
-  const { unreadCount: unreadNoticesCount } = useOfficialAnnouncementsState(
-    windowView.kind === "main" || windowView.kind === "settings"
-  );
   const [relativeMouseLocked, setRelativeMouseLocked] = useState(false);
   const [remoteCursorCss, setRemoteCursorCss] = useState("default");
   const [autoClipboard, setAutoClipboard] = useState(false);
   const lastPushedClipSeqRef = useRef<number>(0);
   const lastLocalNicHashRef = useRef<number>(0);
-  const silentUpgradeBusyRef = useRef<boolean>(false);
+  const silentUpgradeInFlightRef = useRef<boolean>(false);
+  const pendingNicUpgradeRef = useRef<boolean>(false);
+  const [silentUpgradeEpoch, setSilentUpgradeEpoch] = useState<number>(0);
   const stageReconnectingBusyRef = useRef<boolean>(false);
   const [gamepadConnected, setGamepadConnected] = useState(false);
 
@@ -499,16 +599,12 @@ export default function App() {
   const [selectedTargetId, setSelectedTargetId] = useState<string | null>(() =>
     windowView.kind === "vm" ? windowView.targetId : null
   );
-  const [wallTargetKeys, setWallTargetKeys] = useState<string[]>(() => {
-    if (typeof window === "undefined") return [];
-    try {
-      const raw = window.localStorage.getItem(WALL_TARGETS_STORAGE_KEY);
-      const parsed = raw ? JSON.parse(raw) : [];
-      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
-    } catch {
-      return [];
-    }
-  });
+  const [screenWallConfig, setScreenWallConfig] = useState<ScreenWallConfig>(() =>
+    loadScreenWallConfig()
+  );
+  const [wallConnectingHostIds, setWallConnectingHostIds] = useState<Set<string>>(
+    () => new Set()
+  );
   const [vmSwitchPrompt, setVmSwitchPrompt] = useState<VmSwitchGuardState | null>(null);
 
   const [apps, setApps] = useState<RemoteAppEntry[]>([]);
@@ -527,9 +623,24 @@ export default function App() {
     parseQueryLaunchUri()
   );
   const [standaloneBooting, setStandaloneBooting] = useState(false);
+  const [isDedicatedStandaloneWindow] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    const viewParam = new URLSearchParams(window.location.search).get("view");
+    if (viewParam === "vm" || viewParam === "standalone") return true;
+    const lbl = getCurrentWindowLabel();
+    return lbl.startsWith("remote-standalone-") || lbl.startsWith("remote-vm-");
+  });
+  const isStandaloneSession =
+    isDedicatedStandaloneWindow || windowView.kind === "vm" || Boolean(standaloneReq);
+  const isStandaloneSessionRef = useRef<boolean>(isStandaloneSession);
+  isStandaloneSessionRef.current = isStandaloneSession;
+  const { unreadCount: unreadNoticesCount } = useOfficialAnnouncementsState(
+    !isStandaloneSession && (windowView.kind === "main" || windowView.kind === "settings")
+  );
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const lastSeqRef = useRef<number>(0);
+  const renderedFramesInSessionRef = useRef<number>(0);
   const h264CodecRef = useRef<H264CodecSupport | null>(null);
   const h264RuntimeFailedRef = useRef<boolean>(false);
   const hevcRuntimeFailedRef = useRef<boolean>(false);
@@ -559,8 +670,13 @@ export default function App() {
     meshTargetId?: string;
     meshDest?: "window" | "wall" | "transfer" | "terminal" | "none";
     retryWithPin?: (pin: string) => void;
+    livePending?: LivePendingAuthState;
   } | null>(null);
   const [pinPromptInput, setPinPromptInput] = useState("");
+  const [pinPromptSubmitting, setPinPromptSubmitting] = useState(false);
+  const [pinPromptError, setPinPromptError] = useState<string | null>(null);
+  const pinPromptRef = useRef(pinPrompt);
+  pinPromptRef.current = pinPrompt;
   const [keyboardInsetPx, setKeyboardInsetPx] = useState(0);
   const [softKeyboardVisible, setSoftKeyboardVisible] = useState(false);
   const [streamStats, setStreamStats] = useState<{ fps: number; w: number; h: number }>({
@@ -581,7 +697,7 @@ export default function App() {
   );
 
   useEffect(() => {
-    if (windowView.kind !== "main") return;
+    if (isStandaloneSession || windowView.kind !== "main") return;
     let unlisten: (() => void) | null = null;
     void remoteApi
       .getPendingCrashReport()
@@ -599,10 +715,17 @@ export default function App() {
     return () => {
       unlisten?.();
     };
-  }, [windowView.kind]);
+  }, [isStandaloneSession, windowView.kind]);
 
   useEffect(() => {
-    if (isMobileClient() || windowView.kind === "host-guard" || windowView.kind === "crash") return;
+    if (
+      isMobileClient() ||
+      isStandaloneSession ||
+      windowView.kind === "host-guard" ||
+      windowView.kind === "crash"
+    ) {
+      return;
+    }
     let cancelled = false;
     const pollMcpStates = () => {
       void remoteApi
@@ -618,9 +741,12 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [windowView.kind]);
+  }, [isStandaloneSession, windowView.kind]);
 
   useEffect(() => {
+    if (isStandaloneSession || windowView.kind === "host-guard" || windowView.kind === "crash") {
+      return;
+    }
     const refreshPermissionsAndAgent = () => {
       void remoteApi
         .getDesktopPermissions()
@@ -655,46 +781,48 @@ export default function App() {
       document.removeEventListener("visibilitychange", onVisibility);
       if (timer !== null) window.clearInterval(timer);
     };
-  }, [activeSection, windowView.kind, desktopPermsComplete]);
+  }, [activeSection, isStandaloneSession, windowView.kind, desktopPermsComplete]);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     if (typeof window !== "undefined") {
       window.localStorage.setItem("kuku-remote-theme", theme);
     }
-    if (windowView.kind === "main") {
+    if (!isStandaloneSession && windowView.kind === "main") {
       void remoteApi.syncUiPreferences(null, theme).catch(() => {});
     }
     void remoteApi.setAndroidSystemBarTheme(theme === "light").catch(() => {});
-  }, [theme, windowView.kind]);
+  }, [isStandaloneSession, theme, windowView.kind]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    try {
-      window.localStorage.setItem(WALL_TARGETS_STORAGE_KEY, JSON.stringify(wallTargetKeys));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [wallTargetKeys]);
+    saveScreenWallConfig(screenWallConfig);
+  }, [screenWallConfig]);
+
+  useEffect(() => {
+    if (hosts.length === 0) return;
+    setScreenWallConfig((prev) => reconcileConnectedWallTargets(prev, hosts));
+  }, [hosts]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
     const onStorage = (ev: StorageEvent) => {
       if (ev.key === "kuku-remote-theme" && (ev.newValue === "light" || ev.newValue === "dark")) {
         setTheme(ev.newValue);
-      } else if (ev.key === WALL_TARGETS_STORAGE_KEY && ev.newValue) {
-        try {
-          const parsed = JSON.parse(ev.newValue);
-          if (Array.isArray(parsed)) {
-            setWallTargetKeys(parsed.filter((x): x is string => typeof x === "string"));
-          }
-        } catch {
-          // ignore invalid storage payload
-        }
+      } else if (ev.key === SCREEN_WALL_STORAGE_KEY && ev.newValue) {
+        setScreenWallConfig(loadScreenWallConfig());
+      } else if (!ev.key || ev.key === STAGE_PREFS_STORAGE_KEY) {
+        setStageShortcutPrefs(loadStageShortcutPreferences());
       }
     };
+    const onStagePrefsSync = () => {
+      setStageShortcutPrefs(loadStageShortcutPreferences());
+    };
     window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
+    window.addEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(STAGE_PREFS_SYNC_EVENT, onStagePrefsSync);
+    };
   }, []);
 
   useEffect(() => {
@@ -818,6 +946,23 @@ export default function App() {
     };
   }, []);
 
+  const handleCancelPinPrompt = useCallback(() => {
+    const cur = pinPromptRef.current;
+    setPinPrompt(null);
+    setPinPromptError(null);
+    setPinPromptSubmitting(false);
+    if (cur?.livePending) {
+      void remoteApi.cancelPendingConnectAuth({
+        attemptId: cur.livePending.attemptId,
+        hostId: cur.livePending.hostId,
+      });
+      connectSeqRef.current += 1;
+      setPendingStageConnect(null);
+      setConnecting(false);
+      setActiveSection((sec) => (sec === "stage" ? "devices" : sec));
+    }
+  }, []);
+
   useEffect(() => {
     if (!accountModalOpen && !pinPrompt && !addDeviceModalOpen && !accountManageOpen) return;
     const onKey = (e: KeyboardEvent) => {
@@ -826,12 +971,45 @@ export default function App() {
         setAccountManageOpen(false);
         setAddDeviceModalOpen(false);
         setSelfAccountAck(false);
-        setPinPrompt(null);
+        if (pinPromptRef.current) {
+          handleCancelPinPrompt();
+        }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [accountModalOpen, accountManageOpen, addDeviceModalOpen, pinPrompt]);
+  }, [accountModalOpen, accountManageOpen, addDeviceModalOpen, pinPrompt, handleCancelPinPrompt]);
+
+  const showStageHudToast = useCallback((msg: string, durationMs = 650) => {
+    if (stageHudToastTimerRef.current) {
+      window.clearTimeout(stageHudToastTimerRef.current);
+      stageHudToastTimerRef.current = 0;
+    }
+    setStageHudToast(msg);
+    stageHudToastTimerRef.current = window.setTimeout(() => {
+      stageHudToastTimerRef.current = 0;
+      setStageHudToast(null);
+    }, durationMs);
+  }, []);
+
+  const revealStageToolbarTemporarily = useCallback((durationMs = 3200) => {
+    if (toolbarForceTimerRef.current) {
+      window.clearTimeout(toolbarForceTimerRef.current);
+      toolbarForceTimerRef.current = 0;
+    }
+    setToolbarForceRevealed(true);
+    toolbarForceTimerRef.current = window.setTimeout(() => {
+      toolbarForceTimerRef.current = 0;
+      setToolbarForceRevealed(false);
+    }, durationMs);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (stageHudToastTimerRef.current) window.clearTimeout(stageHudToastTimerRef.current);
+      if (toolbarForceTimerRef.current) window.clearTimeout(toolbarForceTimerRef.current);
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -860,7 +1038,7 @@ export default function App() {
       return "handled";
     }
     if (pinPrompt) {
-      setPinPrompt(null);
+      handleCancelPinPrompt();
       return "handled";
     }
     if (qrScannerOpen) {
@@ -922,14 +1100,14 @@ export default function App() {
 
   const isRateLimitedAuthError = useCallback((err: unknown): boolean => {
     const s = String(err ?? "");
-    return /rate_limited|\u9632\u7206\u7834|\u4fdd\u62a4\u9501\u5b9a|\u9519\u8bef\u6b21\u6570\u8fc7\u591a/i.test(
+    return /AUTH_COOLDOWN|rate_limited|auth_brute_force_locked|\u9632\u7206\u7834|\u4fdd\u62a4\u9501\u5b9a|\u9519\u8bef\u6b21\u6570\u8fc7\u591a/i.test(
       s
     );
   }, []);
 
   const isPinAuthError = useCallback((err: unknown): boolean => {
     const s = String(err ?? "");
-    if (/rate_limited|\u9632\u7206\u7834|\u4fdd\u62a4\u9501\u5b9a/i.test(s)) {
+    if (/AUTH_COOLDOWN|rate_limited|auth_brute_force_locked|\u9632\u7206\u7834|\u4fdd\u62a4\u9501\u5b9a/i.test(s)) {
       return false;
     }
     return /pin_or_token_required|invalid_pin_or_token|unauthorized|\u5b89\u5168\u7801|\u5b89\u5168\u5bc6\u7801|\u5b89\u5168\u4ee4\u724c|\u8fde\u63a5\u5bc6\u7801|\u52a8\u6001\u53e3\u4ee4|security pin|security code/i.test(
@@ -965,22 +1143,49 @@ export default function App() {
   useEffect(() => {
     let unlistenApproval: (() => void) | undefined;
     let unlistenGuard: (() => void) | undefined;
+    let unlistenAuthPending: (() => void) | undefined;
     let unlistenNavSection: (() => void) | undefined;
     let unlistenSignOut: (() => void) | undefined;
     let unlistenProfileUpdated: (() => void) | undefined;
     void listen("incoming-control-approval", () => {
+      if (isStandaloneSessionRef.current) return;
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
     }).then((fn) => {
       unlistenApproval = fn;
     });
     void listen("agent-host-guard-updated", () => {
+      if (isStandaloneSessionRef.current) return;
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
     }).then((fn) => {
       unlistenGuard = fn;
     });
+    void listen<RemoteAuthPendingEvent>("remote-auth-pending", (ev) => {
+      const p = ev.payload;
+      if (!p) return;
+      const timeoutSecs = Math.max(5, Number(p.timeout_secs) || 60);
+      setPinPromptInput("");
+      setPinPromptError(null);
+      setPinPromptSubmitting(false);
+      setPinPrompt({
+        label: p.host_name || p.host_id,
+        livePending: {
+          attemptId: p.attempt_id,
+          hostId: p.host_id,
+          hostName: p.host_name || p.host_id,
+          requestId: p.request_id,
+          timeoutSecs,
+          expiresAtMs: Date.now() + timeoutSecs * 1000,
+          credentialAccepted: Boolean(p.credential_accepted),
+          manualApprovalActive: Boolean(p.manual_approval_active),
+        },
+      });
+    }).then((fn) => {
+      unlistenAuthPending = fn;
+    });
     void listen<string>("navigate-main-section", (ev) => {
       if (
         ev.payload === "devices" ||
+        ev.payload === "wall" ||
         ev.payload === "stage" ||
         ev.payload === "apps" ||
         ev.payload === "transfer" ||
@@ -1020,6 +1225,7 @@ export default function App() {
     return () => {
       unlistenApproval?.();
       unlistenGuard?.();
+      unlistenAuthPending?.();
       unlistenNavSection?.();
       unlistenSignOut?.();
       unlistenProfileUpdated?.();
@@ -1061,7 +1267,13 @@ export default function App() {
 
   // Temporary Device Idle Watchdog (Desktop: auto-expire after XX mins with zero remote session)
   useEffect(() => {
-    if (isMobileClient() || !account?.signed_in || account.trust_mode !== "temporary") {
+    if (
+      isMobileClient() ||
+      isStandaloneSession ||
+      windowView.kind !== "main" ||
+      !account?.signed_in ||
+      account.trust_mode !== "temporary"
+    ) {
       return;
     }
     const timeoutMs = Math.max(1, account.temp_idle_timeout_mins ?? 30) * 60_000;
@@ -1098,6 +1310,8 @@ export default function App() {
     account?.temp_idle_timeout_mins,
     hosts,
     agentHostStatus?.input_events_received,
+    isStandaloneSession,
+    windowView.kind,
     showToast,
     t,
   ]);
@@ -1151,11 +1365,12 @@ export default function App() {
         }
       }
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-      if (queuedAny) {
+      if (queuedAny && !isStandaloneSessionRef.current) {
         void remoteApi.scanLanHosts(450).then(setDiscovered).catch(() => {});
       }
 
       if (
+        !isStandaloneSessionRef.current &&
         windowView.kind !== "vm" &&
         list.length > 0 &&
         !selectedHostIdRef.current &&
@@ -1176,6 +1391,14 @@ export default function App() {
   useEffect(() => {
     let unlistenManualDisc: (() => void) | undefined;
     let unlistenKicked: (() => void) | undefined;
+    let unlistenDropped: (() => void) | undefined;
+    void listen<{ host_id?: string }>("remote-host-transport-dropped", (ev) => {
+      const hid = ev.payload?.host_id;
+      if (!hid) return;
+      void refreshHosts();
+    }).then((fn) => {
+      unlistenDropped = fn;
+    });
     void listen<{ host_id?: string }>("remote-host-manually-disconnected", (ev) => {
       const hid = ev.payload?.host_id;
       if (!hid) return;
@@ -1214,13 +1437,14 @@ export default function App() {
       unlistenKicked = fn;
     });
     return () => {
+      unlistenDropped?.();
       unlistenManualDisc?.();
       unlistenKicked?.();
     };
   }, [refreshHosts, showToast, t, windowView]);
 
   useEffect(() => {
-    if (typeof window === "undefined" || windowView.kind !== "main") return;
+    if (typeof window === "undefined" || isStandaloneSession || windowView.kind !== "main") return;
     const onFocus = () => {
       void refreshHosts();
       void remoteApi
@@ -1292,36 +1516,19 @@ export default function App() {
     [startTargetDirect]
   );
 
-  const addWallTarget = useCallback((hostId: string, targetId: string) => {
-    const key = `${hostId}::${targetId}`;
-    setWallTargetKeys((prev) => (prev.includes(key) ? prev : [...prev, key]));
-  }, []);
-
-  const removeWallTarget = useCallback((hostId: string, targetId: string) => {
-    const key = `${hostId}::${targetId}`;
-    setWallTargetKeys((prev) => prev.filter((k) => k !== key));
-  }, []);
+  const handleUpdateThumbnail = useCallback(
+    (hostId: string, targetId: string, dataUrl: string) => {
+      setThumbnails((prev) => {
+        const k = `${hostId}:${targetId}`;
+        if (prev[k] === dataUrl) return prev;
+        return { ...prev, [k]: dataUrl };
+      });
+    },
+    []
+  );
 
   const formatConnectError = useCallback(
-    (err: unknown): string => {
-      const raw = String(err ?? "");
-      if (/kicked_by_host_user/i.test(raw)) {
-        return t("kuku.kickedByHostToast");
-      }
-      if (/target_offline_signaling|not currently connected to signaling gateway/i.test(raw)) {
-        return t("kuku.targetOfflineSignalingToast");
-      }
-      if (/target_hosting_disabled/i.test(raw)) {
-        return t("kuku.targetHostingDisabledToast");
-      }
-      if (/self_connection_forbidden/i.test(raw)) {
-        return t("kuku.selfConnectionForbiddenToast");
-      }
-      if (/cross-account control is disabled|cross_account_forbidden/i.test(raw)) {
-        return t("kuku.crossAccountForbiddenToast");
-      }
-      return raw.replace(/^[a-z0-9_]+:\s*/i, "").trim() || raw;
-    },
+    (err: unknown): string => localizeRemoteError(err, t),
     [t]
   );
 
@@ -1331,20 +1538,26 @@ export default function App() {
       preferredTargetId?: string,
       dest: "window" | "wall" | "transfer" | "terminal" | "none" = "none"
     ) => {
+      setPinPrompt(null);
+      setPinPromptError(null);
+      setPinPromptSubmitting(false);
       manualDisconnectIdsRef.current.delete(view.host_id);
       pendingReconnectRef.current.delete(view.host_id);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-      selectedHostIdRef.current = view.host_id;
-      setSelectedHostId(view.host_id);
+      if (dest !== "wall") {
+        selectedHostIdRef.current = view.host_id;
+        setSelectedHostId(view.host_id);
+      }
+      const hostTargets = Array.isArray(view.targets) ? view.targets : [];
       const chosen =
-        view.targets.length > 0
+        hostTargets.length > 0
           ? (preferredTargetId
-              ? view.targets.find((tg) => tg.id === preferredTargetId)
+              ? hostTargets.find((tg) => tg.id === preferredTargetId)
               : undefined) ??
-            view.targets.find((tg) => tg.status === "running" || tg.status === "online") ??
-            view.targets[0]
+            hostTargets.find((tg) => tg.status === "running" || tg.status === "online") ??
+            hostTargets[0]
           : null;
-      if (chosen) {
+      if (chosen && dest !== "wall") {
         setSelectedTargetId(chosen.id);
         setRetainedStage({ host: view, target: chosen });
       }
@@ -1354,11 +1567,15 @@ export default function App() {
       } else {
         await refreshHosts();
       }
-      selectedHostIdRef.current = view.host_id;
-      setSelectedHostId(view.host_id);
+      if (dest !== "wall") {
+        selectedHostIdRef.current = view.host_id;
+        setSelectedHostId(view.host_id);
+      }
       if (chosen) {
-        setSelectedTargetId(chosen.id);
-        if (chosen.capabilities.node_kind === "harmony_os_mobile") {
+        if (dest !== "wall") {
+          setSelectedTargetId(chosen.id);
+        }
+        if (chosen.capabilities.node_kind === "harmony_os_mobile" && dest !== "wall") {
           setViewOnlyMode(true);
           showToast(t("kuku.harmonyMobileAssistHint"));
         }
@@ -1368,7 +1585,6 @@ export default function App() {
           setActiveSection("terminal");
         } else if (dest === "window") {
           if (isMobileClient()) {
-            addWallTarget(view.host_id, chosen.id);
             setActiveSection("stage");
           } else {
             await remoteApi
@@ -1380,27 +1596,33 @@ export default function App() {
                 chosen.resolution[1]
               )
               .catch(() => {
-                addWallTarget(view.host_id, chosen.id);
                 setActiveSection("stage");
               });
           }
-        } else if (dest === "wall") {
-          addWallTarget(view.host_id, chosen.id);
-          setActiveSection("stage");
         } else if (dest === "transfer") {
           setActiveSection("transfer");
         }
       }
     },
-    [addWallTarget, refreshHosts, showToast, t]
+    [refreshHosts, showToast, t]
   );
 
   const cancelPendingConnect = useCallback(() => {
     triggerHapticSafe("light");
+    const cur = pinPromptRef.current;
+    if (cur?.livePending) {
+      setPinPrompt(null);
+      setPinPromptError(null);
+      setPinPromptSubmitting(false);
+      void remoteApi.cancelPendingConnectAuth({
+        attemptId: cur.livePending.attemptId,
+        hostId: cur.livePending.hostId,
+      });
+    }
     connectSeqRef.current += 1;
     setPendingStageConnect(null);
     setConnecting(false);
-    setActiveSection((cur) => (cur === "stage" ? "devices" : cur));
+    setActiveSection((curSec) => (curSec === "stage" ? "devices" : curSec));
   }, []);
 
   const handleConnect = useCallback(
@@ -1447,7 +1669,12 @@ export default function App() {
         }
         if (isPinAuthError(err)) {
           setPinPromptInput("");
+          setPinPromptError(null);
           setPinPrompt({ label: labelOverride?.trim() || cleanAddr, addr: cleanAddr });
+        } else if (pinPromptRef.current?.livePending) {
+          setPinPrompt(null);
+          setPinPromptError(null);
+          setPinPromptSubmitting(false);
         }
         showToast(formatConnectError(err));
       } finally {
@@ -1467,20 +1694,24 @@ export default function App() {
     [hosts]
   );
 
-  // Periodic health poll while connected or reconnecting (1.2s while booting/reconnecting, 2.5s active)
-  // so unexpected VM host shutdowns clear immediately without requiring manual "Disconnect".
+  // Periodic health poll while connected or reconnecting (1.2s while booting/reconnecting, 2.5s active in home).
+  // Inside standalone remote stage windows, steady-state sessions rely on `pollRemoteLiveMeta` (`targets_hash`
+  // + error wakeup) so 100% of IPC & main-thread budget stays dedicated to 144Hz video, input, and live meta.
   useEffect(() => {
     if (hosts.length === 0 && !hasPendingReconnect) return;
+    if (isStandaloneSession && hosts.length > 0 && !hasTransitioningTarget && !hasPendingReconnect) {
+      return;
+    }
     const intervalMs = hasTransitioningTarget || hasPendingReconnect ? 1200 : 2500;
     const timer = window.setInterval(() => {
       void refreshHosts();
     }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [hosts.length, hasTransitioningTarget, hasPendingReconnect, refreshHosts]);
+  }, [hosts.length, hasTransitioningTarget, hasPendingReconnect, isStandaloneSession, refreshHosts]);
 
   // Silently auto-reconnect dropped direct/LAN peers once the VM host comes back online (up to ~2 min).
   useEffect(() => {
-    if (windowView.kind !== "main" || !hasPendingReconnect) return;
+    if (isStandaloneSession || windowView.kind !== "main" || !hasPendingReconnect) return;
     const tryReconnectPending = () => {
       const now = Date.now();
       for (const [hostId, entry] of pendingReconnectRef.current.entries()) {
@@ -1528,14 +1759,18 @@ export default function App() {
             return refreshHosts();
           })
           .catch((err) => {
-            if (/kicked_by_host_user|agent_shield_paused|manual_rejected/i.test(String(err))) {
+            if (
+              /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|HOST_UNCONFIGURED_SECURITY|remote_control_disabled/i.test(
+                String(err)
+              )
+            ) {
               manualDisconnectIdsRef.current.add(hostId);
               pendingReconnectRef.current.delete(hostId);
               setHasPendingReconnect(pendingReconnectRef.current.size > 0);
               setRetainedStage(null);
               setStageReconnectStatus(null);
               setActiveSection("devices");
-              showToast(t("kuku.kickedByHostToast"));
+              showToast(localizeRemoteError(err, t));
               return;
             }
             if (isPinAuthError(err) || isRateLimitedAuthError(err)) {
@@ -1557,9 +1792,9 @@ export default function App() {
     tryReconnectPending();
     const timer = window.setInterval(tryReconnectPending, 2000);
     return () => window.clearInterval(timer);
-  }, [hasPendingReconnect, discovered, refreshHosts]);
+  }, [hasPendingReconnect, discovered, isStandaloneSession, refreshHosts, showToast, t, windowView.kind]);
 
-  // Initial bootstrap: lean path for `?view=vm` & `?view=settings`, full sync for main window.
+  // Initial bootstrap: lean path for standalone stage (`?view=vm` / `?view=standalone`) & `?view=settings`, full sync for main window.
   useEffect(() => {
     if (windowView.kind === "host-guard" || windowView.kind === "crash") {
       return;
@@ -1567,7 +1802,7 @@ export default function App() {
     void refreshHosts();
     void remoteApi.getBuildFlavorInfo().then(setFlavorInfo).catch(() => {});
     void remoteApi.getRemoteFrameWsPort().catch(() => {});
-    if (windowView.kind === "vm") {
+    if (isStandaloneSession) {
       void remoteApi
         .getAccountSession()
         .then(setAccount)
@@ -1683,11 +1918,11 @@ export default function App() {
       unlistenUri?.();
       unlistenPkg?.();
     };
-  }, [handleScanLan, refreshHosts, windowView.kind]);
+  }, [handleScanLan, isStandaloneSession, refreshHosts, showToast, windowView.kind]);
 
   // Periodically sync Cloud Device Mesh AND zero-login Private Cloud peers so newly online Macs & phones appear automatically.
   useEffect(() => {
-    if (windowView.kind !== "main") return;
+    if (isStandaloneSession || windowView.kind !== "main") return;
     const useOfficialCloud = Boolean(account?.signed_in && account?.cloud_url);
     const usePrivateCloud = Boolean(privateCloud?.enabled);
     if (!useOfficialCloud && !usePrivateCloud) return;
@@ -1720,11 +1955,11 @@ export default function App() {
       window.clearTimeout(warmup);
       window.clearInterval(timer);
     };
-  }, [account?.signed_in, account?.cloud_url, privateCloud?.enabled, windowView.kind]);
+  }, [account?.signed_in, account?.cloud_url, isStandaloneSession, privateCloud?.enabled, windowView.kind]);
 
   // Automatically scan LAN silently whenever Device List is open so users never need a manual LAN scan button.
   useEffect(() => {
-    if (windowView.kind !== "main" || activeSection !== "devices") return;
+    if (isStandaloneSession || windowView.kind !== "main" || activeSection !== "devices") return;
     let busy = false;
     const silentScan = () => {
       if (busy || (typeof document !== "undefined" && document.visibilityState === "hidden")) {
@@ -1742,12 +1977,12 @@ export default function App() {
     silentScan();
     const timer = window.setInterval(silentScan, 10_000);
     return () => window.clearInterval(timer);
-  }, [windowView.kind, activeSection]);
+  }, [isStandaloneSession, windowView.kind, activeSection]);
 
   // Silently auto-connect online PIN-free KuKuVM hosts only (NEVER physical Desktop/Phone hosts,
   // which must only open a live KRP remote session when the user explicitly clicks to control).
   useEffect(() => {
-    if (windowView.kind !== "main") return;
+    if (isStandaloneSession || windowView.kind !== "main") return;
     if (!account?.signed_in && !privateCloud?.enabled) return;
     const connectedIds = new Set(hosts.map((h) => h.host_id));
     for (const node of cloudNodes) {
@@ -1791,9 +2026,11 @@ export default function App() {
     privateCloud?.device_id,
     cloudNodes,
     hosts,
+    isStandaloneSession,
     selectedSelfHostedId,
     selectedOfficialNodeId,
     refreshHosts,
+    windowView.kind,
   ]);
 
   const liveTargetSignature = useMemo(
@@ -1810,7 +2047,7 @@ export default function App() {
 
   // Refresh live screen thumbnails on Device Dashboard cards at least every 5 seconds.
   useEffect(() => {
-    if (windowView.kind !== "main" || activeSection !== "devices" || !liveTargetSignature) return;
+    if (isStandaloneSession || windowView.kind !== "main" || activeSection !== "devices" || !liveTargetSignature) return;
     let cancelled = false;
     const pairs = liveTargetSignature.split("|").map((pair) => {
       const idx = pair.indexOf("::");
@@ -1841,7 +2078,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeSection, liveTargetSignature]);
+  }, [activeSection, isStandaloneSession, liveTargetSignature, windowView.kind]);
 
   // Execute standalone cold-boot pipeline when launched from a desktop shortcut icon.
   useEffect(() => {
@@ -1860,13 +2097,13 @@ export default function App() {
       .catch((err) => {
         if (!cancelled) {
           setStandaloneBooting(false);
-          showToast(String(err));
+          showToast(localizeRemoteError(err, t));
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [standaloneReq, refreshHosts, showToast]);
+  }, [standaloneReq, refreshHosts, showToast, t]);
 
   const selectedHostObj = useMemo(
     () => hosts.find((h) => h.host_id === selectedHostId) ?? null,
@@ -1874,25 +2111,40 @@ export default function App() {
   );
 
   const selectedTargetObj: RemoteTargetSummary | null = useMemo(
-    () => selectedHostObj?.targets.find((tg) => tg.id === selectedTargetId) ?? null,
+    () =>
+      selectedHostObj?.targets.find((tg) => tg.id === selectedTargetId) ??
+      selectedHostObj?.targets[0] ??
+      null,
     [selectedHostObj, selectedTargetId]
   );
 
-  const wallTargetKeySet = useMemo(() => new Set(wallTargetKeys), [wallTargetKeys]);
-
-  const wallEntries = useMemo(() => {
-    const out: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }> = [];
-    for (const rawKey of wallTargetKeys) {
-      const idx = rawKey.indexOf("::");
-      if (idx <= 0) continue;
-      const hostId = rawKey.slice(0, idx);
-      const targetId = rawKey.slice(idx + 2);
-      const host = hosts.find((h) => h.host_id === hostId);
-      const target = host?.targets.find((tg) => tg.id === targetId);
-      if (host && target) out.push({ host, target });
+  useEffect(() => {
+    if (
+      selectedHostObj &&
+      selectedHostObj.targets.length > 0 &&
+      selectedTargetId &&
+      !selectedHostObj.targets.some((tg) => tg.id === selectedTargetId)
+    ) {
+      setSelectedTargetId(selectedHostObj.targets[0].id);
     }
-    return out;
-  }, [hosts, wallTargetKeys]);
+  }, [selectedHostObj, selectedTargetId]);
+
+  const effectiveWallConnectingIds = useMemo(() => {
+    if (!pendingStageConnect?.hostId || wallConnectingHostIds.has(pendingStageConnect.hostId)) {
+      return wallConnectingHostIds;
+    }
+    const merged = new Set(wallConnectingHostIds);
+    merged.add(pendingStageConnect.hostId);
+    return merged;
+  }, [pendingStageConnect?.hostId, wallConnectingHostIds]);
+
+  const selfDeviceIdSet = useMemo(() => {
+    const ids = new Set<string>();
+    if (agentHostStatus?.host_id) ids.add(agentHostStatus.host_id);
+    if (account?.device_id) ids.add(account.device_id);
+    if (privateCloud?.device_id) ids.add(privateCloud.device_id);
+    return ids;
+  }, [agentHostStatus?.host_id, account?.device_id, privateCloud?.device_id]);
 
   const isConnectingOtherHost = Boolean(
     pendingStageConnect &&
@@ -1904,32 +2156,14 @@ export default function App() {
     if (isConnectingOtherHost) {
       return null;
     }
-    if (selectedHostId) {
-      const exactWall = wallEntries.find(
-        (e) =>
-          e.host.host_id === selectedHostId &&
-          (!selectedTargetId || e.target.id === selectedTargetId)
-      );
-      if (exactWall) {
-        return exactWall;
-      }
-      if (selectedHostObj && selectedTargetObj) {
-        return { host: selectedHostObj, target: selectedTargetObj };
-      }
-      if (selectedHostObj && selectedHostObj.targets.length > 0) {
-        return { host: selectedHostObj, target: selectedHostObj.targets[0] };
-      }
-      return null;
+    if (selectedHostObj && selectedTargetObj) {
+      return { host: selectedHostObj, target: selectedTargetObj };
     }
-    return wallEntries[0] ?? null;
-  }, [
-    isConnectingOtherHost,
-    wallEntries,
-    selectedHostId,
-    selectedTargetId,
-    selectedHostObj,
-    selectedTargetObj,
-  ]);
+    if (selectedHostObj && selectedHostObj.targets.length > 0) {
+      return { host: selectedHostObj, target: selectedHostObj.targets[0] };
+    }
+    return null;
+  }, [isConnectingOtherHost, selectedHostObj, selectedTargetObj]);
 
   const liveActiveHost = isConnectingOtherHost
     ? null
@@ -2002,6 +2236,10 @@ export default function App() {
   retainedStageLatestRef.current = retainedStage;
   const stageContextActiveRef = useRef(stageContextActive);
   stageContextActiveRef.current = stageContextActive;
+  const triggerSilentDirectUpgradeRef = useRef<((nicChanged: boolean) => void) | null>(null);
+  const handleSelectStageTargetRef = useRef<
+    ((host: ConnectedHostView, target: RemoteTargetSummary) => void) | null
+  >(null);
 
   // Detect cellular <-> Wi-Fi network transitions immediately (`online` + NetworkInformation `change`)
   useEffect(() => {
@@ -2035,12 +2273,17 @@ export default function App() {
             if (!nicActuallyChanged) {
               return;
             }
+            setSilentUpgradeEpoch((n) => n + 1);
             await refreshHosts();
-            void remoteApi.scanLanHosts(450).then(setDiscovered).catch(() => {});
-            if (accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url) {
-              void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
-            } else if (privateCloudLatestRef.current?.enabled) {
-              void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+            if (!isStandaloneSessionRef.current) {
+              void remoteApi.scanLanHosts(450).then(setDiscovered).catch(() => {});
+              if (accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url) {
+                void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+              } else if (privateCloudLatestRef.current?.enabled) {
+                void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+              }
+            } else {
+              triggerSilentDirectUpgradeRef.current?.(true);
             }
             if (curStageHostId && !stageReconnectingBusyRef.current) {
               setStageReconnectTrigger((n) => n + 1);
@@ -2077,7 +2320,7 @@ export default function App() {
       return;
     }
     let cancelled = false;
-    const MAX_ATTEMPTS = 5;
+    const MAX_ATTEMPTS = 15;
 
     const runReconnectLoop = async () => {
       if (stageReconnectingBusyRef.current) return;
@@ -2109,58 +2352,28 @@ export default function App() {
             if (cancelled) return;
           }
 
-          await new Promise((r) => window.setTimeout(r, attempt === 1 ? 350 : 1000));
+          await new Promise((r) =>
+            window.setTimeout(r, attempt === 1 ? 200 : attempt <= 4 ? 450 : 850)
+          );
           if (cancelled) return;
-
-          const [lanPeers, freshMeshNodes] = await Promise.all([
-            remoteApi.scanLanHosts(450).catch(() => [] as DiscoveredPeer[]),
-            accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url
-              ? remoteApi.listCloudMeshNodes().catch(() => [] as MeshNodeSummary[])
-              : privateCloudLatestRef.current?.enabled
-              ? remoteApi.listPrivateCloudPeers().catch(() => [] as MeshNodeSummary[])
-              : Promise.resolve([] as MeshNodeSummary[]),
-          ]);
-          if (cancelled) return;
-          if (lanPeers.length > 0) setDiscovered(lanPeers);
-          if (freshMeshNodes.length > 0) setCloudNodes(freshMeshNodes);
 
           let reconnectedView: ConnectedHostView | null = null;
-          let kickedOrPausedByHost = false;
+          let kickedOrPausedByHost: unknown = null;
           const checkHostRejected = (err: unknown): null => {
             const msg = String(err);
-            if (/kicked_by_host_user|agent_shield_paused|manual_rejected/i.test(msg)) {
-              kickedOrPausedByHost = true;
+            if (
+              /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|MANUAL_APPROVAL_TIMEOUT|HOST_UNCONFIGURED_SECURITY|remote_control_disabled/i.test(
+                msg
+              )
+            ) {
+              kickedOrPausedByHost = err;
             }
             return null;
           };
 
-          const lanHit = lanPeers.find((p) => p.beacon.host_id === hostId);
-          if (lanHit) {
-            reconnectedView = await remoteApi
-              .connectRemoteHost(lanHit.addr, savedPin, false)
-              .catch(checkHostRejected);
-          }
-
-          if (!reconnectedView && !kickedOrPausedByHost) {
-            const meshNode =
-              freshMeshNodes.find((n) => n.device_id === hostId) ??
-              cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
-            if (meshNode) {
-              reconnectedView = await remoteApi
-                .smartConnectMeshNode(
-                  meshNode,
-                  savedPin,
-                  selectedSelfHostedLatestRef.current || null,
-                  selectedOfficialLatestRef.current || null,
-                  true
-                )
-                .catch(checkHostRejected);
-            }
-          }
-
+          // Fast path for LAN / direct IP hosts (silent Core OTA restart or Windows login handoff):
+          // Probe known `IP:port` first (<20ms on LAN) before spending 450ms–1.5s on UDP scan + Cloud API!
           if (
-            !reconnectedView &&
-            !kickedOrPausedByHost &&
             targetHost.addr &&
             !targetHost.addr.startsWith("ws://") &&
             !targetHost.addr.startsWith("wss://")
@@ -2168,6 +2381,44 @@ export default function App() {
             reconnectedView = await remoteApi
               .connectRemoteHost(targetHost.addr, savedPin, false)
               .catch(checkHostRejected);
+          }
+
+          if (!reconnectedView && !kickedOrPausedByHost) {
+            const [lanPeers, freshMeshNodes] = await Promise.all([
+              remoteApi.scanLanHosts(350).catch(() => [] as DiscoveredPeer[]),
+              accountLatestRef.current?.signed_in && accountLatestRef.current?.cloud_url
+                ? remoteApi.listCloudMeshNodes().catch(() => [] as MeshNodeSummary[])
+                : privateCloudLatestRef.current?.enabled
+                ? remoteApi.listPrivateCloudPeers().catch(() => [] as MeshNodeSummary[])
+                : Promise.resolve([] as MeshNodeSummary[]),
+            ]);
+            if (cancelled) return;
+            if (lanPeers.length > 0) setDiscovered(lanPeers);
+            if (freshMeshNodes.length > 0) setCloudNodes(freshMeshNodes);
+
+            const lanHit = lanPeers.find((p) => p.beacon.host_id === hostId);
+            if (lanHit) {
+              reconnectedView = await remoteApi
+                .connectRemoteHost(lanHit.addr, savedPin, false)
+                .catch(checkHostRejected);
+            }
+
+            if (!reconnectedView && !kickedOrPausedByHost) {
+              const meshNode =
+                freshMeshNodes.find((n) => n.device_id === hostId) ??
+                cloudNodesLatestRef.current.find((n) => n.device_id === hostId);
+              if (meshNode) {
+                reconnectedView = await remoteApi
+                  .smartConnectMeshNode(
+                    meshNode,
+                    savedPin,
+                    selectedSelfHostedLatestRef.current || null,
+                    selectedOfficialLatestRef.current || null,
+                    true
+                  )
+                  .catch(checkHostRejected);
+              }
+            }
           }
 
           if (kickedOrPausedByHost) {
@@ -2182,7 +2433,7 @@ export default function App() {
                 void remoteApi.closeCurrentRemoteWindow(hostId, true).catch(() => {});
               } else {
                 setActiveSection("devices");
-                showToast(t("kuku.kickedByHostToast"));
+                showToast(localizeRemoteError(kickedOrPausedByHost, t));
               }
             }
             return;
@@ -2211,7 +2462,7 @@ export default function App() {
         }
 
         if (attempt < MAX_ATTEMPTS && !cancelled) {
-          await new Promise((r) => window.setTimeout(r, 1500));
+          await new Promise((r) => window.setTimeout(r, attempt <= 4 ? 500 : 1100));
         }
       }
 
@@ -2260,8 +2511,17 @@ export default function App() {
       code === "KeyW" || code === "KeyA" || code === "KeyS" || code === "KeyD";
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-      if (tag === "input" || tag === "textarea" || tag === "select" || e.repeat) return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(targetEl?.isContentEditable) ||
+        e.repeat
+      ) {
+        return;
+      }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       held.add(e.code);
       if (isWasd(e.code)) {
@@ -2285,6 +2545,7 @@ export default function App() {
 
     const handleKeyUp = (e: KeyboardEvent) => {
       if (!held.has(e.code)) return;
+      e.preventDefault();
       held.delete(e.code);
       if (isWasd(e.code)) {
         dispatchJoystickVector();
@@ -2340,6 +2601,120 @@ export default function App() {
         activeTarget.capabilities.node_kind === "linux_desktop")
   );
 
+  const activeHostId = activeHost?.host_id ?? null;
+  const activeHostConnected = activeHost?.connected ?? false;
+  const activeTargetId = activeTarget?.id ?? null;
+  const activeTargetStatus = activeTarget?.status ?? null;
+  const activeTargetRefresh = activeTarget?.refresh_rate ?? 60;
+  const targetStreamFps = userStreamFps ?? Math.min(144, Math.max(60, activeTargetRefresh));
+  const activeHostIdRef = useRef<string | null>(activeHostId);
+  activeHostIdRef.current = activeHostId;
+  const activeTargetIdRef = useRef<string | null>(activeTargetId);
+  activeTargetIdRef.current = activeTargetId;
+
+  const exitRelativeMouseLock = useCallback(
+    (hostIdOverride?: string | null, targetIdOverride?: string | null) => {
+      const wasLocked =
+        relativeMouseLockedRef.current ||
+        nativePointerLockActiveRef.current ||
+        (typeof document !== "undefined" && document.pointerLockElement != null);
+      intentionalUnlockRef.current = true;
+      window.setTimeout(() => {
+        intentionalUnlockRef.current = false;
+      }, 80);
+      relativeMouseLockedRef.current = false;
+      nativePointerLockActiveRef.current = false;
+      setRelativeMouseLocked(false);
+      relRemainderRef.current = { x: 0, y: 0 };
+      edgeCompRemainderRef.current = { x: 0, y: 0 };
+      heldMouseButtonsRef.current = 0;
+      setEdgePushGlow((prev) =>
+        prev.left || prev.right || prev.top || prev.bottom
+          ? { left: 0, right: 0, top: 0, bottom: 0 }
+          : prev
+      );
+      if (wasLocked) {
+        void remoteApi.setNativePointerLock(false).catch(() => {});
+        if (typeof document !== "undefined" && document.pointerLockElement) {
+          try {
+            document.exitPointerLock?.();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      const hid = hostIdOverride ?? activeHostIdRef.current;
+      const tid = targetIdOverride ?? activeTargetIdRef.current;
+      if (hid && tid) {
+        void remoteApi.setRemoteCursorCapture(hid, tid, false).catch(() => {});
+        void remoteApi.releaseRemoteModifiers(hid, tid).catch(() => {});
+      }
+    },
+    []
+  );
+
+  const enterRelativeMouseLock = useCallback(async () => {
+    if (!activeIsDesktop || !activeHost || !activeTarget || viewOnlyModeRef.current) return;
+    setHandToolActive(false);
+    handToolActiveRef.current = false;
+    setSpacePanHeld(false);
+    spacePanHeldRef.current = false;
+    relRemainderRef.current = { x: 0, y: 0 };
+    edgeCompRemainderRef.current = { x: 0, y: 0 };
+    lockedRemoteCursorNormRef.current = {
+      x: Math.min(1, Math.max(0, lastDesktopPosRef.current.x / 65535)),
+      y: Math.min(1, Math.max(0, lastDesktopPosRef.current.y / 65535)),
+    };
+    void remoteApi.setRemoteCursorCapture(activeHost.host_id, activeTarget.id, true).catch(() => {});
+    const nativeOk = await remoteApi.setNativePointerLock(true, 0.5, 0.5).catch(() => false);
+    if (nativeOk) {
+      nativePointerLockActiveRef.current = true;
+      relativeMouseLockedRef.current = true;
+      setRelativeMouseLocked(true);
+      return;
+    }
+    nativePointerLockActiveRef.current = false;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    try {
+      const req = canvas.requestPointerLock as
+        | ((opts?: { unadjustedMovement?: boolean }) => Promise<void> | void)
+        | undefined;
+      const maybePromise = req?.call(canvas, { unadjustedMovement: true });
+      if (maybePromise && typeof (maybePromise as Promise<void>).catch === "function") {
+        await (maybePromise as Promise<void>).catch(() => {
+          canvas.requestPointerLock?.();
+        });
+      }
+    } catch {
+      try {
+        canvas.requestPointerLock?.();
+      } catch {
+        // ignore
+      }
+    }
+  }, [activeIsDesktop, activeHost, activeTarget]);
+
+  // Ensure pointer lock, remote cursor capture & modifiers are always released on viewOnly, disconnect, target switch, or unmount.
+  useEffect(() => {
+    if (viewOnlyMode || !activeHostConnected || !stageContextActive) {
+      if (relativeMouseLockedRef.current || nativePointerLockActiveRef.current) {
+        exitRelativeMouseLock();
+      }
+    }
+  }, [viewOnlyMode, activeHostConnected, stageContextActive, exitRelativeMouseLock]);
+
+  useEffect(() => {
+    const prevHostId = activeHostId;
+    const prevTargetId = activeTargetId;
+    return () => {
+      exitRelativeMouseLock(prevHostId, prevTargetId);
+      if (prevHostId && prevTargetId) {
+        void remoteApi.releaseRemoteModifiers(prevHostId, prevTargetId).catch(() => {});
+      }
+    };
+  }, [activeHostId, activeTargetId, exitRelativeMouseLock]);
+
   // General HID keyboard dispatch when viewing a remote screen without an active game keymap HUD.
   // For Windows/macOS desktop targets, forward full USB HID Page 0x07 keyboard + modifier state.
   useEffect(() => {
@@ -2363,9 +2738,36 @@ export default function App() {
     };
     const fullHidKeyboard =
       activeIsDesktop || activeTarget.capabilities.node_kind === "kuku_vm_instance";
+    const macChordTimers = new Map<string, number>();
+
+    const clearMacChordTimer = (code: string) => {
+      const tId = macChordTimers.get(code);
+      if (tId !== undefined) {
+        window.clearTimeout(tId);
+        macChordTimers.delete(code);
+      }
+    };
+
+    const flushHeldNonModifierKeys = () => {
+      for (const [code, usage] of Array.from(heldHidUsagesRef.current.entries())) {
+        if (usage < 0xe0) {
+          clearMacChordTimer(code);
+          heldHidUsagesRef.current.delete(code);
+          void remoteApi.sendRemoteHidKey(activeHost.host_id, usage, false, 0);
+        }
+      }
+    };
+
     const releaseAllHeldKeys = () => {
-      if (heldHidUsagesRef.current.size === 0) return;
-      for (const u of heldHidUsagesRef.current) {
+      for (const tId of macChordTimers.values()) {
+        window.clearTimeout(tId);
+      }
+      macChordTimers.clear();
+      if (spacePanHeldRef.current) {
+        spacePanHeldRef.current = false;
+        setSpacePanHeld(false);
+      }
+      for (const u of heldHidUsagesRef.current.values()) {
         void remoteApi.sendRemoteHidKey(activeHost.host_id, u, false, 0);
       }
       heldHidUsagesRef.current.clear();
@@ -2373,16 +2775,172 @@ export default function App() {
         stickyModifiersRef.current = 0;
         setStickyModifiers(0);
       }
+      void remoteApi.releaseRemoteModifiers(activeHost.host_id, activeTarget.id).catch(() => {});
     };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(targetEl?.isContentEditable)
+      ) {
+        return;
+      }
+
+      // 1. Inspect physical `e.code` for Double-Tap `Ctrl` / Double-Tap `Esc` BEFORE OS HID remapping!
+      if (!isMobileClient() && activeIsDesktop) {
+        const quickAction = quickExitRef.current.handleKeyDown(e, {
+          relativeMouseLocked: relativeMouseLockedRef.current,
+          prefs: stageShortcutPrefsRef.current,
+        });
+        if (quickAction.kind === "unlock_ctrl") {
+          e.preventDefault();
+          e.stopPropagation();
+          releaseAllHeldKeys();
+          exitRelativeMouseLock(activeHost.host_id, activeTarget.id);
+          showStageHudToast(t("stage.hudMouseUnlocked"), 650);
+          return;
+        }
+        if (quickAction.kind === "esc_stage1_unlock_and_arm") {
+          e.preventDefault();
+          e.stopPropagation();
+          releaseAllHeldKeys();
+          exitRelativeMouseLock(activeHost.host_id, activeTarget.id);
+          revealStageToolbarTemporarily(3200);
+          showStageHudToast(t("stage.hudMouseUnlockedEscArmed"), 3000);
+          return;
+        }
+        if (quickAction.kind === "esc_stage2_exit_stage") {
+          e.preventDefault();
+          e.stopPropagation();
+          releaseAllHeldKeys();
+          exitRelativeMouseLock(activeHost.host_id, activeTarget.id);
+          setForceExitFullscreenNonce((n) => n + 1);
+          void remoteApi.setWindowFullscreen(false).catch(() => {});
+          if (windowView.kind === "vm") {
+            void remoteApi.showMainAppWindow("devices").catch(() => {});
+          } else {
+            setActiveSection("devices");
+          }
+          return;
+        }
+
+        // 1b. Quick Monitor Cycle (`Ctrl+Alt+M`): release modifiers on current monitor first, never leak to remote host!
+        if (
+          e.ctrlKey &&
+          e.altKey &&
+          !e.metaKey &&
+          !e.shiftKey &&
+          (e.code === "KeyM" || e.key === "m" || e.key === "M") &&
+          activeHost.targets.length > 1
+        ) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          releaseAllHeldKeys();
+          const curIdx = activeHost.targets.findIndex((tg) => tg.id === activeTarget.id);
+          const nextTg =
+            activeHost.targets[(curIdx >= 0 ? curIdx + 1 : 0) % activeHost.targets.length];
+          if (nextTg) {
+            handleSelectStageTargetRef.current?.(activeHost, nextTg);
+          }
+          return;
+        }
+
+        // 2. Desktop Stage Scale Shortcuts (`Ctrl/Cmd` + `=` / `-` / `0` -> 1:1 / `9` -> adaptive) when mouse is unlocked
+        if (!relativeMouseLockedRef.current && (e.ctrlKey || e.metaKey) && !e.altKey) {
+          const metrics = stageMetricsRef.current;
+          if (metrics) {
+            if (e.code === "Equal" || e.code === "NumpadAdd" || e.key === "+" || e.key === "=") {
+              e.preventDefault();
+              const nextScale = stepCustomPhysicalScale(metrics.effectivePhysicalScale, 1);
+              const nextState = zoomStageAtAnchor({
+                prevMetrics: metrics,
+                nextPhysicalScale: nextScale,
+                anchorViewX: metrics.displayWidth * 0.5,
+                anchorViewY: metrics.displayHeight * 0.5,
+              });
+              stageViewportStateRef.current = nextState;
+              setStageViewportState(nextState);
+              showStageHudToast(`${Math.round(nextScale * 100)}%`, 650);
+              return;
+            }
+            if (e.code === "Minus" || e.code === "NumpadSubtract" || e.key === "-") {
+              e.preventDefault();
+              const nextScale = stepCustomPhysicalScale(metrics.effectivePhysicalScale, -1);
+              const nextState = zoomStageAtAnchor({
+                prevMetrics: metrics,
+                nextPhysicalScale: nextScale,
+                anchorViewX: metrics.displayWidth * 0.5,
+                anchorViewY: metrics.displayHeight * 0.5,
+              });
+              stageViewportStateRef.current = nextState;
+              setStageViewportState(nextState);
+              showStageHudToast(`${Math.round(nextScale * 100)}%`, 650);
+              return;
+            }
+            if (e.code === "Digit0" || e.code === "Numpad0") {
+              e.preventDefault();
+              const nextState: StageViewportState = {
+                ...stageViewportStateRef.current,
+                scaleMode: "actual_1_1",
+                panOffset: { x: 0, y: 0 },
+              };
+              stageViewportStateRef.current = nextState;
+              setStageViewportState(nextState);
+              showStageHudToast("1:1 (100%)", 650);
+              return;
+            }
+            if (e.code === "Digit9" || e.code === "Numpad9") {
+              e.preventDefault();
+              const nextState: StageViewportState = {
+                ...stageViewportStateRef.current,
+                scaleMode: "adaptive",
+                panOffset: { x: 0, y: 0 },
+              };
+              stageViewportStateRef.current = nextState;
+              setStageViewportState(nextState);
+              showStageHudToast(t("stage.scaleAdaptiveBtn"), 650);
+              return;
+            }
+          }
+        }
+
+        // 3. Spacebar Temporary Hand-Pan (`spacePanHeld`) when stage overflows viewport
+        if (e.code === "Space" && spacePanHeldRef.current) {
+          e.preventDefault();
+          return;
+        }
+        if (
+          !relativeMouseLockedRef.current &&
+          stageShortcutPrefsRef.current.spacebarHandPan &&
+          stageMetricsRef.current?.isOverflowing &&
+          e.code === "Space" &&
+          !e.shiftKey &&
+          !e.repeat &&
+          !heldHidUsagesRef.current.has("Space") &&
+          !e.ctrlKey &&
+          !e.metaKey &&
+          !e.altKey
+        ) {
+          e.preventDefault();
+          spacePanHeldRef.current = true;
+          setSpacePanHeld(true);
+          return;
+        }
+      }
+
+      if (viewOnlyModeRef.current) return;
+
       const rawUsage = fullHidKeyboard ? codeToHidUsage(e.code) : ANDROID_HID_MAP[e.code];
       if (rawUsage !== undefined) {
         e.preventDefault();
         const rawMods = activeIsDesktop
           ? keyboardEventModifiersMask(e) | stickyModifiersRef.current
           : 0;
+        const lockFlags = activeIsDesktop ? keyboardEventLockFlags(e) : 0;
         const adapted = activeIsDesktop
           ? adaptHidForTargetDesktop(
               rawUsage,
@@ -2391,56 +2949,152 @@ export default function App() {
               smartMacWinMap
             )
           : { usage: rawUsage, modifiers: rawMods };
-        heldHidUsagesRef.current.add(adapted.usage);
-        void remoteApi.sendRemoteHidKey(activeHost.host_id, adapted.usage, true, adapted.modifiers);
+        const isLatchingLockKey =
+          adapted.usage === 0x39 || adapted.usage === 0x47 || adapted.usage === 0x53;
+
+        // macOS `Cmd+<key>` swallowed keyup fix: flush stale non-modifier keys on Meta chords
+        if (isLocalMacClient() && e.metaKey && adapted.usage < 0xe0) {
+          for (const [prevCode, prevUsage] of Array.from(heldHidUsagesRef.current.entries())) {
+            if (prevCode !== e.code && prevUsage < 0xe0) {
+              clearMacChordTimer(prevCode);
+              heldHidUsagesRef.current.delete(prevCode);
+              void remoteApi.sendRemoteHidKey(activeHost.host_id, prevUsage, false, rawMods);
+            }
+          }
+        }
+
+        clearMacChordTimer(e.code);
+        if (!isLatchingLockKey) {
+          heldHidUsagesRef.current.set(e.code, adapted.usage);
+        }
+        void remoteApi.sendRemoteHidKey(
+          activeHost.host_id,
+          adapted.usage,
+          true,
+          adapted.modifiers,
+          lockFlags
+        );
+
+        if (!isLatchingLockKey && isLocalMacClient() && e.metaKey && adapted.usage < 0xe0) {
+          const codeSnap = e.code;
+          const usageSnap = adapted.usage;
+          const modsSnap = adapted.modifiers;
+          const timerId = window.setTimeout(() => {
+            macChordTimers.delete(codeSnap);
+            if (heldHidUsagesRef.current.get(codeSnap) === usageSnap) {
+              heldHidUsagesRef.current.delete(codeSnap);
+              void remoteApi.sendRemoteHidKey(activeHost.host_id, usageSnap, false, modsSnap);
+            }
+          }, 65);
+          macChordTimers.set(codeSnap, timerId);
+        }
       }
     };
+
     const onKeyUp = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
-      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (e.code === "Space" && spacePanHeldRef.current) {
+        e.preventDefault();
+        spacePanHeldRef.current = false;
+        setSpacePanHeld(false);
+        return;
+      }
+
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName?.toLowerCase();
+      if (
+        tag === "input" ||
+        tag === "textarea" ||
+        tag === "select" ||
+        Boolean(targetEl?.isContentEditable)
+      ) {
+        return;
+      }
+
+      if (!isMobileClient() && activeIsDesktop) {
+        if (quickExitRef.current.handleKeyUp(e.code)) {
+          e.preventDefault();
+          return;
+        }
+      }
+
+      if (viewOnlyModeRef.current) return;
+
       const rawUsage = fullHidKeyboard ? codeToHidUsage(e.code) : ANDROID_HID_MAP[e.code];
-      if (rawUsage !== undefined) {
+      const sentUsage = heldHidUsagesRef.current.get(e.code);
+      if (rawUsage !== undefined || sentUsage !== undefined) {
+        e.preventDefault();
         const rawMods = activeIsDesktop
           ? keyboardEventModifiersMask(e) | stickyModifiersRef.current
           : 0;
-        const adapted = activeIsDesktop
-          ? adaptHidForTargetDesktop(
-              rawUsage,
-              rawMods,
-              activeTarget.capabilities.node_kind,
-              smartMacWinMap
-            )
-          : { usage: rawUsage, modifiers: rawMods };
-        heldHidUsagesRef.current.delete(adapted.usage);
-        void remoteApi.sendRemoteHidKey(activeHost.host_id, adapted.usage, false, adapted.modifiers);
-        if (stickyModifiersRef.current !== 0 && adapted.usage < 0xe0) {
+        const lockFlags = activeIsDesktop ? keyboardEventLockFlags(e) : 0;
+        const adapted =
+          rawUsage !== undefined && activeIsDesktop
+            ? adaptHidForTargetDesktop(
+                rawUsage,
+                rawMods,
+                activeTarget.capabilities.node_kind,
+                smartMacWinMap
+              )
+            : { usage: sentUsage ?? rawUsage ?? 0, modifiers: rawMods };
+        const releaseUsage = sentUsage ?? adapted.usage;
+        clearMacChordTimer(e.code);
+        heldHidUsagesRef.current.delete(e.code);
+        void remoteApi.sendRemoteHidKey(
+          activeHost.host_id,
+          releaseUsage,
+          false,
+          adapted.modifiers,
+          lockFlags
+        );
+        if (isLocalMacClient() && (e.code === "MetaLeft" || e.code === "MetaRight")) {
+          flushHeldNonModifierKeys();
+        }
+        if (stickyModifiersRef.current !== 0 && releaseUsage < 0xe0) {
           stickyModifiersRef.current = 0;
           setStickyModifiers(0);
         }
       }
     };
-    const onVisibility = () => {
-      if (document.hidden) releaseAllHeldKeys();
+
+    const onBlur = () => {
+      releaseAllHeldKeys();
+      if (relativeMouseLockedRef.current || nativePointerLockActiveRef.current) {
+        exitRelativeMouseLock(activeHost.host_id, activeTarget.id);
+      }
     };
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        onBlur();
+      }
+    };
+
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
-    window.addEventListener("blur", releaseAllHeldKeys);
+    window.addEventListener("blur", onBlur);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      quickExitRef.current.reset();
       releaseAllHeldKeys();
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
-      window.removeEventListener("blur", releaseAllHeldKeys);
+      window.removeEventListener("blur", onBlur);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [activeKeymap, activeHost, activeTarget, activeIsDesktop, smartMacWinMap, windowView.kind, standaloneReq, activeSection]);
-
-  const activeHostId = activeHost?.host_id ?? null;
-  const activeHostConnected = activeHost?.connected ?? false;
-  const activeTargetId = activeTarget?.id ?? null;
-  const activeTargetStatus = activeTarget?.status ?? null;
-  const activeTargetRefresh = activeTarget?.refresh_rate ?? 60;
-  const targetStreamFps = userStreamFps ?? Math.min(144, Math.max(60, activeTargetRefresh));
+  }, [
+    activeKeymap,
+    activeHost,
+    activeTarget,
+    activeIsDesktop,
+    smartMacWinMap,
+    windowView.kind,
+    standaloneReq,
+    activeSection,
+    exitRelativeMouseLock,
+    revealStageToolbarTemporarily,
+    showStageHudToast,
+    t,
+  ]);
   const [windowDocVisible, setWindowDocVisible] = useState<boolean>(() =>
     typeof document === "undefined" ? true : !document.hidden
   );
@@ -2531,11 +3185,22 @@ export default function App() {
     }
   }, [autoHideCursor, activeIsDesktop, desktopTouchMode]);
 
+  useEffect(() => {
+    if (!stageShortcutPrefs.spacebarHandPan && (spacePanHeldRef.current || spacePanHeld)) {
+      spacePanHeldRef.current = false;
+      setSpacePanHeld(false);
+    }
+  }, [stageShortcutPrefs.spacebarHandPan, spacePanHeld]);
+
   // Reset per-session decoder failure guard & initialize virtual cursor when switching target
   useEffect(() => {
     h264RuntimeFailedRef.current = false;
     hevcRuntimeFailedRef.current = false;
     setLiveSpeedKbps(0);
+    setRemoteCursorCss("default");
+    if (virtualCursorDomRef.current) {
+      virtualCursorDomRef.current.style.visibility = "visible";
+    }
     const showInitCursor = isMobileClient() && activeIsDesktop && desktopTouchMode === "trackpad";
     virtualCursorRef.current = { x: 0.5, y: 0.5, visible: showInitCursor, dragging: false };
     setVirtualCursor(virtualCursorRef.current);
@@ -2557,6 +3222,7 @@ export default function App() {
   }, [rightClickModeHeld]);
 
   const prevStreamTargetKeyRef = useRef<string>("");
+  const subscribedHostInWindowRef = useRef<string | null>(null);
 
   // Reset per-session frame state ONLY when switching to a different host/target,
   // NOT when `activeHostConnected` flickers during cellular <-> Wi-Fi auto-reconnect (keeps last frame & zoom intact!).
@@ -2568,8 +3234,22 @@ export default function App() {
     lastSeqRef.current = 0;
     activePointersRef.current.clear();
     if (switchedTarget) {
+      renderedFramesInSessionRef.current = 0;
+      streamDimsRef.current = { w: 0, h: 0 };
       viewportRef.current = DEFAULT_VIEWPORT;
       setViewport(DEFAULT_VIEWPORT);
+      if (stageTransformDomRef.current) {
+        stageTransformDomRef.current.style.transform = "";
+      }
+      if (virtualCursorDomRef.current) {
+        virtualCursorDomRef.current.style.transform = "scale(1)";
+      }
+      stageViewportStateRef.current = DEFAULT_STAGE_VIEWPORT_STATE;
+      setStageViewportState(DEFAULT_STAGE_VIEWPORT_STATE);
+      setHandToolActive(false);
+      handToolActiveRef.current = false;
+      setSpacePanHeld(false);
+      spacePanHeldRef.current = false;
       setStreamStale(false);
       setHasFirstFrame(false);
       setStreamStats({ fps: 0, w: 0, h: 0 });
@@ -2577,18 +3257,35 @@ export default function App() {
       setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
     }
     if (!streamShouldRun || !activeHostId || !activeTargetId) {
-      if (activeHostId && activeHostConnected) {
-        // Pause frame transmission in background (`0 KB/s`) while keeping the KRP session warm!
-        void remoteApi.unsubscribeRemoteStream(activeHostId).catch(() => {});
+      const prevSubHost = subscribedHostInWindowRef.current;
+      if (prevSubHost) {
+        subscribedHostInWindowRef.current = null;
+        // Pause frame transmission ONLY when THIS window previously subscribed to the stream!
+        void remoteApi.unsubscribeRemoteStream(prevSubHost).catch(() => {});
       }
       return;
     }
+    if (
+      subscribedHostInWindowRef.current &&
+      subscribedHostInWindowRef.current !== activeHostId
+    ) {
+      const prevSubHost = subscribedHostInWindowRef.current;
+      subscribedHostInWindowRef.current = null;
+      void remoteApi.unsubscribeRemoteStream(prevSubHost).catch(() => {});
+    }
     const activeState = activeTargetStatus === "running" || activeTargetStatus === "online";
-    if (!activeState) return;
+    if (!activeState || !activeHostConnected) return;
 
     let cancelled = false;
     let rafId = 0;
     let pollTimer = 0;
+    let firstFrameWatchdogTimer = 0;
+    let firstFrameRetryCount = 0;
+    renderedFramesInSessionRef.current = 0;
+    let subscribeDispatched = !switchedTarget;
+    let negotiatedPreferH264 = false;
+    let negotiatedPreferHevc = false;
+    let negotiatedFps = Math.max(15, targetStreamFps || activeTargetRefresh || 60);
     let ws: WebSocket | null = null;
     let wsConnected = false;
     let pendingBuf: ArrayBuffer | null = null;
@@ -2617,6 +3314,9 @@ export default function App() {
       } else if (!renderer) {
         renderer = new CrispFrameRenderer(canvas);
       }
+      activeRendererRef.current = renderer;
+      renderer.setPixelated(wantPixelatedRef.current);
+      renderer.setMinimapCanvas(wantMinimapVisibleRef.current ? minimapCanvasRef.current : null);
       return renderer;
     };
     rebindCanvasBridgeRef.current = () => {
@@ -2624,7 +3324,42 @@ export default function App() {
     };
 
     let firstFrameNotified = false;
+    const clearFirstFrameWatchdog = () => {
+      if (firstFrameWatchdogTimer) {
+        window.clearTimeout(firstFrameWatchdogTimer);
+        firstFrameWatchdogTimer = 0;
+      }
+    };
+    const armFirstFrameWatchdog = (initialDelayMs = 280) => {
+      if (cancelled || renderedFramesInSessionRef.current > 0 || firstFrameWatchdogTimer) return;
+      const runFirstFrameCheck = () => {
+        firstFrameWatchdogTimer = 0;
+        if (cancelled || renderedFramesInSessionRef.current > 0 || !activeHostConnected) return;
+        const decodedSoFar = h264Decoder ? h264Decoder.getDecodedFrameCount() : 0;
+        if (decodedSoFar > 0 && renderedFramesInSessionRef.current > 0) return;
+        firstFrameRetryCount += 1;
+        void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
+        if (firstFrameRetryCount === 8 || firstFrameRetryCount === 16) {
+          subscribedHostInWindowRef.current = activeHostId;
+          void remoteApi
+            .subscribeRemoteStream(
+              activeHostId,
+              activeTargetId,
+              negotiatedFps,
+              negotiatedPreferH264 && !h264RuntimeFailedRef.current,
+              negotiatedPreferHevc && !hevcRuntimeFailedRef.current
+            )
+            .catch(() => {});
+        }
+        if (firstFrameRetryCount < 16 && !cancelled && renderedFramesInSessionRef.current === 0) {
+          firstFrameWatchdogTimer = window.setTimeout(runFirstFrameCheck, 350);
+        }
+      };
+      firstFrameWatchdogTimer = window.setTimeout(runFirstFrameCheck, initialDelayMs);
+    };
     const notifyFrameAlive = () => {
+      renderedFramesInSessionRef.current += 1;
+      clearFirstFrameWatchdog();
       if (!firstFrameNotified) {
         firstFrameNotified = true;
         setHasFirstFrame(true);
@@ -2830,6 +3565,11 @@ export default function App() {
         setActiveCodecLabel("RGB565-Fast");
       }
       const reqFps = Math.max(15, targetStreamFps || activeTargetRefresh || 60);
+      negotiatedPreferH264 = preferH264;
+      negotiatedPreferHevc = preferHevc;
+      negotiatedFps = reqFps;
+      subscribeDispatched = true;
+      subscribedHostInWindowRef.current = activeHostId;
       void remoteApi
         .subscribeRemoteStream(
           activeHostId,
@@ -2839,7 +3579,9 @@ export default function App() {
           preferHevc
         )
         .then(() => {
-          if (!cancelled && (customBitrateMbps != null || qualityPreset !== "auto")) {
+          if (cancelled) return;
+          armFirstFrameWatchdog(280);
+          if (customBitrateMbps != null || qualityPreset !== "auto") {
             void remoteApi
               .setRemoteStreamQuality(
                 activeHostId,
@@ -2906,6 +3648,9 @@ export default function App() {
         const u8 = new Uint8Array(buf);
         if (u8[0] === 0x08) {
           const nextCss = cursorShapeByteToCss(u8[1], u8[2] !== 0);
+          if (virtualCursorDomRef.current) {
+            virtualCursorDomRef.current.style.visibility = nextCss === "none" ? "hidden" : "visible";
+          }
           setRemoteCursorCss((prev) => (prev === nextCss ? prev : nextCss));
           return;
         }
@@ -2917,7 +3662,7 @@ export default function App() {
         }
         return;
       }
-      if (buf.byteLength < 12) return;
+      if (!subscribeDispatched || buf.byteLength < 12) return;
       const dv = new DataView(buf);
       if (buf.byteLength > 20 && dv.getUint32(0, true) === LIVE_H264_PACKET_MAGIC) {
         const h264Seq = dv.getUint32(12, true);
@@ -3029,6 +3774,7 @@ export default function App() {
             wsReconnectTimer = 0;
           }
           remoteApi.registerLiveFrameSocket(activeHostId, socket);
+          armFirstFrameWatchdog(280);
           if (pollTimer) {
             window.clearTimeout(pollTimer);
             pollTimer = 0;
@@ -3084,14 +3830,48 @@ export default function App() {
           setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
           liveTelemetryRef.current.rxKbps = 0;
           setLiveSpeedKbps((prev) => (prev === 0 ? prev : 0));
+          if (isStandaloneSessionRef.current) {
+            void refreshHosts();
+          }
         }
       } else if (now - startedAt > 4500) {
         setStreamStale(true);
       }
     }, 1000);
 
+    const handleWindowUnload = () => {
+      clearFirstFrameWatchdog();
+      if (ws) {
+        const closingSocket = ws;
+        ws = null;
+        wsConnected = false;
+        remoteApi.unregisterLiveFrameSocket(activeHostId, closingSocket);
+        closingSocket.onclose = null;
+        closingSocket.onerror = null;
+        closingSocket.onmessage = null;
+        try {
+          closingSocket.close();
+        } catch {
+          // ignore
+        }
+      }
+      if (h264Decoder) {
+        h264Decoder.dispose();
+        h264Decoder = null;
+      }
+      if (subscribedHostInWindowRef.current === activeHostId) {
+        subscribedHostInWindowRef.current = null;
+        void remoteApi.unsubscribeRemoteStream(activeHostId).catch(() => {});
+      }
+    };
+    window.addEventListener("pagehide", handleWindowUnload);
+    window.addEventListener("beforeunload", handleWindowUnload);
+
     return () => {
       cancelled = true;
+      window.removeEventListener("pagehide", handleWindowUnload);
+      window.removeEventListener("beforeunload", handleWindowUnload);
+      clearFirstFrameWatchdog();
       window.clearInterval(watchdog);
       if (pollTimer) window.clearTimeout(pollTimer);
       if (wsReconnectTimer) window.clearTimeout(wsReconnectTimer);
@@ -3118,6 +3898,9 @@ export default function App() {
       audioPlayer.dispose();
       h264Decoder?.dispose();
       h264Decoder = null;
+      if (activeRendererRef.current === renderer) {
+        activeRendererRef.current = null;
+      }
       renderer?.dispose();
     };
   }, [
@@ -3187,6 +3970,9 @@ export default function App() {
       phase: "down" | "move" | "up",
       e: React.PointerEvent<HTMLElement>
     ) => {
+      if (phase === "down") {
+        blurFocusedStageControlElement();
+      }
       const canvas = canvasRef.current;
       if (!canvas || !activeHost || !activeTarget) return;
       if (phase === "down" || !cachedCanvasRectRef.current) {
@@ -3650,6 +4436,16 @@ export default function App() {
           return;
         }
 
+        if (
+          !isMobileClient() &&
+          (handToolActiveRef.current ||
+            (spacePanHeldRef.current && Boolean(stageMetricsRef.current?.isOverflowing)))
+        ) {
+          return;
+        }
+        if (phase === "down") {
+          quickExitRef.current.notifyPointerInteraction();
+        }
         if (viewOnlyModeRef.current) return;
 
         // ---- Desktop Native Mouse / Trackpad Control (Zero-Lag, rAF-Coalesced Hover, Side Buttons) ----
@@ -3666,43 +4462,61 @@ export default function App() {
           return 0x01;
         };
 
-        if (relativeMouseLocked) {
+        if (relativeMouseLocked || relativeMouseLockedRef.current) {
           const buttons = mouseButtonMask(e, phase === "down");
-          const dx = Math.round(e.movementX || 0);
-          const dy = Math.round(e.movementY || 0);
+          heldMouseButtonsRef.current = phase === "up" ? e.buttons & 0x1f : buttons;
+          const sx = (e.movementX || 0) * pointerSpeed + relRemainderRef.current.x;
+          const sy = (e.movementY || 0) * pointerSpeed + relRemainderRef.current.y;
+          const dx = Math.trunc(sx);
+          const dy = Math.trunc(sy);
+          relRemainderRef.current.x = sx - dx;
+          relRemainderRef.current.y = sy - dy;
+          if (dx !== 0 || dy !== 0) {
+            const fw = Math.max(
+              1,
+              stageMetricsRef.current?.frameWidth ||
+                streamDimsRef.current.w ||
+                activeTarget.resolution[0] ||
+                1920
+            );
+            const fh = Math.max(
+              1,
+              stageMetricsRef.current?.frameHeight ||
+                streamDimsRef.current.h ||
+                activeTarget.resolution[1] ||
+                1080
+            );
+            lockedRemoteCursorNormRef.current = {
+              x: Math.min(1, Math.max(0, lockedRemoteCursorNormRef.current.x + dx / fw)),
+              y: Math.min(1, Math.max(0, lockedRemoteCursorNormRef.current.y + dy / fh)),
+            };
+          }
           if (phase !== "move" || dx !== 0 || dy !== 0) {
-            void remoteApi.sendRemotePointer(activeHost.host_id, true, buttons, dx, dy);
+            void remoteApi.sendRemotePointer(activeHost.host_id, true, heldMouseButtonsRef.current, dx, dy);
           }
           return;
         }
 
-        const { nx: rx, ny: ry } = clientToRemoteNorm(
-          e.clientX,
-          e.clientY,
-          stageRect,
-          viewportRef.current,
-          isRot90
-        );
-        if (phase === "move") {
-          const panned = autoPanForCursor(
-            rx,
-            ry,
-            viewportRef.current,
-            effBoxW,
-            effBoxH,
-            effWrapW,
-            effWrapH
-          );
-          if (panned !== viewportRef.current) setVp(panned);
-        } else if (phase === "up") {
-          setViewport((prev) =>
-            prev.zoom === viewportRef.current.zoom &&
-            prev.panX === viewportRef.current.panX &&
-            prev.panY === viewportRef.current.panY
-              ? prev
-              : viewportRef.current
-          );
-        }
+        const desktopStageMetrics = !isMobileClient() ? stageMetricsRef.current : null;
+        const { nx: rx, ny: ry } = desktopStageMetrics
+          ? projectClientToStageNorm({
+              clientX: e.clientX,
+              clientY: e.clientY,
+              viewportClientLeft: wrapRect.left,
+              viewportClientTop: wrapRect.top,
+              viewportClientWidth: wrapRect.width,
+              viewportClientHeight: wrapRect.height,
+              metrics: desktopStageMetrics,
+              cssRotated90: isRot90,
+            })
+          : clientToRemoteNorm(
+              e.clientX,
+              e.clientY,
+              stageRect,
+              viewportRef.current,
+              isRot90
+            );
+        // Never run `autoPanForCursor` on normal unlocked desktop mouse hover!
         const px = Math.round(rx * 65535);
         const py = Math.round(ry * 65535);
         lastDesktopPosRef.current = { x: px, y: py };
@@ -3832,72 +4646,250 @@ export default function App() {
     ]
   );
 
-  // Track Pointer Lock state (Esc automatically releases pointer lock on desktop browsers/webviews).
+  // Track Pointer Lock state (Esc automatically releases pointer lock on desktop browsers/webviews,
+  // and Tauri `"native-pointer-lock-released"` syncs Win32 `kuku-win-ptr-guard` watchdog auto-release).
   useEffect(() => {
     const onLockChange = () => {
-      setRelativeMouseLocked(document.pointerLockElement === canvasRef.current && canvasRef.current != null);
+      const domLocked =
+        document.pointerLockElement === canvasRef.current && canvasRef.current != null;
+      if (domLocked) {
+        relativeMouseLockedRef.current = true;
+        setRelativeMouseLocked(true);
+        return;
+      }
+      if (!nativePointerLockActiveRef.current && relativeMouseLockedRef.current) {
+        const wasIntentional = intentionalUnlockRef.current;
+        exitRelativeMouseLock();
+        if (!wasIntentional) {
+          // Browser swallowed physical Esc #1 to exit DOM Pointer Lock: record as Tap #1!
+          quickExitRef.current.markSyntheticBrowserEscUnlock();
+        }
+      }
     };
     document.addEventListener("pointerlockchange", onLockChange);
-    return () => document.removeEventListener("pointerlockchange", onLockChange);
-  }, []);
+
+    let disposed = false;
+    let unlistenNativeUnlock: (() => void) | undefined;
+    if (isTauriRuntime()) {
+      void listen("native-pointer-lock-released", () => {
+        if (!relativeMouseLockedRef.current && !nativePointerLockActiveRef.current) {
+          return;
+        }
+        const hid = activeHostIdRef.current;
+        if (hid && heldHidUsagesRef.current.size > 0) {
+          for (const u of heldHidUsagesRef.current.values()) {
+            void remoteApi.sendRemoteHidKey(hid, u, false, 0).catch(() => {});
+          }
+          heldHidUsagesRef.current.clear();
+        }
+        if (stickyModifiersRef.current !== 0) {
+          stickyModifiersRef.current = 0;
+          setStickyModifiers(0);
+        }
+        exitRelativeMouseLock();
+      })
+        .then((fn) => {
+          if (disposed) {
+            fn();
+          } else {
+            unlistenNativeUnlock = fn;
+          }
+        })
+        .catch(() => {});
+    }
+
+    return () => {
+      disposed = true;
+      unlistenNativeUnlock?.();
+      document.removeEventListener("pointerlockchange", onLockChange);
+    };
+  }, [exitRelativeMouseLock]);
+
+  // Mode 2 — Locked-Mouse 8% Outer Hot-Zone Auto-Push Pan + Reverse Displacement Compensation (`maxSpeed = 1200 px/s * easeInQuad(depth)`).
+  useEffect(() => {
+    if (
+      !relativeMouseLocked ||
+      !activeIsDesktop ||
+      !activeHostId ||
+      !activeHostConnected ||
+      viewOnlyMode
+    ) {
+      setEdgePushGlow((prev) =>
+        prev.left || prev.right || prev.top || prev.bottom
+          ? { left: 0, right: 0, top: 0, bottom: 0 }
+          : prev
+      );
+      return;
+    }
+
+    let cancelled = false;
+    let rafId = 0;
+    let prevAt = performance.now();
+
+    const tickEdgePan = (now: number) => {
+      if (cancelled) return;
+      const dtSec = Math.min(0.05, Math.max(0.001, (now - prevAt) / 1000));
+      prevAt = now;
+
+      const metrics = stageMetricsRef.current;
+      if (!metrics || !metrics.isOverflowing) {
+        setEdgePushGlow((prev) =>
+          prev.left || prev.right || prev.top || prev.bottom
+            ? { left: 0, right: 0, top: 0, bottom: 0 }
+            : prev
+        );
+        rafId = requestAnimationFrame(tickEdgePan);
+        return;
+      }
+
+      const step = stepLockedEdgeAutoPan({
+        remoteCursorNx: lockedRemoteCursorNormRef.current.x,
+        remoteCursorNy: lockedRemoteCursorNormRef.current.y,
+        metrics,
+        dtSec,
+        maxSpeedPxPerSec: 1200,
+      });
+
+      setEdgePushGlow((prev) => {
+        const same =
+          Math.abs(prev.left - step.glow.left) < 0.02 &&
+          Math.abs(prev.right - step.glow.right) < 0.02 &&
+          Math.abs(prev.top - step.glow.top) < 0.02 &&
+          Math.abs(prev.bottom - step.glow.bottom) < 0.02 &&
+          (step.glow.left > 0) === (prev.left > 0) &&
+          (step.glow.right > 0) === (prev.right > 0) &&
+          (step.glow.top > 0) === (prev.top > 0) &&
+          (step.glow.bottom > 0) === (prev.bottom > 0);
+        return same ? prev : step.glow;
+      });
+
+      if (step.didPan) {
+        const nextState: StageViewportState = {
+          ...stageViewportStateRef.current,
+          panOffset: step.nextPanOffset,
+        };
+        stageViewportStateRef.current = nextState;
+        setStageViewportState(nextState);
+
+        // Reverse displacement compensation: advance remote cursor 1:1 with canvas pan!
+        const cx = step.compRemoteDx + edgeCompRemainderRef.current.x;
+        const cy = step.compRemoteDy + edgeCompRemainderRef.current.y;
+        const cdx = Math.trunc(cx);
+        const cdy = Math.trunc(cy);
+        edgeCompRemainderRef.current.x = cx - cdx;
+        edgeCompRemainderRef.current.y = cy - cdy;
+
+        if (cdx !== 0 || cdy !== 0) {
+          lockedRemoteCursorNormRef.current = {
+            x: Math.min(
+              1,
+              Math.max(0, lockedRemoteCursorNormRef.current.x + cdx / Math.max(1, metrics.frameWidth))
+            ),
+            y: Math.min(
+              1,
+              Math.max(0, lockedRemoteCursorNormRef.current.y + cdy / Math.max(1, metrics.frameHeight))
+            ),
+          };
+          void remoteApi.sendRemotePointer(
+            activeHostId,
+            true,
+            heldMouseButtonsRef.current,
+            cdx,
+            cdy
+          );
+        }
+      }
+
+      rafId = requestAnimationFrame(tickEdgePan);
+    };
+
+    rafId = requestAnimationFrame(tickEdgePan);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [relativeMouseLocked, activeIsDesktop, activeHostId, activeHostConnected, viewOnlyMode]);
 
   const activeHostTransport = activeHost?.transport_kind ?? null;
   const activeHostAddr = activeHost?.addr ?? "";
+  const liveTransportKindRef = useRef<string | null>(activeHostTransport);
+  useEffect(() => {
+    liveTransportKindRef.current = activeHostTransport;
+  }, [activeHostId, activeHostTransport]);
 
   const triggerSilentDirectUpgrade = useCallback(
     (nicChanged: boolean) => {
-      if (
-        !activeHostId ||
-        !activeHostConnected ||
-        silentUpgradeBusyRef.current ||
-        stageReconnectingBusyRef.current
-      ) {
+      if (!activeHostId || !activeHostConnected || stageReconnectingBusyRef.current) {
         return;
       }
-      if (typeof document !== "undefined" && document.hidden) return;
-      silentUpgradeBusyRef.current = true;
+      if (!nicChanged && liveTransportKindRef.current === "direct_p2p") {
+        return;
+      }
+      if (!nicChanged && typeof document !== "undefined" && document.hidden) {
+        return;
+      }
+      if (silentUpgradeInFlightRef.current) {
+        if (nicChanged) {
+          pendingNicUpgradeRef.current = true;
+        }
+        return;
+      }
+      silentUpgradeInFlightRef.current = true;
+      pendingNicUpgradeRef.current = false;
       const savedPin =
         (activeHostAddr ? savedAddrPinsRef.current.get(activeHostAddr) : undefined) ?? null;
       void remoteApi
         .trySilentUpgradeConnection(activeHostId, savedPin, false, nicChanged)
         .then((upgraded) => {
           if (upgraded && upgraded.connected) {
+            if (upgraded.transport_kind) {
+              liveTransportKindRef.current = upgraded.transport_kind;
+            }
             void refreshHosts();
             setStreamReconnectNonce((n) => n + 1);
           }
         })
         .catch(() => {})
         .finally(() => {
-          silentUpgradeBusyRef.current = false;
+          silentUpgradeInFlightRef.current = false;
+          if (pendingNicUpgradeRef.current) {
+            pendingNicUpgradeRef.current = false;
+            triggerSilentDirectUpgradeRef.current?.(true);
+          }
         });
     },
     [activeHostId, activeHostConnected, activeHostAddr, refreshHosts]
   );
+  triggerSilentDirectUpgradeRef.current = triggerSilentDirectUpgrade;
 
-  // Silent Relay -> Direct P2P / LAN / KRP-UDP background promotion:
-  // Minimizes Relay usage by silently probing LAN & WAN hole-punching while streaming on Relay
-  // after a calm 6.5s stabilization window (real NIC changes are detected via `meta.local_nic_hash`).
+  // Silent Relay -> Direct P2P / LAN background promotion with progressive backoff (`6s -> 15s -> 35s -> 90s`).
+  // Skips polling entirely when `transportKind === "direct_p2p"`, and resets immediately when `local_nic_hash` changes.
   useEffect(() => {
-    if (!streamShouldRun || !activeHostId || !activeHostConnected) return;
+    if (
+      !streamShouldRun ||
+      !activeHostId ||
+      !activeHostConnected ||
+      activeHostTransport === "direct_p2p"
+    ) {
+      return;
+    }
+    const SILENT_UPGRADE_BACKOFF_MS = [6_000, 15_000, 35_000, 90_000] as const;
     let cancelled = false;
     let timer = 0;
     let step = 0;
 
-    const needsProbe = activeHostTransport !== "direct_p2p" || !udpFastActive;
     const scheduleNext = () => {
-      if (cancelled || !needsProbe) return;
-      const delays = [6500, 12000, 25000, 45000];
-      const waitMs = delays[Math.min(step, delays.length - 1)];
+      if (cancelled || liveTransportKindRef.current === "direct_p2p") return;
+      const waitMs =
+        SILENT_UPGRADE_BACKOFF_MS[Math.min(step, SILENT_UPGRADE_BACKOFF_MS.length - 1)];
       step += 1;
       timer = window.setTimeout(() => {
-        if (cancelled) return;
+        if (cancelled || liveTransportKindRef.current === "direct_p2p") return;
         triggerSilentDirectUpgrade(false);
         scheduleNext();
       }, waitMs);
     };
-    if (needsProbe) {
-      scheduleNext();
-    }
+    scheduleNext();
 
     return () => {
       cancelled = true;
@@ -3908,11 +4900,15 @@ export default function App() {
     activeHostId,
     activeHostConnected,
     activeHostTransport,
-    udpFastActive,
+    silentUpgradeEpoch,
     triggerSilentDirectUpgrade,
   ]);
 
   // Poll live KRP-UDP / RTT telemetry + pushed auto-clipboard updates while viewing a stream.
+  const lastTargetsHashRef = useRef(0);
+  useEffect(() => {
+    lastTargetsHashRef.current = 0;
+  }, [activeHostId]);
   useEffect(() => {
     if (!streamShouldRun || !activeHostId || !activeHostConnected) return;
     let cancelled = false;
@@ -3922,18 +4918,46 @@ export default function App() {
         .pollRemoteLiveMeta(activeHostId, lastPushedClipSeqRef.current)
         .then((meta) => {
           if (cancelled) return;
+          if (meta.transport_kind) {
+            liveTransportKindRef.current = meta.transport_kind;
+          }
           if (typeof meta.local_nic_hash === "number" && meta.local_nic_hash > 0) {
             const prevHash = lastLocalNicHashRef.current;
             lastLocalNicHashRef.current = meta.local_nic_hash;
             if (prevHash !== 0 && prevHash !== meta.local_nic_hash) {
-              triggerSilentDirectUpgrade(true);
+              setSilentUpgradeEpoch((n) => n + 1);
+              triggerSilentDirectUpgradeRef.current?.(true);
+            }
+          }
+          let targetsChanged = false;
+          if (typeof meta.targets_hash === "number" && meta.targets_hash > 0) {
+            const prevTargetsHash = lastTargetsHashRef.current;
+            lastTargetsHashRef.current = meta.targets_hash;
+            if (prevTargetsHash !== 0 && prevTargetsHash !== meta.targets_hash) {
+              targetsChanged = true;
             }
           }
           if (
+            targetsChanged ||
             (meta.transport_kind && meta.transport_kind !== activeHostTransport) ||
             (meta.addr && activeHostAddr && meta.addr !== activeHostAddr)
           ) {
             void refreshHosts();
+          }
+          if (typeof meta.cursor_css === "string") {
+            const fallbackCss =
+              meta.cursor_css === "none"
+                ? relativeMouseLockedRef.current
+                  ? "none"
+                  : "default"
+                : !meta.cursor_css || meta.cursor_visible === false
+                ? "default"
+                : meta.cursor_css;
+            if (virtualCursorDomRef.current) {
+              virtualCursorDomRef.current.style.visibility =
+                fallbackCss === "none" ? "hidden" : "visible";
+            }
+            setRemoteCursorCss((prev) => (prev === fallbackCss ? prev : fallbackCss));
           }
           if (typeof meta.live_rtt_ms === "number" && meta.live_rtt_ms > 0) {
             liveTelemetryRef.current.rttMs = meta.live_rtt_ms;
@@ -3991,7 +5015,11 @@ export default function App() {
             showToast(t("stage.autoClipSyncedToast"));
           }
         })
-        .catch(() => {});
+        .catch(() => {
+          if (!cancelled && isStandaloneSessionRef.current) {
+            void refreshHosts();
+          }
+        });
     };
     pollMeta();
     const timer = window.setInterval(pollMeta, 850);
@@ -3999,7 +5027,17 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [streamShouldRun, activeHostId, activeHostConnected, autoClipboard, showToast, t]);
+  }, [
+    streamShouldRun,
+    activeHostId,
+    activeHostConnected,
+    activeHostTransport,
+    activeHostAddr,
+    autoClipboard,
+    refreshHosts,
+    showToast,
+    t,
+  ]);
 
   // Authoritative Host BBR QoS Mode (`Auto`):
   // The host's `VideoQosController` measures true standing queue delay (`rtt - baseline_rtt`),
@@ -4088,10 +5126,43 @@ export default function App() {
     (e: React.WheelEvent<HTMLElement>) => {
       if (!activeHost) return;
       e.preventDefault();
+      quickExitRef.current.notifyPointerInteraction();
+
+      // Trackpad two-finger pinch (`WheelEvent` with `e.ctrlKey`) -> smooth physical-scale zoom around cursor anchor
+      const isPhysicalCtrlHeld =
+        heldHidUsagesRef.current.has("ControlLeft") || heldHidUsagesRef.current.has("ControlRight");
+      if (
+        !isMobileClient() &&
+        activeIsDesktop &&
+        !relativeMouseLockedRef.current &&
+        e.ctrlKey &&
+        (!isPhysicalCtrlHeld || viewOnlyModeRef.current)
+      ) {
+        const metrics = stageMetricsRef.current;
+        const wrapEl = stageWrapRef.current;
+        if (metrics && wrapEl) {
+          const wrapRect = wrapEl.getBoundingClientRect();
+          const anchorViewX = e.clientX - wrapRect.left;
+          const anchorViewY = e.clientY - wrapRect.top;
+          const factor = Math.exp(-e.deltaY * 0.0045);
+          const nextScale = metrics.effectivePhysicalScale * factor;
+          const nextState = zoomStageAtAnchor({
+            prevMetrics: metrics,
+            nextPhysicalScale: nextScale,
+            anchorViewX,
+            anchorViewY,
+          });
+          stageViewportStateRef.current = nextState;
+          setStageViewportState(nextState);
+          return;
+        }
+      }
+
+      if (viewOnlyModeRef.current) return;
       const { lineUnits, dx, dy } = normalizeDesktopWheel(e);
       void remoteApi.sendRemoteWheel(activeHost.host_id, lineUnits, dx, dy);
     },
-    [activeHost]
+    [activeHost, activeIsDesktop]
   );
 
   const handleResetViewport = useCallback(() => {
@@ -4103,7 +5174,47 @@ export default function App() {
       virtualCursorDomRef.current.style.transform = "scale(1)";
     }
     setViewport(DEFAULT_VIEWPORT);
+    stageViewportStateRef.current = DEFAULT_STAGE_VIEWPORT_STATE;
+    setStageViewportState(DEFAULT_STAGE_VIEWPORT_STATE);
   }, []);
+
+  const handleSelectStageTarget = useCallback(
+    (host: ConnectedHostView, target: RemoteTargetSummary) => {
+      const prevHostId = activeHostIdRef.current;
+      const prevTargetId = activeTargetIdRef.current;
+      if (prevHostId !== host.host_id || prevTargetId !== target.id) {
+        if (prevHostId) {
+          for (const u of heldHidUsagesRef.current.values()) {
+            void remoteApi.sendRemoteHidKey(prevHostId, u, false, 0).catch(() => {});
+          }
+        }
+        heldHidUsagesRef.current.clear();
+        if (stickyModifiersRef.current !== 0) {
+          stickyModifiersRef.current = 0;
+          setStickyModifiers(0);
+        }
+        heldEdgeModifiersRef.current = 0;
+        heldFloatingButtonsRef.current = 0;
+        heldMouseButtonsRef.current = 0;
+        exitRelativeMouseLock(prevHostId, prevTargetId);
+        if (prevHostId && prevTargetId) {
+          void remoteApi.releaseRemoteModifiers(prevHostId, prevTargetId).catch(() => {});
+        }
+        renderedFramesInSessionRef.current = 0;
+        lastSeqRef.current = 0;
+        streamDimsRef.current = { w: 0, h: 0 };
+        setHandToolActive(false);
+        handToolActiveRef.current = false;
+        setSpacePanHeld(false);
+        spacePanHeldRef.current = false;
+        handleResetViewport();
+      }
+      setSelectedHostId(host.host_id);
+      setSelectedTargetId(target.id);
+    },
+    [exitRelativeMouseLock, handleResetViewport]
+  );
+  handleSelectStageTargetRef.current = handleSelectStageTarget;
 
   const handleToggleStickyModifier = useCallback((bit: number) => {
     const next = stickyModifiersRef.current ^ bit;
@@ -4188,12 +5299,12 @@ export default function App() {
 
   const handleToggleRelativeMouse = useCallback(() => {
     if (!activeIsDesktop) return;
-    if (document.pointerLockElement === canvasRef.current) {
-      document.exitPointerLock?.();
+    if (relativeMouseLockedRef.current || nativePointerLockActiveRef.current) {
+      exitRelativeMouseLock();
     } else {
-      canvasRef.current?.requestPointerLock?.();
+      void enterRelativeMouseLock();
     }
-  }, [activeIsDesktop]);
+  }, [activeIsDesktop, enterRelativeMouseLock, exitRelativeMouseLock]);
 
   const handleToggleAutoClipboard = useCallback(() => {
     const next = !autoClipboard;
@@ -4483,16 +5594,106 @@ export default function App() {
     });
   };
 
-  const handleToggleWallTarget = (host: ConnectedHostView, target: RemoteTargetSummary) => {
-    const key = `${host.host_id}::${target.id}`;
-    if (wallTargetKeySet.has(key)) {
-      removeWallTarget(host.host_id, target.id);
-    } else {
-      addWallTarget(host.host_id, target.id);
-      setSelectedHostId(host.host_id);
-      setSelectedTargetId(target.id);
-    }
-  };
+  const handleToggleWallPin = useCallback(
+    (item: {
+      hostId: string;
+      targetId: string;
+      label: string;
+      platform: string;
+      nodeKind?: RemoteNodeKind;
+      savedAddr?: string | null;
+    }) => {
+      const { added } = toggleScreenWallItem(screenWallConfig, item);
+      setScreenWallConfig((prev) => toggleScreenWallItem(prev, item).next);
+      showToast(
+        t(added ? "wall.addedToast" : "wall.removedToast", {
+          name: item.label,
+        })
+      );
+    },
+    [screenWallConfig, showToast, t]
+  );
+
+  const handleConnectWallTile = useCallback(
+    (tile: ResolvedWallTile) => {
+      const hostId = tile.item.hostId;
+      if (wallConnectingHostIds.has(hostId)) return;
+      manualDisconnectIdsRef.current.delete(hostId);
+
+      const attemptWallConnect = async (pinOverride?: string) => {
+        setWallConnectingHostIds((prev) => {
+          if (prev.has(hostId)) return prev;
+          const next = new Set(prev);
+          next.add(hostId);
+          return next;
+        });
+        try {
+          if (tile.cloudNode) {
+            const view = await remoteApi.smartConnectMeshNode(
+              tile.cloudNode,
+              pinOverride ?? "",
+              selectedSelfHostedId || null,
+              selectedOfficialNodeId || null
+            );
+            setPinPrompt(null);
+            setPinPromptError(null);
+            setPinPromptSubmitting(false);
+            await activateConnectedHost(view, tile.item.targetId, "wall");
+            return;
+          }
+          const directAddr = (
+            tile.lanPeer?.addr ??
+            tile.bookmark?.addr ??
+            tile.item.savedAddr ??
+            ""
+          ).trim();
+          if (!directAddr) return;
+          const view = await remoteApi.connectRemoteHost(
+            directAddr,
+            pinOverride ?? tile.bookmark?.security_pin ?? null,
+            true
+          );
+          setPinPrompt(null);
+          setPinPromptError(null);
+          setPinPromptSubmitting(false);
+          await activateConnectedHost(view, tile.item.targetId, "wall");
+          const bms = await remoteApi.listSavedBookmarks();
+          setBookmarks(bms);
+        } catch (err) {
+          if (isPinAuthError(err)) {
+            setPinPromptInput("");
+            setPinPromptError(pinOverride ? formatConnectError(err) : null);
+            setPinPrompt({
+              label: tile.displayTitle,
+              retryWithPin: (enteredPin) => {
+                void attemptWallConnect(enteredPin);
+              },
+            });
+            return;
+          }
+          showToast(formatConnectError(err));
+        } finally {
+          setWallConnectingHostIds((prev) => {
+            if (!prev.has(hostId)) return prev;
+            const next = new Set(prev);
+            next.delete(hostId);
+            return next;
+          });
+        }
+      };
+
+      void attemptWallConnect();
+    },
+    [
+      activateConnectedHost,
+      formatConnectError,
+      isPinAuthError,
+      selectedOfficialNodeId,
+      selectedSelfHostedId,
+      showToast,
+      wallConnectingHostIds,
+    ]
+  );
 
   const handleEnterVmControl = (
     hostId: string,
@@ -4513,7 +5714,6 @@ export default function App() {
       // ignore
     }
     if (isMobileClient()) {
-      addWallTarget(hostId, target.id);
       setActiveSection("stage");
       return;
     }
@@ -4526,7 +5726,6 @@ export default function App() {
         target.resolution[1]
       )
       .catch(() => {
-        addWallTarget(hostId, target.id);
         setActiveSection("stage");
       });
   };
@@ -4575,7 +5774,6 @@ export default function App() {
         return;
       }
       setViewOnlyMode(viewOnly);
-      addWallTarget(host.host_id, target.id);
     }
     setActiveSection(dest);
   };
@@ -4597,28 +5795,6 @@ export default function App() {
       // ignore
     }
     manualDisconnectIdsRef.current.delete(node.device_id);
-    const alreadyPairedLocally = bookmarks.some((b) => b.host_id === node.device_id);
-    const isSameAccountOfficial = Boolean(
-      !selectedSelfHostedId &&
-        account?.signed_in &&
-        Boolean(node.user_id) &&
-        !node.user_id.startsWith("private:")
-    );
-    if (
-      node.requires_pin &&
-      !isSameAccountOfficial &&
-      !alreadyPairedLocally
-    ) {
-      triggerHapticSafe("light");
-      setPinPromptInput("");
-      setPinPrompt({
-        label: node.display_name,
-        meshNode: node,
-        meshTargetId: targetId,
-        meshDest: dest,
-      });
-      return;
-    }
     triggerHapticSafe("light");
     const mySeq = ++connectSeqRef.current;
     setConnecting(true);
@@ -4630,8 +5806,7 @@ export default function App() {
       dest,
     });
     const immediateToStage =
-      dest === "wall" ||
-      (dest === "window" && isMobileClient() && node.os_platform.toLowerCase() !== "linux");
+      dest === "window" && isMobileClient() && node.os_platform.toLowerCase() !== "linux";
     if (dest === "terminal") {
       if (selectedHostId && selectedHostId !== node.device_id) {
         selectedHostIdRef.current = null;
@@ -4677,6 +5852,7 @@ export default function App() {
         }
         if (isPinAuthError(e)) {
           setPinPromptInput("");
+          setPinPromptError(null);
           setPinPrompt({
             label: node.display_name,
             meshNode: node,
@@ -4684,6 +5860,11 @@ export default function App() {
             meshDest: dest,
           });
           return;
+        }
+        if (pinPromptRef.current?.livePending) {
+          setPinPrompt(null);
+          setPinPromptError(null);
+          setPinPromptSubmitting(false);
         }
         showToast(formatConnectError(e));
       })
@@ -4712,13 +5893,6 @@ export default function App() {
       t={t}
       isMobile={isMobileUi}
       account={account}
-      wallEntries={
-        singleWindow
-          ? activeHost && activeTarget
-            ? [{ host: activeHost, target: activeTarget }]
-            : []
-          : wallEntries
-      }
       singleWindowMode={singleWindow}
       activeHost={activeHost}
       activeTarget={activeTarget}
@@ -4974,13 +6148,9 @@ export default function App() {
       onSetStickyModifiers={handleSetStickyModifiers}
       onTapVirtualHidKey={handleTapVirtualHidKey}
       onDirectText={handleDirectText}
-      onSelectTarget={(host, target) => {
-        setSelectedHostId(host.host_id);
-        setSelectedTargetId(target.id);
-      }}
+      onSelectTarget={handleSelectStageTarget}
       onRefreshHosts={refreshHosts}
       onShowToast={showToast}
-      onRemoveFromWall={(hostId, targetId) => removeWallTarget(hostId, targetId)}
       onStartTarget={(hostId, targetId) => {
         const foundHost = hosts.find((h) => h.host_id === hostId);
         const found = foundHost?.targets.find((tg) => tg.id === targetId);
@@ -4990,14 +6160,14 @@ export default function App() {
           void remoteApi
             .controlRemoteTarget(hostId, targetId, "start")
             .then(refreshHosts)
-            .catch((err) => showToast(String(err)));
+            .catch((err) => showToast(localizeRemoteError(err, t)));
         }
       }}
       onStopTarget={(hostId, targetId) => {
         void remoteApi
           .controlRemoteTarget(hostId, targetId, "stop")
           .then(refreshHosts)
-          .catch((err) => showToast(String(err)));
+          .catch((err) => showToast(localizeRemoteError(err, t)));
       }}
       onReconnect={() => {
         if (!activeHost || !activeTarget) return;
@@ -5009,11 +6179,20 @@ export default function App() {
         const targetHostId = activeHost.host_id;
         const targetId = activeTarget.id;
         const targetFps = activeTarget.refresh_rate || 90;
+        const isAndroidOrWindowsClient =
+          typeof navigator !== "undefined" && /(?:Android|Windows)/i.test(navigator.userAgent);
         const preferH264 = Boolean(h264CodecRef.current && !h264RuntimeFailedRef.current);
+        const preferHevc = Boolean(
+          !isAndroidOrWindowsClient &&
+            preferH264 &&
+            h264CodecRef.current?.hevcCodec &&
+            !hevcRuntimeFailedRef.current
+        );
+        subscribedHostInWindowRef.current = targetHostId;
         void remoteApi
-          .subscribeRemoteStream(targetHostId, targetId, targetFps, preferH264)
+          .subscribeRemoteStream(targetHostId, targetId, targetFps, preferH264, preferHevc)
           .then(() => setStreamReconnectNonce((n) => n + 1))
-          .catch((err) => showToast(String(err)));
+          .catch((err) => showToast(localizeRemoteError(err, t)));
       }}
       reconnectStatus={stageReconnectStatus}
       onRetryReconnectNow={() => {
@@ -5028,7 +6207,7 @@ export default function App() {
         void remoteApi
           .sendRemoteText(activeHost.host_id, quickTextInput)
           .then(() => setQuickTextInput(""))
-          .catch((err) => showToast(String(err)));
+          .catch((err) => showToast(localizeRemoteError(err, t)));
       }}
       onPushClipboard={() => {
         if (!activeHost) return;
@@ -5045,7 +6224,7 @@ export default function App() {
           await remoteApi.setRemoteClipboard(activeHost.host_id, tid, txt);
           showToast(t("stage.clipPushed"));
         };
-        void sendText().catch((err) => showToast(String(err)));
+        void sendText().catch((err) => showToast(localizeRemoteError(err, t)));
       }}
       onPullClipboard={() => {
         if (!activeHost) return;
@@ -5061,7 +6240,7 @@ export default function App() {
             void copyTextSafe(txt);
             showToast(t("stage.clipPulled", { count: txt.length }));
           })
-          .catch((err) => showToast(String(err)));
+          .catch((err) => showToast(localizeRemoteError(err, t)));
       }}
       onBackToDevices={() => {
         setCssRotated90(false);
@@ -5085,6 +6264,85 @@ export default function App() {
       }}
       pendingConnect={pendingStageConnect}
       onCancelPendingConnect={cancelPendingConnect}
+      stageViewportState={stageViewportState}
+      stageMetricsRef={stageMetricsRef}
+      minimapCanvasRef={minimapCanvasRef}
+      onChangeStageScaleMode={(mode) => {
+        setStageViewportState((prev) => {
+          const next: StageViewportState = {
+            ...prev,
+            scaleMode: mode,
+            panOffset: { x: 0, y: 0 },
+          };
+          stageViewportStateRef.current = next;
+          return next;
+        });
+      }}
+      onChangeCustomPhysicalScale={(nextScale) => {
+        const metrics = stageMetricsRef.current;
+        if (metrics) {
+          const next = zoomStageAtAnchor({
+            prevMetrics: metrics,
+            nextPhysicalScale: nextScale,
+            anchorViewX: metrics.displayWidth * 0.5,
+            anchorViewY: metrics.displayHeight * 0.5,
+          });
+          stageViewportStateRef.current = next;
+          setStageViewportState(next);
+        } else {
+          setStageViewportState((prev) => {
+            const next: StageViewportState = {
+              ...prev,
+              scaleMode: "custom",
+              customPhysicalScale: nextScale,
+            };
+            stageViewportStateRef.current = next;
+            return next;
+          });
+        }
+      }}
+      onChangeStagePanOffset={(nextPan) => {
+        setStageViewportState((prev) => {
+          const next: StageViewportState = {
+            ...prev,
+            panOffset: nextPan,
+          };
+          stageViewportStateRef.current = next;
+          return next;
+        });
+      }}
+      onPixelatedChange={(pix) => {
+        wantPixelatedRef.current = pix;
+        activeRendererRef.current?.setPixelated(pix);
+      }}
+      onMinimapVisibilityChange={(vis) => {
+        wantMinimapVisibleRef.current = vis;
+        activeRendererRef.current?.setMinimapCanvas(vis ? minimapCanvasRef.current : null);
+      }}
+      handToolActive={handToolActive}
+      spacePanHeld={spacePanHeld}
+      onToggleHandTool={() => {
+        if (relativeMouseLockedRef.current) {
+          exitRelativeMouseLock();
+        }
+        setHandToolActive((prev) => {
+          const next = !prev;
+          handToolActiveRef.current = next;
+          return next;
+        });
+      }}
+      minimapEnabled={stageShortcutPrefs.showMinimapOnOverflow}
+      onToggleMinimap={() => {
+        const nextPrefs = saveStageShortcutPreferences({
+          ...stageShortcutPrefsRef.current,
+          showMinimapOnOverflow: !stageShortcutPrefsRef.current.showMinimapOnOverflow,
+        });
+        setStageShortcutPrefs(nextPrefs);
+      }}
+      edgePushGlow={edgePushGlow}
+      stageHudToast={stageHudToast}
+      toolbarForceRevealed={toolbarForceRevealed}
+      forceExitFullscreenNonce={forceExitFullscreenNonce}
     />
   );
 
@@ -5323,16 +6581,17 @@ export default function App() {
           .then(setDesktopPermissions)
           .catch((e) => showToast(String(e)));
       }}
-      onSaveAgentPin={(pin) =>
+      onSaveAgentPin={(pin) => {
+        const cleaned = (pin ?? "").trim();
         void remoteApi
-          .setAgentSecurityPin(pin)
+          .setAgentSecurityPin(cleaned)
           .then((st) => {
             setAgentHostStatus(st);
-            if (pin) setAgentPinDraft("");
-            showToast(t(pin ? "agentShield.pinUpdatedToast" : "agentShield.pinClearedToast"));
+            setAgentPinDraft("");
+            showToast(t(cleaned ? "agentShield.pinUpdatedToast" : "agentShield.pinClearedToast"));
           })
-          .catch((e) => showToast(String(e)))
-      }
+          .catch((e) => showToast(String(e)));
+      }}
       onUpdateSecurityOptions={(opts) => {
         void remoteApi
           .setAgentSecurityOptions(opts)
@@ -5508,7 +6767,7 @@ export default function App() {
             setConnecting(true);
             void remoteApi
               .connectSelfHostedRoom(wsUrl, roomVal, tok, pinVal)
-              .then((view) => activateConnectedHost(view, undefined, "wall"))
+              .then((view) => activateConnectedHost(view, undefined, "window"))
               .catch((e) => {
                 if (isPinAuthError(e)) {
                   setPinPromptInput("");
@@ -5788,6 +7047,27 @@ export default function App() {
                     <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
                       {t("app.accountModalDesc")}
                     </div>
+                    <ControlCenterSsoSection
+                      t={t}
+                      onShowToast={showToast}
+                      onSuccess={(sess, trustMode) => {
+                        setAccount(sess);
+                        manualDisconnectIdsRef.current.clear();
+                        setAccountModalOpen(false);
+                        setSelfAccountAck(false);
+                        setPasswordInput("");
+                        if (sess.cloud_url) {
+                          void remoteApi.listCloudMeshNodes().then(setCloudNodes).catch(() => {});
+                          void remoteApi.listOfficialRelayNodes().then(setOfficialNodes).catch(() => {});
+                        }
+                        void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
+                        showToast(
+                          trustMode === "temporary"
+                            ? t("kuku.trustBadgeTemp", { mins: sess.temp_idle_timeout_mins ?? 30 })
+                            : t("app.ssoLoginSuccessToast")
+                        );
+                      }}
+                    />
                     <input
                       className="kr-input"
                       type="email"
@@ -6024,19 +7304,51 @@ export default function App() {
         onClose={() => setAppLockSetupOpen(false)}
       />
 
-      <IncomingApprovalModal
-        pending={agentHostStatus?.pending_approval ?? null}
-        t={t}
-        onResolve={(requestId, approved) => {
-          void remoteApi
-            .resolveIncomingControlApproval(requestId, approved)
-            .then(setAgentHostStatus)
-            .catch((e) => showToast(String(e)));
-        }}
-      />
+      {!isMobileUi &&
+        !isStandaloneSession &&
+        windowView.kind !== "host-guard" &&
+        ((agentHostStatus?.pending_approvals?.length ?? 0) > 0 ||
+          agentHostStatus?.pending_approval != null) && (
+          <InAppHostGuardStrip
+            t={t}
+            floatingTopRight
+            controllers={agentHostStatus?.active_controllers ?? []}
+            pendingApproval={agentHostStatus?.pending_approval ?? null}
+            pendingApprovals={agentHostStatus?.pending_approvals}
+            onResolveApproval={(requestId, approved, trustDevice) => {
+              void remoteApi
+                .resolveManualApproval(requestId, approved, trustDevice)
+                .then(setAgentHostStatus)
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            }}
+            onDisconnectActive={() => {
+              void remoteApi
+                .disconnectActiveAgentSessions("in_app_guard_disconnect")
+                .then((st) => {
+                  setAgentHostStatus(st);
+                  showToast(t("kuku.guardDisconnectedToast"));
+                })
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            }}
+            onStopHosting={() => {
+              void remoteApi
+                .stopAllAgentSessions("in_app_guard_pause_host")
+                .then((st) => {
+                  setAgentHostStatus(st);
+                  showToast(t("agentShield.stoppedToast"));
+                })
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            }}
+          />
+        )}
 
       <StartupUpdateAndAnnouncementPopups
-        enabled={windowView.kind === "main" && activeSection !== "stage" && !appLocked}
+        enabled={
+          !isStandaloneSession &&
+          windowView.kind === "main" &&
+          activeSection !== "stage" &&
+          !appLocked
+        }
         language={language}
         t={t}
         onShowToast={showToast}
@@ -6078,13 +7390,38 @@ export default function App() {
         pinPrompt={pinPrompt}
         pinPromptInput={pinPromptInput}
         setPinPromptInput={setPinPromptInput}
-        onCancel={() => setPinPrompt(null)}
-        onConfirm={() => {
-          if (!pinPrompt || !pinPromptInput.trim()) return;
+        submitting={pinPromptSubmitting}
+        errorMessage={pinPromptError}
+        onClearError={() => setPinPromptError(null)}
+        onCancel={handleCancelPinPrompt}
+        onConfirm={(trustDevice = true) => {
+          if (!pinPrompt || !pinPromptInput.trim() || pinPromptSubmitting) return;
           const target = pinPrompt;
           const pin = pinPromptInput.trim();
+          if (target.livePending) {
+            setPinPromptSubmitting(true);
+            setPinPromptError(null);
+            void remoteApi
+              .submitPendingConnectAuth({
+                attemptId: target.livePending.attemptId,
+                hostId: target.livePending.hostId,
+                securityPin: pin,
+                trustDevice,
+              })
+              .then(() => {
+                setPinPromptInput("");
+              })
+              .catch((err) => {
+                setPinPromptError(formatConnectError(err));
+              })
+              .finally(() => {
+                setPinPromptSubmitting(false);
+              });
+            return;
+          }
           // Never store an ephemeral 5-minute dynamic token into persistent `pinInput` state!
           setPinPrompt(null);
+          setPinPromptError(null);
           if (target.retryWithPin) {
             target.retryWithPin(pin);
           } else if (target.addr) {
@@ -6102,8 +7439,7 @@ export default function App() {
               dest,
             });
             const immediateToStage =
-              dest === "wall" ||
-              (dest === "window" && isMobileClient() && n.os_platform.toLowerCase() !== "linux");
+              dest === "window" && isMobileClient() && n.os_platform.toLowerCase() !== "linux";
             if (immediateToStage) {
               selectedHostIdRef.current = null;
               setSelectedHostId(null);
@@ -6297,7 +7633,16 @@ export default function App() {
                 </button>
               </>
             )}
-            <button className="kr-btn" onClick={() => setStandaloneReq(null)}>
+            <button
+              className="kr-btn"
+              onClick={() => {
+                if (isDedicatedStandaloneWindow) {
+                  void remoteApi.showMainAppWindow("devices").catch(() => {});
+                } else {
+                  setStandaloneReq(null);
+                }
+              }}
+            >
               {t("stage.openManagerBtn")}
             </button>
           </div>
@@ -6753,10 +8098,18 @@ export default function App() {
                   >
                     {agentHostStatus.dynamic_token
                       ? agentHostStatus.dynamic_token
-                      : agentHostStatus.has_static_pin
+                      : (agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin)
                       ? t("proHome.assistStaticPinActive")
                       : "— — — —"}
                   </div>
+                  {Boolean(
+                    agentHostStatus.dynamic_token &&
+                      (agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin)
+                  ) && (
+                    <div style={{ fontSize: 11, color: "var(--online-text)", marginTop: 2 }}>
+                      {t("proHome.assistDualCredentialSub")}
+                    </div>
+                  )}
                 </div>
                 <button type="button" className="kr-btn" onClick={() => setActiveSection("settings")}>
                   {t("proHome.footerSettings")}
@@ -6801,6 +8154,54 @@ export default function App() {
     );
   };
 
+  const renderScreenWallView = () => (
+    <ScreenWallGridView
+      t={t}
+      config={screenWallConfig}
+      onChangeConfig={setScreenWallConfig}
+      hosts={hosts}
+      cloudNodes={cloudNodes}
+      discovered={discovered}
+      bookmarks={bookmarks}
+      thumbnails={thumbnails}
+      onUpdateThumbnail={handleUpdateThumbnail}
+      connectingHostIds={effectiveWallConnectingIds}
+      selfDeviceIds={selfDeviceIdSet}
+      onOpenDedicatedWindow={(hostId, target, viewOnly) =>
+        handleEnterVmControl(hostId, target, viewOnly)
+      }
+      onConnectWallTile={handleConnectWallTile}
+      onOpenTerminal={(hostId, targetId) => {
+        setSelectedHostId(hostId);
+        setSelectedTargetId(targetId);
+        setActiveSection("terminal");
+      }}
+      onOpenTransfer={(hostId, targetId) => {
+        setSelectedHostId(hostId);
+        setSelectedTargetId(targetId);
+        setActiveSection("transfer");
+      }}
+      onControlTarget={(hostId, targetId, action) => {
+        if (action === "start") {
+          const foundHost = hosts.find((h) => h.host_id === hostId);
+          const found = foundHost?.targets.find((tg) => tg.id === targetId);
+          if (foundHost && found) {
+            startTargetIfNeeded(foundHost, found);
+            return;
+          }
+        }
+        void remoteApi
+          .controlRemoteTarget(hostId, targetId, action)
+          .then(refreshHosts)
+          .catch((e) => {
+            showToast(localizeRemoteError(e, t));
+            void refreshHosts();
+          });
+      }}
+      onShowToast={showToast}
+    />
+  );
+
   if (!isMobileUi) {
     if (activeSection === "stage") {
       return (
@@ -6824,7 +8225,9 @@ export default function App() {
           activeSection={activeSection}
           onChangeSection={(sec) => setActiveSection(sec)}
           transferSubView={
-            activeSection === "transfer" || activeSection === "apps"
+            activeSection === "wall"
+              ? renderScreenWallView()
+              : activeSection === "transfer" || activeSection === "apps"
               ? renderTransferTools()
               : activeSection === "settings"
               ? renderSettingsView()
@@ -6840,8 +8243,8 @@ export default function App() {
           bookmarks={bookmarks}
           thumbnails={thumbnails}
           agentHostStatus={agentHostStatus}
-          wallCount={wallEntries.length}
-          wallTargetKeys={wallTargetKeySet}
+          wallCount={screenWallConfig.items.length}
+          wallPinnedItems={screenWallConfig.items}
           searchQuery={searchQuery}
           setSearchQuery={setSearchQuery}
           scanning={scanning}
@@ -6896,7 +8299,7 @@ export default function App() {
           onEnterCloudTarget={(node, targetId, dest, viewOnly) =>
             handleConnectCloudMesh(node, targetId, dest, viewOnly)
           }
-          onToggleWallTarget={handleToggleWallTarget}
+          onToggleWallPin={handleToggleWallPin}
           onOpenTransferForTarget={(hostId, targetId) => {
             setSelectedHostId(hostId);
             setSelectedTargetId(targetId);
@@ -6911,12 +8314,8 @@ export default function App() {
             handleConnectCloudMesh(node, targetId, "window", viewOnly)
           }
           onConnectAddr={(label, addr, requiresPin, savedPin) => {
-            if (requiresPin && !pinInput.trim() && !savedPin) {
-              setPinPromptInput("");
-              setPinPrompt({ label, addr });
-              return;
-            }
-            void handleConnect(addr, savedPin ?? pinInput, label);
+            void requiresPin;
+            void handleConnect(addr, savedPin || pinInput.trim() || null, label);
           }}
           onConnectAssistInput={(partnerIdOrAddr, verifyCode) =>
             triggerConnectAssistInput(partnerIdOrAddr, verifyCode)
@@ -7005,148 +8404,6 @@ export default function App() {
         isImmersiveMobileStage ? " kr-mobile-immersive-stage" : ""
       }`}
     >
-      {/* Desktop Left Primary Navigation Rail (auto-hidden when active KuKu Pro remote stage is open) */}
-      {!(activeSection === "stage" && activeHost != null && activeTarget != null && !isMobileUi) && (
-      <aside className="kr-nav-rail">
-        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "2px 4px" }}>
-            <KuKuBotLogo size={34} />
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 15, fontWeight: 700, color: "var(--text-strong)", lineHeight: 1.15 }}>
-                {t("app.brand")}
-              </div>
-              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>KuKu Remote</div>
-            </div>
-          </div>
-
-          <nav style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            <button
-              type="button"
-              className={`kr-nav-item ${activeSection === "devices" ? "active" : ""}`}
-              onClick={() => setActiveSection("devices")}
-            >
-              <MonitorIcon size={18} />
-              <span>{t("mobile.navDevices")}</span>
-            </button>
-            <button
-              type="button"
-              className={`kr-nav-item ${activeSection === "stage" ? "active" : ""}`}
-              onClick={() => setActiveSection("stage")}
-            >
-              <ScreenWallIcon size={18} />
-              <span style={{ flex: 1, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {t("mobile.navWall")}
-              </span>
-              {wallEntries.length > 0 && (
-                <span style={{ width: 7, height: 7, borderRadius: 999, background: "var(--online)", flexShrink: 0 }} />
-              )}
-            </button>
-            <button
-              type="button"
-              className={`kr-nav-item ${activeSection === "transfer" ? "active" : ""}`}
-              onClick={() => setActiveSection("transfer")}
-            >
-              <FolderTransferIcon size={18} />
-              <span>{t("mobile.navTransfer")}</span>
-            </button>
-          </nav>
-        </div>
-
-        <div style={{ display: "flex", flexDirection: "column", gap: 10, borderTop: "1px solid var(--border-subtle)", paddingTop: 12 }}>
-          <button
-            type="button"
-            onClick={() => {
-              if (account?.signed_in || privateCloud?.enabled) {
-                openSettings();
-              } else {
-                setAuthMode(isMobileUi ? "login" : "qr");
-                setAccountModalOpen(true);
-              }
-            }}
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 10,
-              background: "transparent",
-              border: "none",
-              padding: "4px 2px",
-              cursor: "pointer",
-              color: "var(--text-primary)",
-              textAlign: "left",
-            }}
-          >
-            <div
-              style={{
-                width: 32,
-                height: 32,
-                borderRadius: 999,
-                background: account?.signed_in || privateCloud?.enabled ? "var(--accent-soft)" : "var(--bg-elevated)",
-                border: `1px solid ${account?.signed_in || privateCloud?.enabled ? "var(--accent-border)" : "var(--border-subtle)"}`,
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "center",
-                flexShrink: 0,
-              }}
-            >
-              <UserAvatarIcon size={16} />
-            </div>
-            <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 12.5, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {account?.signed_in
-                  ? (account.display_name ?? account.email)
-                  : privateCloud?.enabled
-                    ? t("hosts.privateCloudHeaderLabel")
-                    : t("app.signInBtn")}
-              </div>
-              <div style={{ fontSize: 10.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {account?.signed_in
-                  ? `v${displayVersion}`
-                  : privateCloud?.enabled
-                    ? `v${displayVersion} · ID ${privateCloud.peer_code.replace(/(\d{3})(?=\d)/g, "$1 ")}`
-                    : `v${displayVersion} · ${t("mobile.userCardSubtitle")}`}
-              </div>
-            </div>
-          </button>
-
-          <div style={{ display: "flex", gap: 6 }}>
-            <button
-              type="button"
-              className="kr-btn"
-              style={{ flex: 1, height: 32, padding: "0 7px", fontSize: 11.5, gap: 5 }}
-              onClick={openSettings}
-            >
-              <SettingsGearIcon size={13} />
-              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                {t("mobile.aboutAndSecurity")}
-              </span>
-            </button>
-            <button
-              type="button"
-              className="kr-btn primary"
-              style={{ height: 32, padding: "0 8px", fontSize: 11.5, flexShrink: 0 }}
-              onClick={() => {
-                setAboutInitialCategory(undefined);
-                setAboutInitialTab("feedback");
-                setAboutModalOpen(true);
-              }}
-            >
-              {t("app.feedbackShortMini")}
-            </button>
-            <button
-              type="button"
-              className="kr-btn"
-              style={{ width: 32, height: 32, padding: 0, flexShrink: 0 }}
-              title={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
-              aria-label={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
-              onClick={() => setTheme((prev) => (prev === "dark" ? "light" : "dark"))}
-            >
-              {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
-            </button>
-          </div>
-        </div>
-      </aside>
-      )}
-
       {/* Main Content Column */}
       <div className="kr-main-col">
         {/* Clean Safe-Area Mobile Header (hidden on native two-level Me tab so Me hub & subbar own top safe-area) */}
@@ -7214,10 +8471,20 @@ export default function App() {
         </header>
         )}
 
-        {(agentHostStatus?.active_controllers?.length ?? 0) > 0 && (
+        {((agentHostStatus?.active_controllers?.length ?? 0) > 0 ||
+          (agentHostStatus?.pending_approvals?.length ?? 0) > 0 ||
+          agentHostStatus?.pending_approval != null) && (
           <InAppHostGuardStrip
             t={t}
-            controllers={agentHostStatus!.active_controllers!}
+            controllers={agentHostStatus?.active_controllers ?? []}
+            pendingApproval={agentHostStatus?.pending_approval ?? null}
+            pendingApprovals={agentHostStatus?.pending_approvals}
+            onResolveApproval={(requestId, approved, trustDevice) => {
+              void remoteApi
+                .resolveManualApproval(requestId, approved, trustDevice)
+                .then(setAgentHostStatus)
+                .catch((e) => showToast(localizeRemoteError(e, t)));
+            }}
             onDisconnectActive={() => {
               void remoteApi
                 .disconnectActiveAgentSessions("in_app_guard_disconnect")
@@ -7225,7 +8492,7 @@ export default function App() {
                   setAgentHostStatus(st);
                   showToast(t("kuku.guardDisconnectedToast"));
                 })
-                .catch((e) => showToast(String(e)));
+                .catch((e) => showToast(localizeRemoteError(e, t)));
             }}
             onStopHosting={() => {
               void remoteApi
@@ -7234,7 +8501,7 @@ export default function App() {
                   setAgentHostStatus(st);
                   showToast(t("agentShield.stoppedToast"));
                 })
-                .catch((e) => showToast(String(e)));
+                .catch((e) => showToast(localizeRemoteError(e, t)));
             }}
           />
         )}
@@ -7261,7 +8528,6 @@ export default function App() {
             connecting={connecting}
             activeHostId={activeHost?.host_id ?? null}
             activeTargetId={activeTarget?.id ?? null}
-            wallTargetKeys={wallTargetKeySet}
             onScanLan={() => void handleScanLan()}
             onRefreshSync={() => {
               void handleScanLan();
@@ -7287,7 +8553,6 @@ export default function App() {
             onEnterCloudTarget={(node, targetId, dest, viewOnly) =>
               handleConnectCloudMesh(node, targetId, dest, viewOnly)
             }
-            onToggleWallTarget={handleToggleWallTarget}
             onSelectConnectedTarget={(h, tg, dest, viewOnly) =>
               handleSelectConnectedTarget(h, tg, dest, viewOnly)
             }
@@ -7295,12 +8560,8 @@ export default function App() {
               handleConnectCloudMesh(node, targetId, "window", viewOnly)
             }
             onConnectAddr={(label, addr, requiresPin, savedPin) => {
-              if (requiresPin && !pinInput.trim() && !savedPin) {
-                setPinPromptInput("");
-                setPinPrompt({ label, addr });
-                return;
-              }
-              void handleConnect(addr, savedPin ?? pinInput, label);
+              void requiresPin;
+              void handleConnect(addr, savedPin || pinInput.trim() || null, label);
             }}
             onPromptPasswordConnect={({ label, meshNode, addr }) => {
               setPinPromptInput("");

@@ -13,6 +13,7 @@
 
 #[cfg(feature = "role-agent")]
 pub mod agent_host;
+pub mod app_sso;
 pub mod autostart;
 pub mod commands;
 pub mod desktop_host;
@@ -21,6 +22,7 @@ pub mod frame_ws;
 pub mod mcp;
 pub mod ota_updater;
 pub mod pin_vault;
+pub mod pointer_lock;
 pub mod qr_login;
 pub mod win_service;
 
@@ -253,6 +255,8 @@ pub struct AgentHostStatusView {
     #[serde(default)]
     pub has_static_pin: bool,
     #[serde(default)]
+    pub has_custom_password: bool,
+    #[serde(default)]
     pub dynamic_token_enabled: bool,
     #[serde(default)]
     pub dynamic_token: Option<String>,
@@ -351,12 +355,31 @@ pub struct RemoteTerminalVerifyView {
     pub message: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct StandaloneWindowBinding {
+    pub slot_key: String,
+    pub host_id: String,
+    pub target_id: String,
+    pub building: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SilentUpgradeBackoffState {
+    pub failures: u32,
+    pub next_allowed_at: std::time::Instant,
+    pub last_udp_rebind_at: Option<std::time::Instant>,
+    pub udp_rebind_failures: u32,
+}
+
 pub struct RemoteAppState {
     pub data_dir: PathBuf,
     pub device_id: String,
     pub device_pubkey_hex: String,
     pub clients: Arc<Mutex<HashMap<String, Arc<KrpRemoteClient>>>>,
     pub connect_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub silent_upgrade_backoff: Mutex<HashMap<String, SilentUpgradeBackoffState>>,
+    pub standalone_windows: Mutex<HashMap<String, StandaloneWindowBinding>>,
+    pub active_window_streams: Mutex<HashMap<String, String>>,
     pub last_net_reset_nic_hash: std::sync::atomic::AtomicU64,
     pub frame_ws_port: std::sync::atomic::AtomicU16,
     pub frame_ws_tickets: frame_ws::FrameWsTicketStore,
@@ -370,6 +393,9 @@ pub struct RemoteAppState {
     pub standby_sh_shutdown: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     pub pending_launch: Mutex<Option<RemoteAppLaunchUri>>,
     pub pending_packages: Mutex<Vec<String>>,
+    #[allow(clippy::type_complexity)]
+    pub cached_update_check:
+        RwLock<Option<(String, String, kuku_remote::AppUpdateCheckView, std::time::Instant)>>,
     #[cfg(feature = "role-agent")]
     pub agent_backend: Arc<agent_host::LocalAgentHostBackend>,
 }
@@ -383,6 +409,90 @@ impl RemoteAppState {
             );
         }
         Arc::new(tokio::sync::Mutex::new(()))
+    }
+
+    pub fn record_window_stream(&self, window_label: &str, host_id: &str) {
+        if let Ok(mut ws) = self.active_window_streams.lock() {
+            ws.insert(window_label.to_owned(), host_id.to_owned());
+        }
+        if is_standalone_remote_window_label(window_label)
+            && let Ok(mut wins) = self.standalone_windows.lock()
+            && let Some(entry) = wins.get_mut(window_label)
+            && entry.host_id.is_empty()
+        {
+            entry.host_id = host_id.to_owned();
+        }
+    }
+
+    pub fn clear_window_stream(
+        &self,
+        window_label: &str,
+        expected_host_id: Option<&str>,
+    ) -> Option<String> {
+        let mut ws = self.active_window_streams.lock().ok()?;
+        if let Some(expected) = expected_host_id
+            && ws.get(window_label).is_some_and(|cur| cur != expected)
+        {
+            return None;
+        }
+        ws.remove(window_label)
+    }
+
+    pub fn clear_all_streams_for_host(&self, host_id: &str) {
+        if let Ok(mut ws) = self.active_window_streams.lock() {
+            ws.retain(|_, h| h != host_id);
+        }
+    }
+
+    pub fn clear_silent_upgrade_backoff(&self, host_id: &str) {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.silent_upgrade_backoff.lock() {
+            g.remove(trimmed);
+        }
+    }
+
+    pub fn has_any_other_window_viewing_host(
+        &self,
+        app: &AppHandle,
+        host_id: &str,
+        excluding_label: Option<&str>,
+    ) -> bool {
+        #[cfg(mobile)]
+        {
+            let _ = (app, host_id, excluding_label);
+            false
+        }
+        #[cfg(not(mobile))]
+        {
+            if let Ok(mut wins) = self.standalone_windows.lock() {
+                wins.retain(|lbl, e| e.building || app.get_webview_window(lbl).is_some());
+                if wins.iter().any(|(lbl, e)| {
+                    excluding_label != Some(lbl.as_str()) && e.host_id == host_id
+                }) {
+                    return true;
+                }
+            }
+            if excluding_label != Some("main") {
+                let main_subscribed = self
+                    .active_window_streams
+                    .lock()
+                    .ok()
+                    .is_some_and(|ws| ws.get("main").is_some_and(|h| h == host_id));
+                if main_subscribed {
+                    let main_visible = app
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .unwrap_or(false);
+                    if main_visible {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
     }
 }
 
@@ -544,6 +654,9 @@ impl RemoteAppState {
             device_pubkey_hex,
             clients: Arc::new(Mutex::new(HashMap::new())),
             connect_locks: Mutex::new(HashMap::new()),
+            silent_upgrade_backoff: Mutex::new(HashMap::new()),
+            standalone_windows: Mutex::new(HashMap::new()),
+            active_window_streams: Mutex::new(HashMap::new()),
             last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(
                 commands::compute_local_nic_hash_uncached(),
             ),
@@ -559,6 +672,7 @@ impl RemoteAppState {
             standby_sh_shutdown: Mutex::new(standby_sh_shutdown),
             pending_launch: Mutex::new(None),
             pending_packages: Mutex::new(Vec::new()),
+            cached_update_check: RwLock::new(None),
             #[cfg(feature = "role-agent")]
             agent_backend,
         }
@@ -606,7 +720,30 @@ pub(crate) fn detect_local_device_name() -> String {
                 .to_owned();
             unsafe { kuku_ios_free_str(raw) };
             if !name.is_empty() {
-                return name;
+                return if name.contains('(') {
+                    name
+                } else {
+                    format!("{name} (iOS)")
+                };
+            }
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        for prop in [
+            "ro.product.marketname",
+            "ro.config.marketing_name",
+            "ro.product.model",
+        ] {
+            if let Ok(out) = std::process::Command::new("getprop").arg(prop).output() {
+                let model = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if !model.is_empty() && !model.eq_ignore_ascii_case("unknown") {
+                    return if model.contains('(') {
+                        model
+                    } else {
+                        format!("{model} (Android)")
+                    };
+                }
             }
         }
     }
@@ -631,13 +768,34 @@ pub(crate) fn detect_local_device_name() -> String {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw_hn) = fs::read_to_string("/etc/hostname") {
+            let hn = raw_hn.trim();
+            if !hn.is_empty() {
+                return format!("{hn} (Linux)");
+            }
+        }
+    }
+    let pretty_os = match current_os_label() {
+        "windows" => "Windows",
+        "macos" => "macOS",
+        "linux" => "Linux",
+        "ios" => "iOS",
+        "android" => "Android",
+        other => other,
+    };
     if let Ok(name) = std::env::var("HOSTNAME") {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_owned();
+            return if trimmed.contains('(') {
+                trimmed.to_owned()
+            } else {
+                format!("{trimmed} ({pretty_os})")
+            };
         }
     }
-    format!("KuKu Remote ({})", current_os_label())
+    format!("KuKu Remote ({pretty_os})")
 }
 
 pub(crate) fn sanitize_custom_device_name(raw: Option<&str>) -> Option<String> {
@@ -682,7 +840,7 @@ pub(crate) fn persist_local_device_name(data_dir: &Path, custom: Option<&str>) -
     }
 }
 
-fn resolve_remote_data_dir() -> PathBuf {
+pub(crate) fn resolve_remote_data_dir() -> PathBuf {
     if let Some(override_dir) = std::env::var_os("KUKU_REMOTE_DATA_DIR") {
         let p = PathBuf::from(override_dir);
         if !p.as_os_str().is_empty() {
@@ -862,13 +1020,8 @@ pub(crate) fn get_client(
     Ok(client)
 }
 
-#[cfg(not(mobile))]
-#[derive(Clone, Debug)]
-struct RemoteVmWindowEntry {
-    slot_key: String,
-    host_id: String,
-    target_id: String,
-    building: bool,
+pub(crate) fn is_standalone_remote_window_label(label: &str) -> bool {
+    label.starts_with("remote-") || label.starts_with("vm-")
 }
 
 #[cfg(not(mobile))]
@@ -877,14 +1030,6 @@ static NEXT_DESKTOP_WIN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 #[cfg(not(mobile))]
 static SETTINGS_WIN_LABEL: std::sync::LazyLock<Mutex<(Option<String>, bool)>> =
     std::sync::LazyLock::new(|| Mutex::new((None, false)));
-
-#[cfg(not(mobile))]
-static STANDALONE_WIN_LABELS: std::sync::LazyLock<Mutex<HashMap<String, (String, bool)>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
-
-#[cfg(not(mobile))]
-static REMOTE_VM_WINDOWS: std::sync::LazyLock<Mutex<HashMap<String, RemoteVmWindowEntry>>> =
-    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[cfg(not(mobile))]
 pub(crate) fn safely_close_webview_window(win: tauri::WebviewWindow) {
@@ -910,15 +1055,18 @@ pub(crate) fn close_remote_windows_for_host(app: &AppHandle, host_id: &str) {
     #[cfg(not(mobile))]
     {
         let mut labels_to_close = Vec::new();
-        if let Ok(mut map) = REMOTE_VM_WINDOWS.lock() {
-            map.retain(|lbl, entry| {
-                if entry.host_id == host_id {
-                    labels_to_close.push(lbl.clone());
-                    false
-                } else {
-                    true
-                }
-            });
+        if let Some(st) = app.try_state::<RemoteAppState>() {
+            st.clear_all_streams_for_host(host_id);
+            if let Ok(mut map) = st.standalone_windows.lock() {
+                map.retain(|lbl, entry| {
+                    if entry.host_id == host_id {
+                        labels_to_close.push(lbl.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
         }
         for lbl in labels_to_close {
             if let Some(win) = app.get_webview_window(&lbl) {
@@ -928,51 +1076,52 @@ pub(crate) fn close_remote_windows_for_host(app: &AppHandle, host_id: &str) {
     }
 }
 
-pub(crate) fn untrack_remote_vm_window(label: &str) -> Option<(String, String, bool)> {
+pub(crate) fn untrack_remote_vm_window(
+    app: &AppHandle,
+    label: &str,
+) -> Option<(String, String, bool)> {
     #[cfg(mobile)]
     {
-        let _ = label;
+        let _ = (app, label);
         None
     }
     #[cfg(not(mobile))]
     {
-        let mut map = REMOTE_VM_WINDOWS.lock().ok()?;
-        let removed = map.remove(label)?;
-        let other_open_for_host = map.values().any(|e| e.host_id == removed.host_id);
-        Some((removed.host_id, removed.target_id, other_open_for_host))
+        let st = app.try_state::<RemoteAppState>()?;
+        let stream_hid = st.clear_window_stream(label, None);
+        let removed_entry = st
+            .standalone_windows
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(label));
+        let host_id = removed_entry
+            .as_ref()
+            .map(|e| e.host_id.clone())
+            .filter(|s| !s.is_empty())
+            .or(stream_hid)?;
+        let target_id = removed_entry.map(|e| e.target_id).unwrap_or_default();
+        let other_viewing = st.has_any_other_window_viewing_host(app, &host_id, Some(label));
+        Some((host_id, target_id, other_viewing))
     }
 }
 
 #[cfg(not(mobile))]
-fn on_remote_vm_window_user_closed(app: &AppHandle, label: &str) {
-    let Some((host_id, _target_id, other_open_for_host)) = untrack_remote_vm_window(label) else {
+fn on_standalone_remote_window_closed(app: &AppHandle, label: &str) {
+    let Some((host_id, _target_id, other_viewing)) = untrack_remote_vm_window(app, label) else {
         return;
     };
+    if other_viewing {
+        return;
+    }
     if let Some(st) = app.try_state::<RemoteAppState>() {
-        if other_open_for_host {
-            return;
-        }
-        let mut disconnected_host = false;
-        if let Ok(mut map) = st.clients.lock() {
-            let is_vm_host = map.get(&host_id).is_some_and(|c| {
-                let tgs = c.cached_targets();
-                !tgs.is_empty()
-                    && tgs.iter().all(|t| {
-                        t.capabilities.node_kind == kuku_proto::RemoteNodeKind::KukuVmInstance
-                    })
-            });
-            if is_vm_host {
-                if let Some(c) = map.get(&host_id).cloned() {
-                    tauri::async_runtime::spawn(async move {
-                        let _ = c.unsubscribe_stream().await;
-                    });
-                }
-            } else if let Some(c) = map.remove(&host_id) {
-                c.disconnect();
-                disconnected_host = true;
-            }
-        }
-        if disconnected_host {
+        st.clear_all_streams_for_host(&host_id);
+        let removed_client = st
+            .clients
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&host_id));
+        if let Some(c) = removed_client {
+            c.disconnect();
             let _ = app.emit(
                 "remote-host-manually-disconnected",
                 serde_json::json!({ "host_id": host_id }),
@@ -995,18 +1144,43 @@ pub(crate) fn spawn_standalone_remote_window(
     }
     #[cfg(not(mobile))]
     {
+        let clean_host: String = launch
+            .host
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let clean_target: String = launch
+            .target
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
         let clean_pkg: String = launch
             .package_name
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let slot_key = format!("{}::{}", launch.target, clean_pkg);
+        let slot_key = format!("standalone::{}::{}::{}", launch.host, launch.target, clean_pkg);
+        let st = app
+            .try_state::<RemoteAppState>()
+            .ok_or_else(|| "application state not initialized".to_owned())?;
+        let mut stale_to_close: Vec<String> = Vec::new();
         let label = {
-            let mut map = STANDALONE_WIN_LABELS
+            let mut map = st
+                .standalone_windows
                 .lock()
                 .map_err(|_| "standalone window lock poisoned".to_owned())?;
-            if let Some((existing_lbl, building)) = map.get(&slot_key).cloned() {
-                if building {
+            map.retain(|lbl, e| e.building || app.get_webview_window(lbl).is_some());
+            if let Some((existing_lbl, existing_entry)) = map
+                .iter()
+                .find(|(_, e)| {
+                    e.slot_key == slot_key
+                        || (!launch.host.is_empty()
+                            && e.host_id == launch.host
+                            && e.target_id == launch.target)
+                })
+                .map(|(k, v)| (k.clone(), v.clone()))
+            {
+                if existing_entry.building {
                     return Ok(());
                 }
                 if let Some(win) = app.get_webview_window(&existing_lbl) {
@@ -1016,13 +1190,28 @@ pub(crate) fn spawn_standalone_remote_window(
                     let _ = win.set_focus();
                     return Ok(());
                 }
-                map.remove(&slot_key);
+                stale_to_close.push(existing_lbl.clone());
+                map.remove(&existing_lbl);
             }
             let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let next_label = format!("remote-standalone-{}-{}-{seq}", launch.target, clean_pkg);
-            map.insert(slot_key.clone(), (next_label.clone(), true));
+            let next_label =
+                format!("remote-standalone-{clean_host}-{clean_target}-{clean_pkg}-{seq}");
+            map.insert(
+                next_label.clone(),
+                StandaloneWindowBinding {
+                    slot_key,
+                    host_id: launch.host.clone(),
+                    target_id: launch.target.clone(),
+                    building: true,
+                },
+            );
             next_label
         };
+        for stale_lbl in stale_to_close {
+            if let Some(win) = app.get_webview_window(&stale_lbl) {
+                safely_close_webview_window(win);
+            }
+        }
 
         let ori = launch.orientation.as_deref().unwrap_or("portrait");
         let (w, h) = if ori == "landscape" {
@@ -1047,11 +1236,13 @@ pub(crate) fn spawn_standalone_remote_window(
             .build()
             .map(|_| ())
             .map_err(|e| e.to_string());
-        if let Ok(mut map) = STANDALONE_WIN_LABELS.lock() {
+        if let Ok(mut map) = st.standalone_windows.lock() {
             if res.is_ok() {
-                map.insert(slot_key, (label, false));
+                if let Some(entry) = map.get_mut(&label) {
+                    entry.building = false;
+                }
             } else {
-                map.remove(&slot_key);
+                map.remove(&label);
             }
         }
         res
@@ -1111,6 +1302,9 @@ pub(crate) fn spawn_settings_window(app: &AppHandle, title: &str) -> Result<(), 
     }
 }
 
+/// Spawns or focuses a standalone remote desktop/VM window (`remote-vm-*`).
+/// Returns `Ok(true)` if a brand-new window was spawned, or `Ok(false)` if an existing live
+/// window for `(host_id, target_id)` was focused in place.
 pub(crate) fn spawn_vm_remote_window(
     app: &AppHandle,
     host_id: &str,
@@ -1118,11 +1312,11 @@ pub(crate) fn spawn_vm_remote_window(
     title: &str,
     width: u32,
     height: u32,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     #[cfg(mobile)]
     {
         let _ = (app, host_id, target_id, title, width, height);
-        Ok(())
+        Ok(false)
     }
     #[cfg(not(mobile))]
     {
@@ -1134,19 +1328,27 @@ pub(crate) fn spawn_vm_remote_window(
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
-        let slot_key = format!("{host_id}::{target_id}");
+        let slot_key = format!("vm::{host_id}::{target_id}");
+        let st = app
+            .try_state::<RemoteAppState>()
+            .ok_or_else(|| "application state not initialized".to_owned())?;
+        let mut stale_to_close: Vec<String> = Vec::new();
         let label = {
-            let mut map = REMOTE_VM_WINDOWS
+            let mut map = st
+                .standalone_windows
                 .lock()
                 .map_err(|_| "remote window lock poisoned".to_owned())?;
             map.retain(|lbl, e| e.building || app.get_webview_window(lbl).is_some());
             if let Some((existing_lbl, existing_entry)) = map
                 .iter()
-                .find(|(_, e)| e.slot_key == slot_key)
+                .find(|(_, e)| {
+                    e.slot_key == slot_key
+                        || (e.host_id == host_id && e.target_id == target_id)
+                })
                 .map(|(k, v)| (k.clone(), v.clone()))
             {
                 if existing_entry.building {
-                    return Ok(());
+                    return Ok(false);
                 }
                 if let Some(win) = app.get_webview_window(&existing_lbl) {
                     drop(map);
@@ -1154,15 +1356,16 @@ pub(crate) fn spawn_vm_remote_window(
                     let _ = win.show();
                     let _ = win.unminimize();
                     let _ = win.set_focus();
-                    return Ok(());
+                    return Ok(false);
                 }
+                stale_to_close.push(existing_lbl.clone());
                 map.remove(&existing_lbl);
             }
             let seq = NEXT_DESKTOP_WIN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let next_lbl = format!("remote-vm-{clean_host}-{clean_target}-{seq}");
             map.insert(
                 next_lbl.clone(),
-                RemoteVmWindowEntry {
+                StandaloneWindowBinding {
                     slot_key,
                     host_id: host_id.to_owned(),
                     target_id: target_id.to_owned(),
@@ -1171,6 +1374,11 @@ pub(crate) fn spawn_vm_remote_window(
             );
             next_lbl
         };
+        for stale_lbl in stale_to_close {
+            if let Some(win) = app.get_webview_window(&stale_lbl) {
+                safely_close_webview_window(win);
+            }
+        }
 
         let is_landscape = width >= height;
         let (w, h) = if is_landscape {
@@ -1192,8 +1400,8 @@ pub(crate) fn spawn_vm_remote_window(
         let builder = builder
             .title_bar_style(tauri::TitleBarStyle::Overlay)
             .hidden_title(true);
-        let res = builder.build().map(|_| ()).map_err(|e| e.to_string());
-        if let Ok(mut map) = REMOTE_VM_WINDOWS.lock() {
+        let res = builder.build().map(|_| true).map_err(|e| e.to_string());
+        if let Ok(mut map) = st.standalone_windows.lock() {
             if res.is_ok() {
                 if let Some(entry) = map.get_mut(&label) {
                     entry.building = false;
@@ -1209,6 +1417,9 @@ pub(crate) fn spawn_vm_remote_window(
 static EXPLICIT_CRASH_DIALOG_FILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static CRASH_DIALOG_ONLY_MODE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+#[cfg(not(mobile))]
+static MAIN_WINDOW_BUILDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn explicit_crash_dialog_file() -> Option<PathBuf> {
     EXPLICIT_CRASH_DIALOG_FILE.get().cloned()
@@ -1216,6 +1427,182 @@ pub(crate) fn explicit_crash_dialog_file() -> Option<PathBuf> {
 
 pub(crate) fn is_crash_dialog_mode() -> bool {
     CRASH_DIALOG_ONLY_MODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Returns `true` when a Windows WebView2 creation failure is a known transient race
+/// (e.g. `0x80070490` `ERROR_NOT_FOUND` while a previous `msedgewebview2.exe` singleton on the
+/// same `UserDataFolder` is exiting after Core OTA, Edge Evergreen background version swap, or
+/// `Winlogon` -> `Default` desktop transition).
+#[cfg(any(not(mobile), test))]
+pub(crate) fn is_transient_webview2_init_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("0x80070490")
+        || lower.contains("找不到元素")
+        || lower.contains("element not found")
+        || lower.contains("0x800700aa")
+        || lower.contains("0x80070020")
+        || lower.contains("0x80080005")
+        || lower.contains("0x800705b4")
+        || lower.contains("0x80004004")
+        || lower.contains("0x8007139f")
+        || lower.contains("webview2 error")
+}
+
+/// Bounded backoff schedule `(delay_ms, optional_fallback_data_dir)` for recovering WebView2
+/// window creation without panicking the Tauri host process.
+///
+/// The first two retries preserve the primary `WEBVIEW2_USER_DATA_FOLDER` (`localStorage` & session
+/// cache) once an exiting `msedgewebview2.exe` releases its singleton pipe; the final two retries
+/// isolate into `fallback_folder` if the primary profile directory lock is wedged.
+#[cfg(any(not(mobile), test))]
+pub(crate) fn webview2_recovery_attempts(
+    base_data_dir: &Path,
+    fallback_folder: &str,
+) -> Vec<(u64, Option<PathBuf>)> {
+    let fallback = base_data_dir.join(fallback_folder);
+    vec![
+        (350, None),
+        (800, None),
+        (1500, Some(fallback.clone())),
+        (3000, Some(fallback)),
+    ]
+}
+
+#[cfg(not(mobile))]
+struct MainWindowBuildGuard;
+
+#[cfg(not(mobile))]
+impl Drop for MainWindowBuildGuard {
+    fn drop(&mut self) {
+        MAIN_WINDOW_BUILDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(not(mobile))]
+fn try_build_main_window_once<M: tauri::Manager<tauri::Wry>>(
+    manager: &M,
+    visible: bool,
+    custom_data_dir: Option<PathBuf>,
+) -> Result<tauri::WebviewWindow, String> {
+    if let Some(existing) = manager.get_webview_window("main") {
+        if visible {
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+        }
+        return Ok(existing);
+    }
+    if MAIN_WINDOW_BUILDING
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        )
+        .is_err()
+    {
+        return Err("main window build already in progress".to_owned());
+    }
+    let _guard = MainWindowBuildGuard;
+
+    if let Some(existing) = manager.get_webview_window("main") {
+        if visible {
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+        }
+        return Ok(existing);
+    }
+
+    let mut builder = if let Some(cfg) = manager
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == "main")
+    {
+        WebviewWindowBuilder::from_config(manager, cfg).map_err(|e| e.to_string())?
+    } else {
+        WebviewWindowBuilder::new(manager, "main", WebviewUrl::App("index.html".into()))
+            .title("KuKu Remote")
+            .inner_size(1240.0, 780.0)
+            .min_inner_size(380.0, 540.0)
+            .resizable(true)
+    };
+    builder = builder.visible(visible).focused(visible);
+    if let Some(dir) = custom_data_dir {
+        let _ = fs::create_dir_all(&dir);
+        builder = builder.data_directory(dir);
+    }
+    let win = builder.build().map_err(|e| e.to_string())?;
+    if visible {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    Ok(win)
+}
+
+#[cfg(not(mobile))]
+pub(crate) async fn ensure_main_window_async(
+    app: AppHandle,
+    show_and_focus: bool,
+    base_data_dir: PathBuf,
+    skip_immediate: bool,
+) {
+    if let Some(win) = app.get_webview_window("main") {
+        if show_and_focus {
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+        }
+        return;
+    }
+    if !skip_immediate && try_build_main_window_once(&app, show_and_focus, None).is_ok() {
+        return;
+    }
+    for (idx, (delay_ms, custom_dir)) in
+        webview2_recovery_attempts(&base_data_dir, "webview2-elevated-fallback")
+            .into_iter()
+            .enumerate()
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        if let Some(win) = app.get_webview_window("main") {
+            if show_and_focus {
+                let _ = win.show();
+                let _ = win.unminimize();
+                let _ = win.set_focus();
+            }
+            return;
+        }
+        let using_fallback = custom_dir.is_some();
+        match try_build_main_window_once(&app, show_and_focus, custom_dir) {
+            Ok(_) => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Info,
+                    "webview2.init",
+                    &format!(
+                        "main window recovered on retry #{} (fallback_profile={})",
+                        idx + 1,
+                        using_fallback
+                    ),
+                );
+                return;
+            }
+            Err(err) => {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "webview2.init",
+                    &format!(
+                        "main window retry #{} failed (transient={}, fallback_profile={}): {}",
+                        idx + 1,
+                        is_transient_webview2_init_error(&err),
+                        using_fallback,
+                        err
+                    ),
+                );
+            }
+        }
+    }
 }
 
 fn parse_startup_cli() -> (
@@ -1243,7 +1630,7 @@ fn parse_startup_cli() -> (
             autostart = true;
             loginwindow_agent = true;
             i += 1;
-        } else if a == "--relaunch-elevated" {
+        } else if a == "--relaunch-elevated" || a == "--ota-relaunch" {
             relaunch_elevated = true;
             i += 1;
         } else if a == "--crash-dialog" && i + 1 < args.len() {
@@ -1300,6 +1687,7 @@ pub fn run() {
             return;
         }
         if raw_args.iter().any(|a| a == "--uac-helper") {
+            desktop_host::init_process_dpi_awareness();
             win_service::run_windows_uac_helper();
             return;
         }
@@ -1342,6 +1730,7 @@ pub fn run() {
 
     #[cfg(target_os = "windows")]
     if cli_loginwindow_agent {
+        desktop_host::init_process_dpi_awareness();
         win_service::run_headless_loginwindow_agent();
         return;
     }
@@ -1492,7 +1881,17 @@ pub fn run() {
         .on_window_event(|window, event| {
             #[cfg(not(mobile))]
             match event {
+                tauri::WindowEvent::Focused(false) => {
+                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL
+                        && crate::pointer_lock::is_pointer_locked()
+                    {
+                        crate::pointer_lock::restore_pointer_lock_unconditional();
+                    }
+                }
                 tauri::WindowEvent::CloseRequested { api, .. } => {
+                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
+                        crate::pointer_lock::restore_pointer_lock_unconditional();
+                    }
                     if !desktop_tray::is_quitting() {
                         if window.label() == desktop_tray::HOST_GUARD_WINDOW_LABEL {
                             api.prevent_close();
@@ -1517,6 +1916,10 @@ pub fn run() {
                                 .unwrap_or(true);
                             if should_hide_to_tray {
                                 api.prevent_close();
+                                if let Some(st) = window.app_handle().try_state::<RemoteAppState>()
+                                {
+                                    st.clear_window_stream("main", None);
+                                }
                                 let _ = window.hide();
                             } else {
                                 desktop_tray::mark_quitting();
@@ -1528,27 +1931,34 @@ pub fn run() {
                             }
                             return;
                         }
-                        if window.label().starts_with("remote-vm-") {
+                        if is_standalone_remote_window_label(window.label()) {
                             #[cfg(target_os = "macos")]
                             if let Some(wv) = window.app_handle().get_webview_window(window.label())
                                 && wv.is_fullscreen().unwrap_or(false) {
                                     api.prevent_close();
-                                    on_remote_vm_window_user_closed(
+                                    on_standalone_remote_window_closed(
                                         window.app_handle(),
                                         window.label(),
                                     );
                                     safely_close_webview_window(wv);
                                     return;
                                 }
-                            on_remote_vm_window_user_closed(window.app_handle(), window.label());
+                            on_standalone_remote_window_closed(window.app_handle(), window.label());
                         }
                     }
                 }
                 tauri::WindowEvent::Destroyed => {
+                    if window.label() != desktop_tray::HOST_GUARD_WINDOW_LABEL {
+                        crate::pointer_lock::restore_pointer_lock_unconditional();
+                    }
                     if window.label() == "crash-dialog" {
                         window.app_handle().exit(0);
-                    } else if window.label().starts_with("remote-vm-") {
-                        on_remote_vm_window_user_closed(window.app_handle(), window.label());
+                    } else if is_standalone_remote_window_label(window.label()) {
+                        on_standalone_remote_window_closed(window.app_handle(), window.label());
+                    } else if window.label() == "main"
+                        && let Some(st) = window.app_handle().try_state::<RemoteAppState>()
+                    {
+                        st.clear_window_stream("main", None);
                     }
                 }
                 _ => {}
@@ -1606,7 +2016,7 @@ pub fn run() {
             let state = RemoteAppState::with_data_dir(data_dir);
             if is_crash_dialog {
                 #[cfg(not(mobile))]
-                let (win_title, crash_url) = {
+                let (win_title, crash_url, crash_base_dir) = {
                     let ui_prefs = load_ui_preferences(&state.data_dir);
                     let fallback_locale = kuku_proto::load_pending_crash_report(
                         explicit_crash_dialog_file().as_deref(),
@@ -1623,14 +2033,14 @@ pub fn run() {
                         .and_then(|s| sanitize_pref_token(&s))
                         .unwrap_or_else(|| "light".to_owned());
                     let title = if resolved_lang.to_ascii_lowercase().starts_with("zh") {
-                        "KuKu 远程 · 崩溃诊断与匿名上报"
+                        "KuKu 远程 · 崩溃诊断与匿名上报".to_owned()
                     } else {
-                        "KuKu Remote · Crash Guard & Anonymous Report"
+                        "KuKu Remote · Crash Guard & Anonymous Report".to_owned()
                     };
                     let url = format!(
                         "index.html?view=crash&lang={resolved_lang}&theme={resolved_theme}"
                     );
-                    (title, url)
+                    (title, url, state.data_dir.clone())
                 };
                 app.manage(state);
                 #[cfg(not(mobile))]
@@ -1638,18 +2048,52 @@ pub fn run() {
                     if let Some(main_win) = app.get_webview_window("main") {
                         let _ = main_win.hide();
                     }
-                    let _ = WebviewWindowBuilder::new(
+                    let first_try = WebviewWindowBuilder::new(
                         app,
                         "crash-dialog",
-                        WebviewUrl::App(crash_url.into()),
+                        WebviewUrl::App(crash_url.clone().into()),
                     )
-                    .title(win_title)
+                    .title(&win_title)
                     .inner_size(560.0, 620.0)
                     .min_inner_size(480.0, 520.0)
                     .center()
                     .always_on_top(true)
                     .focused(true)
                     .build();
+                    if first_try.is_err() {
+                        let retry_app = app.handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            for (delay_ms, custom_dir) in webview2_recovery_attempts(
+                                &crash_base_dir,
+                                "webview2-crash-dialog-fallback",
+                            ) {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                    .await;
+                                if retry_app.get_webview_window("crash-dialog").is_some() {
+                                    return;
+                                }
+                                let mut b = WebviewWindowBuilder::new(
+                                    &retry_app,
+                                    "crash-dialog",
+                                    WebviewUrl::App(crash_url.clone().into()),
+                                )
+                                .title(&win_title)
+                                .inner_size(560.0, 620.0)
+                                .min_inner_size(480.0, 520.0)
+                                .center()
+                                .always_on_top(true)
+                                .focused(true);
+                                if let Some(dir) = custom_dir {
+                                    let _ = fs::create_dir_all(&dir);
+                                    b = b.data_directory(dir);
+                                }
+                                if b.build().is_ok() {
+                                    return;
+                                }
+                            }
+                            retry_app.exit(0);
+                        });
+                    }
                 }
                 return Ok(());
             }
@@ -1681,6 +2125,10 @@ pub fn run() {
             state
                 .frame_ws_port
                 .store(ws_port, std::sync::atomic::Ordering::SeqCst);
+            let auth_pending_app = app.handle().clone();
+            kuku_remote::set_auth_pending_notifier(Arc::new(move |notice| {
+                let _ = auth_pending_app.emit("remote-auth-pending", &notice);
+            }));
             #[cfg(feature = "role-agent")]
             state.agent_backend.attach_app_handle(app.handle().clone());
 
@@ -1688,11 +2136,18 @@ pub fn run() {
                 && let Ok(mut q) = state.pending_packages.lock() {
                     q.extend(cli_pkgs);
                 }
+            #[cfg(not(mobile))]
+            let mut hide_main_on_boot = false;
+            #[cfg(not(mobile))]
+            let fallback_main_data_dir = state.data_dir.clone();
             if let Some(req) = cli_launch {
                 if req.standalone {
                     #[cfg(not(mobile))]
-                    if let Some(main_win) = app.get_webview_window("main") {
-                        let _ = main_win.hide();
+                    {
+                        hide_main_on_boot = true;
+                        if let Some(main_win) = app.get_webview_window("main") {
+                            let _ = main_win.hide();
+                        }
                     }
                     let h = app.handle().clone();
                     tauri::async_runtime::spawn(async move {
@@ -1709,10 +2164,12 @@ pub fn run() {
                         cli_loginwindow_agent || state.agent_backend.silent_autostart();
                     #[cfg(not(feature = "role-agent"))]
                     let hide_on_boot = true;
-                    if hide_on_boot
-                        && let Some(main_win) = app.get_webview_window("main") {
+                    if hide_on_boot {
+                        hide_main_on_boot = true;
+                        if let Some(main_win) = app.get_webview_window("main") {
                             let _ = main_win.hide();
                         }
+                    }
                 }
                 #[cfg(mobile)]
                 let _ = (cli_autostart, cli_loginwindow_agent);
@@ -1743,6 +2200,28 @@ pub fn run() {
             if !cli_loginwindow_agent {
                 desktop_tray::setup_desktop_tray(app.handle());
                 desktop_tray::refresh_desktop_tray_and_guard(app.handle());
+            }
+            #[cfg(not(mobile))]
+            if !cli_loginwindow_agent && app.get_webview_window("main").is_none() {
+                let show_main = !hide_main_on_boot;
+                if let Err(err) = try_build_main_window_once(app, show_main, None) {
+                    kuku_proto::record_diag(
+                        kuku_proto::DiagLevel::Warn,
+                        "webview2.init",
+                        &format!(
+                            "initial main window creation deferred (transient={}, show={}): {}",
+                            is_transient_webview2_init_error(&err),
+                            show_main,
+                            err
+                        ),
+                    );
+                    tauri::async_runtime::spawn(ensure_main_window_async(
+                        app.handle().clone(),
+                        show_main,
+                        fallback_main_data_dir,
+                        true,
+                    ));
+                }
             }
             let watcher_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -1827,6 +2306,10 @@ pub fn run() {
             commands::set_local_device_name,
             commands::get_account_session,
             commands::sign_in_pioneer_account,
+            commands::list_control_oauth_providers,
+            commands::start_control_app_sso_login,
+            commands::poll_control_app_sso_login,
+            commands::cancel_control_app_sso_login,
             commands::start_desktop_qr_login,
             commands::poll_desktop_qr_login,
             commands::scan_qr_login_uri,
@@ -1920,6 +2403,11 @@ pub fn run() {
             commands::create_remote_virtual_display,
             commands::remove_remote_virtual_display,
             commands::send_remote_key_combo,
+            commands::submit_pending_connect_auth,
+            commands::cancel_pending_connect_auth,
+            commands::set_native_pointer_lock,
+            commands::set_remote_cursor_capture,
+            commands::release_remote_modifiers,
             commands::set_remote_auto_clipboard,
             commands::poll_remote_live_meta,
             commands::send_remote_domain_event,
@@ -2035,7 +2523,16 @@ pub fn run() {
             }
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = &event
+            && code.is_none()
+            && !desktop_tray::is_quitting()
+            && !is_crash_dialog_mode()
+        {
+            api.prevent_exit();
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let tauri::RunEvent::Exit = &event {
+            crate::pointer_lock::restore_pointer_lock_unconditional();
             if let Some(st) = app_handle.try_state::<RemoteAppState>() {
                 kuku_proto::mark_clean_process_exit(&st.data_dir);
             }
@@ -2067,5 +2564,29 @@ mod tests {
         let presets = commands::list_builtin_keymap_presets();
         assert_eq!(presets.len(), 5);
         assert!(presets.iter().all(|p| p.binding_count > 0));
+    }
+
+    #[test]
+    fn webview2_transient_error_classifier_and_recovery_schedule_cover_0x80070490() {
+        let reported_panic = "Failed to setup app: runtime error: failed to create webview: WebView2 error: WindowsError(Error { code: HRESULT(0x80070490), message: \"找不到元素。\" })";
+        assert!(is_transient_webview2_init_error(reported_panic));
+        assert!(is_transient_webview2_init_error(
+            "HRESULT(0x800700AA): The requested resource is in use."
+        ));
+        assert!(!is_transient_webview2_init_error("invalid URL syntax"));
+
+        let base = std::env::temp_dir().join("kuku-wv2-test");
+        let plan = webview2_recovery_attempts(&base, "webview2-elevated-fallback");
+        assert_eq!(plan.len(), 4);
+        assert!(plan[0].1.is_none(), "first retry keeps primary profile");
+        assert!(plan[1].1.is_none(), "second retry keeps primary profile");
+        assert_eq!(
+            plan[2].1.as_deref(),
+            Some(base.join("webview2-elevated-fallback").as_path())
+        );
+        assert_eq!(
+            plan[3].1.as_deref(),
+            Some(base.join("webview2-elevated-fallback").as_path())
+        );
     }
 }

@@ -41,6 +41,7 @@ const WINDOWS_ADMIN_MANIFEST: &str = r#"<assembly xmlns="urn:schemas-microsoft-c
 
 fn main() {
     emit_native_build_version();
+    emit_community_build_flag();
     match env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => compile_macos_capture(),
         Ok("ios") => compile_ios_bridge(),
@@ -50,6 +51,34 @@ fn main() {
         tauri_build::WindowsAttributes::new().app_manifest(WINDOWS_ADMIN_MANIFEST),
     );
     tauri_build::try_build(attrs).expect("tauri_build failed");
+}
+
+fn emit_community_build_flag() {
+    println!("cargo:rerun-if-env-changed=KUKU_COMMUNITY_BUILD");
+    println!("cargo:rerun-if-env-changed=KUKU_OFFICIAL_RELEASE");
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
+    let in_private_monorepo = manifest_dir.join("../oss-overlay").is_dir();
+    let explicit_community = env::var("CARGO_FEATURE_COMMUNITY_BUILD").is_ok()
+        || matches!(
+            env::var("KUKU_COMMUNITY_BUILD").as_deref(),
+            Ok("1" | "true" | "TRUE" | "yes" | "YES")
+        );
+    let explicit_official = matches!(
+        env::var("KUKU_OFFICIAL_RELEASE").as_deref(),
+        Ok("1" | "true" | "TRUE" | "yes" | "YES")
+    );
+    let is_community = if explicit_community {
+        true
+    } else if explicit_official {
+        false
+    } else {
+        !in_private_monorepo
+    };
+    println!(
+        "cargo:rustc-env=KUKU_IS_COMMUNITY_BUILD={}",
+        if is_community { "1" } else { "0" }
+    );
 }
 
 fn emit_native_build_version() {

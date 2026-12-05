@@ -159,5 +159,9 @@ pub fn build_phone_shadow_vm_config(vm_id: VmId, name: &str, resolution: (u32, u
         image: kuku_core::ImageSelection::PureAosp { android_api: 35 },
         graphics: kuku_core::GraphicsMode::KosmicKrisp,
         root_enabled: false,
+        stable_serial: None,
+        window_mode: kuku_core::WindowMode::Auto,
+        push_dex_readonly: true,
+        root_mode: kuku_core::RootMode::SuOnly,
     }
 }

@@ -696,53 +696,76 @@ pub async fn confirm_qr_login_from_mobile(
                     targets: Vec::new(),
                 };
                 let _ = cli.register_mesh_device_http(&tok, &reg).await;
-                let (minted_lease, fresh_name, fresh_avatar, fresh_policy) = match cli
-                    .refresh_policy(&tok, &info.desktop_device_id)
-                    .await
-                {
-                    Ok(r) => (
-                        r.lease,
-                        if r.display_name.trim().is_empty() {
+                match cli.refresh_policy(&tok, &info.desktop_device_id).await {
+                    Ok(r) => {
+                        let fresh_name = if r.display_name.trim().is_empty() {
                             acc.display_name
                                 .clone()
                                 .unwrap_or(phone_lease.display_name.clone())
                         } else {
                             r.display_name
-                        },
-                        r.avatar,
-                        r.policy,
-                    ),
-                    Err(_) => (
-                        DeviceMeshLease {
+                        };
+                        Some((
+                            CloudLoginResponse {
+                                user_id: phone_lease.user_id,
+                                email: acc.email.clone().unwrap_or(phone_lease.email),
+                                display_name: fresh_name,
+                                avatar: r.avatar,
+                                access_token: tok,
+                                refresh_token: String::new(),
+                                policy: r.policy,
+                                lease: r.lease,
+                            },
+                            Some(c_url),
+                        ))
+                    }
+                    Err(_) if cloud_confirmed => {
+                        // Cloud `/v1/auth/qr/confirm` already succeeded and minted a genuine
+                        // Ed25519-signed lease for `desktop_device_id`. Never push a mutated
+                        // `phone_lease` over LAN, which would break signature verification and
+                        // preempt `poll_desktop_qr_challenge` from consuming `/v1/auth/qr/status`.
+                        None
+                    }
+                    Err(_) => {
+                        let now = now_epoch_ms();
+                        let email_val = acc.email.clone().unwrap_or(phone_lease.email);
+                        let disp_val = acc
+                            .display_name
+                            .clone()
+                            .unwrap_or(phone_lease.display_name);
+                        let lease = DeviceMeshLease {
+                            lease_id: format!("lan-qr-{}", uuid::Uuid::new_v4().simple()),
+                            user_id: phone_lease.user_id.clone(),
+                            email: email_val.clone(),
                             device_id: info.desktop_device_id.clone(),
                             node_kind: node_kind_from_os(&info.os_platform),
                             apk_flavor: None,
                             display_name: info.desktop_name.clone(),
                             os_platform: info.os_platform.clone(),
                             public_key_hex: desktop_pk,
-                            ..phone_lease.clone()
-                        },
-                        acc.display_name
-                            .clone()
-                            .unwrap_or(phone_lease.display_name.clone()),
-                        acc.avatar.clone().unwrap_or_default(),
-                        acc.policy.clone(),
-                    ),
-                };
-                Some((
-                    CloudLoginResponse {
-                        user_id: phone_lease.user_id,
-                        email: acc.email.clone().unwrap_or(phone_lease.email),
-                        display_name: fresh_name,
-                        avatar: fresh_avatar,
-                        access_token: tok,
-                        refresh_token: String::new(),
-                        policy: fresh_policy,
-                        lease: minted_lease,
-                    },
-                    Some(c_url),
-                ))
-            } else if let Some(email) = acc.email.clone() {
+                            policy: acc.policy.clone(),
+                            issued_at_ms: now,
+                            expires_at_ms: now + 7 * 86_400_000,
+                            signature_hex: "lan-local".into(),
+                        };
+                        Some((
+                            CloudLoginResponse {
+                                user_id: phone_lease.user_id,
+                                email: email_val,
+                                display_name: disp_val,
+                                avatar: acc.avatar.clone().unwrap_or_default(),
+                                access_token: String::new(),
+                                refresh_token: String::new(),
+                                policy: acc.policy,
+                                lease,
+                            },
+                            None,
+                        ))
+                    }
+                }
+            } else if !cloud_confirmed
+                && let Some(email) = acc.email.clone()
+            {
                 let now = now_epoch_ms();
                 let lease = DeviceMeshLease {
                     lease_id: format!("lan-qr-{}", uuid::Uuid::new_v4().simple()),
