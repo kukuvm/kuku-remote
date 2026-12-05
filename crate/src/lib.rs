@@ -25,8 +25,10 @@ pub mod ws;
 
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};
 pub use client::{
-    ClientPipelineTelemetry, DecodedRemoteFrame, EncodedH264Frame, KrpRemoteClient,
-    LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore, RemoteCapturedSnapshot,
+    AuthPendingNotice, ClientPipelineTelemetry, DecodedRemoteFrame, EncodedH264Frame,
+    KrpRemoteClient, LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore, RemoteCapturedSnapshot,
+    cancel_pending_auth, current_connect_attempt_id, set_auth_pending_notifier,
+    submit_pending_auth, with_connect_attempt_id,
 };
 pub use cloud::{
     AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
@@ -35,7 +37,8 @@ pub use cloud::{
     connect_self_hosted_room, http_base_to_ws_signal, init_cloud_authority_cache_dir,
     list_private_node_peers, load_cloud_session,
     load_self_hosted_relays, load_standby_self_hosted, measure_relay_rtt_ms, now_epoch_ms,
-    probe_direct_p2p_only, probe_private_node_connection, register_trusted_self_hosted_ws_urls,
+    open_https_url_in_browser, probe_direct_p2p_only, probe_private_node_connection,
+    register_trusted_self_hosted_ws_urls,
     reset_network_transports, save_cloud_session, save_self_hosted_relays,
     save_standby_self_hosted, select_nearest_official_relay_node, set_active_cloud_lease,
     set_trusted_cloud_authority_pubkey, smart_connect_mesh_node, spawn_cloud_mesh_agent,

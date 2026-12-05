@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { RefObject } from "react";
+import type { DragEvent as ReactDragEvent, RefObject } from "react";
 import { remoteApi } from "../api/remote";
+import { isPermissionDeniedError, localizeRemoteError } from "../utils/errorLocalizer";
 import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
@@ -53,10 +54,73 @@ interface TransferToolsViewProps {
 }
 
 function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatSpeed(bps?: number): string | null {
+  if (!bps || !Number.isFinite(bps) || bps <= 0) return null;
+  return `${formatBytes(bps)}/s`;
+}
+
+interface PathBreadcrumbItem {
+  label: string;
+  targetPath: string;
+}
+
+function isVirtualDrivesRoot(path: string | undefined | null): boolean {
+  return path === "@drives" || path === "/@drives";
+}
+
+function buildPathBreadcrumbs(currentPath: string, drivesLabel: string): PathBreadcrumbItem[] {
+  const raw = currentPath.trim();
+  if (!raw) return [{ label: "/", targetPath: "/" }];
+
+  // Remote Windows virtual drive root (`/@drives` -> `/C:` -> `/C:/Users`)
+  if (raw === "/@drives" || /^\/[A-Za-z]:(?:\/|$)/.test(raw)) {
+    const items: PathBreadcrumbItem[] = [{ label: drivesLabel, targetPath: "/@drives" }];
+    if (raw !== "/@drives") {
+      const parts = raw.slice(1).split("/").filter(Boolean);
+      for (let i = 0; i < parts.length; i++) {
+        items.push({
+          label: parts[i],
+          targetPath: `/${parts.slice(0, i + 1).join("/")}`,
+        });
+      }
+    }
+    return items;
+  }
+
+  // Local Windows drive root (`@drives` -> `C:\` -> `C:\Users`)
+  if (raw === "@drives" || /^[A-Za-z]:(?:[\\/]|$)/.test(raw)) {
+    const items: PathBreadcrumbItem[] = [{ label: drivesLabel, targetPath: "@drives" }];
+    if (raw !== "@drives") {
+      const drive = raw.slice(0, 2);
+      items.push({ label: drive, targetPath: `${drive}\\` });
+      const rest = raw.slice(2).split(/[\\/]+/).filter(Boolean);
+      for (let i = 0; i < rest.length; i++) {
+        items.push({
+          label: rest[i],
+          targetPath: `${drive}\\${rest.slice(0, i + 1).join("\\")}`,
+        });
+      }
+    }
+    return items;
+  }
+
+  // POSIX path (`/` -> `/sdcard` -> `/sdcard/Download`)
+  const items: PathBreadcrumbItem[] = [{ label: "/", targetPath: "/" }];
+  const segs = raw.split("/").filter(Boolean);
+  for (let i = 0; i < segs.length; i++) {
+    items.push({
+      label: segs[i],
+      targetPath: `/${segs.slice(0, i + 1).join("/")}`,
+    });
+  }
+  return items;
 }
 
 function formatModifiedTime(ms: number): string {
@@ -81,6 +145,7 @@ interface FileBrowserPaneProps {
   listing: RemoteFilesListing | null;
   loading: boolean;
   error: string | null;
+  errorPermissionDenied?: boolean;
   disabled?: boolean;
   disabledHint?: string;
   canBack: boolean;
@@ -88,6 +153,7 @@ interface FileBrowserPaneProps {
   transferDisabled: boolean;
   transferLabel: string;
   quickLabel: string;
+  dropDestFallback?: string;
   onBack: () => void;
   onUp: () => void;
   onHome: () => void;
@@ -99,9 +165,10 @@ interface FileBrowserPaneProps {
   onDeleteSelected: () => Promise<void>;
   onTransferSelected: () => void;
   onQuickUploadClick?: () => void;
+  onDropUploadFiles?: (files: File[]) => void;
 }
 
-/** Reusable dual-pane file browser matching RustDesk's local/remote symmetric layout. */
+/** Dual-pane symmetric local/remote file browser with breadcrumbs and drag-drop upload. */
 function FileBrowserPane(props: FileBrowserPaneProps) {
   const {
     t,
@@ -111,6 +178,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
     listing,
     loading,
     error,
+    errorPermissionDenied = false,
     disabled,
     disabledHint,
     canBack,
@@ -118,6 +186,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
     transferDisabled,
     transferLabel,
     quickLabel,
+    dropDestFallback,
     onBack,
     onUp,
     onHome,
@@ -129,19 +198,30 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
     onDeleteSelected,
     onTransferSelected,
     onQuickUploadClick,
+    onDropUploadFiles,
   } = props;
 
   const [pathDraft, setPathDraft] = useState("");
+  const [editingPath, setEditingPath] = useState(false);
   const [filterText, setFilterText] = useState("");
   const [creatingFolder, setCreatingFolder] = useState(false);
   const [newFolderName, setNewFolderName] = useState("");
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
 
   useEffect(() => {
     setPathDraft(listing?.current_path ?? "");
+    setEditingPath(false);
     setCreatingFolder(false);
     setConfirmingDelete(false);
   }, [listing?.current_path]);
+
+  const atDrivesRoot = isVirtualDrivesRoot(listing?.current_path);
+  const breadcrumbs = useMemo(
+    () => buildPathBreadcrumbs(listing?.current_path ?? "", t("drawer.fmDrivesRoot")),
+    [listing?.current_path, t]
+  );
 
   const filteredEntries = useMemo(() => {
     const all = listing?.entries ?? [];
@@ -151,9 +231,98 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
   }, [listing?.entries, filterText]);
 
   const selectedCount = selectedPaths.size;
+  const canAcceptDrop = Boolean(onDropUploadFiles && !disabled && !atDrivesRoot);
+
+  const hasDraggedFiles = (e: ReactDragEvent<HTMLElement>): boolean =>
+    Array.from(e.dataTransfer?.types ?? []).includes("Files");
+
+  const handleDragEnter = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!canAcceptDrop || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+
+  const handleDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!canAcceptDrop || !hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+    if (!dragOver) setDragOver(true);
+  };
+
+  const handleDragLeave = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!canAcceptDrop) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!canAcceptDrop || !onDropUploadFiles) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    const files = Array.from(e.dataTransfer?.files ?? []);
+    if (files.length > 0) {
+      onDropUploadFiles(files);
+    }
+  };
 
   return (
-    <div className="kr-fm-pane">
+    <div
+      className="kr-fm-pane"
+      style={{ position: "relative" }}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+    >
+      {dragOver && canAcceptDrop && (
+        <div
+          style={{
+            position: "absolute",
+            inset: 6,
+            zIndex: 25,
+            borderRadius: 10,
+            border: "2px dashed var(--accent)",
+            background: "rgba(15, 23, 42, 0.84)",
+            backdropFilter: "blur(6px)",
+            WebkitBackdropFilter: "blur(6px)",
+            color: "#f8fafc",
+            display: "flex",
+            flexDirection: "column",
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 6,
+            padding: 16,
+            textAlign: "center",
+            pointerEvents: "none",
+          }}
+        >
+          <div style={{ fontSize: 22 }}>📥</div>
+          <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t("drawer.fmDropOverlayTitle")}</div>
+          <div
+            style={{
+              fontSize: 11.5,
+              color: "rgba(226, 232, 240, 0.85)",
+              maxWidth: "90%",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+            }}
+          >
+            {t("drawer.fmDropOverlaySub", {
+              dir: listing?.current_path || dropDestFallback || "/",
+            })}
+          </div>
+        </div>
+      )}
       <div className="kr-fm-pane-head">
         {/* Title & Primary Transfer Action */}
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
@@ -230,21 +399,121 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
           >
             ↑
           </button>
-          <form
-            style={{ flex: 1, minWidth: 110, display: "flex" }}
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!disabled && pathDraft.trim()) onNavigate(pathDraft.trim());
-            }}
-          >
-            <input
-              className="kr-input"
-              style={{ height: 28, fontSize: 12, padding: "0 8px", borderRadius: 7 }}
-              value={pathDraft}
-              disabled={disabled}
-              onChange={(e) => setPathDraft(e.target.value)}
-            />
-          </form>
+          {editingPath ? (
+            <form
+              style={{ flex: 1, minWidth: 110, display: "flex", gap: 4 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                setEditingPath(false);
+                if (!disabled && pathDraft.trim()) onNavigate(pathDraft.trim());
+              }}
+            >
+              <input
+                className="kr-input"
+                style={{ height: 28, fontSize: 12, padding: "0 8px", borderRadius: 7, flex: 1 }}
+                value={pathDraft}
+                disabled={disabled}
+                autoFocus
+                onChange={(e) => setPathDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    setPathDraft(listing?.current_path ?? "");
+                    setEditingPath(false);
+                  }
+                }}
+                onBlur={() => setEditingPath(false)}
+              />
+            </form>
+          ) : (
+            <div
+              style={{
+                flex: 1,
+                minWidth: 110,
+                height: 28,
+                padding: "0 6px",
+                borderRadius: 7,
+                border: "1px solid var(--border-subtle)",
+                background: "var(--bg-subbox)",
+                display: "flex",
+                alignItems: "center",
+                gap: 2,
+                overflowX: "auto",
+                scrollbarWidth: "none",
+              }}
+              onDoubleClick={() => {
+                if (!disabled) setEditingPath(true);
+              }}
+            >
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 2,
+                  flex: 1,
+                  minWidth: 0,
+                  overflowX: "auto",
+                  scrollbarWidth: "none",
+                }}
+              >
+                {breadcrumbs.map((crumb, idx) => {
+                  const isLast = idx === breadcrumbs.length - 1;
+                  return (
+                    <span
+                      key={`${crumb.targetPath}-${idx}`}
+                      style={{ display: "inline-flex", alignItems: "center", gap: 2, flexShrink: 0 }}
+                    >
+                      {idx > 0 && (
+                        <span style={{ fontSize: 10.5, color: "var(--text-muted)", opacity: 0.65 }}>
+                          /
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        disabled={disabled}
+                        onClick={() => onNavigate(crumb.targetPath)}
+                        style={{
+                          border: "none",
+                          background: isLast ? "var(--accent-soft)" : "transparent",
+                          color: isLast ? "var(--accent-text)" : "var(--text-secondary)",
+                          fontWeight: isLast ? 600 : 500,
+                          fontSize: 11.5,
+                          padding: "2px 5px",
+                          borderRadius: 5,
+                          cursor: disabled ? "default" : "pointer",
+                          maxWidth: 140,
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                        title={crumb.targetPath}
+                      >
+                        {crumb.label}
+                      </button>
+                    </span>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                disabled={disabled}
+                title={t("drawer.fmEditPathTitle")}
+                aria-label={t("drawer.fmEditPathTitle")}
+                onClick={() => setEditingPath(true)}
+                style={{
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--text-muted)",
+                  fontSize: 11,
+                  padding: "2px 4px",
+                  borderRadius: 4,
+                  cursor: disabled ? "default" : "pointer",
+                  flexShrink: 0,
+                }}
+              >
+                ✎
+              </button>
+            </div>
+          )}
           <button
             type="button"
             className="kr-fm-icon-btn"
@@ -265,7 +534,7 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
           <button
             type="button"
             className="kr-fm-icon-btn"
-            disabled={disabled}
+            disabled={disabled || atDrivesRoot}
             onClick={() => {
               setConfirmingDelete(false);
               setCreatingFolder((v) => !v);
@@ -422,19 +691,72 @@ function FileBrowserPane(props: FileBrowserPaneProps) {
               gap: 10,
             }}
           >
+            {errorPermissionDenied && (
+              <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                🔒 {t("drawer.fmPermDeniedTitle")}
+              </div>
+            )}
             <span>{error}</span>
-            <button
-              type="button"
-              className="kr-btn kr-btn-primary"
-              style={{ height: 28, fontSize: 12, padding: "0 12px" }}
-              onClick={onRefresh}
-            >
-              {t("stage.reconnectBtn")}
-            </button>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              {(listing?.parent_path || canBack) && (
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ height: 28, fontSize: 12, padding: "0 12px" }}
+                  onClick={() => {
+                    if (listing?.parent_path) {
+                      onUp();
+                    } else {
+                      onBack();
+                    }
+                  }}
+                >
+                  ↑ {t("drawer.fmUpBtn")}
+                </button>
+              )}
+              <button
+                type="button"
+                className="kr-btn primary"
+                style={{ height: 28, fontSize: 12, padding: "0 12px" }}
+                onClick={onRefresh}
+              >
+                ↻ {t("drawer.fmRetryBtn")}
+              </button>
+            </div>
           </div>
         ) : filteredEntries.length === 0 ? (
-          <div style={{ padding: 24, textAlign: "center", fontSize: 12.5, color: "var(--text-muted)" }}>
-            {t("drawer.fmEmptyDir")}
+          <div
+            style={{
+              padding: 24,
+              textAlign: "center",
+              fontSize: 12.5,
+              color: "var(--text-muted)",
+              display: "flex",
+              flexDirection: "column",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            {filterText.trim() && (listing?.entries.length ?? 0) > 0 ? (
+              <>
+                <span>{t("drawer.fmFilterEmpty", { query: filterText.trim() })}</span>
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ height: 26, fontSize: 11.5, padding: "0 10px" }}
+                  onClick={() => setFilterText("")}
+                >
+                  {t("drawer.fmClearFilterBtn")}
+                </button>
+              </>
+            ) : (
+              <>
+                <span>📂 {t("drawer.fmEmptyDir")}</span>
+                {canAcceptDrop && (
+                  <span style={{ fontSize: 11.5, opacity: 0.8 }}>{t("drawer.fmDropHintEmpty")}</span>
+                )}
+              </>
+            )}
           </div>
         ) : (
           filteredEntries.map((entry) => {
@@ -523,6 +845,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
   const [localListing, setLocalListing] = useState<RemoteFilesListing | null>(null);
   const [localLoading, setLocalLoading] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [localPermDenied, setLocalPermDenied] = useState(false);
   const [localHistory, setLocalHistory] = useState<string[]>([]);
   const [localSelected, setLocalSelected] = useState<Set<string>>(new Set());
 
@@ -530,8 +853,10 @@ export function TransferToolsView(props: TransferToolsViewProps) {
   const [remoteListing, setRemoteListing] = useState<RemoteFilesListing | null>(null);
   const [remoteLoading, setRemoteLoading] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [remotePermDenied, setRemotePermDenied] = useState(false);
   const [remoteHistory, setRemoteHistory] = useState<string[]>([]);
   const [remoteSelected, setRemoteSelected] = useState<Set<string>>(new Set());
+  const [apkDragOver, setApkDragOver] = useState(false);
 
   // Transfer queue
   const [jobs, setJobs] = useState<FileTransferJob[]>([]);
@@ -556,6 +881,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     async (path?: string | null, pushHistory = true) => {
       setLocalLoading(true);
       setLocalError(null);
+      setLocalPermDenied(false);
       try {
         const res = await remoteApi.listLocalFiles(path ?? null);
         if (pushHistory && localListing?.current_path && localListing.current_path !== res.current_path) {
@@ -564,12 +890,13 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         setLocalListing(res);
         setLocalSelected(new Set());
       } catch (err) {
-        setLocalError(String(err));
+        setLocalPermDenied(isPermissionDeniedError(err));
+        setLocalError(localizeRemoteError(err, t));
       } finally {
         setLocalLoading(false);
       }
     },
-    [localListing?.current_path]
+    [localListing?.current_path, t]
   );
 
   const loadRemoteDir = useCallback(
@@ -577,6 +904,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       if (!activeHost || !activeTarget) return;
       setRemoteLoading(true);
       setRemoteError(null);
+      setRemotePermDenied(false);
       try {
         if (!activeHost.connected && onReconnectHost) {
           await onReconnectHost(activeHost.host_id);
@@ -604,12 +932,13 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         setRemoteListing(res);
         setRemoteSelected(new Set());
       } catch (err) {
-        setRemoteError(String(err));
+        setRemotePermDenied(isPermissionDeniedError(err));
+        setRemoteError(localizeRemoteError(err, t));
       } finally {
         setRemoteLoading(false);
       }
     },
-    [activeHost, activeTarget, onReconnectHost, remoteListing?.current_path]
+    [activeHost, activeTarget, onReconnectHost, remoteListing?.current_path, t]
   );
 
   useEffect(() => {
@@ -667,6 +996,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
 
     for (const f of files) {
       const jobId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const startedAt = performance.now();
       setJobs((prev) => [
         {
           id: jobId,
@@ -686,16 +1016,28 @@ export function TransferToolsView(props: TransferToolsViewProps) {
           f.path,
           remoteListing.current_path
         );
+        const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
+        const speedBps =
+          !out.instant_dedup_hit && f.size_bytes > 0
+            ? Math.round((f.size_bytes * 1000) / elapsedMs)
+            : undefined;
         setJobs((prev) =>
           prev.map((j) =>
             j.id === jobId
-              ? { ...j, status: "done", detail: out.detail, dedupHit: out.instant_dedup_hit }
+              ? {
+                  ...j,
+                  status: "done",
+                  detail: out.detail,
+                  dedupHit: out.instant_dedup_hit,
+                  elapsedMs,
+                  speedBps,
+                }
               : j
           )
         );
         onShowToast(t("drawer.fileSentToast", { detail: out.detail }));
       } catch (err) {
-        const msg = String(err);
+        const msg = localizeRemoteError(err, t);
         setJobs((prev) =>
           prev.map((j) => (j.id === jobId ? { ...j, status: "error", detail: msg } : j))
         );
@@ -712,6 +1054,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
 
     for (const f of files) {
       const jobId = `dl-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      const startedAt = performance.now();
       setJobs((prev) => [
         {
           id: jobId,
@@ -731,12 +1074,21 @@ export function TransferToolsView(props: TransferToolsViewProps) {
           f.path,
           localListing.current_path
         );
+        const elapsedMs = Math.max(1, Math.round(performance.now() - startedAt));
+        const speedBps =
+          !out.instant_dedup_hit && f.size_bytes > 0
+            ? Math.round((f.size_bytes * 1000) / elapsedMs)
+            : undefined;
         setJobs((prev) =>
-          prev.map((j) => (j.id === jobId ? { ...j, status: "done", detail: out.detail } : j))
+          prev.map((j) =>
+            j.id === jobId
+              ? { ...j, status: "done", detail: out.detail, elapsedMs, speedBps }
+              : j
+          )
         );
         onShowToast(t("drawer.filePulledToast", { detail: out.detail }));
       } catch (err) {
-        const msg = String(err);
+        const msg = localizeRemoteError(err, t);
         setJobs((prev) =>
           prev.map((j) => (j.id === jobId ? { ...j, status: "error", detail: msg } : j))
         );
@@ -746,10 +1098,12 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     void loadLocalDir(localListing.current_path, false);
   };
 
-  const handleQuickUploadFile = async (file: File) => {
+  const handleQuickUploadFile = async (file: File, refreshAfter = true) => {
     if (!activeHost || !activeTarget) return;
-    const destDir = remoteListing?.current_path ?? null;
+    const rawDest = remoteListing?.current_path ?? null;
+    const destDir = rawDest && !isVirtualDrivesRoot(rawDest) ? rawDest : null;
     const jobId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const startedAt = performance.now();
     setJobs((prev) => [
       {
         id: jobId,
@@ -764,27 +1118,48 @@ export function TransferToolsView(props: TransferToolsViewProps) {
     ]);
     try {
       const staged = await remoteApi.stageLocalPackageFile(file);
+      const pushStartedAt = performance.now();
       const out = await remoteApi.pushLocalFileToRemote(
         activeHost.host_id,
         activeTarget.id,
         staged,
         destDir
       );
+      const elapsedMs = Math.max(1, Math.round(performance.now() - Math.min(startedAt, pushStartedAt)));
+      const netElapsedMs = Math.max(1, Math.round(performance.now() - pushStartedAt));
+      const speedBps =
+        !out.instant_dedup_hit && file.size > 0
+          ? Math.round((file.size * 1000) / netElapsedMs)
+          : undefined;
       setJobs((prev) =>
         prev.map((j) =>
           j.id === jobId
-            ? { ...j, status: "done", detail: out.detail, dedupHit: out.instant_dedup_hit }
+            ? {
+                ...j,
+                status: "done",
+                detail: out.detail,
+                dedupHit: out.instant_dedup_hit,
+                elapsedMs,
+                speedBps,
+              }
             : j
         )
       );
       onShowToast(t("drawer.fileSentToast", { detail: out.detail }));
-      if (destDir) void loadRemoteDir(destDir, false);
+      if (refreshAfter && destDir) void loadRemoteDir(destDir, false);
     } catch (err) {
-      const msg = String(err);
+      const msg = localizeRemoteError(err, t);
       setJobs((prev) =>
         prev.map((j) => (j.id === jobId ? { ...j, status: "error", detail: msg } : j))
       );
       onShowToast(msg);
+    }
+  };
+
+  const handleDropUploadBatch = async (files: File[]) => {
+    if (!activeHost || !activeTarget || files.length === 0) return;
+    for (let i = 0; i < files.length; i++) {
+      await handleQuickUploadFile(files[i], i === files.length - 1);
     }
   };
 
@@ -930,7 +1305,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
         )}
       </div>
 
-      {/* RustDesk-Style Dual-Pane Bidirectional File Browser + Queue */}
+      {/* Dual-Pane Bidirectional File Browser + Queue */}
       {effectiveSubTab === "files" && (
         <div className="kr-fm-shell">
           <FileBrowserPane
@@ -941,9 +1316,15 @@ export function TransferToolsView(props: TransferToolsViewProps) {
             listing={localListing}
             loading={localLoading}
             error={localError}
+            errorPermissionDenied={localPermDenied}
             canBack={localHistory.length > 0}
             selectedPaths={localSelected}
-            transferDisabled={!isTargetLive || !remoteListing || selectedLocalFileCount === 0}
+            transferDisabled={
+              !isTargetLive ||
+              !remoteListing ||
+              isVirtualDrivesRoot(remoteListing.current_path) ||
+              selectedLocalFileCount === 0
+            }
             transferLabel={t("drawer.fmSendToRemoteBtn")}
             quickLabel={t("drawer.fmDownloadsBtn")}
             onBack={() => {
@@ -966,7 +1347,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                 await remoteApi.createLocalDir(joinChildPath(localListing.current_path, name));
                 await loadLocalDir(localListing.current_path, false);
               } catch (err) {
-                onShowToast(String(err));
+                onShowToast(localizeRemoteError(err, t));
               }
             }}
             onDeleteSelected={async () => {
@@ -975,7 +1356,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                 try {
                   await remoteApi.deleteLocalFile(p);
                 } catch (err) {
-                  onShowToast(String(err));
+                  onShowToast(localizeRemoteError(err, t));
                 }
               }
               await loadLocalDir(localListing.current_path, false);
@@ -998,13 +1379,20 @@ export function TransferToolsView(props: TransferToolsViewProps) {
             listing={remoteListing}
             loading={remoteLoading}
             error={remoteError}
+            errorPermissionDenied={remotePermDenied}
             disabled={!isTargetLive}
             disabledHint={t("drawer.fmSelectTargetHint")}
             canBack={remoteHistory.length > 0}
             selectedPaths={remoteSelected}
-            transferDisabled={!isTargetLive || !localListing || selectedRemoteFileCount === 0}
+            transferDisabled={
+              !isTargetLive ||
+              !localListing ||
+              isVirtualDrivesRoot(localListing.current_path) ||
+              selectedRemoteFileCount === 0
+            }
             transferLabel={t("drawer.fmReceiveFromRemoteBtn")}
             quickLabel={t("drawer.fmShareDirBtn")}
+            dropDestFallback={remoteQuickPath}
             onBack={() => {
               const prev = remoteHistory[remoteHistory.length - 1];
               if (!prev) return;
@@ -1029,7 +1417,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                 );
                 await loadRemoteDir(remoteListing.current_path, false);
               } catch (err) {
-                onShowToast(String(err));
+                onShowToast(localizeRemoteError(err, t));
               }
             }}
             onDeleteSelected={async () => {
@@ -1038,12 +1426,15 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                 try {
                   await remoteApi.deleteRemoteFile(activeHost.host_id, activeTarget.id, p);
                 } catch (err) {
-                  onShowToast(String(err));
+                  onShowToast(localizeRemoteError(err, t));
                 }
               }
               await loadRemoteDir(remoteListing.current_path, false);
             }}
             onTransferSelected={() => void handleReceiveSelectedFromRemote()}
+            onDropUploadFiles={
+              isTargetLive ? (files) => void handleDropUploadBatch(files) : undefined
+            }
           />
 
           {/* Right Transfer Queue Column */}
@@ -1107,8 +1498,20 @@ export function TransferToolsView(props: TransferToolsViewProps) {
                           : t("drawer.fmStatusRunning")}
                       </span>
                     </div>
-                    <div style={{ fontSize: 11, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {formatBytes(job.sizeBytes)} · {job.detail ?? job.toPath}
+                    <div
+                      style={{
+                        fontSize: 11,
+                        color: "var(--text-muted)",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontVariantNumeric: "tabular-nums",
+                      }}
+                      title={job.detail ?? job.toPath}
+                    >
+                      {formatBytes(job.sizeBytes)}
+                      {formatSpeed(job.speedBps) ? ` · ${formatSpeed(job.speedBps)}` : ""} ·{" "}
+                      {job.detail ?? job.toPath}
                     </div>
                   </div>
                 ))
@@ -1190,10 +1593,34 @@ export function TransferToolsView(props: TransferToolsViewProps) {
           </div>
 
           {/* APK / APKS Installer */}
-          <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div
+            className="kr-card"
+            style={{
+              display: "flex",
+              flexDirection: "column",
+              gap: 10,
+              border: apkDragOver ? "1.5px dashed var(--accent)" : undefined,
+              background: apkDragOver ? "var(--accent-soft)" : undefined,
+              transition: "border-color 0.14s ease, background 0.14s ease",
+            }}
+            onDragOver={(e) => {
+              if (Array.from(e.dataTransfer?.types ?? []).includes("Files")) {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = "copy";
+                if (!apkDragOver) setApkDragOver(true);
+              }
+            }}
+            onDragLeave={() => setApkDragOver(false)}
+            onDrop={(e) => {
+              e.preventDefault();
+              setApkDragOver(false);
+              const f = e.dataTransfer?.files?.[0];
+              if (f) onPickApkFile(f);
+            }}
+          >
             <div style={{ fontSize: 14, fontWeight: 700 }}>{t("drawer.tabApk")}</div>
-            <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
-              {t("drawer.dropHint")}
+            <div style={{ fontSize: 12, color: apkDragOver ? "var(--accent-text)" : "var(--text-secondary)", lineHeight: 1.5 }}>
+              {apkDragOver ? t("drawer.apkDropActiveHint") : t("drawer.dropHint")}
             </div>
             <input
               ref={apkFileInputRef}

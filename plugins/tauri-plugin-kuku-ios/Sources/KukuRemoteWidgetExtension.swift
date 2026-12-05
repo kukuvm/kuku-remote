@@ -8,7 +8,7 @@ import WidgetKit
 // MARK: - AppGroup Data Shared with KukuIosPlugin (`group.com.kukuvm.remote`)
 
 public struct WidgetPinnedRemoteApp: Codable, Identifiable {
-    public let id: String
+    public var id: String { packageName }
     public let appName: String
     public let packageName: String
     public let hostLabel: String
@@ -16,7 +16,6 @@ public struct WidgetPinnedRemoteApp: Codable, Identifiable {
     public let iconBase64: String?
 
     enum CodingKeys: String, CodingKey {
-        case id = "package_name"
         case appName = "app_name"
         case packageName = "package_name"
         case hostLabel = "host_label"
@@ -43,7 +42,7 @@ public enum KukuWidgetStore {
 
 // MARK: - AppIntents (Shortcuts & Spotlight Integration, Track B `docs/08` §2.3.2)
 
-@available(iOS 17.0, *)
+@available(iOS 18.0, *)
 public struct LaunchRemoteAndroidAppIntent: AppIntent {
     public static var title: LocalizedStringResource = "Launch Remote Android App"
     public static var description = IntentDescription(

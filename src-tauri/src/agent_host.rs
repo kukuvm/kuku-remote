@@ -20,14 +20,6 @@ use crate::desktop_host::{self, DesktopInputState, DesktopMonitorInfo};
 
 const DYNAMIC_TOKEN_TTL_MS: u64 = 5 * 60 * 1000;
 
-#[cfg(target_os = "windows")]
-fn win_capture_monotonic_us() -> u64 {
-    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let base = EPOCH.get_or_init(std::time::Instant::now);
-    // Offset by +1_000_000 µs (1s) so `0` remains an unambiguous wake-reset sentinel.
-    (base.elapsed().as_micros() as u64).saturating_add(1_000_000)
-}
-
 fn default_true() -> bool {
     true
 }
@@ -38,9 +30,9 @@ pub struct PersistedHostSecuritySettings {
     pub custom_device_name: Option<String>,
     #[serde(default)]
     pub security_pin: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub dynamic_token_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub manual_approval_enabled: bool,
     #[serde(default)]
     pub require_verify_for_same_account: bool,
@@ -73,8 +65,8 @@ impl Default for PersistedHostSecuritySettings {
         Self {
             custom_device_name: None,
             security_pin: None,
-            dynamic_token_enabled: false,
-            manual_approval_enabled: false,
+            dynamic_token_enabled: true,
+            manual_approval_enabled: true,
             require_verify_for_same_account: false,
             hosting_remembered: false,
             remember_hosting_state: true,
@@ -221,7 +213,7 @@ pub struct LocalAgentHostBackend {
     require_verify_for_same_account: AtomicBool,
     self_hosted_enforced: AtomicBool,
     trusted_controllers: kuku_remote::TrustedControllerVault,
-    pending_approval: Mutex<Option<PendingApprovalSlot>>,
+    pending_approvals: Mutex<Vec<PendingApprovalSlot>>,
     hosting_remembered: AtomicBool,
     remember_hosting_state: AtomicBool,
     close_to_tray: AtomicBool,
@@ -252,20 +244,23 @@ pub struct LocalAgentHostBackend {
     android_a11y_granted: AtomicBool,
     android_screen_off: AtomicBool,
     android_charging: AtomicBool,
+    android_max_refresh_hz: AtomicU16,
     krp_port: AtomicU16,
     emergency_revoked_count: AtomicU64,
     input_events_received: AtomicU64,
     h264_keyframe_requests: AtomicU64,
+    last_auto_idr_req_ms: AtomicU64,
     last_disconnect_reason: RwLock<Option<String>>,
     last_frame_seq: AtomicU32,
     video_dimensions: RwLock<(u32, u32)>,
     #[allow(clippy::type_complexity)]
     latest_frame: RwLock<(u32, u32, u32, u16, Arc<Vec<u8>>)>,
     h264_queue: Mutex<VecDeque<QueuedH264Unit>>,
-    frame_notify: tokio::sync::Notify,
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    latest_idr_unit: Mutex<Option<QueuedH264Unit>>,
+    frame_notify: Arc<tokio::sync::Notify>,
     audio_encoder: Mutex<kuku_proto::ImaAdpcmStereoEncoder>,
     audio_ring: Mutex<VecDeque<(u32, Arc<Vec<u8>>)>>,
+    last_audio_push_ms: AtomicU64,
     apps_catalog: RwLock<Vec<RemoteAppEntry>>,
     clipboard: RwLock<String>,
     launched_packages: Mutex<Vec<String>>,
@@ -273,15 +268,13 @@ pub struct LocalAgentHostBackend {
     krp_shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
     desktop_input_state: Mutex<DesktopInputState>,
     desktop_last_poll_ms: AtomicU64,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    desktop_last_capture_ms: AtomicU64,
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    desktop_capture_gate: Mutex<()>,
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     desktop_active_display: RwLock<Option<String>>,
     app_handle: RwLock<Option<tauri::AppHandle>>,
     #[cfg(target_os = "android")]
     active_touch_slots: Mutex<std::collections::HashMap<u32, i32>>,
+    #[cfg(target_os = "android")]
+    last_pointer_norm: Mutex<(f32, f32)>,
 }
 
 impl LocalAgentHostBackend {
@@ -377,11 +370,7 @@ impl LocalAgentHostBackend {
             .ok();
         let trusted_controllers = kuku_remote::TrustedControllerVault::load_or_create(&host_data_dir)
             .unwrap_or_else(|_| kuku_remote::TrustedControllerVault::in_memory());
-        let initial_dynamic_enabled = if decrypted_pin.is_some() {
-            saved_sec.dynamic_token_enabled
-        } else {
-            true
-        };
+        let initial_dynamic_enabled = saved_sec.dynamic_token_enabled;
         let initial_host_name = saved_sec
             .custom_device_name
             .as_deref()
@@ -404,7 +393,7 @@ impl LocalAgentHostBackend {
             require_verify_for_same_account: AtomicBool::new(saved_sec.require_verify_for_same_account),
             self_hosted_enforced: AtomicBool::new(false),
             trusted_controllers,
-            pending_approval: Mutex::new(None),
+            pending_approvals: Mutex::new(Vec::new()),
             hosting_remembered: AtomicBool::new(saved_sec.hosting_remembered),
             remember_hosting_state: AtomicBool::new(saved_sec.remember_hosting_state),
             close_to_tray: AtomicBool::new(saved_sec.close_to_tray),
@@ -437,18 +426,22 @@ impl LocalAgentHostBackend {
             android_a11y_granted: AtomicBool::new(false),
             android_screen_off: AtomicBool::new(false),
             android_charging: AtomicBool::new(false),
+            android_max_refresh_hz: AtomicU16::new(120),
             krp_port: AtomicU16::new(0),
             emergency_revoked_count: AtomicU64::new(0),
             input_events_received: AtomicU64::new(0),
             h264_keyframe_requests: AtomicU64::new(0),
+            last_auto_idr_req_ms: AtomicU64::new(0),
             last_disconnect_reason: RwLock::new(None),
             last_frame_seq: AtomicU32::new(if is_desktop { 0 } else { 1 }),
             video_dimensions: RwLock::new((0, 0)),
             latest_frame: RwLock::new((width, height, if is_desktop { 0 } else { 1 }, 0, Arc::new(standby))),
-            h264_queue: Mutex::new(VecDeque::with_capacity(32)),
-            frame_notify: tokio::sync::Notify::new(),
+            h264_queue: Mutex::new(VecDeque::with_capacity(64)),
+            latest_idr_unit: Mutex::new(None),
+            frame_notify: Arc::new(tokio::sync::Notify::new()),
             audio_encoder: Mutex::new(kuku_proto::ImaAdpcmStereoEncoder::new(24_000)),
             audio_ring: Mutex::new(VecDeque::with_capacity(32)),
+            last_audio_push_ms: AtomicU64::new(0),
             apps_catalog: RwLock::new(default_apps),
             clipboard: RwLock::new(String::new()),
             launched_packages: Mutex::new(Vec::new()),
@@ -456,12 +449,12 @@ impl LocalAgentHostBackend {
             krp_shutdown_tx: Mutex::new(None),
             desktop_input_state: Mutex::new(DesktopInputState::default()),
             desktop_last_poll_ms: AtomicU64::new(0),
-            desktop_last_capture_ms: AtomicU64::new(0),
-            desktop_capture_gate: Mutex::new(()),
             desktop_active_display: RwLock::new(None),
             app_handle: RwLock::new(None),
             #[cfg(target_os = "android")]
             active_touch_slots: Mutex::new(std::collections::HashMap::new()),
+            #[cfg(target_os = "android")]
+            last_pointer_norm: Mutex::new((0.5, 0.5)),
         }
     }
 
@@ -483,9 +476,21 @@ impl LocalAgentHostBackend {
             "macos" if !screen_ok || !input_ok => Some(
                 "macOS System Settings -> Privacy & Security: grant Screen Recording and Accessibility for GUI screen/input control (Remote Terminal & File Transfer remain available)".into(),
             ),
-            "linux" if !screen_ok => Some(
-                "Linux desktop currently exposes Remote Terminal & File Transfer (PipeWire screen capture inactive)".into(),
-            ),
+            "linux" if !screen_ok || !input_ok => {
+                let mut missing = Vec::new();
+                if !screen_ok {
+                    missing.push("screen capture inactive (install libX11 or grim)");
+                }
+                if !input_ok {
+                    missing.push(
+                        "GUI input unavailable (grant /dev/uinput via `sudo usermod -aG input $USER` and re-login, or install libxtst6 / ydotool)",
+                    );
+                }
+                Some(format!(
+                    "Linux desktop: {} (Remote Terminal & File Transfer remain available)",
+                    missing.join("; ")
+                ))
+            }
             _ if !screen_ok || !input_ok => {
                 Some("OS screen capture or input permission not granted".into())
             }
@@ -510,8 +515,13 @@ impl LocalAgentHostBackend {
     }
 
     /// 15-second held-input watchdog & disconnect cleanup (`docs/11` §8.4): releases any held
-    /// HID keys or mouse buttons so a stalled client or human takeover never leaves Shift/Ctrl stuck.
+    /// HID keys or mouse buttons so a stalled client or human takeover never leaves Shift/Ctrl stuck,
+    /// without firing stray synthetic keyboard events when nothing is held.
     pub fn release_all_held_desktop_inputs(&self) {
+        self.release_all_held_desktop_inputs_with_force(false);
+    }
+
+    fn release_all_held_desktop_inputs_with_force(&self, force_modifiers: bool) {
         if !self.is_desktop_host() {
             return;
         }
@@ -524,8 +534,12 @@ impl LocalAgentHostBackend {
                 v
             })
             .unwrap_or_default();
-        if let Some(mon) = self.resolve_desktop_monitor("display-0")
-            && let Ok(mut st) = self.desktop_input_state.lock() {
+        let mut had_any_held = !keys_to_release.is_empty();
+        if let Ok(mut st) = self.desktop_input_state.lock() {
+            if st.last_buttons != 0 || st.held_modifier_mask != 0 {
+                had_any_held = true;
+            }
+            if let Some(mon) = self.resolve_desktop_monitor("display-0") {
                 for usb_hid_usage in keys_to_release {
                     let _ = desktop_host::dispatch_input(
                         &mon,
@@ -534,6 +548,7 @@ impl LocalAgentHostBackend {
                             usb_hid_usage,
                             pressed: false,
                             modifiers: 0,
+                            lock_flags: 0,
                         },
                     );
                 }
@@ -549,7 +564,14 @@ impl LocalAgentHostBackend {
                         },
                     );
                 }
+            } else {
+                st.last_buttons = 0;
             }
+            st.held_modifier_mask = 0;
+        }
+        if had_any_held || force_modifiers {
+            desktop_host::release_all_modifiers();
+        }
         self.last_desktop_input_ms.store(0, Ordering::Relaxed);
     }
 
@@ -578,8 +600,11 @@ impl LocalAgentHostBackend {
                 loop {
                     let jni_direct = android_jni_bridge::is_jni_video_active();
                     let want_h264 = backend.prefer_h264.load(Ordering::Relaxed);
+                    let has_pending_apr = backend.has_pending_approval();
                     let sleep_ms = if backend.is_shield_paused() {
                         250
+                    } else if has_pending_apr {
+                        80
                     } else if jni_direct && want_h264 {
                         // Direct JNI (`KukuNativeBridge`) pushes encoded frames & audio in real time
                         // with <50µs `frame_notify` wakeup; only wake once per second for status/kill-switch!
@@ -598,7 +623,7 @@ impl LocalAgentHostBackend {
                     };
 
                     status_tick = status_tick.wrapping_add(1);
-                    if ((jni_direct && want_h264) || status_tick % 32 == 1)
+                    if (has_pending_apr || (jni_direct && want_h264) || status_tick % 32 == 1)
                         && let Ok(st) = handle
                             .0
                             .run_mobile_plugin::<serde_json::Value>("getAgentStatus", serde_json::json!({}))
@@ -614,6 +639,22 @@ impl LocalAgentHostBackend {
                             if let Some(a11y) = st.get("accessibilityEnabled").and_then(|v| v.as_bool()) {
                                 backend.android_a11y_granted.store(a11y, Ordering::Relaxed);
                                 backend.android_status_synced.store(true, Ordering::Relaxed);
+                            }
+                            if let Some(hz) = st.get("maxRefreshHz").and_then(|v| v.as_u64()) {
+                                backend
+                                    .android_max_refresh_hz
+                                    .store((hz as u16).clamp(30, 120), Ordering::Relaxed);
+                            }
+                            if let Some(apr_id) = st
+                                .get("pendingApprovalRequestId")
+                                .and_then(|v| v.as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                && let Some(apr_ok) = st
+                                    .get("pendingApprovalAccepted")
+                                    .and_then(|v| v.as_bool())
+                            {
+                                let _ = backend.resolve_manual_approval(apr_id, apr_ok);
                             }
                             if let Some(reason) = st
                                 .get("pendingDisconnectReason")
@@ -735,7 +776,7 @@ impl LocalAgentHostBackend {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                     let now = now_epoch_ms();
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "linux"))]
                     {
                         let last = watchdog_backend.desktop_last_poll_ms.load(Ordering::Relaxed);
                         if last > 0 && now.saturating_sub(last) > 6_000 {
@@ -1004,32 +1045,39 @@ impl LocalAgentHostBackend {
             })
             .unwrap_or((0, String::new(), String::new()));
 
-        let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+        let pending = self.current_pending_approval_view();
+        if let Ok(resp) = handle.0.run_mobile_plugin::<serde_json::Value>(
             "syncRemoteGuardState",
             serde_json::json!({
                 "activeCount": count,
                 "controllerName": peer_name,
                 "activityLabel": activity_text,
+                "pendingRequestId": pending.as_ref().map(|p| p.request_id.as_str()).unwrap_or(""),
+                "pendingClientName": pending.as_ref().map(|p| p.client_name.as_str()).unwrap_or(""),
+                "pendingClientPlatform": pending.as_ref().map(|p| p.client_platform.as_str()).unwrap_or(""),
+                "pendingPeerAddr": pending.as_ref().map(|p| p.peer_addr.as_str()).unwrap_or(""),
+                "pendingExpiresAtMs": pending.as_ref().map(|p| p.expires_at_ms).unwrap_or(0),
             }),
-        );
+        ) && let Some(apr_id) = resp
+            .get("pendingApprovalRequestId")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(apr_ok) = resp
+                .get("pendingApprovalAccepted")
+                .and_then(|v| v.as_bool())
+        {
+            let _ = self.resolve_manual_approval(apr_id, apr_ok);
+        }
     }
 
     pub fn set_security_pin(&self, pin: Option<String>) {
         let cleaned = pin.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-        let has_custom_pwd = cleaned.is_some();
         if let Ok(mut g) = self.security_pin.write() {
             *g = cleaned;
         }
-        // Exclusive 2-way credential mode ("二选一"):
-        // - Saving a custom password activates Custom Password mode (`dynamic_token_enabled = false`).
-        // - Clearing the custom password switches back to 5-minute Dynamic Security Code mode (`true`).
-        self.dynamic_token_enabled
-            .store(!has_custom_pwd, Ordering::SeqCst);
-        if !has_custom_pwd
-            && let Ok(mut st) = self.dynamic_token_state.lock()
-        {
-            st.ensure_current(now_epoch_ms());
-        }
+        // Dynamic Security Code and Custom Password coexist independently:
+        // setting or clearing `security_pin` NEVER alters `self.dynamic_token_enabled`.
         kuku_remote::clear_host_auth_brute_force_lockout(&self.host_id);
         kuku_remote::rotate_host_reconnect_secret_epoch();
         self.persist_security_settings();
@@ -1046,19 +1094,16 @@ impl LocalAgentHostBackend {
         if let Some(v) = dynamic_token_enabled {
             self.dynamic_token_enabled.store(v, Ordering::SeqCst);
             if v
-                && let Ok(mut st) = self.dynamic_token_state.lock() {
-                    st.ensure_current(now_epoch_ms());
-                }
+                && let Ok(mut st) = self.dynamic_token_state.lock()
+            {
+                st.ensure_current(now_epoch_ms());
+            }
         }
         if let Some(v) = manual_approval_enabled {
             self.manual_approval_enabled.store(v, Ordering::SeqCst);
         }
         if let Some(v) = require_verify_for_same_account {
             self.require_verify_for_same_account.store(v, Ordering::SeqCst);
-        }
-        // Zero Server-Trust: if no custom password is set, keep 5-minute Dynamic Security Code active
-        if !self.has_static_pin() {
-            self.dynamic_token_enabled.store(true, Ordering::SeqCst);
         }
         kuku_remote::clear_host_auth_brute_force_lockout(&self.host_id);
         self.persist_security_settings();
@@ -1078,10 +1123,6 @@ impl LocalAgentHostBackend {
 
     pub fn set_self_hosted_enforced(&self, enforced: bool) {
         self.self_hosted_enforced.store(enforced, Ordering::SeqCst);
-        if enforced && !self.has_static_pin() && !self.manual_approval_enabled.load(Ordering::SeqCst) {
-            self.dynamic_token_enabled.store(true, Ordering::SeqCst);
-            self.persist_security_settings();
-        }
     }
 
     pub fn has_static_pin(&self) -> bool {
@@ -1092,19 +1133,28 @@ impl LocalAgentHostBackend {
             .unwrap_or(false)
     }
 
-    /// Exclusive 2-way credential mode ("二选一"):
-    /// - Returns `true` when 5-minute Dynamic Security Code mode is active (default, or whenever no
-    ///   custom password has been configured).
-    /// - Returns `false` when Custom Static Password mode is active (`has_static_pin() == true` and
-    ///   `dynamic_token_enabled == false`).
+    /// Independent Dynamic Security Code state: coexists freely alongside Custom Password (`security_pin`).
     pub fn effective_dynamic_token_enabled(&self) -> bool {
-        self.dynamic_token_enabled.load(Ordering::SeqCst) || !self.has_static_pin()
+        self.dynamic_token_enabled.load(Ordering::SeqCst)
     }
 
     pub fn has_any_active_verification(&self) -> bool {
         self.has_static_pin()
             || self.effective_dynamic_token_enabled()
-            || self.manual_approval_enabled.load(Ordering::SeqCst)
+            || !self.is_shield_paused()
+    }
+
+    pub fn has_pending_approval(&self) -> bool {
+        self.current_pending_approval_view().is_some()
+    }
+
+    pub fn current_pending_approval_view(&self) -> Option<PendingControlApprovalView> {
+        let now_ms = now_epoch_ms();
+        let Ok(mut list) = self.pending_approvals.lock() else {
+            return None;
+        };
+        list.retain(|s| s.view.expires_at_ms > now_ms && !s.tx.is_closed());
+        list.first().map(|s| s.view.clone())
     }
 
     pub fn list_trusted_controllers(&self) -> Vec<kuku_proto::TrustedControllerEntry> {
@@ -1148,13 +1198,37 @@ impl LocalAgentHostBackend {
     }
 
     pub fn resolve_manual_approval(&self, request_id: &str, approved: bool) -> bool {
-        if let Ok(mut slot) = self.pending_approval.lock()
-            && slot.as_ref().is_some_and(|s| s.view.request_id == request_id)
-                && let Some(taken) = slot.take() {
-                    let _ = taken.tx.send(approved);
-                    return true;
-                }
+        let mut taken: Option<PendingApprovalSlot> = None;
+        if let Ok(mut list) = self.pending_approvals.lock() {
+            let now_ms = now_epoch_ms();
+            list.retain(|s| s.view.expires_at_ms > now_ms && !s.tx.is_closed());
+            if let Some(pos) = list.iter().position(|s| s.view.request_id == request_id) {
+                taken = Some(list.remove(pos));
+            }
+        }
+        if let Some(slot) = taken {
+            let _ = slot.tx.send(approved);
+            self.notify_guard_ui_changed();
+            return true;
+        }
         false
+    }
+
+    pub fn expire_manual_approval(&self, request_id: &str) {
+        let mut removed = false;
+        if let Ok(mut list) = self.pending_approvals.lock() {
+            let before = list.len();
+            let now_ms = now_epoch_ms();
+            list.retain(|s| {
+                s.view.request_id != request_id
+                    && s.view.expires_at_ms > now_ms
+                    && !s.tx.is_closed()
+            });
+            removed = list.len() != before;
+        }
+        if removed {
+            self.notify_guard_ui_changed();
+        }
     }
 
     pub fn krp_port(&self) -> u16 {
@@ -1187,20 +1261,20 @@ impl LocalAgentHostBackend {
         self.push_frame_video(width, height, rotation_deg, keyframe, false, annex_b);
     }
 
-    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub fn push_audio_pcm24k_le(&self, raw_pcm_bytes: &[u8]) {
-        if raw_pcm_bytes.len() < 4 || !raw_pcm_bytes.len().is_multiple_of(4) {
+    pub fn push_audio_pcm16_interleaved(&self, samples: &[i16]) {
+        if samples.len() < 2 || !samples.len().is_multiple_of(2) {
             return;
         }
-        let mut samples = Vec::with_capacity(raw_pcm_bytes.len() / 2);
-        for pair in raw_pcm_bytes.chunks_exact(2) {
-            samples.push(i16::from_le_bytes([pair[0], pair[1]]));
-        }
-        let Ok(mut enc) = self.audio_encoder.lock() else {
-            return;
+        let encoded_pkt = {
+            let Ok(mut enc) = self.audio_encoder.lock() else {
+                return;
+            };
+            enc.encode_frame(samples)
         };
-        if let Some(pkt) = enc.encode_frame(&samples) {
+        if let Some(pkt) = encoded_pkt {
             let seq = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+            self.last_audio_push_ms
+                .store(now_epoch_ms(), Ordering::Relaxed);
             if let Ok(mut q) = self.audio_ring.lock() {
                 while q.len() >= 28 {
                     q.pop_front();
@@ -1208,6 +1282,89 @@ impl LocalAgentHostBackend {
                 q.push_back((seq, Arc::new(pkt)));
             }
             self.frame_notify.notify_waiters();
+        }
+    }
+
+    pub fn push_audio_pcm24k_le(&self, raw_pcm_bytes: &[u8]) {
+        if raw_pcm_bytes.len() < 4 || !raw_pcm_bytes.len().is_multiple_of(4) {
+            return;
+        }
+        let sample_len = raw_pcm_bytes.len() / 2;
+        if sample_len <= 960 {
+            let mut stack_samples = [0i16; 960];
+            for (dst, pair) in stack_samples[..sample_len]
+                .iter_mut()
+                .zip(raw_pcm_bytes.chunks_exact(2))
+            {
+                *dst = i16::from_le_bytes([pair[0], pair[1]]);
+            }
+            self.push_audio_pcm16_interleaved(&stack_samples[..sample_len]);
+        } else {
+            let mut samples = Vec::with_capacity(sample_len);
+            for pair in raw_pcm_bytes.chunks_exact(2) {
+                samples.push(i16::from_le_bytes([pair[0], pair[1]]));
+            }
+            self.push_audio_pcm16_interleaved(&samples);
+        }
+    }
+
+    fn clear_queued_audio(&self) {
+        self.last_audio_push_ms.store(0, Ordering::Relaxed);
+        if let Ok(mut q) = self.audio_ring.lock() {
+            q.clear();
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn release_all_held_android_inputs(&self) {
+        let slots: Vec<u32> = self
+            .active_touch_slots
+            .lock()
+            .ok()
+            .map(|mut m| {
+                let keys: Vec<u32> = m.keys().copied().collect();
+                m.clear();
+                keys
+            })
+            .unwrap_or_default();
+        if slots.is_empty() {
+            return;
+        }
+        use tauri::Manager;
+        let app_opt = self.app_handle.read().ok().and_then(|g| g.clone());
+        for slot in slots {
+            if matches!(
+                android_jni_bridge::try_dispatch_touch_jni(slot as i32, 3, 0.5, 0.5),
+                Some(true)
+            ) {
+                continue;
+            }
+            if let Some(ref app) = app_opt
+                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+            {
+                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+                    "dispatchTouch",
+                    serde_json::json!({
+                        "pointerId": slot as i32,
+                        "phase": "cancel",
+                        "normX": 0.5,
+                        "normY": 0.5,
+                    }),
+                );
+            }
+        }
+    }
+
+    fn request_proactive_h264_keyframe_throttled(&self, min_interval_ms: u64) {
+        let now = now_epoch_ms();
+        let prev = self.last_auto_idr_req_ms.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) >= min_interval_ms
+            && self
+                .last_auto_idr_req_ms
+                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.request_h264_keyframe("");
         }
     }
 
@@ -1226,23 +1383,62 @@ impl LocalAgentHostBackend {
         if let Ok(mut vd) = self.video_dimensions.write() {
             *vd = (width, height);
         }
+        let unit = QueuedH264Unit {
+            width,
+            height,
+            seq: next_seq,
+            rotation_deg,
+            keyframe,
+            is_hevc,
+            annex_b,
+        };
+        if keyframe {
+            self.last_auto_idr_req_ms.store(0, Ordering::Relaxed);
+            if let Ok(mut idr_slot) = self.latest_idr_unit.lock() {
+                *idr_slot = Some(unit.clone());
+            }
+        }
+        let mut need_proactive_idr = false;
+        let mut clear_mismatched_idr = false;
         if let Ok(mut hq) = self.h264_queue.lock() {
             if keyframe {
                 hq.clear();
-            } else if hq.len() >= 96 {
-                hq.clear();
-                self.request_h264_keyframe("");
-                return;
+                hq.push_back(unit);
+            } else {
+                let format_mismatch = hq.front().is_some_and(|first| {
+                    first.width != width || first.height != height || first.is_hevc != is_hevc
+                });
+                if format_mismatch {
+                    hq.clear();
+                    clear_mismatched_idr = true;
+                    need_proactive_idr = true;
+                } else if hq.is_empty() {
+                    // Never enqueue orphan P-frames without an anchor IDR; request a sync frame instead.
+                    need_proactive_idr = true;
+                } else {
+                    // Proactively request a fresh IDR at 88 frames BEFORE hitting queue capacity,
+                    // while keeping `hq[0]` (the anchor IDR) intact up to 128 frames so active
+                    // controllers suffer zero P-frame drops and newly connecting controllers
+                    // (`after_seq == 0`) NEVER lose their valid IDR anchor on a static screen!
+                    if hq.len() == 88 || hq.len() >= 96 {
+                        need_proactive_idr = true;
+                    }
+                    if hq.len() < 128 {
+                        hq.push_back(unit);
+                    }
+                }
             }
-            hq.push_back(QueuedH264Unit {
-                width,
-                height,
-                seq: next_seq,
-                rotation_deg,
-                keyframe,
-                is_hevc,
-                annex_b,
-            });
+        }
+        if clear_mismatched_idr
+            && let Ok(mut idr_slot) = self.latest_idr_unit.lock()
+            && idr_slot.as_ref().is_some_and(|u| {
+                u.width != width || u.height != height || u.is_hevc != is_hevc
+            })
+        {
+            *idr_slot = None;
+        }
+        if need_proactive_idr {
+            self.request_proactive_h264_keyframe_throttled(80);
         }
         self.frame_notify.notify_waiters();
     }
@@ -1338,6 +1534,7 @@ impl LocalAgentHostBackend {
             }
         self.krp_port.store(0, Ordering::SeqCst);
         if self.is_desktop_host() {
+            desktop_host::set_cursor_capture_enabled(false);
             desktop_host::set_privacy_blackout(false);
         }
     }
@@ -1356,13 +1553,24 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        if let Ok(mut pending) = self.pending_approvals.lock() {
+            pending.clear();
+        }
         if let Ok(mut hq) = self.h264_queue.lock() {
             hq.clear();
         }
+        if let Ok(mut idr) = self.latest_idr_unit.lock() {
+            *idr = None;
+        }
+        self.clear_queued_audio();
         #[cfg(target_os = "android")]
-        self.sync_android_blackout(false);
+        {
+            self.release_all_held_android_inputs();
+            self.sync_android_blackout(false);
+        }
         if self.is_desktop_host() {
-            self.release_all_held_desktop_inputs();
+            self.release_all_held_desktop_inputs_with_force(true);
+            desktop_host::set_cursor_capture_enabled(false);
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             desktop_host::stop_capture();
@@ -1388,13 +1596,24 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        if let Ok(mut pending) = self.pending_approvals.lock() {
+            pending.clear();
+        }
         if let Ok(mut hq) = self.h264_queue.lock() {
             hq.clear();
         }
+        if let Ok(mut idr) = self.latest_idr_unit.lock() {
+            *idr = None;
+        }
+        self.clear_queued_audio();
         #[cfg(target_os = "android")]
-        self.sync_android_blackout(false);
+        {
+            self.release_all_held_android_inputs();
+            self.sync_android_blackout(false);
+        }
         if self.is_desktop_host() {
-            self.release_all_held_desktop_inputs();
+            self.release_all_held_desktop_inputs_with_force(true);
+            desktop_host::set_cursor_capture_enabled(false);
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
             desktop_host::stop_capture();
@@ -1547,32 +1766,61 @@ impl LocalAgentHostBackend {
         Ok((fs_path, display, parent))
     }
 
+    #[cfg(target_os = "android")]
+    fn query_android_plugin_status(&self) -> Option<serde_json::Value> {
+        use tauri::Manager;
+        let app = self.app_handle.read().ok().and_then(|g| g.clone())?;
+        let handle = app.try_state::<crate::KukuAndroidAgentHandle>()?;
+        let st = handle
+            .0
+            .run_mobile_plugin::<serde_json::Value>("getAgentStatus", serde_json::json!({}))
+            .ok()?;
+        if let Some(cap) = st.get("mediaProjectionActive").and_then(|v| v.as_bool()) {
+            self.android_capturing.store(cap, Ordering::Relaxed);
+            self.android_status_synced.store(true, Ordering::Relaxed);
+        }
+        if let Some(a11y) = st.get("accessibilityEnabled").and_then(|v| v.as_bool()) {
+            self.android_a11y_granted.store(a11y, Ordering::Relaxed);
+            self.android_status_synced.store(true, Ordering::Relaxed);
+        }
+        if let Some(pct) = st.get("batteryPercent").and_then(|v| v.as_u64())
+            && pct <= 100
+        {
+            self.battery_percent.store(pct as u8, Ordering::Relaxed);
+        }
+        if let Some(hz) = st.get("maxRefreshHz").and_then(|v| v.as_u64()) {
+            self.android_max_refresh_hz
+                .store((hz as u16).clamp(30, 120), Ordering::Relaxed);
+        }
+        Some(st)
+    }
+
     /// Returns `(screen_capture_granted, input_control_granted)` for the current runtime OS.
     pub fn permission_grants(&self) -> (bool, bool) {
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
             let perms = desktop_host::permission_status();
             (perms.screen_capture_granted, perms.input_control_granted)
         }
         #[cfg(target_os = "android")]
         {
-            use tauri::Manager;
-            if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone())
-                && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
-                    && let Ok(st) = handle
-                        .0
-                        .run_mobile_plugin::<serde_json::Value>("getAgentStatus", serde_json::json!({}))
-                    {
-                        let screen_ok = st
-                            .get("mediaProjectionActive")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        let input_ok = st
-                            .get("accessibilityEnabled")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false);
-                        return (screen_ok, input_ok);
-                    }
+            if let Some(st) = self.query_android_plugin_status() {
+                let screen_ok = st
+                    .get("mediaProjectionActive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let input_ok = st
+                    .get("accessibilityEnabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                return (screen_ok, input_ok);
+            }
+            if self.android_status_synced.load(Ordering::Relaxed) {
+                return (
+                    self.android_capturing.load(Ordering::Relaxed),
+                    self.android_a11y_granted.load(Ordering::Relaxed),
+                );
+            }
             (false, false)
         }
         #[cfg(target_os = "ios")]
@@ -1580,7 +1828,13 @@ impl LocalAgentHostBackend {
             let screen_ok = unsafe { kuku_ios_is_capturing() != 0 };
             (screen_ok, true)
         }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "android", target_os = "ios")))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "ios"
+        )))]
         {
             (false, false)
         }
@@ -1589,7 +1843,53 @@ impl LocalAgentHostBackend {
     pub fn status_view(&self) -> AgentHostStatusView {
         let port = self.krp_port.load(Ordering::SeqCst);
         let paused = self.shield_paused.load(Ordering::SeqCst);
-        let (screen_capture_granted, input_control_granted) = self.permission_grants();
+        #[cfg(target_os = "android")]
+        let (
+            (screen_capture_granted, input_control_granted),
+            (restricted_settings_likely, harmony_os_compat, harmony_os_version),
+        ) = {
+            if let Some(st) = self.query_android_plugin_status() {
+                let screen_ok = st
+                    .get("mediaProjectionActive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let input_ok = st
+                    .get("accessibilityEnabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let restricted = st
+                    .get("restrictedSettingsLikely")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let harmony = st
+                    .get("harmonyOsCompat")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let harmony_ver = st
+                    .get("harmonyOsVersion")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                ((screen_ok, input_ok), (restricted, harmony, harmony_ver))
+            } else if self.android_status_synced.load(Ordering::Relaxed) {
+                (
+                    (
+                        self.android_capturing.load(Ordering::Relaxed),
+                        self.android_a11y_granted.load(Ordering::Relaxed),
+                    ),
+                    (false, false, None),
+                )
+            } else {
+                ((false, false), (false, false, None))
+            }
+        };
+        #[cfg(not(target_os = "android"))]
+        let (
+            (screen_capture_granted, input_control_granted),
+            (restricted_settings_likely, harmony_os_compat, harmony_os_version),
+        ): ((bool, bool), (bool, bool, Option<String>)) =
+            (self.permission_grants(), (false, false, None));
         let now_ms = now_epoch_ms();
         let dyn_enabled = self.effective_dynamic_token_enabled();
         let (dynamic_token, dynamic_token_expires_at_ms) = if dyn_enabled {
@@ -1608,49 +1908,8 @@ impl LocalAgentHostBackend {
         } else {
             (None, 0)
         };
-        let pending_approval = self.pending_approval.lock().ok().and_then(|mut g| {
-            if g.as_ref().is_some_and(|s| s.view.expires_at_ms <= now_ms) {
-                *g = None;
-            }
-            g.as_ref().map(|s| s.view.clone())
-        });
-        #[cfg(target_os = "android")]
-        let (restricted_settings_likely, harmony_os_compat, harmony_os_version) = {
-            use tauri::Manager;
-            self.app_handle
-                .read()
-                .ok()
-                .and_then(|g| g.clone())
-                .and_then(|app| {
-                    let h = app.try_state::<crate::KukuAndroidAgentHandle>()?;
-                    let st = h
-                        .0
-                        .run_mobile_plugin::<serde_json::Value>("getAgentStatus", serde_json::json!({}))
-                        .ok()?;
-                    let restricted = st
-                        .get("restrictedSettingsLikely")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let harmony = st
-                        .get("harmonyOsCompat")
-                        .and_then(|v| v.as_bool())
-                        .unwrap_or(false);
-                    let harmony_ver = st
-                        .get("harmonyOsVersion")
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    Some((restricted, harmony, harmony_ver))
-                })
-                .unwrap_or((false, false, None))
-        };
-        #[cfg(not(target_os = "android"))]
-        let (restricted_settings_likely, harmony_os_compat, harmony_os_version): (
-            bool,
-            bool,
-            Option<String>,
-        ) = (false, false, None);
+        let pending_approval = self.current_pending_approval_view();
+        let has_custom_pwd = self.has_static_pin();
 
         AgentHostStatusView {
             supported: cfg!(any(
@@ -1676,11 +1935,12 @@ impl LocalAgentHostBackend {
                 .map(|g| g.clone())
                 .unwrap_or_default(),
             requires_pin: self.requires_pin(),
-            has_static_pin: self.has_static_pin(),
+            has_static_pin: has_custom_pwd,
+            has_custom_password: has_custom_pwd,
             dynamic_token_enabled: dyn_enabled,
             dynamic_token,
             dynamic_token_expires_at_ms,
-            manual_approval_enabled: self.manual_approval_enabled.load(Ordering::SeqCst),
+            manual_approval_enabled: !paused,
             require_verify_for_same_account: self
                 .require_verify_for_same_account
                 .load(Ordering::SeqCst),
@@ -1846,6 +2106,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         LocalAgentHostBackend::requires_pin(self)
     }
 
+    fn has_credential_auth(&self) -> bool {
+        self.has_static_pin() || self.effective_dynamic_token_enabled()
+    }
+
     fn verify_pin(&self, pin: Option<&str>) -> bool {
         self.verify_pin_or_token(pin)
     }
@@ -1857,15 +2121,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn requires_verification_for(
         &self,
         verified_client_account_uid: Option<&str>,
-        is_self_hosted: bool,
+        _is_self_hosted: bool,
         _is_lan: bool,
     ) -> bool {
-        if is_self_hosted || self.self_hosted_enforced.load(Ordering::SeqCst) {
-            return true;
-        }
-        if self.require_verify_for_same_account.load(Ordering::SeqCst) {
-            return true;
-        }
         if let (Some(client_uid), Some(host_uid)) = (
             verified_client_account_uid.map(str::trim).filter(|s| !s.is_empty()),
             self.bound_account_user_id(),
@@ -1954,13 +2212,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         let Some(given) = credential.map(str::trim).filter(|s| !s.is_empty()) else {
             return false;
         };
-        if self.effective_dynamic_token_enabled() {
-            if let Ok(mut st) = self.dynamic_token_state.lock()
-                && st.matches(given, now_epoch_ms())
-            {
-                return true;
-            }
-            return false;
+        if self.effective_dynamic_token_enabled()
+            && let Ok(mut st) = self.dynamic_token_state.lock()
+            && st.matches(given, now_epoch_ms())
+        {
+            return true;
         }
         if let Ok(guard) = self.security_pin.read()
             && let Some(ref expected) = *guard
@@ -1977,29 +2233,24 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if clean.is_empty() {
             return Some(false);
         }
-        if self.effective_dynamic_token_enabled() {
-            if let Ok(mut st) = self.dynamic_token_state.lock() {
-                let now = now_epoch_ms();
-                st.ensure_current(now);
-                if kuku_remote::verify_dynamic_token_channel_binding(
-                    transcript_id,
-                    clean,
-                    &st.current_token,
-                ) {
-                    return Some(true);
-                }
-                if now <= st.prev_grace_until_ms
-                    && let Some(ref prev) = st.prev_token
-                    && kuku_remote::verify_dynamic_token_channel_binding(
-                        transcript_id,
-                        clean,
-                        prev,
-                    )
-                {
-                    return Some(true);
-                }
+        if self.effective_dynamic_token_enabled()
+            && let Ok(mut st) = self.dynamic_token_state.lock()
+        {
+            let now = now_epoch_ms();
+            st.ensure_current(now);
+            if kuku_remote::verify_dynamic_token_channel_binding(
+                transcript_id,
+                clean,
+                &st.current_token,
+            ) {
+                return Some(true);
             }
-            return Some(false);
+            if now <= st.prev_grace_until_ms
+                && let Some(ref prev) = st.prev_token
+                && kuku_remote::verify_dynamic_token_channel_binding(transcript_id, clean, prev)
+            {
+                return Some(true);
+            }
         }
         if let Ok(guard) = self.security_pin.read()
             && let Some(ref expected) = *guard
@@ -2012,41 +2263,70 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn allows_manual_approval(&self) -> bool {
-        self.manual_approval_enabled.load(Ordering::SeqCst)
+        !self.is_shield_paused()
     }
 
     fn enqueue_manual_approval(
         &self,
+        _client_id: &str,
         client_name: &str,
         client_platform: &str,
         peer_desc: &str,
-        is_self_hosted: bool,
-    ) -> Option<tokio::sync::oneshot::Receiver<bool>> {
-        if !self.manual_approval_enabled.load(Ordering::SeqCst) {
+    ) -> Option<(String, tokio::sync::oneshot::Receiver<bool>)> {
+        if self.is_shield_paused() {
             return None;
         }
         let now_ms = now_epoch_ms();
         let req_id = format!("apr_{}", &uuid::Uuid::new_v4().simple().to_string()[..16]);
+        let is_self_hosted = peer_desc.to_ascii_lowercase().contains("selfhosted")
+            || peer_desc.to_ascii_lowercase().contains("self-hosted");
         let view = PendingControlApprovalView {
-            request_id: req_id,
-            client_name: client_name.to_owned(),
+            request_id: req_id.clone(),
+            client_name: if client_name.trim().is_empty() {
+                "KuKu Controller".into()
+            } else {
+                client_name.trim().to_owned()
+            },
             client_platform: client_platform.to_owned(),
             peer_addr: peer_desc.to_owned(),
             is_self_hosted,
             expires_at_ms: now_ms + 30_000,
         };
         let (tx, rx) = tokio::sync::oneshot::channel();
-        if let Ok(mut slot) = self.pending_approval.lock() {
-            *slot = Some(PendingApprovalSlot {
+        if let Ok(mut list) = self.pending_approvals.lock() {
+            list.retain(|s| s.view.expires_at_ms > now_ms && !s.tx.is_closed());
+            if list.len() >= 6 {
+                list.remove(0);
+            }
+            list.push(PendingApprovalSlot {
                 view: view.clone(),
                 tx,
             });
         }
         if let Some(app) = self.app_handle.read().ok().and_then(|g| g.clone()) {
-            use tauri::Emitter;
+            use tauri::{Emitter, Manager};
             let _ = app.emit("incoming-control-approval", &view);
+            let timer_app = app.clone();
+            let timer_req_id = req_id.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(30_100)).await;
+                if let Some(st) = timer_app.try_state::<crate::RemoteAppState>() {
+                    st.agent_backend.expire_manual_approval(&timer_req_id);
+                }
+            });
         }
-        Some(rx)
+        self.notify_guard_ui_changed();
+        Some((req_id, rx))
+    }
+
+    fn cancel_manual_approval(&self, request_id: &str) {
+        self.expire_manual_approval(request_id);
+    }
+
+    fn set_cursor_capture(&self, _target_id: &str, capture_cursor: bool) {
+        if self.is_desktop_host() {
+            desktop_host::set_cursor_capture_enabled(capture_cursor);
+        }
     }
 
     fn sign_out_host_account(&self, caller_platform: &str) -> Result<(), String> {
@@ -2128,14 +2408,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             .ok_or_else(|| "找不到指定的被控显示器".to_owned())?;
         let applied = desktop_host::set_monitor_display_resolution(&mon, width, height)?;
         // Force fresh capture pipeline re-sync at the newly applied resolution
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             desktop_host::stop_capture();
             if let Ok(mut g) = self.desktop_active_display.write() {
                 *g = None;
             }
         }
-        self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
+        desktop_host::wake_capture(self.target_capture_fps.load(Ordering::Relaxed));
         Ok(applied)
     }
 
@@ -2160,7 +2440,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             hi_dpi,
             name,
         )?;
-        self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
+        desktop_host::wake_capture(self.target_capture_fps.load(Ordering::Relaxed));
         Ok(created)
     }
 
@@ -2168,7 +2448,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if !self.is_desktop_host() {
             return Err("VIRTUAL_DISPLAY_NOT_FOUND: mobile host has no virtual display".into());
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             let active_matches = self
                 .desktop_active_display
@@ -2183,7 +2463,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
         }
         desktop_host::remove_virtual_display(target_id)?;
-        self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
+        desktop_host::wake_capture(self.target_capture_fps.load(Ordering::Relaxed));
         Ok(())
     }
 
@@ -2225,6 +2505,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             )),
         );
         self.last_guard_push_ms.store(now, Ordering::Relaxed);
+        if self.os_platform == "android" && !self.is_shield_paused() {
+            self.request_h264_keyframe("primary");
+        }
         self.notify_guard_ui_changed();
     }
 
@@ -2261,12 +2544,22 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         if became_empty {
             self.blackout_enabled.store(false, Ordering::SeqCst);
+            self.clear_queued_audio();
             #[cfg(target_os = "android")]
-            self.sync_android_blackout(false);
+            {
+                self.release_all_held_android_inputs();
+                self.sync_android_blackout(false);
+            }
             if self.is_desktop_host() {
-                self.release_all_held_desktop_inputs();
+                self.release_all_held_desktop_inputs_with_force(true);
+                desktop_host::set_cursor_capture_enabled(false);
                 desktop_host::set_privacy_blackout(false);
                 desktop_host::restore_all_display_resolutions();
+                desktop_host::stop_capture();
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                if let Ok(mut g) = self.desktop_active_display.write() {
+                    *g = None;
+                }
             }
         }
         self.notify_guard_ui_changed();
@@ -2368,7 +2661,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 .unwrap_or((360, 640))
         };
         let bat = self.battery_percent.load(Ordering::Relaxed);
-        let mut caps = TargetCapabilities::for_physical_android_phone(90);
+        let max_hz = if self.os_platform == "android" {
+            u32::from(self.android_max_refresh_hz.load(Ordering::Relaxed).clamp(30, 120))
+        } else {
+            90
+        };
+        let mut caps = TargetCapabilities::for_physical_android_phone(max_hz);
         if self.os_platform == "android" && self.android_status_synced.load(Ordering::Relaxed) {
             caps.input.multitouch_slots = if self.android_a11y_granted.load(Ordering::Relaxed) {
                 10
@@ -2385,7 +2683,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 "online".into()
             },
             resolution: (w, h),
-            refresh_rate: 90,
+            refresh_rate: max_hz,
             android_api: Some(35),
             capabilities: caps,
             battery_percent: if bat <= 100 { Some(bat) } else { None },
@@ -2850,7 +3148,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let now = now_epoch_ms();
             self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
             let mon = self.resolve_desktop_monitor(target_id)?;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 if self.prefer_h264.load(Ordering::Relaxed) && desktop_host::latest_h264_seq() > 0 {
                     // Zero-copy SCStream -> VideoToolbox H.264 is active; avoid falling back to RGBA path.
@@ -2874,21 +3172,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
             #[cfg(target_os = "windows")]
             {
-                let _ = (mon, now);
-                let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
-                let now_us = win_capture_monotonic_us();
-                let prev_us = self.desktop_last_capture_ms.load(Ordering::Relaxed);
+                let _ = now;
+                desktop_host::register_frame_notify(&self.frame_notify);
                 let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(15, 144);
-                let min_interval_us = (820_000u64 / u64::from(fps)).max(3_500);
-                // Never run blocking DXGI staging copies on the Tokio async worker thread;
-                // signal readiness using monotonic microsecond units (`prev_us`) so `spawn_blocking`
-                // runs `latest_rgba_frame` cleanly on every due frame without NTP skew stalls!
-                if cur_seq == 0 || now_us.saturating_sub(prev_us) >= min_interval_us {
-                    return Some(cur_seq.wrapping_add(1).max(1));
-                }
-                return if cur_seq > 0 { Some(cur_seq) } else { None };
+                let seq = desktop_host::latest_capture_seq_for(&mon, fps);
+                return if seq > 0 { Some(seq) } else { None };
             }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             {
                 let _ = mon;
                 return None;
@@ -2905,7 +3195,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             let now = now_epoch_ms();
             self.desktop_last_poll_ms.store(now, Ordering::Relaxed);
             let mon = self.resolve_desktop_monitor(target_id)?;
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 let need_start = self
                     .desktop_active_display
@@ -2937,24 +3227,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             #[cfg(target_os = "windows")]
             {
                 let _ = now;
-                let _gate = self.desktop_capture_gate.lock().ok();
-                let cur_seq = self.last_frame_seq.load(Ordering::SeqCst);
-                let now_us = win_capture_monotonic_us();
-                let prev_us = self.desktop_last_capture_ms.load(Ordering::Relaxed);
+                desktop_host::register_frame_notify(&self.frame_notify);
                 let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(15, 144);
-                // Microsecond-precision cadence (`6944 µs` at 144Hz instead of truncated integer ms)
-                // AND only advance `desktop_last_capture_ms` AFTER an actual frame is captured so a
-                // sub-millisecond poll before DWM VBlank (`DXGI_ERROR_WAIT_TIMEOUT`) never burns a cooldown!
-                let min_interval_us = (820_000u64 / u64::from(fps)).max(3_500);
-                if (cur_seq == 0 || now_us.saturating_sub(prev_us) >= min_interval_us)
-                    && let Some((w, h, seq, rgba)) = desktop_host::capture_monitor_rgba_now(&mon)
-                {
-                    self.desktop_last_capture_ms.store(now_us, Ordering::Relaxed);
-                    // Store crisp native resolution in `latest_frame`; stream downscaling is
-                    // unified in the shared encoder so multi-controller QoS never ping-pongs dimensions!
-                    let frame = (w, h, seq, 0u16, Arc::new(rgba));
+                let (w, h, seq, rot, rgba_arc) =
+                    desktop_host::latest_captured_rgba_arc(&mon, fps)?;
+                let prev_seq = self.last_frame_seq.swap(seq, Ordering::SeqCst);
+                if seq != prev_seq {
                     let prev_arc = if let Ok(mut g) = self.latest_frame.write() {
-                        let old = std::mem::replace(&mut *g, frame.clone());
+                        let old =
+                            std::mem::replace(&mut *g, (w, h, seq, rot, Arc::clone(&rgba_arc)));
                         Some(old.4)
                     } else {
                         None
@@ -2962,15 +3243,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     if let Some(old_arc) = prev_arc {
                         desktop_host::recycle_rgba_arc(old_arc);
                     }
-                    self.last_frame_seq.store(seq, Ordering::SeqCst);
-                    return Some(frame);
                 }
-                if self.last_frame_seq.load(Ordering::SeqCst) == 0 {
-                    return None;
-                }
-                return self.latest_frame.read().ok().map(|g| g.clone());
+                return Some((w, h, seq, rot, rgba_arc));
             }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             {
                 let _ = mon;
                 return None;
@@ -3006,7 +3282,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     }
 
     fn frame_notify(&self) -> Option<&tokio::sync::Notify> {
-        Some(&self.frame_notify)
+        #[cfg(any(target_os = "windows", target_os = "android"))]
+        {
+            Some(&self.frame_notify)
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "android")))]
+        {
+            None
+        }
     }
 
     fn latest_h264_frame(
@@ -3056,24 +3339,49 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return None;
         }
         let _ = target_id;
-        // Non-destructive ring lookup so ≥2 simultaneous controllers never steal P-frames from each other.
-        // (`push_h264_access_unit` clears `h264_queue` at each IDR keyframe and bounds it to <=96 units.)
-        let hq = self.h264_queue.lock().ok()?;
-        if hq.is_empty() {
+        // Non-destructive ring lookup so ≥2 simultaneous controllers never steal P-frames from each other,
+        // backed by `latest_idr_unit` so a reconnecting controller (`after_seq == 0`) ALWAYS receives a
+        // valid SPS/PPS+IDR anchor and triggers a static-screen IDR nudge if newer P-frames exist!
+        let (chosen_opt, need_fresh_idr) = {
+            let hq = self.h264_queue.lock().ok()?;
             if after_seq == 0 {
-                drop(hq);
+                let idr = hq
+                    .iter()
+                    .rev()
+                    .find(|f| f.keyframe)
+                    .cloned()
+                    .or_else(|| self.latest_idr_unit.lock().ok().and_then(|g| g.clone()));
+                let stale_or_missing = match &idr {
+                    None => true,
+                    Some(anchor) => hq.back().is_some_and(|tail| tail.seq > anchor.seq),
+                };
+                (idr, stale_or_missing)
+            } else if hq.is_empty() {
+                (None, false)
+            } else {
+                let next_unit = hq
+                    .iter()
+                    .rev()
+                    .find(|f| f.seq > after_seq && f.keyframe)
+                    .or_else(|| {
+                        if hq.front().is_some_and(|f| f.keyframe) {
+                            hq.iter().find(|f| f.seq > after_seq)
+                        } else {
+                            None
+                        }
+                    })
+                    .cloned();
+                (next_unit, false)
+            }
+        };
+        if need_fresh_idr {
+            if chosen_opt.is_some() {
+                self.request_proactive_h264_keyframe_throttled(100);
+            } else {
                 self.request_h264_keyframe("");
             }
-            return None;
         }
-        let chosen = if after_seq == 0 {
-            hq.iter().rev().find(|f| f.keyframe)
-        } else {
-            hq.iter()
-                .rev()
-                .find(|f| f.seq > after_seq && f.keyframe)
-                .or_else(|| hq.iter().find(|f| f.seq > after_seq))
-        }?;
+        let chosen = chosen_opt?;
         let codec = if chosen.is_hevc {
             kuku_proto::VideoFrameCodec::HevcAnnexB
         } else {
@@ -3086,7 +3394,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             chosen.seq,
             chosen.rotation_deg,
             chosen.keyframe,
-            Arc::clone(&chosen.annex_b),
+            chosen.annex_b,
         ))
     }
 
@@ -3097,7 +3405,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "android")]
         {
-            self.h264_queue.lock().ok().is_some_and(|q| !q.is_empty())
+            (self.android_capturing.load(Ordering::Relaxed)
+                && self.prefer_h264.load(Ordering::Relaxed))
+                || self.h264_queue.lock().ok().is_some_and(|q| !q.is_empty())
+                || self.latest_idr_unit.lock().ok().is_some_and(|u| u.is_some())
         }
         #[cfg(not(any(target_os = "macos", target_os = "android")))]
         {
@@ -3153,13 +3464,13 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn set_h264_fps(&self, _target_id: &str, fps: u32) {
         self.target_capture_fps
             .store(fps.clamp(12, 144), Ordering::Relaxed);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.is_desktop_host() {
             desktop_host::set_capture_fps(fps.clamp(12, 144));
         }
         #[cfg(target_os = "android")]
         {
-            let clamped = fps.clamp(15, 60) as i32;
+            let clamped = fps.clamp(15, 120) as i32;
             if android_jni_bridge::try_update_stream_shape_jni(-1, clamped, -1) {
                 return;
             }
@@ -3168,17 +3479,22 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                     let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "setStreamShape",
-                        serde_json::json!({ "fps": fps.clamp(15, 60) }),
+                        serde_json::json!({ "fps": fps.clamp(15, 120) }),
                     );
                 }
         }
-        #[cfg(not(any(target_os = "android", target_os = "macos")))]
+        #[cfg(not(any(
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        )))]
         let _ = fps;
     }
 
     fn set_h264_max_height(&self, _target_id: &str, max_height_px: u32) {
         self.target_max_height.store(max_height_px, Ordering::Relaxed);
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.is_desktop_host() {
             desktop_host::set_max_height(max_height_px);
         }
@@ -3240,6 +3556,24 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
     }
 
+    fn targets_topology_epoch(&self) -> u64 {
+        if self.is_desktop_host() {
+            desktop_host::monitor_topology_epoch()
+        } else {
+            0
+        }
+    }
+
+    fn last_capture_tenths_ms(&self, target_id: &str) -> Option<u16> {
+        #[cfg(target_os = "windows")]
+        if self.is_desktop_host() {
+            let mon = self.resolve_desktop_monitor(target_id)?;
+            return desktop_host::last_capture_tenths_ms_for(&mon.id);
+        }
+        let _ = target_id;
+        None
+    }
+
     fn latest_cursor_shape(&self, _target_id: &str) -> Option<CursorShapeSync> {
         if self.is_shield_paused() || !self.is_desktop_host() {
             return None;
@@ -3254,11 +3588,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.is_desktop_host() {
             return desktop_host::take_captured_audio(after_seq);
         }
-        let q = self.audio_ring.lock().ok()?;
+        let mut q = self.audio_ring.lock().ok()?;
         if q.is_empty() {
             return None;
         }
         if after_seq == 0 {
+            let last_ms = self.last_audio_push_ms.load(Ordering::Relaxed);
+            if last_ms > 0 && now_epoch_ms().saturating_sub(last_ms) > 500 {
+                q.clear();
+                return None;
+            }
             return q.back().cloned();
         }
         q.iter()
@@ -3269,6 +3608,15 @@ impl RemoteHostBackend for LocalAgentHostBackend {
     fn send_key_combo(&self, _target_id: &str, combo: &str) -> Result<String, String> {
         if self.is_shield_paused() {
             return Err("agent_shield_paused".into());
+        }
+        if matches!(
+            combo.trim().to_ascii_lowercase().as_str(),
+            "release_all_modifiers" | "release_all"
+        ) {
+            if self.is_desktop_host() {
+                self.release_all_held_desktop_inputs_with_force(true);
+            }
+            return Ok("released all modifiers".into());
         }
         if self.is_desktop_host() {
             return desktop_host::send_key_combo(combo);
@@ -3306,18 +3654,6 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return;
         }
         if self.is_desktop_host() {
-            #[cfg(target_os = "windows")]
-            {
-                let now_us = win_capture_monotonic_us();
-                let prev_us = self.desktop_last_capture_ms.load(Ordering::Relaxed);
-                if now_us.saturating_sub(prev_us) >= 20_000 {
-                    self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
-                }
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                self.desktop_last_capture_ms.store(0, Ordering::Relaxed);
-            }
             desktop_host::wake_capture(moving_fps.clamp(15, 144));
         }
     }
@@ -3327,8 +3663,16 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             return Err("agent_shield_paused".into());
         }
         if self.is_desktop_host() {
+            if matches!(packet, KrpInputPacket::ReleaseAll) {
+                self.release_all_held_desktop_inputs();
+                self.input_events_received.fetch_add(1, Ordering::SeqCst);
+                return Ok(());
+            }
             self.last_desktop_input_ms.store(now_epoch_ms(), Ordering::Relaxed);
+            // Exclude latching lock keys (`CapsLock=0x39`, `ScrollLock=0x47`, `NumLock=0x53`)
+            // so `release_all_held_desktop_inputs()` never synthesizes stray lock-state flips!
             if let KrpInputPacket::HidKey { usb_hid_usage, pressed, .. } = &packet
+                && !matches!(*usb_hid_usage, 0x39 | 0x47 | 0x53)
                 && let Ok(mut keys) = self.held_hid_keys.lock() {
                     if *pressed {
                         keys.insert(*usb_hid_usage);
@@ -3435,6 +3779,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         } else {
                             (slot.y as f32) / h
                         };
+                        if slot.slot == 0
+                            && phase != "up"
+                            && let Ok(mut ptr) = self.last_pointer_norm.lock()
+                        {
+                            *ptr = (nx.clamp(0.0, 1.0), ny.clamp(0.0, 1.0));
+                        }
                         send_touch(slot.slot as i32, phase, nx, ny);
                     }
                 }
@@ -3507,6 +3857,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 } if !*relative => {
                     let nx = ((*x_or_dx).clamp(0, 65_535) as f32) / 65_535.0;
                     let ny = ((*y_or_dy).clamp(0, 65_535) as f32) / 65_535.0;
+                    if let Ok(mut ptr) = self.last_pointer_norm.lock() {
+                        *ptr = (nx, ny);
+                    }
                     let prev_down = self
                         .active_touch_slots
                         .lock()
@@ -3527,14 +3880,41 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                         send_touch(0, "up", nx, ny);
                     }
                 }
-                KrpInputPacket::WheelScroll { dx, dy, .. } => {
-                    let step_y = dy.clamp(-120.0, 120.0) / 520.0;
-                    let step_x = dx.clamp(-120.0, 120.0) / 520.0;
-                    let end_x = (0.5_f32 + step_x).clamp(0.15, 0.85);
-                    let end_y = (0.5_f32 + step_y).clamp(0.15, 0.85);
-                    send_touch(7, "down", 0.5, 0.5);
-                    send_touch(7, "move", end_x, end_y);
-                    send_touch(7, "up", end_x, end_y);
+                KrpInputPacket::WheelScroll {
+                    line_units,
+                    dx,
+                    dy,
+                } => {
+                    let unit_scale = if *line_units { 16.0_f32 } else { 1.0_f32 };
+                    let delta_nx = ((dx * unit_scale) / 720.0).clamp(-0.45, 0.45);
+                    let delta_ny = ((dy * unit_scale) / 960.0).clamp(-0.45, 0.45);
+                    if delta_nx.abs() >= 0.001 || delta_ny.abs() >= 0.001 {
+                        let (raw_ax, raw_ay) = self
+                            .last_pointer_norm
+                            .lock()
+                            .map(|g| *g)
+                            .unwrap_or((0.5, 0.5));
+                        let anchor_x = raw_ax.clamp(0.15, 0.85);
+                        let anchor_y = raw_ay.clamp(0.20, 0.80);
+                        if !matches!(
+                            android_jni_bridge::try_dispatch_wheel_jni(
+                                anchor_x, anchor_y, delta_nx, delta_ny
+                            ),
+                            Some(true)
+                        ) && let Some(ref app) = app_opt
+                            && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+                        {
+                            let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+                                "dispatchWheelScroll",
+                                serde_json::json!({
+                                    "anchorNormX": anchor_x,
+                                    "anchorNormY": anchor_y,
+                                    "deltaNormX": delta_nx,
+                                    "deltaNormY": delta_ny,
+                                }),
+                            );
+                        }
+                    }
                 }
                 KrpInputPacket::Gamepad { buttons, lx, ly, .. } => {
                     if (*buttons & 0x0002) != 0 {
@@ -3563,6 +3943,21 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                             m.remove(&8);
                         }
                         send_touch(8, "up", 0.20, 0.76);
+                    }
+                }
+                KrpInputPacket::ReleaseAll => {
+                    let active_slots: Vec<u32> = self
+                        .active_touch_slots
+                        .lock()
+                        .ok()
+                        .map(|mut m| {
+                            let keys: Vec<u32> = m.keys().copied().collect();
+                            m.clear();
+                            keys
+                        })
+                        .unwrap_or_default();
+                    for slot in active_slots {
+                        send_touch(slot as i32, "cancel", 0.5, 0.5);
                     }
                 }
                 _ => {}
@@ -3615,7 +4010,7 @@ mod android_jni_bridge {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-    use jni::objects::{GlobalRef, JByteArray, JClass, JValue};
+    use jni::objects::{GlobalRef, JByteArray, JClass, JShortArray, JValue};
     use jni::sys::{jboolean, jint, JNI_TRUE};
     use jni::{JNIEnv, JavaVM};
 
@@ -3663,6 +4058,33 @@ mod android_jni_bridge {
                     JValue::Int(action_code),
                     JValue::Float(norm_x),
                     JValue::Float(norm_y),
+                ],
+            )
+            .ok()?
+            .z()
+            .ok()?;
+        Some(ret)
+    }
+
+    pub fn try_dispatch_wheel_jni(
+        anchor_norm_x: f32,
+        anchor_norm_y: f32,
+        delta_norm_x: f32,
+        delta_norm_y: f32,
+    ) -> Option<bool> {
+        let (jvm, cls_ref) = ANDROID_BRIDGE_JVM.get()?;
+        let mut env = jvm.attach_current_thread_as_daemon().ok()?;
+        let cls: &JClass<'_> = cls_ref.as_obj().into();
+        let ret = env
+            .call_static_method(
+                cls,
+                "dispatchWheelScrollFromNative",
+                "(FFFF)Z",
+                &[
+                    JValue::Float(anchor_norm_x),
+                    JValue::Float(anchor_norm_y),
+                    JValue::Float(delta_norm_x),
+                    JValue::Float(delta_norm_y),
                 ],
             )
             .ok()?
@@ -3786,6 +4208,44 @@ mod android_jni_bridge {
     }
 
     #[unsafe(no_mangle)]
+    pub extern "system" fn Java_com_kukuvm_remote_agent_KukuNativeBridge_nativePushAudioPcm16(
+        env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        samples: JShortArray<'_>,
+    ) {
+        let Some(backend) = current_backend() else {
+            return;
+        };
+        if backend.is_shield_paused() || backend.active_controller_count() == 0 {
+            return;
+        }
+        let Ok(len_i32) = env.get_array_length(&samples) else {
+            return;
+        };
+        if !(2..=8_192).contains(&len_i32) {
+            return;
+        }
+        let len = len_i32 as usize;
+        if len <= 960 {
+            let mut stack_buf = [0i16; 960];
+            if env
+                .get_short_array_region(&samples, 0, &mut stack_buf[..len])
+                .is_ok()
+            {
+                backend.push_audio_pcm16_interleaved(&stack_buf[..len]);
+            }
+        } else {
+            let mut heap_buf = vec![0i16; len];
+            if env
+                .get_short_array_region(&samples, 0, &mut heap_buf)
+                .is_ok()
+            {
+                backend.push_audio_pcm16_interleaved(&heap_buf);
+            }
+        }
+    }
+
+    #[unsafe(no_mangle)]
     pub extern "system" fn Java_com_kukuvm_remote_agent_KukuNativeBridge_nativeOnAudioPcm24k(
         env: JNIEnv<'_>,
         _class: JClass<'_>,
@@ -3794,7 +4254,7 @@ mod android_jni_bridge {
         let Some(backend) = current_backend() else {
             return;
         };
-        if backend.is_shield_paused() {
+        if backend.is_shield_paused() || backend.active_controller_count() == 0 {
             return;
         }
         let Ok(bytes) = env.convert_byte_array(pcm_bytes) else {
@@ -3814,6 +4274,7 @@ mod android_jni_bridge {
         screen_off: jboolean,
         battery_percent: jint,
         charging: jboolean,
+        max_refresh_hz: jint,
     ) {
         let Some(backend) = current_backend() else {
             return;
@@ -3830,6 +4291,9 @@ mod android_jni_bridge {
         backend
             .android_charging
             .store(charging == JNI_TRUE, Ordering::Relaxed);
+        backend
+            .android_max_refresh_hz
+            .store(max_refresh_hz.clamp(30, 120) as u16, Ordering::Relaxed);
         backend
             .android_status_synced
             .store(true, Ordering::Relaxed);
@@ -3868,6 +4332,16 @@ pub fn validate_host_permissions(
         "ios" => {
             if !screen_capture_granted {
                 missing.push("ReplayKit 屏幕共享权限");
+            }
+        }
+        "linux" => {
+            if !screen_capture_granted {
+                missing.push("屏幕采集权限（X11 libX11 或 Wayland grim）");
+            }
+            if !input_control_granted {
+                missing.push(
+                    "键鼠控制权限（执行 sudo usermod -aG input $USER 重新登录授权 /dev/uinput，或安装 libxtst6 / ydotool）",
+                );
             }
         }
         _ => {}
@@ -4017,6 +4491,18 @@ mod tests {
         let port = backend.start_lan_listener(0);
         assert_ne!(port, 0);
 
+        // Cross-account caller without PIN triggers host top-right manual approval; host clicking
+        // Reject immediately denies the connection (`manual_rejected`).
+        let backend_reject = Arc::clone(&backend);
+        tokio::spawn(async move {
+            for _ in 0..80 {
+                if let Some(pending) = backend_reject.current_pending_approval_view() {
+                    backend_reject.resolve_manual_approval(&pending.request_id, false);
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
         let err = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
             "intruder",
@@ -4027,14 +4513,27 @@ mod tests {
         )
         .await
         .err()
-        .expect("cross-account controller must be rejected");
+        .expect("cross-account controller rejected on host must fail");
         assert!(
-            err.contains("cross-account control is disabled") || err.contains("cross_account"),
+            err.contains("manual_rejected") || err.contains("被控端已拒绝"),
             "unexpected error: {err}"
         );
 
-        // Zero Server-Trust: even a forged same-account caller WITHOUT the dynamic token or
-        // enrolled Ed25519 controller key MUST be rejected!
+        // Zero Server-Trust: even a forged same-account caller WITHOUT a signed Cloud lease,
+        // dynamic token, or enrolled Ed25519 key MUST require verification; controller cancelling
+        // immediately clears the host's pending approval banner!
+        let cancel_task = tokio::spawn({
+            let backend_check = Arc::clone(&backend);
+            async move {
+                for _ in 0..80 {
+                    if backend_check.current_pending_approval_view().is_some() {
+                        kuku_remote::cancel_pending_auth(None, Some("agent-2"));
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        });
         let unenrolled_err = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
             "forged-same-account",
@@ -4045,10 +4544,21 @@ mod tests {
         )
         .await
         .err()
-        .expect("unenrolled same-account caller without dynamic token must be rejected");
+        .expect("unenrolled same-account caller without signed lease must not auto-connect");
+        let _ = cancel_task.await;
         assert!(
-            unenrolled_err.contains("pin_or_token_required"),
+            unenrolled_err.contains("connection_cancelled") || unenrolled_err.contains("已取消"),
             "unexpected error: {unenrolled_err}"
+        );
+        for _ in 0..40 {
+            if backend.current_pending_approval_view().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            backend.current_pending_approval_view().is_none(),
+            "controller cancel must dismiss host pending approval immediately"
         );
 
         let dyn_token = backend
@@ -4233,11 +4743,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn signed_lease_same_account_zero_prompt_and_exclusive_credential_modes() {
+    async fn signed_lease_same_account_zero_prompt_and_coexisting_credentials() {
         use ed25519_dalek::SigningKey;
         use kuku_proto::{CLOUD_LEASE_TTL_MS, DeviceMeshLease, EntitlementPolicy, hex_encode};
 
-        let root_dir = temp_staging_dir("exclusive-cred-and-lease");
+        let root_dir = temp_staging_dir("coexisting-cred-and-lease");
         let staging = root_dir.join("staging");
         let _ = fs::create_dir_all(&staging);
         let backend = Arc::new(LocalAgentHostBackend::new(
@@ -4247,10 +4757,17 @@ mod tests {
             staging,
             Some("user-same-77".into()),
         ));
+        backend.set_self_hosted_enforced(true);
+        backend.set_security_options(None, None, Some(true));
         let port = backend.start_lan_listener(0);
         assert_ne!(port, 0);
 
-        // 1. Signed Official Cloud `DeviceMeshLease` under the same account connects with ZERO prompt!
+        // 1. Signed Cloud `DeviceMeshLease` under the same account ALWAYS connects with ZERO prompt
+        // across Official, LAN, AND Self-Hosted (`requires_verification_for(..., is_self_hosted=true) == false`)!
+        assert!(
+            !backend.requires_verification_for(Some("user-same-77"), true, false),
+            "same-account signed lease must bypass verification even on self-hosted relays"
+        );
         let auth_secret = [42u8; 32];
         let auth_secret_hex = hex_encode(&auth_secret);
         let auth_pub_hex = hex_encode(&SigningKey::from_bytes(&auth_secret).verifying_key().to_bytes());
@@ -4275,49 +4792,53 @@ mod tests {
         lease.sign_with_secret_hex(&auth_secret_hex).unwrap();
         kuku_remote::set_active_cloud_lease(Some(lease));
 
+        // Even when caller passes `private:...` (self-hosted peer room scope), active signed lease upgrades to zero-prompt!
         let cli_same = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
             "My Android",
             "android",
             None,
             None,
-            Some("user-same-77".into()),
+            Some("private:room-123".into()),
         )
         .await
-        .expect("signed Official Cloud same-account lease must connect with zero prompt");
+        .expect("signed same-account lease must connect with zero prompt on official and self-hosted");
+        assert!(backend.current_pending_approval_view().is_none());
         cli_same.disconnect();
         kuku_remote::set_active_cloud_lease(None);
+        backend.set_security_options(None, None, Some(false));
         backend.clear_trusted_controllers();
         kuku_remote::rotate_host_reconnect_secret_epoch();
 
-        // 2. Exclusive 2-way credential mode ("二选一"):
-        // Save a custom password -> automatically switches to Custom Password mode (`dynamic_token = None`).
-        let old_dyn = backend.status_view().dynamic_token.expect("initial dynamic token");
+        // 2. Simultaneous Coexisting Credentials:
+        // Setting a Custom Password (`KuKu#8899`) MUST keep 5-minute Dynamic Security Code enabled,
+        // and BOTH credentials MUST be accepted simultaneously!
+        let active_dyn = backend.status_view().dynamic_token.expect("initial dynamic token");
         backend.set_security_pin(Some("KuKu#8899".into()));
-        let st_pwd = backend.status_view();
-        assert!(st_pwd.has_static_pin);
-        assert!(!st_pwd.dynamic_token_enabled);
-        assert!(st_pwd.dynamic_token.is_none());
-
-        // Old dynamic token MUST be rejected while Custom Password mode is active!
+        let st_both = backend.status_view();
+        assert!(st_both.has_static_pin);
+        assert!(st_both.has_custom_password);
         assert!(
-            KrpRemoteClient::connect_with_account(
-                &format!("127.0.0.1:{port}"),
-                "Partner PC",
-                "macos",
-                Some(old_dyn),
-                None,
-                Some("partner-user-99".into()),
-            )
-            .await
-            .is_err(),
-            "dynamic token must not be accepted in custom password mode"
+            st_both.dynamic_token_enabled,
+            "setting custom password must not turn off dynamic security code"
         );
-        backend.clear_trusted_controllers();
-        kuku_remote::clear_host_auth_brute_force_lockout("desk-excl-1");
+        assert!(st_both.dynamic_token.is_some());
 
-        // Cross-account Password Connect (`密码连接`) with the active custom password MUST succeed!
-        let cli_pwd = KrpRemoteClient::connect_with_account(
+        let cli_dyn_both = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
+            "Partner PC",
+            "macos",
+            Some(active_dyn),
+            None,
+            Some("partner-user-99".into()),
+        )
+        .await
+        .expect("dynamic security code must work while custom password is also set");
+        cli_dyn_both.disconnect();
+        backend.clear_trusted_controllers();
+        kuku_remote::rotate_host_reconnect_secret_epoch();
+
+        let cli_pwd_both = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
             "Partner PC",
             "macos",
@@ -4326,41 +4847,181 @@ mod tests {
             Some("partner-user-99".into()),
         )
         .await
-        .expect("cross-account password connect with custom password must succeed");
-        cli_pwd.disconnect();
+        .expect("custom password must fall through and succeed while dynamic token is enabled");
+        cli_pwd_both.disconnect();
         backend.clear_trusted_controllers();
         kuku_remote::rotate_host_reconnect_secret_epoch();
 
-        // Switch back to Dynamic Security Code mode -> Custom Password MUST now be rejected!
-        backend.set_security_options(Some(true), None, None);
-        let st_dyn = backend.status_view();
-        assert!(st_dyn.dynamic_token_enabled);
-        let fresh_dyn = st_dyn.dynamic_token.expect("fresh dynamic token");
-        assert!(
-            KrpRemoteClient::connect_with_account(
-                &format!("127.0.0.1:{port}"),
-                "Partner PC",
-                "macos",
-                Some("KuKu#8899".into()),
-                None,
-                Some("partner-user-99".into()),
-            )
-            .await
-            .is_err(),
-            "custom password must not be accepted when dynamic token mode is active"
-        );
-        kuku_remote::clear_host_auth_brute_force_lockout("desk-excl-1");
-
-        let cli_dyn = KrpRemoteClient::connect_with_account(
+        // 3. Simultaneous `AuthPending` + `SubmitAuth` race:
+        // Wrong PIN returns non-fatal error while keeping `pending_approval` alive; right PIN completes
+        // `Welcome` and cancels the host's top-right `pending_approval` immediately!
+        let submit_driver = tokio::spawn({
+            let backend_obs = Arc::clone(&backend);
+            async move {
+                for _ in 0..80 {
+                    if backend_obs.current_pending_approval_view().is_some() {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let bad = kuku_remote::submit_pending_auth(
+                    None,
+                    Some("desk-excl-1"),
+                    "wrong-pin-1",
+                    Some(true),
+                )
+                .await;
+                assert!(bad.is_err(), "wrong SubmitAuth credential must return non-fatal Err");
+                assert!(
+                    backend_obs.current_pending_approval_view().is_some(),
+                    "host manual approval must remain active after 1 wrong PIN"
+                );
+                kuku_remote::submit_pending_auth(
+                    None,
+                    Some("desk-excl-1"),
+                    "KuKu#8899",
+                    Some(true),
+                )
+                .await
+                .expect("valid SubmitAuth credential must succeed");
+            }
+        });
+        let cli_interactive = KrpRemoteClient::connect_with_account(
             &format!("127.0.0.1:{port}"),
-            "Partner PC",
+            "Interactive Partner",
             "macos",
-            Some(fresh_dyn),
+            None,
             None,
             Some("partner-user-99".into()),
         )
         .await
-        .expect("active dynamic token must succeed");
-        cli_dyn.disconnect();
+        .expect("interactive SubmitAuth must complete handshake");
+        submit_driver.await.unwrap();
+        assert!(
+            backend.current_pending_approval_view().is_none(),
+            "valid SubmitAuth must immediately cancel host pending_approval"
+        );
+        cli_interactive.disconnect();
+        backend.clear_trusted_controllers();
+        kuku_remote::rotate_host_reconnect_secret_epoch();
+
+        // 4. Independent toggling: disabling Dynamic Security Code (`false`) while clearing custom password
+        // leaves `dynamic_token_enabled == false` without forced re-enabling!
+        backend.set_security_options(Some(false), None, None);
+        backend.set_security_pin(None);
+        let st_manual_only = backend.status_view();
+        assert!(!st_manual_only.dynamic_token_enabled);
+        assert!(!st_manual_only.has_custom_password);
+        assert!(st_manual_only.manual_approval_enabled);
+    }
+
+    #[test]
+    fn android_static_screen_reconnect_preserves_anchor_idr_across_long_p_frame_runs() {
+        let backend = Arc::new(LocalAgentHostBackend::new(
+            "android-static-idr".into(),
+            "Android 15 120Hz".into(),
+            "android".into(),
+            temp_staging_dir("static-idr"),
+            Some("owner-idr".into()),
+        ));
+        let _port = backend.start_lan_listener(0);
+
+        let targets = backend.list_targets();
+        assert_eq!(targets[0].refresh_rate, 120);
+        assert_eq!(targets[0].capabilities.media.max_refresh_rate, 120);
+        backend.set_h264_fps("primary", 120);
+
+        // Orphan P-frames before any initial IDR must NOT poison `h264_queue` or leak to `after_seq > 0`
+        let orphan_p = vec![0, 0, 0, 1, 0x41, 0x9a, 0x01];
+        backend.push_frame_h264(720, 1600, 0, false, Arc::new(orphan_p));
+        assert!(
+            backend.latest_video_frame("primary", 0).is_none(),
+            "orphan P-frame must not masquerade as an initial frame"
+        );
+        assert!(
+            backend.latest_video_frame("primary", 1).is_none(),
+            "orphan P-frame must not be served without an anchor IDR"
+        );
+        assert!(backend.h264_keyframe_requests.load(Ordering::Relaxed) >= 1);
+
+        // Push initial SPS+PPS+IDR followed by 140 P-frames (exceeding 96-frame threshold) and stop
+        // to simulate an Android static screen after Controller 1 disconnects!
+        let initial_idr = vec![0, 0, 0, 1, 0x67, 0x42, 0, 0x1f, 0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80, 0, 0, 0, 1, 0x65, 0x88];
+        backend.push_frame_h264(720, 1600, 0, true, Arc::new(initial_idr.clone()));
+        let reqs_before_burst = backend.h264_keyframe_requests.load(Ordering::Relaxed);
+        let p_slice = vec![0, 0, 0, 1, 0x41, 0x9a, 0x22, 0x33];
+        for _ in 0..140 {
+            backend.push_frame_h264(720, 1600, 0, false, Arc::new(p_slice.clone()));
+        }
+        assert!(
+            backend.h264_keyframe_requests.load(Ordering::Relaxed) > reqs_before_burst,
+            "proactive IDR request must fire before P-frame queue overflows"
+        );
+
+        // Reconnecting controller (`after_seq == 0`) on a 100% static screen MUST still receive the
+        // valid SPS+PPS+IDR anchor immediately instead of `None`!
+        let (codec, w, h, idr_seq, _rot, is_key, payload) = backend
+            .latest_video_frame("primary", 0)
+            .expect("after_seq == 0 must always return valid anchor IDR on static screen");
+        assert_eq!(codec, VideoFrameCodec::H264AnnexB);
+        assert_eq!((w, h), (720, 1600));
+        assert!(is_key);
+        assert_eq!(payload.as_slice(), initial_idr.as_slice());
+        assert!(idr_seq > 0);
+    }
+
+    #[test]
+    fn android_pcm16_audio_ring_encodes_ima_adpcm_and_flushes_on_disconnect() {
+        let backend = Arc::new(LocalAgentHostBackend::new(
+            "android-audio-host".into(),
+            "Android 15 Audio".into(),
+            "android".into(),
+            temp_staging_dir("audio-ring"),
+            Some("owner-audio".into()),
+        ));
+        let _port = backend.start_lan_listener(0);
+
+        // Digital silence beyond tail is gated out; non-silent stereo 24kHz 20ms frame (`960` i16) encodes cleanly.
+        let mut tone_20ms = [0i16; 960];
+        for (idx, sample) in tone_20ms.iter_mut().enumerate() {
+            let phase = (idx / 2) % 32;
+            *sample = if phase < 16 { 4_200 } else { -4_200 };
+        }
+        backend.push_audio_pcm16_interleaved(&tone_20ms);
+        let (seq1, pkt1) = backend
+            .next_audio_frame("primary", 0)
+            .expect("fresh encoded IMA-ADPCM packet must be available");
+        assert!(seq1 >= 1);
+        let (hdr, decoded) =
+            kuku_proto::decode_audio_frame_to_interleaved_i16(&pkt1).expect("valid KRP audio frame");
+        assert_eq!(hdr.sample_rate_hz, 24_000);
+        assert_eq!(hdr.channels, 2);
+        assert_eq!(decoded.len(), 960);
+
+        // Second packet advances sequence monotonically
+        backend.push_audio_pcm16_interleaved(&tone_20ms);
+        let (seq2, _) = backend
+            .next_audio_frame("primary", seq1)
+            .expect("next audio packet after seq1");
+        assert_eq!(seq2, seq1 + 1);
+
+        // Stale initial seed (>500ms old) must be flushed on `after_seq == 0`
+        backend
+            .last_audio_push_ms
+            .store(now_epoch_ms().saturating_sub(1_200), Ordering::Relaxed);
+        assert!(
+            backend.next_audio_frame("primary", 0).is_none(),
+            "stale pre-silence audio must not replay on new session attach"
+        );
+
+        // Disconnect / emergency stop immediately clears queued audio
+        backend.push_audio_pcm16_interleaved(&tone_20ms);
+        assert!(backend.next_audio_frame("primary", 0).is_some());
+        backend.disconnect_active_controllers("test_disconnect");
+        assert!(backend.next_audio_frame("primary", 0).is_none());
+
+        // Linux permission validator surfaces crisp `/dev/uinput` group hint when input is missing
+        let linux_err = validate_host_permissions("linux", true, false).unwrap_err();
+        assert!(linux_err.contains("sudo usermod -aG input $USER"));
     }
 }

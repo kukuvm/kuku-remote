@@ -1,0 +1,6 @@
+{
+  "name": "libkuku_ohos_ndk.so",
+  "types": "./index.d.ts",
+  "version": "0.1.8",
+  "description": "OpenHarmony C++ NDK H2/H3/H4 dlopen bridge (OH_VideoDecoder, OH_AVScreenCapture, OH_Input_Inject*)"
+}

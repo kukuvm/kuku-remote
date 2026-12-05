@@ -7,6 +7,7 @@ import type {
   ScannedQrLoginInfo,
 } from "../types/remote";
 import { buildQrSvgPath, encodeQrMatrix } from "../utils/qrCodeSvg";
+import { ControlCenterSsoSection } from "./ControlCenterSsoSection";
 
 interface DesktopQrLoginPanelProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -219,10 +220,16 @@ export function DesktopQrLoginPanel({
           borderTop: "1px solid var(--border-subtle)",
           paddingTop: 10,
           display: "flex",
-          justifyContent: "space-between",
-          alignItems: "center",
+          flexDirection: "column",
+          gap: 8,
         }}
       >
+        <ControlCenterSsoSection
+          t={t}
+          showDivider={false}
+          onShowToast={onShowToast}
+          onSuccess={onSuccess}
+        />
         <button
           type="button"
           className="kr-btn"

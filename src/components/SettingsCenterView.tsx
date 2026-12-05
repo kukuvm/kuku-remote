@@ -27,6 +27,13 @@ import {
   OfficialAnnouncementsPanel,
   useOfficialAnnouncementsState,
 } from "./UpdateAndAnnouncementCenter";
+import {
+  loadStageShortcutPreferences,
+  saveStageShortcutPreferences,
+  STAGE_PREFS_STORAGE_KEY,
+  STAGE_PREFS_SYNC_EVENT,
+  type StageShortcutPreferences,
+} from "../utils/stageViewportPreferences";
 
 export type SettingsMenuSection =
   | "account"
@@ -133,6 +140,9 @@ function formatTokenCountdown(expiresAtMs?: number): string {
 
 function formatDynamicTokenDisplay(raw: string): string {
   const clean = raw.trim();
+  if (clean.length === 6) {
+    return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+  }
   if (clean.length === 8) {
     return `${clean.slice(0, 4)}-${clean.slice(4)}`;
   }
@@ -470,16 +480,29 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   };
 
   const [remoteChangelogs, setRemoteChangelogs] = useState<PublicChangelogEntry[] | null>(null);
-  const [preferPasswordTab, setPreferPasswordTab] = useState(false);
+  const [stagePrefs, setStagePrefs] = useState<StageShortcutPreferences>(() =>
+    loadStageShortcutPreferences()
+  );
   const isZhLocale = language.toLowerCase().startsWith("zh");
 
   useEffect(() => {
-    if (agentHostStatus && !agentHostStatus.dynamic_token_enabled && agentHostStatus.has_static_pin) {
-      setPreferPasswordTab(true);
-    } else if (agentHostStatus?.dynamic_token_enabled && !agentHostStatus?.has_static_pin) {
-      setPreferPasswordTab(false);
-    }
-  }, [agentHostStatus?.dynamic_token_enabled, agentHostStatus?.has_static_pin]);
+    const syncPrefs = () => setStagePrefs(loadStageShortcutPreferences());
+    const onStorage = (ev: StorageEvent) => {
+      if (!ev.key || ev.key === STAGE_PREFS_STORAGE_KEY) {
+        syncPrefs();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(STAGE_PREFS_SYNC_EVENT, syncPrefs);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(STAGE_PREFS_SYNC_EVENT, syncPrefs);
+    };
+  }, []);
+
+  const updateStagePrefs = useCallback((patch: Partial<StageShortcutPreferences>) => {
+    setStagePrefs((prev) => saveStageShortcutPreferences({ ...prev, ...patch }));
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -1932,272 +1955,220 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         </div>
                       )}
 
-                      {agentHostStatus.self_hosted_security_enforced && (
-                        <div
-                          style={{
-                            padding: "8px 10px",
-                            borderRadius: 9,
-                            background: "rgba(16, 185, 129, 0.12)",
-                            border: "1px solid rgba(16, 185, 129, 0.42)",
-                            fontSize: 11.5,
-                            color: "var(--online-text)",
-                            lineHeight: 1.45,
-                          }}
-                        >
-                          {t("kuku.selfHostedEnforcedBanner")}
+                      {/* Unified Coexisting Auth Policy Banner + Independent Dynamic Code & Custom Password Cards */}
+                      <div
+                        style={{
+                          padding: "9px 11px",
+                          borderRadius: 9,
+                          background: "rgba(16, 185, 129, 0.11)",
+                          border: "1px solid rgba(16, 185, 129, 0.36)",
+                          fontSize: 11.5,
+                          color: "var(--online-text)",
+                          lineHeight: 1.5,
+                          display: "flex",
+                          flexDirection: "column",
+                          gap: 3,
+                        }}
+                      >
+                        <div style={{ fontWeight: 700 }}>
+                          {t("kuku.secUnifiedPolicyBadgeTitle")}
                         </div>
-                      )}
+                        <div style={{ color: "var(--text-secondary)", fontSize: 11 }}>
+                          {t("kuku.secUnifiedPolicyBadgeDesc")}
+                        </div>
+                      </div>
 
-                      {/* Exclusive 2-Way Credential Mode Switcher ("动态安全码 vs 自定义连接密码 二选一") */}
+                      {/* Card 1: 5-Minute Auto-Refreshing Dynamic Security Code */}
                       <div
                         style={{
                           borderTop: "1px solid var(--border-subtle)",
                           paddingTop: 10,
                           display: "flex",
                           flexDirection: "column",
-                          gap: 9,
+                          gap: 8,
                         }}
                       >
-                        <div>
-                          <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
-                            {t("kuku.secCredentialModeTitle")}
+                        <label
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            cursor: "pointer",
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                              {t("kuku.secDynCardTitle")}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                              {t("kuku.secDynCardDesc")}
+                            </div>
                           </div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
-                            {t("kuku.secCredentialModeSub")}
-                          </div>
-                        </div>
+                          <input
+                            type="checkbox"
+                            checked={Boolean(agentHostStatus.dynamic_token_enabled)}
+                            onChange={(e) =>
+                              onUpdateSecurityOptions({
+                                dynamicTokenEnabled: e.target.checked,
+                                manualApprovalEnabled: true,
+                                requireVerifyForSameAccount: false,
+                              })
+                            }
+                          />
+                        </label>
 
-                        {(() => {
-                          const isPasswordModeActive = Boolean(
-                            !agentHostStatus.dynamic_token_enabled && agentHostStatus.has_static_pin
-                          );
-                          const showPasswordPanel = isPasswordModeActive || preferPasswordTab;
-                          return (
-                            <>
-                              <div
+                        {agentHostStatus.dynamic_token_enabled && (
+                          <div
+                            style={{
+                              padding: "10px 12px",
+                              borderRadius: 9,
+                              background: "var(--bg-elevated)",
+                              border: "1px solid var(--accent-border)",
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              flexWrap: "wrap",
+                            }}
+                          >
+                            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
+                              <span
                                 style={{
-                                  display: "grid",
-                                  gridTemplateColumns: "1fr 1fr",
-                                  gap: 6,
-                                  padding: 4,
-                                  borderRadius: 10,
-                                  background: "var(--bg-elevated)",
-                                  border: "1px solid var(--border-subtle)",
+                                  fontSize: 16,
+                                  fontWeight: 700,
+                                  letterSpacing: "0.08em",
+                                  fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                                  color: "var(--accent-text)",
                                 }}
                               >
+                                {agentHostStatus.dynamic_token
+                                  ? formatDynamicTokenDisplay(agentHostStatus.dynamic_token)
+                                  : "— — — —"}
+                              </span>
+                              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                {t("kuku.secDynamicTokenTtl", { time: tokenCountdown })}
+                              </span>
+                            </div>
+                            <div style={{ display: "flex", gap: 6 }}>
+                              {agentHostStatus.dynamic_token && (
                                 <button
                                   type="button"
-                                  className={`kr-btn ${!showPasswordPanel ? "primary" : ""}`}
-                                  style={{ height: 32, minHeight: 32, fontSize: 12, padding: "0 8px" }}
-                                  onClick={() => {
-                                    setPreferPasswordTab(false);
-                                    if (!agentHostStatus.dynamic_token_enabled) {
-                                      onUpdateSecurityOptions({ dynamicTokenEnabled: true });
-                                    }
-                                  }}
+                                  className="kr-btn"
+                                  style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                                  onClick={() => onCopyDynamicToken(agentHostStatus.dynamic_token!)}
                                 >
-                                  {t("kuku.secModeDynamicTab")}
+                                  {t("kuku.secDynamicTokenCopy")}
                                 </button>
-                                <button
-                                  type="button"
-                                  className={`kr-btn ${showPasswordPanel ? "primary" : ""}`}
-                                  style={{ height: 32, minHeight: 32, fontSize: 12, padding: "0 8px" }}
-                                  onClick={() => {
-                                    setPreferPasswordTab(true);
-                                    if (agentHostStatus.has_static_pin && agentHostStatus.dynamic_token_enabled) {
-                                      onUpdateSecurityOptions({ dynamicTokenEnabled: false });
-                                    }
-                                  }}
-                                >
-                                  {t("kuku.secModePasswordTab")}
-                                </button>
-                              </div>
-
-                              {!showPasswordPanel ? (
-                                <div
-                                  style={{
-                                    padding: "10px 12px",
-                                    borderRadius: 9,
-                                    background: "var(--bg-elevated)",
-                                    border: "1px solid var(--accent-border)",
-                                    display: "flex",
-                                    alignItems: "center",
-                                    justifyContent: "space-between",
-                                    gap: 8,
-                                    flexWrap: "wrap",
-                                  }}
-                                >
-                                  <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-                                    <span
-                                      style={{
-                                        fontSize: 16,
-                                        fontWeight: 700,
-                                        letterSpacing: "0.08em",
-                                        fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                                        color: "var(--accent-text)",
-                                      }}
-                                    >
-                                      {agentHostStatus.dynamic_token
-                                        ? formatDynamicTokenDisplay(agentHostStatus.dynamic_token)
-                                        : "— — — —"}
-                                    </span>
-                                    <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                                      {t("kuku.secDynamicTokenTtl", { time: tokenCountdown })}
-                                    </span>
-                                  </div>
-                                  <div style={{ display: "flex", gap: 6 }}>
-                                    {agentHostStatus.dynamic_token && (
-                                      <button
-                                        type="button"
-                                        className="kr-btn"
-                                        style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
-                                        onClick={() => onCopyDynamicToken(agentHostStatus.dynamic_token!)}
-                                      >
-                                        {t("kuku.secDynamicTokenCopy")}
-                                      </button>
-                                    )}
-                                    <button
-                                      type="button"
-                                      className="kr-btn"
-                                      style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
-                                      onClick={onRotateDynamicToken}
-                                    >
-                                      {t("kuku.secDynamicTokenRotate")}
-                                    </button>
-                                  </div>
-                                </div>
-                              ) : (
-                                <div
-                                  style={{
-                                    padding: "10px 12px",
-                                    borderRadius: 9,
-                                    background: "var(--bg-elevated)",
-                                    border: `1px solid ${
-                                      isPasswordModeActive ? "var(--online-border)" : "var(--border-subtle)"
-                                    }`,
-                                    display: "flex",
-                                    flexDirection: "column",
-                                    gap: 8,
-                                  }}
-                                >
-                                  <div
-                                    style={{
-                                      fontSize: 11.5,
-                                      fontWeight: isPasswordModeActive ? 600 : 400,
-                                      color: isPasswordModeActive
-                                        ? "var(--online-text)"
-                                        : "var(--text-secondary)",
-                                      lineHeight: 1.45,
-                                    }}
-                                  >
-                                    {isPasswordModeActive
-                                      ? t("kuku.secModePasswordActiveHint")
-                                      : t("kuku.secModePasswordSetupHint")}
-                                  </div>
-                                  <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                                    <input
-                                      className="kr-input"
-                                      type="password"
-                                      style={{ flex: "1 1 180px", minWidth: 0 }}
-                                      value={agentPinDraft}
-                                      onChange={(e) => setAgentPinDraft(e.target.value)}
-                                      placeholder={
-                                        agentHostStatus.has_static_pin
-                                          ? t("agentShield.pinSetPlaceholderActive")
-                                          : t("agentShield.pinSectionLabel")
-                                      }
-                                    />
-                                    <button
-                                      type="button"
-                                      className="kr-btn primary"
-                                      disabled={agentPinDraft.trim().length < 8}
-                                      onClick={() => {
-                                        onSaveAgentPin(agentPinDraft.trim());
-                                      }}
-                                    >
-                                      {t("kuku.secSaveAndActivatePwdBtn")}
-                                    </button>
-                                    {agentHostStatus.has_static_pin && (
-                                      <button
-                                        type="button"
-                                        className="kr-btn"
-                                        onClick={() => {
-                                          setPreferPasswordTab(false);
-                                          onSaveAgentPin(null);
-                                        }}
-                                      >
-                                        {t("agentShield.pinClearBtn")}
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
                               )}
-                            </>
-                          );
-                        })()}
+                              <button
+                                type="button"
+                                className="kr-btn"
+                                style={{ height: 28, minHeight: 28, padding: "0 10px", fontSize: 11.5 }}
+                                onClick={onRotateDynamicToken}
+                              >
+                                {t("kuku.secDynamicTokenRotate")}
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
 
-                      <label
-                        style={{
-                          borderTop: "1px solid var(--border-subtle)",
-                          paddingTop: 8,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          cursor: "pointer",
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("kuku.secManualApprovalTitle")}
-                          </div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            {t("kuku.secManualApprovalDesc")}
-                          </div>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={Boolean(agentHostStatus.manual_approval_enabled)}
-                          onChange={(e) =>
-                            onUpdateSecurityOptions({ manualApprovalEnabled: e.target.checked })
-                          }
-                        />
-                      </label>
+                      {/* Card 2: Independent Custom Connection Password */}
+                      {(() => {
+                        const hasCustomPwd = Boolean(
+                          agentHostStatus.has_custom_password ?? agentHostStatus.has_static_pin
+                        );
+                        return (
+                          <div
+                            style={{
+                              borderTop: "1px solid var(--border-subtle)",
+                              paddingTop: 10,
+                              display: "flex",
+                              flexDirection: "column",
+                              gap: 8,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <div>
+                                <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                                  {t("kuku.secCustomPwdCardTitle")}
+                                </div>
+                                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                                  {t("kuku.secCustomPwdCardDesc")}
+                                </div>
+                              </div>
+                              <span
+                                className={`kr-badge ${hasCustomPwd ? "online" : ""}`}
+                                style={{ fontSize: 10.5 }}
+                              >
+                                {hasCustomPwd
+                                  ? t("kuku.secCustomPwdBadgeSet")
+                                  : t("kuku.secCustomPwdBadgeUnset")}
+                              </span>
+                            </div>
 
-                      <label
-                        style={{
-                          borderTop: "1px solid var(--border-subtle)",
-                          paddingTop: 8,
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 8,
-                          cursor: agentHostStatus.self_hosted_security_enforced ? "default" : "pointer",
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                            {t("kuku.secSameAccountVerifyTitle")}
+                            <div
+                              style={{
+                                padding: "10px 12px",
+                                borderRadius: 9,
+                                background: "var(--bg-elevated)",
+                                border: `1px solid ${
+                                  hasCustomPwd ? "var(--online-border)" : "var(--border-subtle)"
+                                }`,
+                                display: "flex",
+                                gap: 6,
+                                alignItems: "center",
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <input
+                                className="kr-input"
+                                type="password"
+                                style={{ flex: "1 1 180px", minWidth: 0 }}
+                                value={agentPinDraft}
+                                onChange={(e) => setAgentPinDraft(e.target.value)}
+                                placeholder={
+                                  hasCustomPwd
+                                    ? t("agentShield.pinSetPlaceholderActive")
+                                    : t("agentShield.pinSectionLabel")
+                                }
+                              />
+                              <button
+                                type="button"
+                                className="kr-btn primary"
+                                disabled={agentPinDraft.trim().length < 4}
+                                onClick={() => {
+                                  onSaveAgentPin(agentPinDraft.trim());
+                                }}
+                              >
+                                {hasCustomPwd
+                                  ? t("kuku.secModifyCustomPwdBtn")
+                                  : t("kuku.secSetCustomPwdBtn")}
+                              </button>
+                              {hasCustomPwd && (
+                                <button
+                                  type="button"
+                                  className="kr-btn"
+                                  onClick={() => {
+                                    onSaveAgentPin("");
+                                  }}
+                                >
+                                  {t("agentShield.pinClearBtn")}
+                                </button>
+                              )}
+                            </div>
                           </div>
-                          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                            {t("kuku.secSameAccountVerifyDesc")}
-                          </div>
-                        </div>
-                        <input
-                          type="checkbox"
-                          checked={Boolean(
-                            agentHostStatus.self_hosted_security_enforced ||
-                              agentHostStatus.require_verify_for_same_account
-                          )}
-                          disabled={Boolean(agentHostStatus.self_hosted_security_enforced)}
-                          onChange={(e) =>
-                            onUpdateSecurityOptions({
-                              requireVerifyForSameAccount: e.target.checked,
-                            })
-                          }
-                        />
-                      </label>
+                        );
+                      })()}
 
                       <div
                         style={{
@@ -3305,6 +3276,135 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
                 </button>
               </div>
+
+              {!isMobile && (
+                <div
+                  style={{
+                    marginTop: 4,
+                    paddingTop: 14,
+                    borderTop: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 11,
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("stage.shortcutPrefsTitle")}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("stage.shortcutPrefsDesc")}
+                    </div>
+                  </div>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.prefDoubleTapCtrlTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("stage.prefDoubleTapCtrlDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={stagePrefs.doubleTapCtrlUnlock}
+                      onChange={(e) => updateStagePrefs({ doubleTapCtrlUnlock: e.target.checked })}
+                    />
+                  </label>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.prefDoubleTapEscTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("stage.prefDoubleTapEscDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={stagePrefs.doubleTapEscExit}
+                      onChange={(e) => updateStagePrefs({ doubleTapEscExit: e.target.checked })}
+                    />
+                  </label>
+
+                  <div
+                    style={{
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 5,
+                      padding: "8px 10px",
+                      borderRadius: 9,
+                      background: "var(--bg-elevated)",
+                      border: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                      <span style={{ fontSize: 12, fontWeight: 600 }}>
+                        {t("stage.prefDoubleTapIntervalLabel")}
+                      </span>
+                      <span style={{ fontSize: 11.5, fontVariantNumeric: "tabular-nums", color: "var(--accent-text)", fontWeight: 700 }}>
+                        {stagePrefs.doubleTapIntervalMs} ms
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={200}
+                      max={500}
+                      step={10}
+                      value={stagePrefs.doubleTapIntervalMs}
+                      onChange={(e) =>
+                        updateStagePrefs({
+                          doubleTapIntervalMs: Number(e.target.value),
+                          customIntervalAdjusted: true,
+                        })
+                      }
+                      style={{ width: "100%", accentColor: "var(--accent)" }}
+                    />
+                  </div>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.prefSpaceHandPanTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {t("stage.prefSpaceHandPanDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={stagePrefs.spacebarHandPan}
+                      onChange={(e) => updateStagePrefs({ spacebarHandPan: e.target.checked })}
+                    />
+                  </label>
+                </div>
+              )}
             </div>
           )}
 
@@ -3318,6 +3418,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             <>
               <AppUpdateCard
                 currentVersion={flavorInfo?.app_version ?? "0.1.8.0015"}
+                language={language}
                 t={t}
               />
 

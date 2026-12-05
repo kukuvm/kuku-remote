@@ -37,7 +37,9 @@ pub(crate) fn rustls_client_config() -> io::Result<Arc<rustls::ClientConfig>> {
 }
 
 /// Pure-Rust `rustls::ClientConfig` (bundled `webpki-roots` + `ring`, HTTP/1.1 ALPN) for `reqwest`
-/// on Android where `rustls-platform-verifier-android` is not JVM-initialized by Tauri.
+/// on Android where `rustls-platform-verifier-android` is not JVM-initialized by Tauri, and for
+/// pooled multi-connection OTA range downloads (clones the shared `ClientConfig` so TLS 1.3 session
+/// tickets resume in 0-RTT across parallel range workers while matching `reqwest`'s HTTP/1.1 codec).
 pub(crate) fn rustls_http_client_config() -> io::Result<rustls::ClientConfig> {
     let mut cfg = (*rustls_client_config()?).clone();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -184,6 +186,7 @@ pub async fn accept_ws_upgrade_stream<S: AsyncRead + AsyncWrite + Unpin>(
         .to_owned();
 
     let mut ws_key: Option<String> = None;
+    let mut saw_header_end = false;
     for _ in 0..MAX_HTTP_HEADER_LINES {
         let mut line = String::new();
         let n = tokio::time::timeout(
@@ -193,12 +196,19 @@ pub async fn accept_ws_upgrade_stream<S: AsyncRead + AsyncWrite + Unpin>(
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket handshake timed out"))??;
         if n == 0 || line == "\r\n" || line == "\n" {
+            saw_header_end = true;
             break;
         }
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("sec-websocket-key") {
                 ws_key = Some(v.trim().to_owned());
             }
+    }
+    if !saw_header_end {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP upgrade header count exceeds limit",
+        ));
     }
 
     let mut raw = reader.into_inner();
@@ -332,7 +342,7 @@ pub fn is_private_lan_ip(ip: &std::net::IpAddr) -> bool {
 }
 
 /// Returns true when `v4` is a real public unicast IPv4 (excluding RFC1918 private LAN, loopback,
-/// link-local, CGNAT/Tailscale `100.64.0.0/10`, and Clash/Surge/Mihomo `198.18.0.0/15` Fake-IPs).
+/// link-local, CGNAT/overlay `100.64.0.0/10`, and `198.18.0.0/15` Fake-IP TUN ranges).
 pub fn is_public_unicast_ipv4(v4: std::net::Ipv4Addr) -> bool {
     let o = v4.octets();
     !v4.is_private()
@@ -356,7 +366,7 @@ fn is_fake_tun_ipv4(ip: std::net::IpAddr) -> bool {
 }
 
 /// Resolves real public `A` records directly over the physical hardware NIC (`223.5.5.5:53` &
-/// `119.29.29.29:53`) when OS DNS is hijacked by a Clash/Surge/Mihomo `198.18.0.0/15` Fake-IP TUN,
+/// `119.29.29.29:53`) when OS DNS is intercepted by a `198.18.0.0/15` Fake-IP TUN interface,
 /// allowing domestic Cloud/Relay domains to bypass overseas VPN tunnels while keeping the Fake-IP
 /// fallback intact for genuinely proxy-only destinations.
 async fn resolve_real_ipv4_via_physical_dns(
@@ -591,13 +601,24 @@ fn abort_losing_tcp_stream(stream: TcpStream) {
     drop(stream);
 }
 
+fn abort_losing_ws_reader(reader: BufReader<WsStream>) {
+    match reader.into_inner() {
+        WsStream::Plain(tcp) => abort_losing_tcp_stream(tcp),
+        WsStream::Tls(tls) => {
+            let (tcp, _) = tls.into_inner();
+            abort_losing_tcp_stream(tcp);
+        }
+        WsStream::Udp(udp) => drop(udp),
+    }
+}
+
 fn ecmp_race_width_for_ip(ip: &std::net::IpAddr) -> usize {
     if ip.is_loopback() {
         1
     } else if is_private_lan_ip(ip) {
         ECMP_RACE_WIDTH_LAN
     } else {
-        // Public WAN IPv4/IPv6, Carrier CGNAT / Tailscale (`100.64.0.0/10`), SD-WAN overlays
+        // Public WAN IPv4/IPv6, Carrier CGNAT / `100.64.0.0/10` SD-WAN overlays
         ECMP_RACE_WIDTH_WAN
     }
 }
@@ -682,9 +703,9 @@ where
 
 /// Connects a single candidate `TcpStream` with pre-SYN `4 MiB` window scaling across macOS, Windows, and Linux:
 /// 1. When `sock_addr` matches a local **physical** NIC (`IP_BOUND_IF` / `IP_UNICAST_IF`), dials the
-///    hardware wire immediately at `t = 0ms` (`<1.5ms` LAN bypass past Clash/Surge/Wintun/tun0);
+///    hardware wire immediately at `t = 0ms` (`<1.5ms` LAN bypass past userspace TUN proxy interfaces);
 /// 2. **Automatic Virtual-NIC Fallback**: if the physical NIC fails or does not complete within
-///    `120ms` (e.g. VLAN isolation or peer reachable only over Tailscale/ZeroTier/WireGuard/VPN),
+///    `120ms` (e.g. VLAN isolation or peer reachable only over a virtual overlay / VPN adapter),
 ///    concurrently races the virtual NIC / OS routing table so whichever NIC achieves P2P wins!
 async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
     let tcp = match sock_addr.ip() {
@@ -820,16 +841,43 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
         let lookup = tokio::time::timeout(timeout, tokio::net::lookup_host(tcp_addr))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS lookup timed out"))??;
-        let mut resolved: Vec<SocketAddr> = lookup.collect();
+        let resolved: Vec<SocketAddr> = lookup.collect();
         if resolved.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::AddrNotAvailable,
                 format!("no resolved addresses for {tcp_addr}"),
             ));
         }
-        // Prefer IPv4 first when dual-stack latency is similar to avoid broken IPv6 blackholes.
-        resolved.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
-        // If OS DNS returned a Clash/Surge/Mihomo Fake-IP (`198.18.0.0/15`), query real public `A`
+        // Interleave IPv4 & IPv6 candidates per RFC 8305 Happy Eyeballs v2 (`[v4_0, v6_0, v4_1, v6_1, ...]`,
+        // starting with IPv4 first to avoid broken IPv6 blackholes while ensuring `take(6)` never
+        // starves IPv6 behind 6+ CDN IPv4 `A` records!).
+        let mut v4_list = Vec::new();
+        let mut v6_list = Vec::new();
+        for sa in resolved {
+            if sa.is_ipv4() {
+                v4_list.push(sa);
+            } else {
+                v6_list.push(sa);
+            }
+        }
+        let mut interleaved = Vec::with_capacity(v4_list.len() + v6_list.len());
+        let mut i4 = v4_list.into_iter();
+        let mut i6 = v6_list.into_iter();
+        loop {
+            let a4 = i4.next();
+            let a6 = i6.next();
+            if a4.is_none() && a6.is_none() {
+                break;
+            }
+            if let Some(v4) = a4 {
+                interleaved.push(v4);
+            }
+            if let Some(v6) = a6 {
+                interleaved.push(v6);
+            }
+        }
+        let mut resolved = interleaved;
+        // If OS DNS returned a `198.18.0.0/15` Fake-IP TUN address, query real public `A`
         // records over the physical NIC (`223.5.5.5` / `119.29.29.29`) and try real direct IPs first
         // while keeping the Fake-IP fallback for genuinely blocked/overseas domains!
         if resolved.iter().any(|a| is_fake_tun_ipv4(a.ip()))
@@ -865,11 +913,22 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
 
     let addr_key = tcp_addr.to_owned();
     tokio::time::timeout(timeout, async move {
-        let mut set: tokio::task::JoinSet<(SocketAddr, io::Result<TcpStream>)> =
-            tokio::task::JoinSet::new();
+        #[allow(clippy::type_complexity)]
+        let mut set: tokio::task::JoinSet<(
+            SocketAddr,
+            io::Result<RacedSocketGuard<TcpStream, fn(TcpStream)>>,
+        )> = tokio::task::JoinSet::new();
+        let spawn_guarded = |set: &mut tokio::task::JoinSet<_>, target: SocketAddr| {
+            set.spawn(async move {
+                let res = connect_tuned_tcp_addr(target)
+                    .await
+                    .map(|s| RacedSocketGuard::new(s, abort_losing_tcp_stream as fn(TcpStream)));
+                (target, res)
+            });
+        };
         let mut iter = addrs.into_iter().take(6);
         if let Some(first) = iter.next() {
-            set.spawn(async move { (first, connect_tuned_tcp_addr(first).await) });
+            spawn_guarded(&mut set, first);
         }
         let rest: Vec<SocketAddr> = iter.collect();
         if !rest.is_empty() {
@@ -881,16 +940,15 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
                 tokio::select! {
                     biased;
                     joined = set.join_next(), if !set.is_empty() => {
-                        if let Some(Ok((winner, Ok(stream)))) = joined {
+                        if let Some(Ok((winner, Ok(stream_guard)))) = joined {
                             set.abort_all();
                             promote_winning_addr(&addr_key, winner);
-                            return Ok(stream);
+                            return Ok(stream_guard.take());
                         }
                         if !rest_launched {
                             rest_launched = true;
                             for addr in &rest {
-                                let a = *addr;
-                                set.spawn(async move { (a, connect_tuned_tcp_addr(a).await) });
+                                spawn_guarded(&mut set, *addr);
                             }
                         } else if set.is_empty() {
                             return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "all resolved endpoints unreachable"));
@@ -899,18 +957,17 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
                     _ = &mut stagger, if !rest_launched => {
                         rest_launched = true;
                         for addr in &rest {
-                            let a = *addr;
-                            set.spawn(async move { (a, connect_tuned_tcp_addr(a).await) });
+                            spawn_guarded(&mut set, *addr);
                         }
                     }
                 }
             }
         }
         while let Some(res) = set.join_next().await {
-            if let Ok((winner, Ok(stream))) = res {
+            if let Ok((winner, Ok(stream_guard))) = res {
                 set.abort_all();
                 promote_winning_addr(&addr_key, winner);
-                return Ok(stream);
+                return Ok(stream_guard.take());
             }
         }
         Err(io::Error::new(io::ErrorKind::ConnectionRefused, "TCP connect failed"))
@@ -998,14 +1055,18 @@ pub async fn client_ws_connect_with_caps(
              Sec-WebSocket-Key: {key}\r\n\r\n"
         );
 
-        let mut reader = BufReader::new(stream);
+        let mut reader_guard = RacedSocketGuard::new(
+            BufReader::new(stream),
+            abort_losing_ws_reader as fn(BufReader<WsStream>),
+        );
+        let reader = reader_guard.inner.as_mut().expect("ws reader guard active");
         reader.get_mut().write_all(req.as_bytes()).await?;
         reader.get_mut().flush().await?;
 
         let mut status_line = String::new();
         let status_n = tokio::time::timeout(
             Duration::from_secs(10),
-            read_bounded_line(&mut reader, &mut status_line),
+            read_bounded_line(reader, &mut status_line),
         )
         .await
         .map_err(|_| {
@@ -1023,15 +1084,17 @@ pub async fn client_ws_connect_with_caps(
 
         let mut got_accept = None;
         let mut relay_caps: Option<kuku_proto::RelayTransportCapabilities> = None;
+        let mut saw_header_end = false;
         for _ in 0..MAX_HTTP_HEADER_LINES {
             let mut line = String::new();
             let n = tokio::time::timeout(
                 Duration::from_secs(10),
-                read_bounded_line(&mut reader, &mut line),
+                read_bounded_line(reader, &mut line),
             )
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket header timeout"))??;
             if n == 0 || line == "\r\n" || line == "\n" {
+                saw_header_end = true;
                 break;
             }
             if let Some((k, v)) = line.split_once(':') {
@@ -1045,6 +1108,12 @@ pub async fn client_ws_connect_with_caps(
                 }
             }
         }
+        if !saw_header_end {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebSocket response header count exceeds limit",
+            ));
+        }
 
         if got_accept.as_deref() != Some(expected_accept.as_str()) {
             return Err(io::Error::new(
@@ -1053,8 +1122,9 @@ pub async fn client_ws_connect_with_caps(
             ));
         }
 
-        let leftover = reader.buffer().to_vec();
-        let raw = reader.into_inner();
+        let finished_reader = reader_guard.take();
+        let leftover = finished_reader.buffer().to_vec();
+        let raw = finished_reader.into_inner();
         Ok((raw, leftover, relay_caps))
     })
     .await
@@ -1119,9 +1189,23 @@ pub fn try_pop_ws_frame_stateful(
             return Ok(None);
         }
         let fin = (buf[0] & 0x80) != 0;
+        let rsv = buf[0] & 0x70;
         let opcode = buf[0] & 0x0f;
+        if rsv != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebSocket non-zero RSV bits without negotiated extension",
+            ));
+        }
         let masked = (buf[1] & 0x80) != 0;
         let mut payload_len = (buf[1] & 0x7f) as usize;
+        // RFC 6455 §5.5: Control frames (0x8..=0xF) MUST NOT be fragmented and MUST have payload <= 125 bytes.
+        if (opcode & 0x08) != 0 && (!fin || payload_len > 125) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid fragmented or oversized WebSocket control frame",
+            ));
+        }
         let mut offset = 2usize;
 
         if payload_len == 126 {
@@ -1149,7 +1233,9 @@ pub fn try_pop_ws_frame_stateful(
         }
 
         let mask_len = if masked { 4 } else { 0 };
-        let total = offset + mask_len + payload_len;
+        let Some(total) = offset.checked_add(mask_len).and_then(|v| v.checked_add(payload_len)) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "WebSocket frame length overflow"));
+        };
         if buf.len() < total {
             return Ok(None);
         }
@@ -1164,6 +1250,9 @@ pub fn try_pop_ws_frame_stateful(
             payload.copy_from_slice(&buf[offset..offset + payload_len]);
         }
         buf.drain(..total);
+        if buf.is_empty() && buf.capacity() > 256 * 1024 {
+            buf.shrink_to(64 * 1024);
+        }
 
         // Control frames (0x8..=0xA) can arrive interleaved between fragments per RFC 6455.
         match opcode {
@@ -1450,5 +1539,21 @@ mod tests {
         .await
         .unwrap();
         assert!(winner3 < 8, "must fall back to Round 1 winner when Round 2 is not faster");
+    }
+
+    #[test]
+    fn rfc6455_decoder_rejects_oversized_or_fragmented_control_frames_and_nonzero_rsv() {
+        // 1. Non-zero RSV1 bit (`0xC2`) without negotiated extension must be rejected
+        let mut bad_rsv = vec![0xC2, 0x02, 0xAA, 0xBB];
+        assert!(try_pop_ws_frame(&mut bad_rsv).is_err());
+
+        // 2. Fragmented Ping (`FIN=0, opcode=0x9`) must be rejected immediately
+        let mut frag_ping = vec![0x09, 0x02, 0x01, 0x02];
+        assert!(try_pop_ws_frame(&mut frag_ping).is_err());
+
+        // 3. Oversized Ping (`payload_len = 126` > 125-byte RFC 6455 control limit) must be rejected
+        //    at the 2-byte header without waiting for or allocating payload!
+        let mut huge_ping = vec![0x89, 126, 0x10, 0x00];
+        assert!(try_pop_ws_frame(&mut huge_ping).is_err());
     }
 }

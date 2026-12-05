@@ -16,7 +16,6 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Base64
-import android.view.WindowManager
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
 import androidx.core.app.ActivityCompat
@@ -35,8 +34,6 @@ import com.kukuvm.remote.KukuPipBridge
 import com.kukuvm.remote.KukuWindowInsetsBridge
 import java.io.File
 import java.lang.ref.WeakReference
-import kotlin.math.max
-import kotlin.math.roundToInt
 
 @InvokeArg
 class AgentInstallArgs {
@@ -69,6 +66,14 @@ class AgentTouchArgs {
     var phase: String = "down" // "down" | "move" | "up" | "cancel"
     var normX: Float = 0.5f
     var normY: Float = 0.5f
+}
+
+@InvokeArg
+class AgentWheelScrollArgs {
+    var anchorNormX: Float = 0.5f
+    var anchorNormY: Float = 0.5f
+    var deltaNormX: Float = 0f
+    var deltaNormY: Float = 0f
 }
 
 @InvokeArg
@@ -130,6 +135,11 @@ class AgentGuardSyncArgs {
     var activeCount: Int = 0
     var controllerName: String = ""
     var activityLabel: String = ""
+    var pendingRequestId: String = ""
+    var pendingClientName: String = ""
+    var pendingClientPlatform: String = ""
+    var pendingPeerAddr: String = ""
+    var pendingExpiresAtMs: Long = 0L
 }
 
 @InvokeArg
@@ -142,16 +152,12 @@ class AgentPipArgs {
 /**
  * Tauri 2 Android Agent Plugin (`com.kukuvm.remote.agent` & `.full`, `docs/08` §6.2).
  *
- * Powers both Android-to-Android direct mutual control and Apple (`macOS`/`iOS`)-to-Android
- * control with hardware `MediaCodec` H.264 streaming, 10-slot Accessibility multitouch,
- * system clipboard/app launch/volume/wake/lock, and mandatory anti-spy kill switches.
+ * Powers Android-to-Android and Desktop/iOS-to-Android remote control with hardware
+ * `MediaCodec` H.264/HEVC up to 120Hz streaming, 10-slot Accessibility multitouch,
+ * smooth wheel scrolling, clipboard/app launch/volume/wake/lock, and hardware disconnect switches.
  */
 @TauriPlugin
 class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
-
-    private val disconnectListener: (String) -> Unit = { reason ->
-        pendingDisconnectReason.set(reason)
-    }
 
     override fun load(webView: WebView) {
         super.load(webView)
@@ -159,7 +165,8 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         runCatching { activity.getExternalFilesDir("diagnostics")?.mkdirs() }
         KukuNativeBridge.ensureLoaded()
         KukuWindowInsetsBridge.attach(activity, webView)
-        KukuAccessibilityService.registerEmergencyDisconnectListener(disconnectListener)
+        KukuAccessibilityService.registerEmergencyDisconnectListener(staticDisconnectListener)
+        KukuAccessibilityService.registerApprovalDecisionListener(staticApprovalDecisionListener)
     }
 
     @Command
@@ -193,12 +200,14 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         val a11yNow = svc != null
         val screenOff = pm?.isInteractive == false
         val charging = bm?.isCharging == true
+        val maxRefreshHz = KukuMediaProjectionService.queryMaxDisplayRefreshHz(activity)
         KukuNativeBridge.onAgentStatus(
             capturing = capturingNow,
             a11yGranted = a11yNow,
             screenOff = screenOff,
             batteryPercent = batteryPct ?: -1,
             charging = charging,
+            maxRefreshHz = maxRefreshHz,
         )
         val ret = JSObject()
         ret.put("accessibilityEnabled", a11yNow)
@@ -211,6 +220,8 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         }
         ret.put("mediaProjectionActive", capturingNow)
         ret.put("h264Active", KukuMediaProjectionService.isH264Active())
+        ret.put("audioCaptureActive", KukuMediaProjectionService.isAudioCaptureActive())
+        ret.put("maxRefreshHz", maxRefreshHz)
         ret.put("batteryWhitelist", pm?.isIgnoringBatteryOptimizations(activity.packageName) == true)
         ret.put("biometricAvailable", queryBiometricCached())
         ret.put("manufacturer", Build.MANUFACTURER)
@@ -222,6 +233,11 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         if (!pendingReason.isNullOrBlank()) {
             ret.put("pendingDisconnectReason", pendingReason)
         }
+        val approvalDec = pendingApprovalDecision.getAndSet(null)
+        if (approvalDec != null && approvalDec.first.isNotBlank()) {
+            ret.put("pendingApprovalRequestId", approvalDec.first)
+            ret.put("pendingApprovalAccepted", approvalDec.second)
+        }
         invoke.resolve(ret)
     }
 
@@ -229,9 +245,13 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
     fun syncRemoteGuardState(invoke: Invoke) {
         val args = invoke.parseArgs(AgentGuardSyncArgs::class.java)
         KukuAccessibilityService.updateRemoteGuardState(
-            args.activeCount,
-            args.controllerName,
-            args.activityLabel,
+            count = args.activeCount,
+            controllerName = args.controllerName,
+            activityLabel = args.activityLabel,
+            pendingRequestId = args.pendingRequestId,
+            pendingClientName = args.pendingClientName,
+            pendingClientPlatform = args.pendingClientPlatform,
+            pendingExpiresAtMs = args.pendingExpiresAtMs,
         )
         KukuMediaProjectionService.updateLiveSessionNotice(
             args.activeCount,
@@ -243,17 +263,32 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         if (!pendingReason.isNullOrBlank()) {
             ret.put("pendingDisconnectReason", pendingReason)
         }
+        val approvalDec = pendingApprovalDecision.getAndSet(null)
+        if (approvalDec != null && approvalDec.first.isNotBlank()) {
+            ret.put("pendingApprovalRequestId", approvalDec.first)
+            ret.put("pendingApprovalAccepted", approvalDec.second)
+        }
         invoke.resolve(ret)
     }
 
     @Command
     fun requestScreenCapture(invoke: Invoke) {
         if (KukuMediaProjectionService.isCapturing()) {
+            KukuMediaProjectionService.ensureAudioCapture()
             val ret = JSObject()
             ret.put("capturing", true)
             invoke.resolve(ret)
             return
         }
+        val mpm = activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (mpm == null) {
+            invoke.reject("MediaProjectionManager unavailable on this device")
+            return
+        }
+        startActivityForResult(invoke, mpm.createScreenCaptureIntent(), "onMediaProjectionResult")
+    }
+
+    private fun requestOptionalCaptureRuntimePermissions() {
         val neededPerms = mutableListOf<String>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -266,47 +301,42 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         ) {
             neededPerms.add(Manifest.permission.RECORD_AUDIO)
         }
-        if (neededPerms.isNotEmpty()) {
-            runCatching {
-                ActivityCompat.requestPermissions(
-                    activity,
-                    neededPerms.toTypedArray(),
-                    1903,
-                )
+        if (neededPerms.isEmpty()) return
+        runCatching {
+            ActivityCompat.requestPermissions(
+                activity,
+                neededPerms.toTypedArray(),
+                1903,
+            )
+        }
+        // Attach optional internal AudioPlaybackCapture automatically once the user accepts the
+        // runtime RECORD_AUDIO sheet without requiring a second MediaProjection prompt.
+        Thread({
+            for (delayMs in longArrayOf(1200L, 2000L, 3000L)) {
+                runCatching { Thread.sleep(delayMs) }
+                if (!KukuMediaProjectionService.isCapturing() ||
+                    KukuMediaProjectionService.isAudioCaptureActive()
+                ) {
+                    break
+                }
+                if (ContextCompat.checkSelfPermission(activity, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                ) {
+                    KukuMediaProjectionService.ensureAudioCapture()
+                    break
+                }
             }
+        }, "kuku-audio-perm-followup").apply {
+            isDaemon = true
+            start()
         }
-        val mpm = activity.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
-        if (mpm == null) {
-            invoke.reject("MediaProjectionManager unavailable on this device")
-            return
-        }
-        startActivityForResult(invoke, mpm.createScreenCaptureIntent(), "onMediaProjectionResult")
     }
 
     @ActivityCallback
     private fun onMediaProjectionResult(invoke: Invoke, result: ActivityResult) {
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
-            val dm = activity.resources.displayMetrics
-            val rawW: Int
-            val rawH: Int
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val wm = activity.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-                val bounds = wm.currentWindowMetrics.bounds
-                rawW = bounds.width().coerceAtLeast(360)
-                rawH = bounds.height().coerceAtLeast(360)
-            } else {
-                rawW = dm.widthPixels.coerceAtLeast(360)
-                rawH = dm.heightPixels.coerceAtLeast(360)
-            }
-            val longEdge = max(rawW, rawH)
-            var scale = if (longEdge > 1920) 1920.0 / longEdge else 1.0
-            val shortScaled = minOf(rawW, rawH) * scale
-            if (shortScaled > 1080.0) {
-                scale *= 1080.0 / shortScaled
-            }
-            val capW = ((rawW * scale).roundToInt().coerceAtLeast(360)) and -2
-            val capH = ((rawH * scale).roundToInt().coerceAtLeast(360)) and -2
+            val (capW, capH, capDpi) = KukuMediaProjectionService.computeCaptureBoundsForContext(activity)
 
             val svcIntent = Intent(activity, KukuMediaProjectionService::class.java).apply {
                 action = KukuMediaProjectionService.ACTION_START
@@ -314,7 +344,7 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
                 putExtra(KukuMediaProjectionService.EXTRA_RESULT_DATA, data)
                 putExtra(KukuMediaProjectionService.EXTRA_WIDTH, capW)
                 putExtra(KukuMediaProjectionService.EXTRA_HEIGHT, capH)
-                putExtra(KukuMediaProjectionService.EXTRA_DPI, dm.densityDpi.coerceIn(120, 640))
+                putExtra(KukuMediaProjectionService.EXTRA_DPI, capDpi)
             }
             val startRes = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -326,6 +356,9 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             if (startRes.isFailure) {
                 invoke.reject(startRes.exceptionOrNull()?.message ?: "failed to start screen capture service")
                 return
+            }
+            activity.runOnUiThread {
+                requestOptionalCaptureRuntimePermissions()
             }
             Thread {
                 var waited = 0
@@ -358,6 +391,25 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             else -> PointerPhase.CANCEL
         }
         val ok = svc.dispatchNormalizedTouch(args.pointerId, phase, args.normX, args.normY)
+        val ret = JSObject()
+        ret.put("ok", ok)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun dispatchWheelScroll(invoke: Invoke) {
+        val svc = KukuAccessibilityService.instance
+        if (svc == null) {
+            invoke.reject("accessibility service not enabled")
+            return
+        }
+        val args = invoke.parseArgs(AgentWheelScrollArgs::class.java)
+        val ok = svc.dispatchNormalizedWheelScroll(
+            args.anchorNormX,
+            args.anchorNormY,
+            args.deltaNormX,
+            args.deltaNormY,
+        )
         val ret = JSObject()
         ret.put("ok", ok)
         invoke.resolve(ret)
@@ -459,9 +511,10 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
             if (!seen.add(pkg)) continue
             val label = runCatching { ri.loadLabel(pm).toString() }.getOrDefault(pkg)
             val appInfo = ri.activityInfo?.applicationInfo
+            @Suppress("DEPRECATION")
+            val legacyGameFlag = appInfo != null && (appInfo.flags and ApplicationInfo.FLAG_IS_GAME) != 0
             val isGame = appInfo != null &&
-                (appInfo.category == ApplicationInfo.CATEGORY_GAME ||
-                    (appInfo.flags and ApplicationInfo.FLAG_IS_GAME) != 0)
+                (appInfo.category == ApplicationInfo.CATEGORY_GAME || legacyGameFlag)
             val versionName = runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     pm.getPackageInfo(pkg, PackageManager.PackageInfoFlags.of(0L)).versionName
@@ -804,6 +857,14 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
 
     companion object {
         private val pendingDisconnectReason = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        private val pendingApprovalDecision =
+            java.util.concurrent.atomic.AtomicReference<Pair<String, Boolean>?>(null)
+        private val staticDisconnectListener: (String) -> Unit = { reason ->
+            pendingDisconnectReason.set(reason)
+        }
+        private val staticApprovalDecisionListener: (String, Boolean) -> Unit = { reqId, accepted ->
+            pendingApprovalDecision.set(reqId to accepted)
+        }
         @Volatile
         private var pendingSelfUpdateApk: File? = null
         @Volatile

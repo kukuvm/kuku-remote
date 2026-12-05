@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use kuku_core::{BUILTIN_PROFILES, InputDomainEvent, KeymapProfile, TouchSlotCommand, builtin_profile};
@@ -56,6 +56,36 @@ pub fn get_build_flavor_info(state: State<'_, RemoteAppState>) -> BuildFlavorInf
     }
 }
 
+/// Persists `AccountSessionView` while enforcing zero-disk-footprint rules for temporary sessions:
+/// - When `session.signed_in && session.trust_mode == "temporary"`, wipes `cloud_session.json` and
+///   writes a blank `AccountSessionView::default()` to `account.json`, then restores `session.lease`
+///   into process RAM (`set_active_cloud_lease`) so outbound KRP handshakes carry `account_lease`.
+/// - Otherwise delegates to `save_account`, persisting `account.json` and updating `active_cloud_lease`.
+pub(crate) fn persist_account_respecting_trust_mode(
+    data_dir: &Path,
+    session: &AccountSessionView,
+) {
+    if session.signed_in && session.trust_mode == "temporary" {
+        clear_cloud_session(data_dir);
+        save_account(data_dir, &AccountSessionView::default());
+        kuku_remote::set_active_cloud_lease(session.lease.clone());
+    } else {
+        save_account(data_dir, session);
+    }
+}
+
+/// Defensively restores `kuku_remote::active_cloud_lease()` from `state.account` when empty so
+/// in-memory-only temporary sessions never drift before an outbound KRP handshake.
+pub(crate) fn ensure_active_cloud_lease_synced(state: &RemoteAppState) {
+    if kuku_remote::active_cloud_lease().is_none()
+        && let Ok(acc) = state.account.read()
+        && acc.signed_in
+        && let Some(ref lease) = acc.lease
+    {
+        kuku_remote::set_active_cloud_lease(Some(lease.clone()));
+    }
+}
+
 pub(crate) fn sync_account_from_cloud_handle(state: &RemoteAppState) -> Option<AccountSessionView> {
     let (latest_prof, latest_policy) = {
         let ch = state.cloud_handle.lock().ok()?;
@@ -93,7 +123,7 @@ pub(crate) fn sync_account_from_cloud_handle(state: &RemoteAppState) -> Option<A
     if let Ok(mut g) = state.account.write() {
         *g = updated.clone();
     }
-    save_account(&state.data_dir, &updated);
+    persist_account_respecting_trust_mode(&state.data_dir, &updated);
     Some(updated)
 }
 
@@ -372,7 +402,17 @@ async fn sign_in_pioneer_account_inner(
     if let Ok(mut g) = state.account.write() {
         *g = session.clone();
     }
-    save_account(&state.data_dir, &session);
+    persist_account_respecting_trust_mode(&state.data_dir, &session);
+    if kuku_remote::trusted_cloud_authority_pubkey().is_none()
+        && let Some(ref url) = session.cloud_url
+    {
+        let url_for_pk = url.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Ok(pk) = CloudClient::new(&url_for_pk).fetch_authority_pubkey().await {
+                kuku_remote::set_trusted_cloud_authority_pubkey(Some(&pk));
+            }
+        });
+    }
     Ok(session)
 }
 
@@ -404,6 +444,15 @@ pub(crate) fn activate_logged_in_session(
             );
         } else {
             clear_cloud_session(&state.data_dir);
+            kuku_remote::set_active_cloud_lease(Some(res.lease.clone()));
+        }
+        if kuku_remote::trusted_cloud_authority_pubkey().is_none() {
+            let url_for_pk = url.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(pk) = CloudClient::new(&url_for_pk).fetch_authority_pubkey().await {
+                    kuku_remote::set_trusted_cloud_authority_pubkey(Some(&pk));
+                }
+            });
         }
 
         #[cfg(all(
@@ -516,12 +565,7 @@ pub(crate) fn activate_logged_in_session(
     if let Ok(mut g) = state.account.write() {
         *g = session.clone();
     }
-    if is_temp {
-        clear_cloud_session(&state.data_dir);
-        save_account(&state.data_dir, &AccountSessionView::default());
-    } else {
-        save_account(&state.data_dir, &session);
-    }
+    persist_account_respecting_trust_mode(&state.data_dir, &session);
     session
 }
 
@@ -580,6 +624,44 @@ pub async fn start_desktop_qr_login(
     state: State<'_, RemoteAppState>,
 ) -> Result<crate::qr_login::DesktopQrLoginChallengeView, String> {
     crate::qr_login::start_desktop_qr_challenge(&state, cloud_url).await
+}
+
+#[tauri::command]
+pub async fn list_control_oauth_providers(
+    cloud_url: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<Vec<kuku_proto::PublicOAuthProviderBrief>, String> {
+    crate::app_sso::list_oauth_providers(&state, cloud_url).await
+}
+
+#[tauri::command]
+pub async fn start_control_app_sso_login(
+    app: AppHandle,
+    provider_hint: Option<String>,
+    cloud_url: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::app_sso::AppSsoChallengeView, String> {
+    Box::pin(crate::app_sso::start_app_sso_flow(
+        &app,
+        &state,
+        provider_hint,
+        cloud_url,
+    ))
+    .await
+}
+
+#[tauri::command]
+pub async fn poll_control_app_sso_login(
+    app: AppHandle,
+    ticket_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<crate::app_sso::AppSsoChallengeView, String> {
+    Box::pin(crate::app_sso::poll_app_sso_flow(&app, &state, &ticket_id)).await
+}
+
+#[tauri::command]
+pub fn cancel_control_app_sso_login() {
+    crate::app_sso::cancel_app_sso_flow();
 }
 
 #[tauri::command]
@@ -656,6 +738,7 @@ pub async fn remote_sign_out_desktop_device(
     }
 
     // 2. If LAN addresses are known and not yet signed out, dial fast KRP LAN RPC to sign out immediately
+    ensure_active_cloud_lease_synced(&state);
     let (acc_url, acc_tok, acc_uid) = state
         .account
         .read()
@@ -771,16 +854,18 @@ async fn refresh_cloud_policy_inner(
     if let Ok(mut g) = state.account.write() {
         *g = updated.clone();
     }
-    let _ = save_cloud_session(
-        &state.data_dir,
-        &PersistedCloudSession {
-            cloud_base_url: url,
-            access_token: tok,
-            refresh_token: updated.refresh_token.clone().unwrap_or_default(),
-            lease: refreshed.lease,
-        },
-    );
-    save_account(&state.data_dir, &updated);
+    if !(updated.signed_in && updated.trust_mode == "temporary") {
+        let _ = save_cloud_session(
+            &state.data_dir,
+            &PersistedCloudSession {
+                cloud_base_url: url,
+                access_token: tok,
+                refresh_token: updated.refresh_token.clone().unwrap_or_default(),
+                lease: refreshed.lease,
+            },
+        );
+    }
+    persist_account_respecting_trust_mode(&state.data_dir, &updated);
     Ok(updated)
 }
 
@@ -810,20 +895,23 @@ async fn refresh_cloud_session_inner(
     } else {
         res.refresh_token.clone()
     };
-    let _ = save_cloud_session(
-        &state.data_dir,
-        &PersistedCloudSession {
-            cloud_base_url: url.clone(),
-            access_token: res.access_token.clone(),
-            refresh_token: next_refresh.clone(),
-            lease: res.lease.clone(),
-        },
-    );
     let (cur_trust, cur_idle) = state
         .account
         .read()
         .map(|a| (a.trust_mode.clone(), a.temp_idle_timeout_mins))
         .unwrap_or_else(|_| ("trusted".into(), 30));
+    let is_temp = cur_trust == "temporary";
+    if !is_temp {
+        let _ = save_cloud_session(
+            &state.data_dir,
+            &PersistedCloudSession {
+                cloud_base_url: url.clone(),
+                access_token: res.access_token.clone(),
+                refresh_token: next_refresh.clone(),
+                lease: res.lease.clone(),
+            },
+        );
+    }
     let view = AccountSessionView {
         signed_in: true,
         email: Some(res.email),
@@ -832,7 +920,7 @@ async fn refresh_cloud_session_inner(
         cloud_url: Some(url),
         device_id: state.device_id.clone(),
         access_token: Some(res.access_token),
-        refresh_token: Some(next_refresh),
+        refresh_token: if is_temp { None } else { Some(next_refresh) },
         lease: Some(res.lease),
         policy: res.policy,
         cloud_online: false,
@@ -843,7 +931,7 @@ async fn refresh_cloud_session_inner(
     if let Ok(mut g) = state.account.write() {
         *g = view.clone();
     }
-    save_account(&state.data_dir, &view);
+    persist_account_respecting_trust_mode(&state.data_dir, &view);
     try_auto_restore_agent_hosting(&state);
     sync_cloud_mesh_registration_inner(&state);
     Ok(view)
@@ -880,7 +968,7 @@ async fn update_account_profile_inner(
         if let Ok(mut g) = state.account.write() {
             *g = updated.clone();
         }
-        save_account(&state.data_dir, &updated);
+        persist_account_respecting_trust_mode(&state.data_dir, &updated);
         return Ok(updated);
     }
     let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
@@ -894,7 +982,7 @@ async fn update_account_profile_inner(
     if let Ok(mut g) = state.account.write() {
         *g = updated.clone();
     }
-    save_account(&state.data_dir, &updated);
+    persist_account_respecting_trust_mode(&state.data_dir, &updated);
     Ok(updated)
 }
 
@@ -1075,6 +1163,7 @@ async fn connect_cloud_relay_node_inner(
     if target_device_id.trim() == state.device_id {
         return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
+    ensure_active_cloud_lease_synced(&state);
     let (url_opt, token_opt, uid_opt) = state
         .account
         .read()
@@ -1090,11 +1179,18 @@ async fn connect_cloud_relay_node_inner(
         return Err("sign in to KuKu Cloud first to open a Relay session".into());
     };
 
+    let local_client_name = crate::resolve_local_device_name(&state.data_dir);
     let ticket = CloudClient::new(&url)
-        .open_relay_session_with_node(&tok, &target_device_id, preferred_official_node_id.as_deref())
+        .open_relay_session_with_controller(
+            &tok,
+            Some(&state.device_id),
+            Some(&local_client_name),
+            Some(current_os_label()),
+            &target_device_id,
+            preferred_official_node_id.as_deref(),
+        )
         .await?;
 
-    let local_client_name = crate::resolve_local_device_name(&state.data_dir);
     let client = KrpRemoteClient::connect_via_relay_with_account(
         &ticket.controller_ws_url(),
         TransportPathKind::OfficialRelay,
@@ -1117,6 +1213,7 @@ async fn connect_cloud_relay_node_inner(
         policy: ticket.policy,
         targets: client.cached_targets(),
     };
+    state.clear_silent_upgrade_backoff(&client.host_id);
     if let Ok(mut map) = state.clients.lock()
         && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
             prev.disconnect();
@@ -1236,6 +1333,7 @@ async fn connect_self_hosted_room_node_inner(
     security_pin: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<ConnectedHostView, String> {
+    ensure_active_cloud_lease_synced(&state);
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
     let client = connect_self_hosted_room(
         &ws_url,
@@ -1262,6 +1360,7 @@ async fn connect_self_hosted_room_node_inner(
         policy: client.cached_policy(),
         targets: client.cached_targets(),
     };
+    state.clear_silent_upgrade_backoff(&client.host_id);
     if let Ok(mut map) = state.clients.lock()
         && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
             prev.disconnect();
@@ -1461,6 +1560,7 @@ async fn connect_private_cloud_peer_id_inner(
     {
         return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
+    ensure_active_cloud_lease_synced(&state);
 
     let pin_opt = security_pin.filter(|s| !s.trim().is_empty());
     let lock_key = if clean_code.is_empty() {
@@ -1564,6 +1664,7 @@ async fn connect_private_cloud_peer_id_inner(
                 policy: client.cached_policy(),
                 targets: client.cached_targets(),
             };
+            state.clear_silent_upgrade_backoff(&client.host_id);
             if let Ok(mut map) = state.clients.lock()
                 && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client))
             {
@@ -1598,6 +1699,7 @@ async fn connect_private_cloud_peer_id_inner(
                     policy: client.cached_policy(),
                     targets: client.cached_targets(),
                 };
+                state.clear_silent_upgrade_backoff(&client.host_id);
                 if let Ok(mut map) = state.clients.lock()
                     && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client))
                 {
@@ -1639,6 +1741,7 @@ async fn connect_private_cloud_peer_id_inner(
                 policy: client.cached_policy(),
                 targets: client.cached_targets(),
             };
+            state.clear_silent_upgrade_backoff(&client.host_id);
             if let Ok(mut map) = state.clients.lock()
                 && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client))
             {
@@ -1691,6 +1794,7 @@ async fn connect_private_cloud_peer_id_inner(
             policy: client.cached_policy(),
             targets: client.cached_targets(),
         };
+        state.clear_silent_upgrade_backoff(&client.host_id);
         if let Ok(mut map) = state.clients.lock()
             && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
                 prev.disconnect();
@@ -1775,6 +1879,7 @@ async fn connect_private_cloud_peer_id_inner(
         policy: client.cached_policy(),
         targets: client.cached_targets(),
     };
+    state.clear_silent_upgrade_backoff(&client.host_id);
     if let Ok(mut map) = state.clients.lock()
         && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
             prev.disconnect();
@@ -1847,6 +1952,7 @@ async fn smart_connect_mesh_node_inner(
     {
         stale.disconnect();
     }
+    ensure_active_cloud_lease_synced(&state);
     let (url_opt, token_opt, self_uid_opt) = state
         .account
         .read()
@@ -1910,6 +2016,7 @@ async fn smart_connect_mesh_node_inner(
         policy: client.cached_policy(),
         targets: client.cached_targets(),
     };
+    state.clear_silent_upgrade_backoff(&client.host_id);
     if let Ok(mut map) = state.clients.lock()
         && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
             prev.disconnect();
@@ -1944,6 +2051,9 @@ async fn reset_remote_network_stack_inner(
         // Ignore non-interface Chromium `navigator.connection` downlink/RTT updates so live
         // streams are never evicted or forced into reconnect loops!
         return Ok(false);
+    }
+    if let Ok(mut backoff) = state.silent_upgrade_backoff.lock() {
+        backoff.clear();
     }
     if let Ok(mut map) = state.clients.lock() {
         if let Some(hid) = evict_host_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
@@ -2075,6 +2185,7 @@ async fn connect_remote_host_inner(
                 targets: existing.cached_targets(),
             });
         }
+    ensure_active_cloud_lease_synced(&state);
     let (token_opt, acc_uid_opt) = state
         .account
         .read()
@@ -2168,6 +2279,7 @@ async fn connect_remote_host_inner(
         targets: client.cached_targets(),
     };
 
+    state.clear_silent_upgrade_backoff(&client.host_id);
     if let Ok(mut map) = state.clients.lock()
         && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
             prev.disconnect();
@@ -2208,10 +2320,15 @@ pub fn disconnect_remote_host(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) {
+    state.clear_all_streams_for_host(&host_id);
+    state.clear_silent_upgrade_backoff(&host_id);
     if let Ok(mut map) = state.clients.lock()
         && let Some(c) = map.remove(&host_id) {
             c.disconnect();
         }
+    if crate::pointer_lock::is_pointer_locked() {
+        crate::pointer_lock::restore_pointer_lock_unconditional();
+    }
     close_remote_windows_for_host(&app, &host_id);
     let _ = app.emit(
         "remote-host-manually-disconnected",
@@ -2251,6 +2368,7 @@ pub fn remove_saved_bookmark(
 
 pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle) {
     let mut kicked: Vec<(String, String)> = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
     if let Ok(mut map) = state.clients.lock() {
         map.retain(|_, c| {
             if c.was_kicked_by_host() {
@@ -2259,12 +2377,23 @@ pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle)
                     .unwrap_or_else(|| "被控端用户已主动断开本次远程连接".to_owned());
                 kicked.push((c.host_id.clone(), reason));
                 false
+            } else if !c.is_connected() {
+                dropped.push(c.host_id.clone());
+                false
             } else {
                 true
             }
         });
     }
+    for hid in dropped {
+        state.clear_silent_upgrade_backoff(&hid);
+        let _ = app.emit(
+            "remote-host-transport-dropped",
+            serde_json::json!({ "host_id": hid }),
+        );
+    }
     for (hid, reason) in kicked {
+        state.clear_silent_upgrade_backoff(&hid);
         close_remote_windows_for_host(app, &hid);
         crate::desktop_tray::show_main_window(app, Some("devices"));
         let _ = app.emit(
@@ -2286,6 +2415,11 @@ pub fn list_connected_hosts(
     // Evict dropped/crashed peers automatically so all clients clear stale cards and can auto-reconnect
     // without requiring a manual "Disconnect" click.
     map.retain(|_, c| c.is_connected());
+    if let Ok(mut backoff) = state.silent_upgrade_backoff.lock()
+        && !backoff.is_empty()
+    {
+        backoff.retain(|hid, _| map.contains_key(hid));
+    }
     let mut views: Vec<ConnectedHostView> = map
         .values()
         .map(|c| ConnectedHostView {
@@ -2350,9 +2484,11 @@ pub async fn subscribe_remote_stream(
     max_fps: Option<u32>,
     prefer_h264: Option<bool>,
     prefer_hevc: Option<bool>,
+    window: tauri::WebviewWindow,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
     let client = get_client(&state, &host_id)?;
+    state.record_window_stream(window.label(), &host_id);
     kuku_proto::record_crash_breadcrumb(&format!(
         "subscribe_stream(platform={}, fps={}, h264={}, hevc={})",
         client.host_platform,
@@ -2386,8 +2522,16 @@ pub async fn subscribe_remote_stream(
 #[tauri::command]
 pub async fn unsubscribe_remote_stream(
     host_id: String,
+    window: tauri::WebviewWindow,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<(), String> {
+    state.clear_window_stream(window.label(), Some(&host_id));
+    if state.has_any_other_window_viewing_host(&app, &host_id, Some(window.label())) {
+        // Another live standalone or main stage window is actively displaying `host_id` —
+        // never pause the remote host's video stream out from under an open viewer!
+        return Ok(());
+    }
     let Ok(client) = get_client(&state, &host_id) else {
         return Ok(());
     };
@@ -2440,6 +2584,7 @@ async fn reconnect_host_via_relay_inner(
             }
 
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
+    ensure_active_cloud_lease_synced(&state);
 
     // Only allow manual switching to Customer's own Private Self-Hosted Relay (never force paid Official Relay)
     let cfg_opt = state
@@ -2459,6 +2604,15 @@ async fn reconnect_host_via_relay_inner(
             pin_opt,
         )
         .await?;
+        let existing_for_clone = state
+            .clients
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&client.host_id).cloned())
+            .filter(|c| c.is_connected());
+        if let Some(ref prev_cli) = existing_for_clone {
+            client.clone_stream_state_from(prev_cli).await;
+        }
         let view = ConnectedHostView {
             host_id: client.host_id.clone(),
             host_name: client.host_name.clone(),
@@ -2470,6 +2624,7 @@ async fn reconnect_host_via_relay_inner(
             policy: client.cached_policy(),
             targets: client.cached_targets(),
         };
+        state.clear_silent_upgrade_backoff(&client.host_id);
         if let Ok(mut map) = state.clients.lock()
             && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
                 prev.disconnect();
@@ -2532,6 +2687,102 @@ fn compute_local_nic_hash_cached() -> u64 {
     compute_local_nic_hash_uncached()
 }
 
+/// Exponential backoff schedule (`8s -> 20s -> 45s -> 120s -> 300s` cap) applied after each failed
+/// background Relay-to-DirectP2P upgrade probe when local NICs have not changed.
+pub(crate) fn silent_upgrade_probe_backoff_duration(failures: u32) -> std::time::Duration {
+    let secs = match failures {
+        0 | 1 => 8,
+        2 => 20,
+        3 => 45,
+        4 => 120,
+        _ => 300,
+    };
+    std::time::Duration::from_secs(secs)
+}
+
+/// Throttled backoff (`30s -> 60s -> 120s` cap) for nudging `rebind_udp_fast_path()` when `KRP-UDP`
+/// is blocked by a firewall/NAT and local NICs have not changed.
+pub(crate) fn udp_rebind_backoff_duration(rebind_failures: u32) -> std::time::Duration {
+    let secs = match rebind_failures {
+        0 | 1 => 30,
+        2 => 60,
+        _ => 120,
+    };
+    std::time::Duration::from_secs(secs)
+}
+
+fn record_silent_upgrade_failure(state: &RemoteAppState, host_id: &str) {
+    let now = std::time::Instant::now();
+    if let Ok(mut g) = state.silent_upgrade_backoff.lock() {
+        let entry = g
+            .entry(host_id.to_owned())
+            .or_insert(crate::SilentUpgradeBackoffState {
+                failures: 0,
+                next_allowed_at: now,
+                last_udp_rebind_at: None,
+                udp_rebind_failures: 0,
+            });
+        entry.failures = entry.failures.saturating_add(1);
+        entry.next_allowed_at = now + silent_upgrade_probe_backoff_duration(entry.failures);
+    }
+}
+
+fn maybe_rebind_udp_throttled(
+    state: &RemoteAppState,
+    host_id: &str,
+    client: &KrpRemoteClient,
+    did_nic_change: bool,
+) {
+    if client.is_udp_active() && !did_nic_change {
+        if let Ok(mut g) = state.silent_upgrade_backoff.lock()
+            && let Some(entry) = g.get_mut(host_id)
+        {
+            entry.udp_rebind_failures = 0;
+        }
+        return;
+    }
+    let now = std::time::Instant::now();
+    let should_rebind = if let Ok(mut g) = state.silent_upgrade_backoff.lock() {
+        let entry = g
+            .entry(host_id.to_owned())
+            .or_insert(crate::SilentUpgradeBackoffState {
+                failures: 0,
+                next_allowed_at: now,
+                last_udp_rebind_at: None,
+                udp_rebind_failures: 0,
+            });
+        if did_nic_change {
+            entry.last_udp_rebind_at = Some(now);
+            entry.udp_rebind_failures = 1;
+            true
+        } else {
+            match entry.last_udp_rebind_at {
+                None => {
+                    entry.last_udp_rebind_at = Some(now);
+                    entry.udp_rebind_failures = 1;
+                    true
+                }
+                Some(prev_at) => {
+                    let wait = udp_rebind_backoff_duration(entry.udp_rebind_failures);
+                    if now.saturating_duration_since(prev_at) >= wait {
+                        entry.last_udp_rebind_at = Some(now);
+                        entry.udp_rebind_failures = entry.udp_rebind_failures.saturating_add(1);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        }
+    } else {
+        did_nic_change
+    };
+
+    if should_rebind {
+        let _ = client.rebind_udp_fast_path();
+    }
+}
+
 /// Silently attempts to promote an active Relay session (or WAN session after joining Wi-Fi LAN)
 /// onto a zero-relay Direct P2P / LAN + `KRP-UDP` connection without interrupting the live stream!
 /// Pre-warms the stream subscription & first IDR keyframe before swapping `state.clients` and
@@ -2589,6 +2840,137 @@ async fn try_silent_upgrade_connection_inner(
     if !existing.is_connected() {
         return Ok(None);
     }
+    ensure_active_cloud_lease_synced(&state);
+
+    let did_nic_change = nic_changed.unwrap_or(false);
+
+    // Case A: Already on DirectP2p
+    if existing.transport_kind == TransportPathKind::DirectP2p {
+        let on_private_lan = is_private_lan_endpoint_str(&existing.addr);
+        if on_private_lan {
+            maybe_rebind_udp_throttled(&state, clean_hid, &existing, did_nic_change);
+            return Ok(None);
+        }
+        // On WAN DirectP2p: if local NICs just changed (e.g. phone switched from 5G IPv6 to home Wi-Fi),
+        // silently check if the host is reachable directly on local physical LAN!
+        if did_nic_change {
+            kuku_remote::invalidate_udp_preflight_cache();
+            let pin_opt = security_pin
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    state.bookmarks.read().ok().and_then(|bms| {
+                        bms.iter()
+                            .find(|b| b.host_id == clean_hid)
+                            .and_then(|b| b.security_pin.clone())
+                    })
+                });
+            let (url_opt, token_opt, self_uid_opt) = state
+                .account
+                .read()
+                .map(|a| {
+                    (
+                        a.cloud_url.clone(),
+                        a.access_token.clone(),
+                        a.lease.as_ref().map(|l| l.user_id.clone()),
+                    )
+                })
+                .unwrap_or((None, None, None));
+            let standby_sh = state
+                .standby_sh_config
+                .read()
+                .ok()
+                .and_then(|g| g.clone())
+                .or_else(|| load_standby_self_hosted(&state.data_dir));
+            let effective_uid = self_uid_opt.or_else(|| {
+                standby_sh
+                    .as_ref()
+                    .filter(|_| url_opt.is_none())
+                    .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
+            });
+            let local_client_name = crate::resolve_local_device_name(&state.data_dir);
+            if let Some(lan_addr) =
+                kuku_remote::discovery::probe_lan_peer_instant(clean_hid, &[], 180).await
+                && let Ok(Ok(lan_client)) = tokio::time::timeout(
+                    std::time::Duration::from_millis(650),
+                    KrpRemoteClient::connect_with_account(
+                        &lan_addr,
+                        &local_client_name,
+                        current_os_label(),
+                        pin_opt,
+                        token_opt,
+                        effective_uid,
+                    ),
+                )
+                .await
+            {
+                if lan_client.host_id == clean_hid {
+                    lan_client.clone_stream_state_from(&existing).await;
+                    let view = ConnectedHostView {
+                        host_id: lan_client.host_id.clone(),
+                        host_name: lan_client.host_name.clone(),
+                        host_platform: lan_client.host_platform.clone(),
+                        addr: lan_client.addr.clone(),
+                        connected: lan_client.is_connected(),
+                        transport_kind: TransportPathKind::DirectP2p,
+                        rtt_ms: lan_client.handshake_rtt_ms,
+                        policy: lan_client.cached_policy(),
+                        targets: lan_client.cached_targets(),
+                    };
+                    let mut swapped = false;
+                    if let Ok(mut map) = state.clients.lock()
+                        && map
+                            .get(clean_hid)
+                            .is_some_and(|cur| Arc::ptr_eq(cur, &existing) && cur.is_connected())
+                    {
+                        map.insert(clean_hid.to_owned(), Arc::clone(&lan_client));
+                        swapped = true;
+                    }
+                    if swapped {
+                        state.clear_silent_upgrade_backoff(clean_hid);
+                        existing.disconnect();
+                        return Ok(Some(view));
+                    } else {
+                        lan_client.disconnect();
+                    }
+                } else {
+                    lan_client.disconnect();
+                }
+            }
+        }
+        maybe_rebind_udp_throttled(&state, clean_hid, &existing, did_nic_change);
+        return Ok(None);
+    }
+
+    // Case B: Currently on Official Cloud Relay or Self-Hosted Relay -> silently probe LAN + WAN P2P
+    // under strict per-host exponential backoff (`8s -> 20s -> 45s -> 120s -> 300s` cap) so blocked
+    // NAT/firewall environments never experience 5-second HTTPS/UDP/smart_connect storms!
+    let now = std::time::Instant::now();
+    if did_nic_change {
+        if let Ok(mut g) = state.silent_upgrade_backoff.lock() {
+            let entry = g
+                .entry(clean_hid.to_owned())
+                .or_insert(crate::SilentUpgradeBackoffState {
+                    failures: 0,
+                    next_allowed_at: now,
+                    last_udp_rebind_at: None,
+                    udp_rebind_failures: 0,
+                });
+            entry.failures = 0;
+            entry.next_allowed_at = now;
+        }
+        kuku_remote::invalidate_udp_preflight_cache();
+    } else {
+        let blocked_by_backoff = state
+            .silent_upgrade_backoff
+            .lock()
+            .ok()
+            .and_then(|g| g.get(clean_hid).map(|st| now < st.next_allowed_at))
+            .unwrap_or(false);
+        if blocked_by_backoff {
+            maybe_rebind_udp_throttled(&state, clean_hid, &existing, false);
+            return Ok(None);
+        }
+    }
 
     let pin_opt = security_pin
         .filter(|s| !s.trim().is_empty())
@@ -2628,76 +3010,6 @@ async fn try_silent_upgrade_connection_inner(
             .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
     });
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
-
-    // Case A: Already on DirectP2p
-    if existing.transport_kind == TransportPathKind::DirectP2p {
-        let on_private_lan = is_private_lan_endpoint_str(&existing.addr);
-        if on_private_lan {
-            if !existing.is_udp_active() || nic_changed.unwrap_or(false) {
-                let _ = existing.rebind_udp_fast_path();
-            }
-            return Ok(None);
-        }
-        // On WAN DirectP2p: if local NICs just changed (e.g. phone switched from 5G IPv6 to home Wi-Fi),
-        // silently check if the host is reachable directly on local physical LAN!
-        if nic_changed.unwrap_or(false) {
-            kuku_remote::invalidate_udp_preflight_cache();
-            if let Some(lan_addr) =
-                kuku_remote::discovery::probe_lan_peer_instant(clean_hid, &[], 180).await
-                && let Ok(Ok(lan_client)) = tokio::time::timeout(
-                    std::time::Duration::from_millis(650),
-                    KrpRemoteClient::connect_with_account(
-                        &lan_addr,
-                        &local_client_name,
-                        current_os_label(),
-                        pin_opt,
-                        token_opt.clone(),
-                        effective_uid.clone(),
-                    ),
-                )
-                .await
-                {
-                    if lan_client.host_id == clean_hid {
-                        lan_client.clone_stream_state_from(&existing).await;
-                        let view = ConnectedHostView {
-                            host_id: lan_client.host_id.clone(),
-                            host_name: lan_client.host_name.clone(),
-                            host_platform: lan_client.host_platform.clone(),
-                            addr: lan_client.addr.clone(),
-                            connected: lan_client.is_connected(),
-                            transport_kind: TransportPathKind::DirectP2p,
-                            rtt_ms: lan_client.handshake_rtt_ms,
-                            policy: lan_client.cached_policy(),
-                            targets: lan_client.cached_targets(),
-                        };
-                        let mut swapped = false;
-                        if let Ok(mut map) = state.clients.lock()
-                            && map
-                                .get(clean_hid)
-                                .is_some_and(|cur| Arc::ptr_eq(cur, &existing) && cur.is_connected())
-                            {
-                                map.insert(clean_hid.to_owned(), Arc::clone(&lan_client));
-                                swapped = true;
-                            }
-                        if swapped {
-                            existing.disconnect();
-                            return Ok(Some(view));
-                        } else {
-                            lan_client.disconnect();
-                        }
-                    } else {
-                        lan_client.disconnect();
-                    }
-                }
-        }
-        if !existing.is_udp_active() || nic_changed.unwrap_or(false) {
-            let _ = existing.rebind_udp_fast_path();
-        }
-        return Ok(None);
-    }
-
-    // Case B: Currently on Official Cloud Relay or Self-Hosted Relay -> silently probe LAN + WAN P2P!
-    kuku_remote::invalidate_udp_preflight_cache();
     let cloud_client = url_opt.as_deref().map(CloudClient::new);
 
     let mut fresh_node_opt: Option<MeshNodeSummary> = None;
@@ -2750,15 +3062,14 @@ async fn try_silent_upgrade_connection_inner(
     )
     .await
     else {
-        // Direct path not yet reachable; if Relay UDP isn't active yet, nudge Relay KRP-UDP too
-        if !existing.is_udp_active() || nic_changed.unwrap_or(false) {
-            let _ = existing.rebind_udp_fast_path();
-        }
+        record_silent_upgrade_failure(&state, clean_hid);
+        maybe_rebind_udp_throttled(&state, clean_hid, &existing, did_nic_change);
         return Ok(None);
     };
 
     if direct_client.host_id != clean_hid {
         direct_client.disconnect();
+        record_silent_upgrade_failure(&state, clean_hid);
         return Ok(None);
     }
 
@@ -2787,6 +3098,7 @@ async fn try_silent_upgrade_connection_inner(
             swapped = true;
         }
     if swapped {
+        state.clear_silent_upgrade_backoff(clean_hid);
         existing.disconnect();
         Ok(Some(view))
     } else {
@@ -3015,6 +3327,76 @@ pub async fn send_remote_key_combo(
 }
 
 #[tauri::command]
+pub async fn submit_pending_connect_auth(
+    attempt_id: Option<String>,
+    host_id: Option<String>,
+    security_pin: String,
+    trust_device: Option<bool>,
+) -> Result<(), String> {
+    Box::pin(async move {
+        kuku_remote::submit_pending_auth(
+            attempt_id.as_deref(),
+            host_id.as_deref(),
+            &security_pin,
+            trust_device,
+        )
+        .await
+    })
+    .await
+}
+
+#[tauri::command]
+pub fn cancel_pending_connect_auth(
+    attempt_id: Option<String>,
+    host_id: Option<String>,
+) -> Result<(), String> {
+    let _ = kuku_remote::cancel_pending_auth(attempt_id.as_deref(), host_id.as_deref());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_native_pointer_lock(
+    window: tauri::WebviewWindow,
+    locked: bool,
+    fix_x_pct: Option<f64>,
+    fix_y_pct: Option<f64>,
+) -> Result<bool, String> {
+    crate::pointer_lock::set_pointer_lock(
+        &window,
+        locked,
+        fix_x_pct.unwrap_or(0.5),
+        fix_y_pct.unwrap_or(0.5),
+    )
+}
+
+#[tauri::command]
+pub async fn set_remote_cursor_capture(
+    host_id: String,
+    target_id: String,
+    capture_cursor: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    Box::pin(async move {
+        let client = get_client(&state, &host_id)?;
+        client.set_cursor_capture(&target_id, capture_cursor).await
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn release_remote_modifiers(
+    host_id: String,
+    target_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<(), String> {
+    Box::pin(async move {
+        let client = get_client(&state, &host_id)?;
+        client.release_all_modifiers_and_inputs(&target_id).await
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn set_remote_auto_clipboard(
     host_id: String,
     enabled: bool,
@@ -3043,18 +3425,49 @@ pub struct RemoteSessionLiveMeta {
     pub fec_recovered: u64,
     pub quality_tier: u8,
     pub session_state: String,
+    #[serde(default)]
+    pub targets_hash: u64,
+}
+
+fn compute_targets_topology_hash(targets: &[RemoteTargetSummary]) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut h = FNV_OFFSET ^ (targets.len() as u64);
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(FNV_PRIME);
+    };
+    for t in targets {
+        for &b in t.id.as_bytes() {
+            mix(u64::from(b));
+        }
+        for &b in t.status.as_bytes() {
+            mix(u64::from(b));
+        }
+        mix(u64::from(t.resolution.0));
+        mix(u64::from(t.resolution.1));
+        mix(u64::from(t.refresh_rate));
+    }
+    // Fit within IEEE-754 53-bit exact safe integer range for JS `number` comparison (`!==`).
+    (h & 0x001F_FFFF_FFFF_FFFF).max(1)
 }
 
 #[tauri::command]
 pub fn poll_remote_live_meta(
     host_id: String,
     since_clipboard_seq: u64,
+    app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> Result<RemoteSessionLiveMeta, String> {
     let client = get_client(&state, &host_id)?;
+    if !client.is_connected() {
+        evict_kicked_remote_hosts(&state, &app);
+        return Err("REMOTE_HOST_DISCONNECTED".into());
+    }
     let cur = client.latest_cursor_shape();
     let clip = client.pushed_clipboard_since(since_clipboard_seq);
     let telem = client.pipeline_telemetry();
+    let targets_hash = compute_targets_topology_hash(&client.cached_targets());
     let session_state = if telem.degraded {
         "degraded"
     } else if telem.still_mode {
@@ -3080,6 +3493,7 @@ pub fn poll_remote_live_meta(
         fec_recovered: telem.fec_recovered,
         quality_tier: telem.quality_tier,
         session_state: session_state.to_owned(),
+        targets_hash,
     })
 }
 
@@ -3130,10 +3544,16 @@ pub fn send_remote_hid_key(
     usb_hid_usage: u16,
     pressed: bool,
     modifiers: Option<u8>,
+    lock_flags: Option<u8>,
     state: State<'_, RemoteAppState>,
 ) -> Result<(), String> {
     let client = get_client(&state, &host_id)?;
-    client.send_hid_key_with_modifiers(usb_hid_usage, pressed, modifiers.unwrap_or(0))
+    client.send_hid_key_with_locks(
+        usb_hid_usage,
+        pressed,
+        modifiers.unwrap_or(0),
+        lock_flags.unwrap_or(0),
+    )
 }
 
 #[tauri::command]
@@ -3233,6 +3653,7 @@ async fn ensure_remote_app_ready_inner(
     let client = match existing {
         Some(c) if c.is_connected() => c,
         _ => {
+            ensure_active_cloud_lease_synced(&state);
             let bookmark = state
                 .bookmarks
                 .read()
@@ -3802,24 +4223,23 @@ pub async fn open_vm_remote_window(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    if let Ok(client) = get_client(&state, &host_id)
-        && client.is_connected()
-            && let Some(tg) = client.cached_targets().into_iter().find(|t| t.id == target_id)
-                && (tg.status == "running" || tg.status == "online") {
-                    let fps = tg.refresh_rate.max(60);
-                    let tid = target_id.clone();
-                    tauri::async_runtime::spawn(async move {
-                        let _ = client.subscribe_stream(&tid, fps).await;
-                    });
-                }
-    spawn_vm_remote_window(
+    let created_new = spawn_vm_remote_window(
         &app,
         &host_id,
         &target_id,
         title.as_deref().unwrap_or(&target_id),
         width.unwrap_or(1280),
         height.unwrap_or(720),
-    )
+    )?;
+    if !created_new
+        && let Ok(client) = get_client(&state, &host_id)
+        && client.is_connected()
+    {
+        // Reusing an already-open window: request an immediate IDR keyframe without clobbering
+        // its negotiated H.264/HEVC codec list with a codec-less `subscribe_stream` call.
+        let _ = client.request_keyframe();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3830,12 +4250,14 @@ pub async fn close_current_remote_window(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<(), String> {
-    let tracked = untrack_remote_vm_window(window.label());
+    let tracked = untrack_remote_vm_window(&app, window.label());
     if disconnect_host.unwrap_or(true) {
         let resolved_host = host_id
             .filter(|s| !s.trim().is_empty())
             .or_else(|| tracked.as_ref().map(|(h, _, _)| h.clone()));
         if let Some(hid) = resolved_host {
+            state.clear_all_streams_for_host(&hid);
+            state.clear_silent_upgrade_backoff(&hid);
             if let Ok(mut map) = state.clients.lock()
                 && let Some(c) = map.remove(&hid) {
                     c.disconnect();
@@ -3921,6 +4343,7 @@ pub(crate) fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostSt
             emergency_revoked_count: 0,
             requires_pin: false,
             has_static_pin: false,
+            has_custom_password: false,
             dynamic_token_enabled: false,
             dynamic_token: None,
             dynamic_token_expires_at_ms: 0,
@@ -4291,6 +4714,7 @@ pub(crate) fn stop_all_agent_sessions_inner(
             emergency_revoked_count: 0,
             requires_pin: false,
             has_static_pin: false,
+            has_custom_password: false,
             dynamic_token_enabled: false,
             dynamic_token: None,
             dynamic_token_expires_at_ms: 0,
@@ -5277,7 +5701,7 @@ async fn check_app_update_inner(
     let slot = current_update_platform_slot();
     let native_ver = kuku_proto::native_build_version();
     let effective_ver = kuku_proto::app_display_version();
-    CloudClient::new(&base)
+    let view = CloudClient::new(&base)
         .check_smart_app_update(
             "kuku-remote",
             slot,
@@ -5286,10 +5710,14 @@ async fn check_app_update_inner(
             kuku_proto::KUKU_REMOTE_IPC_ABI,
             crate::ota_updater::is_split_ota_allowed(),
         )
-        .await
+        .await?;
+    if let Ok(mut guard) = state.cached_update_check.write() {
+        *guard = Some((base, effective_ver, view.clone(), std::time::Instant::now()));
+    }
+    Ok(view)
 }
 
-fn open_platform_external_url(app: &AppHandle, clean: &str) -> Result<(), String> {
+pub(crate) fn open_platform_external_url(app: &AppHandle, clean: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         let _ = app;
@@ -5380,16 +5808,46 @@ async fn download_and_install_app_update_inner(
     let slot = current_update_platform_slot();
     let native_ver = kuku_proto::native_build_version();
     let effective_ver = kuku_proto::app_display_version();
-    let info = CloudClient::new(&base)
-        .check_smart_app_update(
-            "kuku-remote",
-            slot,
-            &native_ver,
-            &effective_ver,
-            kuku_proto::KUKU_REMOTE_IPC_ABI,
-            crate::ota_updater::is_split_ota_allowed(),
-        )
-        .await?;
+    let cached_fresh = state
+        .cached_update_check
+        .read()
+        .ok()
+        .and_then(|g| {
+            let (ref c_base, ref c_ver, ref view, ts) = *g.as_ref()?;
+            if c_base == &base
+                && c_ver == &effective_ver
+                && view.has_update
+                && ts.elapsed() < std::time::Duration::from_secs(90)
+            {
+                Some(view.clone())
+            } else {
+                None
+            }
+        });
+    let info = match cached_fresh {
+        Some(cached) => cached,
+        None => {
+            let fetched = CloudClient::new(&base)
+                .check_smart_app_update(
+                    "kuku-remote",
+                    slot,
+                    &native_ver,
+                    &effective_ver,
+                    kuku_proto::KUKU_REMOTE_IPC_ABI,
+                    crate::ota_updater::is_split_ota_allowed(),
+                )
+                .await?;
+            if let Ok(mut guard) = state.cached_update_check.write() {
+                *guard = Some((
+                    base.clone(),
+                    effective_ver.clone(),
+                    fetched.clone(),
+                    std::time::Instant::now(),
+                ));
+            }
+            fetched
+        }
+    };
 
     // 1. Tier 1: Sub-second `UI OTA` hot-update (Desktop + Website Android `full`/`agent`, 0 installer!)
     #[cfg(not(any(
@@ -5400,12 +5858,16 @@ async fn download_and_install_app_update_inner(
         && let Some(ref bundle) = info.ota_ui_bundle
     {
         let ver = crate::ota_updater::download_and_stage_ui_bundle(
+            Some(&app),
             &state.data_dir,
             &base,
             bundle,
             &info.authority_pubkey_hex,
         )
         .await?;
+        if let Ok(mut guard) = state.cached_update_check.write() {
+            *guard = None;
+        }
         return Ok(format!("ui_hot_applied:{ver}"));
     }
 
@@ -5481,9 +5943,46 @@ async fn download_and_install_app_update_inner(
                 .to_owned()
         };
         let dest = state.data_dir.join("updates").join(&safe_name);
-        let saved =
-            CloudClient::download_verified_release_package(&info.download_url, &info.sha256, &dest)
-                .await?;
+        let ver_for_prog = info.latest_version.clone();
+        let app_for_prog = app.clone();
+        let saved = crate::ota_updater::download_verified_ota_artifact_with_progress(
+            &info.download_url,
+            &info.sha256,
+            &dest,
+            move |dl, tot, bps| {
+                crate::ota_updater::emit_app_update_progress(
+                    Some(&app_for_prog),
+                    "downloading",
+                    &ver_for_prog,
+                    dl,
+                    tot,
+                    bps,
+                    "正在高速下载完整更新安装包...",
+                );
+            },
+        )
+        .await
+        .inspect_err(|e| {
+            crate::ota_updater::emit_app_update_progress(
+                Some(&app),
+                "error",
+                &info.latest_version,
+                0,
+                0,
+                0,
+                e,
+            );
+        })?;
+        let saved_len = std::fs::metadata(&saved).map(|m| m.len()).unwrap_or(0);
+        crate::ota_updater::emit_app_update_progress(
+            Some(&app),
+            "applying",
+            &info.latest_version,
+            saved_len,
+            saved_len,
+            0,
+            "已完成校验，正在启动系统安装程序...",
+        );
 
         #[cfg(target_os = "macos")]
         {
@@ -6424,6 +6923,18 @@ mod ipc_stack_budget_tests {
                 "submit_anonymous_crash_report",
                 ret_sz_6::<_, _, _, _, _, St, _>(submit_anonymous_crash_report),
             ),
+            (
+                "submit_pending_connect_auth",
+                ret_sz_4::<_, _, _, _, _>(submit_pending_connect_auth),
+            ),
+            (
+                "set_remote_cursor_capture",
+                ret_sz_4::<_, _, _, St, _>(set_remote_cursor_capture),
+            ),
+            (
+                "release_remote_modifiers",
+                ret_sz_3::<_, _, St, _>(release_remote_modifiers),
+            ),
         ];
 
         for &(name, sz) in checks {
@@ -6432,5 +6943,215 @@ mod ipc_stack_budget_tests {
                 "Tauri async command `{name}` Future is {sz} B (> 1024 B limit); wrap in `Box::pin(...)` to prevent Android 1 MiB IPC thread stack overflow!"
             );
         }
+    }
+
+    #[test]
+    fn silent_upgrade_and_udp_rebind_backoff_schedules_enforce_anti_storm_caps() {
+        assert_eq!(
+            silent_upgrade_probe_backoff_duration(1),
+            std::time::Duration::from_secs(8)
+        );
+        assert_eq!(
+            silent_upgrade_probe_backoff_duration(2),
+            std::time::Duration::from_secs(20)
+        );
+        assert_eq!(
+            silent_upgrade_probe_backoff_duration(3),
+            std::time::Duration::from_secs(45)
+        );
+        assert_eq!(
+            silent_upgrade_probe_backoff_duration(4),
+            std::time::Duration::from_secs(120)
+        );
+        assert_eq!(
+            silent_upgrade_probe_backoff_duration(5),
+            std::time::Duration::from_secs(300)
+        );
+        assert_eq!(
+            silent_upgrade_probe_backoff_duration(99),
+            std::time::Duration::from_secs(300)
+        );
+
+        assert_eq!(
+            udp_rebind_backoff_duration(1),
+            std::time::Duration::from_secs(30)
+        );
+        assert_eq!(
+            udp_rebind_backoff_duration(2),
+            std::time::Duration::from_secs(60)
+        );
+        assert_eq!(
+            udp_rebind_backoff_duration(3),
+            std::time::Duration::from_secs(120)
+        );
+        assert_eq!(
+            udp_rebind_backoff_duration(50),
+            std::time::Duration::from_secs(120)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, RwLock};
+
+    #[test]
+    fn temporary_trust_mode_preserves_ram_lease_without_disk_leak() {
+        // Deterministically serialize after `agent_host::tests::signed_lease_same_account_zero_prompt_and_coexisting_credentials`
+        // (which mutates the process-global `ACTIVE_CLOUD_LEASE` singleton) whenever `role-agent` tests run in the same binary.
+        let has_filter_excluding_agent_host = std::env::args()
+            .skip(1)
+            .filter(|a| !a.starts_with('-'))
+            .any(|f| {
+                !"agent_host::tests::signed_lease_same_account_zero_prompt_and_coexisting_credentials"
+                    .contains(f.as_str())
+            });
+        if !has_filter_excluding_agent_host && cfg!(feature = "role-agent") {
+            let wait_start = std::time::Instant::now();
+            while wait_start.elapsed() < std::time::Duration::from_secs(10) {
+                if kuku_remote::trusted_cloud_authority_pubkey().is_some()
+                    && kuku_remote::active_cloud_lease().is_none()
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    if kuku_remote::active_cloud_lease().is_none() {
+                        break;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-temp-trust-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+
+        let now_ms = kuku_remote::now_epoch_ms();
+        let lease = kuku_proto::DeviceMeshLease {
+            lease_id: "lease-temp-test-1".into(),
+            user_id: "user-temp-42".into(),
+            email: "temp@kukuvm.com".into(),
+            device_id: "dev-temp-1".into(),
+            node_kind: RemoteNodeKind::MacOsDesktop,
+            apk_flavor: None,
+            display_name: "Temp Mac".into(),
+            os_platform: "macos".into(),
+            public_key_hex: "11".repeat(32),
+            policy: EntitlementPolicy::pioneer_free(),
+            issued_at_ms: now_ms.saturating_sub(1_000),
+            expires_at_ms: now_ms + 3_600_000,
+            signature_hex: "22".repeat(64),
+        };
+
+        // Pre-seed `cloud_session.json` to ensure temporary mode wipes stale disk credentials too.
+        save_cloud_session(
+            &dir,
+            &PersistedCloudSession {
+                cloud_base_url: "https://control-remote.kukuvm.com".into(),
+                access_token: "stale-disk-token".into(),
+                refresh_token: "stale-refresh-token".into(),
+                lease: lease.clone(),
+            },
+        )
+        .expect("seed cloud_session.json");
+        assert!(dir.join("cloud_session.json").exists());
+
+        let temp_session = AccountSessionView {
+            signed_in: true,
+            email: Some("temp@kukuvm.com".into()),
+            display_name: Some("Temp User".into()),
+            avatar: None,
+            cloud_url: Some("https://control-remote.kukuvm.com".into()),
+            device_id: "dev-temp-1".into(),
+            access_token: Some("tok-temp-secret".into()),
+            refresh_token: None,
+            lease: Some(lease.clone()),
+            policy: EntitlementPolicy::pioneer_free(),
+            cloud_online: true,
+            cloud_error: None,
+            trust_mode: "temporary".into(),
+            temp_idle_timeout_mins: 30,
+        };
+
+        persist_account_respecting_trust_mode(&dir, &temp_session);
+
+        // 1. Zero credentials or leases on disk (`cloud_session.json` removed, `account.json` blank).
+        assert!(
+            !dir.join("cloud_session.json").exists(),
+            "temporary session must remove cloud_session.json from disk"
+        );
+        let raw_account_json =
+            std::fs::read_to_string(dir.join("account.json")).expect("read account.json");
+        assert!(!raw_account_json.contains("tok-temp-secret"));
+        assert!(!raw_account_json.contains("lease-temp-test-1"));
+        let disk_view: AccountSessionView =
+            serde_json::from_str(&raw_account_json).expect("parse account.json");
+        assert!(!disk_view.signed_in);
+        assert!(disk_view.access_token.is_none());
+        assert!(disk_view.refresh_token.is_none());
+        assert!(disk_view.lease.is_none());
+
+        // 2. Global RAM `active_cloud_lease()` MUST remain populated for same-account KRP handshakes!
+        let active = kuku_remote::active_cloud_lease()
+            .expect("active_cloud_lease must stay populated in RAM for temporary session");
+        assert_eq!(active.lease_id, "lease-temp-test-1");
+        assert_eq!(active.user_id, "user-temp-42");
+
+        // 3. Defensive sync restores RAM lease from `state.account` if cleared, and `force_sign_out_state`
+        //    (as well as persisting default session) wipes `active_cloud_lease()` to `None`.
+        let state = RemoteAppState {
+            data_dir: dir.clone(),
+            device_id: "dev-temp-1".into(),
+            device_pubkey_hex: "11".repeat(32),
+            clients: Arc::new(Mutex::new(HashMap::new())),
+            connect_locks: Mutex::new(HashMap::new()),
+            silent_upgrade_backoff: Mutex::new(HashMap::new()),
+            standalone_windows: Mutex::new(HashMap::new()),
+            active_window_streams: Mutex::new(HashMap::new()),
+            last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(0),
+            frame_ws_port: std::sync::atomic::AtomicU16::new(0),
+            frame_ws_tickets: crate::frame_ws::FrameWsTicketStore::new(),
+            mcp_http_port: std::sync::atomic::AtomicU16::new(0),
+            mcp_engine: Mutex::new(None),
+            bookmarks: RwLock::new(Vec::new()),
+            account: RwLock::new(temp_session),
+            cloud_handle: Mutex::new(None),
+            qr_challenge: Arc::new(Mutex::new(None)),
+            standby_sh_config: RwLock::new(None),
+            standby_sh_shutdown: Mutex::new(None),
+            pending_launch: Mutex::new(None),
+            pending_packages: Mutex::new(Vec::new()),
+            cached_update_check: RwLock::new(None),
+            #[cfg(feature = "role-agent")]
+            agent_backend: Arc::new(crate::agent_host::LocalAgentHostBackend::new(
+                "dev-temp-1".into(),
+                "Temp Device".into(),
+                "android".into(),
+                dir.join("staging"),
+                Some("user-temp-42".into()),
+            )),
+        };
+
+        kuku_remote::set_active_cloud_lease(None);
+        ensure_active_cloud_lease_synced(&state);
+        assert_eq!(
+            kuku_remote::active_cloud_lease()
+                .as_ref()
+                .map(|l| l.lease_id.as_str()),
+            Some("lease-temp-test-1")
+        );
+
+        let signed_out = force_sign_out_state(&state, "unit_test_sign_out");
+        assert!(!signed_out.signed_in);
+        assert!(kuku_remote::active_cloud_lease().is_none());
+
+        kuku_remote::set_active_cloud_lease(Some(lease));
+        persist_account_respecting_trust_mode(&dir, &AccountSessionView::default());
+        assert!(kuku_remote::active_cloud_lease().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

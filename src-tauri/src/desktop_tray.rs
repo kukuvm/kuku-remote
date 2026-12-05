@@ -18,6 +18,10 @@ static ALLOW_APP_EXIT: AtomicBool = AtomicBool::new(false);
 #[cfg(not(mobile))]
 static WAS_GUARD_VISIBLE: AtomicBool = AtomicBool::new(false);
 #[cfg(not(mobile))]
+static WAS_PENDING_APPROVAL: AtomicBool = AtomicBool::new(false);
+#[cfg(not(mobile))]
+static GUARD_COLLAPSED: AtomicBool = AtomicBool::new(false);
+#[cfg(not(mobile))]
 static GUARD_SPAWNING: AtomicBool = AtomicBool::new(false);
 #[cfg(not(mobile))]
 static LAST_GUARD_WORK_HASH: AtomicU64 = AtomicU64::new(0);
@@ -56,13 +60,30 @@ pub fn show_main_window(app: &AppHandle, navigate_section: Option<&str>) {
     }
     #[cfg(not(mobile))]
     {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = app.show();
+        }
         if let Some(win) = app.get_webview_window("main") {
             let _ = win.show();
             let _ = win.unminimize();
             let _ = win.set_focus();
-        }
-        if let Some(sec) = navigate_section {
-            let _ = app.emit("navigate-main-section", sec);
+            if let Some(sec) = navigate_section {
+                let _ = app.emit("navigate-main-section", sec);
+            }
+        } else {
+            let h = app.clone();
+            let sec_owned = navigate_section.map(str::to_owned);
+            let base_dir = app
+                .try_state::<crate::RemoteAppState>()
+                .map(|st| st.data_dir.clone())
+                .unwrap_or_else(crate::resolve_remote_data_dir);
+            tauri::async_runtime::spawn(async move {
+                crate::ensure_main_window_async(h.clone(), true, base_dir, false).await;
+                if let Some(sec) = sec_owned {
+                    let _ = h.emit("navigate-main-section", sec);
+                }
+            });
         }
     }
 }
@@ -73,7 +94,7 @@ fn build_tray_menu(
 ) -> Result<(tauri::menu::Menu<tauri::Wry>, String), tauri::Error> {
     use tauri::menu::{CheckMenuItemBuilder, MenuBuilder, MenuItemBuilder};
 
-    let (listening, active_count, first_peer, close_to_tray) = app
+    let (listening, active_count, first_peer, pending_peer, close_to_tray) = app
         .try_state::<crate::RemoteAppState>()
         .map(|st| {
             #[cfg(feature = "role-agent")]
@@ -84,20 +105,25 @@ fn build_tray_menu(
                     .first()
                     .map(|c| format!("{} ({})", c.client_name, c.client_platform))
                     .unwrap_or_default();
+                let pending = view
+                    .pending_approval
+                    .as_ref()
+                    .map(|p| format!("{} ({})", p.client_name, p.client_platform));
                 (
                     view.listening,
                     view.active_controllers.len(),
                     first,
+                    pending,
                     view.close_to_tray,
                 )
             }
             #[cfg(not(feature = "role-agent"))]
             {
                 let _ = st;
-                (false, 0usize, String::new(), true)
+                (false, 0usize, String::new(), None::<String>, true)
             }
         })
-        .unwrap_or((false, 0, String::new(), true));
+        .unwrap_or((false, 0, String::new(), None::<String>, true));
 
     let autostart_on = crate::autostart::is_autostart_enabled();
 
@@ -105,6 +131,11 @@ fn build_tray_menu(
         (
             format!("正在被远控中 ({active_count} 台连接 · {first_peer})"),
             format!("KuKu 远程 · 正在被 {first_peer} 远控"),
+        )
+    } else if let Some(ref req_peer) = pending_peer {
+        (
+            format!("待确认远控请求 ({req_peer})"),
+            format!("KuKu 远程 · 待确认来自 {req_peer} 的远控申请"),
         )
     } else if listening {
         (
@@ -123,7 +154,7 @@ fn build_tray_menu(
         .build(app)?;
     let open_item = MenuItemBuilder::with_id("tray_open", "打开 KuKu 远程主界面").build(app)?;
     let disconnect_item = MenuItemBuilder::with_id("tray_disconnect", "立即断开当前远控连接")
-        .enabled(active_count > 0)
+        .enabled(active_count > 0 || pending_peer.is_some())
         .build(app)?;
     let toggle_host_label = if listening {
         "关闭本机被控"
@@ -193,24 +224,33 @@ pub fn setup_desktop_tray(app: &AppHandle) {
                             "tray_manual_disconnect",
                         );
                     }
+                    invalidate_tray_menu_cache();
                     refresh_desktop_tray_and_guard(app_handle);
                 }
                 "tray_toggle_host" => {
-                    #[allow(unused_mut)]
-                    let mut need_open_settings = false;
-                    if let Some(_st) = app_handle.try_state::<crate::RemoteAppState>() {
-                        #[cfg(feature = "role-agent")]
-                        {
-                            if _st.agent_backend.status_view().listening {
-                                let _ = crate::commands::stop_all_agent_sessions_inner(
-                                    &_st,
-                                    "tray_pause_hosting",
-                                );
-                            } else if crate::commands::resume_agent_hosting_inner(&_st).is_err() {
-                                need_open_settings = true;
+                    let need_open_settings = app_handle
+                        .try_state::<crate::RemoteAppState>()
+                        .map(|st| {
+                            #[cfg(feature = "role-agent")]
+                            {
+                                if st.agent_backend.status_view().listening {
+                                    let _ = crate::commands::stop_all_agent_sessions_inner(
+                                        &st,
+                                        "tray_pause_hosting",
+                                    );
+                                    false
+                                } else {
+                                    crate::commands::resume_agent_hosting_inner(&st).is_err()
+                                }
                             }
-                        }
-                    }
+                            #[cfg(not(feature = "role-agent"))]
+                            {
+                                let _ = st;
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    invalidate_tray_menu_cache();
                     refresh_desktop_tray_and_guard(app_handle);
                     if need_open_settings {
                         let h = app_handle.clone();
@@ -271,40 +311,53 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
     {
         let app_clone = app.clone();
         let _ = app.run_on_main_thread(move || {
-            let (listening, active_count, first_peer, close_to_tray) = app_clone
-                .try_state::<crate::RemoteAppState>()
-                .map(|st| {
-                    #[cfg(feature = "role-agent")]
-                    {
-                        let view = st.agent_backend.status_view();
-                        let first = view
-                            .active_controllers
-                            .first()
-                            .map(|c| format!("{} ({})", c.client_name, c.client_platform))
-                            .unwrap_or_default();
-                        (
-                            !st.agent_backend.is_shield_paused()
-                                && st.agent_backend.krp_port() > 0,
-                            view.active_controllers.len(),
-                            first,
-                            view.close_to_tray,
-                        )
-                    }
-                    #[cfg(not(feature = "role-agent"))]
-                    {
-                        let _ = st;
-                        (false, 0usize, String::new(), true)
-                    }
-                })
-                .unwrap_or((false, 0, String::new(), true));
+            let (listening, active_count, has_pending_approval, pending_peer, first_peer, close_to_tray) =
+                app_clone
+                    .try_state::<crate::RemoteAppState>()
+                    .map(|st| {
+                        #[cfg(feature = "role-agent")]
+                        {
+                            let view = st.agent_backend.status_view();
+                            let first = view
+                                .active_controllers
+                                .first()
+                                .map(|c| format!("{} ({})", c.client_name, c.client_platform))
+                                .unwrap_or_default();
+                            let pending = view
+                                .pending_approval
+                                .as_ref()
+                                .map(|p| format!("{} ({})", p.client_name, p.client_platform))
+                                .unwrap_or_default();
+                            (
+                                !st.agent_backend.is_shield_paused()
+                                    && st.agent_backend.krp_port() > 0,
+                                view.active_controllers.len(),
+                                view.pending_approval.is_some(),
+                                pending,
+                                first,
+                                view.close_to_tray,
+                            )
+                        }
+                        #[cfg(not(feature = "role-agent"))]
+                        {
+                            let _ = st;
+                            (false, 0usize, false, String::new(), String::new(), true)
+                        }
+                    })
+                    .unwrap_or((false, 0, false, String::new(), String::new(), true));
+
+            let autostart_on = crate::autostart::is_autostart_enabled();
 
             let tray_hash = {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 listening.hash(&mut h);
                 active_count.hash(&mut h);
+                has_pending_approval.hash(&mut h);
+                pending_peer.hash(&mut h);
                 first_peer.hash(&mut h);
                 close_to_tray.hash(&mut h);
+                autostart_on.hash(&mut h);
                 h.finish().max(1)
             };
             let prev_tray_hash = LAST_TRAY_MENU_HASH.swap(tray_hash, Ordering::SeqCst);
@@ -314,23 +367,51 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
             {
                 let _ = tray.set_menu(Some(menu));
                 let _ = tray.set_tooltip(Some(tooltip));
+                #[cfg(target_os = "macos")]
+                {
+                    let title = if active_count > 0 {
+                        " ● 远控中"
+                    } else if has_pending_approval {
+                        " ● 待确认"
+                    } else {
+                        ""
+                    };
+                    let _ = tray.set_title(Some(title));
+                }
             }
 
             crate::desktop_host::sync_host_power_keepawake(listening, active_count);
             let _ = app_clone.emit("agent-host-guard-updated", ());
 
-            if active_count > 0 {
+            let should_show_guard = active_count > 0 || has_pending_approval;
+            if should_show_guard {
+                if has_pending_approval {
+                    GUARD_COLLAPSED.store(false, Ordering::SeqCst);
+                }
+                let (target_w, target_h) = if has_pending_approval {
+                    (476.0, 96.0)
+                } else if GUARD_COLLAPSED.load(Ordering::SeqCst) {
+                    (172.0, 36.0)
+                } else {
+                    (476.0, 58.0)
+                };
                 let cur_work_hash = current_primary_work_hash(&app_clone);
                 let session_just_started = !WAS_GUARD_VISIBLE.swap(true, Ordering::SeqCst);
+                let pending_changed =
+                    WAS_PENDING_APPROVAL.swap(has_pending_approval, Ordering::SeqCst)
+                        != has_pending_approval;
                 let display_changed =
                     LAST_GUARD_WORK_HASH.swap(cur_work_hash, Ordering::SeqCst) != cur_work_hash;
 
                 if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
-                    // Only reposition/show when a session just started or display bounds changed;
-                    // calling `win.show()` / `set_always_on_top` on routine mouse-click activity
-                    // updates steals Win32 activation (`WM_CAPTURECHANGED`) and aborts window drags!
-                    if session_just_started || display_changed {
-                        anchor_guard_window_top_right(&app_clone, &win, 440.0);
+                    // Only reposition/resize/show when visibility, pending-approval state, or display
+                    // bounds changed; calling `win.show()` / `set_always_on_top` on routine mouse-click
+                    // activity updates steals Win32 activation (`WM_CAPTURECHANGED`) and aborts drags!
+                    if session_just_started || pending_changed || display_changed {
+                        let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                            target_w, target_h,
+                        )));
+                        anchor_guard_window_top_right(&app_clone, &win, target_w);
                         let _ = win.set_always_on_top(true);
                         let _ = win.show();
                     }
@@ -343,7 +424,10 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         if let Some(existing) = spawn_app.get_webview_window(HOST_GUARD_WINDOW_LABEL)
                         {
                             GUARD_SPAWNING.store(false, Ordering::SeqCst);
-                            anchor_guard_window_top_right(&spawn_app, &existing, 440.0);
+                            let _ = existing.set_size(tauri::Size::Logical(
+                                tauri::LogicalSize::new(target_w, target_h),
+                            ));
+                            anchor_guard_window_top_right(&spawn_app, &existing, target_w);
                             let _ = existing.set_always_on_top(true);
                             let _ = existing.show();
                             return;
@@ -354,7 +438,7 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                             WebviewUrl::App("index.html?view=host-guard".into()),
                         )
                         .title("KuKu 远程安全提示")
-                        .inner_size(440.0, 48.0)
+                        .inner_size(target_w, target_h)
                         .decorations(false)
                         .shadow(true)
                         .transparent(false)
@@ -368,7 +452,38 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                         .build();
                         GUARD_SPAWNING.store(false, Ordering::SeqCst);
                         if let Ok(win) = built {
-                            anchor_guard_window_top_right(&spawn_app, &win, 440.0);
+                            let still_needed = spawn_app
+                                .try_state::<crate::RemoteAppState>()
+                                .map(|st| {
+                                    #[cfg(feature = "role-agent")]
+                                    {
+                                        let v = st.agent_backend.status_view();
+                                        (!v.active_controllers.is_empty(), v.pending_approval.is_some())
+                                    }
+                                    #[cfg(not(feature = "role-agent"))]
+                                    {
+                                        let _ = st;
+                                        (false, false)
+                                    }
+                                })
+                                .unwrap_or((false, false));
+                            if !still_needed.0 && !still_needed.1 {
+                                WAS_GUARD_VISIBLE.store(false, Ordering::SeqCst);
+                                WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
+                                let _ = win.hide();
+                                return;
+                            }
+                            let (live_w, live_h) = if still_needed.1 {
+                                (476.0, 96.0)
+                            } else if GUARD_COLLAPSED.load(Ordering::SeqCst) {
+                                (172.0, 36.0)
+                            } else {
+                                (476.0, 58.0)
+                            };
+                            let _ = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
+                                live_w, live_h,
+                            )));
+                            anchor_guard_window_top_right(&spawn_app, &win, live_w);
                             let _ = win.set_always_on_top(true);
                             let _ = win.show();
                         }
@@ -376,6 +491,8 @@ pub fn refresh_desktop_tray_and_guard(app: &AppHandle) {
                 }
             } else {
                 WAS_GUARD_VISIBLE.store(false, Ordering::SeqCst);
+                WAS_PENDING_APPROVAL.store(false, Ordering::SeqCst);
+                GUARD_COLLAPSED.store(false, Ordering::SeqCst);
                 if let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) {
                     let _ = win.hide();
                 }
@@ -398,16 +515,20 @@ fn current_primary_work_hash(app: &AppHandle) -> u64 {
         return 0;
     };
     let w = m.work_area();
-    ((w.size.width as u64) << 32)
-        ^ ((w.size.height as u64) << 16)
-        ^ ((w.position.x as i64 as u64) & 0xFFFF)
+    let scale_milli = (m.scale_factor() * 1000.0).round() as u64;
+    let raw = ((w.size.width as u64) << 40)
+        ^ ((w.size.height as u64) << 24)
+        ^ (((w.position.x as i64 as u64) & 0xFFFF) << 12)
+        ^ ((w.position.y as i64 as u64) & 0xFFFF)
+        ^ (scale_milli << 52);
+    raw.max(1)
 }
 
 #[cfg(not(mobile))]
 pub fn anchor_guard_window_top_right(
     app: &AppHandle,
     win: &tauri::WebviewWindow,
-    fallback_logical_w: f64,
+    target_logical_w: f64,
 ) {
     let Some(m) = win
         .current_monitor()
@@ -419,12 +540,15 @@ pub fn anchor_guard_window_top_right(
     };
     let work = m.work_area();
     let scale = m.scale_factor();
-    let win_w = win
-        .outer_size()
-        .ok()
-        .filter(|s| s.width >= 80)
-        .map(|s| s.width as i32)
-        .unwrap_or_else(|| (fallback_logical_w * scale).round() as i32);
+    let win_w = if target_logical_w >= 80.0 {
+        (target_logical_w * scale).round() as i32
+    } else {
+        win.outer_size()
+            .ok()
+            .filter(|s| s.width >= 80)
+            .map(|s| s.width as i32)
+            .unwrap_or_else(|| (476.0 * scale).round() as i32)
+    };
     let margin_right = (16.0 * scale).round() as i32;
     let margin_top = (8.0 * scale).round() as i32;
     let target_x = (work.position.x + (work.size.width as i32) - win_w - margin_right)
@@ -444,13 +568,31 @@ pub fn set_guard_window_collapsed(app: &AppHandle, collapsed: bool) {
     {
         let app_clone = app.clone();
         let _ = app.run_on_main_thread(move || {
+            let has_pending = app_clone
+                .try_state::<crate::RemoteAppState>()
+                .map(|st| {
+                    #[cfg(feature = "role-agent")]
+                    {
+                        st.agent_backend.has_pending_approval()
+                    }
+                    #[cfg(not(feature = "role-agent"))]
+                    {
+                        let _ = st;
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            let effective_collapsed = if has_pending { false } else { collapsed };
+            GUARD_COLLAPSED.store(effective_collapsed, Ordering::SeqCst);
             let Some(win) = app_clone.get_webview_window(HOST_GUARD_WINDOW_LABEL) else {
                 return;
             };
-            let (next_w, next_h) = if collapsed {
+            let (next_w, next_h) = if has_pending {
+                (476.0, 96.0)
+            } else if effective_collapsed {
                 (172.0, 36.0)
             } else {
-                (440.0, 48.0)
+                (476.0, 58.0)
             };
             let monitor = win
                 .current_monitor()

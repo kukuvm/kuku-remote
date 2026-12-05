@@ -12,7 +12,13 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "CKukuIosRing",
+            path: "CSources",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "KukuIosPlugin",
+            dependencies: ["CKukuIosRing"],
             path: "Sources"
         ),
     ]

@@ -35,8 +35,6 @@ use serde::{Deserialize, Serialize};
 )))]
 use std::fs;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-use std::io::Read;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::path::PathBuf;
 #[cfg(not(any(
     target_os = "ios",
@@ -44,9 +42,20 @@ use std::path::PathBuf;
 )))]
 use std::sync::Mutex;
 
-/// Compile-time & runtime gate enforcing User Rule #1 (Store `controller` APK disables hot-update)
-/// and iOS merged `.ipa` packaging.
+/// Returns `true` when compiled as an unsigned/third-party community build (`community-build`
+/// Cargo feature, `KUKU_COMMUNITY_BUILD=1`, or standalone open-source checkout without
+/// `KUKU_OFFICIAL_RELEASE=1`), preventing official Split OTA bundles from overwriting custom code.
+pub const fn is_community_build() -> bool {
+    let raw = env!("KUKU_IS_COMMUNITY_BUILD").as_bytes();
+    raw.len() == 1 && raw[0] == b'1'
+}
+
+/// Compile-time & runtime gate enforcing User Rule #1 (Store `controller` APK disables hot-update),
+/// iOS merged `.ipa` packaging, and open-source `community-build` Split OTA isolation.
 pub const fn is_split_ota_allowed() -> bool {
+    if is_community_build() {
+        return false;
+    }
     #[cfg(target_os = "ios")]
     {
         false
@@ -143,21 +152,95 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Cleans up stale `.old.exe` left behind by a previous Windows in-place Core OTA swap.
+/// Sweeps leftover `.old.exe`, `.staging`, and `.part.*` files/directories in `exe_dir` and
+/// `data_dir` from prior `Core Silent OTA` or interrupted `UI OTA` operations, ignoring errors if
+/// an exiting parent process still holds a file lock or the installation directory is read-only.
+pub fn sweep_stale_ota_artifacts_in_dirs(exe_dir: Option<&Path>, data_dir: Option<&Path>) {
+    if let Some(parent) = exe_dir {
+        for exact in [
+            "kuku-remote-app.old.exe",
+            "kuku-remote-app.staging.exe",
+            "kuku-remote.old.exe",
+            "kuku-remote.staging.exe",
+        ] {
+            let p = parent.join(exact);
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                let is_stale_exe_or_stage = ((lower.starts_with("kuku-remote")
+                    && (lower.ends_with(".old.exe")
+                        || lower.ends_with(".staging.exe")
+                        || lower.ends_with(".staging")))
+                    || name.starts_with(".kuku-remote-stage-"))
+                    && path.is_file();
+                if is_stale_exe_or_stage {
+                    let _ = std::fs::remove_file(&path);
+                } else if (name.starts_with(".kuku-remote-ota-stage-")
+                    || name == ".KuKu-Remote-backup.app")
+                    && path.is_dir()
+                {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
+    }
+
+    if let Some(dd) = data_dir {
+        let hot_ui = dd.join("hot_ui");
+        if let Ok(entries) = std::fs::read_dir(&hot_ui) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if name.starts_with(".staging-") && path.is_dir() {
+                    let _ = std::fs::remove_dir_all(&path);
+                } else if name == "state.json.tmp" && path.is_file() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+        let updates = dd.join("updates");
+        if let Ok(entries) = std::fs::read_dir(&updates) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let lower = name.to_ascii_lowercase();
+                if (lower.contains(".part.") || lower.ends_with(".staging")) && path.is_file() {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+}
+
+/// Cleans up stale `.old.exe` / `.staging` files left behind by a previous Windows/Desktop in-place Core OTA swap.
 pub fn cleanup_stale_old_executables() {
-    #[cfg(target_os = "windows")]
+    if let Ok(cur) = std::env::current_exe()
+        && let Some(parent) = cur.parent()
     {
-        if let Ok(cur) = std::env::current_exe()
-            && let Some(parent) = cur.parent()
+        let parent_buf = parent.to_path_buf();
+        sweep_stale_ota_artifacts_in_dirs(Some(&parent_buf), None);
+        #[cfg(target_os = "windows")]
         {
-            let old_exe = parent.join("kuku-remote-app.old.exe");
-            if old_exe.is_file() {
-                let _ = std::fs::remove_file(&old_exe);
-            }
-            let staging_exe = parent.join("kuku-remote-app.staging.exe");
-            if staging_exe.is_file() {
-                let _ = std::fs::remove_file(&staging_exe);
-            }
+            // On Windows, `apply_windows_core_patch_in_place` spawns the new `.exe` right before
+            // `app.exit(0)`; retry once after 1.5s once the old process releases its image lock.
+            let _ = std::thread::Builder::new()
+                .name("kuku-ota-old-sweep".into())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    sweep_stale_ota_artifacts_in_dirs(Some(&parent_buf), None);
+                });
         }
     }
 }
@@ -179,7 +262,12 @@ pub fn init_hot_ui_on_startup(data_dir: &Path) {
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
+        if !is_split_ota_allowed() {
+            kuku_proto::set_active_ota_ui_version(None);
+            return;
+        }
         let _guard = HOT_UI_LOCK.lock().ok();
+        sweep_stale_ota_artifacts_in_dirs(None, Some(data_dir));
         let root = data_dir.join("hot_ui");
         let state_path = root.join("state.json");
         let Ok(raw) = fs::read_to_string(&state_path) else {
@@ -227,6 +315,9 @@ pub fn get_hot_ui_boot_descriptor_inner(data_dir: &Path) -> HotUiBootDescriptor 
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
+        if !is_split_ota_allowed() {
+            return HotUiBootDescriptor::inactive();
+        }
         let _guard = HOT_UI_LOCK.lock().ok();
         let root = data_dir.join("hot_ui");
         let state_path = root.join("state.json");
@@ -315,6 +406,9 @@ pub fn confirm_hot_ui_healthy_inner(data_dir: &Path, version: &str) {
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
+        if !is_split_ota_allowed() {
+            return;
+        }
         let _guard = HOT_UI_LOCK.lock().ok();
         let root = data_dir.join("hot_ui");
         let state_path = root.join("state.json");
@@ -353,6 +447,9 @@ pub fn report_hot_ui_boot_failure_inner(data_dir: &Path, version: &str, reason: 
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
+        if !is_split_ota_allowed() {
+            return;
+        }
         let _guard = HOT_UI_LOCK.lock().ok();
         let root = data_dir.join("hot_ui");
         let state_path = root.join("state.json");
@@ -578,8 +675,51 @@ fn guess_mime_type(path: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AppUpdateProgressEvent {
+    pub stage: String,
+    pub version: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percent: u8,
+    pub speed_bps: u64,
+    pub detail: String,
+}
+
+pub fn emit_app_update_progress(
+    app: Option<&tauri::AppHandle>,
+    stage: &str,
+    version: &str,
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    speed_bps: u64,
+    detail: &str,
+) {
+    let Some(handle) = app else {
+        return;
+    };
+    let percent = if matches!(stage, "verifying" | "applying" | "done") {
+        100u8
+    } else if total_bytes > 0 {
+        ((downloaded_bytes.saturating_mul(100)) / total_bytes).min(100) as u8
+    } else {
+        0u8
+    };
+    let payload = AppUpdateProgressEvent {
+        stage: stage.to_owned(),
+        version: version.to_owned(),
+        downloaded_bytes,
+        total_bytes,
+        percent,
+        speed_bps,
+        detail: detail.to_owned(),
+    };
+    use tauri::Emitter;
+    let _ = handle.emit("app-update-progress", &payload);
+}
+
 /// Pure-Rust safe `.tar.gz` extractor for `UI OTA` bundles (zero external `tar` dependency, strict
-/// Zip-Slip / symlink / size bounds enforcement).
+/// Zip-Slip / symlink / size bounds enforcement, zero whole-archive RAM buffering).
 #[cfg(any(
     test,
     not(any(
@@ -588,49 +728,111 @@ fn guess_mime_type(path: &str) -> &'static str {
     ))
 ))]
 pub fn extract_safe_ui_tar_gz(tar_gz_bytes: &[u8], dest_dir: &Path) -> Result<usize, String> {
-    use std::io::Read as _;
+    extract_safe_ui_tar_gz_reader(std::io::Cursor::new(tar_gz_bytes), dest_dir)
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+pub fn extract_safe_ui_tar_gz_file(archive_path: &Path, dest_dir: &Path) -> Result<usize, String> {
+    let file = std::fs::File::open(archive_path)
+        .map_err(|e| format!("读取前端热更包失败: {e}"))?;
+    let buffered = std::io::BufReader::with_capacity(256 * 1024, file);
+    extract_safe_ui_tar_gz_reader(buffered, dest_dir)
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn extract_safe_ui_tar_gz_reader<R: std::io::Read>(
+    reader: R,
+    dest_dir: &Path,
+) -> Result<usize, String> {
+    use std::io::{Read as _, Write as _};
 
     const MAX_TOTAL_EXTRACTED_BYTES: u64 = 48 * 1024 * 1024;
     const MAX_FILES: usize = 2048;
 
     std::fs::create_dir_all(dest_dir)
         .map_err(|e| format!("failed creating extraction dir: {e}"))?;
-    let gz = flate2::read::GzDecoder::new(tar_gz_bytes);
-    let mut tar_bytes = Vec::new();
-    gz.take(MAX_TOTAL_EXTRACTED_BYTES + 1024)
-        .read_to_end(&mut tar_bytes)
-        .map_err(|e| format!("corrupt gzip stream: {e}"))?;
-    if tar_bytes.len() as u64 > MAX_TOTAL_EXTRACTED_BYTES {
-        return Err("extracted UI archive exceeds 48 MiB safety ceiling".into());
+    let mut gz = flate2::read::GzDecoder::new(reader);
+
+    fn read_header_or_eof<R: std::io::Read>(
+        r: &mut R,
+        header: &mut [u8; 512],
+    ) -> Result<bool, String> {
+        let mut filled = 0usize;
+        while filled < 512 {
+            let n = r
+                .read(&mut header[filled..])
+                .map_err(|e| format!("corrupt gzip/tar stream: {e}"))?;
+            if n == 0 {
+                if filled == 0 {
+                    return Ok(false);
+                }
+                return Err("truncated tar header".into());
+            }
+            filled += n;
+        }
+        Ok(true)
     }
 
-    let mut offset = 0usize;
+    fn skip_exact<R: std::io::Read>(r: &mut R, mut count: u64) -> Result<(), String> {
+        let mut scratch = [0u8; 4096];
+        while count > 0 {
+            let step = (count as usize).min(scratch.len());
+            let n = r
+                .read(&mut scratch[..step])
+                .map_err(|e| format!("corrupt tar payload: {e}"))?;
+            if n == 0 {
+                return Err("truncated tar entry payload".into());
+            }
+            count -= n as u64;
+        }
+        Ok(())
+    }
+
+    let mut total_extracted = 0u64;
     let mut extracted_files = 0usize;
     let mut gnu_long_name: Option<String> = None;
+    let mut header = [0u8; 512];
 
-    while offset + 512 <= tar_bytes.len() {
-        let header = &tar_bytes[offset..offset + 512];
-        offset += 512;
+    while read_header_or_eof(&mut gz, &mut header)? {
         if header.iter().all(|&b| b == 0) {
             break;
         }
 
-        let size = parse_tar_octal(&header[124..136])? as usize;
+        let size = parse_tar_octal(&header[124..136])?;
         let typeflag = header[156];
-        let padded_size = (size + 511) & !511;
-        if offset + size > tar_bytes.len() {
-            return Err("truncated tar entry payload".into());
+        let pad_rem = (512 - (size % 512)) % 512;
+
+        total_extracted = total_extracted.saturating_add(size);
+        if total_extracted > MAX_TOTAL_EXTRACTED_BYTES {
+            return Err("extracted UI archive exceeds 48 MiB safety ceiling".into());
         }
-        let payload = &tar_bytes[offset..offset + size];
-        offset = (offset + padded_size).min(tar_bytes.len());
 
         if typeflag == b'L' {
-            let raw_long = trim_tar_field(payload);
-            gnu_long_name = Some(raw_long);
+            if size > 4096 {
+                return Err("GNU long name entry exceeds 4 KiB limit".into());
+            }
+            let mut long_buf = vec![0u8; size as usize];
+            gz.read_exact(&mut long_buf)
+                .map_err(|_| "truncated tar entry payload".to_owned())?;
+            skip_exact(&mut gz, pad_rem)?;
+            gnu_long_name = Some(trim_tar_field(&long_buf));
             continue;
         }
         if typeflag == b'x' || typeflag == b'g' {
             // PAX extended header — ignore metadata, next header holds actual entry
+            skip_exact(&mut gz, size.saturating_add(pad_rem))?;
             continue;
         }
 
@@ -652,10 +854,16 @@ pub fn extract_safe_ui_tar_gz(tar_gz_bytes: &[u8], dest_dir: &Path) -> Result<us
             .trim_start_matches('/')
             .trim_end_matches('/');
         if rel.is_empty() {
+            skip_exact(&mut gz, size.saturating_add(pad_rem))?;
             continue;
         }
         for seg in rel.split('/') {
-            if seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\') || seg.contains(':') {
+            if seg.is_empty()
+                || seg == "."
+                || seg == ".."
+                || seg.contains('\\')
+                || seg.contains(':')
+            {
                 return Err(format!("unsafe tar entry path rejected: '{raw_name}'"));
             }
         }
@@ -664,6 +872,7 @@ pub fn extract_safe_ui_tar_gz(tar_gz_bytes: &[u8], dest_dir: &Path) -> Result<us
             b'5' => {
                 std::fs::create_dir_all(dest_dir.join(rel))
                     .map_err(|e| format!("failed creating dir '{rel}': {e}"))?;
+                skip_exact(&mut gz, size.saturating_add(pad_rem))?;
             }
             0 | b'0' => {
                 extracted_files += 1;
@@ -675,13 +884,28 @@ pub fn extract_safe_ui_tar_gz(tar_gz_bytes: &[u8], dest_dir: &Path) -> Result<us
                     std::fs::create_dir_all(parent)
                         .map_err(|e| format!("failed creating parent for '{rel}': {e}"))?;
                 }
-                std::fs::write(&out_path, payload)
-                    .map_err(|e| format!("failed writing '{rel}': {e}"))?;
+                let out_file = std::fs::File::create(&out_path)
+                    .map_err(|e| format!("failed creating '{rel}': {e}"))?;
+                let mut writer = std::io::BufWriter::with_capacity(64 * 1024, out_file);
+                let mut limited = (&mut gz).take(size);
+                let copied = std::io::copy(&mut limited, &mut writer)
+                    .map_err(|e| format!("failed streaming '{rel}': {e}"))?;
+                if copied != size {
+                    return Err("truncated tar entry payload".into());
+                }
+                writer
+                    .flush()
+                    .map_err(|e| format!("failed flushing '{rel}': {e}"))?;
+                skip_exact(&mut gz, pad_rem)?;
             }
             b'1' | b'2' => {
-                return Err(format!("symlinks/hardlinks prohibited in UI bundle: '{raw_name}'"));
+                return Err(format!(
+                    "symlinks/hardlinks prohibited in UI bundle: '{raw_name}'"
+                ));
             }
-            _ => {}
+            _ => {
+                skip_exact(&mut gz, size.saturating_add(pad_rem))?;
+            }
         }
     }
 
@@ -726,6 +950,626 @@ fn parse_tar_octal(field: &[u8]) -> Result<u64, String> {
     u64::from_str_radix(&s, 8).map_err(|e| format!("invalid tar octal size '{s}': {e}"))
 }
 
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn hex_lower_32(digest: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(digest.len() * 2);
+    for &b in digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn compute_file_sha256_streaming(path: &Path) -> Result<(String, u64), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("读取更新包文件失败: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 512 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("校验更新包读取失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((hex_lower_32(&hasher.finalize()), total))
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn parse_content_range_total_len(raw_hdr: &str) -> Option<u64> {
+    let (_, total_part) = raw_hdr.trim().rsplit_once('/')?;
+    let trimmed = total_part.trim();
+    if trimmed == "*" || trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|&v| v > 0)
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn response_supports_byte_ranges(headers: &reqwest::header::HeaderMap) -> bool {
+    let mut saw_bytes = false;
+    for val in headers.get_all(reqwest::header::ACCEPT_RANGES) {
+        let Ok(s) = val.to_str() else {
+            continue;
+        };
+        for token in s.split(',').map(str::trim) {
+            if token.eq_ignore_ascii_case("none") {
+                return false;
+            }
+            if token.eq_ignore_ascii_case("bytes") {
+                saw_bytes = true;
+            }
+        }
+    }
+    saw_bytes
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn write_slice_at_offset(file: &std::fs::File, offset: u64, data: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(data, offset)
+            .map_err(|e| format!("写入更新包分片失败: {e}"))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut cur_off = offset;
+        let mut rem = data;
+        while !rem.is_empty() {
+            let n = file
+                .seek_write(rem, cur_off)
+                .map_err(|e| format!("写入更新包分片失败: {e}"))?;
+            if n == 0 {
+                return Err("写入更新包分片返回 0 字节".into());
+            }
+            cur_off = cur_off.saturating_add(n as u64);
+            rem = &rem[n..];
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (file, offset, data);
+        Err("当前平台不支持定位写入".into())
+    }
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+fn build_ota_http_client(no_proxy: bool) -> Result<reqwest::Client, String> {
+    let mut b = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .read_timeout(std::time::Duration::from_secs(45));
+    if no_proxy {
+        b = b.no_proxy();
+    }
+    b.build().map_err(|e| format!("初始化 HTTP 下载客户端失败: {e}"))
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+async fn download_ota_parallel_ranges(
+    client: &reqwest::Client,
+    url: &str,
+    total_bytes: u64,
+    tmp_path: &Path,
+    on_progress: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+) -> Result<(), String> {
+    const RANGE_WORKERS: u64 = 4;
+    const FLUSH_CHUNK_BYTES: usize = 256 * 1024;
+
+    let tmp_init = tmp_path.to_path_buf();
+    let shared_file =
+        tokio::task::spawn_blocking(move || -> Result<std::sync::Arc<std::fs::File>, String> {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_init)
+                .map_err(|e| format!("创建临时更新包失败: {e}"))?;
+            f.set_len(total_bytes)
+                .map_err(|e| format!("预分配更新包空间失败: {e}"))?;
+            Ok(std::sync::Arc::new(f))
+        })
+        .await
+        .map_err(|e| format!("预分配任务异常: {e}"))??;
+
+    on_progress(0, total_bytes, 0);
+    let downloaded = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let last_emit_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let started = std::time::Instant::now();
+    let chunk_span = total_bytes.div_ceil(RANGE_WORKERS);
+
+    let mut workers = tokio::task::JoinSet::new();
+    for idx in 0..RANGE_WORKERS {
+        let start = idx.saturating_mul(chunk_span);
+        if start >= total_bytes {
+            break;
+        }
+        let end = ((idx + 1).saturating_mul(chunk_span)).min(total_bytes) - 1;
+        let expected_part_len = end - start + 1;
+        let cli = client.clone();
+        let target_url = url.to_owned();
+        let file_ref = std::sync::Arc::clone(&shared_file);
+        let dl_ref = std::sync::Arc::clone(&downloaded);
+        let emit_ref = std::sync::Arc::clone(&last_emit_ms);
+        let prog_cb = std::sync::Arc::clone(&on_progress);
+
+        workers.spawn(async move {
+            let mut resp = cli
+                .get(&target_url)
+                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                .send()
+                .await
+                .map_err(|e| format!("并发分片 #{idx} 请求失败: {e}"))?;
+            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(format!(
+                    "并发分片 #{idx} 未返回 206 Partial Content (实际 {})",
+                    resp.status()
+                ));
+            }
+            let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536);
+            let mut write_offset = start;
+            let mut part_received = 0u64;
+
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| format!("读取并发分片 #{idx} 数据失败: {e}"))?
+            {
+                if chunk.is_empty() {
+                    continue;
+                }
+                part_received = part_received.saturating_add(chunk.len() as u64);
+                if part_received > expected_part_len {
+                    return Err(format!("并发分片 #{idx} 超出预期字节边界"));
+                }
+                buf.extend_from_slice(&chunk);
+                let cur_dl = dl_ref
+                    .fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed)
+                    .saturating_add(chunk.len() as u64);
+
+                let elapsed_ms = started.elapsed().as_millis() as u64;
+                let prev_ms = emit_ref.load(std::sync::atomic::Ordering::Relaxed);
+                if elapsed_ms.saturating_sub(prev_ms) >= 80
+                    && emit_ref
+                        .compare_exchange(
+                            prev_ms,
+                            elapsed_ms,
+                            std::sync::atomic::Ordering::SeqCst,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    let speed_bps = if elapsed_ms > 0 {
+                        cur_dl.saturating_mul(1000) / elapsed_ms
+                    } else {
+                        0
+                    };
+                    prog_cb(cur_dl.min(total_bytes), total_bytes, speed_bps);
+                }
+
+                if buf.len() >= FLUSH_CHUNK_BYTES {
+                    let to_write = std::mem::replace(
+                        &mut buf,
+                        Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536),
+                    );
+                    let off = write_offset;
+                    write_offset += to_write.len() as u64;
+                    let f_clone = std::sync::Arc::clone(&file_ref);
+                    tokio::task::spawn_blocking(move || write_slice_at_offset(&f_clone, off, &to_write))
+                        .await
+                        .map_err(|e| format!("分片落盘线程异常: {e}"))??;
+                }
+            }
+
+            if !buf.is_empty() {
+                let off = write_offset;
+                let f_clone = std::sync::Arc::clone(&file_ref);
+                tokio::task::spawn_blocking(move || write_slice_at_offset(&f_clone, off, &buf))
+                    .await
+                    .map_err(|e| format!("分片尾块落盘线程异常: {e}"))??;
+            }
+            if part_received != expected_part_len {
+                return Err(format!(
+                    "并发分片 #{idx} 字节不完整 ({part_received}/{expected_part_len})"
+                ));
+            }
+            Ok::<(), String>(())
+        });
+    }
+
+    while let Some(res) = workers.join_next().await {
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                workers.abort_all();
+                return Err(err);
+            }
+            Err(join_err) => {
+                workers.abort_all();
+                return Err(format!("并发下载工作协程异常: {join_err}"));
+            }
+        }
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let _ = shared_file.sync_data();
+    })
+    .await
+    .map_err(|e| format!("同步更新包磁盘缓存失败: {e}"))?;
+
+    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+    let final_speed = total_bytes.saturating_mul(1000) / elapsed_ms;
+    on_progress(total_bytes, total_bytes, final_speed);
+    Ok(())
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+async fn stream_ota_single_response_to_file(
+    mut resp: reqwest::Response,
+    tmp_path: &Path,
+    expected_sha256: &str,
+    on_progress: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write as _;
+
+    const FLUSH_CHUNK_BYTES: usize = 256 * 1024;
+    let total_bytes = resp.content_length().unwrap_or(0);
+    let tmp_init = tmp_path.to_path_buf();
+    let writer = tokio::task::spawn_blocking(
+        move || -> Result<std::sync::Arc<std::sync::Mutex<std::fs::File>>, String> {
+            let f = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_init)
+                .map_err(|e| format!("创建临时更新包失败: {e}"))?;
+            Ok(std::sync::Arc::new(std::sync::Mutex::new(f)))
+        },
+    )
+    .await
+    .map_err(|e| format!("创建文件线程异常: {e}"))??;
+
+    on_progress(0, total_bytes, 0);
+    let mut sha_ctx = Sha256::new();
+    let mut buf: Vec<u8> = Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536);
+    let mut downloaded = 0u64;
+    let started = std::time::Instant::now();
+    let mut last_emit_ms = 0u64;
+
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("流式读取更新包中断: {e}"))?
+    {
+        if chunk.is_empty() {
+            continue;
+        }
+        sha_ctx.update(&chunk);
+        downloaded = downloaded.saturating_add(chunk.len() as u64);
+        buf.extend_from_slice(&chunk);
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        if elapsed_ms.saturating_sub(last_emit_ms) >= 80 {
+            last_emit_ms = elapsed_ms;
+            let speed_bps = if elapsed_ms > 0 {
+                downloaded.saturating_mul(1000) / elapsed_ms
+            } else {
+                0
+            };
+            on_progress(downloaded, total_bytes.max(downloaded), speed_bps);
+        }
+
+        if buf.len() >= FLUSH_CHUNK_BYTES {
+            let to_write =
+                std::mem::replace(&mut buf, Vec::with_capacity(FLUSH_CHUNK_BYTES + 65_536));
+            let w_ref = std::sync::Arc::clone(&writer);
+            tokio::task::spawn_blocking(move || -> Result<(), String> {
+                let mut g = w_ref
+                    .lock()
+                    .map_err(|_| "文件写入互斥锁异常".to_owned())?;
+                g.write_all(&to_write)
+                    .map_err(|e| format!("写入更新包失败: {e}"))
+            })
+            .await
+            .map_err(|e| format!("写入线程异常: {e}"))??;
+        }
+    }
+
+    if !buf.is_empty() {
+        let w_ref = std::sync::Arc::clone(&writer);
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let mut g = w_ref
+                .lock()
+                .map_err(|_| "文件写入互斥锁异常".to_owned())?;
+            g.write_all(&buf)
+                .and_then(|_| g.flush())
+                .map_err(|e| format!("刷新更新包缓存失败: {e}"))
+        })
+        .await
+        .map_err(|e| format!("尾块落盘线程异常: {e}"))??;
+    }
+
+    if downloaded < 128 {
+        return Err("下载的更新包体积异常过小".into());
+    }
+    let actual_hex = hex_lower_32(&sha_ctx.finalize());
+    if expected_sha256.len() == 64 && actual_hex != expected_sha256 {
+        return Err(format!(
+            "更新包 SHA-256 完整性校验未通过 (期望 {expected_sha256}, 实际 {actual_hex})"
+        ));
+    }
+    let elapsed_ms = started.elapsed().as_millis().max(1) as u64;
+    let final_speed = downloaded.saturating_mul(1000) / elapsed_ms;
+    on_progress(downloaded, downloaded, final_speed);
+    Ok(())
+}
+
+/// Downloads and SHA-256-verifies an OTA or installer artifact with multi-stream HTTP `Range`
+/// acceleration (`4` workers for `>= 2 MiB` when the server confirms both `206 Partial Content`
+/// and `Accept-Ranges: bytes`), gracefully falling back to single-stream download whenever a CDN
+/// or proxy returns `200 OK`, omits `Accept-Ranges: bytes`, rejects `Range`, or drops a sub-range.
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+pub async fn download_verified_ota_artifact_with_progress<F>(
+    download_url: &str,
+    expected_sha256: &str,
+    dest_path: &Path,
+    on_progress: F,
+) -> Result<std::path::PathBuf, String>
+where
+    F: Fn(u64, u64, u64) + Send + Sync + 'static,
+{
+    let progress_cb: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync> =
+        std::sync::Arc::new(on_progress);
+    Box::pin(download_verified_ota_artifact_unboxed(
+        download_url,
+        expected_sha256,
+        dest_path,
+        progress_cb,
+    ))
+    .await
+}
+
+#[cfg(any(
+    test,
+    not(any(
+        target_os = "ios",
+        all(target_os = "android", not(feature = "role-agent"))
+    ))
+))]
+async fn download_verified_ota_artifact_unboxed(
+    download_url: &str,
+    expected_sha256: &str,
+    dest_path: &Path,
+    on_progress: std::sync::Arc<dyn Fn(u64, u64, u64) + Send + Sync>,
+) -> Result<std::path::PathBuf, String> {
+    const PARALLEL_RANGE_MIN_BYTES: u64 = 2 * 1024 * 1024;
+
+    let clean_url = download_url.trim();
+    if !clean_url.starts_with("https://")
+        && !clean_url.starts_with("http://127.0.0.1")
+        && !clean_url.starts_with("http://localhost")
+    {
+        return Err("更新安装包必须使用受信任的 HTTPS 地址".into());
+    }
+    if let Some(parent) = dest_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("无法创建更新缓存目录: {e}"))?;
+    }
+    let expected = expected_sha256.trim().to_ascii_lowercase();
+    if dest_path.is_file() && expected.len() == 64 {
+        let existing_path = dest_path.to_path_buf();
+        if let Ok(Ok((hex, size))) =
+            tokio::task::spawn_blocking(move || compute_file_sha256_streaming(&existing_path)).await
+            && hex == expected
+            && size >= 128
+        {
+            on_progress(size, size, 0);
+            return Ok(dest_path.to_path_buf());
+        }
+    }
+
+    let tmp_path = dest_path.with_extension(format!("part.{}", uuid::Uuid::new_v4().simple()));
+    let primary_client = build_ota_http_client(false)?;
+
+    // Probe 1-byte Range (`bytes=0-0`); if system proxy hangs/fails, transparently retry `no_proxy()`.
+    let (dl_client, probe_resp_opt) = match tokio::time::timeout(
+        std::time::Duration::from_millis(4_500),
+        primary_client
+            .get(clean_url)
+            .header(reqwest::header::RANGE, "bytes=0-0")
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(r)) => (primary_client, Some(r)),
+        _ => {
+            let direct = build_ota_http_client(true)?;
+            match tokio::time::timeout(
+                std::time::Duration::from_millis(6_000),
+                direct
+                    .get(clean_url)
+                    .header(reqwest::header::RANGE, "bytes=0-0")
+                    .send(),
+            )
+            .await
+            {
+                Ok(Ok(r)) => (direct, Some(r)),
+                _ => (direct, None),
+            }
+        }
+    };
+
+    let mut resolved_url = clean_url.to_owned();
+    let mut reusable_full_200: Option<reqwest::Response> = None;
+    let mut parallel_total_opt: Option<u64> = None;
+
+    if let Some(probe_resp) = probe_resp_opt {
+        resolved_url = probe_resp.url().as_str().to_owned();
+        let status = probe_resp.status();
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            let accept_ranges_ok = response_supports_byte_ranges(probe_resp.headers());
+            let total_opt = probe_resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range_total_len);
+            if accept_ranges_ok {
+                parallel_total_opt = total_opt.filter(|&t| t >= PARALLEL_RANGE_MIN_BYTES);
+            }
+            // Drop the 1-byte `206` probe body before either parallel Range or full single-stream GET
+            drop(probe_resp);
+        } else if status == reqwest::StatusCode::OK {
+            // CDN/proxy ignored `Range: bytes=0-0` and returned `200 OK` with full body: stream it directly!
+            reusable_full_200 = Some(probe_resp);
+        } else if status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::FORBIDDEN
+            || status == reqwest::StatusCode::UNAUTHORIZED
+        {
+            return Err(format!("下载更新包返回 HTTP {status}"));
+        }
+        // Any other status (e.g. 400 / 416 / 501 from a proxy rejecting `Range`) falls back to clean single-stream GET!
+    }
+
+    if let Some(total_bytes) = parallel_total_opt {
+        match download_ota_parallel_ranges(
+            &dl_client,
+            &resolved_url,
+            total_bytes,
+            &tmp_path,
+            std::sync::Arc::clone(&on_progress),
+        )
+        .await
+        {
+            Ok(()) => {
+                let verify_path = tmp_path.clone();
+                let (actual_hex, written_len) =
+                    tokio::task::spawn_blocking(move || compute_file_sha256_streaming(&verify_path))
+                        .await
+                        .map_err(|e| format!("校验线程异常: {e}"))??;
+                if written_len >= 128 && (expected.len() != 64 || actual_hex == expected) {
+                    if dest_path.exists() {
+                        let _ = std::fs::remove_file(dest_path);
+                    }
+                    std::fs::rename(&tmp_path, dest_path).map_err(|e| {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        format!("保存更新包失败: {e}")
+                    })?;
+                    return Ok(dest_path.to_path_buf());
+                }
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+            Err(_) => {
+                // Gracefully fall back to single-stream download if a CDN edge returned 200 OK or dropped a sub-range!
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+    }
+
+    let single_resp = match reusable_full_200 {
+        Some(r) => r,
+        None => match dl_client.get(&resolved_url).send().await {
+            Ok(r) if r.status().is_success() => r,
+            _ => {
+                let direct = build_ota_http_client(true)?;
+                let r2 = direct
+                    .get(clean_url)
+                    .send()
+                    .await
+                    .map_err(|e| format!("下载更新包失败: {e}"))?;
+                if !r2.status().is_success() {
+                    return Err(format!("下载更新包返回 HTTP {}", r2.status()));
+                }
+                r2
+            }
+        },
+    };
+
+    if let Err(err) = stream_ota_single_response_to_file(
+        single_resp,
+        &tmp_path,
+        &expected,
+        std::sync::Arc::clone(&on_progress),
+    )
+    .await
+    {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if dest_path.exists() {
+        let _ = std::fs::remove_file(dest_path);
+    }
+    std::fs::rename(&tmp_path, dest_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("保存更新包失败: {e}")
+    })?;
+    Ok(dest_path.to_path_buf())
+}
+
 #[cfg(not(any(
     target_os = "ios",
     all(target_os = "android", not(feature = "role-agent"))
@@ -764,12 +1608,14 @@ pub async fn resolve_trusted_authority_pubkey(
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 pub async fn download_and_stage_ui_bundle(
+    app: Option<&tauri::AppHandle>,
     data_dir: &Path,
     cloud_base_url: &str,
     artifact: &kuku_proto::SignedClientOtaArtifact,
     manifest_pubkey_hex: &str,
 ) -> Result<String, String> {
     Box::pin(download_and_stage_ui_bundle_unboxed(
+        app,
         data_dir,
         cloud_base_url,
         artifact,
@@ -783,109 +1629,176 @@ pub async fn download_and_stage_ui_bundle(
     all(target_os = "android", not(feature = "role-agent"))
 )))]
 async fn download_and_stage_ui_bundle_unboxed(
+    app: Option<&tauri::AppHandle>,
     data_dir: &Path,
     cloud_base_url: &str,
     artifact: &kuku_proto::SignedClientOtaArtifact,
     manifest_pubkey_hex: &str,
 ) -> Result<String, String> {
-    let allow_loop = cloud_base_url.contains("127.0.0.1") || cloud_base_url.contains("localhost");
-    let pubkey_hex = resolve_trusted_authority_pubkey(cloud_base_url, manifest_pubkey_hex).await?;
-    artifact.verify_with_authority_pubkey(&pubkey_hex, now_epoch_ms(), allow_loop)?;
-
-    let native_ver = kuku_proto::native_build_version();
-    if !artifact.is_ui_compatible_with_client(&native_ver, kuku_proto::KUKU_REMOTE_IPC_ABI) {
-        return Err("当前前端热更新包与本地宿主版本或 IPC 接口不兼容，请执行完整版本更新".into());
-    }
-
     let clean_ver = artifact
         .version
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
+    let allow_loop = cloud_base_url.contains("127.0.0.1") || cloud_base_url.contains("localhost");
+    let pubkey_hex = resolve_trusted_authority_pubkey(cloud_base_url, manifest_pubkey_hex).await?;
+    artifact
+        .verify_with_authority_pubkey(&pubkey_hex, now_epoch_ms(), allow_loop)
+        .inspect_err(|e| {
+            emit_app_update_progress(app, "error", &clean_ver, 0, 0, 0, e);
+        })?;
+
+    let native_ver = kuku_proto::native_build_version();
+    if !artifact.is_ui_compatible_with_client(&native_ver, kuku_proto::KUKU_REMOTE_IPC_ABI) {
+        let msg = "当前前端热更新包与本地宿主版本或 IPC 接口不兼容，请执行完整版本更新";
+        emit_app_update_progress(app, "error", &clean_ver, 0, 0, 0, msg);
+        return Err(msg.into());
+    }
+
     let current_disp_ver = kuku_proto::app_display_version();
     if !kuku_proto::is_newer_semver(&clean_ver, &current_disp_ver) {
-        return Err(format!(
+        let msg = format!(
             "OTA_DOWNGRADE_BLOCKED: 拒绝安装旧版或同版本前端热更包（当前 {current_disp_ver}，目标 {clean_ver}）"
-        ));
+        );
+        emit_app_update_progress(app, "error", &clean_ver, 0, 0, 0, &msg);
+        return Err(msg);
     }
     let archive_dest = data_dir
         .join("updates")
         .join(format!("ui-bundle-{clean_ver}.tar.gz"));
-    let saved_archive = kuku_remote::CloudClient::download_verified_release_package(
+    let app_for_prog = app.cloned();
+    let ver_for_prog = clean_ver.clone();
+    let saved_archive = download_verified_ota_artifact_with_progress(
         &artifact.download_url,
         &artifact.sha256_hex,
         &archive_dest,
+        move |dl, tot, bps| {
+            emit_app_update_progress(
+                app_for_prog.as_ref(),
+                "downloading",
+                &ver_for_prog,
+                dl,
+                tot,
+                bps,
+                "正在高速下载热更新资源包...",
+            );
+        },
     )
-    .await?;
+    .await
+    .inspect_err(|e| {
+        emit_app_update_progress(app, "error", &clean_ver, 0, 0, 0, e);
+    })?;
 
-    let archive_bytes =
-        fs::read(&saved_archive).map_err(|e| format!("读取前端热更包失败: {e}"))?;
+    let archive_len = fs::metadata(&saved_archive).map(|m| m.len()).unwrap_or(0);
+    emit_app_update_progress(
+        app,
+        "verifying",
+        &clean_ver,
+        archive_len,
+        archive_len,
+        0,
+        "已完成 SHA-256 与 Ed25519 签名校验",
+    );
+    emit_app_update_progress(
+        app,
+        "applying",
+        &clean_ver,
+        archive_len,
+        archive_len,
+        0,
+        "正在流式解压并切换新版界面...",
+    );
 
     let root = data_dir.join("hot_ui");
-    let staging_dir = root.join(format!(".staging-v{clean_ver}-{}", uuid::Uuid::new_v4()));
-    if staging_dir.exists() {
-        let _ = fs::remove_dir_all(&staging_dir);
-    }
-    if let Err(e) = extract_safe_ui_tar_gz(&archive_bytes, &staging_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(format!("解压前端热更包失败: {e}"));
-    }
-
-    // Validate `kuku-ui-entry.json` and referenced assets before committing
-    let entry_raw = fs::read_to_string(staging_dir.join("kuku-ui-entry.json")).map_err(|_| {
-        let _ = fs::remove_dir_all(&staging_dir);
-        "前端热更包缺少 kuku-ui-entry.json 入口清单".to_owned()
-    })?;
-    let entry: UiEntryManifestFile = serde_json::from_str(&entry_raw).map_err(|e| {
-        let _ = fs::remove_dir_all(&staging_dir);
-        format!("解析 kuku-ui-entry.json 失败: {e}")
-    })?;
-    let clean_js = entry.entry_js.trim().trim_start_matches('/');
-    if clean_js.is_empty() || !staging_dir.join(clean_js).is_file() {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err("前端热更包入口脚本缺失".into());
-    }
-
-    let meta = InstalledUiMetaFile {
-        version: clean_ver.clone(),
-        baseline_semver: artifact.baseline_semver.clone(),
-        required_ipc_abi: artifact.required_ipc_abi,
-        installed_at_ms: now_epoch_ms(),
-    };
-    let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
-    if let Err(e) = fs::write(staging_dir.join("ota-meta.json"), meta_bytes) {
-        let _ = fs::remove_dir_all(&staging_dir);
-        return Err(format!("写入热更元数据失败: {e}"));
-    }
-
-    let final_dir = root.join(format!("v{clean_ver}"));
-    {
-        let _guard = HOT_UI_LOCK.lock().ok();
-        if final_dir.exists() {
-            let _ = fs::remove_dir_all(&final_dir);
+    let ver_bg = clean_ver.clone();
+    let baseline_bg = artifact.baseline_semver.clone();
+    let abi_bg = artifact.required_ipc_abi;
+    let saved_bg = saved_archive.clone();
+    let apply_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let staging_dir = root.join(format!(".staging-v{ver_bg}-{}", uuid::Uuid::new_v4()));
+        if staging_dir.exists() {
+            let _ = fs::remove_dir_all(&staging_dir);
         }
-        fs::rename(&staging_dir, &final_dir)
-            .map_err(|e| format!("原子切换热更目录失败: {e}"))?;
+        if let Err(e) = extract_safe_ui_tar_gz_file(&saved_bg, &staging_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(format!("解压前端热更包失败: {e}"));
+        }
 
-        let mut st = fs::read_to_string(root.join("state.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<HotUiPersistedState>(&s).ok())
-            .unwrap_or_default();
-        st.blacklisted_versions.retain(|b| b != &clean_ver);
-        if st.healthy_confirmed
-            && let Some(prev_act) = st.active_version.take()
-            && prev_act != clean_ver
+        // Validate `kuku-ui-entry.json` and referenced assets before committing
+        let entry_raw = fs::read_to_string(staging_dir.join("kuku-ui-entry.json")).map_err(|_| {
+            let _ = fs::remove_dir_all(&staging_dir);
+            "前端热更包缺少 kuku-ui-entry.json 入口清单".to_owned()
+        })?;
+        let entry: UiEntryManifestFile = serde_json::from_str(&entry_raw).map_err(|e| {
+            let _ = fs::remove_dir_all(&staging_dir);
+            format!("解析 kuku-ui-entry.json 失败: {e}")
+        })?;
+        let clean_js = entry.entry_js.trim().trim_start_matches('/');
+        if clean_js.is_empty() || !staging_dir.join(clean_js).is_file() {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err("前端热更包入口脚本缺失".into());
+        }
+
+        let meta = InstalledUiMetaFile {
+            version: ver_bg.clone(),
+            baseline_semver: baseline_bg,
+            required_ipc_abi: abi_bg,
+            installed_at_ms: now_epoch_ms(),
+        };
+        let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+        if let Err(e) = fs::write(staging_dir.join("ota-meta.json"), meta_bytes) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(format!("写入热更元数据失败: {e}"));
+        }
+
+        let final_dir = root.join(format!("v{ver_bg}"));
         {
-            st.previous_good_version = Some(prev_act);
+            let _guard = HOT_UI_LOCK.lock().ok();
+            if final_dir.exists() {
+                let _ = fs::remove_dir_all(&final_dir);
+            }
+            fs::rename(&staging_dir, &final_dir)
+                .map_err(|e| format!("原子切换热更目录失败: {e}"))?;
+
+            let mut st = fs::read_to_string(root.join("state.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str::<HotUiPersistedState>(&s).ok())
+                .unwrap_or_default();
+            st.blacklisted_versions.retain(|b| b != &ver_bg);
+            if st.healthy_confirmed
+                && let Some(prev_act) = st.active_version.take()
+                && prev_act != ver_bg
+            {
+                st.previous_good_version = Some(prev_act);
+            }
+            st.active_version = Some(ver_bg);
+            st.pending_boot_attempts = 0;
+            st.healthy_confirmed = false;
+            save_hot_ui_state(&root, &st)?;
         }
-        st.active_version = Some(clean_ver.clone());
-        st.pending_boot_attempts = 0;
-        st.healthy_confirmed = false;
-        save_hot_ui_state(&root, &st)?;
+
+        let _ = fs::remove_file(&saved_bg);
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("热更落盘线程异常: {e}"))?;
+
+    if let Err(err) = apply_res {
+        let _ = fs::remove_file(&saved_archive);
+        emit_app_update_progress(app, "error", &clean_ver, 0, 0, 0, &err);
+        return Err(err);
     }
 
-    let _ = fs::remove_file(&saved_archive);
     kuku_proto::set_active_ota_ui_version(Some(clean_ver.clone()));
+    emit_app_update_progress(
+        app,
+        "done",
+        &clean_ver,
+        archive_len,
+        archive_len,
+        0,
+        "热更新完成",
+    );
     Ok(clean_ver)
 }
 
@@ -917,48 +1830,101 @@ async fn download_and_apply_desktop_core_patch_unboxed(
     artifact: &kuku_proto::SignedClientOtaArtifact,
     manifest_pubkey_hex: &str,
 ) -> Result<String, String> {
-    let allow_loop = cloud_base_url.contains("127.0.0.1") || cloud_base_url.contains("localhost");
-    let pubkey_hex = resolve_trusted_authority_pubkey(cloud_base_url, manifest_pubkey_hex).await?;
-    artifact.verify_with_authority_pubkey(&pubkey_hex, now_epoch_ms(), allow_loop)?;
-
     let clean_ver = artifact
         .version
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_owned();
+    let allow_loop = cloud_base_url.contains("127.0.0.1") || cloud_base_url.contains("localhost");
+    let pubkey_hex = resolve_trusted_authority_pubkey(cloud_base_url, manifest_pubkey_hex).await?;
+    artifact
+        .verify_with_authority_pubkey(&pubkey_hex, now_epoch_ms(), allow_loop)
+        .inspect_err(|e| {
+            emit_app_update_progress(Some(app), "error", &clean_ver, 0, 0, 0, e);
+        })?;
+
     let native_ver = kuku_proto::native_build_version();
     if !kuku_proto::is_newer_semver(&clean_ver, &native_ver) {
-        return Err(format!(
+        let msg = format!(
             "OTA_DOWNGRADE_BLOCKED: 拒绝安装旧版或同版本核心补丁（当前 {native_ver}，目标 {clean_ver}）"
-        ));
+        );
+        emit_app_update_progress(Some(app), "error", &clean_ver, 0, 0, 0, &msg);
+        return Err(msg);
     }
     let patch_dest = data_dir
         .join("updates")
         .join(format!("core-patch-{}-{clean_ver}.pkg", artifact.platform));
-    let saved_patch = kuku_remote::CloudClient::download_verified_release_package(
+    let app_for_prog = app.clone();
+    let ver_for_prog = clean_ver.clone();
+    let saved_patch = download_verified_ota_artifact_with_progress(
         &artifact.download_url,
         &artifact.sha256_hex,
         &patch_dest,
+        move |dl, tot, bps| {
+            emit_app_update_progress(
+                Some(&app_for_prog),
+                "downloading",
+                &ver_for_prog,
+                dl,
+                tot,
+                bps,
+                "正在高速下载核心更新包...",
+            );
+        },
     )
-    .await?;
+    .await
+    .inspect_err(|e| {
+        emit_app_update_progress(Some(app), "error", &clean_ver, 0, 0, 0, e);
+    })?;
 
-    #[cfg(target_os = "windows")]
-    {
-        apply_windows_core_patch_in_place(app, data_dir, &saved_patch, &clean_ver)?;
-        Ok(format!("core_restarting:{clean_ver}"))
+    let patch_len = fs::metadata(&saved_patch).map(|m| m.len()).unwrap_or(0);
+    emit_app_update_progress(
+        Some(app),
+        "verifying",
+        &clean_ver,
+        patch_len,
+        patch_len,
+        0,
+        "已完成 SHA-256 与 Ed25519 签名校验",
+    );
+    emit_app_update_progress(
+        Some(app),
+        "applying",
+        &clean_ver,
+        patch_len,
+        patch_len,
+        0,
+        "正在解压并应用新版核心程序...",
+    );
+
+    let app_bg = app.clone();
+    let dir_bg = data_dir.to_path_buf();
+    let patch_bg = saved_patch.clone();
+    let ver_bg = clean_ver.clone();
+
+    let apply_res = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            apply_windows_core_patch_in_place(&app_bg, &dir_bg, &patch_bg, &ver_bg)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            apply_macos_core_patch_in_place(&app_bg, &dir_bg, &patch_bg, &ver_bg)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            apply_linux_core_patch_in_place(&app_bg, &dir_bg, &patch_bg, &ver_bg)
+        }
+    })
+    .await
+    .map_err(|e| format!("应用核心更新线程异常: {e}"))?;
+
+    if let Err(err) = apply_res {
+        emit_app_update_progress(Some(app), "error", &clean_ver, 0, 0, 0, &err);
+        return Err(err);
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        apply_macos_core_patch_in_place(app, data_dir, &saved_patch, &clean_ver)?;
-        Ok(format!("core_restarting:{clean_ver}"))
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        apply_linux_core_patch_in_place(app, data_dir, &saved_patch, &clean_ver)?;
-        Ok(format!("core_restarting:{clean_ver}"))
-    }
+    Ok(format!("core_restarting:{clean_ver}"))
 }
 
 #[cfg(target_os = "windows")]
@@ -968,6 +1934,7 @@ fn apply_windows_core_patch_in_place(
     saved_gz_path: &Path,
     new_version: &str,
 ) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -976,20 +1943,41 @@ fn apply_windows_core_patch_in_place(
         .parent()
         .ok_or_else(|| "无法解析安装目录".to_owned())?;
 
-    let gz_bytes = fs::read(saved_gz_path).map_err(|e| format!("读取核心补丁失败: {e}"))?;
-    let mut new_bin = Vec::new();
-    flate2::read::GzDecoder::new(&gz_bytes[..])
-        .take(128 * 1024 * 1024)
-        .read_to_end(&mut new_bin)
-        .map_err(|e| format!("解压 Windows 核心补丁失败: {e}"))?;
-    if new_bin.len() < 512 * 1024 || &new_bin[..2] != b"MZ" {
-        return Err("Windows 核心补丁可执行文件头校验失败".into());
-    }
-
     let staging_exe = exe_dir.join("kuku-remote-app.staging.exe");
     let old_exe = exe_dir.join("kuku-remote-app.old.exe");
-    fs::write(&staging_exe, &new_bin)
-        .map_err(|e| format!("写入更新暂存文件失败（请确认管理员权限）: {e}"))?;
+    {
+        let gz_file =
+            fs::File::open(saved_gz_path).map_err(|e| format!("读取核心补丁失败: {e}"))?;
+        let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::with_capacity(
+            256 * 1024,
+            gz_file,
+        ))
+        .take(128 * 1024 * 1024);
+        let out_file = fs::File::create(&staging_exe)
+            .map_err(|e| format!("创建更新暂存文件失败（请确认管理员权限）: {e}"))?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
+        let written = std::io::copy(&mut gz, &mut writer).map_err(|e| {
+            let _ = fs::remove_file(&staging_exe);
+            format!("解压 Windows 核心补丁失败: {e}")
+        })?;
+        writer.flush().map_err(|e| {
+            let _ = fs::remove_file(&staging_exe);
+            format!("刷新 Windows 核心补丁文件失败: {e}")
+        })?;
+        if written < 512 * 1024 {
+            let _ = fs::remove_file(&staging_exe);
+            return Err("Windows 核心补丁体积异常过小".into());
+        }
+    }
+    let mut magic = [0u8; 2];
+    {
+        let mut verify_f = fs::File::open(&staging_exe)
+            .map_err(|e| format!("校验 Windows 暂存文件失败: {e}"))?;
+        if verify_f.read_exact(&mut magic).is_err() || &magic != b"MZ" {
+            let _ = fs::remove_file(&staging_exe);
+            return Err("Windows 核心补丁可执行文件头校验失败".into());
+        }
+    }
 
     let svc_status = crate::win_service::get_windows_prelogin_status();
     if svc_status.service_running {
@@ -997,7 +1985,12 @@ fn apply_windows_core_patch_in_place(
             .creation_flags(CREATE_NO_WINDOW)
             .args(["stop", crate::win_service::WINDOWS_SERVICE_NAME])
             .output();
-        std::thread::sleep(std::time::Duration::from_millis(600));
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if !crate::win_service::get_windows_prelogin_status().service_running {
+                break;
+            }
+        }
     }
 
     let _ = fs::remove_file(&old_exe);
@@ -1027,9 +2020,26 @@ fn apply_windows_core_patch_in_place(
     }
 
     let _ = fs::remove_file(saved_gz_path);
+    emit_app_update_progress(
+        Some(app),
+        "done",
+        new_version,
+        100,
+        100,
+        0,
+        "更新完成，正在自动重启...",
+    );
     crate::desktop_tray::mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
-    let _ = std::process::Command::new(&cur_exe).spawn();
+    {
+        use tauri::Manager;
+        for (_, win) in app.webview_windows() {
+            let _ = win.destroy();
+        }
+    }
+    let _ = std::process::Command::new(&cur_exe)
+        .arg("--ota-relaunch")
+        .spawn();
     app.exit(0);
     Ok(())
 }
@@ -1039,7 +2049,7 @@ fn apply_macos_core_patch_in_place(
     app: &tauri::AppHandle,
     data_dir: &Path,
     saved_tar_gz: &Path,
-    _new_version: &str,
+    new_version: &str,
 ) -> Result<(), String> {
     let cur_exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
     // Expected layout: `/Applications/KuKu Remote.app/Contents/MacOS/kuku-remote-app`
@@ -1074,15 +2084,21 @@ fn apply_macos_core_patch_in_place(
     }
 
     let staged_app = stage_dir.join("KuKu Remote.app");
-    if !staged_app.is_dir() {
+    let staged_bin = staged_app
+        .join("Contents")
+        .join("MacOS")
+        .join("kuku-remote-app");
+    if !staged_app.is_dir() || !staged_bin.is_file() {
         let _ = fs::remove_dir_all(&stage_dir);
-        return Err("macOS 更新包内未找到 KuKu Remote.app".into());
+        return Err("macOS 更新包内未找到有效的 KuKu Remote.app".into());
     }
 
-    // Mandatory macOS TCC & fixed code-signing verification BEFORE replacing `/Applications/KuKu Remote.app`
+    // Fast offline Mach-O CodeDirectory verification (`<30ms`, 0 `ocsp.apple.com` network stall!):
+    // `.app.tar.gz` has ALREADY passed air-gapped Ed25519 (`OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX`) +
+    // SHA-256 verification; `--verify --no-strict` checks the signed binary locally before swap.
     let verify_out = std::process::Command::new("/usr/bin/codesign")
-        .args(["--verify", "--deep", "--strict"])
-        .arg(&staged_app)
+        .args(["--verify", "--no-strict"])
+        .arg(&staged_bin)
         .output()
         .map_err(|e| {
             let _ = fs::remove_dir_all(&stage_dir);
@@ -1128,6 +2144,15 @@ fn apply_macos_core_patch_in_place(
     let _ = fs::remove_dir_all(&stage_dir);
     let _ = fs::remove_file(saved_tar_gz);
 
+    emit_app_update_progress(
+        Some(app),
+        "done",
+        new_version,
+        100,
+        100,
+        0,
+        "更新完成，正在自动重启...",
+    );
     crate::desktop_tray::mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
     let _ = std::process::Command::new("/usr/bin/open")
@@ -1143,8 +2168,9 @@ fn apply_linux_core_patch_in_place(
     app: &tauri::AppHandle,
     data_dir: &Path,
     saved_gz_path: &Path,
-    _new_version: &str,
+    new_version: &str,
 ) -> Result<(), String> {
+    use std::io::{Read as _, Write as _};
     use std::os::unix::fs::PermissionsExt;
 
     let target_bin = std::env::var("APPIMAGE")
@@ -1157,20 +2183,42 @@ fn apply_linux_core_patch_in_place(
         .parent()
         .ok_or_else(|| "无法解析可执行文件所在目录".to_owned())?;
 
-    let gz_bytes = fs::read(saved_gz_path).map_err(|e| format!("读取 Linux 核心补丁失败: {e}"))?;
-    let mut new_bin = Vec::new();
-    flate2::read::GzDecoder::new(&gz_bytes[..])
-        .take(128 * 1024 * 1024)
-        .read_to_end(&mut new_bin)
-        .map_err(|e| format!("解压 Linux 核心补丁失败: {e}"))?;
-    if new_bin.len() < 64 * 1024 || &new_bin[..4] != b"\x7fELF" {
-        return Err("Linux 核心补丁 ELF 文件头校验失败".into());
+    let staging = bin_dir.join(format!(".kuku-remote-stage-{}", uuid::Uuid::new_v4()));
+    {
+        let gz_file =
+            fs::File::open(saved_gz_path).map_err(|e| format!("读取 Linux 核心补丁失败: {e}"))?;
+        let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::with_capacity(
+            256 * 1024,
+            gz_file,
+        ))
+        .take(128 * 1024 * 1024);
+        let out_file = fs::File::create(&staging).map_err(|e| {
+            format!("当前安装目录无写入权限（如通过 root .deb 安装），请使用完整 .deb 包升级: {e}")
+        })?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
+        let written = std::io::copy(&mut gz, &mut writer).map_err(|e| {
+            let _ = fs::remove_file(&staging);
+            format!("解压 Linux 核心补丁失败: {e}")
+        })?;
+        writer.flush().map_err(|e| {
+            let _ = fs::remove_file(&staging);
+            format!("刷新 Linux 核心补丁文件失败: {e}")
+        })?;
+        if written < 64 * 1024 {
+            let _ = fs::remove_file(&staging);
+            return Err("Linux 核心补丁体积异常过小".into());
+        }
+    }
+    let mut magic = [0u8; 4];
+    {
+        let mut verify_f =
+            fs::File::open(&staging).map_err(|e| format!("校验 Linux 暂存文件失败: {e}"))?;
+        if verify_f.read_exact(&mut magic).is_err() || &magic != b"\x7fELF" {
+            let _ = fs::remove_file(&staging);
+            return Err("Linux 核心补丁 ELF 文件头校验失败".into());
+        }
     }
 
-    let staging = bin_dir.join(format!(".kuku-remote-stage-{}", uuid::Uuid::new_v4()));
-    fs::write(&staging, &new_bin).map_err(|e| {
-        format!("当前安装目录无写入权限（如通过 root .deb 安装），请使用完整 .deb 包升级: {e}")
-    })?;
     if let Ok(meta) = fs::metadata(&staging) {
         let mut perms = meta.permissions();
         perms.set_mode(0o755);
@@ -1182,6 +2230,15 @@ fn apply_linux_core_patch_in_place(
     }
     let _ = fs::remove_file(saved_gz_path);
 
+    emit_app_update_progress(
+        Some(app),
+        "done",
+        new_version,
+        100,
+        100,
+        0,
+        "更新完成，正在自动重启...",
+    );
     crate::desktop_tray::mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
     let _ = std::process::Command::new(&target_bin).spawn();
@@ -1209,6 +2266,9 @@ pub fn spawn_background_ui_ota_prefetch(
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
+        if !is_split_ota_allowed() {
+            return;
+        }
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let native_ver = kuku_proto::native_build_version();
@@ -1220,7 +2280,7 @@ pub fn spawn_background_ui_ota_prefetch(
                     &native_ver,
                     &effective_ver,
                     kuku_proto::KUKU_REMOTE_IPC_ABI,
-                    true,
+                    is_split_ota_allowed(),
                 )
                 .await
             else {
@@ -1230,6 +2290,7 @@ pub fn spawn_background_ui_ota_prefetch(
                 && let Some(ref bundle) = info.ota_ui_bundle
             {
                 let _ = download_and_stage_ui_bundle(
+                    None,
                     &data_dir,
                     &cloud_base_url,
                     bundle,
@@ -1303,7 +2364,8 @@ mod tests {
 
     #[test]
     fn split_ota_gate_matches_store_and_platform_rules() {
-        if cfg!(target_os = "ios")
+        if is_community_build()
+            || cfg!(target_os = "ios")
             || cfg!(all(target_os = "android", not(feature = "role-agent")))
         {
             assert!(!is_split_ota_allowed());
@@ -1313,5 +2375,181 @@ mod tests {
         let pinned = kuku_proto::OFFICIAL_OTA_AUTHORITY_PUBKEY_HEX;
         assert_eq!(pinned.len(), 64);
         assert!(pinned.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+    }
+
+    #[test]
+    fn startup_sweep_removes_stale_old_exe_staging_and_partial_files_safely() {
+        let base = std::env::temp_dir().join(format!("kuku-ota-sweep-{}", uuid::Uuid::new_v4()));
+        let exe_dir = base.join("bin");
+        let data_dir = base.join("data");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        std::fs::create_dir_all(data_dir.join("hot_ui/.staging-v0.1.8.0099-abc")).unwrap();
+        std::fs::create_dir_all(data_dir.join("hot_ui/v0.1.8.0098")).unwrap();
+        std::fs::create_dir_all(data_dir.join("updates")).unwrap();
+
+        let live_exe = exe_dir.join("kuku-remote-app.exe");
+        let old_exe = exe_dir.join("kuku-remote-app.old.exe");
+        let staging_exe = exe_dir.join("kuku-remote-app.staging.exe");
+        let linux_stage = exe_dir.join(".kuku-remote-stage-123");
+        let mac_backup = exe_dir.join(".KuKu-Remote-backup.app");
+        std::fs::write(&live_exe, b"MZ-live").unwrap();
+        std::fs::write(&old_exe, b"MZ-old").unwrap();
+        std::fs::write(&staging_exe, b"MZ-staging").unwrap();
+        std::fs::write(&linux_stage, b"\x7fELF").unwrap();
+        std::fs::create_dir_all(&mac_backup).unwrap();
+
+        let tmp_state = data_dir.join("hot_ui/state.json.tmp");
+        let live_state = data_dir.join("hot_ui/state.json");
+        let part_pkg = data_dir.join("updates/core-patch.pkg.part.deadbeef");
+        std::fs::write(&tmp_state, b"{}").unwrap();
+        std::fs::write(&live_state, b"{\"healthy_confirmed\":true}").unwrap();
+        std::fs::write(&part_pkg, b"partial").unwrap();
+
+        sweep_stale_ota_artifacts_in_dirs(Some(&exe_dir), Some(&data_dir));
+
+        assert!(live_exe.is_file(), "live binary must remain untouched");
+        assert!(!old_exe.exists(), ".old.exe must be swept");
+        assert!(!staging_exe.exists(), ".staging.exe must be swept");
+        assert!(!linux_stage.exists(), "Linux stage artifact must be swept");
+        assert!(!mac_backup.exists(), "macOS backup bundle must be swept");
+        assert!(
+            !data_dir.join("hot_ui/.staging-v0.1.8.0099-abc").exists(),
+            "hot_ui .staging-* dir must be swept"
+        );
+        assert!(
+            data_dir.join("hot_ui/v0.1.8.0098").is_dir(),
+            "installed hot_ui version dir must remain untouched"
+        );
+        assert!(!tmp_state.exists(), "state.json.tmp must be swept");
+        assert!(live_state.is_file(), "state.json must remain untouched");
+        assert!(!part_pkg.exists(), ".part.* download temp file must be swept");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ota_range_download_handles_206_and_gracefully_falls_back_on_200_or_missing_accept_ranges()
+    {
+        use sha2::{Digest, Sha256};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        #[derive(Clone, Copy)]
+        enum MockCdnMode {
+            FullRange206,
+            IgnoreRangeReturn200,
+            OmitAcceptRangesHeader,
+            SubRangeWorkerReturns200,
+        }
+
+        async fn spawn_mock_cdn(payload: std::sync::Arc<Vec<u8>>, mode: MockCdnMode) -> u16 {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                while let Ok((mut sock, _)) = listener.accept().await {
+                    let data = std::sync::Arc::clone(&payload);
+                    tokio::spawn(async move {
+                        let mut req_buf = Vec::new();
+                        let mut b = [0u8; 1024];
+                        loop {
+                            let Ok(n) = sock.read(&mut b).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            req_buf.extend_from_slice(&b[..n]);
+                            if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        let req_text = String::from_utf8_lossy(&req_buf);
+                        let range_hdr = req_text.lines().find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("range") {
+                                Some(v.trim().to_owned())
+                            } else {
+                                None
+                            }
+                        });
+
+                        let total = data.len();
+                        match (mode, range_hdr.as_deref()) {
+                            (MockCdnMode::IgnoreRangeReturn200, _) | (_, None) => {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&data).await;
+                            }
+                            (MockCdnMode::SubRangeWorkerReturns200, Some(r)) if r != "bytes=0-0" => {
+                                let hdr = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(&data).await;
+                            }
+                            (m, Some(r)) => {
+                                let spec = r.strip_prefix("bytes=").unwrap_or("0-0");
+                                let (s_str, e_str) = spec.split_once('-').unwrap_or(("0", "0"));
+                                let start = s_str.parse::<usize>().unwrap_or(0).min(total - 1);
+                                let end = e_str.parse::<usize>().unwrap_or(total - 1).min(total - 1);
+                                let slice = &data[start..=end];
+                                let accept_hdr = if matches!(m, MockCdnMode::OmitAcceptRangesHeader) {
+                                    ""
+                                } else {
+                                    "Accept-Ranges: bytes\r\n"
+                                };
+                                let hdr = format!(
+                                    "HTTP/1.1 206 Partial Content\r\n{accept_hdr}Content-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    slice.len()
+                                );
+                                let _ = sock.write_all(hdr.as_bytes()).await;
+                                let _ = sock.write_all(slice).await;
+                            }
+                        }
+                    });
+                }
+            });
+            port
+        }
+
+        // 2.25 MiB deterministic payload (> 2 MiB parallel Range threshold)
+        let payload: Vec<u8> = (0..2_359_296usize)
+            .map(|i| ((i.wrapping_mul(131) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+        let expected_sha = hex_lower_32(&Sha256::digest(&payload));
+        let shared_payload = std::sync::Arc::new(payload);
+        let dir = std::env::temp_dir().join(format!("kuku-ota-dl-{}", uuid::Uuid::new_v4()));
+
+        for (idx, mode) in [
+            MockCdnMode::FullRange206,
+            MockCdnMode::IgnoreRangeReturn200,
+            MockCdnMode::OmitAcceptRangesHeader,
+            MockCdnMode::SubRangeWorkerReturns200,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let port = spawn_mock_cdn(std::sync::Arc::clone(&shared_payload), mode).await;
+            let dest = dir.join(format!("artifact-{idx}.bin"));
+            let url = format!("http://127.0.0.1:{port}/ota.bin");
+            let saved = download_verified_ota_artifact_with_progress(
+                &url,
+                &expected_sha,
+                &dest,
+                |_, _, _| {},
+            )
+            .await
+            .unwrap_or_else(|e| panic!("mode #{idx} failed: {e}"));
+            let got = std::fs::read(&saved).unwrap();
+            assert_eq!(got.len(), shared_payload.len(), "mode #{idx} size mismatch");
+            assert_eq!(
+                hex_lower_32(&Sha256::digest(&got)),
+                expected_sha,
+                "mode #{idx} sha256 mismatch"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

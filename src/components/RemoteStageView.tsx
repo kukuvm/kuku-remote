@@ -1,7 +1,9 @@
 import {
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
+  type MutableRefObject,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
@@ -16,8 +18,19 @@ import type {
   StreamQualityPreset,
 } from "../types/remote";
 import type { DesktopTouchMode, ViewportTransform } from "../utils/kukuDesktopInput";
+import {
+  clampStagePanOffset,
+  computeStageViewportMetrics,
+  DEFAULT_STAGE_VIEWPORT_STATE,
+  type EdgePushGlowState,
+  type StagePanOffset,
+  type StageScaleMode,
+  type StageViewportMetrics,
+  type StageViewportState,
+} from "../utils/stageViewportEngine";
 import { KukuLogo, OfflineScreenArt } from "./Icons";
 import { DesktopStageBar } from "./DesktopStageBar";
+import { StageMinimap } from "./StageMinimap";
 import { MobileKeyboardDock } from "./MobileKeyboardDock";
 import { MobileControlCenter } from "./MobileControlCenter";
 import { LandscapeEdgeTriggers, MobileGestureGuide } from "./MobileGestureGuide";
@@ -26,7 +39,6 @@ interface RemoteStageViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
   isMobile?: boolean;
   account: AccountSessionView | null;
-  wallEntries: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }>;
   singleWindowMode?: boolean;
   activeHost: ConnectedHostView | null;
   activeTarget: RemoteTargetSummary | null;
@@ -122,7 +134,6 @@ interface RemoteStageViewProps {
   onSelectTarget: (host: ConnectedHostView, target: RemoteTargetSummary) => void;
   onRefreshHosts?: () => Promise<void> | void;
   onShowToast?: (msg: string) => void;
-  onRemoveFromWall: (hostId: string, targetId: string) => void;
   onStartTarget: (hostId: string, targetId: string) => void;
   onStopTarget?: (hostId: string, targetId: string) => void;
   onReconnect: () => void;
@@ -148,6 +159,23 @@ interface RemoteStageViewProps {
     hostId?: string;
   } | null;
   onCancelPendingConnect?: () => void;
+  stageViewportState?: StageViewportState;
+  stageMetricsRef?: MutableRefObject<StageViewportMetrics | null>;
+  minimapCanvasRef?: RefObject<HTMLCanvasElement | null>;
+  onChangeStageScaleMode?: (mode: StageScaleMode) => void;
+  onChangeCustomPhysicalScale?: (scale: number) => void;
+  onChangeStagePanOffset?: (nextPan: StagePanOffset) => void;
+  onPixelatedChange?: (isPixelated: boolean) => void;
+  onMinimapVisibilityChange?: (visible: boolean) => void;
+  handToolActive?: boolean;
+  spacePanHeld?: boolean;
+  onToggleHandTool?: () => void;
+  minimapEnabled?: boolean;
+  onToggleMinimap?: () => void;
+  edgePushGlow?: EdgePushGlowState;
+  stageHudToast?: string | null;
+  toolbarForceRevealed?: boolean;
+  forceExitFullscreenNonce?: number;
 }
 
 const GUIDE_SEEN_KEY = "kuku-remote-guide-v2-seen";
@@ -238,16 +266,14 @@ function KukuMouseIcon({ highlight }: { highlight: "left" | "right" | "middle" }
  * Crisp, compact macOS-proportioned virtual cursor (`14px` arrow instead of oversized `22px`).
  */
 function VirtualCursorGraphic({ cssCursor }: { cssCursor: string }) {
+  const dropFilter = "drop-shadow(0 1px 1.8px rgba(0,0,0,0.92))";
   if (cssCursor === "text") {
     return (
       <svg
         width="13"
         height="16"
         viewBox="0 0 20 24"
-        style={{
-          transform: "translate(-6.5px, -8px)",
-          filter: "drop-shadow(0 1px 1.8px rgba(0,0,0,0.92))",
-        }}
+        style={{ transform: "translate(-6.5px, -8px)", filter: dropFilter }}
       >
         <path
           d="M6 3 H14 M10 3 V21 M6 21 H14"
@@ -270,10 +296,7 @@ function VirtualCursorGraphic({ cssCursor }: { cssCursor: string }) {
         width="15"
         height="15"
         viewBox="0 0 24 24"
-        style={{
-          transform: "translate(-4px, -1.5px)",
-          filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.88))",
-        }}
+        style={{ transform: "translate(-4px, -1.5px)", filter: dropFilter }}
       >
         <path
           d="M9 2.5a1.5 1.5 0 0 1 1.5 1.5v5.2h1.2a1.4 1.4 0 0 1 1.4 1.2h1.1a1.4 1.4 0 0 1 1.4 1.3h1a1.4 1.4 0 0 1 1.4 1.4v3.4c0 2.8-2.2 5-5 5h-2.2c-2.1 0-3.9-1.2-4.7-3.1l-1.9-4.3a1.4 1.4 0 0 1 2.5-1.2l.8 1.6V4A1.5 1.5 0 0 1 9 2.5Z"
@@ -285,15 +308,137 @@ function VirtualCursorGraphic({ cssCursor }: { cssCursor: string }) {
       </svg>
     );
   }
+  if (cssCursor === "ew-resize" || cssCursor === "col-resize") {
+    return (
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        style={{ transform: "translate(-8px, -8px)", filter: dropFilter }}
+      >
+        <path
+          d="M2 12 L7 7 V10.5 H17 V7 L22 12 L17 17 V13.5 H7 V17 Z"
+          fill="#ffffff"
+          stroke="#111827"
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (cssCursor === "ns-resize" || cssCursor === "row-resize") {
+    return (
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        style={{ transform: "translate(-8px, -8px)", filter: dropFilter }}
+      >
+        <path
+          d="M12 2 L17 7 H13.5 V17 H17 L12 22 L7 17 H10.5 V7 H7 Z"
+          fill="#ffffff"
+          stroke="#111827"
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (cssCursor === "nwse-resize" || cssCursor === "nesw-resize") {
+    const rot = cssCursor === "nwse-resize" ? 45 : -45;
+    return (
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        style={{
+          transform: `translate(-8px, -8px) rotate(${rot}deg)`,
+          filter: dropFilter,
+        }}
+      >
+        <path
+          d="M2 12 L7 7 V10.5 H17 V7 L22 12 L17 17 V13.5 H7 V17 Z"
+          fill="#ffffff"
+          stroke="#111827"
+          strokeWidth="1.5"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (cssCursor === "grab" || cssCursor === "grabbing" || cssCursor === "move") {
+    return (
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        style={{ transform: "translate(-8px, -8px)", filter: dropFilter }}
+      >
+        <path
+          d="M12 2 L15.5 5.5 H13.2 V10.8 H18.5 V8.5 L22 12 L18.5 15.5 V13.2 H13.2 V18.5 H15.5 L12 22 L8.5 18.5 H10.8 V13.2 H5.5 V15.5 L2 12 L5.5 8.5 V10.8 H10.8 V5.5 H8.5 Z"
+          fill="#ffffff"
+          stroke="#111827"
+          strokeWidth="1.4"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
+  if (cssCursor === "crosshair") {
+    return (
+      <svg
+        width="16"
+        height="16"
+        viewBox="0 0 24 24"
+        style={{ transform: "translate(-8px, -8px)", filter: dropFilter }}
+      >
+        <path
+          d="M12 3 V21 M3 12 H21"
+          stroke="#ffffff"
+          strokeWidth="2.6"
+          strokeLinecap="round"
+        />
+        <path
+          d="M12 3 V21 M3 12 H21"
+          stroke="#111827"
+          strokeWidth="1.1"
+          strokeLinecap="round"
+        />
+      </svg>
+    );
+  }
+  if (cssCursor === "not-allowed") {
+    return (
+      <svg
+        width="15"
+        height="15"
+        viewBox="0 0 24 24"
+        style={{ transform: "translate(-7.5px, -7.5px)", filter: dropFilter }}
+      >
+        <circle cx="12" cy="12" r="8.5" fill="rgba(17,24,39,0.55)" stroke="#ef4444" strokeWidth="2.4" />
+        <path d="M6.3 6.3 L17.7 17.7" stroke="#ef4444" strokeWidth="2.4" strokeLinecap="round" />
+      </svg>
+    );
+  }
+  if (cssCursor === "wait" || cssCursor === "progress") {
+    return (
+      <svg
+        width="15"
+        height="15"
+        viewBox="0 0 24 24"
+        style={{ transform: "translate(-7.5px, -7.5px)", filter: dropFilter }}
+      >
+        <circle cx="12" cy="12" r="8.5" fill="rgba(17,24,39,0.62)" stroke="#ffffff" strokeWidth="2" />
+        <path d="M12 7 V12 L15.5 14" stroke="#60a5fa" strokeWidth="2.2" strokeLinecap="round" />
+      </svg>
+    );
+  }
   return (
     <svg
       width="14"
       height="14"
       viewBox="0 0 24 24"
-      style={{
-        transform: "translate(-1.5px, -1px)",
-        filter: "drop-shadow(0 1px 2px rgba(0,0,0,0.92))",
-      }}
+      style={{ transform: "translate(-1.5px, -1px)", filter: dropFilter }}
     >
       <path
         d="M3 2 L3 19 L8 14.5 L11.5 21 L14 19.7 L10.6 13.3 L17.2 13.3 Z"
@@ -311,7 +456,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     t,
     isMobile = false,
     account,
-    wallEntries,
     singleWindowMode = false,
     activeHost,
     activeTarget,
@@ -401,7 +545,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onTapVirtualHidKey,
     onDirectText,
     onSelectTarget,
-    onRemoveFromWall,
     onStartTarget,
     onStopTarget,
     onReconnect,
@@ -417,18 +560,128 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onShowToast,
     pendingConnect = null,
     onCancelPendingConnect,
+    stageViewportState = DEFAULT_STAGE_VIEWPORT_STATE,
+    stageMetricsRef,
+    minimapCanvasRef,
+    onChangeStageScaleMode,
+    onChangeCustomPhysicalScale,
+    onChangeStagePanOffset,
+    onPixelatedChange,
+    onMinimapVisibilityChange,
+    handToolActive = false,
+    spacePanHeld = false,
+    onToggleHandTool,
+    minimapEnabled = true,
+    onToggleMinimap,
+    edgePushGlow = { left: 0, right: 0, top: 0, bottom: 0 },
+    stageHudToast = null,
+    toolbarForceRevealed = false,
+    forceExitFullscreenNonce = 0,
   } = props;
 
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [liveDpr, setLiveDpr] = useState<number>(() =>
+    typeof window !== "undefined" ? Math.max(0.5, window.devicePixelRatio || 1) : 1
+  );
+  const [displayFrameSize, setDisplayFrameSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+  const [handDragging, setHandDragging] = useState(false);
+  const handDragRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startClientX: number;
+    startClientY: number;
+    startPanX: number;
+    startPanY: number;
+  }>({
+    active: false,
+    pointerId: -1,
+    startClientX: 0,
+    startClientY: 0,
+    startPanX: 0,
+    startPanY: 0,
+  });
 
   useEffect(() => {
-    if (typeof document === "undefined") return;
-    const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
+    if (typeof window === "undefined") return;
+    let cancelled = false;
+    const syncFs = () => {
+      void remoteApi.getWindowFullscreen().then((fs) => {
+        if (!cancelled) setIsFullscreen(fs);
+      });
     };
-    document.addEventListener("fullscreenchange", onFsChange);
-    return () => document.removeEventListener("fullscreenchange", onFsChange);
+    syncFs();
+    const onDomFs = () => syncFs();
+    document.addEventListener("fullscreenchange", onDomFs);
+    window.addEventListener("resize", syncFs, { passive: true });
+    return () => {
+      cancelled = true;
+      document.removeEventListener("fullscreenchange", onDomFs);
+      window.removeEventListener("resize", syncFs);
+    };
   }, []);
+
+  useEffect(() => {
+    if (forceExitFullscreenNonce <= 0) return;
+    void remoteApi.setWindowFullscreen(false).then(setIsFullscreen);
+  }, [forceExitFullscreenNonce]);
+
+  // Live `devicePixelRatio` tracking across monitor drags / OS DPI scaling changes
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    let mql: MediaQueryList | null = null;
+    const updateDpr = () => {
+      const next = Math.max(0.5, window.devicePixelRatio || 1);
+      setLiveDpr((prev) => (Math.abs(prev - next) < 0.001 ? prev : next));
+    };
+    const bindDprMedia = () => {
+      mql?.removeEventListener?.("change", onMqlChange);
+      if (typeof window.matchMedia === "function") {
+        mql = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+        mql.addEventListener?.("change", onMqlChange);
+      }
+    };
+    const onMqlChange = () => {
+      updateDpr();
+      bindDprMedia();
+    };
+    updateDpr();
+    bindDprMedia();
+    window.addEventListener("resize", updateDpr, { passive: true });
+    return () => {
+      mql?.removeEventListener?.("change", onMqlChange);
+      window.removeEventListener("resize", updateDpr);
+    };
+  }, []);
+
+  // Measure `displayFrameSize` of `stageWrapRef` for 1:1 physical-pixel & overflow calculations
+  useLayoutEffect(() => {
+    if (isMobile || typeof window === "undefined") return;
+    const el = stageWrapRef?.current;
+    if (!el) return;
+    const measure = () => {
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0 && h > 0) {
+        setDisplayFrameSize((prev) =>
+          prev.width === w && prev.height === h ? prev : { width: w, height: h }
+        );
+      }
+    };
+    measure();
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(measure);
+      ro.observe(el);
+    }
+    window.addEventListener("resize", measure, { passive: true });
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [isMobile, stageWrapRef, activeHost?.host_id, activeTarget?.id, isFullscreen]);
 
   // Mobile KuKu states
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
@@ -446,11 +699,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [fitWindowMap, setFitWindowMap] = useState<Record<string, boolean>>({});
   const lastFitReqRef = useRef<{ key: string; w: number; h: number }>({ key: "", w: 0, h: 0 });
   const [showHudStats, setShowHudStats] = useState<boolean>(() => {
-    if (typeof window === "undefined") return false;
+    if (typeof window === "undefined") return true;
     try {
-      return window.localStorage.getItem(SHOW_HUD_STATS_KEY) === "1";
+      const saved = window.localStorage.getItem(SHOW_HUD_STATS_KEY);
+      return saved === null ? true : saved === "1";
     } catch {
-      return false;
+      return true;
     }
   });
 
@@ -743,33 +997,127 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   ]);
 
   const toggleFullscreen = () => {
-    if (typeof document === "undefined") return;
-    if (!document.fullscreenElement) {
-      void document.documentElement
-        .requestFullscreen?.()
-        .then(() => setIsFullscreen(true))
-        .catch(() => {});
-    } else {
-      void document
-        .exitFullscreen?.()
-        .then(() => setIsFullscreen(false))
-        .catch(() => {});
-    }
+    void remoteApi.setWindowFullscreen(!isFullscreen).then(setIsFullscreen);
   };
 
-  // Combine current host's targets (e.g. Display 1 / Display 2) with wallEntries for easy switching
-  const switchableTargets: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }> = (() => {
-    const map = new Map<string, { host: ConnectedHostView; target: RemoteTargetSummary }>();
-    if (activeHost) {
-      for (const tg of activeHost.targets) {
-        map.set(`${activeHost.host_id}:${tg.id}`, { host: activeHost, target: tg });
+  const activeFrameW = Math.max(
+    1,
+    streamStats.w || activeTarget?.resolution[0] || 1920
+  );
+  const activeFrameH = Math.max(
+    1,
+    streamStats.h || activeTarget?.resolution[1] || 1080
+  );
+  const effDisplayW =
+    cssRotated90
+      ? displayFrameSize.height || (typeof window !== "undefined" ? window.innerHeight : 900)
+      : displayFrameSize.width || (typeof window !== "undefined" ? window.innerWidth : 1440);
+  const effDisplayH =
+    cssRotated90
+      ? displayFrameSize.width || (typeof window !== "undefined" ? window.innerWidth : 1440)
+      : displayFrameSize.height ||
+        (typeof window !== "undefined" ? Math.max(240, window.innerHeight - 38) : 862);
+
+  const desktopStageMetrics: StageViewportMetrics | null =
+    !isMobile && isDesktopTarget && activeHost && activeTarget
+      ? computeStageViewportMetrics({
+          displayWidth: effDisplayW,
+          displayHeight: effDisplayH,
+          frameWidth: activeFrameW,
+          frameHeight: activeFrameH,
+          dpr: liveDpr,
+          state: stageViewportState,
+          fitWindowResolution,
+          cssRotated90,
+        })
+      : null;
+
+  if (stageMetricsRef) {
+    stageMetricsRef.current = desktopStageMetrics;
+  }
+
+  // Keep pan/zoom cleanly clamped or centered when monitor resolution or aspect orientation changes
+  // (e.g. switching `16:9` landscape -> `9:16` vertical secondary monitor or changing display mode).
+  const prevTargetOrientationRef = useRef<{ key: string; isPortrait: boolean }>({
+    key: "",
+    isPortrait: false,
+  });
+  useEffect(() => {
+    if (!desktopStageMetrics || !onChangeStagePanOffset) return;
+    const targetKey = `${activeHost?.host_id ?? ""}::${activeTarget?.id ?? ""}`;
+    const isPortrait = activeFrameH > activeFrameW;
+    const prev = prevTargetOrientationRef.current;
+    prevTargetOrientationRef.current = { key: targetKey, isPortrait };
+
+    if (prev.key === targetKey && prev.isPortrait !== isPortrait) {
+      if (stageViewportState.panOffset.x !== 0 || stageViewportState.panOffset.y !== 0) {
+        onChangeStagePanOffset({ x: 0, y: 0 });
       }
+      return;
     }
-    for (const item of wallEntries) {
-      map.set(`${item.host.host_id}:${item.target.id}`, item);
+
+    const clamped = desktopStageMetrics.panOffset;
+    if (
+      Math.abs(clamped.x - stageViewportState.panOffset.x) > 0.5 ||
+      Math.abs(clamped.y - stageViewportState.panOffset.y) > 0.5
+    ) {
+      onChangeStagePanOffset(clamped);
     }
-    return Array.from(map.values());
-  })();
+  }, [
+    activeHost?.host_id,
+    activeTarget?.id,
+    activeFrameW,
+    activeFrameH,
+    effDisplayW,
+    effDisplayH,
+    liveDpr,
+    desktopStageMetrics,
+    stageViewportState.panOffset.x,
+    stageViewportState.panOffset.y,
+    onChangeStagePanOffset,
+  ]);
+
+  const isPixelatedNow = Boolean(desktopStageMetrics?.isPixelated);
+  useEffect(() => {
+    onPixelatedChange?.(isPixelatedNow);
+  }, [isPixelatedNow, onPixelatedChange]);
+
+  const isDesktopOverflowing = Boolean(desktopStageMetrics?.isOverflowing);
+  const handPanActive = Boolean(
+    !isMobile &&
+      isDesktopTarget &&
+      !relativeMouseLocked &&
+      (handToolActive || (spacePanHeld && isDesktopOverflowing))
+  );
+
+  useEffect(() => {
+    if (!handPanActive && handDragRef.current.active) {
+      handDragRef.current.active = false;
+      setHandDragging(false);
+    }
+  }, [handPanActive]);
+
+  const showMinimapOverlay = Boolean(
+    !isMobile &&
+      isDesktopTarget &&
+      desktopStageMetrics?.isOverflowing &&
+      minimapEnabled &&
+      hasFirstFrame &&
+      activeTarget?.status !== "stopped" &&
+      activeTarget?.status !== "failed"
+  );
+
+  useEffect(() => {
+    onMinimapVisibilityChange?.(showMinimapOverlay);
+  }, [showMinimapOverlay, onMinimapVisibilityChange]);
+
+  // Expose active host displays (Display 1 / Display 2 / virtual displays) for quick switching
+  const switchableTargets: Array<{ host: ConnectedHostView; target: RemoteTargetSummary }> =
+    activeHost ? activeHost.targets.map((tg) => ({ host: activeHost, target: tg })) : [];
+
+  const desktopLockedPointerActive = Boolean(!isMobile && isDesktopTarget && relativeMouseLocked);
+  const shouldForwardLockedMainEvent = (target: EventTarget | null) =>
+    desktopLockedPointerActive && !stageWrapRef?.current?.contains(target as Node);
 
   return (
     <main
@@ -784,10 +1132,41 @@ export function RemoteStageView(props: RemoteStageViewProps) {
         display: "flex",
         flexDirection: "column",
         position: "relative",
+        cursor: desktopLockedPointerActive ? "none" : undefined,
+      }}
+      onPointerDown={(e) => {
+        if (shouldForwardLockedMainEvent(e.target)) {
+          onCanvasPointer("down", e);
+        }
+      }}
+      onPointerMove={(e) => {
+        if (shouldForwardLockedMainEvent(e.target)) {
+          onCanvasPointer("move", e);
+        }
+      }}
+      onPointerUp={(e) => {
+        if (shouldForwardLockedMainEvent(e.target)) {
+          onCanvasPointer("up", e);
+        }
+      }}
+      onPointerCancel={(e) => {
+        if (shouldForwardLockedMainEvent(e.target)) {
+          onCanvasPointer("up", e);
+        }
+      }}
+      onWheel={(e) => {
+        if (shouldForwardLockedMainEvent(e.target)) {
+          onCanvasWheel?.(e);
+        }
+      }}
+      onContextMenu={(e) => {
+        if (desktopLockedPointerActive) {
+          e.preventDefault();
+        }
       }}
     >
       {/* KuKu Pro Clean Integrated Desktop Tab Bar & Control Center */}
-      {!isMobile && (singleWindowMode ? activeTarget != null : wallEntries.length > 0 || activeTarget != null) && (
+      {!isMobile && activeTarget != null && (
         <DesktopStageBar
           t={t}
           account={account}
@@ -799,27 +1178,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           isDesktopTarget={isDesktopTarget}
           isMacTarget={isMacTarget}
           isTargetRunning={isTargetRunning}
-          wallEntries={wallEntries}
           switchableTargets={switchableTargets}
           onSelectTarget={onSelectTarget}
           onRefreshHosts={onRefreshHosts}
           onShowToast={onShowToast}
-          onCloseTab={(host, target) => {
-            if (!singleWindowMode && wallEntries.length > 1) {
-              const remaining = wallEntries.filter(
-                (item) => !(item.host.host_id === host.host_id && item.target.id === target.id)
-              );
-              onRemoveFromWall(host.host_id, target.id);
-              if (
-                remaining.length > 0 &&
-                activeHost?.host_id === host.host_id &&
-                activeTarget?.id === target.id
-              ) {
-                onSelectTarget(remaining[0].host, remaining[0].target);
-              }
-            } else {
-              onDisconnectSession?.();
-            }
+          onCloseTab={() => {
+            onDisconnectSession?.();
           }}
           onBackToDevices={onBackToDevices}
           streamStats={streamStats}
@@ -842,6 +1206,30 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onApplyStreamQuality={onApplyStreamQuality}
           relativeMouseLocked={relativeMouseLocked}
           onToggleRelativeMouse={onToggleRelativeMouse}
+          pointerSpeed={pointerSpeed}
+          onChangePointerSpeed={onChangePointerSpeed}
+          stageScaleMode={stageViewportState.scaleMode}
+          customPhysicalScale={stageViewportState.customPhysicalScale}
+          effectivePhysicalScale={desktopStageMetrics?.effectivePhysicalScale ?? 1.0}
+          isStageOverflowing={Boolean(desktopStageMetrics?.isOverflowing)}
+          onChangeStageScaleMode={(mode) => {
+            if (fitWindowResolution && mode !== "adaptive") {
+              handleChangeFitWindowResolution(false);
+            }
+            onChangeStageScaleMode?.(mode);
+          }}
+          onChangeCustomPhysicalScale={(s) => {
+            if (fitWindowResolution) {
+              handleChangeFitWindowResolution(false);
+            }
+            onChangeCustomPhysicalScale?.(s);
+          }}
+          handToolActive={handToolActive}
+          spacePanHeld={spacePanHeld && isDesktopOverflowing}
+          onToggleHandTool={onToggleHandTool}
+          minimapEnabled={minimapEnabled}
+          onToggleMinimap={onToggleMinimap}
+          toolbarForceRevealed={toolbarForceRevealed}
           viewOnlyMode={viewOnlyMode}
           onToggleViewOnlyMode={onToggleViewOnlyMode}
           smartMacWinMap={smartMacWinMap}
@@ -914,6 +1302,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 className="kr-stage-viewport-wrap"
                 style={{
                   position: "relative",
+                  cursor: handPanActive
+                    ? handDragging
+                      ? "grabbing"
+                      : "grab"
+                    : desktopLockedPointerActive
+                    ? "none"
+                    : undefined,
                   paddingBottom:
                     effectiveObstaclePx > 0 && !cssRotated90
                       ? `${effectiveObstaclePx}px`
@@ -927,22 +1322,92 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 onPointerDown={(e) => {
                   if (toolbarAutoHidden) setToolbarAutoHidden(false);
                   const targetEl = e.target as HTMLElement | null;
-                  if (targetEl?.closest("button, input, textarea, select, .kr-kuku-floating-ctl")) {
+                  if (
+                    !desktopLockedPointerActive &&
+                    targetEl?.closest("button, input, textarea, select, .kr-kuku-floating-ctl")
+                  ) {
+                    return;
+                  }
+                  if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+                    const activeEl = document.activeElement;
+                    const activeTag = activeEl.tagName.toLowerCase();
+                    if (
+                      activeTag !== "body" &&
+                      activeTag !== "html" &&
+                      activeTag !== "input" &&
+                      activeTag !== "textarea" &&
+                      activeTag !== "select" &&
+                      !activeEl.isContentEditable
+                    ) {
+                      activeEl.blur();
+                    }
+                  }
+                  if (handPanActive && desktopStageMetrics) {
+                    e.preventDefault();
+                    e.currentTarget.setPointerCapture?.(e.pointerId);
+                    handDragRef.current = {
+                      active: true,
+                      pointerId: e.pointerId,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      startPanX: desktopStageMetrics.panOffset.x,
+                      startPanY: desktopStageMetrics.panOffset.y,
+                    };
+                    setHandDragging(true);
                     return;
                   }
                   onCanvasPointer("down", e);
                 }}
                 onPointerMove={(e) => {
                   const targetEl = e.target as HTMLElement | null;
-                  if (targetEl?.closest(".kr-kuku-floating-ctl")) return;
+                  if (handDragRef.current.active && e.pointerId === handDragRef.current.pointerId) {
+                    if (desktopStageMetrics && onChangeStagePanOffset) {
+                      const rawDx = e.clientX - handDragRef.current.startClientX;
+                      const rawDy = e.clientY - handDragRef.current.startClientY;
+                      const dx = cssRotated90 ? rawDy : rawDx;
+                      const dy = cssRotated90 ? -rawDx : rawDy;
+                      const clamped = clampStagePanOffset(
+                        {
+                          x: handDragRef.current.startPanX + dx,
+                          y: handDragRef.current.startPanY + dy,
+                        },
+                        desktopStageMetrics.renderedCssWidth,
+                        desktopStageMetrics.renderedCssHeight,
+                        desktopStageMetrics.displayWidth,
+                        desktopStageMetrics.displayHeight
+                      );
+                      onChangeStagePanOffset(clamped.panOffset);
+                    }
+                    return;
+                  }
+                  if (handPanActive) return;
+                  if (!desktopLockedPointerActive && targetEl?.closest(".kr-kuku-floating-ctl")) {
+                    return;
+                  }
                   onCanvasPointer("move", e);
                 }}
                 onPointerUp={(e) => {
+                  if (handDragRef.current.active && e.pointerId === handDragRef.current.pointerId) {
+                    handDragRef.current.active = false;
+                    setHandDragging(false);
+                    return;
+                  }
+                  if (handPanActive) return;
                   const targetEl = e.target as HTMLElement | null;
-                  if (targetEl?.closest(".kr-kuku-floating-ctl")) return;
+                  if (!desktopLockedPointerActive && targetEl?.closest(".kr-kuku-floating-ctl")) {
+                    return;
+                  }
                   onCanvasPointer("up", e);
                 }}
-                onPointerCancel={(e) => onCanvasPointer("up", e)}
+                onPointerCancel={(e) => {
+                  if (handDragRef.current.active) {
+                    handDragRef.current.active = false;
+                    setHandDragging(false);
+                    return;
+                  }
+                  if (handPanActive) return;
+                  onCanvasPointer("up", e);
+                }}
                 onWheel={(e) => onCanvasWheel?.(e)}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -1404,7 +1869,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   );
                 })()}
 
-                {/* Landscape Left-Edge Hold Trigger Pills (`右键模式` / `Shift` / `⌘/Ctrl`, 界面样式 13) */}
+                {/* Landscape Left-Edge Hold Trigger Pills (Right-Click Mode / Shift / Cmd or Ctrl) */}
                 {isMobile &&
                   isDesktopTarget &&
                   hasFirstFrame &&
@@ -1459,24 +1924,57 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                 <div
                   ref={stageBoxRef}
                   className="kr-stage-frame-box"
-                  style={{
-                    width:
-                      fitWindowResolution && !cssRotated90
-                        ? "100%"
-                        : `min(100cqw, calc(100cqh * ${frameW} / ${frameH}))`,
-                    height:
-                      fitWindowResolution && !cssRotated90
-                        ? "100%"
-                        : `min(100cqh, calc(100cqw * ${frameH} / ${frameW}))`,
-                    background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
-                    position: "relative",
-                  }}
+                  style={
+                    desktopStageMetrics && displayFrameSize.width > 0
+                      ? (() => {
+                          const snappedLeft = desktopStageMetrics.isPixelated
+                            ? Math.round(desktopStageMetrics.renderedLeft * liveDpr) / liveDpr
+                            : desktopStageMetrics.renderedLeft;
+                          const snappedTop = desktopStageMetrics.isPixelated
+                            ? Math.round(desktopStageMetrics.renderedTop * liveDpr) / liveDpr
+                            : desktopStageMetrics.renderedTop;
+                          return {
+                            position: "absolute" as const,
+                            left: 0,
+                            top: 0,
+                            flexShrink: 0,
+                            width: `${desktopStageMetrics.renderedCssWidth}px`,
+                            height: `${desktopStageMetrics.renderedCssHeight}px`,
+                            transform: `translate3d(${snappedLeft}px, ${snappedTop}px, 0)`,
+                            background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
+                          };
+                        })()
+                      : {
+                          width:
+                            fitWindowResolution && !cssRotated90
+                              ? "100%"
+                              : `min(100cqw, calc(100cqh * ${frameW} / ${frameH}))`,
+                          height:
+                            fitWindowResolution && !cssRotated90
+                              ? "100%"
+                              : `min(100cqh, calc(100cqw * ${frameH} / ${frameW}))`,
+                          flexShrink: 0,
+                          background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
+                          position: "relative",
+                        }
+                  }
                 >
                   {(() => {
                     const liveVp = viewportLiveRef?.current ?? viewport;
                     const liveVc = virtualCursorLiveRef?.current ?? virtualCursor;
-                    const effectiveCssCursor =
+                    const virtualCursorCssShape =
                       remoteCursorCss && remoteCursorCss !== "none" ? remoteCursorCss : "default";
+                    const desktopCanvasCursor = handPanActive
+                      ? handDragging
+                        ? "grabbing"
+                        : "grab"
+                      : relativeMouseLocked
+                      ? "none"
+                      : remoteCursorCss && remoteCursorCss !== "none"
+                      ? remoteCursorCss
+                      : "default";
+                    const useDesktopViewportEngine = Boolean(desktopStageMetrics);
+                    const isPix = Boolean(desktopStageMetrics?.isPixelated);
                     return (
                       <div
                         ref={stageTransformDomRef}
@@ -1486,6 +1984,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           position: "relative",
                           transformOrigin: "center center",
                           transform:
+                            !useDesktopViewportEngine &&
                             isDesktopTarget &&
                             (liveVp.zoom > 1.005 ||
                               Math.abs(liveVp.panX) > 0.005 ||
@@ -1496,26 +1995,32 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       >
                         <canvas
                           ref={canvasRef}
-                          data-fit-fill={fitWindowResolution && !cssRotated90 ? "1" : "0"}
+                          data-fit-fill={
+                            useDesktopViewportEngine || (fitWindowResolution && !cssRotated90)
+                              ? "1"
+                              : "0"
+                          }
+                          data-pixelated={isPix ? "1" : "0"}
                           style={{
                             width: "100%",
                             height: "100%",
                             display: "block",
-                            objectFit: fitWindowResolution && !cssRotated90 ? "fill" : "contain",
+                            objectFit:
+                              useDesktopViewportEngine || (fitWindowResolution && !cssRotated90)
+                                ? "fill"
+                                : "contain",
+                            imageRendering: isPix ? "pixelated" : "auto",
                             background: "transparent",
                             touchAction: "none",
-                            cursor: isDesktopTarget
-                              ? relativeMouseLocked
-                                ? "none"
-                                : effectiveCssCursor
-                              : "default",
+                            cursor: isDesktopTarget ? desktopCanvasCursor : "default",
                             opacity: hasFirstFrame && !isStopped ? 1 : 0,
                           }}
                         />
                         {isDesktopTarget &&
                           hasFirstFrame &&
                           !isStopped &&
-                          liveVc?.visible && (
+                          liveVc?.visible &&
+                          remoteCursorCss !== "none" && (
                             <div
                               ref={virtualCursorDomRef}
                               style={{
@@ -1542,7 +2047,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                   }}
                                 />
                               )}
-                              <VirtualCursorGraphic cssCursor={effectiveCssCursor} />
+                              <VirtualCursorGraphic cssCursor={virtualCursorCssShape} />
                             </div>
                           )}
                       </div>
@@ -1806,6 +2311,133 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     </div>
                   )}
                 </div>
+
+                {/* Locked-Mouse 8% Edge Directional Glow Indicators */}
+                {!isMobile &&
+                  isDesktopTarget &&
+                  (edgePushGlow.left > 0.02 ||
+                    edgePushGlow.right > 0.02 ||
+                    edgePushGlow.top > 0.02 ||
+                    edgePushGlow.bottom > 0.02) && (
+                    <div
+                      style={{
+                        position: "absolute",
+                        inset: 0,
+                        pointerEvents: "none",
+                        zIndex: 20,
+                      }}
+                    >
+                      {edgePushGlow.left > 0.02 && (
+                        <div
+                          style={{
+                            position: "absolute",
+                            left: 0,
+                            top: 0,
+                            bottom: 0,
+                            width: 36,
+                            background: `linear-gradient(90deg, rgba(99, 102, 241, ${(
+                              0.42 * edgePushGlow.left
+                            ).toFixed(2)}) 0%, transparent 100%)`,
+                          }}
+                        />
+                      )}
+                      {edgePushGlow.right > 0.02 && (
+                        <div
+                          style={{
+                            position: "absolute",
+                            right: 0,
+                            top: 0,
+                            bottom: 0,
+                            width: 36,
+                            background: `linear-gradient(270deg, rgba(99, 102, 241, ${(
+                              0.42 * edgePushGlow.right
+                            ).toFixed(2)}) 0%, transparent 100%)`,
+                          }}
+                        />
+                      )}
+                      {edgePushGlow.top > 0.02 && (
+                        <div
+                          style={{
+                            position: "absolute",
+                            top: 0,
+                            left: 0,
+                            right: 0,
+                            height: 36,
+                            background: `linear-gradient(180deg, rgba(99, 102, 241, ${(
+                              0.42 * edgePushGlow.top
+                            ).toFixed(2)}) 0%, transparent 100%)`,
+                          }}
+                        />
+                      )}
+                      {edgePushGlow.bottom > 0.02 && (
+                        <div
+                          style={{
+                            position: "absolute",
+                            bottom: 0,
+                            left: 0,
+                            right: 0,
+                            height: 36,
+                            background: `linear-gradient(0deg, rgba(99, 102, 241, ${(
+                              0.42 * edgePushGlow.bottom
+                            ).toFixed(2)}) 0%, transparent 100%)`,
+                          }}
+                        />
+                      )}
+                    </div>
+                  )}
+
+                {/* Centered Quick-Exit / Unlock HUD Toast (`Double-Tap Ctrl` / `Double-Tap Esc`) */}
+                {stageHudToast && (
+                  <div
+                    style={{
+                      position: "absolute",
+                      top: "50%",
+                      left: "50%",
+                      transform: "translate(-50%, -50%)",
+                      padding: "9px 18px",
+                      borderRadius: 999,
+                      background: "rgba(13, 17, 28, 0.9)",
+                      backdropFilter: "blur(14px)",
+                      WebkitBackdropFilter: "blur(14px)",
+                      border: "1px solid rgba(129, 140, 248, 0.48)",
+                      boxShadow: "0 12px 34px rgba(0, 0, 0, 0.58)",
+                      color: "#f8fafc",
+                      fontSize: 13,
+                      fontWeight: 600,
+                      letterSpacing: "0.01em",
+                      pointerEvents: "none",
+                      zIndex: 30,
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {stageHudToast}
+                  </div>
+                )}
+
+                {/* Locked-Mouse Full-Viewport Hit Shield: prevents invisible OS-confined cursor from triggering floating overlays */}
+                {desktopLockedPointerActive && !isAutoReconnecting && (
+                  <div
+                    aria-hidden="true"
+                    style={{
+                      position: "absolute",
+                      inset: 0,
+                      zIndex: 27,
+                      cursor: "none",
+                      background: "transparent",
+                    }}
+                  />
+                )}
+
+                {/* Bottom-Right 160px Real-Time Minimap (`StageMinimap`) */}
+                {showMinimapOverlay && desktopStageMetrics && minimapCanvasRef && onChangeStagePanOffset && (
+                  <StageMinimap
+                    t={t}
+                    metrics={desktopStageMetrics}
+                    minimapCanvasRef={minimapCanvasRef}
+                    onChangePanOffset={onChangeStagePanOffset}
+                    onCloseMinimap={onToggleMinimap}
+                  />
+                )}
 
                 {/* KuKu-Remote Translucent Floating Mouse Buttons & Vertical Wheel Strip */}
                 {isMobile &&

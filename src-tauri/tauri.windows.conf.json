@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "KuKu Remote",
+        "width": 1240,
+        "height": 780,
+        "minWidth": 380,
+        "minHeight": 540,
+        "resizable": true,
+        "create": false
+      }
+    ]
+  }
+}

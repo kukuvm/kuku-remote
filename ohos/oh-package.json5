@@ -2,6 +2,7 @@
   "modelVersion": "5.0.0",
   "description": "KuKu Remote HarmonyOS NEXT (Phone / Tablet / HarmonyOS PC 2in1) Stage host",
   "dependencies": {
-    "libkuku_remote_ohos.so": "file:./entry/src/main/cpp/types/libkuku_remote_ohos"
+    "libkuku_remote_ohos.so": "file:./entry/src/main/cpp/types/libkuku_remote_ohos",
+    "libkuku_ohos_ndk.so": "file:./entry/src/main/cpp/types/libkuku_ohos_ndk"
   }
 }

@@ -35,12 +35,24 @@ const SYN_WIRE_LEN: usize = 28;
 const DATA_HDR_LEN: usize = 24;
 const FIN_WIRE_LEN: usize = 16;
 const MAX_SEG_PAYLOAD: usize = 1080;
+const MAX_INBOUND_SEG_PAYLOAD: usize = MAX_SEG_PAYLOAD * 2;
 const MAX_IN_FLIGHT_SEGS: usize = 64;
 const MAX_TX_BUF_BYTES: usize = 512 * 1024;
+const MAX_RX_BUF_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OOO_SEGS: usize = 96;
 const MAX_HOST_UDP_STREAMS: usize = 64;
 const IDLE_DEAD_TIMEOUT: Duration = Duration::from_secs(35);
 const UNACKED_ABORT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[inline]
+fn seq_lt(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) < 0
+}
+
+#[inline]
+fn seq_le(a: u32, b: u32) -> bool {
+    (a.wrapping_sub(b) as i32) <= 0
+}
 
 #[inline]
 pub fn is_udp_stream_packet_kind(kind: u8) -> bool {
@@ -350,7 +362,10 @@ fn parse_inbound_seg_event(pkt: &[u8], expected_dir: u8, expected_conn_id: u64) 
         return None;
     }
     match pkt[2] {
-        UDP_PKT_STREAM_DATA if pkt.len() > DATA_HDR_LEN => {
+        UDP_PKT_STREAM_DATA
+            if pkt.len() > DATA_HDR_LEN
+                && pkt.len() - DATA_HDR_LEN <= MAX_INBOUND_SEG_PAYLOAD =>
+        {
             let seq = u32::from_le_bytes(pkt[12..16].try_into().ok()?);
             let ack = u32::from_le_bytes(pkt[16..20].try_into().ok()?);
             let sack_bits = u32::from_le_bytes(pkt[20..24].try_into().ok()?);
@@ -389,11 +404,12 @@ fn compute_sack_bits(rcv_nxt: u32, ooo: &BTreeMap<u32, Vec<u8>>) -> u32 {
 fn spawn_stream_driver(
     conn_id: u64,
     outbound_dir: u8,
+    is_connected_sock: bool,
     sock: Arc<UdpSocket>,
     peer_state: Arc<Mutex<SocketAddr>>,
     io: Arc<Mutex<StreamIoShared>>,
     driver_wake: Arc<Notify>,
-    mut pkt_rx: mpsc::UnboundedReceiver<InboundSegEvent>,
+    mut pkt_rx: mpsc::UnboundedReceiver<(SocketAddr, InboundSegEvent)>,
     on_done: Option<Box<dyn FnOnce() + Send + 'static>>,
 ) {
     tokio::spawn(async move {
@@ -410,19 +426,27 @@ fn spawn_stream_driver(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let send_raw = |bytes: &[u8], peer_st: &Mutex<SocketAddr>| {
-            if let Ok(g) = peer_st.lock()
-                && sock.try_send_to(bytes, *g).is_err() {
-                    let _ = sock.try_send(bytes);
-                }
+            if is_connected_sock {
+                let _ = sock.try_send(bytes);
+            } else if let Ok(g) = peer_st.lock()
+                && sock.try_send_to(bytes, *g).is_err()
+            {
+                let _ = sock.try_send(bytes);
+            }
         };
 
         let apply_ack = |ack: u32,
                          sack_bits: u32,
+                         snd_nxt_cur: u32,
                          unacked: &mut VecDeque<SentSeg>,
                          rcv_nxt: u32,
                          ooo: &BTreeMap<u32, Vec<u8>>| {
+            // Reject bogus future ACKs beyond `snd_nxt_cur` in RFC 1982 serial space.
+            if !seq_le(ack, snd_nxt_cur) {
+                return;
+            }
             while let Some(front) = unacked.front() {
-                if front.seq < ack {
+                if seq_lt(front.seq, ack) {
                     unacked.pop_front();
                 } else {
                     break;
@@ -430,18 +454,19 @@ fn spawn_stream_driver(
             }
             let mut highest_sacked: Option<u32> = None;
             for seg in unacked.iter_mut() {
-                if seg.seq > ack {
-                    let bit_idx = seg.seq - ack - 1;
-                    if bit_idx < 32 && (sack_bits & (1u32 << bit_idx)) != 0 {
-                        seg.sacked = true;
-                        highest_sacked = Some(highest_sacked.map_or(seg.seq, |h| h.max(seg.seq)));
-                    }
+                let delta = seg.seq.wrapping_sub(ack);
+                if (1..=32).contains(&delta) && (sack_bits & (1u32 << (delta - 1))) != 0 {
+                    seg.sacked = true;
+                    highest_sacked = Some(match highest_sacked {
+                        Some(h) if seq_lt(seg.seq, h) => h,
+                        _ => seg.seq,
+                    });
                 }
             }
             if let Some(hi) = highest_sacked {
                 let now = Instant::now();
                 for seg in unacked.iter_mut() {
-                    if !seg.sacked && seg.seq < hi {
+                    if !seg.sacked && seq_lt(seg.seq, hi) {
                         seg.sacked_after_count = seg.sacked_after_count.saturating_add(1);
                         if seg.sacked_after_count >= 2
                             && now.saturating_duration_since(seg.last_sent_at)
@@ -519,47 +544,74 @@ fn spawn_stream_driver(
                 last_tx_at = Instant::now();
             }
 
-            if fin_sent && unacked.is_empty() && peer_fin_seq.is_some_and(|fs| rcv_nxt >= fs) {
+            if fin_sent && unacked.is_empty() && peer_fin_seq.is_some_and(|fs| seq_le(fs, rcv_nxt)) {
                 break;
             }
 
             tokio::select! {
                 biased;
                 ev_opt = pkt_rx.recv() => {
-                    let Some(ev) = ev_opt else {
+                    let Some((src_peer, ev)) = ev_opt else {
                         break;
                     };
                     last_rx_at = Instant::now();
                     match ev {
                         InboundSegEvent::Ack { ack, sack_bits } => {
-                            apply_ack(ack, sack_bits, &mut unacked, rcv_nxt, &ooo);
+                            if seq_le(ack, snd_nxt) && !is_connected_sock
+                                && let Ok(mut p) = peer_state.lock()
+                            {
+                                *p = src_peer;
+                            }
+                            apply_ack(ack, sack_bits, snd_nxt, &mut unacked, rcv_nxt, &ooo);
                         }
                         InboundSegEvent::Data { seq, ack, sack_bits, payload } => {
-                            apply_ack(ack, sack_bits, &mut unacked, rcv_nxt, &ooo);
+                            apply_ack(ack, sack_bits, snd_nxt, &mut unacked, rcv_nxt, &ooo);
                             dirty_ack = true;
                             if seq == rcv_nxt {
-                                rcv_nxt = rcv_nxt.wrapping_add(1);
-                                if let Ok(mut g) = io.lock() {
+                                if !is_connected_sock
+                                    && let Ok(mut p) = peer_state.lock()
+                                {
+                                    *p = src_peer;
+                                }
+                                if let Ok(mut g) = io.lock()
+                                    && g.rx_buf.len().saturating_add(payload.len()) <= MAX_RX_BUF_BYTES
+                                {
+                                    rcv_nxt = rcv_nxt.wrapping_add(1);
                                     g.rx_buf.extend(&payload);
-                                    while let Some(next_chunk) = ooo.remove(&rcv_nxt) {
-                                        g.rx_buf.extend(&next_chunk);
-                                        rcv_nxt = rcv_nxt.wrapping_add(1);
+                                    while let Some(peek_len) = ooo.get(&rcv_nxt).map(Vec::len) {
+                                        if g.rx_buf.len().saturating_add(peek_len) > MAX_RX_BUF_BYTES {
+                                            break;
+                                        }
+                                        if let Some(next_chunk) = ooo.remove(&rcv_nxt) {
+                                            g.rx_buf.extend(&next_chunk);
+                                            rcv_nxt = rcv_nxt.wrapping_add(1);
+                                        }
                                     }
-                                    if peer_fin_seq.is_some_and(|fs| rcv_nxt >= fs) {
+                                    if peer_fin_seq.is_some_and(|fs| seq_le(fs, rcv_nxt)) {
                                         g.peer_eof = true;
                                     }
                                     if let Some(w) = g.read_waker.take() {
                                         w.wake();
                                     }
                                 }
-                            } else if seq > rcv_nxt && (seq - rcv_nxt) <= (MAX_OOO_SEGS as u32) {
-                                ooo.entry(seq).or_insert(payload);
+                            } else {
+                                let ahead = seq.wrapping_sub(rcv_nxt);
+                                if (1..=(MAX_OOO_SEGS as u32)).contains(&ahead)
+                                    && ooo.len() < MAX_OOO_SEGS
+                                {
+                                    if !is_connected_sock
+                                        && let Ok(mut p) = peer_state.lock()
+                                    {
+                                        *p = src_peer;
+                                    }
+                                    ooo.entry(seq).or_insert(payload);
+                                }
                             }
                         }
                         InboundSegEvent::Fin { fin_seq } => {
                             peer_fin_seq = Some(fin_seq);
                             dirty_ack = true;
-                            if rcv_nxt >= fin_seq
+                            if seq_le(fin_seq, rcv_nxt)
                                 && let Ok(mut g) = io.lock() {
                                     g.peer_eof = true;
                                     if let Some(w) = g.read_waker.take() {
@@ -632,8 +684,7 @@ fn spawn_stream_driver(
 }
 
 struct HostActiveStreamSlot {
-    peer_addr: Arc<Mutex<SocketAddr>>,
-    tx: mpsc::UnboundedSender<InboundSegEvent>,
+    tx: mpsc::UnboundedSender<(SocketAddr, InboundSegEvent)>,
 }
 
 /// Host-side stateless-cookie-guarded `UdpReliableStream` acceptor attached to `HostUdpMux`.
@@ -722,18 +773,13 @@ impl HostUdpStreamAcceptor {
             let peer_state = Arc::new(Mutex::new(peer));
             let (seg_tx, seg_rx) = mpsc::unbounded_channel();
             if let Ok(mut map) = self.streams.lock() {
-                map.insert(
-                    conn_id,
-                    HostActiveStreamSlot {
-                        peer_addr: Arc::clone(&peer_state),
-                        tx: seg_tx,
-                    },
-                );
+                map.insert(conn_id, HostActiveStreamSlot { tx: seg_tx });
             }
             let streams_cleanup = Arc::clone(&self.streams);
             spawn_stream_driver(
                 conn_id,
                 DIR_H2C,
+                false,
                 Arc::clone(rx_sock),
                 peer_state,
                 Arc::clone(&io),
@@ -759,19 +805,16 @@ impl HostUdpStreamAcceptor {
             return;
         };
         let conn_id = u64::from_le_bytes(cid_bytes);
-        let slot_opt = self
+        let tx_opt = self
             .streams
             .lock()
             .ok()
-            .and_then(|m| m.get(&conn_id).map(|s| (Arc::clone(&s.peer_addr), s.tx.clone())));
-        let Some((peer_st, tx)) = slot_opt else {
+            .and_then(|m| m.get(&conn_id).map(|s| s.tx.clone()));
+        let Some(tx) = tx_opt else {
             return;
         };
         if let Some(ev) = parse_inbound_seg_event(pkt, DIR_C2H, conn_id) {
-            if let Ok(mut p) = peer_st.lock() {
-                *p = peer;
-            }
-            let _ = tx.send(ev);
+            let _ = tx.send((peer, ev));
         }
     }
 }
@@ -909,7 +952,7 @@ pub async fn connect_udp_reliable_stream(
 
     for early in pre_established_pkts {
         if let Some(ev) = parse_inbound_seg_event(&early, DIR_H2C, conn_id) {
-            let _ = seg_tx.send(ev);
+            let _ = seg_tx.send((peer_addr, ev));
         }
     }
 
@@ -942,7 +985,7 @@ pub async fn connect_udp_reliable_stream(
                 let kind = rbuf[2];
                 if is_udp_stream_packet_kind(kind) {
                     if let Some(ev) = parse_inbound_seg_event(&rbuf[..n], DIR_H2C, conn_id) {
-                        let _ = seg_tx.send(ev);
+                        let _ = seg_tx.send((src, ev));
                     }
                 } else {
                     let _ = fast_tx.send(rbuf[..n].to_vec());
@@ -954,6 +997,7 @@ pub async fn connect_udp_reliable_stream(
     spawn_stream_driver(
         conn_id,
         DIR_C2H,
+        true,
         Arc::clone(&sock),
         peer_state,
         Arc::clone(&io),

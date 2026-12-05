@@ -472,7 +472,10 @@ impl McpAdapterEngine {
     /// Immediately releases any held pointer/keyboard/touch inputs when `paused == true` (`docs/11` §8.4).
     pub fn ui_set_human_pause(&self, host_id: &str, paused: bool) -> McpSessionTriad {
         let snap = {
-            let mut map = self.triads.write().unwrap();
+            let mut map = self
+                .triads
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let entry = map.entry(host_id.to_owned()).or_default();
             entry.paused = paused;
             entry.epoch = entry.epoch.saturating_add(1);
@@ -1102,7 +1105,10 @@ impl McpAdapterEngine {
                         false,
                     ));
                 }
-                let mut map = self.triads.write().unwrap();
+                let mut map = self
+                    .triads
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let entry = map.entry(client.host_id.clone()).or_default();
                 if entry.paused {
                     return Err(McpStructuredError::new(
@@ -2044,7 +2050,14 @@ impl McpAdapterEngine {
                     let kind = step.get("kind").and_then(|v| v.as_str()).unwrap_or("");
                     match kind {
                         "click" | "double_click" => {
-                            let snap = snap_opt.as_ref().unwrap();
+                            let snap = snap_opt.as_ref().ok_or_else(|| {
+                                McpStructuredError::new(
+                                    "SNAPSHOT_TOKEN_REQUIRED",
+                                    "coordinate step requires snapshot_token",
+                                    false,
+                                    completed_steps > 0,
+                                )
+                            })?;
                             let (nx, ny, _, _) = project_snapshot_coord_to_remote_norm(
                                 snap,
                                 step["x"].as_f64().unwrap_or(0.0),
@@ -2058,7 +2071,14 @@ impl McpAdapterEngine {
                                 })?;
                         }
                         "drag" => {
-                            let snap = snap_opt.as_ref().unwrap();
+                            let snap = snap_opt.as_ref().ok_or_else(|| {
+                                McpStructuredError::new(
+                                    "SNAPSHOT_TOKEN_REQUIRED",
+                                    "drag step requires snapshot_token",
+                                    false,
+                                    completed_steps > 0,
+                                )
+                            })?;
                             let (nx, ny, _, _) = project_snapshot_coord_to_remote_norm(
                                 snap,
                                 step["x"].as_f64().unwrap_or(0.0),
@@ -2085,7 +2105,14 @@ impl McpAdapterEngine {
                                 })?;
                         }
                         "scroll" => {
-                            let snap = snap_opt.as_ref().unwrap();
+                            let snap = snap_opt.as_ref().ok_or_else(|| {
+                                McpStructuredError::new(
+                                    "SNAPSHOT_TOKEN_REQUIRED",
+                                    "scroll step requires snapshot_token",
+                                    false,
+                                    completed_steps > 0,
+                                )
+                            })?;
                             let (nx, ny, _, _) = project_snapshot_coord_to_remote_norm(
                                 snap,
                                 step["x"].as_f64().unwrap_or(0.0),

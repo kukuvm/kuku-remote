@@ -3,6 +3,9 @@
   ;    (both C:\Program Files\KuKu Remote and legacy <=0.1.8.0012 %LOCALAPPDATA%\KuKu Remote)
   nsExec::ExecToLog 'sc stop KuKuRemotePrelogin'
   nsExec::ExecToLog 'sc stop KuKuRemoteService'
+  SetShellVarContext current
+  Delete "$APPDATA\KuKuRemote\crash_guard\active_*.json"
+  SetShellVarContext all
   nsExec::ExecToLog 'taskkill /F /IM kuku-remote-app.exe /T'
   Sleep 400
 

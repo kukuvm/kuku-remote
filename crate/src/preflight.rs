@@ -5,10 +5,11 @@
 //! futile multi-second UDP timeouts and converge immediately onto WebSocket/TCP relay paths.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 
 /// Local UDP stack & egress route availability discovered by [`execute_udp_preflight`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +76,14 @@ pub fn invalidate_udp_preflight_cache() {
         }
     if let Some(lock) = STUN_CACHE.get()
         && let Ok(mut guard) = lock.write() {
+            *guard = None;
+        }
+    if let Some(lock) = STUN_DNS_CACHE.get()
+        && let Ok(mut guard) = lock.write() {
+            *guard = None;
+        }
+    if let Some(lock) = STUN_SINGLEFLIGHT.get()
+        && let Ok(mut guard) = lock.lock() {
             *guard = None;
         }
 }
@@ -343,7 +352,193 @@ pub fn parse_stun_binding_response(pkt: &[u8], expected_txid: &[u8; 12]) -> Opti
     fallback_mapped
 }
 
-static STUN_CACHE: OnceLock<RwLock<Option<(SocketAddr, Instant)>>> = OnceLock::new();
+#[derive(Clone, Copy)]
+struct StunCacheEntry {
+    mapped: Option<SocketAddr>,
+    recorded_at: Instant,
+}
+
+const STUN_POSITIVE_CACHE_TTL: Duration = Duration::from_secs(45);
+const STUN_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(6);
+const STUN_PUBLIC_IP_HINT_TTL: Duration = Duration::from_secs(180);
+const STUN_DNS_CACHE_TTL: Duration = Duration::from_secs(300);
+
+type StunFlightOutcome = Option<SocketAddr>;
+type StunFlightReceiver = watch::Receiver<Option<StunFlightOutcome>>;
+type StunFlightSlot = Mutex<Option<(u64, StunFlightReceiver)>>;
+type StunDnsCacheValue = (Vec<String>, Vec<SocketAddr>, Instant);
+
+static STUN_CACHE: OnceLock<RwLock<Option<StunCacheEntry>>> = OnceLock::new();
+static STUN_DNS_CACHE: OnceLock<RwLock<Option<StunDnsCacheValue>>> = OnceLock::new();
+static STUN_SINGLEFLIGHT: OnceLock<StunFlightSlot> = OnceLock::new();
+static STUN_FLIGHT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Non-blocking 0ms read of the last STUN-discovered routable public IPv4 address (if fresh).
+/// Used by `smart_connect` to distinguish true same-LAN from RFC1918 `/24` collisions across cities
+/// without being fooled by HTTP system proxies.
+pub fn cached_stun_public_ipv4() -> Option<Ipv4Addr> {
+    let lock = STUN_CACHE.get()?;
+    let guard = lock.read().ok()?;
+    let entry = (*guard)?;
+    if entry.recorded_at.elapsed() >= STUN_PUBLIC_IP_HINT_TTL {
+        return None;
+    }
+    match entry.mapped?.ip() {
+        IpAddr::V4(v4) if crate::portmap::is_routable_wan_ipv4(v4) => Some(v4),
+        _ => None,
+    }
+}
+
+async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<SocketAddr> {
+    let key: Vec<String> = stun_servers.iter().take(4).cloned().collect();
+    if key.is_empty() {
+        return Vec::new();
+    }
+    let cache = STUN_DNS_CACHE.get_or_init(|| RwLock::new(None));
+    if let Ok(guard) = cache.read()
+        && let Some((ref cached_key, ref addrs, ts)) = *guard
+        && *cached_key == key
+        && ts.elapsed() < STUN_DNS_CACHE_TTL
+        && !addrs.is_empty()
+    {
+        return addrs.clone();
+    }
+
+    let mut dns_set = tokio::task::JoinSet::new();
+    for host in &key {
+        let host_str = host.clone();
+        dns_set.spawn(async move {
+            tokio::time::timeout(
+                Duration::from_millis(70),
+                tokio::net::lookup_host(host_str.as_str()),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .and_then(|mut it| it.find(|a| a.is_ipv4()))
+        });
+    }
+    let mut resolved = Vec::with_capacity(4);
+    while let Some(res) = dns_set.join_next().await {
+        if let Ok(Some(addr)) = res
+            && !resolved.iter().any(|a: &SocketAddr| a.ip() == addr.ip())
+        {
+            resolved.push(addr);
+        }
+    }
+    if !resolved.is_empty()
+        && let Ok(mut guard) = cache.write()
+    {
+        *guard = Some((key, resolved.clone(), Instant::now()));
+    }
+    resolved
+}
+
+struct StunSingleflightGuard {
+    slot: &'static StunFlightSlot,
+    flight_id: u64,
+    tx: Option<watch::Sender<Option<StunFlightOutcome>>>,
+}
+
+impl StunSingleflightGuard {
+    fn complete(mut self, result: Option<SocketAddr>) {
+        if let Ok(mut g) = self.slot.lock()
+            && g.as_ref().is_some_and(|(id, _)| *id == self.flight_id)
+        {
+            *g = None;
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for StunSingleflightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            if let Ok(mut g) = self.slot.lock()
+                && g.as_ref().is_some_and(|(id, _)| *id == self.flight_id)
+            {
+                *g = None;
+            }
+            let _ = tx.send(Some(None));
+        }
+    }
+}
+
+/// Cancel-safe singleflight deduplicator: coalesces concurrent STUN probes onto a single UDP burst
+/// while allowing each caller to enforce its own bounded `wait_timeout`.
+async fn execute_stun_singleflight_with<F, Fut>(
+    slot: &'static StunFlightSlot,
+    cache: &'static RwLock<Option<StunCacheEntry>>,
+    wait_timeout: Duration,
+    runner: F,
+) -> Option<SocketAddr>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Option<SocketAddr>> + Send + 'static,
+{
+    if let Ok(g) = cache.read()
+        && let Some(entry) = *g
+    {
+        let ttl = if entry.mapped.is_some() {
+            STUN_POSITIVE_CACHE_TTL
+        } else {
+            STUN_NEGATIVE_CACHE_TTL
+        };
+        if entry.recorded_at.elapsed() < ttl {
+            return entry.mapped;
+        }
+    }
+
+    let mut rx = {
+        let mut guard = match slot.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some((_, ref existing_rx)) = *guard {
+            existing_rx.clone()
+        } else {
+            let flight_id = STUN_FLIGHT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let (tx, rx) = watch::channel::<Option<Option<SocketAddr>>>(None);
+            *guard = Some((flight_id, rx.clone()));
+            let flight_guard = StunSingleflightGuard {
+                slot,
+                flight_id,
+                tx: Some(tx),
+            };
+            tokio::spawn(async move {
+                let mapped = runner().await;
+                if let Ok(mut cg) = cache.write() {
+                    *cg = Some(StunCacheEntry {
+                        mapped,
+                        recorded_at: Instant::now(),
+                    });
+                }
+                flight_guard.complete(mapped);
+            });
+            rx
+        }
+    };
+
+    if let Some(done) = *rx.borrow_and_update() {
+        return done;
+    }
+    let wait_fut = async move {
+        loop {
+            if rx.changed().await.is_err() {
+                return None;
+            }
+            if let Some(done) = *rx.borrow_and_update() {
+                return done;
+            }
+        }
+    };
+    tokio::time::timeout(wait_timeout, wait_fut)
+        .await
+        .ok()
+        .flatten()
+}
 
 /// Discovers the real direct ISP public `ip:port` on an EXISTING `tokio::net::UdpSocket`
 /// so controller punch sockets preserve the exact 4-tuple NAT pinhole they just queried!
@@ -355,32 +550,23 @@ pub async fn discover_stun_on_udp_socket(
     if !prof.enable_stun_discovery || !execute_udp_preflight().allows_wan_punch() {
         return None;
     }
+    let stun_targets = resolve_stun_server_addrs(&prof.stun_servers).await;
+    if stun_targets.is_empty() {
+        return None;
+    }
     let txid: [u8; 12] = rand::random();
     let req = build_stun_binding_request(&txid);
-    let mut dns_set = tokio::task::JoinSet::new();
-    for host in prof.stun_servers.into_iter().take(4) {
-        dns_set.spawn(async move {
-            tokio::time::timeout(
-                Duration::from_millis(70),
-                tokio::net::lookup_host(host.as_str()),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .and_then(|mut it| it.find(|a| a.is_ipv4()))
-        });
-    }
     let mut sent_any = false;
-    while let Some(res) = dns_set.join_next().await {
-        if let Ok(Some(addr)) = res
-            && sock.send_to(&req, addr).await.is_ok() {
-                sent_any = true;
-            }
+    for addr in stun_targets {
+        if sock.send_to(&req, addr).await.is_ok() {
+            sent_any = true;
+        }
     }
     if !sent_any {
         return None;
     }
-    let deadline = tokio::time::Instant::now() + timeout.clamp(Duration::from_millis(55), Duration::from_millis(350));
+    let deadline = tokio::time::Instant::now()
+        + timeout.clamp(Duration::from_millis(55), Duration::from_millis(350));
     let mut buf = [0u8; 256];
     loop {
         let step = tokio::select! {
@@ -399,43 +585,46 @@ pub async fn discover_stun_on_udp_socket(
             Some(Err(_)) => break,
         };
         if let Some(mapped) = parse_stun_binding_response(&buf[..n], &txid)
-            && !mapped.ip().is_unspecified() && !mapped.ip().is_loopback() && mapped.port() > 0 {
-                return Some(mapped);
+            && !mapped.ip().is_unspecified()
+            && !mapped.ip().is_loopback()
+            && mapped.port() > 0
+        {
+            if let IpAddr::V4(v4) = mapped.ip()
+                && crate::portmap::is_routable_wan_ipv4(v4)
+                && let Ok(mut g) = STUN_CACHE.get_or_init(|| RwLock::new(None)).write()
+            {
+                *g = Some(StunCacheEntry {
+                    mapped: Some(mapped),
+                    recorded_at: Instant::now(),
+                });
             }
+            return Some(mapped);
+        }
     }
     None
 }
 
-/// Discovers the real direct ISP public `ip:port` via RFC 5389 UDP STUN,
-/// driven dynamically by `DynamicNetworkProfile` (`stun_servers` + `enable_stun_discovery`).
-pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Option<SocketAddr> {
-    let prof = crate::net_profile::active_network_profile();
-    if !prof.enable_stun_discovery || !execute_udp_preflight().allows_wan_punch() {
-        return None;
-    }
-    if local_port == 0
-        && let Some(lock) = STUN_CACHE.get()
-            && let Ok(g) = lock.read()
-                && let Some((cached, ts)) = *g
-                    && ts.elapsed() < Duration::from_secs(45) {
-                        return Some(cached);
-                    }
-
+async fn run_stun_probe_once(
+    local_port: u16,
+    stun_servers: Arc<[String]>,
+    eff_timeout: Duration,
+) -> Option<SocketAddr> {
     let std_sock = (|| -> Option<std::net::UdpSocket> {
         if local_port > 0
             && let Ok(s) = socket2::Socket::new(
                 socket2::Domain::IPV4,
                 socket2::Type::DGRAM,
                 Some(socket2::Protocol::UDP),
-            ) {
-                let _ = s.set_reuse_address(true);
-                let target: SocketAddr = ([0, 0, 0, 0], local_port).into();
-                if s.bind(&target.into()).is_ok() {
-                    let std_s: std::net::UdpSocket = s.into();
-                    let _ = std_s.set_nonblocking(true);
-                    return Some(std_s);
-                }
+            )
+        {
+            let _ = s.set_reuse_address(true);
+            let target: SocketAddr = ([0, 0, 0, 0], local_port).into();
+            if s.bind(&target.into()).is_ok() {
+                let std_s: std::net::UdpSocket = s.into();
+                let _ = std_s.set_nonblocking(true);
+                return Some(std_s);
             }
+        }
         let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
         let _ = s.set_nonblocking(true);
         Some(s)
@@ -443,38 +632,22 @@ pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Op
     let sock = tokio::net::UdpSocket::from_std(std_sock).ok()?;
     crate::discovery::disable_windows_udp_connreset_tokio(&sock);
 
+    let stun_targets = resolve_stun_server_addrs(&stun_servers).await;
+    if stun_targets.is_empty() {
+        return None;
+    }
     let txid: [u8; 12] = rand::random();
     let req = build_stun_binding_request(&txid);
-    let mut dns_set = tokio::task::JoinSet::new();
-    for host in prof.stun_servers.into_iter().take(4) {
-        dns_set.spawn(async move {
-            tokio::time::timeout(
-                Duration::from_millis(70),
-                tokio::net::lookup_host(host.as_str()),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok())
-            .and_then(|mut it| it.find(|a| a.is_ipv4()))
-        });
-    }
     let mut sent_any = false;
-    while let Some(res) = dns_set.join_next().await {
-        if let Ok(Some(addr)) = res
-            && sock.send_to(&req, addr).await.is_ok() {
-                sent_any = true;
-            }
+    for addr in stun_targets {
+        if sock.send_to(&req, addr).await.is_ok() {
+            sent_any = true;
+        }
     }
     if !sent_any {
         return None;
     }
 
-    let prof_timeout = Duration::from_millis(prof.stun_timeout_ms.clamp(60, 1500) as u64);
-    let eff_timeout = if timeout.is_zero() {
-        prof_timeout
-    } else {
-        timeout.min(prof_timeout.max(Duration::from_millis(120)))
-    };
     let deadline = tokio::time::Instant::now() + eff_timeout;
     let mut buf = [0u8; 256];
     loop {
@@ -494,17 +667,44 @@ pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Op
             Some(Err(_)) => break,
         };
         if let Some(mapped) = parse_stun_binding_response(&buf[..n], &txid)
-            && !mapped.ip().is_unspecified() && !mapped.ip().is_loopback() && mapped.port() > 0 {
-                if local_port == 0 {
-                    let lock = STUN_CACHE.get_or_init(|| RwLock::new(None));
-                    if let Ok(mut g) = lock.write() {
-                        *g = Some((mapped, Instant::now()));
-                    }
-                }
-                return Some(mapped);
-            }
+            && !mapped.ip().is_unspecified()
+            && !mapped.ip().is_loopback()
+            && mapped.port() > 0
+        {
+            return Some(mapped);
+        }
     }
     None
+}
+
+/// Discovers the real direct ISP public `ip:port` via RFC 5389 UDP STUN,
+/// driven dynamically by `DynamicNetworkProfile` (`stun_servers` + `enable_stun_discovery`).
+/// Coalesces concurrent `local_port == 0` callers via singleflight deduplication so parallel tasks
+/// share a single STUN burst rather than multiplying DNS/UDP packets.
+pub async fn discover_stun_mapped_addr(local_port: u16, timeout: Duration) -> Option<SocketAddr> {
+    let prof = crate::net_profile::active_network_profile();
+    if !prof.enable_stun_discovery || !execute_udp_preflight().allows_wan_punch() {
+        return None;
+    }
+    let prof_timeout = Duration::from_millis(prof.stun_timeout_ms.clamp(60, 1500) as u64);
+    let eff_timeout = if timeout.is_zero() {
+        prof_timeout
+    } else {
+        timeout.min(prof_timeout.max(Duration::from_millis(120)))
+    };
+    let servers: Arc<[String]> = Arc::from(prof.stun_servers);
+
+    if local_port == 0 {
+        let slot = STUN_SINGLEFLIGHT.get_or_init(|| Mutex::new(None));
+        let cache = STUN_CACHE.get_or_init(|| RwLock::new(None));
+        let flight_timeout = prof_timeout.max(Duration::from_millis(140));
+        return execute_stun_singleflight_with(slot, cache, eff_timeout, move || {
+            run_stun_probe_once(0, servers, flight_timeout)
+        })
+        .await;
+    }
+
+    run_stun_probe_once(local_port, servers, eff_timeout).await
 }
 
 #[cfg(test)]
@@ -582,5 +782,60 @@ mod tests {
 
         let parsed = parse_stun_binding_response(&resp, &txid).expect("valid STUN XOR-MAPPED v4");
         assert_eq!(parsed, "114.114.114.114:17582".parse::<SocketAddr>().unwrap());
+    }
+
+    #[tokio::test]
+    async fn stun_singleflight_coalesces_concurrent_callers_and_caches_result() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static TEST_SLOT: OnceLock<StunFlightSlot> = OnceLock::new();
+        static TEST_CACHE: OnceLock<RwLock<Option<StunCacheEntry>>> = OnceLock::new();
+
+        let slot = TEST_SLOT.get_or_init(|| Mutex::new(None));
+        let cache = TEST_CACHE.get_or_init(|| RwLock::new(None));
+        *cache.write().unwrap() = None;
+
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let expected: SocketAddr = "203.0.113.77:51820".parse().unwrap();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let cnt = Arc::clone(&invocations);
+            set.spawn(async move {
+                execute_stun_singleflight_with(
+                    slot,
+                    cache,
+                    Duration::from_millis(500),
+                    move || async move {
+                        cnt.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                        Some(expected)
+                    },
+                )
+                .await
+            });
+        }
+        while let Some(joined) = set.join_next().await {
+            assert_eq!(joined.unwrap(), Some(expected));
+        }
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            1,
+            "6 concurrent STUN callers must share a single underlying STUN flight"
+        );
+
+        // Subsequent caller within positive TTL hits cache with 0 network probes
+        let cnt2 = Arc::clone(&invocations);
+        let cached_hit = execute_stun_singleflight_with(
+            slot,
+            cache,
+            Duration::from_millis(100),
+            move || async move {
+                cnt2.fetch_add(1, Ordering::SeqCst);
+                None
+            },
+        )
+        .await;
+        assert_eq!(cached_hit, Some(expected));
+        assert_eq!(invocations.load(Ordering::SeqCst), 1);
     }
 }

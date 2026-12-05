@@ -304,11 +304,19 @@ async fn handle_ws_client(
 
     let mut frame_rx = client.frames.subscribe_seq();
     let mut audio_rx = client.subscribe_audio();
+    let mut client_disconnect_rx = client.subscribe_disconnect();
     let mut last_seq = 0u32;
     let mut last_audio_seq = 0u32;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
     let mut writer_swap_ticks = 0u8;
+
+    // Immediately request a fresh IDR keyframe if a reused client does not currently hold a fresh,
+    // contiguous decodable GOP starting at an IDR keyframe (`0ms` bootstrap instead of orphan P-frames).
+    if client.is_stream_subscribed() && client.frames.needs_bootstrap_keyframe() {
+        let _ = client.request_keyframe();
+        last_kf_req = std::time::Instant::now();
+    }
 
     loop {
         if *close_rx.borrow() {
@@ -330,9 +338,14 @@ async fn handle_ws_client(
                     client = Arc::clone(newer);
                     frame_rx = client.frames.subscribe_seq();
                     audio_rx = client.subscribe_audio();
+                    client_disconnect_rx = client.subscribe_disconnect();
                     last_seq = 0;
                     last_audio_seq = 0;
                     last_sent_cursor = None;
+                    if client.is_stream_subscribed() && client.frames.needs_bootstrap_keyframe() {
+                        let _ = client.request_keyframe();
+                        last_kf_req = std::time::Instant::now();
+                    }
                 }
 
         {
@@ -365,13 +378,24 @@ async fn handle_ws_client(
             for _ in 0..MAX_DOWNSTREAM_BURST_FRAMES {
                 let (pkt, next_seq, needs_kf) = client.frames.encode_next_h264_packet(last_seq);
                 if needs_kf {
-                    if last_kf_req.elapsed() >= Duration::from_millis(150) {
-                        let _ = client.request_keyframe_with_loss_hint();
+                    if last_kf_req.elapsed() >= Duration::from_millis(180) {
+                        if last_seq == 0 {
+                            let _ = client.request_keyframe();
+                        } else {
+                            let _ = client.request_keyframe_with_loss_hint();
+                        }
                         last_kf_req = std::time::Instant::now();
                     }
                     break;
                 }
                 if pkt.is_empty() {
+                    if last_seq == 0
+                        && client.is_stream_subscribed()
+                        && last_kf_req.elapsed() >= Duration::from_millis(280)
+                    {
+                        let _ = client.request_keyframe();
+                        last_kf_req = std::time::Instant::now();
+                    }
                     break;
                 }
                 burst_bytes = burst_bytes.saturating_add(pkt.len());
@@ -398,6 +422,21 @@ async fn handle_ws_client(
             }
         }
 
+        if !client.is_connected()
+            && clients.lock().ok().is_some_and(|guard| {
+                guard
+                    .get(&host_id)
+                    .is_some_and(|c| !Arc::ptr_eq(c, &client) && c.is_connected())
+            })
+        {
+            continue;
+        }
+
+        let sleep_dur = if client.frames.has_ready_h264_after(last_seq) {
+            Duration::from_millis(1)
+        } else {
+            Duration::from_millis(24)
+        };
         tokio::select! {
             biased;
             _ = close_rx.changed() => {
@@ -410,9 +449,10 @@ async fn handle_ws_client(
                     break;
                 }
             }
+            Ok(()) = client_disconnect_rx.changed(), if !*client_disconnect_rx.borrow() => {}
             Ok(()) = audio_rx.changed() => {}
             Ok(()) = frame_rx.changed() => {}
-            _ = tokio::time::sleep(Duration::from_millis(24)) => {}
+            _ = tokio::time::sleep(sleep_dur) => {}
         }
     }
     reader_task.abort();
@@ -663,5 +703,679 @@ mod tests {
         assert!(is_trusted_local_origin(Some("app://kuku.localhost")));
         assert!(is_trusted_local_origin(Some("http://localhost:1420")));
         assert!(!is_trusted_local_origin(Some("https://evil.example")));
+    }
+
+    fn encode_masked_client_text(txt: &str) -> Vec<u8> {
+        let raw = txt.as_bytes();
+        let mask = [0x31, 0x7a, 0x55, 0x9c];
+        let mut out = Vec::with_capacity(6 + raw.len());
+        out.push(0x81);
+        assert!(raw.len() < 126);
+        out.push(0x80 | (raw.len() as u8));
+        out.extend_from_slice(&mask);
+        for (i, b) in raw.iter().enumerate() {
+            out.push(b ^ mask[i & 3]);
+        }
+        out
+    }
+
+    async fn read_server_ws_frame(stream: &mut TcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+        let mut hdr2 = [0u8; 2];
+        stream.read_exact(&mut hdr2).await?;
+        let opcode = hdr2[0] & 0x0f;
+        let len_code = (hdr2[1] & 0x7f) as usize;
+        let payload_len = if len_code < 126 {
+            len_code
+        } else if len_code == 126 {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await?;
+            u16::from_be_bytes(ext) as usize
+        } else {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await?;
+            u64::from_be_bytes(ext) as usize
+        };
+        let mut payload = vec![0u8; payload_len];
+        stream.read_exact(&mut payload).await?;
+        Ok((opcode, payload))
+    }
+
+    async fn open_authenticated_frame_ws(
+        port: u16,
+        ticket: &str,
+    ) -> std::io::Result<TcpStream> {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).await?;
+        let req = format!(
+            "GET /stream HTTP/1.1\r\n\
+             Host: 127.0.0.1:{port}\r\n\
+             Origin: tauri://localhost\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).await?;
+        let mut resp = Vec::new();
+        let mut b = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            s.read_exact(&mut b).await?;
+            resp.push(b[0]);
+        }
+        let header_str = String::from_utf8_lossy(&resp);
+        assert!(
+            header_str.starts_with("HTTP/1.1 101"),
+            "unexpected handshake reply: {header_str}"
+        );
+        let auth_json = format!(r#"{{"op":"auth","ticket":"{ticket}"}}"#);
+        s.write_all(&encode_masked_client_text(&auth_json)).await?;
+        s.flush().await?;
+        Ok(s)
+    }
+
+    #[tokio::test]
+    async fn close_frame_ws_and_reopen_with_resubscribe_on_same_client_delivers_sps_pps_idr_and_contiguous_p_frames()
+    {
+        use std::path::{Path, PathBuf};
+        use kuku_proto::{RemoteAppEntry, RemoteTargetSummary, VideoFrameCodec};
+        use crate::{LIVE_H264_PACKET_MAGIC, RemoteHostBackend, spawn_krp_host_server};
+
+        type MockRingEntry = (u32, bool, Arc<Vec<u8>>);
+        struct MockReconnectHost {
+            ring: Mutex<std::collections::VecDeque<MockRingEntry>>,
+            next_seq: std::sync::atomic::AtomicU32,
+        }
+        impl MockReconnectHost {
+            fn new() -> Self {
+                let host = Self {
+                    ring: Mutex::new(std::collections::VecDeque::new()),
+                    next_seq: std::sync::atomic::AtomicU32::new(0),
+                };
+                host.emit_idr();
+                host
+            }
+            fn emit_idr(&self) -> u32 {
+                let seq = self
+                    .next_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                let annex_b = Arc::new(vec![
+                    0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28, // SPS
+                    0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80, // PPS
+                    0, 0, 0, 1, 0x65, 0x88, (seq & 0xff) as u8, // IDR
+                ]);
+                let mut q = self.ring.lock().unwrap();
+                q.clear();
+                q.push_back((seq, true, annex_b));
+                seq
+            }
+            fn emit_p_frame(&self) -> u32 {
+                let seq = self
+                    .next_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                let annex_b = Arc::new(vec![0, 0, 0, 1, 0x41, (seq & 0xff) as u8]);
+                let mut q = self.ring.lock().unwrap();
+                if q.len() >= 24 {
+                    q.pop_front();
+                }
+                q.push_back((seq, false, annex_b));
+                seq
+            }
+        }
+        impl RemoteHostBackend for MockReconnectHost {
+            fn host_identity(&self) -> (String, String, String) {
+                ("host-reconn".into(), "WinHost".into(), "windows".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "654321",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Display 1".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::WindowsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                self.ring.lock().unwrap().back().map(|(s, _, _)| *s)
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn has_native_h264_ring(&self, _: &str) -> bool {
+                true
+            }
+            fn latest_video_frame(
+                &self,
+                _: &str,
+                after_seq: u32,
+            ) -> Option<(VideoFrameCodec, u32, u32, u32, u16, bool, Arc<Vec<u8>>)> {
+                let q = self.ring.lock().unwrap();
+                let chosen = if after_seq == 0 {
+                    q.iter().rev().find(|(_, k, _)| *k)
+                } else {
+                    q.iter()
+                        .rev()
+                        .find(|(s, k, _)| *s > after_seq && *k)
+                        .or_else(|| q.iter().find(|(s, _, _)| *s > after_seq))
+                }?;
+                Some((
+                    VideoFrameCodec::H264AnnexB,
+                    1920,
+                    1080,
+                    chosen.0,
+                    0,
+                    chosen.1,
+                    Arc::clone(&chosen.2),
+                ))
+            }
+            fn request_h264_keyframe(&self, _: &str) {
+                self.emit_idr();
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let host = Arc::new(MockReconnectHost::new());
+        let (shut_tx, shut_rx) = tokio::sync::watch::channel(false);
+        let krp_port =
+            spawn_krp_host_server("127.0.0.1:0", host.clone(), shut_rx).expect("spawn KRP server");
+
+        let client = KrpRemoteClient::connect(
+            &format!("127.0.0.1:{krp_port}"),
+            "DesktopCtrl",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .expect("connect KRP client");
+
+        let clients: ClientsMap = Arc::new(Mutex::new(HashMap::new()));
+        clients
+            .lock()
+            .unwrap()
+            .insert(client.host_id.clone(), Arc::clone(&client));
+        let tickets = FrameWsTicketStore::new();
+        let ws_port = spawn_frame_ws_server_on_handle(
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&clients),
+            tickets.clone(),
+        );
+        assert!(ws_port > 0);
+
+        // Window 1: open frame_ws #1 + SubscribeStream + stream 40 P-frames
+        let t1 = tickets.issue(&client.host_id);
+        let mut ws1 = open_authenticated_frame_ws(ws_port, &t1)
+            .await
+            .expect("open frame_ws #1");
+        client
+            .subscribe_stream_with_codecs("display-0", 60, vec![VideoFrameCodec::H264AnnexB])
+            .await
+            .expect("subscribe #1");
+
+        // Feed 40 P-frames paced slightly so KRP stream loop forwards them cleanly
+        for i in 0..40 {
+            host.emit_p_frame();
+            if i % 4 == 3 {
+                tokio::time::sleep(Duration::from_millis(6)).await;
+            }
+        }
+
+        let mut ws1_video_frames = 0usize;
+        while ws1_video_frames < 10 {
+            let (op, payload) = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_server_ws_frame(&mut ws1),
+            )
+            .await
+            .expect("ws1 read timeout")
+            .expect("ws1 read frame");
+            if op == 0x2
+                && payload.len() > 20
+                && u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                    == LIVE_H264_PACKET_MAGIC
+            {
+                ws1_video_frames += 1;
+            }
+        }
+
+        // Close Window 1's frame_ws (sending WebSocket Close frame) while keeping `client` alive
+        ws1.write_all(&[0x88, 0x80, 0x11, 0x22, 0x33, 0x44])
+            .await
+            .unwrap();
+        drop(ws1);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Window 2: open new frame_ws #2 + re-send SubscribeStream on the SAME KrpRemoteClient!
+        let t2 = tickets.issue(&client.host_id);
+        let mut ws2 = open_authenticated_frame_ws(ws_port, &t2)
+            .await
+            .expect("open frame_ws #2");
+        client
+            .subscribe_stream_with_codecs("display-0", 60, vec![VideoFrameCodec::H264AnnexB])
+            .await
+            .expect("re-subscribe on same client");
+
+        // Emit 5 contiguous follow-up P-frames right after the re-subscription IDR
+        tokio::spawn({
+            let h = Arc::clone(&host);
+            async move {
+                for _ in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                    h.emit_p_frame();
+                }
+            }
+        });
+
+        let mut ws2_seqs = Vec::new();
+        let mut first_video_payload = Vec::new();
+        while ws2_seqs.len() < 6 {
+            let (op, payload) = tokio::time::timeout(
+                Duration::from_secs(3),
+                read_server_ws_frame(&mut ws2),
+            )
+            .await
+            .expect("ws2 read timeout")
+            .expect("ws2 read frame");
+            if op == 0x2
+                && payload.len() > 20
+                && u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                    == LIVE_H264_PACKET_MAGIC
+            {
+                let seq =
+                    u32::from_le_bytes([payload[12], payload[13], payload[14], payload[15]]);
+                if ws2_seqs.is_empty() {
+                    first_video_payload = payload;
+                }
+                ws2_seqs.push(seq);
+            }
+        }
+
+        let first_flags = u32::from_le_bytes([
+            first_video_payload[16],
+            first_video_payload[17],
+            first_video_payload[18],
+            first_video_payload[19],
+        ]);
+        assert_eq!(
+            first_flags & 1,
+            1,
+            "new frame_ws MUST immediately receive a keyframe (keyframe == true)"
+        );
+        let annex_b = &first_video_payload[20..];
+        assert!(
+            annex_b.windows(5).any(|w| w == [0, 0, 0, 1, 0x67]),
+            "keyframe Annex-B payload must include SPS (0x67)"
+        );
+        assert!(
+            annex_b.windows(5).any(|w| w == [0, 0, 0, 1, 0x68]),
+            "keyframe Annex-B payload must include PPS (0x68)"
+        );
+        assert!(
+            annex_b.windows(5).any(|w| w == [0, 0, 0, 1, 0x65]),
+            "keyframe Annex-B payload must include IDR slice (0x65)"
+        );
+        for pair in ws2_seqs.windows(2) {
+            assert_eq!(
+                pair[1],
+                pair[0] + 1,
+                "new frame_ws must decode contiguous frames with 0 P-frame gaps, got {ws2_seqs:?}"
+            );
+        }
+
+        drop(ws2);
+        client.disconnect();
+        let _ = shut_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn silent_upgrade_swap_replays_all_stream_state_and_wakes_frame_ws_immediately() {
+        use std::path::{Path, PathBuf};
+        use kuku_proto::{
+            RemoteAppEntry, RemoteTargetSummary, StreamQualityPreset, VideoFrameCodec,
+        };
+        use crate::{LIVE_H264_PACKET_MAGIC, RemoteHostBackend, spawn_krp_host_server};
+
+        type MockRingEntry = (u32, bool, Arc<Vec<u8>>);
+        struct MockSwapHost {
+            ring: Mutex<std::collections::VecDeque<MockRingEntry>>,
+            next_seq: std::sync::atomic::AtomicU32,
+            last_cursor_capture: std::sync::atomic::AtomicI8,
+            last_quality_br: std::sync::atomic::AtomicU32,
+        }
+        impl MockSwapHost {
+            fn new() -> Self {
+                let h = Self {
+                    ring: Mutex::new(std::collections::VecDeque::new()),
+                    next_seq: std::sync::atomic::AtomicU32::new(0),
+                    last_cursor_capture: std::sync::atomic::AtomicI8::new(-1),
+                    last_quality_br: std::sync::atomic::AtomicU32::new(0),
+                };
+                h.emit_idr();
+                h
+            }
+            fn emit_idr(&self) -> u32 {
+                let seq = self
+                    .next_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                let annex_b = Arc::new(vec![
+                    0, 0, 0, 1, 0x67, 0x42, 0xe0, 0x28,
+                    0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80,
+                    0, 0, 0, 1, 0x65, 0x88, (seq & 0xff) as u8,
+                ]);
+                let mut q = self.ring.lock().unwrap();
+                q.clear();
+                q.push_back((seq, true, annex_b));
+                seq
+            }
+        }
+        impl RemoteHostBackend for MockSwapHost {
+            fn host_identity(&self) -> (String, String, String) {
+                ("host-swap".into(), "SwapHost".into(), "windows".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "654321",
+                ))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                std::env::temp_dir()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Display 1".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::WindowsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                self.ring.lock().unwrap().back().map(|(s, _, _)| *s)
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn has_native_h264_ring(&self, _: &str) -> bool {
+                true
+            }
+            fn latest_video_frame(
+                &self,
+                _: &str,
+                after_seq: u32,
+            ) -> Option<(VideoFrameCodec, u32, u32, u32, u16, bool, Arc<Vec<u8>>)> {
+                let q = self.ring.lock().unwrap();
+                let chosen = if after_seq == 0 {
+                    q.iter().rev().find(|(_, k, _)| *k)
+                } else {
+                    q.iter()
+                        .rev()
+                        .find(|(s, k, _)| *s > after_seq && *k)
+                        .or_else(|| q.iter().find(|(s, _, _)| *s > after_seq))
+                }?;
+                Some((
+                    VideoFrameCodec::H264AnnexB,
+                    1920,
+                    1080,
+                    chosen.0,
+                    0,
+                    chosen.1,
+                    Arc::clone(&chosen.2),
+                ))
+            }
+            fn request_h264_keyframe(&self, _: &str) {
+                self.emit_idr();
+            }
+            fn set_h264_bitrate(&self, _: &str, bitrate_bps: u32) {
+                self.last_quality_br
+                    .store(bitrate_bps, std::sync::atomic::Ordering::SeqCst);
+            }
+            fn set_cursor_capture(&self, _: &str, capture_cursor: bool) {
+                self.last_cursor_capture.store(
+                    i8::from(capture_cursor),
+                    std::sync::atomic::Ordering::SeqCst,
+                );
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let host_old = Arc::new(MockSwapHost::new());
+        let host_new = Arc::new(MockSwapHost::new());
+        let (shut_old_tx, shut_old_rx) = tokio::sync::watch::channel(false);
+        let (shut_new_tx, shut_new_rx) = tokio::sync::watch::channel(false);
+        let port_old = spawn_krp_host_server("127.0.0.1:0", host_old.clone(), shut_old_rx).unwrap();
+        let port_new = spawn_krp_host_server("127.0.0.1:0", host_new.clone(), shut_new_rx).unwrap();
+
+        let existing = KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port_old}"),
+            "Ctrl",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        existing.set_auto_clipboard(true).await.unwrap();
+        existing
+            .subscribe_stream_with_codecs("display-0", 60, vec![VideoFrameCodec::H264AnnexB])
+            .await
+            .unwrap();
+        existing
+            .set_stream_quality(
+                "display-0",
+                StreamQualityPreset::Ultra,
+                Some(60),
+                Some(1080),
+                Some(12_000),
+            )
+            .await
+            .unwrap();
+        existing.set_cursor_capture("display-0", false).await.unwrap();
+
+        let clients: ClientsMap = Arc::new(Mutex::new(HashMap::new()));
+        clients
+            .lock()
+            .unwrap()
+            .insert(existing.host_id.clone(), Arc::clone(&existing));
+        let tickets = FrameWsTicketStore::new();
+        let ws_port = spawn_frame_ws_server_on_handle(
+            &tokio::runtime::Handle::current(),
+            Arc::clone(&clients),
+            tickets.clone(),
+        );
+
+        let ticket = tickets.issue(&existing.host_id);
+        let mut ws = open_authenticated_frame_ws(ws_port, &ticket).await.unwrap();
+        // Drain initial IDR from `existing` so `handle_ws_client` enters its idle 24ms `tokio::select!` sleep
+        loop {
+            let (op, payload) = tokio::time::timeout(
+                Duration::from_secs(2),
+                read_server_ws_frame(&mut ws),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if op == 0x2
+                && payload.len() > 20
+                && u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                    == LIVE_H264_PACKET_MAGIC
+            {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(4)).await;
+
+        let new_client = KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port_new}"),
+            "Ctrl",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        new_client.clone_stream_state_from(&existing).await;
+        assert_eq!(
+            host_new
+                .last_cursor_capture
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "clone_stream_state_from must replay cursor_capture=false onto new_client"
+        );
+        assert!(
+            host_new
+                .last_quality_br
+                .load(std::sync::atomic::Ordering::SeqCst)
+                > 0,
+            "clone_stream_state_from must replay stream quality onto new_client"
+        );
+        assert!(
+            new_client.frames.has_decodable_initial_frame(),
+            "clone_stream_state_from must pre-warm an IDR keyframe before cutover"
+        );
+
+        // Perform atomic cutover + `existing.disconnect()` and measure wakeup latency on `ws`!
+        let t_swap = Instant::now();
+        clients
+            .lock()
+            .unwrap()
+            .insert(existing.host_id.clone(), Arc::clone(&new_client));
+        existing.disconnect();
+
+        let swapped_idr = loop {
+            let (op, payload) = tokio::time::timeout(
+                Duration::from_millis(500),
+                read_server_ws_frame(&mut ws),
+            )
+            .await
+            .expect("frame_ws swap wakeup timed out")
+            .unwrap();
+            if op == 0x2
+                && payload.len() > 20
+                && u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                    == LIVE_H264_PACKET_MAGIC
+            {
+                break payload;
+            }
+        };
+        let swap_latency = t_swap.elapsed();
+        assert!(
+            swap_latency < Duration::from_millis(12),
+            "expected instant (<12ms, beating 24ms sleep tick) frame_ws wakeup on client_disconnect_rx, got {swap_latency:?}"
+        );
+        let flags = u32::from_le_bytes([
+            swapped_idr[16],
+            swapped_idr[17],
+            swapped_idr[18],
+            swapped_idr[19],
+        ]);
+        assert_eq!(flags & 1, 1, "swapped client's first frame must be an IDR keyframe");
+
+        drop(ws);
+        new_client.disconnect();
+        let _ = shut_old_tx.send(true);
+        let _ = shut_new_tx.send(true);
     }
 }

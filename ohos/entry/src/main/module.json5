@@ -21,7 +21,12 @@
         "startWindowBackground": "#0B0F19",
         "exported": true,
         "supportWindowMode": ["fullscreen", "split", "floating"],
-        "backgroundModes": ["dataTransfer", "audioPlayback"],
+        "backgroundModes": [
+          "dataTransfer",
+          "audioPlayback",
+          "audioRecording",
+          "multiDeviceConnection"
+        ],
         "skills": [
           {
             "entities": ["entity.system.home"],
@@ -32,6 +37,22 @@
             "uris": [
               {
                 "scheme": "kukuremote"
+              }
+            ]
+          },
+          {
+            "actions": [
+              "ohos.want.action.viewData",
+              "ohos.want.action.sendData"
+            ],
+            "uris": [
+              {
+                "scheme": "file",
+                "type": "application/vnd.android.package-archive"
+              },
+              {
+                "scheme": "file",
+                "utd": "com.android.apk"
               }
             ]
           }
@@ -64,7 +85,23 @@
         "name": "ohos.permission.GET_WIFI_INFO"
       },
       {
-        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING"
+        "name": "ohos.permission.VIBRATE"
+      },
+      {
+        "name": "ohos.permission.KEEP_BACKGROUND_RUNNING",
+        "reason": "$string:bg_perm_reason",
+        "usedScene": {
+          "abilities": ["EntryAbility"],
+          "when": "always"
+        }
+      },
+      {
+        "name": "ohos.permission.CAMERA",
+        "reason": "$string:camera_perm_reason",
+        "usedScene": {
+          "abilities": ["EntryAbility"],
+          "when": "inuse"
+        }
       }
     ]
   }

@@ -66,6 +66,32 @@ pub fn active_portmap_wan_addrs() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Non-blocking 0ms read of the active router-confirmed external public WAN IPv4 (if fresh).
+pub fn active_portmap_external_ipv4() -> Option<Ipv4Addr> {
+    if !crate::net_profile::active_network_profile().enable_upnp_portmap {
+        return None;
+    }
+    PORTMAP_STATE
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .filter(|snap| {
+            snap.updated_at
+                .is_some_and(|ts| ts.elapsed() < Duration::from_secs(45 * 60))
+        })
+        .and_then(|snap| snap.external_ip)
+        .filter(|&ip| is_routable_wan_ipv4(ip))
+}
+
+/// Clears cached router port-mapping state after an OS network switch so stale home-router WAN IPs
+/// are never advertised or matched on a new network.
+pub fn invalidate_portmap_cache() {
+    if let Some(lk) = PORTMAP_STATE.get()
+        && let Ok(mut g) = lk.write()
+    {
+        *g = PortMapSnapshot::default();
+    }
+}
+
 /// Returns true only for publicly routable unicast IPv4 addresses (rejecting RFC1918, loopback,
 /// link-local, CGNAT `100.64.0.0/10`, and Fake-IP `198.18.0.0/15` double-NAT WAN addresses).
 pub fn is_routable_wan_ipv4(ip: Ipv4Addr) -> bool {
@@ -382,7 +408,9 @@ fn tiny_lan_http_request(
         }
     }
     let text = String::from_utf8_lossy(&resp_bytes);
-    let (hdr_part, body_part) = text.split_once("\r\n\r\n")?;
+    let (hdr_part, body_part) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))?;
     let status = hdr_part
         .lines()
         .next()?

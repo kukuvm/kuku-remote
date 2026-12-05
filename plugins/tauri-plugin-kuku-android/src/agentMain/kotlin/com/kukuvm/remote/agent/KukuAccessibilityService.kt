@@ -6,7 +6,9 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
 import android.media.AudioManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -14,9 +16,11 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.util.DisplayMetrics
 import android.util.TypedValue
+import android.view.Display
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.Surface
 import android.view.View
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
@@ -50,16 +54,37 @@ class KukuAccessibilityService : AccessibilityService() {
     private var blackoutView: View? = null
     private var blackoutHintView: TextView? = null
     private var guardOverlayView: View? = null
+    private var guardOverlayMode: String = ""
     private var guardTitleView: TextView? = null
     private var guardSubView: TextView? = null
+    private var guardApproveBtn: TextView? = null
+    private var guardRejectBtn: TextView? = null
     private var guardLayoutParams: WindowManager.LayoutParams? = null
+    private val approvalExpiryRunnable = Runnable { refreshOverlaysOnMain() }
+
+    private fun pushNativeA11yStatus(a11yGrantedNow: Boolean) {
+        val pm = getSystemService(POWER_SERVICE) as? PowerManager
+        val bm = getSystemService(BATTERY_SERVICE) as? BatteryManager
+        val batteryPct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            ?.takeIf { it in 0..100 } ?: -1
+        val maxHz = KukuMediaProjectionService.queryMaxDisplayRefreshHz(this)
+        KukuNativeBridge.onAgentStatus(
+            capturing = KukuMediaProjectionService.isCapturing(),
+            a11yGranted = a11yGrantedNow,
+            screenOff = pm?.isInteractive == false,
+            batteryPercent = batteryPct,
+            charging = bm?.isCharging == true,
+            maxRefreshHz = maxHz,
+        )
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
         synthesizer = AccessibilitySlotSynthesizer(this)
         instance = this
         serviceConnected.set(true)
-        if (activeRemoteSessions.get() > 0) {
+        pushNativeA11yStatus(true)
+        if (activeRemoteSessions.get() > 0 || hasActivePendingApproval()) {
             refreshOverlaysOnMain()
         }
     }
@@ -99,6 +124,7 @@ class KukuAccessibilityService : AccessibilityService() {
         if (instance === this) {
             instance = null
         }
+        pushNativeA11yStatus(false)
         super.onDestroy()
     }
 
@@ -110,11 +136,32 @@ class KukuAccessibilityService : AccessibilityService() {
         ).toInt()
 
     private fun realDisplaySize(): Pair<Int, Int> {
+        val dmService = getSystemService(DISPLAY_SERVICE) as? DisplayManager
+        val disp = dmService?.getDisplay(Display.DEFAULT_DISPLAY)
+        if (disp != null) {
+            val realMetrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            runCatching { disp.getRealMetrics(realMetrics) }
+            if (realMetrics.widthPixels > 0 && realMetrics.heightPixels > 0) {
+                return realMetrics.widthPixels.coerceAtLeast(360) to
+                    realMetrics.heightPixels.coerceAtLeast(360)
+            }
+            val mode = runCatching { disp.mode }.getOrNull()
+            if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+                val rot = runCatching { disp.rotation }.getOrDefault(Surface.ROTATION_0)
+                val swapped = rot == Surface.ROTATION_90 || rot == Surface.ROTATION_270
+                val w = if (swapped) mode.physicalHeight else mode.physicalWidth
+                val h = if (swapped) mode.physicalWidth else mode.physicalHeight
+                return w.coerceAtLeast(360) to h.coerceAtLeast(360)
+            }
+        }
         val wm = getSystemService(WINDOW_SERVICE) as? WindowManager
         if (wm != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bounds = wm.maximumWindowMetrics.bounds
-                return bounds.width().coerceAtLeast(360) to bounds.height().coerceAtLeast(360)
+                val bounds = runCatching { wm.maximumWindowMetrics.bounds }.getOrNull()
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width().coerceAtLeast(360) to bounds.height().coerceAtLeast(360)
+                }
             }
             val dm = DisplayMetrics()
             @Suppress("DEPRECATION")
@@ -142,6 +189,28 @@ class KukuAccessibilityService : AccessibilityService() {
             phase = phase,
             xPx = xPx,
             yPx = yPx,
+            displayWidthPx = dispW,
+            displayHeightPx = dispH,
+        )
+    }
+
+    fun dispatchNormalizedWheelScroll(
+        anchorNormX: Float,
+        anchorNormY: Float,
+        deltaNormX: Float,
+        deltaNormY: Float,
+    ): Boolean {
+        val synth = synthesizer ?: return false
+        val (dispW, dispH) = realDisplaySize()
+        val ax = anchorNormX.coerceIn(0.10f, 0.90f) * dispW
+        val ay = anchorNormY.coerceIn(0.12f, 0.88f) * dispH
+        val dx = deltaNormX.coerceIn(-0.60f, 0.60f) * dispW
+        val dy = deltaNormY.coerceIn(-0.60f, 0.60f) * dispH
+        return synth.dispatchScroll(
+            anchorXPx = ax,
+            anchorYPx = ay,
+            deltaXPx = dx,
+            deltaYPx = dy,
             displayWidthPx = dispW,
             displayHeightPx = dispH,
         )
@@ -182,9 +251,26 @@ class KukuAccessibilityService : AccessibilityService() {
 
     private fun refreshOverlaysOnMain() {
         mainHandler.post {
+            mainHandler.removeCallbacks(approvalExpiryRunnable)
+            val nowMs = System.currentTimeMillis()
+            val pendingReqId = pendingApprovalRequestId
+            val pendingExp = pendingApprovalExpiresAtMs
+            val hasPending = pendingReqId.isNotBlank() && pendingExp > nowMs
             val count = activeRemoteSessions.get()
             val peer = latestControllerName.ifBlank { "远端设备" }
             val act = latestActivityLabel.ifBlank { "正在实时观看屏幕" }
+
+            if (hasPending) {
+                hideBlackoutOverlayImmediate()
+                showOrUpdateApprovalOverlayImmediate(
+                    requestId = pendingReqId,
+                    clientName = pendingApprovalClientName.ifBlank { "远端主控设备" },
+                    clientPlatform = pendingApprovalClientPlatform.ifBlank { "remote" },
+                )
+                val delayMs = (pendingExp - nowMs + 60L).coerceIn(100L, 32_000L)
+                mainHandler.postDelayed(approvalExpiryRunnable, delayMs)
+                return@post
+            }
 
             if (count <= 0) {
                 hideGuardOverlayImmediate()
@@ -202,6 +288,156 @@ class KukuAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun showOrUpdateApprovalOverlayImmediate(
+        requestId: String,
+        clientName: String,
+        clientPlatform: String,
+    ) {
+        val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return
+        val titleStr = "请求远程控制本机 · $clientName"
+        val subStr = "${clientPlatform.uppercase()} · 请确认是否允许远控连接"
+
+        if (guardOverlayView != null && guardOverlayMode == "approval") {
+            guardTitleView?.text = titleStr
+            guardSubView?.text = subStr
+            guardApproveBtn?.setOnClickListener {
+                submitApprovalDecision(requestId, true)
+            }
+            guardRejectBtn?.setOnClickListener {
+                submitApprovalDecision(requestId, false)
+            }
+            return
+        }
+        if (guardOverlayView != null) {
+            hideGuardOverlayImmediate()
+        }
+
+        val pillBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(999f).toFloat()
+            setColor(Color.parseColor("#F00F172A"))
+            setStroke(dp(1f).coerceAtLeast(1), Color.parseColor("#CCF59E0B"))
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillBg
+            setPadding(dp(12f), dp(8f), dp(8f), dp(8f))
+            elevation = dp(10f).toFloat()
+        }
+
+        val dotBg = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor("#F59E0B"))
+        }
+        val dot = View(this).apply {
+            background = dotBg
+        }
+        root.addView(
+            dot,
+            LinearLayout.LayoutParams(dp(8f), dp(8f)).apply {
+                rightMargin = dp(8f)
+            },
+        )
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val titleTv = TextView(this).apply {
+            text = titleStr
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+        }
+        val subTv = TextView(this).apply {
+            text = subStr
+            setTextColor(Color.parseColor("#FDE68A"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            maxLines = 1
+        }
+        textCol.addView(titleTv)
+        textCol.addView(subTv)
+        root.addView(
+            textCol,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                rightMargin = dp(10f)
+            },
+        )
+
+        val approveBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(999f).toFloat()
+            setColor(Color.parseColor("#10B981"))
+        }
+        val approveBtn = TextView(this).apply {
+            text = "同意"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            background = approveBg
+            setPadding(dp(11f), dp(5f), dp(11f), dp(5f))
+            setOnClickListener {
+                submitApprovalDecision(requestId, true)
+            }
+        }
+        root.addView(
+            approveBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                rightMargin = dp(6f)
+            },
+        )
+
+        val rejectBg = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(999f).toFloat()
+            setColor(Color.parseColor("#DC2626"))
+        }
+        val rejectBtn = TextView(this).apply {
+            text = "拒绝"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            background = rejectBg
+            setPadding(dp(11f), dp(5f), dp(11f), dp(5f))
+            setOnClickListener {
+                submitApprovalDecision(requestId, false)
+            }
+        }
+        root.addView(rejectBtn)
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            x = 0
+            y = dp(42f)
+        }
+
+        runCatching {
+            wm.addView(root, params)
+            guardOverlayView = root
+            guardOverlayMode = "approval"
+            guardTitleView = titleTv
+            guardSubView = subTv
+            guardApproveBtn = approveBtn
+            guardRejectBtn = rejectBtn
+            guardLayoutParams = params
+        }
+    }
+
     private fun showOrUpdateGuardOverlayImmediate(count: Int, peerName: String, activityText: String) {
         val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return
         val titleStr = if (count > 1) {
@@ -211,10 +447,13 @@ class KukuAccessibilityService : AccessibilityService() {
         }
 
         val existing = guardOverlayView
-        if (existing != null) {
+        if (existing != null && guardOverlayMode == "active") {
             guardTitleView?.text = titleStr
             guardSubView?.text = activityText
             return
+        }
+        if (existing != null) {
+            hideGuardOverlayImmediate()
         }
 
         val pillBg = GradientDrawable().apply {
@@ -341,8 +580,11 @@ class KukuAccessibilityService : AccessibilityService() {
         runCatching {
             wm.addView(root, params)
             guardOverlayView = root
+            guardOverlayMode = "active"
             guardTitleView = titleTv
             guardSubView = subTv
+            guardApproveBtn = null
+            guardRejectBtn = null
             guardLayoutParams = params
         }
     }
@@ -354,8 +596,11 @@ class KukuAccessibilityService : AccessibilityService() {
     private fun hideGuardOverlayImmediate() {
         val view = guardOverlayView ?: return
         guardOverlayView = null
+        guardOverlayMode = ""
         guardTitleView = null
         guardSubView = null
+        guardApproveBtn = null
+        guardRejectBtn = null
         guardLayoutParams = null
         val wm = getSystemService(WINDOW_SERVICE) as? WindowManager ?: return
         runCatching { wm.removeViewImmediate(view) }
@@ -428,10 +673,23 @@ class KukuAccessibilityService : AccessibilityService() {
         @Volatile
         private var latestActivityLabel: String = ""
 
+        @Volatile
+        private var pendingApprovalRequestId: String = ""
+
+        @Volatile
+        private var pendingApprovalClientName: String = ""
+
+        @Volatile
+        private var pendingApprovalClientPlatform: String = ""
+
+        @Volatile
+        private var pendingApprovalExpiresAtMs: Long = 0L
+
         private val serviceConnected = AtomicBoolean(false)
         private val activeRemoteSessions = AtomicInteger(0)
         private val blackoutEnabled = AtomicBoolean(false)
         private val disconnectListeners = CopyOnWriteArraySet<(String) -> Unit>()
+        private val approvalDecisionListeners = CopyOnWriteArraySet<(String, Boolean) -> Unit>()
 
         fun isConnected(): Boolean = serviceConnected.get()
 
@@ -439,11 +697,34 @@ class KukuAccessibilityService : AccessibilityService() {
 
         fun isBlackoutActive(): Boolean = blackoutEnabled.get()
 
-        fun updateRemoteGuardState(count: Int, controllerName: String, activityLabel: String) {
+        fun hasActivePendingApproval(): Boolean =
+            pendingApprovalRequestId.isNotBlank() &&
+                pendingApprovalExpiresAtMs > System.currentTimeMillis()
+
+        fun updateRemoteGuardState(
+            count: Int,
+            controllerName: String,
+            activityLabel: String,
+            pendingRequestId: String = "",
+            pendingClientName: String = "",
+            pendingClientPlatform: String = "",
+            pendingExpiresAtMs: Long = 0L,
+        ) {
             val cleanCount = count.coerceAtLeast(0)
             activeRemoteSessions.set(cleanCount)
             latestControllerName = controllerName
             latestActivityLabel = activityLabel
+            if (pendingRequestId.isNotBlank() && pendingExpiresAtMs > System.currentTimeMillis()) {
+                pendingApprovalRequestId = pendingRequestId
+                pendingApprovalClientName = pendingClientName
+                pendingApprovalClientPlatform = pendingClientPlatform
+                pendingApprovalExpiresAtMs = pendingExpiresAtMs
+            } else {
+                pendingApprovalRequestId = ""
+                pendingApprovalClientName = ""
+                pendingApprovalClientPlatform = ""
+                pendingApprovalExpiresAtMs = 0L
+            }
             if (cleanCount <= 0) {
                 blackoutEnabled.set(false)
                 instance?.synthesizer?.releaseAllPointers()
@@ -452,7 +733,15 @@ class KukuAccessibilityService : AccessibilityService() {
         }
 
         fun setRemoteSessionActiveCount(count: Int) {
-            updateRemoteGuardState(count, latestControllerName, latestActivityLabel)
+            updateRemoteGuardState(
+                count,
+                latestControllerName,
+                latestActivityLabel,
+                pendingApprovalRequestId,
+                pendingApprovalClientName,
+                pendingApprovalClientPlatform,
+                pendingApprovalExpiresAtMs,
+            )
         }
 
         fun setBlackoutState(enabled: Boolean) {
@@ -469,11 +758,30 @@ class KukuAccessibilityService : AccessibilityService() {
             disconnectListeners.remove(listener)
         }
 
+        fun registerApprovalDecisionListener(listener: (String, Boolean) -> Unit) {
+            approvalDecisionListeners.add(listener)
+        }
+
+        fun submitApprovalDecision(requestId: String, accepted: Boolean) {
+            val cleanId = requestId.trim()
+            if (cleanId.isEmpty()) return
+            if (pendingApprovalRequestId == cleanId) {
+                pendingApprovalRequestId = ""
+                pendingApprovalExpiresAtMs = 0L
+            }
+            instance?.refreshOverlaysOnMain()
+            approvalDecisionListeners.forEach { listener ->
+                runCatching { listener(cleanId, accepted) }
+            }
+        }
+
         fun triggerEmergencyDisconnect(reason: String) {
             activeRemoteSessions.set(0)
             blackoutEnabled.set(false)
             latestControllerName = ""
             latestActivityLabel = ""
+            pendingApprovalRequestId = ""
+            pendingApprovalExpiresAtMs = 0L
             instance?.hideGuardOverlay()
             instance?.hideBlackoutOverlay()
             instance?.synthesizer?.releaseAllPointers()

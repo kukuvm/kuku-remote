@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { remoteApi } from "../api/remote";
+import { AppUpdateCard } from "./UpdateAndAnnouncementCenter";
 import type {
   BuildFlavorInfo,
   CloudFeedbackLookupTicket,
@@ -392,6 +393,13 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
         <div className="kr-scroll" style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12 }}>
           {tab === "about" && (
             <>
+              <AppUpdateCard
+                currentVersion={appVersion}
+                language={language}
+                t={t}
+                onShowToast={onShowToast}
+              />
+
               <div
                 style={{
                   padding: "12px 14px",

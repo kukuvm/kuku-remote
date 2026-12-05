@@ -67,6 +67,13 @@ export default defineConfig(async () => ({
           ) {
             return "remote-modals";
           }
+          if (
+            id.includes("/src/components/ScreenWallGridView") ||
+            id.includes("/src/components/RemoteTerminalView") ||
+            id.includes("/src/components/TransferToolsView")
+          ) {
+            return "remote-workspace";
+          }
           if (id.includes("/src/utils/")) {
             return "remote-utils";
           }

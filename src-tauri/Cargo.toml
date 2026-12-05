@@ -20,6 +20,9 @@ flavor-controller = ["role-controller"]
 flavor-agent = ["role-agent"]
 # 3. Website Flagship All-in-One flavor (`com.kukuvm.remote.full`)
 flavor-full = ["role-controller", "role-agent"]
+# 4. Community / third-party self-compiled build: disables official Split OTA auto-pull so custom
+#    source modifications are never overwritten by official UIBundle/CorePatch artifacts.
+community-build = []
 # Production embedded frontendDist protocol (`tauri://localhost/` instead of `devUrl`)
 custom-protocol = ["tauri/custom-protocol"]
 
@@ -48,6 +51,7 @@ jni = "0.21"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [
+    "Foundation",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",

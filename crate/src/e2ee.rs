@@ -54,6 +54,11 @@ impl KrpE2eeHalfCipher {
         })
     }
 
+    #[cfg(test)]
+    fn set_seq_for_test(&mut self, seq: u64) {
+        self.seq = seq;
+    }
+
     /// Seals `plaintext` into a reusable `out` buffer (zero per-frame heap allocation on hot video loops):
     /// `[0x7F, seq_le(8B), inner_opcode(1B), ciphertext..., tag(16B)]`.
     pub fn seal_into(
@@ -62,11 +67,12 @@ impl KrpE2eeHalfCipher {
         plaintext: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<(), String> {
-        let seq = self.seq;
-        self.seq = self
+        let next_seq = self
             .seq
             .checked_add(1)
             .ok_or_else(|| "E2EE sequence counter exhausted".to_owned())?;
+        let seq = self.seq;
+        self.seq = next_seq;
 
         let mut nonce_bytes = [0u8; 12];
         nonce_bytes[4..12].copy_from_slice(&seq.to_le_bytes());
@@ -142,12 +148,27 @@ impl KrpE2eeHalfCipher {
     }
 }
 
+fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_all_zero_32(buf: &[u8; 32]) -> bool {
+    constant_time_eq_32(buf, &[0u8; 32])
+}
+
 #[allow(clippy::type_complexity)]
 fn derive_directional_keys(
     shared_secret: &[u8],
     client_pub: &[u8; 32],
     host_pub: &[u8; 32],
 ) -> Result<([u8; 32], [u8; 32], [u8; 32]), String> {
+    if constant_time_eq_32(client_pub, host_pub) {
+        return Err("E2EE key reflection detected (client_pub == host_pub)".to_owned());
+    }
     let mut salt_material = Vec::with_capacity(24 + 64);
     salt_material.extend_from_slice(b"kuku-krp-e2ee-v1-salt:");
     salt_material.extend_from_slice(client_pub);
@@ -307,6 +328,9 @@ fn constant_time_eq_str(a: &str, b: &str) -> bool {
 /// raw secret on the wire.
 pub fn compute_pin_channel_binding(transcript_id: &[u8; 32], raw_secret: &str) -> String {
     let exact = raw_secret.trim();
+    if exact.is_empty() || is_all_zero_32(transcript_id) {
+        return String::new();
+    }
     let mac_exact = hmac_sha256_hex(transcript_id, exact.as_bytes());
     let norm = normalize_dynamic_token_secret(exact);
     if !norm.is_empty() && norm != exact {
@@ -324,11 +348,19 @@ pub fn verify_exact_pin_channel_binding(
     expected_pin: &str,
 ) -> bool {
     let clean_expected = expected_pin.trim();
-    if clean_expected.is_empty() {
+    let clean_proof = proof.trim();
+    if clean_expected.is_empty()
+        || clean_proof.is_empty()
+        || clean_proof.len() > 256
+        || is_all_zero_32(transcript_id)
+    {
+        return false;
+    }
+    let first = clean_proof.split(':').next().unwrap_or("");
+    if first.len() != 64 || !first.bytes().all(|b| b.is_ascii_hexdigit()) {
         return false;
     }
     let expected_mac = hmac_sha256_hex(transcript_id, clean_expected.as_bytes());
-    let first = proof.trim().split(':').next().unwrap_or("");
     constant_time_eq_str(&first.to_ascii_lowercase(), &expected_mac)
 }
 
@@ -339,16 +371,25 @@ pub fn verify_dynamic_token_channel_binding(
     expected_token: &str,
 ) -> bool {
     let clean_tok = normalize_dynamic_token_secret(expected_token);
-    if clean_tok.is_empty() {
+    let clean_proof = proof.trim();
+    if clean_tok.is_empty()
+        || clean_proof.is_empty()
+        || clean_proof.len() > 256
+        || is_all_zero_32(transcript_id)
+    {
         return false;
     }
     let expected_mac = hmac_sha256_hex(transcript_id, clean_tok.as_bytes());
-    for candidate in proof.trim().split(':').take(2) {
-        if constant_time_eq_str(&candidate.to_ascii_lowercase(), &expected_mac) {
-            return true;
+    let mut matched = false;
+    for candidate in clean_proof.split(':').take(2) {
+        if candidate.len() == 64
+            && candidate.bytes().all(|b| b.is_ascii_hexdigit())
+            && constant_time_eq_str(&candidate.to_ascii_lowercase(), &expected_mac)
+        {
+            matched = true;
         }
     }
-    false
+    matched
 }
 
 /// Derives the companion dedicated video-stream WebSocket URL (`/v1/relay/{sid}__media?...`) from
@@ -430,6 +471,12 @@ pub fn derive_media_lane_ciphers(
     ),
     String,
 > {
+    if lane_idx >= 16 {
+        return Err(format!("invalid E2EE media lane index {lane_idx} (max 15)"));
+    }
+    if is_all_zero_32(transcript_id) {
+        return Err("refusing to derive media lane keys from all-zero transcript_id".to_owned());
+    }
     let prk = Salt::new(HKDF_SHA256, b"kuku-krp-e2ee-v1-media-salt").extract(transcript_id);
     let expand_32 = |label: &[u8]| -> Result<[u8; 32], String> {
         let info = [label];
@@ -613,6 +660,9 @@ pub fn verify_host_transcript_signature(
     sig_hex: &str,
 ) -> bool {
     use ed25519_dalek::Verifier;
+    if is_all_zero_32(transcript_id) {
+        return false;
+    }
     let Ok(pk_vec) = kuku_proto::hex_decode_vec(pubkey_hex.trim()) else {
         return false;
     };
@@ -876,6 +926,10 @@ pub fn verify_controller_transcript_signature(
     sig_hex: &str,
 ) -> bool {
     use ed25519_dalek::Verifier;
+    let clean_cid = client_id.trim();
+    if is_all_zero_32(transcript_id) || clean_cid.is_empty() || clean_cid.len() > 256 {
+        return false;
+    }
     let Ok(pk_vec) = kuku_proto::hex_decode_vec(pubkey_hex.trim()) else {
         return false;
     };
@@ -892,7 +946,6 @@ pub fn verify_controller_transcript_signature(
         return false;
     };
     let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
-    let clean_cid = client_id.trim();
     let mut msg = Vec::with_capacity(CTRL_TRANSCRIPT_SIG_DOMAIN.len() + 32 + 1 + clean_cid.len());
     msg.extend_from_slice(CTRL_TRANSCRIPT_SIG_DOMAIN);
     msg.extend_from_slice(transcript_id);
@@ -1602,5 +1655,37 @@ mod tests {
         let (m_op, m_plain) = m_rx.open(&m_sealed).unwrap();
         assert_eq!(m_op, E2EE_INNER_BINARY);
         assert_eq!(m_plain, vec![0x01, 0xaa, 0xbb]);
+    }
+
+    #[test]
+    fn e2ee_guards_nonce_exhaustion_key_reflection_zero_transcript_and_lane_bounds() {
+        let (c_hs, c_init) = E2eeClientHandshake::start().unwrap();
+        // Reflected client public key as host response (`[0x7E, 0x02, client_pub]`) must fail!
+        let mut reflected = c_init;
+        reflected[1] = E2EE_HANDSHAKE_HOST_ACCEPT;
+        assert!(c_hs.finish(&reflected).is_err());
+
+        // Sequence counter at `u64::MAX - 1` seals & opens its final frame, then exhausts cleanly at `u64::MAX`
+        let (c_hs2, c_init2) = E2eeClientHandshake::start().unwrap();
+        let (h_reply2, mut h_rx2, _, tid2) = accept_client_e2ee_init(&c_init2).unwrap();
+        let (mut c_tx2, _, _) = c_hs2.finish(&h_reply2).unwrap();
+        c_tx2.set_seq_for_test(u64::MAX - 1);
+        h_rx2.set_seq_for_test(u64::MAX - 1);
+        let last_frame = c_tx2.seal(E2EE_INNER_BINARY, &[0x42]).unwrap();
+        let (_, opened) = h_rx2.open(&last_frame).unwrap();
+        assert_eq!(opened, vec![0x42]);
+        assert!(c_tx2.seal(E2EE_INNER_BINARY, &[0x43]).is_err());
+
+        // All-zero transcript ID and out-of-range media lane (`>= 16`) must be rejected
+        let zero_tid = [0u8; 32];
+        assert!(compute_pin_channel_binding(&zero_tid, "123456").is_empty());
+        assert!(!verify_exact_pin_channel_binding(
+            &zero_tid,
+            &"a".repeat(64),
+            "123456",
+        ));
+        assert!(derive_media_lane_ciphers(&zero_tid, 0).is_err());
+        assert!(derive_media_lane_ciphers(&tid2, 16).is_err());
+        assert!(derive_media_lane_ciphers(&tid2, 15).is_ok());
     }
 }

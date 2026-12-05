@@ -390,8 +390,11 @@ impl McpBackendHost for TauriMcpBackendHost {
                             false,
                         ));
                     }
-                if let Ok(mut map) = st.clients.lock() {
-                    map.insert(cli.host_id.clone(), Arc::clone(&cli));
+                st.clear_silent_upgrade_backoff(&cli.host_id);
+                if let Ok(mut map) = st.clients.lock()
+                    && let Some(prev) = map.insert(cli.host_id.clone(), Arc::clone(&cli))
+                {
+                    prev.disconnect();
                 }
                 return Ok(cli);
             }
@@ -434,8 +437,11 @@ impl McpBackendHost for TauriMcpBackendHost {
                         )
                         .await
                         .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
-                        if let Ok(mut map) = st.clients.lock() {
-                            map.insert(cli.host_id.clone(), Arc::clone(&cli));
+                        st.clear_silent_upgrade_backoff(&cli.host_id);
+                        if let Ok(mut map) = st.clients.lock()
+                            && let Some(prev) = map.insert(cli.host_id.clone(), Arc::clone(&cli))
+                        {
+                            prev.disconnect();
                         }
                         return Ok(cli);
                     }
@@ -454,6 +460,7 @@ impl McpBackendHost for TauriMcpBackendHost {
 
     fn disconnect_device(&self, host_id: &str) -> Result<(), String> {
         let st = self.ctx.app_state();
+        st.clear_silent_upgrade_backoff(host_id);
         if let Ok(mut map) = st.clients.lock()
             && let Some(prev) = map.remove(host_id) {
                 prev.disconnect();

@@ -1,4 +1,4 @@
-//! RustDesk-inspired `KRP-UDP` ChaCha20-Poly1305 Encrypted Datagram Fast-Path (`docs/08` §5.2).
+//! Low-latency `KRP-UDP` ChaCha20-Poly1305 Encrypted Datagram Fast-Path (`docs/08` §5.2).
 //!
 //! Eliminates TCP head-of-line (HOL) retransmit stalls for real-time video (`OP_VIDEO_FRAME`),
 //! sub-millisecond input (`OP_INPUT_*`), and congestion ACKs (`OP_VIDEO_ACK`) whenever direct or
@@ -120,7 +120,7 @@ impl FecSuppressionController {
 }
 
 /// Conservative MTU-safe fragment payload size (`1120` bytes plaintext + `34` bytes header/tag = `1154` bytes UDP payload),
-/// avoiding IP fragmentation across PPPoE, 4G/5G GTP tunnels, and WireGuard/Tailscale links.
+/// avoiding IP fragmentation across PPPoE, 4G/5G GTP tunnels, and virtual overlay links.
 pub const MAX_UDP_VIDEO_CHUNK: usize = 1120;
 const WIRE_HDR_LEN: usize = 20; // [b'K', b'U', kind, dir, session_id(8B LE), pkt_seq(8B LE)]
 const TAG_LEN: usize = 16;
@@ -379,13 +379,16 @@ struct ReplayWindow {
 }
 
 impl ReplayWindow {
-    fn check_and_accept(&mut self, seq: u64) -> bool {
+    /// Validates `seq` against the 512-packet sliding anti-replay bitmap.
+    /// Returns `Some(true)` when `seq` strictly advances `highest_seq` (`seq > prev_highest_seq`),
+    /// `Some(false)` when `seq` is an unseen out-of-order packet within the window, or `None` on replay/stale.
+    fn check_and_accept_detailed(&mut self, seq: u64) -> Option<bool> {
         if !self.initialized {
             self.initialized = true;
             self.highest_seq = seq;
             self.words = [0; 8];
             self.words[0] = 1;
-            return true;
+            return Some(true);
         }
         if seq > self.highest_seq {
             let shift = seq - self.highest_seq;
@@ -407,19 +410,19 @@ impl ReplayWindow {
                 self.words = next;
             }
             self.highest_seq = seq;
-            true
+            Some(true)
         } else {
             let diff = self.highest_seq - seq;
             if diff >= 512 {
-                return false;
+                return None;
             }
             let wi = (diff / 64) as usize;
             let mask = 1u64 << (diff % 64);
             if (self.words[wi] & mask) != 0 {
-                return false;
+                return None;
             }
             self.words[wi] |= mask;
-            true
+            Some(false)
         }
     }
 }
@@ -437,7 +440,12 @@ impl KrpUdpCipher {
     }
 
     pub fn seal_datagram(&self, kind: u8, dir: u8, plaintext: &[u8]) -> Result<Vec<u8>, String> {
-        let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = self
+            .tx_seq
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                (cur < u64::MAX).then_some(cur + 1)
+            })
+            .map_err(|_| "UDP AEAD sequence counter exhausted".to_owned())?;
         let mut out = Vec::with_capacity(WIRE_HDR_LEN + plaintext.len() + TAG_LEN);
         out.extend_from_slice(&KRP_UDP_MAGIC);
         out.push(kind);
@@ -468,6 +476,17 @@ impl KrpUdpCipher {
         expected_dir: u8,
         packet: &'a mut [u8],
     ) -> Option<(u8, &'a [u8])> {
+        self.open_datagram_in_place_detailed(expected_dir, packet)
+            .map(|(kind, plain, _, _)| (kind, plain))
+    }
+
+    /// Authenticates and decrypts `packet` in place, returning `(kind, plaintext, wire_seq, is_newest_seq)`
+    /// where `is_newest_seq == true` iff `wire_seq` strictly advanced the anti-replay high-water mark.
+    pub fn open_datagram_in_place_detailed<'a>(
+        &self,
+        expected_dir: u8,
+        packet: &'a mut [u8],
+    ) -> Option<(u8, &'a [u8], u64, bool)> {
         if packet.len() < WIRE_HDR_LEN + TAG_LEN {
             return None;
         }
@@ -487,11 +506,16 @@ impl KrpUdpCipher {
             .open_in_place(nonce, Aad::from(&hdr), &mut packet[WIRE_HDR_LEN..])
             .ok()?
             .len();
-        if let Ok(mut rw) = self.replay_guard.lock()
-            && !rw.check_and_accept(seq) {
-                return None;
-            }
-        Some((kind, &packet[WIRE_HDR_LEN..WIRE_HDR_LEN + plain_len]))
+        let is_newest_seq = match self.replay_guard.lock() {
+            Ok(mut rw) => rw.check_and_accept_detailed(seq)?,
+            Err(_) => return None,
+        };
+        Some((
+            kind,
+            &packet[WIRE_HDR_LEN..WIRE_HDR_LEN + plain_len],
+            seq,
+            is_newest_seq,
+        ))
     }
 }
 
@@ -719,6 +743,7 @@ pub struct UdpReassemblyOutcome {
 /// and selective 1-RTT fragment NACK/RTX retransmission.
 #[derive(Default)]
 pub struct UdpVideoReassembler {
+    watermark_initialized: bool,
     last_completed_seq: u32,
     completed_bitmap: u64,
     in_flight: HashMap<u32, PartialUdpFrame>,
@@ -731,11 +756,19 @@ impl UdpVideoReassembler {
         !self.in_flight.is_empty()
     }
 
+    /// Returns the lowest incomplete `frame_seq` currently undergoing multi-fragment reassembly
+    /// (`0` when no multi-fragment frame is in flight).
+    pub fn oldest_inflight_seq(&self) -> u32 {
+        self.in_flight.keys().copied().min().unwrap_or(0)
+    }
+
     fn is_already_completed(&self, frame_seq: u32) -> bool {
         if self.last_completed_seq > 0 && frame_seq <= self.last_completed_seq {
             return true;
         }
-        if self.last_completed_seq > 0 {
+        if (self.watermark_initialized || self.last_completed_seq > 0)
+            && frame_seq > self.last_completed_seq
+        {
             let diff = frame_seq - self.last_completed_seq;
             if (1..=64).contains(&diff) && (self.completed_bitmap & (1u64 << (diff - 1))) != 0 {
                 return true;
@@ -745,6 +778,7 @@ impl UdpVideoReassembler {
     }
 
     fn advance_completed_watermark(&mut self, completed_seq: u32, min_inflight_older: Option<u32>) {
+        self.watermark_initialized = true;
         let target_floor = match min_inflight_older {
             Some(oldest_incomplete) => oldest_incomplete.saturating_sub(1),
             None => completed_seq,
@@ -859,11 +893,13 @@ impl UdpVideoReassembler {
             }
             !expired
         });
-        if self.in_flight.len() >= 16 && !self.in_flight.contains_key(&frame_seq)
-            && let Some(&oldest_seq) = self.in_flight.keys().min() {
-                self.in_flight.remove(&oldest_seq);
-                loss_detected = true;
-            }
+        while self.in_flight.len() >= 16 && !self.in_flight.contains_key(&frame_seq) {
+            let Some(&oldest_seq) = self.in_flight.keys().min() else {
+                break;
+            };
+            self.in_flight.remove(&oldest_seq);
+            loss_detected = true;
+        }
         loss_detected
     }
 
@@ -945,6 +981,8 @@ impl UdpVideoReassembler {
         if frag_total == 0
             || frag_idx >= frag_total
             || frag_total > MAX_VIDEO_FRAGS_PER_FRAME
+            || (frag_total > 1 && payload.len() > MAX_UDP_VIDEO_CHUNK)
+            || payload.len() > 2048
             || self.is_already_completed(frame_seq)
         {
             return UdpReassemblyOutcome::default();
@@ -1211,17 +1249,186 @@ impl UdpRtxSentCache {
     }
 }
 
+/// Idempotent `KRP-UDP` probe & rebind gate ensuring:
+/// 1. Triggering a probe/rebind while UDP media is actively flowing (`last_rx_age < stall_timeout`)
+///    is safely ignored unless the OS route fingerprint genuinely changed,
+/// 2. Concurrent probe triggers coalesce onto an already in-flight probe,
+/// 3. Failed probes honor `failure_cooldown` instead of hammering sockets in tight loops.
+#[derive(Debug, Clone)]
+pub struct UdpFastProbeCoordinator {
+    stall_timeout: Duration,
+    failure_cooldown: Duration,
+    probe_in_flight: bool,
+    probe_started_at: Option<Instant>,
+    last_failed_at: Option<Instant>,
+    route_fingerprint: u64,
+}
+
+impl Default for UdpFastProbeCoordinator {
+    fn default() -> Self {
+        Self::new(Duration::from_millis(2500), Duration::from_secs(4))
+    }
+}
+
+impl UdpFastProbeCoordinator {
+    pub fn new(stall_timeout: Duration, failure_cooldown: Duration) -> Self {
+        Self {
+            stall_timeout,
+            failure_cooldown,
+            probe_in_flight: false,
+            probe_started_at: None,
+            last_failed_at: None,
+            route_fingerprint: 0,
+        }
+    }
+
+    pub fn try_begin_probe(
+        &mut self,
+        channel_active: bool,
+        last_rx_age: Duration,
+        route_fingerprint: u64,
+        now: Instant,
+    ) -> bool {
+        let route_changed =
+            self.route_fingerprint != 0 && route_fingerprint != 0 && route_fingerprint != self.route_fingerprint;
+        if route_fingerprint != 0 {
+            self.route_fingerprint = route_fingerprint;
+        }
+        if route_changed {
+            self.last_failed_at = None;
+            self.probe_in_flight = true;
+            self.probe_started_at = Some(now);
+            return true;
+        }
+        if channel_active && last_rx_age < self.stall_timeout {
+            return false;
+        }
+        if self.probe_in_flight
+            && self
+                .probe_started_at
+                .is_some_and(|started| now.saturating_duration_since(started) < Duration::from_millis(1200))
+        {
+            return false;
+        }
+        if self
+            .last_failed_at
+            .is_some_and(|failed| now.saturating_duration_since(failed) < self.failure_cooldown)
+        {
+            return false;
+        }
+        self.probe_in_flight = true;
+        self.probe_started_at = Some(now);
+        true
+    }
+
+    pub fn finish_probe(&mut self, succeeded: bool, now: Instant) {
+        self.probe_in_flight = false;
+        self.probe_started_at = None;
+        if succeeded {
+            self.last_failed_at = None;
+        } else {
+            self.last_failed_at = Some(now);
+        }
+    }
+}
+
+const NEVER_SEEN_NS: u64 = u64::MAX;
+
 struct HostUdpSessionSlot {
+    created_at: Instant,
     cipher: Arc<KrpUdpCipher>,
-    peer_addr: Mutex<Option<(SocketAddr, Instant)>>,
+    peer_addr: std::sync::RwLock<Option<SocketAddr>>,
+    last_rx_elapsed_ns: AtomicU64,
+    max_rx_seq: AtomicU64,
     rx_confirmed: std::sync::atomic::AtomicBool,
     inbound_tx: mpsc::UnboundedSender<Vec<u8>>,
     rtx_cache: Mutex<UdpRtxSentCache>,
     target_bps: std::sync::atomic::AtomicU32,
 }
 
+impl HostUdpSessionSlot {
+    #[inline]
+    fn now_elapsed_ns(&self) -> u64 {
+        self.created_at
+            .elapsed()
+            .as_nanos()
+            .min((NEVER_SEEN_NS - 1) as u128) as u64
+    }
+
+    #[inline]
+    fn has_recent_rx(&self, max_age: Duration) -> bool {
+        let last_ns = self.last_rx_elapsed_ns.load(Ordering::Relaxed);
+        if last_ns == NEVER_SEEN_NS {
+            return false;
+        }
+        let cur_ns = self.now_elapsed_ns();
+        Duration::from_nanos(cur_ns.saturating_sub(last_ns)) < max_age
+    }
+
+    #[inline]
+    fn active_peer_addr(&self) -> Option<SocketAddr> {
+        if !self.has_recent_rx(Duration::from_secs(5)) {
+            return None;
+        }
+        self.peer_addr.read().ok().and_then(|g| *g)
+    }
+
+    /// Atomically updates `peer_addr` in `O(1)` upon receiving an AEAD-authenticated datagram:
+    /// - Only a strictly monotonic `seq > max_rx_seq` (`is_newest_seq == true`) can migrate
+    ///   `peer_addr` to a new NAT `SocketAddr`, preventing delayed out-of-order packets from an
+    ///   old network path from rolling back a live cellular/Wi-Fi NAT rebind!
+    /// - Steady-state packets from the unchanged `SocketAddr` update `last_rx_elapsed_ns` via a
+    ///   single lock-free `AtomicU64::store` without acquiring any write lock.
+    #[inline]
+    fn record_authenticated_rx(&self, peer: SocketAddr, seq: u64, is_newest_seq: bool) {
+        self.max_rx_seq.fetch_max(seq, Ordering::Relaxed);
+        if is_newest_seq {
+            self.last_rx_elapsed_ns
+                .store(self.now_elapsed_ns(), Ordering::Relaxed);
+            let same_addr = self
+                .peer_addr
+                .read()
+                .ok()
+                .is_some_and(|g| *g == Some(peer));
+            if !same_addr
+                && let Ok(mut w) = self.peer_addr.write()
+            {
+                *w = Some(peer);
+            }
+        } else if self
+            .peer_addr
+            .read()
+            .ok()
+            .is_some_and(|g| *g == Some(peer))
+        {
+            self.last_rx_elapsed_ns
+                .store(self.now_elapsed_ns(), Ordering::Relaxed);
+        }
+    }
+}
+
 static ACTIVE_HOST_UDP_MUX: std::sync::OnceLock<std::sync::RwLock<Option<Weak<HostUdpMux>>>> =
     std::sync::OnceLock::new();
+
+/// Non-blocking 0ms read of the active `HostUdpMux`'s cached public WAN IPv4 (if any).
+pub fn cached_host_wan_ipv4() -> Option<std::net::Ipv4Addr> {
+    let mux = ACTIVE_HOST_UDP_MUX
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .and_then(|g| g.as_ref().and_then(Weak::upgrade))?;
+    let guard = mux.cached_wan_udp.lock().ok()?;
+    let (list, ts) = guard.as_ref()?;
+    if ts.elapsed() >= Duration::from_secs(180) {
+        return None;
+    }
+    list.iter().find_map(|u| {
+        let body = u.strip_prefix("udp://").unwrap_or(u.as_str());
+        match body.parse::<SocketAddr>().ok()?.ip() {
+            std::net::IpAddr::V4(v4) if crate::portmap::is_routable_wan_ipv4(v4) => Some(v4),
+            _ => None,
+        }
+    })
+}
 
 /// Queries the Host's REAL listening `HostUdpMux` socket via multi-server RFC 5389 STUN,
 /// returning `udp://public_ip:mapped_port` plus sequential port-stride predictions (`+delta`, `+2*delta`)
@@ -1261,6 +1468,7 @@ pub struct HostUdpMux {
     stream_acceptor: Option<Arc<crate::udp_stream::HostUdpStreamAcceptor>>,
     stun_waiters: Mutex<Vec<([u8; 12], tokio::sync::oneshot::Sender<SocketAddr>)>>,
     cached_wan_udp: Mutex<Option<(Vec<String>, Instant)>>,
+    wan_probe_singleflight: tokio::sync::Mutex<()>,
 }
 
 pub struct HostUdpSessionHandle {
@@ -1278,22 +1486,25 @@ impl Drop for HostUdpSessionHandle {
 
 impl HostUdpSessionHandle {
     pub fn preconfirm_peer(&self, peer: SocketAddr) {
-        if let Ok(mut g) = self.slot.peer_addr.lock() {
-            *g = Some((peer, Instant::now()));
+        if let Ok(mut g) = self.slot.peer_addr.write() {
+            *g = Some(peer);
         }
+        self.slot
+            .last_rx_elapsed_ns
+            .store(self.slot.now_elapsed_ns(), Ordering::Relaxed);
         self.slot.rx_confirmed.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns the currently authenticated peer `SocketAddr` if the session is active.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.slot.active_peer_addr()
     }
 
     pub fn is_active(&self) -> bool {
         if !self.slot.rx_confirmed.load(Ordering::Relaxed) {
             return false;
         }
-        self.slot
-            .peer_addr
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .is_some_and(|(_, seen)| seen.elapsed() < Duration::from_secs(5))
+        self.slot.active_peer_addr().is_some()
     }
 
     pub fn update_rtx_bitrate_bps(&self, target_bps: u32) {
@@ -1315,12 +1526,11 @@ impl HostUdpSessionHandle {
         if encoded_audio.is_empty() || encoded_audio.len() > MAX_UDP_VIDEO_CHUNK {
             return false;
         }
-        if !self.is_active() {
+        if !self.slot.rx_confirmed.load(Ordering::Relaxed) {
             return false;
         }
-        let addr = match self.slot.peer_addr.lock().ok().and_then(|g| *g) {
-            Some((a, seen)) if seen.elapsed() < Duration::from_secs(5) => a,
-            _ => return false,
+        let Some(addr) = self.slot.active_peer_addr() else {
+            return false;
         };
         let Ok(dgram) = self
             .slot
@@ -1340,11 +1550,13 @@ impl HostUdpSessionHandle {
         encoded: &[u8],
         fec_group_size: u8,
     ) -> bool {
-        let addr = match self.slot.peer_addr.lock().ok().and_then(|g| *g) {
-            Some((a, seen)) if seen.elapsed() < Duration::from_secs(5) => a,
-            _ => return false,
+        if !self.slot.rx_confirmed.load(Ordering::Relaxed) {
+            return false;
+        }
+        let Some(initial_addr) = self.slot.active_peer_addr() else {
+            return false;
         };
-        let is_lan_peer = crate::ws::is_private_lan_ip(&addr.ip());
+        let is_lan_peer = crate::ws::is_private_lan_ip(&initial_addr.ip());
         // Proactively attach Parity FEC on BOTH LAN and WAN multi-chunk frames (`>= 4` chunks ->
         // 12.5% parity; `>= 28` chunks large P/IDR frames -> 25% parity `group_size = 4`) so Wi-Fi
         // and VPN `utun` burst drops reconstruct in 0 RTT without stalling the H.264 stream!
@@ -1401,11 +1613,15 @@ impl HostUdpSessionHandle {
         };
         let total_dgrams = dgrams.len();
         if total_dgrams <= 20 {
+            let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
             for (idx, dgram) in dgrams.into_iter().enumerate() {
                 if idx > 0 && idx % 16 == 0 {
                     tokio::task::yield_now().await;
+                    if let Some(updated) = self.slot.active_peer_addr() {
+                        cur_addr = updated;
+                    }
                 }
-                if self.mux.send_datagram(&dgram, addr).await.is_err() {
+                if self.mux.send_datagram(&dgram, cur_addr).await.is_err() {
                     return false;
                 }
             }
@@ -1422,11 +1638,15 @@ impl HostUdpSessionHandle {
             let burst_bits: u64 = 16 * 1160 * 8;
             let pace_us = ((burst_bits * 1_000_000) / pace_bps).clamp(250, 900);
             let pace_started = Instant::now();
+            let mut cur_addr = self.slot.active_peer_addr().unwrap_or(initial_addr);
             for (idx, dgram) in dgrams.into_iter().enumerate() {
                 if idx > 0 && idx % 16 == 0 && pace_started.elapsed() < Duration::from_millis(5) {
                     tokio::time::sleep(Duration::from_micros(pace_us)).await;
+                    if let Some(updated) = self.slot.active_peer_addr() {
+                        cur_addr = updated;
+                    }
                 }
-                if self.mux.send_datagram(&dgram, addr).await.is_err() {
+                if self.mux.send_datagram(&dgram, cur_addr).await.is_err() {
                     return false;
                 }
             }
@@ -1511,6 +1731,7 @@ impl HostUdpMux {
             stream_acceptor: Some(acceptor),
             stun_waiters: Mutex::new(Vec::new()),
             cached_wan_udp: Mutex::new(None),
+            wan_probe_singleflight: tokio::sync::Mutex::new(()),
         });
         Self::spawn_rx_loop_on_socket(&mux, Arc::clone(&mux.socket));
         if let Some(ref v6) = mux.socket_v6 {
@@ -1548,12 +1769,28 @@ impl HostUdpMux {
         if !prof.enable_stun_discovery || !crate::preflight::execute_udp_preflight().allows_wan_punch() {
             return Vec::new();
         }
+        let check_cached = |allow_fresh_forced: bool| -> Option<Vec<String>> {
+            let g = self.cached_wan_udp.lock().ok()?;
+            let (list, ts) = g.as_ref()?;
+            let ttl = if list.is_empty() {
+                Duration::from_secs(5)
+            } else if allow_fresh_forced {
+                Duration::from_secs(2)
+            } else {
+                Duration::from_secs(20)
+            };
+            (ts.elapsed() < ttl).then(|| list.clone())
+        };
         if !force_fresh
-            && let Ok(g) = self.cached_wan_udp.lock()
-                && let Some((ref list, ts)) = *g
-                    && ts.elapsed() < Duration::from_secs(20) && !list.is_empty() {
-                        return list.clone();
-                    }
+            && let Some(cached) = check_cached(false)
+        {
+            return cached;
+        }
+
+        let _flight_guard = self.wan_probe_singleflight.lock().await;
+        if let Some(cached) = check_cached(force_fresh) {
+            return cached;
+        }
 
         let mut dns_set = tokio::task::JoinSet::new();
         for host in prof.stun_servers.into_iter().take(3) {
@@ -1576,6 +1813,9 @@ impl HostUdpMux {
                 }
         }
         if stun_targets.is_empty() {
+            if let Ok(mut g) = self.cached_wan_udp.lock() {
+                *g = Some((Vec::new(), Instant::now()));
+            }
             return Vec::new();
         }
 
@@ -1612,6 +1852,9 @@ impl HostUdpMux {
             w.retain(|(_, tx)| !tx.is_closed());
         }
         if observed.is_empty() {
+            if let Ok(mut g) = self.cached_wan_udp.lock() {
+                *g = Some((Vec::new(), Instant::now()));
+            }
             return Vec::new();
         }
 
@@ -1622,7 +1865,7 @@ impl HostUdpMux {
                 out.push(u);
             }
         }
-        // Tailscale Magicsock-style Port-Stride Prediction for Sequential Symmetric NATs:
+        // Sequential Port-Stride Prediction for predictable-stride Symmetric NATs:
         // When >= 2 distinct STUN servers observe the same public IPv4 with sequential port stride
         // `1 <= |delta| <= 16`, predict the next 2 external ports (`last + delta`, `last + 2*delta`)!
         if observed.len() >= 2 && observed[0].ip() == observed[1].ip() {
@@ -1755,6 +1998,7 @@ impl HostUdpMux {
             stream_acceptor: None,
             stun_waiters: Mutex::new(Vec::new()),
             cached_wan_udp: Mutex::new(None),
+            wan_probe_singleflight: tokio::sync::Mutex::new(()),
         });
         // Pre-bind `host_addr` on `kuku-relay` immediately (before `Hello` even arrives!) so the
         // controller's very first t=0ms `UDP_PKT_PROBE` is routed with zero race drop!
@@ -1853,18 +2097,23 @@ impl HostUdpMux {
                     let Some(slot) = slot else {
                         continue;
                     };
-                    let Some((kind, plain)) =
-                        slot.cipher.open_datagram_in_place(DIR_CLIENT_TO_HOST, pkt)
+                    let Some((kind, plain, wire_seq, is_newest_seq)) =
+                        slot.cipher.open_datagram_in_place_detailed(DIR_CLIENT_TO_HOST, pkt)
                     else {
                         continue;
                     };
-                    if let Ok(mut g) = slot.peer_addr.lock() {
-                        *g = Some((peer, Instant::now()));
-                    }
+                    let had_recent_flow = slot.has_recent_rx(Duration::from_millis(2500));
+                    slot.record_authenticated_rx(peer, wire_seq, is_newest_seq);
                     match kind {
                         UDP_PKT_PROBE => {
                             if plain.len() >= 9 {
-                                slot.rx_confirmed.store(plain[8] != 0, Ordering::Relaxed);
+                                if plain[8] != 0 {
+                                    slot.rx_confirmed.store(true, Ordering::Relaxed);
+                                } else if is_newest_seq && !had_recent_flow {
+                                    // Only clear `rx_confirmed` when the channel has genuinely stalled;
+                                    // never tear down a live UDP stream on reordered or duplicate probes!
+                                    slot.rx_confirmed.store(false, Ordering::Relaxed);
+                                }
                             } else {
                                 // Legacy 8-byte probe client
                                 slot.rx_confirmed.store(true, Ordering::Relaxed);
@@ -1918,15 +2167,22 @@ impl HostUdpMux {
         let cipher = Arc::new(KrpUdpCipher::new(key)?);
         let sid = cipher.session_id;
         let (tx, rx) = mpsc::unbounded_channel();
+        let now = Instant::now();
         let slot = Arc::new(HostUdpSessionSlot {
+            created_at: now,
             cipher,
-            peer_addr: Mutex::new(None),
+            peer_addr: std::sync::RwLock::new(None),
+            last_rx_elapsed_ns: AtomicU64::new(NEVER_SEEN_NS),
+            max_rx_seq: AtomicU64::new(0),
             rx_confirmed: std::sync::atomic::AtomicBool::new(false),
             inbound_tx: tx,
-            rtx_cache: Mutex::new(UdpRtxSentCache::new(Instant::now())),
+            rtx_cache: Mutex::new(UdpRtxSentCache::new(now)),
             target_bps: std::sync::atomic::AtomicU32::new(12_000_000),
         });
         if let Ok(mut map) = self.sessions.lock() {
+            if map.len() >= 128 {
+                map.retain(|_, existing| !existing.inbound_tx.is_closed());
+            }
             map.insert(sid, Arc::clone(&slot));
         }
         if let Some((relay_addr, host_mac)) = self.relay_bind_target {
@@ -1949,12 +2205,7 @@ impl HostUdpMux {
                     let Some(live) = weak_slot.upgrade() else {
                         break;
                     };
-                    let active = live
-                        .peer_addr
-                        .lock()
-                        .ok()
-                        .and_then(|g| *g)
-                        .is_some_and(|(_, seen)| seen.elapsed() < Duration::from_secs(5));
+                    let active = live.active_peer_addr().is_some();
                     drop(live);
                     tokio::time::sleep(if active {
                         Duration::from_secs(8)
@@ -2393,5 +2644,140 @@ mod tests {
         assert_eq!(done100.completed_frame.unwrap(), f100);
         assert_eq!(reasm.last_completed_seq, 102);
         assert!(!reasm.has_inflight());
+    }
+
+    #[tokio::test]
+    async fn host_udp_mux_migrates_peer_addr_on_authenticated_monotonic_nat_rebind_with_zero_interruption() {
+        let mux = HostUdpMux::bind_matching(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)
+            .expect("bind loopback HostUdpMux");
+        let (key, _, _) = generate_udp_session_key();
+        let (handle, mut inbound_rx) = mux.register_session(&key).expect("register_session");
+        let client_cipher = KrpUdpCipher::new(&key).unwrap();
+        let host_addr = SocketAddr::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            mux.local_port,
+        );
+
+        let sock_old = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_old = sock_old.local_addr().unwrap();
+        let sock_new = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr_new = sock_new.local_addr().unwrap();
+        let sock_spoof = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // 1. Activate session from `sock_old` (`seq = 1`).
+        let p_init = seal_client_probe_with_rx_state(&client_cipher, 50, true).unwrap();
+        sock_old.send_to(&p_init, host_addr).await.unwrap();
+        let mut rx_buf = [0u8; 2048];
+        let _ = tokio::time::timeout(Duration::from_secs(1), sock_old.recv_from(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(handle.peer_addr(), Some(addr_old));
+        assert!(handle.is_active());
+
+        // Pre-seal `seq = 2` (simulating a delayed packet stuck on the old Wi-Fi queue) BEFORE
+        // sealing `seq = 3` (which arrives first over the newly rebound cellular NAT mapping!).
+        let delayed_old_pkt = seal_client_input_or_ack(&client_cipher, &[0x01, 0xAA]).unwrap();
+        let migrated_new_pkt = seal_client_input_or_ack(&client_cipher, &[0x01, 0xBB]).unwrap();
+
+        // 2. Forged/spoofed datagram from `sock_spoof` MUST be ignored without touching `peer_addr`.
+        let mut forged = migrated_new_pkt.clone();
+        let last = forged.len() - 1;
+        forged[last] ^= 0xFF;
+        sock_spoof.send_to(&forged, host_addr).await.unwrap();
+
+        // 3. Authenticated datagram with monotonic `seq = 3 > max_rx_seq` from `sock_new` migrates
+        //    `peer_addr` to `addr_new` atomically in 0ms!
+        sock_new.send_to(&migrated_new_pkt, host_addr).await.unwrap();
+        let got1 = tokio::time::timeout(Duration::from_secs(1), inbound_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got1, vec![0x01, 0xBB]);
+        assert_eq!(handle.peer_addr(), Some(addr_new));
+        assert!(handle.is_active());
+
+        // 4. Late out-of-order `seq = 2 < max_rx_seq` arriving from `sock_old` is still delivered
+        //    within the anti-replay window, yet MUST NOT roll `peer_addr` back to `addr_old`!
+        sock_old.send_to(&delayed_old_pkt, host_addr).await.unwrap();
+        let got2 = tokio::time::timeout(Duration::from_secs(1), inbound_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(got2, vec![0x01, 0xAA]);
+        assert_eq!(
+            handle.peer_addr(),
+            Some(addr_new),
+            "out-of-order older packet from previous NAT port must never revert migrated peer_addr"
+        );
+
+        // 5. Non-stalled unconfirmed probe (`rx_confirmed = false`) while packets are actively
+        //    flowing MUST NOT tear down the live UDP channel!
+        let probe_unconfirmed = seal_client_probe_with_rx_state(&client_cipher, 90, false).unwrap();
+        sock_new.send_to(&probe_unconfirmed, host_addr).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(1), sock_new.recv_from(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            handle.is_active(),
+            "background unconfirmed probe on healthy active link must not disrupt KRP-UDP"
+        );
+
+        // 6. Subsequent video & audio frames flow straight to `sock_new` with 0ms interruption!
+        assert!(handle.try_send_video_frame(1, &[0x10, 1, 2, 3, 4]).await);
+        let (vn, _) = tokio::time::timeout(Duration::from_secs(1), sock_new.recv_from(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (vkind, _) = open_host_datagram(&client_cipher, &rx_buf[..vn]).unwrap();
+        assert_eq!(vkind, UDP_PKT_VIDEO_FRAG);
+
+        assert!(handle.try_send_audio_frame(&[0x13, 9, 8, 7]).await);
+        let (an, _) = tokio::time::timeout(Duration::from_secs(1), sock_new.recv_from(&mut rx_buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (akind, aplain) = open_host_datagram(&client_cipher, &rx_buf[..an]).unwrap();
+        assert_eq!(akind, UDP_PKT_AUDIO_FRAME);
+        assert_eq!(aplain, vec![0x13, 9, 8, 7]);
+    }
+
+    #[test]
+    fn udp_fast_probe_coordinator_protects_live_channel_and_enforces_cooldown() {
+        let mut coord =
+            UdpFastProbeCoordinator::new(Duration::from_millis(2500), Duration::from_secs(4));
+        let t0 = Instant::now();
+
+        // Healthy active channel (`last_rx_age = 120ms < 2500ms`) refuses disruptive rebind
+        assert!(!coord.try_begin_probe(true, Duration::from_millis(120), 0xAA01, t0));
+
+        // Stalled or inactive channel starts probe; concurrent trigger while in-flight is deduplicated
+        assert!(coord.try_begin_probe(false, Duration::from_secs(3), 0xAA01, t0));
+        assert!(!coord.try_begin_probe(
+            false,
+            Duration::from_secs(3),
+            0xAA01,
+            t0 + Duration::from_millis(200),
+        ));
+
+        // Failed probe enters 4s cooldown unless OS route fingerprint changes
+        coord.finish_probe(false, t0 + Duration::from_millis(300));
+        assert!(!coord.try_begin_probe(
+            false,
+            Duration::from_secs(4),
+            0xAA01,
+            t0 + Duration::from_secs(2),
+        ));
+        assert!(
+            coord.try_begin_probe(
+                true,
+                Duration::from_millis(50),
+                0xBB02,
+                t0 + Duration::from_secs(2),
+            ),
+            "OS NIC fingerprint transition must bypass cooldown immediately"
+        );
+        coord.finish_probe(true, t0 + Duration::from_millis(2100));
     }
 }

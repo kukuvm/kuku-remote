@@ -1207,7 +1207,8 @@ pub async fn exec_login_shell_command(
                         .stderr(std::process::Stdio::null())
                         .status();
                 }
-                let _ = child.kill().await;
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
                 (None, true)
             }
         };
@@ -1500,9 +1501,10 @@ mod platform_pty {
     use std::io::{Read, Write};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    use std::os::unix::io::{FromRawFd, RawFd};
+    use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
     use std::os::unix::process::CommandExt;
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
 
     static PTSNAME_LOCK: Mutex<()> = Mutex::new(());
     static CACHED_MUX_BIN: OnceLock<Option<(PathBuf, String, Option<PathBuf>)>> = OnceLock::new();
@@ -1532,44 +1534,106 @@ mod platform_pty {
     pub struct UnixPtyReader {
         master_read: File,
         child: std::process::Child,
+        reaped: bool,
+        cached_exit_code: Option<i32>,
         exit_path: Option<PathBuf>,
         conf_path: Option<PathBuf>,
     }
 
+    impl UnixPtyReader {
+        fn try_poll_child_exit(&mut self) -> bool {
+            if self.reaped {
+                return true;
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                self.reaped = true;
+                self.cached_exit_code = status.code();
+                return true;
+            }
+            false
+        }
+
+        fn reap_child_bounded(&mut self, allow_sigkill: bool) -> Option<i32> {
+            if self.reaped {
+                return self.cached_exit_code;
+            }
+            for _ in 0..8 {
+                if let Ok(Some(status)) = self.child.try_wait() {
+                    self.reaped = true;
+                    self.cached_exit_code = status.code();
+                    return self.cached_exit_code;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if allow_sigkill {
+                let pid = self.child.id();
+                if pid > 0 {
+                    unsafe {
+                        let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                }
+                let _ = self.child.kill();
+            }
+            if let Ok(status) = self.child.wait() {
+                self.reaped = true;
+                self.cached_exit_code = status.code();
+            }
+            self.cached_exit_code
+        }
+    }
+
+    impl Drop for UnixPtyReader {
+        fn drop(&mut self) {
+            if !self.reaped {
+                let _ = self.reap_child_bounded(true);
+            }
+        }
+    }
+
     struct UnixPtyControl {
-        master_fd: RawFd,
-        writer: Mutex<File>,
+        master_fd: AtomicI32,
+        writer: Mutex<Option<File>>,
         child_pid: u32,
         mux: Option<MuxBinding>,
     }
 
     impl Drop for UnixPtyControl {
         fn drop(&mut self) {
-            unsafe {
-                let _ = libc::close(self.master_fd);
+            let fd = self.master_fd.swap(-1, AtomicOrdering::SeqCst);
+            if fd >= 0 {
+                unsafe {
+                    let _ = libc::close(fd);
+                }
             }
         }
     }
 
     impl NativePtyControl for UnixPtyControl {
         fn write_input(&self, data: &[u8]) -> Result<(), String> {
-            let mut w = self
+            let mut guard = self
                 .writer
                 .lock()
                 .map_err(|_| "pty writer lock poisoned".to_owned())?;
+            let Some(ref mut w) = *guard else {
+                return Err("pty session already closed".to_owned());
+            };
             w.write_all(data)
                 .and_then(|_| w.flush())
                 .map_err(|e| format!("pty write error: {e}"))
         }
 
         fn resize(&self, cols: u16, rows: u16, px_w: u16, px_h: u16) -> Result<(), String> {
+            let fd = self.master_fd.load(AtomicOrdering::Relaxed);
+            if fd < 0 {
+                return Err("pty master already closed".to_owned());
+            }
             let ws = libc::winsize {
                 ws_row: rows,
                 ws_col: cols,
                 ws_xpixel: px_w,
                 ws_ypixel: px_h,
             };
-            let rc = unsafe { libc::ioctl(self.master_fd, libc::TIOCSWINSZ, &ws) };
+            let rc = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
             if rc < 0 {
                 return Err(format!(
                     "TIOCSWINSZ failed: {}",
@@ -1614,11 +1678,14 @@ mod platform_pty {
                 TermSignalCode::SigTstp => libc::SIGTSTP,
                 TermSignalCode::SigHup => libc::SIGHUP,
             };
+            let fd = self.master_fd.load(AtomicOrdering::Relaxed);
             unsafe {
-                let pgrp = libc::tcgetpgrp(self.master_fd);
-                if pgrp > 0 {
-                    let _ = libc::kill(-pgrp, signo);
-                    return Ok(());
+                if fd >= 0 {
+                    let pgrp = libc::tcgetpgrp(fd);
+                    if pgrp > 0 {
+                        let _ = libc::kill(-pgrp, signo);
+                        return Ok(());
+                    }
                 }
                 if self.child_pid > 0 {
                     let _ = libc::kill(-(self.child_pid as i32), signo);
@@ -1647,6 +1714,9 @@ mod platform_pty {
         }
 
         fn terminate(&self, force_kill: bool) {
+            if let Ok(mut w) = self.writer.lock() {
+                let _ = w.take();
+            }
             if let Some(ref mux) = self.mux {
                 let _ = std::process::Command::new(&mux.mux_bin)
                     .arg("-S")
@@ -1663,10 +1733,14 @@ mod platform_pty {
             } else {
                 libc::SIGHUP
             };
+            let fd = self.master_fd.swap(-1, AtomicOrdering::SeqCst);
             unsafe {
-                let pgrp = libc::tcgetpgrp(self.master_fd);
-                if pgrp > 0 {
-                    let _ = libc::kill(-pgrp, sig);
+                if fd >= 0 {
+                    let pgrp = libc::tcgetpgrp(fd);
+                    if pgrp > 0 {
+                        let _ = libc::kill(-pgrp, sig);
+                    }
+                    let _ = libc::close(fd);
                 }
                 if self.child_pid > 0 {
                     let _ = libc::kill(-(self.child_pid as i32), sig);
@@ -2134,6 +2208,9 @@ mod platform_pty {
         let read_fd = unsafe { libc::dup(master_fd) };
         let write_fd = unsafe { libc::dup(master_fd) };
         if read_fd < 0 || write_fd < 0 {
+            let mut doomed = child;
+            let _ = doomed.kill();
+            let _ = doomed.wait();
             unsafe {
                 if read_fd >= 0 {
                     let _ = libc::close(read_fd);
@@ -2155,14 +2232,16 @@ mod platform_pty {
             term_id: term_id.to_owned(),
         };
         let ctl: Arc<dyn NativePtyControl> = Arc::new(UnixPtyControl {
-            master_fd,
-            writer: Mutex::new(unsafe { File::from_raw_fd(write_fd) }),
+            master_fd: AtomicI32::new(master_fd),
+            writer: Mutex::new(Some(unsafe { File::from_raw_fd(write_fd) })),
             child_pid,
             mux: Some(binding),
         });
         let reader = UnixPtyReader {
             master_read: unsafe { File::from_raw_fd(read_fd) },
             child,
+            reaped: false,
+            cached_exit_code: None,
             exit_path: Some(exit_path),
             conf_path: Some(conf_path),
         };
@@ -2474,6 +2553,9 @@ mod platform_pty {
         let read_fd = unsafe { libc::dup(master_fd) };
         let write_fd = unsafe { libc::dup(master_fd) };
         if read_fd < 0 || write_fd < 0 {
+            let mut doomed = child;
+            let _ = doomed.kill();
+            let _ = doomed.wait();
             unsafe {
                 if read_fd >= 0 {
                     let _ = libc::close(read_fd);
@@ -2488,14 +2570,16 @@ mod platform_pty {
 
         let child_pid = child.id();
         let ctl: Arc<dyn NativePtyControl> = Arc::new(UnixPtyControl {
-            master_fd,
-            writer: Mutex::new(unsafe { File::from_raw_fd(write_fd) }),
+            master_fd: AtomicI32::new(master_fd),
+            writer: Mutex::new(Some(unsafe { File::from_raw_fd(write_fd) })),
             child_pid,
             mux: None,
         });
         let reader = UnixPtyReader {
             master_read: unsafe { File::from_raw_fd(read_fd) },
             child,
+            reaped: false,
+            cached_exit_code: None,
             exit_path: None,
             conf_path: None,
         };
@@ -2513,22 +2597,50 @@ mod platform_pty {
             .name(format!("kuku-pty-{term_id}"))
             .spawn(move || {
                 let mut buf = [0u8; 16 * 1024];
-                loop {
+                let raw_fd = reader.master_read.as_raw_fd();
+                let mut user_closed = false;
+                'read_loop: loop {
                     {
                         let Ok(mut st) = gate.state.lock() else {
-                            break;
+                            break 'read_loop;
                         };
                         while st.is_credit_blocked() {
-                            let Ok((next_st, _)) =
-                                gate.cv.wait_timeout(st, Duration::from_millis(250))
-                            else {
-                                return;
-                            };
-                            st = next_st;
+                            match gate.cv.wait_timeout(st, Duration::from_millis(250)) {
+                                Ok((next_st, _)) => st = next_st,
+                                Err(_) => break 'read_loop,
+                            }
                         }
                         if st.closed_by_user {
+                            user_closed = true;
+                            break 'read_loop;
+                        }
+                    }
+
+                    let mut pfd = libc::pollfd {
+                        fd: raw_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let poll_rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+                    if poll_rc < 0 {
+                        let e = std::io::Error::last_os_error();
+                        if e.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        break;
+                    }
+                    if poll_rc == 0 {
+                        // Reap immediately via `try_wait` if the root shell exited while an
+                        // orphaned background grandchild still holds the slave PTY fd open!
+                        if reader.try_poll_child_exit() {
                             break;
                         }
+                        continue;
+                    }
+                    if (pfd.revents & libc::POLLIN) == 0
+                        && (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+                    {
+                        break;
                     }
 
                     match reader.master_read.read(&mut buf) {
@@ -2545,7 +2657,7 @@ mod platform_pty {
                     }
                 }
 
-                let wait_code = reader.child.wait().ok().and_then(|s| s.code());
+                let wait_code = reader.reap_child_bounded(user_closed);
                 let recorded_exit = reader.exit_path.as_ref().and_then(|p| {
                     let v = std::fs::read_to_string(p)
                         .ok()
@@ -2721,7 +2833,7 @@ mod platform_pty {
                 ("kitty", "-e"),
                 ("alacritty", "-e"),
             ] {
-                if std::process::Command::new(bin)
+                if let Ok(mut child) = std::process::Command::new(bin)
                     .arg(flag)
                     .arg("/bin/sh")
                     .arg("-c")
@@ -2730,8 +2842,12 @@ mod platform_pty {
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null())
                     .spawn()
-                    .is_ok()
                 {
+                    let _ = std::thread::Builder::new()
+                        .name("kuku-coview-reap".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
                     return Ok(bin.to_owned());
                 }
             }
@@ -2921,6 +3037,19 @@ mod platform_pty {
     pub struct WinPtyReader {
         pipe_read: std::fs::File,
         h_process: usize,
+    }
+
+    impl Drop for WinPtyReader {
+        fn drop(&mut self) {
+            if self.h_process != 0 {
+                unsafe {
+                    let h = self.h_process as HANDLE;
+                    let _ = WaitForSingleObject(h, 100);
+                    let _ = CloseHandle(h);
+                }
+                self.h_process = 0;
+            }
+        }
     }
 
     struct WinPtyControl {
@@ -3348,21 +3477,19 @@ mod platform_pty {
             .name(format!("kuku-conpty-{term_id}"))
             .spawn(move || {
                 let mut buf = [0u8; 16 * 1024];
-                loop {
+                'read_loop: loop {
                     {
                         let Ok(mut st) = gate.state.lock() else {
-                            break;
+                            break 'read_loop;
                         };
                         while st.is_credit_blocked() {
-                            let Ok((next_st, _)) =
-                                gate.cv.wait_timeout(st, Duration::from_millis(250))
-                            else {
-                                return;
-                            };
-                            st = next_st;
+                            match gate.cv.wait_timeout(st, Duration::from_millis(250)) {
+                                Ok((next_st, _)) => st = next_st,
+                                Err(_) => break 'read_loop,
+                            }
                         }
                         if st.closed_by_user {
-                            break;
+                            break 'read_loop;
                         }
                     }
                     match reader.pipe_read.read(&mut buf) {
@@ -3374,16 +3501,20 @@ mod platform_pty {
                     }
                 }
                 let exit_code = unsafe {
-                    let h = reader.h_process as HANDLE;
-                    let _ = WaitForSingleObject(h, 500);
-                    let mut code: u32 = 0;
-                    let got = if GetExitCodeProcess(h, &mut code) != 0 && code != 259 {
-                        Some(code as i32)
+                    let h = std::mem::replace(&mut reader.h_process, 0) as HANDLE;
+                    if !h.is_null() {
+                        let _ = WaitForSingleObject(h, 500);
+                        let mut code: u32 = 0;
+                        let got = if GetExitCodeProcess(h, &mut code) != 0 && code != 259 {
+                            Some(code as i32)
+                        } else {
+                            None
+                        };
+                        let _ = CloseHandle(h);
+                        got
                     } else {
                         None
-                    };
-                    let _ = CloseHandle(h);
-                    got
+                    }
                 };
                 finalize_exited_session(&term_id, &gate, &sessions, &global_listeners, exit_code);
             });
@@ -4189,5 +4320,55 @@ mod tests {
             "global listener must receive MetadataChanged immediately when OSC title updates"
         );
         mgr.close_terminal(&opened.summary.term_id, true).unwrap();
+    }
+
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
+    #[tokio::test]
+    async fn closed_pty_sessions_reap_child_processes_with_zero_zombies() {
+        let mgr = PtySessionManager::new();
+        let (viewer_tx, _viewer_rx) = mpsc::unbounded_channel();
+        // Open a non-persistent direct `openpty` session (`persistent: false` bypasses `kuku-mux`)
+        let opened = mgr
+            .open_terminal(
+                "viewer-reap",
+                1,
+                OpenPtyRequest {
+                    custom_title: Some("ReapCheck".into()),
+                    shell: Some("/bin/sh".into()),
+                    cols: 80,
+                    rows: 24,
+                    cwd: None,
+                    env: HashMap::new(),
+                    persistent: false,
+                },
+                viewer_tx,
+            )
+            .expect("open non-persistent pty");
+        let child_pid = opened.summary.pid as libc::pid_t;
+        assert!(child_pid > 0);
+
+        // Spawn an orphan background grandchild holding inherited fds, then close the terminal
+        mgr.write_by_term_id(&opened.summary.term_id, b"(sleep 2 >/dev/null 2>&1 &)\n")
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        mgr.close_terminal(&opened.summary.term_id, true).unwrap();
+
+        // Within <= 500ms, `waitpid(child_pid, ..., WNOHANG)` MUST return -1 (ECHILD), proving
+        // `UnixPtyReader` reaped the child and zero `<defunct>` zombie remains!
+        let deadline = std::time::Instant::now() + Duration::from_millis(600);
+        let mut reaped = false;
+        while std::time::Instant::now() < deadline {
+            let mut status: libc::c_int = 0;
+            let rc = unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            reaped,
+            "closed PTY child pid={child_pid} must be reaped (`ECHILD`), never left `<defunct>`"
+        );
     }
 }
