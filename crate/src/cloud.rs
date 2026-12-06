@@ -648,8 +648,9 @@ pub async fn connect_self_hosted_room(
     .await
 }
 
-/// Blocks SSRF against loopback, cloud-metadata (`169.254.0.0/16`), broadcast/multicast, and
-/// internal RFC1918 / IPv6-ULA LAN addresses unless explicitly whitelisted on local disk.
+/// Blocks SSRF against loopback, cloud-metadata (`169.254.0.0/16`), CGNAT (`100.64.0.0/10`),
+/// benchmark (`198.18.0.0/15`), `0.0.0.0/8`, IPv4-mapped IPv6 (`::ffff:0:0/96`), broadcast/multicast,
+/// and internal RFC1918 / IPv6-ULA LAN addresses unless explicitly whitelisted on local disk.
 fn is_ssrf_internal_ws_target(ws_url: &str, allow_trusted_local_self_hosted: bool) -> bool {
     let trimmed = ws_url.trim();
     let without_scheme = trimmed
@@ -663,6 +664,7 @@ fn is_ssrf_internal_ws_target(ws_url: &str, allow_trusted_local_self_hosted: boo
         authority.split(':').next().unwrap_or("")
     }
     .trim()
+    .trim_end_matches('.')
     .to_ascii_lowercase();
 
     if host.is_empty()
@@ -674,30 +676,47 @@ fn is_ssrf_internal_ws_target(ws_url: &str, allow_trusted_local_self_hosted: boo
     {
         return true;
     }
+    let check_v4 = |v4: std::net::Ipv4Addr| -> bool {
+        let oct = v4.octets();
+        if v4.is_loopback()
+            || v4.is_unspecified()
+            || oct[0] == 0
+            || v4.is_link_local()
+            || v4.is_multicast()
+            || v4.is_broadcast()
+            || v4.is_documentation()
+            || (oct[0] == 198 && (oct[1] & 0xfe) == 18)
+        {
+            return true;
+        }
+        let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
+        if (v4.is_private() || is_cgnat)
+            && !(allow_trusted_local_self_hosted
+                && is_trusted_local_self_hosted_authority(ws_url))
+        {
+            return true;
+        }
+        false
+    };
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         match ip {
             std::net::IpAddr::V4(v4) => {
-                if v4.is_loopback()
-                    || v4.is_unspecified()
-                    || v4.is_link_local()
-                    || v4.is_multicast()
-                    || v4.is_broadcast()
-                    || v4.is_documentation()
-                {
-                    return true;
-                }
-                if v4.is_private()
-                    && !(allow_trusted_local_self_hosted
-                        && is_trusted_local_self_hosted_authority(ws_url))
-                {
+                if check_v4(v4) {
                     return true;
                 }
             }
             std::net::IpAddr::V6(v6) => {
-                if v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_unicast_link_local()
-                    || v6.is_multicast()
+                if v6.is_loopback() || v6.is_unspecified() {
+                    return true;
+                }
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return check_v4(v4);
+                }
+                let segs = v6.segments();
+                if segs[..6] == [0, 0, 0, 0, 0, 0] {
+                    return true;
+                }
+                if (segs[0] & 0xffc0) == 0xfe80 || v6.is_unicast_link_local() || v6.is_multicast()
                 {
                     return true;
                 }
@@ -1666,6 +1685,7 @@ impl CloudClient {
             preferred_relay_node_id: preferred_relay_node_id.map(str::to_owned),
             node_rtts: node_rtts.to_vec(),
             exclude_node_ids: exclude_node_ids.to_vec(),
+            official_only: prefer_official_relay_only(),
         };
         for attempt in 0..3u8 {
             let resp = self
@@ -1674,10 +1694,17 @@ impl CloudClient {
                 .map_err(|e| format!("open relay session failed: {e}"))?;
             let status = resp.status();
             if status.is_success() {
-                return resp
+                let ticket = resp
                     .json::<RelaySessionTicket>()
                     .await
-                    .map_err(|e| format!("invalid relay session ticket: {e}"));
+                    .map_err(|e| format!("invalid relay session ticket: {e}"))?;
+                let cloud_is_local = self.base_url.contains("127.0.0.1")
+                    || self.base_url.contains("localhost")
+                    || self.base_url.contains("[::1]");
+                if !cloud_is_local {
+                    crate::ws::mark_public_wan_relay_target(&ticket.controller_ws_url());
+                }
+                return Ok(ticket);
             }
             let text = resp.text().await.unwrap_or_default();
             if status == reqwest::StatusCode::SERVICE_UNAVAILABLE && attempt < 2 {
@@ -1701,6 +1728,26 @@ impl CloudClient {
             return Err(format!("open relay session rejected ({status}): {clean_msg}"));
         }
         Err("open relay session failed after retries".into())
+    }
+
+    /// Submits a client-attested transport byte counter receipt (`POST /v1/relay/client-receipt`)
+    /// so `KuKu Cloud` reconciles untrusted community relay slice reports with zero client billing code.
+    pub async fn report_relay_traffic_receipt(
+        &self,
+        access_token: &str,
+        req: &kuku_proto::RelayTrafficReceiptRequest,
+    ) -> Result<(), String> {
+        let url = format!("{}/v1/relay/client-receipt", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.post(&url).bearer_auth(access_token).json(req))
+            .await
+            .map_err(|e| format!("report relay traffic receipt failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        Ok(())
     }
 
     /// Returns cached observed public WAN IP in 0ms (TTL 5m) and refreshes in background when stale.
@@ -3507,6 +3554,34 @@ async fn connect_via_relay_paths_probe(
     .await
 }
 
+struct RelayMeterDropGuard {
+    sid: String,
+    role: &'static str,
+    defused: bool,
+}
+
+impl RelayMeterDropGuard {
+    fn new(sid: String, role: &'static str) -> Self {
+        Self {
+            sid,
+            role,
+            defused: false,
+        }
+    }
+
+    fn defuse(&mut self) {
+        self.defused = true;
+    }
+}
+
+impl Drop for RelayMeterDropGuard {
+    fn drop(&mut self) {
+        if !self.defused {
+            crate::ws::remove_relay_byte_meter(&self.sid, self.role);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect_via_relay_paths_probe_unboxed(
     cloud: Option<&CloudClient>,
@@ -3631,8 +3706,26 @@ async fn connect_via_relay_paths_probe_unboxed(
         } else {
             next_standby_hint = None;
         }
+        let cloud_is_local = c.base_url.contains("127.0.0.1")
+            || c.base_url.contains("localhost")
+            || c.base_url.contains("[::1]");
+        let ctrl_ws_url = ticket.controller_ws_url();
+        if !cloud_is_local {
+            if is_ssrf_internal_ws_target(&ctrl_ws_url, false) {
+                last_err = "blocked unsafe non-global relay target".to_owned();
+                if let Some(failed_id) = ticket.relay_node_id {
+                    tracing::warn!(node_id = %failed_id, "blocked internal SSRF relay target; failing over to next candidate");
+                    exclude_ids.push(failed_id);
+                    continue;
+                }
+                break;
+            }
+            crate::ws::mark_public_wan_relay_target(&ctrl_ws_url);
+        }
+        let ctrl_meter = crate::ws::get_or_create_relay_byte_meter(&ticket.session_id, "controller");
+        let mut meter_guard = RelayMeterDropGuard::new(ticket.session_id.clone(), "controller");
         match crate::client::KrpRemoteClient::connect_probe_via_relay_with_account(
-            &ticket.controller_ws_url(),
+            &ctrl_ws_url,
             TransportPathKind::OfficialRelay,
             self_device_name,
             self_os,
@@ -3642,8 +3735,18 @@ async fn connect_via_relay_paths_probe_unboxed(
         )
         .await
         {
-            Ok(stage) => return Ok((stage, TransportPathKind::OfficialRelay)),
+            Ok(stage) => {
+                meter_guard.defuse();
+                spawn_controller_relay_receipt_reporter(
+                    c.clone(),
+                    tok.to_owned(),
+                    ticket.session_id.clone(),
+                    ctrl_meter,
+                );
+                return Ok((stage, TransportPathKind::OfficialRelay));
+            }
             Err(err) => {
+                drop(meter_guard);
                 if is_terminal_host_auth_error(&err) {
                     return Err(err);
                 }
@@ -5497,6 +5600,7 @@ pub fn spawn_cloud_mesh_agent(
                                             }
                                         }
                                         SignalEnvelope::RelayOpen {
+                                            session_id,
                                             relay_ws_url,
                                             host_token,
                                             policy: session_policy,
@@ -5534,20 +5638,87 @@ pub fn spawn_cloud_mesh_agent(
                                                 let sep = if relay_ws_url.contains('?') { '&' } else { '?' };
                                                 let encoded_tok = percent_encode(host_token.trim());
                                                 let host_url = format!("{relay_ws_url}{sep}role=host&token={encoded_tok}");
+                                                if !is_self_hosted && !cloud_is_local {
+                                                    crate::ws::mark_public_wan_relay_target(&host_url);
+                                                }
                                                 let backend_clone = Arc::clone(b);
                                                 let effective_policy = if is_self_hosted {
                                                     None
                                                 } else {
                                                     Some(session_policy)
                                                 };
+                                                let receipt_ctx = if is_self_hosted || session_id.trim().is_empty() {
+                                                    None
+                                                } else {
+                                                    Some((
+                                                        CloudClient::new(&active_base_url),
+                                                        access_token.clone(),
+                                                        session_id,
+                                                    ))
+                                                };
                                                 tokio::spawn(async move {
                                                     let _permit = permit;
-                                                    let _ = connect_host_to_relay_ws(
-                                                        &host_url,
-                                                        backend_clone,
-                                                        effective_policy,
-                                                    )
-                                                    .await;
+                                                    if let Some((cli, tok_r, sid_r)) = receipt_ctx {
+                                                        let host_meter = crate::ws::get_or_create_relay_byte_meter(&sid_r, "host");
+                                                        let (done_tx, mut done_rx) = watch::channel(false);
+                                                        let cli_periodic = cli.clone();
+                                                        let tok_periodic = tok_r.clone();
+                                                        let sid_periodic = sid_r.clone();
+                                                        let meter_periodic = Arc::clone(&host_meter);
+                                                        tokio::spawn(async move {
+                                                            let mut tick = tokio::time::interval(Duration::from_secs(15));
+                                                            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                                            tick.tick().await;
+                                                            loop {
+                                                                tokio::select! {
+                                                                    _ = done_rx.changed() => break,
+                                                                    _ = tick.tick() => {
+                                                                        let tx_b = meter_periodic.tx_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                                                                        let rx_b = meter_periodic.rx_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                                                                        if tx_b > 0 || rx_b > 0 {
+                                                                            let _ = cli_periodic.report_relay_traffic_receipt(
+                                                                                &tok_periodic,
+                                                                                &kuku_proto::RelayTrafficReceiptRequest {
+                                                                                    session_id: sid_periodic.clone(),
+                                                                                    role: "host".to_owned(),
+                                                                                    tx_bytes: tx_b,
+                                                                                    rx_bytes: rx_b,
+                                                                                    closed: false,
+                                                                                },
+                                                                            ).await;
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                        });
+                                                        let _ = connect_host_to_relay_ws(
+                                                            &host_url,
+                                                            backend_clone,
+                                                            effective_policy,
+                                                        )
+                                                        .await;
+                                                        let _ = done_tx.send(true);
+                                                        let tx_final = host_meter.tx_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                                                        let rx_final = host_meter.rx_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                                                        crate::ws::remove_relay_byte_meter(&sid_r, "host");
+                                                        let _ = cli.report_relay_traffic_receipt(
+                                                            &tok_r,
+                                                            &kuku_proto::RelayTrafficReceiptRequest {
+                                                                session_id: sid_r,
+                                                                role: "host".to_owned(),
+                                                                tx_bytes: tx_final,
+                                                                rx_bytes: rx_final,
+                                                                closed: true,
+                                                            },
+                                                        ).await;
+                                                    } else {
+                                                        let _ = connect_host_to_relay_ws(
+                                                            &host_url,
+                                                            backend_clone,
+                                                            effective_policy,
+                                                        )
+                                                        .await;
+                                                    }
                                                 });
                                             } else if !target_ok {
                                                 tracing::warn!(
@@ -5850,6 +6021,74 @@ pub fn spawn_cloud_mesh_agent(
         shutdown_tx,
         reconnect_tx,
     }
+}
+
+static PREFER_OFFICIAL_RELAY_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Configures whether official Cloud relay scheduling should restrict exclusively to
+/// `OfficialManaged` backbone nodes (`true`) or include verified `CommunityContributed` nodes (`false`).
+pub fn set_prefer_official_relay_only(official_only: bool) {
+    PREFER_OFFICIAL_RELAY_ONLY.store(official_only, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn prefer_official_relay_only() -> bool {
+    PREFER_OFFICIAL_RELAY_ONLY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn spawn_controller_relay_receipt_reporter(
+    cloud: CloudClient,
+    access_token: String,
+    session_id: String,
+    meter: Arc<crate::ws::RelayByteMeter>,
+) {
+    crate::spawn_detached("kuku-relay-ctrl-receipt", async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        tick.tick().await;
+        let mut idle_zero_conns = 0u8;
+        loop {
+            tick.tick().await;
+            let active = meter.active_conns.load(std::sync::atomic::Ordering::Relaxed);
+            let tx_b = meter.tx_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            let rx_b = meter.rx_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            if active == 0 {
+                idle_zero_conns = idle_zero_conns.saturating_add(1);
+                if idle_zero_conns >= 1 {
+                    crate::ws::remove_relay_byte_meter(&session_id, "controller");
+                    let _ = cloud
+                        .report_relay_traffic_receipt(
+                            &access_token,
+                            &kuku_proto::RelayTrafficReceiptRequest {
+                                session_id,
+                                role: "controller".to_owned(),
+                                tx_bytes: tx_b,
+                                rx_bytes: rx_b,
+                                closed: true,
+                            },
+                        )
+                        .await;
+                    break;
+                }
+            } else {
+                idle_zero_conns = 0;
+                if tx_b > 0 || rx_b > 0 {
+                    let _ = cloud
+                        .report_relay_traffic_receipt(
+                            &access_token,
+                            &kuku_proto::RelayTrafficReceiptRequest {
+                                session_id: session_id.clone(),
+                                role: "controller".to_owned(),
+                                tx_bytes: tx_b,
+                                rx_bytes: rx_b,
+                                closed: false,
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
+    });
 }
 
 /// Opens a validated `https://` (or loopback `http://127.0.0.1:` / `http://localhost:`) URL in
@@ -6691,5 +6930,79 @@ mod tests {
             table.check_or_reserve("dev-host-1", fp_cellular, t0 + Duration::from_secs(13)),
             PunchHoleCooldownDecision::Allow
         );
+    }
+
+    #[test]
+    fn ssrf_ws_target_filter_blocks_ipv4_mapped_ipv6_cgnat_benchmark_and_link_local() {
+        for url in [
+            "ws://[::ffff:127.0.0.1]:17690/v1/relay/x",
+            "ws://[::ffff:192.168.1.1]:17690/v1/relay/x",
+            "ws://100.64.0.1:17690/v1/relay/x",
+            "ws://[::ffff:100.100.100.200]:17690/v1/relay/x",
+            "ws://198.18.0.1:17690/v1/relay/x",
+            "ws://198.19.255.254:17690/v1/relay/x",
+            "ws://0.0.0.1:17690/v1/relay/x",
+            "ws://[fe80::1]:17690/v1/relay/x",
+            "ws://[febf::1234]:17690/v1/relay/x",
+        ] {
+            assert!(
+                is_ssrf_internal_ws_target(url, false),
+                "expected {url} to be blocked when allow_trusted_local_self_hosted=false"
+            );
+            assert!(
+                is_ssrf_internal_ws_target(url, true),
+                "expected unconfigured {url} to be blocked even when allow_trusted_local_self_hosted=true"
+            );
+        }
+
+        assert!(!is_ssrf_internal_ws_target(
+            "wss://203.0.113.10:17690/v1/relay/x",
+            false
+        ));
+        assert!(!is_ssrf_internal_ws_target(
+            "wss://[2606:4700:4700::1111]:443/v1/relay/x",
+            false
+        ));
+    }
+
+    #[tokio::test]
+    async fn relay_meter_drop_guard_and_controller_receipt_skip_t0_immediate_tick() {
+        // 1. Cancelled relay probe (guard dropped without `.defuse()`) cleans up immediately
+        let sid_cancel = format!("drop-cancel-{}", uuid::Uuid::new_v4());
+        let _m1 = crate::ws::get_or_create_relay_byte_meter(&sid_cancel, "controller");
+        {
+            let _guard = RelayMeterDropGuard::new(sid_cancel.clone(), "controller");
+            assert!(crate::ws::lookup_relay_byte_meter(&sid_cancel, "controller").is_some());
+        }
+        assert!(
+            crate::ws::lookup_relay_byte_meter(&sid_cancel, "controller").is_none(),
+            "cancelled relay probe must remove its meter entry on drop"
+        );
+
+        // 2. Defused guard hands ownership to `spawn_controller_relay_receipt_reporter`, which
+        //    consumes the initial `t=0ms` interval tick instead of immediately firing/evicting at t=0ms!
+        let sid_ok = format!("drop-defuse-{}", uuid::Uuid::new_v4());
+        let m2 = crate::ws::get_or_create_relay_byte_meter(&sid_ok, "controller");
+        {
+            let mut guard = RelayMeterDropGuard::new(sid_ok.clone(), "controller");
+            guard.defuse();
+        }
+        assert!(
+            crate::ws::lookup_relay_byte_meter(&sid_ok, "controller").is_some(),
+            "defused guard must preserve meter in RELAY_SESSION_METERS"
+        );
+
+        spawn_controller_relay_receipt_reporter(
+            CloudClient::new("http://127.0.0.1:9"),
+            "tok-test".to_owned(),
+            sid_ok.clone(),
+            m2,
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            crate::ws::lookup_relay_byte_meter(&sid_ok, "controller").is_some(),
+            "spawn_controller_relay_receipt_reporter must consume initial t=0ms tick and wait 15s"
+        );
+        crate::ws::remove_relay_byte_meter(&sid_ok, "controller");
     }
 }

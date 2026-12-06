@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -46,17 +47,135 @@ pub(crate) fn rustls_http_client_config() -> io::Result<rustls::ClientConfig> {
     Ok(cfg)
 }
 
+/// Lock-free transport byte counter shared across a relay session's main WebSocket, all striped
+/// `__media_*` / `__raw_*` substreams, and `KRP-UDP` datagrams so clients attest real bytes to
+/// `KuKu Cloud` without adding a single mutex on the 144Hz media path.
+pub struct RelayByteMeter {
+    pub rx_bytes: AtomicU64,
+    pub tx_bytes: AtomicU64,
+    pub active_conns: AtomicU32,
+    pub created_at: Instant,
+}
+
+impl RelayByteMeter {
+    pub fn new() -> Self {
+        Self {
+            rx_bytes: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            active_conns: AtomicU32::new(0),
+            created_at: Instant::now(),
+        }
+    }
+}
+
+impl Default for RelayByteMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct RelayByteMeterGuard {
+    pub meter: Arc<RelayByteMeter>,
+}
+
+impl RelayByteMeterGuard {
+    pub fn new(meter: Arc<RelayByteMeter>) -> Self {
+        meter.active_conns.fetch_add(1, Ordering::Relaxed);
+        Self { meter }
+    }
+}
+
+impl Drop for RelayByteMeterGuard {
+    fn drop(&mut self) {
+        self.meter.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+static RELAY_SESSION_METERS: OnceLock<RwLock<HashMap<String, Arc<RelayByteMeter>>>> =
+    OnceLock::new();
+
+fn relay_meter_map() -> &'static RwLock<HashMap<String, Arc<RelayByteMeter>>> {
+    RELAY_SESSION_METERS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn get_or_create_relay_byte_meter(session_id: &str, role: &'static str) -> Arc<RelayByteMeter> {
+    let key = format!("{}:{role}", session_id.trim());
+    if let Ok(g) = relay_meter_map().read()
+        && let Some(m) = g.get(&key)
+    {
+        return Arc::clone(m);
+    }
+    let m = Arc::new(RelayByteMeter::new());
+    if let Ok(mut g) = relay_meter_map().write() {
+        if g.len() >= 512 {
+            g.retain(|_, v| {
+                v.active_conns.load(Ordering::Relaxed) > 0
+                    || v.created_at.elapsed() < Duration::from_secs(30)
+            });
+        }
+        return Arc::clone(g.entry(key).or_insert_with(|| Arc::clone(&m)));
+    }
+    m
+}
+
+pub fn lookup_relay_byte_meter(session_id: &str, role: &'static str) -> Option<Arc<RelayByteMeter>> {
+    let key = format!("{}:{role}", session_id.trim());
+    relay_meter_map()
+        .read()
+        .ok()
+        .and_then(|g| g.get(&key).cloned())
+}
+
+pub fn remove_relay_byte_meter(session_id: &str, role: &'static str) {
+    let key = format!("{}:{role}", session_id.trim());
+    if let Ok(mut g) = relay_meter_map().write() {
+        g.remove(&key);
+    }
+}
+
+/// Extracts `(base_session_id, role)` from `/v1/relay/{sid}[__media_*]?role=controller|host&...`.
+pub fn extract_relay_base_session_and_role(url: &str) -> Option<(String, &'static str)> {
+    let (_, after_prefix) = url.split_once("/v1/relay/")?;
+    let (raw_sid, query) = match after_prefix.split_once('?') {
+        Some((s, q)) => (s, q),
+        None => (after_prefix, ""),
+    };
+    let clean_raw = raw_sid.trim_end_matches('/');
+    if clean_raw.is_empty() {
+        return None;
+    }
+    let (base_sid, _) = kuku_proto::split_relay_substream_sid(clean_raw);
+    let mut role: Option<&'static str> = None;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.eq_ignore_ascii_case("role")
+        {
+            if v.eq_ignore_ascii_case("host") {
+                role = Some("host");
+            } else if v.eq_ignore_ascii_case("controller") {
+                role = Some("controller");
+            }
+        }
+    }
+    Some((base_sid.to_owned(), role?))
+}
+
 /// Unified WebSocket byte stream supporting plain `ws://` TCP, `wss://` TLS, and NAT-punched `udp://` connections.
 pub enum WsStream {
     Plain(TcpStream),
     Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
     Udp(crate::udp_stream::UdpReliableStream),
+    Metered {
+        inner: Box<WsStream>,
+        guard: RelayByteMeterGuard,
+    },
 }
 
 impl WsStream {
     pub fn shared_client_udp(&self) -> Option<Arc<crate::udp_stream::SharedClientUdpTransport>> {
         match self {
             WsStream::Udp(u) => u.shared_client_udp(),
+            WsStream::Metered { inner, .. } => inner.shared_client_udp(),
             _ => None,
         }
     }
@@ -72,6 +191,17 @@ impl AsyncRead for WsStream {
             WsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
             WsStream::Udp(s) => Pin::new(s).poll_read(cx, buf),
+            WsStream::Metered { inner, guard } => {
+                let before = buf.filled().len();
+                let poll = Pin::new(&mut **inner).poll_read(cx, buf);
+                if matches!(poll, Poll::Ready(Ok(()))) {
+                    let delta = buf.filled().len().saturating_sub(before);
+                    if delta > 0 {
+                        guard.meter.rx_bytes.fetch_add(delta as u64, Ordering::Relaxed);
+                    }
+                }
+                poll
+            }
         }
     }
 }
@@ -86,6 +216,15 @@ impl AsyncWrite for WsStream {
             WsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
             WsStream::Udp(s) => Pin::new(s).poll_write(cx, buf),
+            WsStream::Metered { inner, guard } => {
+                let poll = Pin::new(&mut **inner).poll_write(cx, buf);
+                if let Poll::Ready(Ok(n)) = poll
+                    && n > 0
+                {
+                    guard.meter.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                poll
+            }
         }
     }
 
@@ -94,6 +233,7 @@ impl AsyncWrite for WsStream {
             WsStream::Plain(s) => Pin::new(s).poll_flush(cx),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
             WsStream::Udp(s) => Pin::new(s).poll_flush(cx),
+            WsStream::Metered { inner, .. } => Pin::new(&mut **inner).poll_flush(cx),
         }
     }
 
@@ -102,6 +242,7 @@ impl AsyncWrite for WsStream {
             WsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
             WsStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
             WsStream::Udp(s) => Pin::new(s).poll_shutdown(cx),
+            WsStream::Metered { inner, .. } => Pin::new(&mut **inner).poll_shutdown(cx),
         }
     }
 }
@@ -339,6 +480,105 @@ pub fn is_private_lan_ip(ip: &std::net::IpAddr) -> bool {
             false
         }
     }
+}
+
+/// Returns true when `ip` is a non-global IPv4/IPv6 address (loopback, RFC1918 private, link-local
+/// `169.254.0.0/16` / `fe80::/10`, CGNAT `100.64.0.0/10`, `0.0.0.0/8`, multicast/broadcast, IPv6 ULA
+/// `fc00::/7`, unspecified `::`, or IPv4-mapped/compatible IPv6 such as `::ffff:127.0.0.1`) that
+/// MUST NEVER be reached via DNS resolution of a public Official / Community WAN relay domain.
+pub fn is_non_global_relay_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || oct[0] == 0
+                || (oct[0] == 100 && (oct[1] & 0xc0) == 64)
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_global_relay_ip(std::net::IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            if segs[..6] == [0, 0, 0, 0, 0, 0] {
+                return true;
+            }
+            let seg0 = segs[0];
+            (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 || v6.is_multicast()
+        }
+    }
+}
+
+/// Returns true when `host` is a DNS domain name (not empty, not `localhost` / `*.localhost`, and
+/// not an IPv4/IPv6 literal).
+pub fn is_domain_hostname(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    !clean.is_empty()
+        && !clean.eq_ignore_ascii_case("localhost")
+        && !clean.to_ascii_lowercase().ends_with(".localhost")
+        && clean.parse::<std::net::IpAddr>().is_err()
+}
+
+static PUBLIC_WAN_RELAY_GUARDS: OnceLock<RwLock<HashMap<String, Instant>>> = OnceLock::new();
+
+fn public_wan_relay_guard_map() -> &'static RwLock<HashMap<String, Instant>> {
+    PUBLIC_WAN_RELAY_GUARDS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Marks an Official / Community WAN relay WebSocket URL (`!is_self_hosted && !cloud_is_local`) so
+/// both the primary `/v1/relay/{sid}` handshake and any spawned `__media_*` lane connections reject
+/// DNS-rebinding resolutions to loopback / RFC1918 / link-local / CGNAT / ULA addresses.
+pub fn mark_public_wan_relay_target(ws_url: &str) {
+    let Ok((tcp_addr, host_hdr, path)) = parse_ws_endpoint(ws_url, "/") else {
+        return;
+    };
+    if !path.starts_with("/v1/relay/") || !is_domain_hostname(strip_port_for_sni(&host_hdr)) {
+        return;
+    }
+    let now = Instant::now();
+    if let Ok(mut g) = public_wan_relay_guard_map().write() {
+        if g.len() >= 512 {
+            g.retain(|_, ts| ts.elapsed() < Duration::from_secs(600));
+        }
+        if let Some((base_sid, role)) = extract_relay_base_session_and_role(ws_url) {
+            g.insert(format!("sid:{base_sid}:{role}"), now);
+        }
+        g.insert(format!("auth:{}", tcp_addr.to_ascii_lowercase()), now);
+    }
+}
+
+/// Returns true if `ws_url` was marked as an Official / Community public WAN relay target whose
+/// DNS resolution must strictly yield global unicast IPs.
+pub fn is_marked_public_wan_relay_target(ws_url: &str) -> bool {
+    let Ok((tcp_addr, host_hdr, path)) = parse_ws_endpoint(ws_url, "/") else {
+        return false;
+    };
+    if !path.starts_with("/v1/relay/") || !is_domain_hostname(strip_port_for_sni(&host_hdr)) {
+        return false;
+    }
+    let Ok(g) = public_wan_relay_guard_map().read() else {
+        return false;
+    };
+    let ttl = Duration::from_secs(600);
+    if let Some((base_sid, role)) = extract_relay_base_session_and_role(ws_url)
+        && let Some(ts) = g.get(&format!("sid:{base_sid}:{role}"))
+        && ts.elapsed() < ttl
+    {
+        return true;
+    }
+    g.get(&format!("auth:{}", tcp_addr.to_ascii_lowercase()))
+        .is_some_and(|ts| ts.elapsed() < ttl)
 }
 
 /// Returns true when `v4` is a real public unicast IPv4 (excluding RFC1918 private LAN, loopback,
@@ -609,6 +849,7 @@ fn abort_losing_ws_reader(reader: BufReader<WsStream>) {
             abort_losing_tcp_stream(tcp);
         }
         WsStream::Udp(udp) => drop(udp),
+        WsStream::Metered { inner, .. } => abort_losing_ws_reader(BufReader::new(*inner)),
     }
 }
 
@@ -817,13 +1058,25 @@ pub(crate) fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
 
 /// Resolves `tcp_addr` (120s cached with winning-IP promotion) and races IPv4/IPv6 candidates
 /// concurrently (Happy Eyeballs) so dead addresses never stall connection setup sequentially.
-async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpStream> {
+/// When `reject_non_global_dns` is `true` and `tcp_addr` is a domain name, filters out all
+/// non-global resolved IPs to defeat DNS-rebinding SSRF from untrusted community relay domains.
+async fn fast_tcp_connect_opts(
+    tcp_addr: &str,
+    timeout: Duration,
+    reject_non_global_dns: bool,
+) -> io::Result<TcpStream> {
     if let Ok(sock_addr) = tcp_addr.parse::<SocketAddr>() {
         let tcp = tokio::time::timeout(timeout, connect_tuned_tcp_addr(sock_addr))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "WebSocket TCP connect timed out"))??;
         return Ok(tcp);
     }
+
+    let host_only = tcp_addr
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(tcp_addr);
+    let enforce_global_dns = reject_non_global_dns && is_domain_hostname(host_only);
 
     let cached_addrs = DNS_CACHE
         .get_or_init(|| RwLock::new(HashMap::new()))
@@ -911,6 +1164,22 @@ async fn fast_tcp_connect(tcp_addr: &str, timeout: Duration) -> io::Result<TcpSt
         resolved
     };
 
+    let addrs = if enforce_global_dns {
+        let filtered: Vec<SocketAddr> = addrs
+            .into_iter()
+            .filter(|sa| !is_non_global_relay_ip(sa.ip()))
+            .collect();
+        if filtered.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("blocked non-global DNS resolution for public relay {tcp_addr}"),
+            ));
+        }
+        filtered
+    } else {
+        addrs
+    };
+
     let addr_key = tcp_addr.to_owned();
     tokio::time::timeout(timeout, async move {
         #[allow(clippy::type_complexity)]
@@ -993,6 +1262,31 @@ pub async fn client_ws_connect_with_caps(
     Vec<u8>,
     Option<kuku_proto::RelayTransportCapabilities>,
 )> {
+    client_ws_connect_with_caps_inner(addr_or_ws_url, default_path, false).await
+}
+
+/// Connects to an Official / Community public WAN relay WebSocket endpoint while strictly blocking
+/// DNS-rebinding resolutions of domain names to private/loopback/link-local/CGNAT/ULA addresses.
+pub async fn client_ws_connect_public_wan_relay(
+    addr_or_ws_url: &str,
+    default_path: &str,
+) -> io::Result<(
+    WsStream,
+    Vec<u8>,
+    Option<kuku_proto::RelayTransportCapabilities>,
+)> {
+    client_ws_connect_with_caps_inner(addr_or_ws_url, default_path, true).await
+}
+
+async fn client_ws_connect_with_caps_inner(
+    addr_or_ws_url: &str,
+    default_path: &str,
+    force_public_wan_relay: bool,
+) -> io::Result<(
+    WsStream,
+    Vec<u8>,
+    Option<kuku_proto::RelayTransportCapabilities>,
+)> {
     // Heap-box WebSocket + rustls handshake state machine so callers (including Android's 1 MiB
     // JVM WebView IPC thread) hold a tiny pointer rather than an unboxed TLS state machine.
     Box::pin(async move {
@@ -1000,6 +1294,8 @@ pub async fn client_ws_connect_with_caps(
         let use_udp = trimmed_target.starts_with("udp://");
         let use_tls = trimmed_target.starts_with("wss://");
         let (tcp_addr, host_hdr, path) = parse_ws_endpoint(addr_or_ws_url, default_path)?;
+        let reject_non_global_dns =
+            force_public_wan_relay || is_marked_public_wan_relay_target(trimmed_target);
 
         let stream = if use_udp {
             let peer_sock = tcp_addr.parse::<SocketAddr>().map_err(|e| {
@@ -1015,7 +1311,9 @@ pub async fn client_ws_connect_with_caps(
             .await?;
             WsStream::Udp(udp_s)
         } else if use_tls {
-            let tcp = fast_tcp_connect(&tcp_addr, Duration::from_secs(6)).await?;
+            let tcp =
+                fast_tcp_connect_opts(&tcp_addr, Duration::from_secs(6), reject_non_global_dns)
+                    .await?;
             let tls_cfg = rustls_client_config()?;
             let connector = tokio_rustls::TlsConnector::from(tls_cfg);
             let sni_host = strip_port_for_sni(&host_hdr).to_owned();
@@ -1036,7 +1334,9 @@ pub async fn client_ws_connect_with_caps(
             })?;
             WsStream::Tls(Box::new(tls_stream))
         } else {
-            let tcp = fast_tcp_connect(&tcp_addr, Duration::from_secs(6)).await?;
+            let tcp =
+                fast_tcp_connect_opts(&tcp_addr, Duration::from_secs(6), reject_non_global_dns)
+                    .await?;
             WsStream::Plain(tcp)
         };
 
@@ -1125,7 +1425,23 @@ pub async fn client_ws_connect_with_caps(
         let finished_reader = reader_guard.take();
         let leftover = finished_reader.buffer().to_vec();
         let raw = finished_reader.into_inner();
-        Ok((raw, leftover, relay_caps))
+        let stream = if let Some((base_sid, role)) =
+            extract_relay_base_session_and_role(trimmed_target)
+            && let Some(meter) = lookup_relay_byte_meter(&base_sid, role)
+        {
+            if !leftover.is_empty() {
+                meter
+                    .rx_bytes
+                    .fetch_add(leftover.len() as u64, Ordering::Relaxed);
+            }
+            WsStream::Metered {
+                inner: Box::new(raw),
+                guard: RelayByteMeterGuard::new(meter),
+            }
+        } else {
+            raw
+        };
+        Ok((stream, leftover, relay_caps))
     })
     .await
 }
@@ -1555,5 +1871,186 @@ mod tests {
         //    at the 2-byte header without waiting for or allocating payload!
         let mut huge_ping = vec![0x89, 126, 0x10, 0x00];
         assert!(try_pop_ws_frame(&mut huge_ping).is_err());
+    }
+
+    #[test]
+    fn non_global_relay_ip_blocks_mapped_private_loopback_cgnat_and_allows_public_wan() {
+        for blocked in [
+            "127.0.0.1",
+            "127.255.255.254",
+            "0.0.0.0",
+            "0.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.100.100.200",
+            "100.127.255.254",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.1.1",
+            "::ffff:10.0.0.1",
+            "::ffff:100.64.0.1",
+            "::ffff:169.254.169.254",
+            "fe80::1",
+            "febf::abcd",
+            "fc00::1",
+            "fd7a:115c::1",
+            "ff02::1",
+        ] {
+            let ip: std::net::IpAddr = blocked.parse().expect(blocked);
+            assert!(
+                is_non_global_relay_ip(ip),
+                "expected {blocked} ({ip}) to be blocked as non-global relay IP"
+            );
+        }
+
+        for allowed in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "203.0.113.10",
+            "100.63.255.255",
+            "100.128.0.1",
+            "::ffff:8.8.8.8",
+            "2606:4700:4700::1111",
+            "240e:390:1234::5",
+        ] {
+            let ip: std::net::IpAddr = allowed.parse().expect(allowed);
+            assert!(
+                !is_non_global_relay_ip(ip),
+                "expected {allowed} ({ip}) to be allowed as public WAN relay IP"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn public_wan_relay_dns_rebinding_guard_blocks_rebound_loopback_without_syn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let acc_ref = Arc::clone(&accepted);
+        let srv = tokio::spawn(async move {
+            while let Ok((_s, _)) = listener.accept().await {
+                acc_ref.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let fake_domain_tcp = format!("rebind-audit.kukuvm.example:{port}");
+        {
+            let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+            let mut g = cache.write().unwrap();
+            g.insert(
+                fake_domain_tcp.clone(),
+                (
+                    vec![
+                        SocketAddr::new("127.0.0.1".parse().unwrap(), port),
+                        SocketAddr::new("::ffff:192.168.1.1".parse().unwrap(), port),
+                    ],
+                    Instant::now(),
+                ),
+            );
+        }
+
+        let main_url =
+            format!("ws://rebind-audit.kukuvm.example:{port}/v1/relay/rebind-s1?role=host&token=t1");
+        mark_public_wan_relay_target(&main_url);
+
+        let err_main = client_ws_connect(&main_url, "/").await.err().unwrap();
+        assert_eq!(err_main.kind(), io::ErrorKind::PermissionDenied);
+
+        let media_url = format!(
+            "ws://rebind-audit.kukuvm.example:{port}/v1/relay/rebind-s1__media?role=host&token=t1"
+        );
+        let err_media = client_ws_connect(&media_url, "/").await.err().unwrap();
+        assert_eq!(err_media.kind(), io::ErrorKind::PermissionDenied);
+
+        let err_direct = client_ws_connect_public_wan_relay(
+            &format!("ws://rebind-audit.kukuvm.example:{port}/v1/relay/other?role=controller&token=t1"),
+            "/krp",
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err_direct.kind(), io::ErrorKind::PermissionDenied);
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "DNS-rebound public relay domain must be rejected before opening any TCP socket"
+        );
+
+        if let Some(cache) = DNS_CACHE.get()
+            && let Ok(mut g) = cache.write()
+        {
+            g.remove(&fake_domain_tcp);
+        }
+        srv.abort();
+    }
+
+    #[test]
+    fn relay_byte_meter_retains_inflight_handshakes_under_512_eviction_pressure() {
+        let stale_ts = Instant::now()
+            .checked_sub(Duration::from_secs(45))
+            .unwrap_or_else(Instant::now);
+        {
+            let mut g = relay_meter_map().write().unwrap();
+            for i in 0..520 {
+                g.insert(
+                    format!("stale-evict-test-{i}:controller"),
+                    Arc::new(RelayByteMeter {
+                        rx_bytes: AtomicU64::new(0),
+                        tx_bytes: AtomicU64::new(0),
+                        active_conns: AtomicU32::new(0),
+                        created_at: stale_ts,
+                    }),
+                );
+            }
+            g.insert(
+                "inflight-fresh-handshake:controller".to_owned(),
+                Arc::new(RelayByteMeter {
+                    rx_bytes: AtomicU64::new(0),
+                    tx_bytes: AtomicU64::new(0),
+                    active_conns: AtomicU32::new(0),
+                    created_at: Instant::now(),
+                }),
+            );
+            let active_meter = RelayByteMeter {
+                rx_bytes: AtomicU64::new(0),
+                tx_bytes: AtomicU64::new(0),
+                active_conns: AtomicU32::new(1),
+                created_at: stale_ts,
+            };
+            g.insert(
+                "long-lived-active-conn:host".to_owned(),
+                Arc::new(active_meter),
+            );
+        }
+
+        let _ = get_or_create_relay_byte_meter("trigger-pressure-sweep", "controller");
+
+        assert!(
+            lookup_relay_byte_meter("stale-evict-test-0", "controller").is_none(),
+            "stale (>30s, active_conns==0) meter must be evicted under >=512 pressure"
+        );
+        assert!(
+            lookup_relay_byte_meter("inflight-fresh-handshake", "controller").is_some(),
+            "fresh (<30s, active_conns==0) in-flight handshake meter must NEVER be prematurely evicted"
+        );
+        assert!(
+            lookup_relay_byte_meter("long-lived-active-conn", "host").is_some(),
+            "active connection (active_conns > 0) meter must be retained beyond 30s"
+        );
+
+        remove_relay_byte_meter("inflight-fresh-handshake", "controller");
+        remove_relay_byte_meter("long-lived-active-conn", "host");
+        remove_relay_byte_meter("trigger-pressure-sweep", "controller");
     }
 }

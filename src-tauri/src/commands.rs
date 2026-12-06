@@ -6753,6 +6753,7 @@ pub fn get_ui_preferences(state: State<'_, RemoteAppState>) -> crate::UiPreferen
 pub fn sync_ui_preferences(
     language: Option<String>,
     theme: Option<String>,
+    prefer_official_relay_only: Option<bool>,
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> crate::UiPreferencesView {
@@ -6760,6 +6761,7 @@ pub fn sync_ui_preferences(
         &state.data_dir,
         language.as_deref(),
         theme.as_deref(),
+        prefer_official_relay_only,
     );
     let _ = tauri::Emitter::emit(&app, "kuku-ui-preferences-updated", &saved);
     saved

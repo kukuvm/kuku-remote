@@ -176,6 +176,8 @@
     "relaySectionTitle": "Relay Routing (P2P First)",
     "officialNodeAuto": "Official Edge (Auto)",
     "selfHostedDisabledOpt": "Use Official Relay on WAN",
+    "preferOfficialRelayTitle": "Official Backbone Relays Only",
+    "preferOfficialRelayDesc": "Skip community-contributed edge relays on WAN (all relays remain end-to-end encrypted; enable for strict compliance)",
     "selfHostedNamePlaceholder": "Self-Hosted Label (e.g. Home NAS)",
     "selfHostedUrlPlaceholder": "ws://your-server:17690",
     "selfHostedKeyPlaceholder": "Optional Access Key",

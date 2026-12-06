@@ -554,6 +554,8 @@ impl RemoteAppState {
             account.lease.as_ref().map(|l| l.user_id.clone()),
         ));
 
+        let ui_prefs_boot = load_ui_preferences(&data_dir);
+        kuku_remote::set_prefer_official_relay_only(ui_prefs_boot.prefer_official_relay_only);
         let standby_sh_config = kuku_remote::load_standby_self_hosted(&data_dir);
         let _has_self_hosted = standby_sh_config.is_some()
             || !kuku_remote::load_self_hosted_relays(&data_dir).is_empty();
@@ -957,6 +959,8 @@ pub struct UiPreferencesView {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    #[serde(default)]
+    pub prefer_official_relay_only: bool,
 }
 
 fn sanitize_pref_token(raw: &str) -> Option<String> {
@@ -985,6 +989,7 @@ pub(crate) fn save_ui_preferences(
     data_dir: &Path,
     language: Option<&str>,
     theme: Option<&str>,
+    prefer_official_relay_only: Option<bool>,
 ) -> UiPreferencesView {
     let mut prefs = load_ui_preferences(data_dir);
     if let Some(lang) = language.and_then(sanitize_pref_token) {
@@ -992,6 +997,10 @@ pub(crate) fn save_ui_preferences(
     }
     if let Some(th) = theme.and_then(sanitize_pref_token) {
         prefs.theme = Some(th);
+    }
+    if let Some(flag) = prefer_official_relay_only {
+        prefs.prefer_official_relay_only = flag;
+        kuku_remote::set_prefer_official_relay_only(flag);
     }
     if let Ok(json) = serde_json::to_string_pretty(&prefs) {
         let tmp = data_dir.join("ui_preferences.json.tmp");
