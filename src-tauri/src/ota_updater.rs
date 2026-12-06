@@ -46,8 +46,16 @@ use std::sync::Mutex;
 /// Cargo feature, `KUKU_COMMUNITY_BUILD=1`, or standalone open-source checkout without
 /// `KUKU_OFFICIAL_RELEASE=1`), preventing official Split OTA bundles from overwriting custom code.
 pub const fn is_community_build() -> bool {
-    let raw = env!("KUKU_IS_COMMUNITY_BUILD").as_bytes();
-    raw.len() == 1 && raw[0] == b'1'
+    if cfg!(feature = "community-build") {
+        return true;
+    }
+    match option_env!("KUKU_IS_COMMUNITY_BUILD") {
+        Some(raw) => {
+            let b = raw.as_bytes();
+            b.len() == 1 && b[0] == b'1'
+        }
+        None => false,
+    }
 }
 
 /// Compile-time & runtime gate enforcing User Rule #1 (Store `controller` APK disables hot-update),

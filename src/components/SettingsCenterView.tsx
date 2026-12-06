@@ -271,6 +271,21 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
   const [confirmSignOutDeviceId, setConfirmSignOutDeviceId] = useState<string | null>(null);
   const [dynNetProfile, setDynNetProfile] = useState<DynamicNetworkProfile | null>(null);
   const [syncingNetProfile, setSyncingNetProfile] = useState(false);
+  const [preferOfficialRelayOnly, setPreferOfficialRelayOnly] = useState(false);
+
+  useEffect(() => {
+    void remoteApi
+      .getUiPreferences()
+      .then((prefs) => {
+        setPreferOfficialRelayOnly(Boolean(prefs?.prefer_official_relay_only));
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleTogglePreferOfficialRelayOnly = useCallback((next: boolean) => {
+    setPreferOfficialRelayOnly(next);
+    void remoteApi.syncUiPreferences(null, null, next).catch(() => {});
+  }, []);
   const [mcpGateway, setMcpGateway] = useState<RemoteMcpGatewayStatus | null>(null);
   const [mcpCopiedNotice, setMcpCopiedNotice] = useState(false);
   const [mcpEmergencyPaused, setMcpEmergencyPaused] = useState(false);
@@ -1576,6 +1591,33 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </button>
                   </div>
                 ))}
+                <label
+                  style={{
+                    display: "flex",
+                    alignItems: "flex-start",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    marginTop: 4,
+                    paddingTop: 8,
+                    borderTop: "1px solid var(--border-subtle)",
+                    cursor: "pointer",
+                  }}
+                >
+                  <span style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+                    <span style={{ fontSize: 13, fontWeight: 600 }}>
+                      {t("hosts.preferOfficialRelayTitle")}
+                    </span>
+                    <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                      {t("hosts.preferOfficialRelayDesc")}
+                    </span>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={preferOfficialRelayOnly}
+                    onChange={(e) => handleTogglePreferOfficialRelayOnly(e.target.checked)}
+                    style={{ marginTop: 3, width: 16, height: 16, flexShrink: 0 }}
+                  />
+                </label>
               </div>
             </>
           )}

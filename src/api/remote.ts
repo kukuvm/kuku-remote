@@ -293,17 +293,35 @@ export const remoteApi = {
     });
   },
 
-  getUiPreferences(): Promise<{ language?: string | null; theme?: string | null }> {
-    return invoke<{ language?: string | null; theme?: string | null }>("get_ui_preferences");
+  getUiPreferences(): Promise<{
+    language?: string | null;
+    theme?: string | null;
+    prefer_official_relay_only?: boolean;
+  }> {
+    return invoke<{
+      language?: string | null;
+      theme?: string | null;
+      prefer_official_relay_only?: boolean;
+    }>("get_ui_preferences");
   },
 
   syncUiPreferences(
     language?: string | null,
-    theme?: string | null
-  ): Promise<{ language?: string | null; theme?: string | null }> {
-    return invoke<{ language?: string | null; theme?: string | null }>("sync_ui_preferences", {
+    theme?: string | null,
+    preferOfficialRelayOnly?: boolean | null
+  ): Promise<{
+    language?: string | null;
+    theme?: string | null;
+    prefer_official_relay_only?: boolean;
+  }> {
+    return invoke<{
+      language?: string | null;
+      theme?: string | null;
+      prefer_official_relay_only?: boolean;
+    }>("sync_ui_preferences", {
       language: language ?? null,
       theme: theme ?? null,
+      preferOfficialRelayOnly: preferOfficialRelayOnly ?? null,
     });
   },
 

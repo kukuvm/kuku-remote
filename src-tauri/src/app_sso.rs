@@ -6,6 +6,7 @@
 //! PKCE-verified `CloudLoginResponse` to `KuKu Remote` with zero tokens ever exposed in URLs.
 
 use std::sync::{Mutex, OnceLock};
+#[cfg(not(mobile))]
 use std::time::Duration;
 
 use kuku_proto::{

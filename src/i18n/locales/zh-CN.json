@@ -176,6 +176,8 @@
     "relaySectionTitle": "中继路线（P2P 直连优先）",
     "officialNodeAuto": "官方节点（自动择优）",
     "selfHostedDisabledOpt": "跨网默认走官方验签节点",
+    "preferOfficialRelayTitle": "仅使用官方自营骨干节点",
+    "preferOfficialRelayDesc": "开启后跨网中继不再调度社区贡献加速节点（所有中继均全程端到端加密，仅自营节点适合严格合规场景）",
     "selfHostedNamePlaceholder": "自建节点名称（如 公司VPS）",
     "selfHostedUrlPlaceholder": "ws://你的节点IP:17690",
     "selfHostedKeyPlaceholder": "访问密钥（可选）",

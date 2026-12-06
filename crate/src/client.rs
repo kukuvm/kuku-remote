@@ -1240,6 +1240,7 @@ struct UdpFastEndpoint {
     cipher: Arc<crate::udp_fast::KrpUdpCipher>,
     peer_addr: std::net::SocketAddr,
     rebind_tx: watch::Sender<u64>,
+    relay_meter: Option<Arc<crate::ws::RelayByteMeter>>,
 }
 
 static RECONNECT_TICKET_CACHE: std::sync::OnceLock<RwLock<HashMap<String, (String, Instant)>>> =
@@ -2047,6 +2048,14 @@ impl KrpRemoteClient {
         let mut udp_used_physical_bind = false;
         let mut udp_initial_allowed = false;
         let mut shared_udp_fast_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
+        let relay_ctrl_meter: Option<Arc<crate::ws::RelayByteMeter>> = if via_relay {
+            crate::udp_fast::parse_relay_ws_info(endpoint).and_then(|(rsid, _, _)| {
+                let (base_sid, _) = kuku_proto::split_relay_substream_sid(&rsid);
+                crate::ws::lookup_relay_byte_meter(base_sid, "controller")
+            })
+        } else {
+            None
+        };
         if let (Some(uport), Some(ukey_hex)) = (welcome_udp_port.filter(|&p| p > 0), welcome_udp_key.as_deref())
             && let Some((ukey, _)) = crate::udp_fast::parse_udp_session_key(ukey_hex)
                 && let Ok(ucipher) = crate::udp_fast::KrpUdpCipher::new(&ukey) {
@@ -2059,8 +2068,14 @@ impl KrpRemoteClient {
                             cipher: Arc::new(ucipher),
                             peer_addr: su.peer_addr,
                             rebind_tx,
+                            relay_meter: relay_ctrl_meter.clone(),
                         }));
-                    } else if let Some(peer_sock) = crate::udp_fast::resolve_udp_endpoint_addr(endpoint, uport) {
+                    } else if let Some(peer_sock) = crate::udp_fast::resolve_udp_endpoint_addr(endpoint, uport)
+                        .filter(|sa| {
+                            !crate::ws::is_marked_public_wan_relay_target(endpoint)
+                                || !crate::ws::is_non_global_relay_ip(sa.ip())
+                        })
+                    {
                         udp_initial_allowed = crate::preflight::execute_udp_preflight().allows_peer(peer_sock);
                         if let Some((tok_udp, used_phys)) =
                             bind_connected_client_udp_socket_with_mode(peer_sock, !via_relay)
@@ -2072,6 +2087,7 @@ impl KrpRemoteClient {
                                 cipher: Arc::new(ucipher),
                                 peer_addr: peer_sock,
                                 rebind_tx,
+                                relay_meter: relay_ctrl_meter,
                             }));
                         }
                     }
@@ -2225,8 +2241,11 @@ impl KrpRemoteClient {
                             &ep_probe.cipher,
                             now_ms,
                             rx_ok,
-                        ) {
-                            let _ = sock_probe.send(&probe).await;
+                        )
+                            && sock_probe.send(&probe).await.is_ok()
+                            && let Some(ref m) = ep_probe.relay_meter
+                        {
+                            m.tx_bytes.fetch_add(probe.len() as u64, Ordering::Relaxed);
                         }
                     }
                     // Automatic Virtual-NIC Fallback: if initial physical-NIC KRP-UDP probe did not
@@ -2276,8 +2295,11 @@ impl KrpRemoteClient {
                                         &ep_probe.cipher,
                                         now_ms,
                                         rx_ok,
-                                    ) {
-                                        let _ = sock_probe.send(&probe).await;
+                                    )
+                                        && sock_probe.send(&probe).await.is_ok()
+                                        && let Some(ref m) = ep_probe.relay_meter
+                                    {
+                                        m.tx_bytes.fetch_add(probe.len() as u64, Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -2321,10 +2343,15 @@ impl KrpRemoteClient {
                                 &ep_probe.cipher,
                                 now_ms,
                                 true,
-                            )
-                                && sock_probe.send(&probe).await.is_err() {
+                            ) {
+                                if sock_probe.send(&probe).await.is_ok() {
+                                    if let Some(ref m) = ep_probe.relay_meter {
+                                        m.tx_bytes.fetch_add(probe.len() as u64, Ordering::Relaxed);
+                                    }
+                                } else {
                                     cli_probe.rebind_udp_fast_path();
                                 }
+                            }
                         }
                     }
                 }
@@ -2357,6 +2384,9 @@ impl KrpRemoteClient {
                     else {
                         return;
                     };
+                    if let Some(ref m) = ep_rx.relay_meter {
+                        m.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    }
                     *last_udp_rx = Instant::now();
                     let newly_activated = !cli_udp.udp_active.swap(true, Ordering::Relaxed);
                     if newly_activated {
@@ -2366,8 +2396,12 @@ impl KrpRemoteClient {
                             &ep_rx.cipher,
                             confirm_ms,
                             true,
-                        ) {
-                            let _ = cur_sock.try_send(&confirm_pkt);
+                        )
+                            && cur_sock.try_send(&confirm_pkt).is_ok()
+                            && let Some(ref m) = ep_rx.relay_meter
+                        {
+                            m.tx_bytes
+                                .fetch_add(confirm_pkt.len() as u64, Ordering::Relaxed);
                         }
                     }
                     match kind {
@@ -2396,8 +2430,12 @@ impl KrpRemoteClient {
                                     &ep_rx.cipher,
                                     nack_seq,
                                     &missing_idxs,
-                                ) {
-                                    let _ = cur_sock.try_send(&nack_pkt);
+                                )
+                                    && cur_sock.try_send(&nack_pkt).is_ok()
+                                    && let Some(ref m) = ep_rx.relay_meter
+                                {
+                                    m.tx_bytes
+                                        .fetch_add(nack_pkt.len() as u64, Ordering::Relaxed);
                                 }
                             }
                             if outcome.fec_recovered || outcome.rtx_recovered {
@@ -2446,8 +2484,12 @@ impl KrpRemoteClient {
                                     &ep_rx.cipher,
                                     nack_seq,
                                     &missing_idxs,
-                                ) {
-                                    let _ = cur_sock.try_send(&nack_pkt);
+                                )
+                                    && cur_sock.try_send(&nack_pkt).is_ok()
+                                    && let Some(ref m) = ep_rx.relay_meter
+                                {
+                                    m.tx_bytes
+                                        .fetch_add(nack_pkt.len() as u64, Ordering::Relaxed);
                                 }
                             }
                         }
@@ -3010,7 +3052,13 @@ impl KrpRemoteClient {
         let Ok(sock) = ep.sock.read() else {
             return false;
         };
-        sock.try_send(&dgram).is_ok()
+        let sent = sock.try_send(&dgram).is_ok();
+        if sent
+            && let Some(ref m) = ep.relay_meter
+        {
+            m.tx_bytes.fetch_add(dgram.len() as u64, Ordering::Relaxed);
+        }
+        sent
     }
 
     /// Non-blocking binary input dispatch (`< 0.05ms` hot path; prefers zero-HOL `KRP-UDP` when active).

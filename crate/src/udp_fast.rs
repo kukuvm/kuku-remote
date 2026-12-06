@@ -1464,6 +1464,7 @@ pub struct HostUdpMux {
     pub local_port: u16,
     pub relay_info: Option<(String, u16)>,
     relay_bind_target: Option<(SocketAddr, [u8; 16])>,
+    relay_meter: Option<Arc<crate::ws::RelayByteMeter>>,
     sessions: Mutex<HashMap<u64, Arc<HostUdpSessionSlot>>>,
     stream_acceptor: Option<Arc<crate::udp_stream::HostUdpStreamAcceptor>>,
     stun_waiters: Mutex<Vec<([u8; 12], tokio::sync::oneshot::Sender<SocketAddr>)>>,
@@ -1689,11 +1690,18 @@ impl HostUdpMux {
         } else {
             &self.socket
         };
-        match sock.try_send_to(dgram, addr) {
+        let res = match sock.try_send_to(dgram, addr) {
             Ok(n) => Ok(n),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => sock.send_to(dgram, addr).await,
             Err(e) => Err(e),
+        };
+        if let Ok(n) = res
+            && n > 0
+            && let Some(ref m) = self.relay_meter
+        {
+            m.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
         }
+        res
     }
 
     pub fn bind_matching(tcp_bind_ip: std::net::IpAddr, preferred_port: u16) -> Option<Arc<Self>> {
@@ -1727,6 +1735,7 @@ impl HostUdpMux {
             local_port,
             relay_info: None,
             relay_bind_target: None,
+            relay_meter: None,
             sessions: Mutex::new(HashMap::new()),
             stream_acceptor: Some(acceptor),
             stun_waiters: Mutex::new(Vec::new()),
@@ -1988,12 +1997,15 @@ impl HostUdpMux {
         let sock = UdpSocket::from_std(std_sock).ok()?;
         let host_mac = derive_relay_udp_bind_mac(true, &relay_sid, &host_token);
         let prebind_sid = derive_relay_udp_session_id(&relay_sid);
+        let (base_sid, _) = kuku_proto::split_relay_substream_sid(&relay_sid);
+        let relay_meter = crate::ws::lookup_relay_byte_meter(base_sid, "host");
         let mux = Arc::new(Self {
             socket: Arc::new(sock),
             socket_v6: None,
             local_port,
             relay_info: Some((relay_sid, relay_port)),
             relay_bind_target: Some((relay_addr, host_mac)),
+            relay_meter,
             sessions: Mutex::new(HashMap::new()),
             stream_acceptor: None,
             stun_waiters: Mutex::new(Vec::new()),
@@ -2102,6 +2114,9 @@ impl HostUdpMux {
                     else {
                         continue;
                     };
+                    if let Some(ref m) = mux_rx.relay_meter {
+                        m.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    }
                     let had_recent_flow = slot.has_recent_rx(Duration::from_millis(2500));
                     slot.record_authenticated_rx(peer, wire_seq, is_newest_seq);
                     match kind {
