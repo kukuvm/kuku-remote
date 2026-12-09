@@ -41,7 +41,7 @@ pub(crate) fn rustls_client_config() -> io::Result<Arc<rustls::ClientConfig>> {
 /// on Android where `rustls-platform-verifier-android` is not JVM-initialized by Tauri, and for
 /// pooled multi-connection OTA range downloads (clones the shared `ClientConfig` so TLS 1.3 session
 /// tickets resume in 0-RTT across parallel range workers while matching `reqwest`'s HTTP/1.1 codec).
-pub(crate) fn rustls_http_client_config() -> io::Result<rustls::ClientConfig> {
+pub fn rustls_http_client_config() -> io::Result<rustls::ClientConfig> {
     let mut cfg = (*rustls_client_config()?).clone();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(cfg)

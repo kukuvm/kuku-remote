@@ -1496,7 +1496,7 @@ mod macos_vt {
             let even_w = (width & !1).max(16);
             let even_h = (height & !1).max(16);
             let fps_clamped = fps.clamp(1, 144);
-            let bps_clamped = bitrate_bps.clamp(100_000, 40_000_000);
+            let bps_clamped = bitrate_bps.clamp(100_000, 60_000_000);
 
             let mut slot = Box::new(CallbackSlot {
                 is_hevc: prefer_hevc,
@@ -1734,7 +1734,7 @@ mod macos_vt {
         }
 
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
-            let clamped = bitrate_bps.clamp(100_000, 40_000_000);
+            let clamped = bitrate_bps.clamp(100_000, 60_000_000);
             if clamped.abs_diff(self.bitrate_bps) < 35_000 {
                 return;
             }
@@ -1897,6 +1897,14 @@ mod macos_vt {
         /// Drains any additional already-encoded access units queued from a multi-output hardware MFT tick.
         pub fn take_pending_output(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
             None
+        }
+
+        /// Polls non-blocking pending hardware encoder outputs without submitting a new input frame.
+        #[allow(clippy::type_complexity)]
+        pub fn poll_pending_outputs(
+            &mut self,
+        ) -> Result<Option<(Vec<u8>, bool, u32, u32)>, String> {
+            Ok(self.take_pending_output())
         }
 
         /// Hardware-encodes an RGBA8888 frame into Annex-B H.264/HEVC bytes (`(annex_b, is_keyframe)`).
@@ -2092,6 +2100,7 @@ mod win_mf {
         pending_outputs: std::collections::VecDeque<(Vec<u8>, bool)>,
         need_input_credits: u32,
         async_empty_streak: u32,
+        sync_empty_streak: u32,
         has_emitted_any_frame: bool,
         pending_force_idr: bool,
         awaiting_forced_kf_output: bool,
@@ -2208,12 +2217,12 @@ mod win_mf {
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
                 // Tight 1.25x peak cap prevents multi-frame VBR bursts from queueing on WAN/Relay.
                 let max_bps =
-                    ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 45_000_000) as u32;
+                    ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 75_000_000) as u32;
                 let v_max = make_variant_u32(max_bps);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
                 // CRITICAL: H.264 `CODECAPI_AVEncCommonBufferSize` is in BYTES (not bits!).
-                // `bps / 24` bytes == `(bps / 3)` bits (333ms HRD/CPB window; floor 64 KiB, cap 1.5 MB).
-                let vbv_bytes = (bps_clamped / 24).clamp(64 * 1024, 1_500_000);
+                // `bps / 24` bytes == `(bps / 3)` bits (333ms HRD/CPB window; floor 64 KiB, cap 2.5 MB).
+                let vbv_bytes = (bps_clamped / 24).clamp(64 * 1024, 2_500_000);
                 let v_vbv = make_variant_u32(vbv_bytes);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
 
@@ -2357,7 +2366,7 @@ mod win_mf {
             let orig_even_h = (height & !1).max(16);
             let fps_clamped = fps.clamp(1, 144);
             let nominal_mft_fps = fps_clamped.max(15);
-            let bps_clamped = bitrate_bps.clamp(100_000, 35_000_000);
+            let bps_clamped = bitrate_bps.clamp(100_000, 60_000_000);
 
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -2654,6 +2663,7 @@ mod win_mf {
                     pending_outputs: std::collections::VecDeque::with_capacity(8),
                     need_input_credits: 0,
                     async_empty_streak: 0,
+                    sync_empty_streak: 0,
                     has_emitted_any_frame: false,
                     pending_force_idr: true,
                     awaiting_forced_kf_output: true,
@@ -2748,7 +2758,7 @@ mod win_mf {
         }
 
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
-            let clamped = bitrate_bps.clamp(100_000, 35_000_000);
+            let clamped = bitrate_bps.clamp(100_000, 60_000_000);
             if clamped.abs_diff(self.bitrate_bps) < 40_000 {
                 return;
             }
@@ -2820,6 +2830,119 @@ mod win_mf {
             self.pending_outputs
                 .pop_front()
                 .map(|(b, k)| (b, k, self.width, self.height))
+        }
+
+        /// Polls non-blocking pending Async/Sync MFT encoder outputs without submitting a new input frame.
+        #[allow(clippy::type_complexity)]
+        pub fn poll_pending_outputs(
+            &mut self,
+        ) -> Result<Option<(Vec<u8>, bool, u32, u32)>, String> {
+            if self.is_async_mft && !self.is_shut_down {
+                use windows::Win32::Media::MediaFoundation::{
+                    METransformHaveOutput, METransformNeedInput, MF_EVENT_FLAG_NO_WAIT,
+                };
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    if let Some(eg) = self.event_gen.clone() {
+                        let mut have_output_count = 0u32;
+                        for _ in 0..32 {
+                            let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) else {
+                                break;
+                            };
+                            let et = ev.GetType().unwrap_or(0);
+                            if et == METransformNeedInput.0 as u32 {
+                                self.need_input_credits = self.need_input_credits.saturating_add(1);
+                            } else if et == METransformHaveOutput.0 as u32 {
+                                have_output_count = have_output_count.saturating_add(1);
+                            }
+                        }
+                        if have_output_count > 0 {
+                            self.drain_async_outputs_once(&mut have_output_count)?;
+                        }
+                    }
+                }
+            }
+            let out = self.take_pending_output();
+            if out.is_some() {
+                self.async_empty_streak = 0;
+                self.sync_empty_streak = 0;
+                self.has_emitted_any_frame = true;
+            }
+            Ok(out)
+        }
+
+        unsafe fn drain_async_outputs_once(
+            &mut self,
+            have_output_count: &mut u32,
+        ) -> Result<(), String> {
+            unsafe {
+                while *have_output_count > 0 {
+                    *have_output_count -= 1;
+                    let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: 0,
+                        pSample: ManuallyDrop::new(None),
+                        dwStatus: 0,
+                        pEvents: ManuallyDrop::new(None),
+                    }];
+                    let mut status: u32 = 0;
+                    let res = self.transform.ProcessOutput(0, &mut out_data, &mut status);
+                    let out_sample_opt = ManuallyDrop::take(&mut out_data[0].pSample);
+                    let _ = ManuallyDrop::take(&mut out_data[0].pEvents);
+                    match res {
+                        Ok(()) => {
+                            if let Some(out_sample) = out_sample_opt {
+                                let clean_pt = out_sample
+                                    .GetUINT32(&MFSampleExtension_CleanPoint)
+                                    .unwrap_or(0)
+                                    != 0;
+                                let contig = out_sample
+                                    .ConvertToContiguousBuffer()
+                                    .map_err(|e| format!("Async MFT ConvertToContiguousBuffer failed: {e}"))?;
+                                let mut out_ptr: *mut u8 = ptr::null_mut();
+                                let mut cur_len: u32 = 0;
+                                contig
+                                    .Lock(&mut out_ptr, None, Some(&mut cur_len))
+                                    .map_err(|e| format!("Async MFT buffer Lock failed: {e}"))?;
+                                let raw_bytes = if !out_ptr.is_null() && cur_len > 0 {
+                                    std::slice::from_raw_parts(out_ptr, cur_len as usize).to_vec()
+                                } else {
+                                    Vec::new()
+                                };
+                                let _ = contig.Unlock();
+                                if let Some((annex_b, is_kf)) =
+                                    super::normalize_mf_h264_annex_b_with_clean_point(
+                                        &raw_bytes,
+                                        &mut self.cached_sps,
+                                        &mut self.cached_pps,
+                                        clean_pt,
+                                    )
+                                {
+                                    // Preserve EVERY emitted P-frame in exact DPB order!
+                                    self.push_encoded_unit(annex_b, is_kf);
+                                }
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                            if let Ok(new_out) = self.transform.GetOutputAvailableType(0, 0) {
+                                let _ = self.transform.SetOutputType(0, &new_out, 0);
+                                Self::cache_sequence_header_from_media_type(
+                                    &new_out,
+                                    &mut self.cached_sps,
+                                    &mut self.cached_pps,
+                                );
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                            *have_output_count = 0;
+                            break;
+                        }
+                        Err(e) => {
+                            return Err(format!("Async MFT ProcessOutput failed: {e}"));
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
 
         unsafe fn drain_sync_outputs(&mut self) -> Result<(), String> {
@@ -3018,7 +3141,9 @@ mod win_mf {
                     };
                     if let Some(eg) = self.event_gen.clone() {
                         let mut have_output_count = 0u32;
-                        // 1. Harvest all non-blocking events without ever discarding NeedInput credits!
+                        // 1. Harvest all non-blocking events without ever discarding NeedInput credits,
+                        //    and drain any ready outputs BEFORE checking/waiting on `need_input_credits`
+                        //    so hardware MFT output surface slots recycle into input credits immediately!
                         for _ in 0..32 {
                             let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) else {
                                 break;
@@ -3028,6 +3153,21 @@ mod win_mf {
                                 self.need_input_credits = self.need_input_credits.saturating_add(1);
                             } else if et == METransformHaveOutput.0 as u32 {
                                 have_output_count = have_output_count.saturating_add(1);
+                            }
+                        }
+                        if have_output_count > 0 {
+                            self.drain_async_outputs_once(&mut have_output_count)?;
+                            while let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                                let et = ev.GetType().unwrap_or(0);
+                                if et == METransformNeedInput.0 as u32 {
+                                    self.need_input_credits =
+                                        self.need_input_credits.saturating_add(1);
+                                } else if et == METransformHaveOutput.0 as u32 {
+                                    have_output_count = have_output_count.saturating_add(1);
+                                }
+                            }
+                            if have_output_count > 0 {
+                                self.drain_async_outputs_once(&mut have_output_count)?;
                             }
                         }
                         // 2. Wall-clock bounded wait (<= 3ms; zero-sleep spin-yield for first 400µs)
@@ -3050,6 +3190,9 @@ mod win_mf {
                                         have_output_count = have_output_count.saturating_add(1);
                                     }
                                 }
+                                if have_output_count > 0 {
+                                    self.drain_async_outputs_once(&mut have_output_count)?;
+                                }
                             }
                         }
 
@@ -3068,9 +3211,14 @@ mod win_mf {
 
                         // 3. Sub-millisecond spin-yield (<1ms NVENC/AMF/QSV steady-state), with a
                         // 45ms warmup ceiling on Frame 0 (post-connect / post-resolution-rebuild)
-                        // that seamlessly loops past `MF_E_TRANSFORM_STREAM_CHANGE` to collect the
-                        // very first `SPS + PPS + IDR` access unit in a single call!
-                        let max_wait_ms = if self.has_emitted_any_frame { 8 } else { 45 };
+                        // and a 28ms ceiling when awaiting a forced mid-stream 1080p/2K/4K IDR!
+                        let max_wait_ms = if !self.has_emitted_any_frame {
+                            45
+                        } else if self.awaiting_forced_kf_output {
+                            28
+                        } else {
+                            8
+                        };
                         let t_out = std::time::Instant::now();
                         let mut fed_cold_primer = false;
                         loop {
@@ -3084,78 +3232,13 @@ mod win_mf {
                                 }
                             }
 
-                            while have_output_count > 0 {
-                                have_output_count -= 1;
-                                let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
-                                    dwStreamID: 0,
-                                    pSample: ManuallyDrop::new(None),
-                                    dwStatus: 0,
-                                    pEvents: ManuallyDrop::new(None),
-                                }];
-                                let mut status: u32 = 0;
-                                let res =
-                                    self.transform.ProcessOutput(0, &mut out_data, &mut status);
-                                let out_sample_opt = ManuallyDrop::take(&mut out_data[0].pSample);
-                                let _ = ManuallyDrop::take(&mut out_data[0].pEvents);
-                                match res {
-                                    Ok(()) => {
-                                        if let Some(out_sample) = out_sample_opt {
-                                            let clean_pt = out_sample
-                                                .GetUINT32(&MFSampleExtension_CleanPoint)
-                                                .unwrap_or(0)
-                                                != 0;
-                                            if let Ok(contig) =
-                                                out_sample.ConvertToContiguousBuffer()
-                                            {
-                                                let mut out_ptr: *mut u8 = ptr::null_mut();
-                                                let mut cur_len: u32 = 0;
-                                                if contig
-                                                    .Lock(&mut out_ptr, None, Some(&mut cur_len))
-                                                    .is_ok()
-                                                {
-                                                    let raw_bytes =
-                                                        if !out_ptr.is_null() && cur_len > 0 {
-                                                            std::slice::from_raw_parts(
-                                                                out_ptr,
-                                                                cur_len as usize,
-                                                            )
-                                                            .to_vec()
-                                                        } else {
-                                                            Vec::new()
-                                                        };
-                                                    let _ = contig.Unlock();
-                                                    if let Some((annex_b, is_kf)) =
-                                                        super::normalize_mf_h264_annex_b_with_clean_point(
-                                                            &raw_bytes,
-                                                            &mut self.cached_sps,
-                                                            &mut self.cached_pps,
-                                                            clean_pt,
-                                                        )
-                                                    {
-                                                        // Preserve EVERY emitted P-frame in exact DPB order!
-                                                        self.push_encoded_unit(annex_b, is_kf);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                                        if let Ok(new_out) =
-                                            self.transform.GetOutputAvailableType(0, 0)
-                                        {
-                                            let _ = self.transform.SetOutputType(0, &new_out, 0);
-                                            Self::cache_sequence_header_from_media_type(
-                                                &new_out,
-                                                &mut self.cached_sps,
-                                                &mut self.cached_pps,
-                                            );
-                                        }
-                                    }
-                                    _ => {}
-                                }
+                            if have_output_count > 0 {
+                                self.drain_async_outputs_once(&mut have_output_count)?;
                             }
 
-                            if !self.pending_outputs.is_empty() || !fed_input {
+                            let has_satisfied_output = !self.pending_outputs.is_empty()
+                                && (!force_keyframe || !self.awaiting_forced_kf_output);
+                            if has_satisfied_output || !fed_input {
                                 break;
                             }
                             let elapsed = t_out.elapsed();
@@ -3257,8 +3340,13 @@ mod win_mf {
 
                 self.drain_sync_outputs()?;
                 if let Some((annex_b, is_kf)) = self.pending_outputs.pop_front() {
+                    self.sync_empty_streak = 0;
                     self.has_emitted_any_frame = true;
                     return Ok((annex_b, is_kf, self.width, self.height));
+                }
+                self.sync_empty_streak = self.sync_empty_streak.saturating_add(1);
+                if self.sync_empty_streak >= 12 {
+                    return Err("Sync MFT produced 12 consecutive empty outputs".into());
                 }
                 Ok((Vec::new(), false, self.width, self.height))
             }
@@ -3326,6 +3414,13 @@ mod stub_vt {
 
         pub fn take_pending_output(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
             None
+        }
+
+        #[allow(clippy::type_complexity)]
+        pub fn poll_pending_outputs(
+            &mut self,
+        ) -> Result<Option<(Vec<u8>, bool, u32, u32)>, String> {
+            Ok(self.take_pending_output())
         }
 
         pub fn encode_rgba(

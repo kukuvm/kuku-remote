@@ -144,6 +144,65 @@ struct BITMAP {
     bm_bits: *mut c_void,
 }
 
+#[repr(C)]
+#[allow(clippy::upper_case_acronyms)]
+struct GUITHREADINFO {
+    cb_size: u32,
+    flags: u32,
+    hwnd_active: *mut c_void,
+    hwnd_focus: *mut c_void,
+    hwnd_capture: *mut c_void,
+    hwnd_menu_owner: *mut c_void,
+    hwnd_move_size: *mut c_void,
+    hwnd_caret: *mut c_void,
+    rc_caret: RECT,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinLuid {
+    low_part: u32,
+    high_part: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinTokenPrivileges {
+    privilege_count: u32,
+    luid: WinLuid,
+    attributes: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SystemPowerCapabilitiesRaw {
+    power_button_present: u8,
+    sleep_button_present: u8,
+    lid_present: u8,
+    system_s1: u8,
+    system_s2: u8,
+    system_s3: u8,
+    system_s4: u8,
+    system_s5: u8,
+    hiber_file_present: u8,
+    full_wake: u8,
+    video_dim_present: u8,
+    apm_present: u8,
+    ups_present: u8,
+    thermal_control: u8,
+    processor_throttle: u8,
+    processor_min_throttle: u8,
+    processor_max_throttle: u8,
+    fast_system_s4: u8,
+    hiberboot: u8,
+    wake_alarm_present: u8,
+    ao_ac: u8,
+    disk_spin_down: u8,
+    hiber_file_type: u8,
+    ao_ac_connectivity_supported: u8,
+    _reserved_tail: [u8; 128],
+}
+
 const SM_XVIRTUALSCREEN: i32 = 76;
 const SM_YVIRTUALSCREEN: i32 = 77;
 const SM_CXVIRTUALSCREEN: i32 = 78;
@@ -176,6 +235,18 @@ unsafe extern "system" {
     fn EmptyClipboard() -> i32;
     fn GetClipboardData(u_format: u32) -> *mut c_void;
     fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+    fn GetClipboardSequenceNumber() -> u32;
+    fn IsClipboardFormatAvailable(format: u32) -> i32;
+    fn GetGUIThreadInfo(id_thread: u32, pgui: *mut GUITHREADINFO) -> i32;
+    fn SendMessageTimeoutW(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+        fu_flags: u32,
+        u_timeout: u32,
+        lpdw_result: *mut usize,
+    ) -> isize;
     fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> *mut c_void;
     fn CloseDesktop(h_desktop: *mut c_void) -> i32;
     fn SetProcessDPIAware() -> i32;
@@ -292,7 +363,33 @@ unsafe extern "system" {
         n_length: u32,
         lpn_length_needed: *mut u32,
     ) -> i32;
+    fn SetWinEventHook(
+        event_min: u32,
+        event_max: u32,
+        hmod_win_event_proc: *mut c_void,
+        pfn_win_event_proc: WinEventProc,
+        id_process: u32,
+        id_thread: u32,
+        dw_flags: u32,
+    ) -> *mut c_void;
+    fn UnhookWinEvent(h_win_event_hook: *mut c_void) -> i32;
+    fn SendNotifyMessageW(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> i32;
 }
+
+type WinEventProc = unsafe extern "system" fn(
+    h_win_event_hook: *mut c_void,
+    event: u32,
+    hwnd: *mut c_void,
+    id_object: i32,
+    id_child: i32,
+    id_event_thread: u32,
+    dwms_event_time: u32,
+);
 
 #[link(name = "winmm")]
 unsafe extern "system" {
@@ -342,6 +439,7 @@ unsafe extern "system" {
     fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
     fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
     fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+    fn GlobalSize(h_mem: *mut c_void) -> usize;
     fn GlobalUnlock(h_mem: *mut c_void) -> i32;
     fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
@@ -1797,6 +1895,9 @@ struct WinDxgiState {
     loss_streak: u8,
     loss_monitor_id: String,
     prefer_wgc_monitor_id: Option<String>,
+    last_frame_ms: u64,
+    last_stall_probe_ms: u64,
+    silent_stall_streak: u8,
 }
 
 // ========================================================================
@@ -2293,10 +2394,26 @@ extern "system" fn topology_watch_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+unsafe extern "system" fn win_desktop_switch_event_proc(
+    _h_win_event_hook: *mut c_void,
+    _event: u32,
+    _hwnd: *mut c_void,
+    _id_object: i32,
+    _id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    // Invalidate the 16ms desktop cache immediately on `EVENT_SYSTEM_DESKTOPSWITCH` (`0x0020`)
+    // and wake all VBlank capture threads in `<1ms` when Windows switches `Default <-> Winlogon`!
+    WIN_SECURE_DESK_CACHE_MS.store(0, Ordering::Release);
+    wake_all_win_vblank_workers(true);
+    notify_win_frame_waiters();
+}
+
 /// Spawns a dedicated 0% CPU hidden top-level `WS_POPUP` watcher thread (`KuKuTopologyWatchWnd`)
 /// so Windows broadcast display/DPI/hotplug notifications (`WM_DISPLAYCHANGE`, `WM_DPICHANGED`)
-/// invalidate `WIN_MONITOR_CACHE` and push `TargetsSnapshot` in `<1ms` while keeping VBlank
-/// capture threads 100% HWND-free!
+/// and `EVENT_SYSTEM_DESKTOPSWITCH` (`Default <-> Winlogon`) wake VBlank capture threads in `<1ms`
+/// while keeping VBlank capture threads 100% HWND-free!
 fn ensure_win_display_topology_watcher() {
     if cfg!(test) {
         return;
@@ -2315,6 +2432,8 @@ fn ensure_win_display_topology_watcher() {
                 const WS_POPUP: u32 = 0x8000_0000;
                 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
                 const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+                const EVENT_SYSTEM_DESKTOPSWITCH: u32 = 0x0020;
+                const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
                 let h_inst = GetModuleHandleW(ptr::null());
                 let class_name: Vec<u16> = "KuKuTopologyWatchWnd\0".encode_utf16().collect();
                 let title: Vec<u16> = "KuKuTopologyWatch\0".encode_utf16().collect();
@@ -2351,10 +2470,22 @@ fn ensure_win_display_topology_watcher() {
                     WIN_TOPOLOGY_WATCHER_STARTED.store(false, Ordering::Release);
                     return;
                 }
+                let desk_hook = SetWinEventHook(
+                    EVENT_SYSTEM_DESKTOPSWITCH,
+                    EVENT_SYSTEM_DESKTOPSWITCH,
+                    ptr::null_mut(),
+                    win_desktop_switch_event_proc,
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                );
                 let mut msg: WINMSG = zeroed();
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     let _ = TranslateMessage(&msg);
                     let _ = DispatchMessageW(&msg);
+                }
+                if !desk_hook.is_null() {
+                    let _ = UnhookWinEvent(desk_hook);
                 }
                 let _ = DestroyWindow(hwnd);
             }
@@ -3370,6 +3501,31 @@ unsafe extern "system" fn win_console_ctrl_cleanup_handler(ctrl_type: u32) -> i3
     0
 }
 
+/// Lightweight DPI + 1ms timer setup for background `SYSTEM` helper/worker processes without
+/// probing `GetDC(NULL)` on `Default` or spawning `netsh` firewall checks.
+pub fn init_worker_dpi_and_timer() {
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    unsafe {
+        let _ = timeBeginPeriod(1);
+        let _ = SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        let user32 = wide_z("user32.dll");
+        let hmod = GetModuleHandleW(user32.as_ptr());
+        if !hmod.is_null() {
+            let proc = GetProcAddress(hmod, c"SetProcessDpiAwarenessContext".as_ptr());
+            if !proc.is_null() {
+                let set_ctx: unsafe extern "system" fn(isize) -> i32 =
+                    std::mem::transmute(proc);
+                if set_ctx(-4) != 0 || set_ctx(-3) != 0 {
+                    enter_per_monitor_dpi_v2_thread();
+                    return;
+                }
+            }
+        }
+        let _ = SetProcessDPIAware();
+    }
+    enter_per_monitor_dpi_v2_thread();
+}
+
 pub fn init_process_dpi_awareness() {
     static CTRL_HANDLER_REGISTERED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
     let _ = CTRL_HANDLER_REGISTERED.get_or_init(|| unsafe {
@@ -3439,9 +3595,50 @@ pub fn init_process_dpi_awareness() {
 }
 
 static WIN_POWER_MASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static WIN_POWER_WORKER: std::sync::OnceLock<
+    std::sync::Arc<(std::sync::Mutex<u32>, std::sync::Condvar)>,
+> = std::sync::OnceLock::new();
 static WIN_SINGLE_INSTANCE_MUTEX: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+fn wake_sleeping_windows_display() {
+    if cfg!(test) {
+        return;
+    }
+    const HWND_BROADCAST: *mut c_void = 0xFFFF as *mut c_void;
+    const WM_SYSCOMMAND: u32 = 0x0112;
+    const SC_MONITORPOWER: usize = 0xF170;
+    unsafe {
+        // Power on DPMS-sleeping monitors (`lparam = -1`) without blocking if any top-level HWND is hung.
+        let _ = SendNotifyMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, -1);
+        if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && !is_secure_desktop_active_cached()
+        {
+            // Zero-delta relative mouse pulse wakes Windows 10/11 Modern Standby / DPMS display pipeline
+            // without shifting the cursor by even 1 pixel.
+            let pulse = INPUT {
+                r#type: INPUT_MOUSE,
+                u: INPUT_UNION {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouse_data: 0,
+                        dw_flags: MOUSEEVENTF_MOVE,
+                        time: 0,
+                        dw_extra_info: 0,
+                    },
+                },
+            };
+            let _ = SendInput(1, &pulse, size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+/// Applies Win32 `SetThreadExecutionState` on a dedicated immortal OS thread (`kuku-win-power`).
+///
+/// NOTE: `SetThreadExecutionState` is strictly per-thread in Win32 — calling it from short-lived
+/// Tokio/IPC worker threads causes Windows to drop `ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED` as
+/// soon as that worker thread exits, allowing background hosts to enter DPMS display sleep and
+/// freeze DXGI duplication!
 pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
@@ -3454,10 +3651,62 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     } else {
         ES_CONTINUOUS
     };
-    if WIN_POWER_MASK.swap(desired, std::sync::atomic::Ordering::Relaxed) != desired {
-        unsafe {
-            let _ = SetThreadExecutionState(desired);
-        }
+    let prev = WIN_POWER_MASK.swap(desired, std::sync::atomic::Ordering::AcqRel);
+    if cfg!(test) {
+        return;
+    }
+    let need_display_wake =
+        (desired & ES_DISPLAY_REQUIRED) != 0 && (prev & ES_DISPLAY_REQUIRED) == 0;
+    let pair = WIN_POWER_WORKER.get_or_init(|| {
+        let shared = std::sync::Arc::new((
+            std::sync::Mutex::new(desired),
+            std::sync::Condvar::new(),
+        ));
+        let worker_shared = std::sync::Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("kuku-win-power".into())
+            .spawn(move || {
+                let mut applied: u32 = 0;
+                loop {
+                    let next_mask = {
+                        let guard = worker_shared
+                            .0
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *guard != applied {
+                            *guard
+                        } else {
+                            let wait_dur = if (applied & (ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED))
+                                != 0
+                            {
+                                std::time::Duration::from_secs(45)
+                            } else {
+                                std::time::Duration::from_secs(3600)
+                            };
+                            let (ng, _) = worker_shared
+                                .1
+                                .wait_timeout(guard, wait_dur)
+                                .unwrap_or_else(|e| e.into_inner());
+                            *ng
+                        }
+                    };
+                    applied = next_mask;
+                    unsafe {
+                        let _ = SetThreadExecutionState(applied);
+                    }
+                }
+            });
+        shared
+    });
+    if prev != desired
+        && let Ok(mut g) = pair.0.lock()
+    {
+        *g = desired;
+        pair.1.notify_all();
+    }
+    if need_display_wake {
+        wake_sleeping_windows_display();
+        wake_capture(WIN_TARGET_CAPTURE_FPS.load(Ordering::Relaxed));
     }
 }
 
@@ -3552,7 +3801,7 @@ pub fn try_acquire_single_instance_or_signal_existing(
                         }
                     }
                 }
-                let helper_pid = crate::win_service::uac_helper_pid_if_known().unwrap_or(0);
+                let protected_pids = crate::win_service::uac_protected_pids();
                 let mut tk_args = vec![
                     "/F".to_owned(),
                     "/T".to_owned(),
@@ -3560,10 +3809,14 @@ pub fn try_acquire_single_instance_or_signal_existing(
                     format!("PID ne {}", std::process::id()),
                     "/FI".to_owned(),
                     "SERVICES eq N/A".to_owned(),
+                    "/FI".to_owned(),
+                    "USERNAME ne SYSTEM".to_owned(),
                 ];
-                if helper_pid > 0 && helper_pid != std::process::id() {
-                    tk_args.push("/FI".to_owned());
-                    tk_args.push(format!("PID ne {helper_pid}"));
+                for hp in protected_pids {
+                    if hp > 0 && hp != std::process::id() {
+                        tk_args.push("/FI".to_owned());
+                        tk_args.push(format!("PID ne {hp}"));
+                    }
                 }
                 tk_args.push("/IM".to_owned());
                 tk_args.push("kuku-remote-app.exe".to_owned());
@@ -3849,9 +4102,10 @@ pub fn is_process_elevated() -> bool {
 }
 
 pub fn is_secure_desktop_active() -> bool {
+    const DESKTOP_READOBJECTS: u32 = 0x0001;
     const DESKTOP_SWITCHDESKTOP: u32 = 0x0100;
     let active = unsafe {
-        let h = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP);
+        let h = OpenInputDesktop(0, 0, DESKTOP_SWITCHDESKTOP | DESKTOP_READOBJECTS);
         if h.is_null() {
             true
         } else {
@@ -3927,8 +4181,113 @@ pub enum UacHelperCaptureOutcome {
     Unavailable,
 }
 
+static UAC_DWM_ANCHOR_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+extern "system" fn uac_dwm_anchor_wnd_proc(
+    hwnd: *mut c_void,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+) -> isize {
+    const WM_MOUSEACTIVATE: u32 = 0x0021;
+    const WM_NCHITTEST: u32 = 0x0084;
+    const HTTRANSPARENT: isize = -1;
+    const MA_NOACTIVATE: isize = 3;
+    match msg {
+        WM_NCHITTEST => return HTTRANSPARENT,
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE,
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Ensures a `1x1` click-through, non-activating (`alpha = 1`) layered tool window exists on the
+/// worker process's bound desktop (`WinSta0\Winlogon`) once capture becomes active so DWM keeps
+/// compositing the desktop surface and `IDXGIOutputDuplication` avoids exclusive-scanout resets.
+fn ensure_uac_dwm_composition_anchor_window() {
+    if cfg!(test) {
+        return;
+    }
+    if UAC_DWM_ANCHOR_STARTED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("kuku-uac-dwm".into())
+        .spawn(|| {
+            let _ = bind_fresh_thread_to_active_input_desktop();
+            unsafe {
+                const WS_POPUP: u32 = 0x8000_0000;
+                const WS_EX_TOPMOST: u32 = 0x0000_0008;
+                const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+                const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+                const WS_EX_LAYERED: u32 = 0x0008_0000;
+                const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+                const LWA_ALPHA: u32 = 0x0000_0002;
+                const SW_SHOWNOACTIVATE: i32 = 4;
+
+                let h_inst = GetModuleHandleW(ptr::null());
+                let class_name: Vec<u16> = "KuKuUacDwmAnchorWnd\0".encode_utf16().collect();
+                let title: Vec<u16> = "KuKuUacDwmAnchor\0".encode_utf16().collect();
+                let wc = WNDCLASSEXW {
+                    cb_size: size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfn_wnd_proc: uac_dwm_anchor_wnd_proc,
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: h_inst,
+                    h_icon: ptr::null_mut(),
+                    h_cursor: ptr::null_mut(),
+                    hbr_background: ptr::null_mut(),
+                    lpsz_menu_name: ptr::null(),
+                    lpsz_class_name: class_name.as_ptr(),
+                    h_icon_sm: ptr::null_mut(),
+                };
+                let _ = RegisterClassExW(&wc);
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST
+                        | WS_EX_LAYERED
+                        | WS_EX_TRANSPARENT
+                        | WS_EX_TOOLWINDOW
+                        | WS_EX_NOACTIVATE,
+                    class_name.as_ptr(),
+                    title.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    1,
+                    1,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    h_inst,
+                    ptr::null_mut(),
+                );
+                if hwnd.is_null() {
+                    UAC_DWM_ANCHOR_STARTED.store(false, Ordering::Release);
+                    return;
+                }
+                let _ = SetLayeredWindowAttributes(hwnd, 0, 1, LWA_ALPHA);
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                let mut msg: WINMSG = zeroed();
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+                    let _ = TranslateMessage(&msg);
+                    let _ = DispatchMessageW(&msg);
+                }
+                let _ = DestroyWindow(hwnd);
+            }
+        });
+}
+
 pub struct UacBoundCaptureState {
     dxgi: Option<WinDxgiDuplicator>,
+    next_dxgi_retry_at: Option<std::time::Instant>,
+    dxgi_emitted_any: bool,
+    last_want_cursor: bool,
+    last_out_hash: u64,
+    has_out_hash: bool,
     gdi: WinGdiCaptureCache,
 }
 
@@ -3942,6 +4301,11 @@ impl UacBoundCaptureState {
     pub fn new() -> Self {
         Self {
             dxgi: None,
+            next_dxgi_retry_at: None,
+            dxgi_emitted_any: false,
+            last_want_cursor: false,
+            last_out_hash: 0,
+            has_out_hash: false,
             gdi: WinGdiCaptureCache::empty(),
         }
     }
@@ -3949,17 +4313,92 @@ impl UacBoundCaptureState {
     pub fn capture(
         &mut self,
         req_mon: &DesktopMonitorInfo,
+        want_cursor: bool,
         force_full: bool,
     ) -> UacHelperCaptureOutcome {
+        ensure_uac_dwm_composition_anchor_window();
+        let _ = sync_calling_thread_to_input_desktop();
         let mon = resolve_live_monitor_on_current_desktop(req_mon);
         let w = mon.width.clamp(320, 7680) as i32;
         let h = mon.height.clamp(240, 4320) as i32;
+        if want_cursor != self.last_want_cursor {
+            self.last_want_cursor = want_cursor;
+            self.has_out_hash = false;
+        }
+        let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
+        let max_h = if h > 1440 || w > 2560 {
+            if raw_max_h > 0 {
+                raw_max_h.min(1440)
+            } else {
+                1080
+            }
+        } else {
+            raw_max_h
+        };
+        if max_h > 0 {
+            WIN_TARGET_MAX_HEIGHT.store(max_h, Ordering::Relaxed);
+        }
 
-        // Primary path on `WinSta0\Winlogon` (UAC Secure Desktop / Ctrl+Alt+Del):
-        // Zero-GPU GDI `BitBlt(SRCCOPY)` + software cursor overlay completes in ~1.5–3ms on Frame 1
-        // without cold-loading user-mode D3D11 GPU drivers (which take 180–350ms on discrete GPUs
-        // and caused 160ms IPC timeout livelocks) and without consuming one of Windows DWM's 4
-        // global `IDXGIOutputDuplication` slots alongside the normal desktop or other tools.
+        // 1. Primary path inside `WinSta0\Winlogon`: DXGI `IDXGIOutputDuplication` captures the
+        //    DWM-composited desktop output (including Windows 10/11 XAML / DirectComposition
+        //    `Credential Dialog Xaml Host` UAC & Windows Hello dialogs). On `DXGI_ERROR_ACCESS_LOST`
+        //    during desktop switch transitions, back off for 220ms before rebuilding `DuplicateOutput`
+        //    while seamlessly serving `BitBlt(SRCCOPY | CAPTUREBLT)` frames in the meantime.
+        let now = std::time::Instant::now();
+        let dxgi_allowed = self.dxgi.is_some()
+            || self.next_dxgi_retry_at.is_none_or(|dl| now >= dl);
+        if dxgi_allowed {
+            let needs_init = match self.dxgi.as_ref() {
+                Some(d) => !d.matches_monitor(&mon),
+                None => true,
+            };
+            if needs_init {
+                self.dxgi_emitted_any = false;
+                self.dxgi = WinDxgiDuplicator::try_create(&mon, true);
+                if self.dxgi.is_none() {
+                    self.next_dxgi_retry_at =
+                        Some(now + std::time::Duration::from_millis(220));
+                } else {
+                    self.next_dxgi_retry_at = None;
+                }
+            }
+            if let Some(ref mut dup) = self.dxgi {
+                let wait_ms = if !self.dxgi_emitted_any || force_full {
+                    14
+                } else {
+                    6
+                };
+                let (outcome, loss, _) = dup.capture_rgba(&mon, want_cursor, wait_ms, false);
+                if loss != DxgiLossReason::None {
+                    self.dxgi = None;
+                    self.dxgi_emitted_any = false;
+                    self.next_dxgi_retry_at =
+                        Some(std::time::Instant::now() + std::time::Duration::from_millis(220));
+                } else {
+                    match outcome {
+                        DxgiCaptureOutcome::Frame(fw, fh, rgba) => {
+                            self.dxgi_emitted_any = true;
+                            let hash = super::fast_hash_frame_u64(&rgba);
+                            if !force_full && self.has_out_hash && self.last_out_hash == hash {
+                                return UacHelperCaptureOutcome::Unchanged;
+                            }
+                            self.last_out_hash = hash;
+                            self.has_out_hash = true;
+                            return UacHelperCaptureOutcome::Frame(fw, fh, rgba);
+                        }
+                        DxgiCaptureOutcome::Unchanged => {
+                            if self.dxgi_emitted_any && !force_full && self.has_out_hash {
+                                return UacHelperCaptureOutcome::Unchanged;
+                            }
+                        }
+                        DxgiCaptureOutcome::FallbackGdi => {}
+                    }
+                }
+            }
+        }
+
+        // 2. Instant Frame-1 seed & `DXGI_ERROR_ACCESS_LOST` rebuild-window fallback:
+        //    GDI `BitBlt(SRCCOPY | CAPTUREBLT)` captures layered surfaces on `WinSta0\Winlogon`.
         unsafe {
             let screen_dc = GetDC(ptr::null_mut());
             if !screen_dc.is_null() {
@@ -3974,24 +4413,24 @@ impl UacBoundCaptureState {
                         screen_dc,
                         mon.origin_x,
                         mon.origin_y,
-                        SRCCOPY,
+                        SRCCOPY | CAPTUREBLT,
                     ) != 0
                 } else {
                     false
                 };
                 ReleaseDC(ptr::null_mut(), screen_dc);
                 if blt_ok {
-                    draw_cursor_on_hdc(self.gdi.mem_dc, mon.origin_x, mon.origin_y, w, h);
+                    if want_cursor {
+                        draw_cursor_on_hdc(self.gdi.mem_dc, mon.origin_x, mon.origin_y, w, h);
+                    }
                     let total = (w as usize) * (h as usize) * 4;
                     let src = std::slice::from_raw_parts(self.gdi.bits as *const u8, total);
                     let hash = super::fast_hash_frame_u64(src);
-                    if !force_full && self.gdi.has_hash && self.gdi.last_hash == hash {
+                    if !force_full && self.has_out_hash && self.last_out_hash == hash {
                         return UacHelperCaptureOutcome::Unchanged;
                     }
-                    self.gdi.last_hash = hash;
-                    self.gdi.has_hash = true;
-                    let raw_max_h = WIN_TARGET_MAX_HEIGHT.load(Ordering::Relaxed);
-                    let max_h = if h > 1600 || w > 3840 { raw_max_h } else { 0 };
+                    self.last_out_hash = hash;
+                    self.has_out_hash = true;
                     if let Some((out_w, out_h, rgba)) = read_d3d11_mapped_to_rgba(
                         self.gdi.bits as *const u8,
                         (w as usize) * 4,
@@ -4008,38 +4447,6 @@ impl UacBoundCaptureState {
                 }
             }
         }
-
-        // Fallback to DXGI Desktop Duplication only if `GetDC`/`BitBlt` is unavailable on this display.
-        let needs_init = match self.dxgi.as_ref() {
-            Some(d) => !d.matches_monitor(&mon),
-            None => true,
-        };
-        if needs_init {
-            self.dxgi = WinDxgiDuplicator::try_create(&mon, true);
-        }
-        if let Some(ref mut dup) = self.dxgi {
-            let (outcome, loss, _) = dup.capture_rgba(&mon, true, 0, force_full);
-            if loss != DxgiLossReason::None {
-                self.dxgi = None;
-            }
-            match outcome {
-                DxgiCaptureOutcome::Frame(fw, fh, rgba) => {
-                    let hash = super::fast_hash_frame_u64(&rgba);
-                    if !force_full && self.gdi.has_hash && self.gdi.last_hash == hash {
-                        return UacHelperCaptureOutcome::Unchanged;
-                    }
-                    self.gdi.last_hash = hash;
-                    self.gdi.has_hash = true;
-                    return UacHelperCaptureOutcome::Frame(fw, fh, rgba);
-                }
-                DxgiCaptureOutcome::Unchanged => {
-                    if !force_full && self.gdi.has_hash {
-                        return UacHelperCaptureOutcome::Unchanged;
-                    }
-                }
-                DxgiCaptureOutcome::FallbackGdi => {}
-            }
-        }
         UacHelperCaptureOutcome::Unavailable
     }
 }
@@ -4049,6 +4456,7 @@ pub fn dispatch_input_on_bound_desktop(
     state: &mut DesktopInputState,
     packet: &KrpInputPacket,
 ) -> Result<(), String> {
+    let _ = sync_calling_thread_to_input_desktop();
     let mon = resolve_live_monitor_on_current_desktop(req_mon);
     dispatch_input(&mon, state, packet)
 }
@@ -4527,6 +4935,9 @@ impl WinThreadLocalCaptureEngine {
         self.dxgi.loss_streak = 0;
         self.dxgi.loss_monitor_id.clear();
         self.dxgi.prefer_wgc_monitor_id = None;
+        self.dxgi.last_frame_ms = 0;
+        self.dxgi.last_stall_probe_ms = 0;
+        self.dxgi.silent_stall_streak = 0;
         self.wgc.capturer = None;
         self.wgc.last_init_fail = None;
         self.wgc.stalled_monitor = None;
@@ -4602,6 +5013,8 @@ impl WinThreadLocalCaptureEngine {
                 return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0, false);
             }
             self.dxgi.last_init_fail = None;
+            self.dxgi.last_frame_ms = win_monotonic_ms();
+            self.dxgi.last_stall_probe_ms = 0;
         }
         let Some(ref mut dup) = self.dxgi.duplicator else {
             return (DxgiCaptureOutcome::FallbackGdi, DxgiLossReason::None, 0, false);
@@ -4610,6 +5023,10 @@ impl WinThreadLocalCaptureEngine {
         let (outcome, loss, tenths) = dup.capture_rgba(monitor, want_cursor, wait_ms, force_seed);
         match loss {
             DxgiLossReason::None => {
+                if matches!(outcome, DxgiCaptureOutcome::Frame(..)) {
+                    self.dxgi.last_frame_ms = win_monotonic_ms();
+                    self.dxgi.silent_stall_streak = 0;
+                }
                 let blocked = had_emitted && matches!(outcome, DxgiCaptureOutcome::Unchanged);
                 (outcome, DxgiLossReason::None, tenths, blocked)
             }
@@ -4778,9 +5195,9 @@ impl WinThreadLocalCaptureEngine {
         want_cursor: bool,
         force_full: bool,
     ) -> WinStepResult {
-        LAST_CAPTURE_EMBEDDED_CURSOR.store(!want_cursor, Ordering::Release);
+        LAST_CAPTURE_EMBEDDED_CURSOR.store(want_cursor, Ordering::Release);
         let t_uac = std::time::Instant::now();
-        match crate::win_service::uac_bridge_capture_monitor(monitor, force_full) {
+        match crate::win_service::uac_bridge_capture_monitor(monitor, want_cursor, force_full) {
             Some(UacHelperCaptureOutcome::Frame(w, h, rgba)) => {
                 let tenths = (t_uac.elapsed().as_micros() / 100).min(u16::MAX as u128) as u16;
                 WinStepResult::Frame {
@@ -4904,6 +5321,54 @@ impl WinThreadLocalCaptureEngine {
             }
             DxgiCaptureOutcome::Unchanged => {
                 if !force_seed {
+                    // Self-heal silently wedged DXGI sessions (e.g. after long background DPMS
+                    // monitor sleep, Modern Standby, or GPU driver power state transition where
+                    // `AcquireNextFrame` returns `DXGI_ERROR_WAIT_TIMEOUT` indefinitely even while
+                    // the desktop is actively changing):
+                    // - Fast probe (`>=360ms` without DXGI frame, throttled to `220ms`) during user input.
+                    // - Background liveness probe (`>=2000ms` without DXGI frame, throttled to `1500ms`).
+                    let now_ms = win_monotonic_ms();
+                    let last_input = WIN_LAST_INPUT_AT_MS.load(Ordering::Relaxed);
+                    let input_recent = last_input > 0 && now_ms.saturating_sub(last_input) <= 900;
+                    let since_dxgi_frame = now_ms.saturating_sub(self.dxgi.last_frame_ms);
+                    let since_probe = now_ms.saturating_sub(self.dxgi.last_stall_probe_ms);
+                    let should_probe_gdi = (input_recent
+                        && since_dxgi_frame >= 360
+                        && since_probe >= 220)
+                        || (since_dxgi_frame >= 2_000 && since_probe >= 1_500);
+                    if should_probe_gdi {
+                        self.dxgi.last_stall_probe_ms = now_ms;
+                        if let Some((out_w, out_h, rgba, tenths)) =
+                            self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, false)
+                        {
+                            self.dxgi.duplicator = None;
+                            self.dxgi.last_init_fail = None;
+                            if self.dxgi.loss_monitor_id == monitor.id {
+                                self.dxgi.silent_stall_streak =
+                                    self.dxgi.silent_stall_streak.saturating_add(1);
+                            } else {
+                                self.dxgi.loss_monitor_id = monitor.id.clone();
+                                self.dxgi.silent_stall_streak = 1;
+                            }
+                            if !allow_cross_first && self.dxgi.silent_stall_streak >= 2 {
+                                self.dxgi.prefer_wgc_monitor_id = Some(monitor.id.clone());
+                            }
+                            kuku_proto::record_diag(
+                                kuku_proto::DiagLevel::Warn,
+                                "video.capture",
+                                &format!(
+                                    "windows DXGI silent stall on {} (idle={}ms streak={}); recovered via GDI diff + rebind",
+                                    monitor.id, since_dxgi_frame, self.dxgi.silent_stall_streak
+                                ),
+                            );
+                            return WinStepResult::Frame {
+                                width: out_w,
+                                height: out_h,
+                                rgba,
+                                capture_tenths_ms: tenths,
+                            };
+                        }
+                    }
                     return WinStepResult::Unchanged { blocked_in_dxgi };
                 }
             }
@@ -5022,6 +5487,9 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
             loss_streak: 0,
             loss_monitor_id: String::new(),
             prefer_wgc_monitor_id: None,
+            last_frame_ms: 0,
+            last_stall_probe_ms: 0,
+            silent_stall_streak: 0,
         },
         wgc: WinWgcState {
             capturer: None,
@@ -5410,7 +5878,7 @@ pub fn latest_captured_rgba_arc(
         {
             20
         } else {
-            120
+            320
         };
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         while guard.is_none() {
@@ -5775,11 +6243,19 @@ fn send_inputs(inputs: &[INPUT]) {
         return;
     }
     unsafe {
-        SendInput(
+        let sent = SendInput(
             inputs.len() as u32,
             inputs.as_ptr(),
             size_of::<INPUT>() as i32,
         );
+        if sent == 0 && IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) {
+            let _ = sync_calling_thread_to_input_desktop();
+            let _ = SendInput(
+                inputs.len() as u32,
+                inputs.as_ptr(),
+                size_of::<INPUT>() as i32,
+            );
+        }
     }
 }
 
@@ -5879,41 +6355,74 @@ pub fn dispatch_input(
             let prev = state.last_buttons;
             let cur = *buttons;
             let changed = prev ^ cur;
+            let mut btn_flags = 0u32;
             if (changed & 0x01) != 0 {
-                flags |= if (cur & 0x01) != 0 {
+                btn_flags |= if (cur & 0x01) != 0 {
                     MOUSEEVENTF_LEFTDOWN
                 } else {
                     MOUSEEVENTF_LEFTUP
                 };
             }
             if (changed & 0x02) != 0 {
-                flags |= if (cur & 0x02) != 0 {
+                btn_flags |= if (cur & 0x02) != 0 {
                     MOUSEEVENTF_RIGHTDOWN
                 } else {
                     MOUSEEVENTF_RIGHTUP
                 };
             }
             if (changed & 0x04) != 0 {
-                flags |= if (cur & 0x04) != 0 {
+                btn_flags |= if (cur & 0x04) != 0 {
                     MOUSEEVENTF_MIDDLEDOWN
                 } else {
                     MOUSEEVENTF_MIDDLEUP
                 };
             }
             state.last_buttons = cur;
-            let mut batch = vec![INPUT {
-                r#type: INPUT_MOUSE,
-                u: INPUT_UNION {
-                    mi: MOUSEINPUT {
-                        dx,
-                        dy,
-                        mouse_data: 0,
-                        dw_flags: flags,
-                        time: 0,
-                        dw_extra_info: 0,
+            let mut batch = Vec::with_capacity(4);
+            if !*relative && btn_flags != 0 {
+                // Separate absolute pointer positioning from button down/up so XAML / WinUI
+                // controls (such as `consent.exe` UAC prompts) update hover hit-testing before click!
+                batch.push(INPUT {
+                    r#type: INPUT_MOUSE,
+                    u: INPUT_UNION {
+                        mi: MOUSEINPUT {
+                            dx,
+                            dy,
+                            mouse_data: 0,
+                            dw_flags: flags,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
                     },
-                },
-            }];
+                });
+                batch.push(INPUT {
+                    r#type: INPUT_MOUSE,
+                    u: INPUT_UNION {
+                        mi: MOUSEINPUT {
+                            dx,
+                            dy,
+                            mouse_data: 0,
+                            dw_flags: MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | btn_flags,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                });
+            } else {
+                batch.push(INPUT {
+                    r#type: INPUT_MOUSE,
+                    u: INPUT_UNION {
+                        mi: MOUSEINPUT {
+                            dx,
+                            dy,
+                            mouse_data: 0,
+                            dw_flags: flags | btn_flags,
+                            time: 0,
+                            dw_extra_info: 0,
+                        },
+                    },
+                });
+            }
             const MOUSEEVENTF_XDOWN: u32 = 0x0080;
             const MOUSEEVENTF_XUP: u32 = 0x0100;
             if (changed & 0x08) != 0 {
@@ -5949,40 +6458,23 @@ pub fn dispatch_input(
             send_inputs(&batch);
         }
         KrpInputPacket::Multitouch { normalized, slots } => {
-            if let Some(slot) = slots.first() {
-                let (nx, ny) = if *normalized {
-                    (slot.x as i32, slot.y as i32)
-                } else {
-                    (
-                        ((slot.x as u64 * 65_535) / u64::from(monitor.width.max(1))) as i32,
-                        ((slot.y as u64 * 65_535) / u64::from(monitor.height.max(1))) as i32,
-                    )
-                };
-                let buttons = if slot.tracking_id < 0 || slot.pressure == 0 {
-                    0u8
-                } else {
-                    0x01u8
-                };
-                let synthetic = KrpInputPacket::PointerMouse {
-                    relative: false,
-                    buttons,
-                    x_or_dx: nx,
-                    y_or_dy: ny,
-                };
+            if let Some(synthetic) =
+                super::translate_desktop_multitouch_packet(monitor, state, *normalized, slots)
+            {
                 return dispatch_input(monitor, state, &synthetic);
             }
         }
         KrpInputPacket::WheelScroll { line_units, dx, dy } => {
-            let scale = if *line_units { 120.0 } else { 3.0 };
-            let mut batch = Vec::new();
-            if dy.abs() > 0.01 {
+            let (v_opt, h_opt) = compute_windows_wheel_deltas(*line_units, *dx, *dy);
+            let mut batch = Vec::with_capacity(2);
+            if let Some(v) = v_opt {
                 batch.push(INPUT {
                     r#type: INPUT_MOUSE,
                     u: INPUT_UNION {
                         mi: MOUSEINPUT {
                             dx: 0,
                             dy: 0,
-                            mouse_data: (dy * scale).round() as i32 as u32,
+                            mouse_data: v as u32,
                             dw_flags: MOUSEEVENTF_WHEEL,
                             time: 0,
                             dw_extra_info: 0,
@@ -5990,14 +6482,14 @@ pub fn dispatch_input(
                     },
                 });
             }
-            if dx.abs() > 0.01 {
+            if let Some(h) = h_opt {
                 batch.push(INPUT {
                     r#type: INPUT_MOUSE,
                     u: INPUT_UNION {
                         mi: MOUSEINPUT {
                             dx: 0,
                             dy: 0,
-                            mouse_data: (dx * scale).round() as i32 as u32,
+                            mouse_data: h as u32,
                             dw_flags: MOUSEEVENTF_HWHEEL,
                             time: 0,
                             dw_extra_info: 0,
@@ -6145,48 +6637,85 @@ pub fn dispatch_input(
             }
         }
         KrpInputPacket::TextCommit(text) => {
-            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-            let mut batch = Vec::new();
-            for ch in normalized.chars() {
-                if ch == '\n' {
-                    batch.push(make_vk_input(0x0D, 0x28, true)); // VK_RETURN
-                    batch.push(make_vk_input(0x0D, 0x28, false));
-                    continue;
-                }
-                if ch == '\t' {
-                    batch.push(make_vk_input(0x09, 0x2B, true)); // VK_TAB
-                    batch.push(make_vk_input(0x09, 0x2B, false));
-                    continue;
-                }
-                let mut u16_buf = [0u16; 2];
-                for u in ch.encode_utf16(&mut u16_buf).iter().copied() {
-                    batch.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        u: INPUT_UNION {
-                            ki: KEYBDINPUT {
-                                w_vk: 0,
-                                w_scan: u,
-                                dw_flags: KEYEVENTF_UNICODE,
-                                time: 0,
-                                dw_extra_info: 0,
-                            },
-                        },
-                    });
-                    batch.push(INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        u: INPUT_UNION {
-                            ki: KEYBDINPUT {
-                                w_vk: 0,
-                                w_scan: u,
-                                dw_flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                                time: 0,
-                                dw_extra_info: 0,
-                            },
-                        },
-                    });
+            if text.is_empty() {
+                return Ok(());
+            }
+            let (total_u16, has_ctrl_vk, chunks) = build_win_text_commit_chunks(text);
+            if chunks.is_empty() {
+                return Ok(());
+            }
+            if cfg!(test) {
+                return Ok(());
+            }
+
+            // 1. Temporarily release any held/stuck Ctrl/Alt/Shift/Win modifiers so `KEYEVENTF_UNICODE`
+            //    and `VK_RETURN` / `VK_TAB` / `VK_BACK` are never misinterpreted as Ctrl+Enter / shortcuts.
+            const HELD_MOD_VKS: [(u8, u16, u16); 8] = [
+                (0x01, 0xA2, 0xE0), // LCtrl
+                (0x02, 0xA0, 0xE1), // LShift
+                (0x04, 0xA4, 0xE2), // LAlt
+                (0x08, 0x5B, 0xE3), // LWin
+                (0x10, 0xA3, 0xE4), // RCtrl
+                (0x20, 0xA1, 0xE5), // RShift
+                (0x40, 0xA5, 0xE6), // RAlt
+                (0x80, 0x5C, 0xE7), // RWin
+            ];
+            let saved_mask = state.held_modifier_mask;
+            let mut mod_release = Vec::new();
+            for &(bit, vk, hid) in &HELD_MOD_VKS {
+                if (saved_mask & bit) != 0 {
+                    mod_release.push(make_vk_input(vk, hid, false));
                 }
             }
-            send_inputs(&batch);
+            if saved_mask == 0 {
+                for &(vk, hid) in &[
+                    (0xA2u16, 0xE0u16),
+                    (0xA3, 0xE4),
+                    (0xA4, 0xE2),
+                    (0xA5, 0xE6),
+                    (0x5B, 0xE3),
+                    (0x5C, 0xE7),
+                ] {
+                    if (unsafe { GetAsyncKeyState(i32::from(vk)) } as u16 & 0x8000) != 0 {
+                        mod_release.push(make_vk_input(vk, hid, false));
+                    }
+                }
+            }
+            if !mod_release.is_empty() {
+                send_inputs(&mod_release);
+            }
+
+            // 2. Cancel active IME composition window when emitting VK_RETURN / VK_TAB / VK_BACK
+            //    and check if the target window (`mstsc.exe`, `conhost`, `WindowsTerminal`) requires pacing.
+            let (focus_hwnd, is_paced_wnd) = inspect_foreground_for_text_commit();
+            let _ime_guard = if has_ctrl_vk {
+                ScopedWinImeSuspend::try_suspend(focus_hwnd)
+            } else {
+                None
+            };
+
+            // 3. Chunked & paced `SendInput` (`<= 16` UTF-16 units / `<= 32` `INPUT`s per call, `3ms` sleep
+            //    when `total_u16 > 20` or targeting nested RDP `TscShellContainerClass` / Console hosts).
+            let pace = total_u16 > 20 || is_paced_wnd;
+            for (idx, chunk) in chunks.iter().enumerate() {
+                if idx > 0 && pace {
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                }
+                send_inputs(chunk);
+            }
+
+            // 4. Restore intentionally held modifiers in `state.held_modifier_mask`, if any.
+            if saved_mask != 0 {
+                let mut mod_restore = Vec::new();
+                for &(bit, vk, hid) in &HELD_MOD_VKS {
+                    if (saved_mask & bit) != 0 {
+                        mod_restore.push(make_vk_input(vk, hid, true));
+                    }
+                }
+                if !mod_restore.is_empty() {
+                    send_inputs(&mod_restore);
+                }
+            }
         }
         KrpInputPacket::NavAction(NavActionCode::LockScreen) => {
             unsafe {
@@ -6208,6 +6737,7 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) {
     if cfg!(test) {
         if let Some(st) = state {
             st.last_buttons = 0;
+            st.multitouch_down = false;
             st.held_modifier_mask = 0;
         }
         return;
@@ -6282,6 +6812,7 @@ fn release_all_modifiers_with_state(state: Option<&mut DesktopInputState>) {
     let held_btns = if let Some(st) = state {
         let b = st.last_buttons;
         st.last_buttons = 0;
+        st.multitouch_down = false;
         st.held_modifier_mask = 0;
         b
     } else {
@@ -6377,6 +6908,244 @@ pub fn release_all_modifiers() {
     release_all_modifiers_with_state(None);
 }
 
+/// Converts KRP wheel scroll deltas into Win32 `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL` `mouseData`:
+/// - `line_units == true`: `1.0` line = `120` (`WHEEL_DELTA`),
+/// - `line_units == false`: `1.0` pixel/detent unit = `1` (`dy = -120.0` -> `-120` = 1 notch down,
+///   eliminating the previous 3x vertical over-amplification),
+/// - Negates `dx` for `MOUSEEVENTF_HWHEEL` because Win32 `MOUSEEVENTF_HWHEEL > 0` scrolls RIGHT
+///   whereas KRP wire `dx` uses `-deltaX` (`dx < 0` = scroll RIGHT).
+fn compute_windows_wheel_deltas(
+    line_units: bool,
+    dx: f32,
+    dy: f32,
+) -> (Option<i32>, Option<i32>) {
+    let scale = if line_units { 120.0_f32 } else { 1.0_f32 };
+    let v_delta = if dy.is_finite() && dy.abs() > 0.01 {
+        let r = (dy * scale).round() as i32;
+        Some(if r != 0 {
+            r
+        } else if dy > 0.0 {
+            1
+        } else {
+            -1
+        })
+    } else {
+        None
+    };
+    let h_delta = if dx.is_finite() && dx.abs() > 0.01 {
+        let neg_dx = -dx;
+        let r = (neg_dx * scale).round() as i32;
+        Some(if r != 0 {
+            r
+        } else if neg_dx > 0.0 {
+            1
+        } else {
+            -1
+        })
+    } else {
+        None
+    };
+    (v_delta, h_delta)
+}
+
+fn make_unicode_input(unit: u16, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        u: INPUT_UNION {
+            ki: KEYBDINPUT {
+                w_vk: 0,
+                w_scan: unit,
+                dw_flags: if key_up {
+                    KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                } else {
+                    KEYEVENTF_UNICODE
+                },
+                time: 0,
+                dw_extra_info: 0,
+            },
+        },
+    }
+}
+
+/// Segments `TextCommit` text into `SendInput` chunks of at most `16` UTF-16 code units (`<= 32`
+/// `INPUT` structs per chunk), preserving surrogate pairs intact in `[hi_down, lo_down, lo_up, hi_up]`
+/// order and isolating `VK_RETURN` (`\n`), `VK_TAB` (`\t`), and `VK_BACK` (`\x08` / `\x7f`).
+fn build_win_text_commit_chunks(text: &str) -> (usize, bool, Vec<Vec<INPUT>>) {
+    const MAX_CHUNK_UTF16_UNITS: usize = 16;
+    let mut chunks: Vec<Vec<INPUT>> = Vec::new();
+    let mut cur_chunk: Vec<INPUT> = Vec::with_capacity(MAX_CHUNK_UTF16_UNITS * 2);
+    let mut cur_units = 0usize;
+    let mut total_units = 0usize;
+    let mut has_ctrl_vk = false;
+
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            let _ = chars.next();
+        }
+        let ctrl_vk = match ch {
+            '\r' | '\n' => Some((0x0Du16, 0x28u16)), // VK_RETURN
+            '\t' => Some((0x09, 0x2B)),              // VK_TAB
+            '\x08' | '\x7f' => Some((0x08, 0x2A)),   // VK_BACK
+            _ => None,
+        };
+        if let Some((vk, hid)) = ctrl_vk {
+            has_ctrl_vk = true;
+            if !cur_chunk.is_empty() {
+                chunks.push(std::mem::take(&mut cur_chunk));
+                cur_units = 0;
+            }
+            total_units += 1;
+            chunks.push(vec![
+                make_vk_input(vk, hid, true),
+                make_vk_input(vk, hid, false),
+            ]);
+            continue;
+        }
+
+        let mut u16_buf = [0u16; 2];
+        let encoded = ch.encode_utf16(&mut u16_buf);
+        if cur_units + encoded.len() > MAX_CHUNK_UTF16_UNITS && !cur_chunk.is_empty() {
+            chunks.push(std::mem::take(&mut cur_chunk));
+            cur_units = 0;
+        }
+        if encoded.len() == 2 {
+            let (hi, lo) = (encoded[0], encoded[1]);
+            cur_chunk.push(make_unicode_input(hi, false));
+            cur_chunk.push(make_unicode_input(lo, false));
+            cur_chunk.push(make_unicode_input(lo, true));
+            cur_chunk.push(make_unicode_input(hi, true));
+        } else {
+            let u = encoded[0];
+            cur_chunk.push(make_unicode_input(u, false));
+            cur_chunk.push(make_unicode_input(u, true));
+        }
+        cur_units += encoded.len();
+        total_units += encoded.len();
+    }
+    if !cur_chunk.is_empty() {
+        chunks.push(cur_chunk);
+    }
+    (total_units, has_ctrl_vk, chunks)
+}
+
+fn hwnd_class_requires_text_pacing(hwnd: *mut c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 96];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    if len <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..len as usize]);
+    cls.eq_ignore_ascii_case("TscShellContainerClass")
+        || cls.eq_ignore_ascii_case("InputCaptureWindow")
+        || cls.eq_ignore_ascii_case("ConsoleWindowClass")
+        || cls.eq_ignore_ascii_case("CASCADIA_HOSTING_WINDOW_CLASS")
+}
+
+fn inspect_foreground_for_text_commit() -> (*mut c_void, bool) {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut gti: GUITHREADINFO = zeroed();
+        gti.cb_size = size_of::<GUITHREADINFO>() as u32;
+        let focus = if GetGUIThreadInfo(0, &mut gti) != 0 && !gti.hwnd_focus.is_null() {
+            gti.hwnd_focus
+        } else {
+            fg
+        };
+        let paced = hwnd_class_requires_text_pacing(fg)
+            || (focus != fg && hwnd_class_requires_text_pacing(focus));
+        (focus, paced)
+    }
+}
+
+struct ScopedWinImeSuspend {
+    ime_wnd: *mut c_void,
+}
+
+impl ScopedWinImeSuspend {
+    fn try_suspend(focus_hwnd: *mut c_void) -> Option<Self> {
+        if focus_hwnd.is_null() {
+            return None;
+        }
+        type ImmGetDefaultImeWndFn = unsafe extern "system" fn(*mut c_void) -> *mut c_void;
+        static IMM_DEFAULT_WND_FN: std::sync::OnceLock<Option<ImmGetDefaultImeWndFn>> =
+            std::sync::OnceLock::new();
+        let get_ime_wnd = (*IMM_DEFAULT_WND_FN.get_or_init(|| unsafe {
+            let dll = wide_z("imm32.dll");
+            let hmod = LoadLibraryW(dll.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let proc = GetProcAddress(hmod, c"ImmGetDefaultIMEWnd".as_ptr());
+            if proc.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*const c_void, ImmGetDefaultImeWndFn>(proc))
+            }
+        }))?;
+
+        const WM_IME_CONTROL: u32 = 0x0283;
+        const IMC_GETOPENSTATUS: usize = 0x0005;
+        const IMC_SETOPENSTATUS: usize = 0x0006;
+        const SMTO_ABORTIFHUNG: u32 = 0x0002;
+
+        unsafe {
+            let ime_wnd = get_ime_wnd(focus_hwnd);
+            if ime_wnd.is_null() {
+                return None;
+            }
+            let mut is_open: usize = 0;
+            if SendMessageTimeoutW(
+                ime_wnd,
+                WM_IME_CONTROL,
+                IMC_GETOPENSTATUS,
+                0,
+                SMTO_ABORTIFHUNG,
+                40,
+                &mut is_open,
+            ) == 0
+                || is_open == 0
+            {
+                return None;
+            }
+            let mut dummy: usize = 0;
+            let _ = SendMessageTimeoutW(
+                ime_wnd,
+                WM_IME_CONTROL,
+                IMC_SETOPENSTATUS,
+                0,
+                SMTO_ABORTIFHUNG,
+                40,
+                &mut dummy,
+            );
+            Some(Self { ime_wnd })
+        }
+    }
+}
+
+impl Drop for ScopedWinImeSuspend {
+    fn drop(&mut self) {
+        const WM_IME_CONTROL: u32 = 0x0283;
+        const IMC_SETOPENSTATUS: usize = 0x0006;
+        const SMTO_ABORTIFHUNG: u32 = 0x0002;
+        let mut dummy: usize = 0;
+        unsafe {
+            let _ = SendMessageTimeoutW(
+                self.ime_wnd,
+                WM_IME_CONTROL,
+                IMC_SETOPENSTATUS,
+                1,
+                SMTO_ABORTIFHUNG,
+                40,
+                &mut dummy,
+            );
+        }
+    }
+}
+
 fn make_vk_input(vk: u16, hid_usage: u16, pressed: bool) -> INPUT {
     let scan = unsafe { MapVirtualKeyW(u32::from(vk), 0) } as u16;
     let mut flags = if pressed { 0 } else { KEYEVENTF_KEYUP };
@@ -6398,10 +7167,16 @@ fn make_vk_input(vk: u16, hid_usage: u16, pressed: bool) -> INPUT {
 }
 
 fn send_vk_tap(vk: u16) {
+    if cfg!(test) {
+        return;
+    }
     send_inputs(&[make_vk_input(vk, 0, true), make_vk_input(vk, 0, false)]);
 }
 
 fn send_vk_chord(vks: &[u16]) {
+    if cfg!(test) {
+        return;
+    }
     let mut batch = Vec::with_capacity(vks.len() * 2);
     for &vk in vks {
         batch.push(make_vk_input(vk, 0, true));
@@ -6419,8 +7194,20 @@ static WIN_LAST_CURSOR_CACHE: std::sync::OnceLock<std::sync::Mutex<WinCursorLru>
     std::sync::OnceLock::new();
 
 pub fn current_cursor_shape() -> CursorShapeSync {
-    let embedded = !super::is_cursor_capture_enabled()
-        && LAST_CAPTURE_EMBEDDED_CURSOR.load(Ordering::Acquire);
+    let want_video_cursor = super::is_cursor_capture_enabled();
+    if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && is_secure_desktop_active_cached() {
+        return if want_video_cursor {
+            CursorShapeSync {
+                shape: CursorShapeKind::EmbeddedInVideo,
+                visible: true,
+                hot_x: 0,
+                hot_y: 0,
+            }
+        } else {
+            CursorShapeSync::default()
+        };
+    }
+    let embedded = !want_video_cursor && LAST_CAPTURE_EMBEDDED_CURSOR.load(Ordering::Acquire);
     unsafe {
         let mut ci = CURSORINFO {
             cb_size: size_of::<CURSORINFO>() as u32,
@@ -6548,165 +7335,403 @@ pub fn current_cursor_shape() -> CursorShapeSync {
     }
 }
 
+fn validate_windows_power_caps(
+    caps: &SystemPowerCapabilitiesRaw,
+    hibernate: bool,
+) -> Result<(), String> {
+    if hibernate {
+        if caps.system_s4 == 0 || caps.hiber_file_present == 0 {
+            return Err(
+                "CAPABILITY_UNSUPPORTED: system hibernation (S4) is not enabled on this Windows host (run 'powercfg /h on')"
+                    .into(),
+            );
+        }
+    } else if caps.system_s1 == 0
+        && caps.system_s2 == 0
+        && caps.system_s3 == 0
+        && caps.ao_ac == 0
+    {
+        return Err(
+            "CAPABILITY_UNSUPPORTED: system sleep (S1-S3 / Modern Standby S0ix) is not supported on this Windows host"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn enable_windows_shutdown_privilege() {
+    const TOKEN_ADJUST_PRIVILEGES: u32 = 0x0020;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+
+    unsafe {
+        let mut h_tok: *mut c_void = ptr::null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut h_tok,
+        ) == 0
+            || h_tok.is_null()
+        {
+            return;
+        }
+        type LookupPrivilegeValueWFn =
+            unsafe extern "system" fn(*const u16, *const u16, *mut WinLuid) -> i32;
+        type AdjustTokenPrivilegesFn = unsafe extern "system" fn(
+            *mut c_void,
+            i32,
+            *const WinTokenPrivileges,
+            u32,
+            *mut c_void,
+            *mut u32,
+        ) -> i32;
+
+        static ADVAPI_SHUTDOWN_FNS: std::sync::OnceLock<
+            Option<(LookupPrivilegeValueWFn, AdjustTokenPrivilegesFn)>,
+        > = std::sync::OnceLock::new();
+
+        if let Some((lookup_fn, adjust_fn)) = *ADVAPI_SHUTDOWN_FNS.get_or_init(|| {
+            let dll = wide_z("advapi32.dll");
+            let mut adv = GetModuleHandleW(dll.as_ptr());
+            if adv.is_null() {
+                adv = LoadLibraryW(dll.as_ptr());
+            }
+            if adv.is_null() {
+                return None;
+            }
+            let p_lookup = GetProcAddress(adv, c"LookupPrivilegeValueW".as_ptr());
+            let p_adjust = GetProcAddress(adv, c"AdjustTokenPrivileges".as_ptr());
+            if p_lookup.is_null() || p_adjust.is_null() {
+                None
+            } else {
+                Some((
+                    std::mem::transmute::<*const c_void, LookupPrivilegeValueWFn>(p_lookup),
+                    std::mem::transmute::<*const c_void, AdjustTokenPrivilegesFn>(p_adjust),
+                ))
+            }
+        }) {
+            let priv_name = wide_z("SeShutdownPrivilege");
+            let mut luid = WinLuid::default();
+            if lookup_fn(ptr::null(), priv_name.as_ptr(), &mut luid) != 0 {
+                let tp = WinTokenPrivileges {
+                    privilege_count: 1,
+                    luid,
+                    attributes: SE_PRIVILEGE_ENABLED,
+                };
+                let _ = adjust_fn(
+                    h_tok,
+                    0,
+                    &tp,
+                    size_of::<WinTokenPrivileges>() as u32,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                );
+            }
+        }
+        let _ = CloseHandle(h_tok);
+    }
+}
+
+fn schedule_windows_power_suspend(hibernate: bool) -> Result<String, String> {
+    type GetPwrCapabilitiesFn =
+        unsafe extern "system" fn(*mut SystemPowerCapabilitiesRaw) -> u8;
+    type SetSuspendStateFn = unsafe extern "system" fn(u8, u8, u8) -> u8;
+
+    static POWRPROF_FNS: std::sync::OnceLock<
+        Option<(GetPwrCapabilitiesFn, SetSuspendStateFn)>,
+    > = std::sync::OnceLock::new();
+
+    let (get_pwr_caps, set_suspend_state) = (*POWRPROF_FNS.get_or_init(|| unsafe {
+        let dll = wide_z("PowrProf.dll");
+        let hmod = LoadLibraryW(dll.as_ptr());
+        if hmod.is_null() {
+            return None;
+        }
+        let p_caps = GetProcAddress(hmod, c"GetPwrCapabilities".as_ptr());
+        let p_susp = GetProcAddress(hmod, c"SetSuspendState".as_ptr());
+        if p_caps.is_null() || p_susp.is_null() {
+            None
+        } else {
+            Some((
+                std::mem::transmute::<*const c_void, GetPwrCapabilitiesFn>(p_caps),
+                std::mem::transmute::<*const c_void, SetSuspendStateFn>(p_susp),
+            ))
+        }
+    }))
+    .ok_or_else(|| "CAPABILITY_UNSUPPORTED: PowrProf.dll power APIs are unavailable".to_owned())?;
+
+    let mut caps: SystemPowerCapabilitiesRaw = unsafe { zeroed() };
+    if unsafe { get_pwr_caps(&mut caps) } != 0 {
+        validate_windows_power_caps(&caps, hibernate)?;
+    }
+
+    if cfg!(test) {
+        return Ok(format!(
+            "validated Windows {} preflight",
+            if hibernate { "hibernate" } else { "sleep" }
+        ));
+    }
+
+    enable_windows_shutdown_privilege();
+    sync_host_power_keepawake(false, 0);
+
+    let is_hib = u8::from(hibernate);
+    let _ = std::thread::Builder::new()
+        .name("kuku-win-suspend".into())
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            unsafe {
+                let _ = SetThreadExecutionState(0x8000_0000); // ES_CONTINUOUS
+                let _ = set_suspend_state(is_hib, 0, 0);
+            }
+        });
+
+    Ok(format!(
+        "scheduled Windows {} (800ms flush delay)",
+        if hibernate { "hibernate" } else { "sleep" }
+    ))
+}
+
 pub fn send_key_combo(combo: &str) -> Result<String, String> {
+    use kuku_proto::ParsedKeyAction;
+
+    let parsed = kuku_proto::parse_key_chord(combo, &[])
+        .map_err(|e| format!("INVALID_ARGUMENT: {e}"))?;
+
     if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
-        && (combo.trim().eq_ignore_ascii_case("ctrl_alt_del") || is_secure_desktop_active())
+        && !matches!(parsed, ParsedKeyAction::SystemMacro("sleep" | "hibernate"))
+        && (matches!(parsed, ParsedKeyAction::SystemMacro("ctrl_alt_del"))
+            || is_secure_desktop_active())
         && let Some(res) = crate::win_service::uac_bridge_send_key_combo(combo)
     {
         return res;
     }
-    match combo.trim().to_ascii_lowercase().as_str() {
-        "lock_screen" | "win_l" => {
-            unsafe {
-                LockWorkStation();
-            }
-            Ok("locked Windows workstation".into())
-        }
-        "alt_tab" | "cmd_tab" => {
-            send_vk_chord(&[0x12, 0x09]); // Alt+Tab
-            Ok("sent Alt+Tab".into())
-        }
-        "mission_control" | "win_tab" => {
-            send_vk_chord(&[0x5B, 0x09]); // Win+Tab (Windows Task View)
-            Ok("sent Win+Tab".into())
-        }
-        "win_d" | "show_desktop" => {
-            send_vk_chord(&[0x5B, 0x44]); // Win+D
-            Ok("sent Win+D".into())
-        }
-        "ctrl_alt_del" => {
-            type SendSasFn = unsafe extern "system" fn(i32);
-            static SEND_SAS_FN: std::sync::OnceLock<Option<SendSasFn>> =
-                std::sync::OnceLock::new();
-            let send_sas_opt = *SEND_SAS_FN.get_or_init(|| unsafe {
-                let sas_dll = wide_z("sas.dll");
-                let hmod = LoadLibraryW(sas_dll.as_ptr());
-                if hmod.is_null() {
-                    return None;
+
+    match parsed {
+        ParsedKeyAction::SystemMacro(macro_name) => match macro_name {
+            "lock_screen" => {
+                if !cfg!(test) {
+                    unsafe {
+                        LockWorkStation();
+                    }
                 }
-                let proc = GetProcAddress(hmod, c"SendSAS".as_ptr());
-                if proc.is_null() {
-                    None
-                } else {
-                    Some(std::mem::transmute::<*const c_void, SendSasFn>(proc))
+                Ok("locked Windows workstation".into())
+            }
+            "mission_control" => {
+                send_vk_chord(&[0x5B, 0x09]); // Win+Tab (Windows Task View)
+                Ok("sent Win+Tab".into())
+            }
+            "show_desktop" => {
+                send_vk_chord(&[0x5B, 0x44]); // Win+D
+                Ok("sent Win+D".into())
+            }
+            "ctrl_alt_del" => {
+                if cfg!(test) {
+                    return Ok("sent Ctrl+Alt+Del (test)".into());
                 }
-            });
-            if let Some(send_sas) = send_sas_opt {
-                unsafe {
-                    send_sas(0);
+                type SendSasFn = unsafe extern "system" fn(i32);
+                static SEND_SAS_FN: std::sync::OnceLock<Option<SendSasFn>> =
+                    std::sync::OnceLock::new();
+                let send_sas_opt = *SEND_SAS_FN.get_or_init(|| unsafe {
+                    let sas_dll = wide_z("sas.dll");
+                    let hmod = LoadLibraryW(sas_dll.as_ptr());
+                    if hmod.is_null() {
+                        return None;
+                    }
+                    let proc = GetProcAddress(hmod, c"SendSAS".as_ptr());
+                    if proc.is_null() {
+                        None
+                    } else {
+                        Some(std::mem::transmute::<*const c_void, SendSasFn>(proc))
+                    }
+                });
+                if let Some(send_sas) = send_sas_opt {
+                    unsafe {
+                        send_sas(0);
+                    }
+                    return Ok("sent Windows Secure Attention Sequence (Ctrl+Alt+Del)".into());
                 }
-                return Ok("sent Windows Secure Attention Sequence (Ctrl+Alt+Del)".into());
+                send_vk_chord(&[0x11, 0x10, 0x1B]);
+                Ok("sent Ctrl+Shift+Esc fallback".into())
             }
-            send_vk_chord(&[0x11, 0x10, 0x1B]);
-            Ok("sent Ctrl+Shift+Esc fallback".into())
-        }
-        "task_manager" | "force_quit" => {
-            send_vk_chord(&[0x11, 0x10, 0x1B]); // Ctrl+Shift+Esc
-            Ok("sent Ctrl+Shift+Esc (Task Manager)".into())
-        }
-        "cmd_space" | "spotlight" | "start_menu" => {
-            send_vk_tap(0x5B); // LWIN
-            Ok("sent Windows Start".into())
-        }
-        "ctrl_c" | "cmd_c" | "copy" => {
-            send_vk_chord(&[0x11, 0x43]);
-            Ok("sent Ctrl+C".into())
-        }
-        "ctrl_x" | "cmd_x" | "cut" => {
-            send_vk_chord(&[0x11, 0x58]);
-            Ok("sent Ctrl+X".into())
-        }
-        "ctrl_v" | "cmd_v" | "paste" => {
-            send_vk_chord(&[0x11, 0x56]);
-            Ok("sent Ctrl+V".into())
-        }
-        "ctrl_a" | "cmd_a" | "select_all" => {
-            send_vk_chord(&[0x11, 0x41]);
-            Ok("sent Ctrl+A".into())
-        }
-        "ctrl_z" | "cmd_z" | "undo" => {
-            send_vk_chord(&[0x11, 0x5A]);
-            Ok("sent Ctrl+Z".into())
-        }
-        "ctrl_y" | "cmd_shift_z" | "redo" => {
-            send_vk_chord(&[0x11, 0x59]);
-            Ok("sent Ctrl+Y".into())
-        }
-        "ctrl_s" | "cmd_s" | "save" => {
-            send_vk_chord(&[0x11, 0x53]);
-            Ok("sent Ctrl+S".into())
-        }
-        "ctrl_f" | "cmd_f" | "find" => {
-            send_vk_chord(&[0x11, 0x46]);
-            Ok("sent Ctrl+F".into())
-        }
-        "close_window" | "cmd_w" | "alt_f4" => {
-            send_vk_chord(&[0x12, 0x73]); // Alt+F4
-            Ok("sent Alt+F4".into())
-        }
-        "minimize_window" | "cmd_m" => {
-            send_vk_chord(&[0x5B, 0x28]); // Win+Down
-            Ok("sent Win+Down".into())
-        }
-        "screenshot" => {
-            send_vk_chord(&[0x5B, 0x10, 0x53]); // Win+Shift+S
-            Ok("sent Win+Shift+S".into())
-        }
-        "host_mute_on" => {
-            if !set_windows_endpoint_mute(true) {
-                send_vk_tap(0xAD);
+            "task_manager" => {
+                send_vk_chord(&[0x11, 0x10, 0x1B]); // Ctrl+Shift+Esc
+                Ok("sent Ctrl+Shift+Esc (Task Manager)".into())
             }
-            Ok("muted Windows host output".into())
-        }
-        "host_mute_off" => {
-            if !set_windows_endpoint_mute(false) {
-                send_vk_tap(0xAD);
+            "start_menu" => {
+                send_vk_tap(0x5B); // LWIN
+                Ok("sent Windows Start".into())
             }
-            Ok("unmuted Windows host output".into())
+            "copy" => {
+                send_vk_chord(&[0x11, 0x43]);
+                Ok("sent Ctrl+C".into())
+            }
+            "cut" => {
+                send_vk_chord(&[0x11, 0x58]);
+                Ok("sent Ctrl+X".into())
+            }
+            "paste" => {
+                send_vk_chord(&[0x11, 0x56]);
+                Ok("sent Ctrl+V".into())
+            }
+            "select_all" => {
+                send_vk_chord(&[0x11, 0x41]);
+                Ok("sent Ctrl+A".into())
+            }
+            "undo" => {
+                send_vk_chord(&[0x11, 0x5A]);
+                Ok("sent Ctrl+Z".into())
+            }
+            "redo" => {
+                send_vk_chord(&[0x11, 0x59]);
+                Ok("sent Ctrl+Y".into())
+            }
+            "save" => {
+                send_vk_chord(&[0x11, 0x53]);
+                Ok("sent Ctrl+S".into())
+            }
+            "find" => {
+                send_vk_chord(&[0x11, 0x46]);
+                Ok("sent Ctrl+F".into())
+            }
+            "close_window" => {
+                send_vk_chord(&[0x12, 0x73]); // Alt+F4
+                Ok("sent Alt+F4".into())
+            }
+            "minimize_window" => {
+                send_vk_chord(&[0x5B, 0x28]); // Win+Down
+                Ok("sent Win+Down".into())
+            }
+            "screenshot" => {
+                send_vk_chord(&[0x5B, 0x10, 0x53]); // Win+Shift+S
+                Ok("sent Win+Shift+S".into())
+            }
+            "notifications" => {
+                send_vk_chord(&[0x5B, 0x4E]); // Win+N (Notification Center)
+                Ok("sent Win+N (Notification Center)".into())
+            }
+            "host_mute_on" => {
+                if !cfg!(test) && !set_windows_endpoint_mute(true) {
+                    send_vk_tap(0xAD);
+                }
+                Ok("muted Windows host output".into())
+            }
+            "host_mute_off" => {
+                if !cfg!(test) && !set_windows_endpoint_mute(false) {
+                    send_vk_tap(0xAD);
+                }
+                Ok("unmuted Windows host output".into())
+            }
+            "wake_screen" => {
+                send_vk_tap(0x10);
+                Ok("woke Windows display".into())
+            }
+            "release_all_modifiers" => {
+                release_all_modifiers();
+                Ok("released all Windows modifiers".into())
+            }
+            "sleep" => schedule_windows_power_suspend(false),
+            "hibernate" => schedule_windows_power_suspend(true),
+            other => Err(format!(
+                "CAPABILITY_UNSUPPORTED: system macro '{other}' is unavailable on Windows"
+            )),
+        },
+        ParsedKeyAction::HidChord {
+            modifiers,
+            usb_hid_usage,
+            canonical,
+        } => {
+            let Some(vk) = super::hid_usage_to_windows_vk(usb_hid_usage) else {
+                return Err(format!(
+                    "INVALID_ARGUMENT: key '{canonical}' (HID 0x{usb_hid_usage:02X}) has no Win32 virtual-key mapping"
+                ));
+            };
+            const MOD_TABLE: [(u8, u16, u16); 8] = [
+                (kuku_proto::HID_MOD_LCTRL, 0xA2, 0xE0),
+                (kuku_proto::HID_MOD_LSHIFT, 0xA0, 0xE1),
+                (kuku_proto::HID_MOD_LALT, 0xA4, 0xE2),
+                (kuku_proto::HID_MOD_LMETA, 0x5B, 0xE3),
+                (kuku_proto::HID_MOD_RCTRL, 0xA3, 0xE4),
+                (kuku_proto::HID_MOD_RSHIFT, 0xA1, 0xE5),
+                (kuku_proto::HID_MOD_RALT, 0xA5, 0xE6),
+                (kuku_proto::HID_MOD_RMETA, 0x5C, 0xE7),
+            ];
+            let mut active_mods: Vec<(u16, u16)> = Vec::with_capacity(4);
+            for &(bit, mod_vk, mod_hid) in &MOD_TABLE {
+                if (modifiers & bit) != 0 && mod_hid != usb_hid_usage {
+                    active_mods.push((mod_vk, mod_hid));
+                }
+            }
+            let mut batch = Vec::with_capacity(active_mods.len() * 2 + 2);
+            for &(mod_vk, mod_hid) in &active_mods {
+                batch.push(make_vk_input(mod_vk, mod_hid, true));
+            }
+            batch.push(make_vk_input(vk, usb_hid_usage, true));
+            batch.push(make_vk_input(vk, usb_hid_usage, false));
+            for &(mod_vk, mod_hid) in active_mods.iter().rev() {
+                batch.push(make_vk_input(mod_vk, mod_hid, false));
+            }
+            if !cfg!(test) {
+                send_inputs(&batch);
+            }
+            Ok(format!("sent {canonical}"))
         }
-        "wake_screen" => {
-            send_vk_tap(0x10); // benign Shift tap wakes display
-            Ok("woke Windows display".into())
-        }
-        "release_all_modifiers" | "release_all" => {
-            release_all_modifiers();
-            Ok("released all Windows modifiers".into())
-        }
-        other => Err(format!("unsupported Windows key combo '{other}'")),
     }
 }
 
 fn open_clipboard_with_retry() -> bool {
-    for attempt in 0..5 {
+    for attempt in 0..25 {
         if unsafe { OpenClipboard(ptr::null_mut()) } != 0 {
             return true;
         }
-        if attempt < 4 {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        if attempt < 24 {
+            std::thread::sleep(std::time::Duration::from_millis(8));
         }
     }
     false
 }
 
+#[cfg_attr(test, allow(unreachable_code))]
 pub fn get_clipboard() -> Result<String, String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_get();
+    }
     unsafe {
         if !open_clipboard_with_retry() {
+            return Err(format!(
+                "OpenClipboard failed after 200ms retry (win32 err={})",
+                GetLastError()
+            ));
+        }
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
+            CloseClipboard();
             return Ok(String::new());
         }
         let h = GetClipboardData(CF_UNICODETEXT);
-        let mut out = String::new();
-        if !h.is_null() {
-            let ptr_u16 = GlobalLock(h) as *const u16;
-            if !ptr_u16.is_null() {
-                let mut len = 0usize;
-                while *ptr_u16.add(len) != 0 && len < 1_048_576 {
-                    len += 1;
-                }
-                let slice = std::slice::from_raw_parts(ptr_u16, len);
-                out = String::from_utf16_lossy(slice);
-                GlobalUnlock(h);
-            }
+        if h.is_null() {
+            let err = GetLastError();
+            CloseClipboard();
+            return Err(format!("GetClipboardData(CF_UNICODETEXT) failed (win32 err={err})"));
         }
+        let ptr_u16 = GlobalLock(h) as *const u16;
+        if ptr_u16.is_null() {
+            let err = GetLastError();
+            CloseClipboard();
+            return Err(format!("GlobalLock on clipboard handle failed (win32 err={err})"));
+        }
+        let max_u16 = (GlobalSize(h) / std::mem::size_of::<u16>()).min(1_048_576);
+        let mut len = 0usize;
+        while len < max_u16 && *ptr_u16.add(len) != 0 {
+            len += 1;
+        }
+        let out = if len == 0 {
+            String::new()
+        } else {
+            let slice = std::slice::from_raw_parts(ptr_u16, len);
+            String::from_utf16_lossy(slice)
+        };
+        GlobalUnlock(h);
         CloseClipboard();
         Ok(out)
     }
@@ -6740,29 +7765,59 @@ struct WINMSG {
     pt: POINT,
 }
 
+#[cfg_attr(test, allow(unreachable_code))]
 pub fn set_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_set(text);
+    }
     let mut utf16: Vec<u16> = text.encode_utf16().collect();
     utf16.push(0);
     let bytes = utf16.len() * 2;
     unsafe {
         if !open_clipboard_with_retry() {
-            return Err("OpenClipboard failed".into());
+            return Err(format!(
+                "OpenClipboard failed after 200ms retry (win32 err={})",
+                GetLastError()
+            ));
         }
-        EmptyClipboard();
         let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if !h.is_null() {
-            let dst = GlobalLock(h) as *mut u16;
-            if !dst.is_null() {
-                ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
-                GlobalUnlock(h);
-                if SetClipboardData(CF_UNICODETEXT, h).is_null() {
-                    GlobalFree(h);
-                }
-            } else {
-                GlobalFree(h);
-            }
+        if h.is_null() {
+            let err = GetLastError();
+            CloseClipboard();
+            return Err(format!("GlobalAlloc({bytes}) failed (win32 err={err})"));
+        }
+        let dst = GlobalLock(h) as *mut u16;
+        if dst.is_null() {
+            let err = GetLastError();
+            GlobalFree(h);
+            CloseClipboard();
+            return Err(format!("GlobalLock failed (win32 err={err})"));
+        }
+        ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+        GlobalUnlock(h);
+
+        let seq_before = GetClipboardSequenceNumber();
+        if EmptyClipboard() == 0 {
+            let err = GetLastError();
+            GlobalFree(h);
+            CloseClipboard();
+            return Err(format!("EmptyClipboard failed (win32 err={err})"));
+        }
+        if SetClipboardData(CF_UNICODETEXT, h).is_null() {
+            let err = GetLastError();
+            GlobalFree(h);
+            CloseClipboard();
+            return Err(format!("SetClipboardData failed (win32 err={err})"));
         }
         CloseClipboard();
+        let seq_after = GetClipboardSequenceNumber();
+        if seq_before != 0 && seq_after == seq_before {
+            return Err(
+                "Windows clipboard sequence number did not advance after SetClipboardData"
+                    .into(),
+            );
+        }
     }
     Ok(())
 }
@@ -7088,6 +8143,78 @@ mod win_unit_tests {
                 128,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn windows_wheel_text_commit_surrogates_and_power_preflight_behave_deterministically() {
+        // 1. Wheel scaling (`line_units = false` is 1:1, `dx` is negated for `MOUSEEVENTF_HWHEEL`)
+        assert_eq!(
+            compute_windows_wheel_deltas(false, 0.0, -120.0),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            compute_windows_wheel_deltas(true, 0.0, -1.0),
+            (Some(-120), None)
+        );
+        assert_eq!(
+            compute_windows_wheel_deltas(false, -120.0, 0.0),
+            (None, Some(120))
+        );
+        assert_eq!(
+            compute_windows_wheel_deltas(false, 120.0, 0.0),
+            (None, Some(-120))
+        );
+
+        // 2. Surrogate pair `[hi_down, lo_down, lo_up, hi_up]` + 16-UTF16-unit chunking
+        let (units, has_ctrl, chunks) = build_win_text_commit_chunks("😀\n");
+        assert_eq!(units, 3);
+        assert!(has_ctrl);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].len(), 4);
+        unsafe {
+            assert_eq!(chunks[0][0].u.ki.dw_flags, KEYEVENTF_UNICODE);
+            assert_eq!(chunks[0][1].u.ki.dw_flags, KEYEVENTF_UNICODE);
+            assert_eq!(
+                chunks[0][2].u.ki.dw_flags,
+                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+            );
+            assert_eq!(
+                chunks[0][3].u.ki.dw_flags,
+                KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+            );
+            assert_eq!(chunks[0][0].u.ki.w_scan, chunks[0][3].u.ki.w_scan);
+            assert_eq!(chunks[0][1].u.ki.w_scan, chunks[0][2].u.ki.w_scan);
+            assert_eq!(chunks[1][0].u.ki.w_vk, 0x0D);
+        }
+
+        let (long_units, _, long_chunks) =
+            build_win_text_commit_chunks("0123456789abcdef0123456789");
+        assert_eq!(long_units, 26);
+        assert_eq!(long_chunks.len(), 2);
+        assert!(long_chunks.iter().all(|c| c.len() <= 32));
+
+        // 3. Hibernate preflight rejects when S4 or hiberfil.sys is missing
+        let mut caps: SystemPowerCapabilitiesRaw = unsafe { zeroed() };
+        caps.system_s3 = 1;
+        assert!(validate_windows_power_caps(&caps, false).is_ok());
+        assert!(
+            validate_windows_power_caps(&caps, true)
+                .unwrap_err()
+                .starts_with("CAPABILITY_UNSUPPORTED:")
+        );
+        caps.system_s4 = 1;
+        caps.hiber_file_present = 1;
+        assert!(validate_windows_power_caps(&caps, true).is_ok());
+
+        // 4. Universal `send_key_combo`
+        assert_eq!(send_key_combo("ctrl_m").unwrap(), "sent ctrl+m");
+        assert_eq!(send_key_combo("F24").unwrap(), "sent f24");
+        assert_eq!(send_key_combo("redo").unwrap(), "sent Ctrl+Y");
+        assert!(
+            send_key_combo("invalid_bogus_key")
+                .unwrap_err()
+                .starts_with("INVALID_ARGUMENT:")
         );
     }
 }

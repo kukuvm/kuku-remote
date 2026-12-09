@@ -4,15 +4,15 @@
 //! matching `kuku-remote/src/api/remote.ts` (`get_mcp_gateway_status`, `set_mcp_gateway_enabled`,
 //! `get_mcp_control_states`, `set_mcp_allow_operate`, `set_mcp_human_pause`, `get_mcp_audit_recent`).
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use kuku_remote::{
-    CloudClient, DEFAULT_REMOTE_MCP_PORT, KrpRemoteClient, MCP_PROTOCOL_VERSION, McpAdapterEngine,
-    McpBackendHost, McpSessionTriad, McpStructuredError, build_mcp_tool_definitions,
-    load_self_hosted_relays, load_standby_self_hosted, smart_connect_mesh_node,
+    CloudClient, DEFAULT_REMOTE_MCP_PORT, KrpRemoteClient, MAX_MCP_CONCURRENT_SESSIONS,
+    MCP_PROTOCOL_VERSION, McpAdapterEngine, McpBackendHost, McpSessionTriad, McpStructuredError,
+    build_mcp_tool_definitions, load_self_hosted_relays, load_standby_self_hosted,
+    smart_connect_mesh_node,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -38,14 +38,52 @@ pub struct OhosMcpState {
 
 struct OhosMcpBackend {
     rt: Weak<OhosRemoteRuntime>,
+    cached_files_dir: Option<PathBuf>,
+}
+
+impl OhosMcpBackend {
+    fn try_data_dir(&self) -> Result<PathBuf, String> {
+        self.rt
+            .upgrade()
+            .map(|r| r.current_files_dir())
+            .or_else(|| self.cached_files_dir.clone())
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| {
+                "HarmonyOS runtime unavailable: private application files directory not initialized"
+                    .to_owned()
+            })
+    }
+
+    fn insert_client_bounded(
+        rt: &OhosRemoteRuntime,
+        cli: Arc<KrpRemoteClient>,
+    ) -> Result<Arc<KrpRemoteClient>, McpStructuredError> {
+        let mut map = rt.clients.lock().map_err(|_| {
+            cli.disconnect();
+            McpStructuredError::new("INTERNAL_ERROR", "HarmonyOS client table poisoned", false, false)
+        })?;
+        map.retain(|_, c| c.is_connected());
+        if map.len() >= MAX_MCP_CONCURRENT_SESSIONS && !map.contains_key(&cli.host_id) {
+            drop(map);
+            cli.disconnect();
+            return Err(McpStructuredError::new(
+                "SESSION_LIMIT",
+                "SESSION_LIMIT: maximum 8 concurrent remote host sessions reached",
+                false,
+                false,
+            ));
+        }
+        if let Some(prev) = map.insert(cli.host_id.clone(), Arc::clone(&cli)) {
+            prev.disconnect();
+        }
+        Ok(cli)
+    }
 }
 
 impl McpBackendHost for OhosMcpBackend {
     fn data_dir(&self) -> PathBuf {
-        self.rt
-            .upgrade()
-            .map(|r| r.current_files_dir())
-            .unwrap_or_else(|| std::env::temp_dir().join("kuku-remote-ohos"))
+        // Fail closed to empty PathBuf (never world-writable /tmp) when runtime is unavailable.
+        self.try_data_dir().unwrap_or_default()
     }
 
     fn list_known_devices(&self) -> Vec<Value> {
@@ -107,13 +145,15 @@ impl McpBackendHost for OhosMcpBackend {
             .unwrap_or_default()
     }
 
-    fn open_trusted_ui_panel(&self, panel: &str, _host_id: Option<&str>) -> Result<String, String> {
+    fn open_trusted_ui_panel(&self, panel: &str, host_id: Option<&str>) -> Result<String, String> {
         if let Some(rt) = self.rt.upgrade() {
             let section = match panel {
                 "permissions" => "settings",
                 "terminal" => "terminal",
                 _ => "devices",
             };
+            rt.events
+                .emit("mcp-request-panel", json!({ "panel": panel, "host_id": host_id }));
             rt.events.emit("navigate-main-section", json!(section));
             return Ok(format!(
                 "Focused KuKu Remote HarmonyOS workspace on '{section}' section"
@@ -145,6 +185,22 @@ impl McpBackendHost for OhosMcpBackend {
                     .find(|b| b.host_id == target_ref || b.addr == target_ref)
                     .cloned()
             });
+            if let Some(ref bm) = bm_opt
+                && let Some(existing) = self.get_connected_client(&bm.host_id)
+            {
+                return Ok(existing);
+            }
+            if let Ok(mut map) = rt.clients.lock() {
+                map.retain(|_, c| c.is_connected());
+                if map.len() >= MAX_MCP_CONCURRENT_SESSIONS && !map.contains_key(&target_ref) {
+                    return Err(McpStructuredError::new(
+                        "SESSION_LIMIT",
+                        "SESSION_LIMIT: maximum 8 concurrent remote host sessions reached",
+                        false,
+                        false,
+                    ));
+                }
+            }
             let acc = rt.snapshot_account();
             let uid_opt = acc
                 .lease
@@ -176,10 +232,7 @@ impl McpBackendHost for OhosMcpBackend {
                         false,
                     ));
                 }
-                if let Ok(mut map) = rt.clients.lock() {
-                    map.insert(cli.host_id.clone(), Arc::clone(&cli));
-                }
-                return Ok(cli);
+                return Self::insert_client_bounded(&rt, cli);
             }
 
             if let (Some(url), Some(tok)) = (acc.cloud_url.clone(), acc.access_token.clone()) {
@@ -187,14 +240,16 @@ impl McpBackendHost for OhosMcpBackend {
                 if let Ok(nodes) = cloud.list_nodes(&tok).await
                     && let Some(node) = nodes.into_iter().find(|n| n.device_id == target_ref)
                 {
-                    if node.requires_pin {
-                        return Err(McpStructuredError::new(
-                            "CREDENTIAL_REQUIRED",
-                            "device requires a Security PIN",
-                            false,
-                            false,
-                        ));
-                    }
+                    let mut saved_pin = rt.bookmarks.read().ok().and_then(|bms| {
+                        bms.iter()
+                            .find(|b| b.host_id == node.device_id)
+                            .and_then(|b| b.security_pin.clone())
+                    });
+                    let pinned_pk = rt.bookmarks.read().ok().and_then(|bms| {
+                        bms.iter()
+                            .find(|b| b.host_id == node.device_id)
+                            .and_then(|b| b.host_identity_pubkey_hex.clone())
+                    });
                     let dir = rt.current_files_dir();
                     let chosen_sh = load_self_hosted_relays(&dir).into_iter().next().or_else(|| {
                         load_standby_self_hosted(&dir).map(|cfg| kuku_proto::SelfHostedRelayNode {
@@ -205,7 +260,10 @@ impl McpBackendHost for OhosMcpBackend {
                             server_pubkey_hex: None,
                         })
                     });
-                    let (cli, _) = smart_connect_mesh_node(
+                    // Do NOT prematurely reject `node.requires_pin`: KRP 24h reconnect tickets,
+                    // enrolled Ed25519 trusted_controllers, same-account trust, and saved PINs
+                    // authenticate seamlessly inside `smart_connect_mesh_node`.
+                    let connect_res = smart_connect_mesh_node(
                         Some(&cloud),
                         Some(&tok),
                         uid_opt.as_deref(),
@@ -213,16 +271,28 @@ impl McpBackendHost for OhosMcpBackend {
                         &client_name,
                         &os_tag,
                         &node,
-                        None,
+                        saved_pin.clone(),
                         chosen_sh.as_ref(),
                         None,
                     )
-                    .await
-                    .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
-                    if let Ok(mut map) = rt.clients.lock() {
-                        map.insert(cli.host_id.clone(), Arc::clone(&cli));
+                    .await;
+                    if let Some(ref mut p) = saved_pin {
+                        kuku_remote::zeroize_string(p);
                     }
-                    return Ok(cli);
+                    let (cli, _) = connect_res
+                        .map_err(|e| McpStructuredError::from_backend_err(&e, false))?;
+                    if let Some(ref pk) = pinned_pk
+                        && let Err(err) = cli.verify_pinned_host_identity(pk)
+                    {
+                        cli.disconnect();
+                        return Err(McpStructuredError::new(
+                            "HOST_IDENTITY_MISMATCH",
+                            err,
+                            false,
+                            false,
+                        ));
+                    }
+                    return Self::insert_client_bounded(&rt, cli);
                 }
             }
 
@@ -246,12 +316,15 @@ impl McpBackendHost for OhosMcpBackend {
     }
 }
 
-fn resolve_or_create_mcp_token(data_dir: &Path) -> String {
+fn resolve_or_create_mcp_token(data_dir: &Path) -> Result<String, String> {
+    if data_dir.as_os_str().is_empty() {
+        return Err("HarmonyOS MCP data_dir is unavailable".into());
+    }
     let token_path = data_dir.join(".mcp_token");
-    if let Ok(existing) = fs::read_to_string(&token_path) {
+    if let Ok(existing) = std::fs::read_to_string(&token_path) {
         let trimmed = existing.trim();
         if trimmed.len() >= 32 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return trimmed.to_owned();
+            return Ok(trimmed.to_owned());
         }
     }
     let token = format!(
@@ -259,41 +332,59 @@ fn resolve_or_create_mcp_token(data_dir: &Path) -> String {
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
-    let _ = fs::create_dir_all(data_dir);
-    let _ = fs::write(&token_path, &token);
-    token
+    kuku_remote::vault::atomic_write_string(&token_path, &token)?;
+    Ok(token)
 }
 
 impl OhosMcpState {
     pub fn new(rt: Weak<OhosRemoteRuntime>) -> Self {
-        let backend = Arc::new(OhosMcpBackend { rt });
+        let cached_files_dir = rt
+            .upgrade()
+            .map(|r| r.current_files_dir())
+            .filter(|p| !p.as_os_str().is_empty());
+        let initial_enabled = cached_files_dir
+            .as_deref()
+            .map(|dir| kuku_remote::vault::load_mcp_local_policy(dir).gateway_enabled)
+            .unwrap_or(false);
+        let backend = Arc::new(OhosMcpBackend {
+            rt,
+            cached_files_dir,
+        });
         Self {
-            enabled: AtomicBool::new(false),
+            enabled: AtomicBool::new(initial_enabled),
             engine: McpAdapterEngine::new(backend),
         }
     }
 
     pub fn status(&self, data_dir: &Path) -> RemoteMcpGatewayStatus {
-        let token = resolve_or_create_mcp_token(data_dir);
         let http_url = format!("http://127.0.0.1:{DEFAULT_REMOTE_MCP_PORT}/mcp");
-        let stdio_cfg = json!({
-            "mcpServers": {
-                "kuku-remote": {
-                    "command": "kuku-remote",
-                    "args": ["--mcp"]
-                }
-            }
-        });
-        let http_cfg = json!({
-            "mcpServers": {
-                "kuku-remote": {
-                    "url": http_url,
-                    "headers": {
-                        "Authorization": format!("Bearer {token}")
+        let (stdio_config_json, http_config_json) = match resolve_or_create_mcp_token(data_dir) {
+            Ok(token) => {
+                let stdio_cfg = json!({
+                    "mcpServers": {
+                        "kuku-remote": {
+                            "command": "kuku-remote",
+                            "args": ["--mcp"]
+                        }
                     }
-                }
+                });
+                let http_cfg = json!({
+                    "mcpServers": {
+                        "kuku-remote": {
+                            "url": http_url,
+                            "headers": {
+                                "Authorization": format!("Bearer {token}")
+                            }
+                        }
+                    }
+                });
+                (
+                    serde_json::to_string_pretty(&stdio_cfg).unwrap_or_default(),
+                    serde_json::to_string_pretty(&http_cfg).unwrap_or_default(),
+                )
             }
-        });
+            Err(_) => (String::new(), String::new()),
+        };
         RemoteMcpGatewayStatus {
             running: false,
             port: 0,
@@ -301,13 +392,20 @@ impl OhosMcpState {
             protocol_version: MCP_PROTOCOL_VERSION.to_owned(),
             tool_count: build_mcp_tool_definitions().len(),
             allow_agent_operate: self.engine.ui_allow_agent_operate(),
-            stdio_config_json: serde_json::to_string_pretty(&stdio_cfg).unwrap_or_default(),
-            http_config_json: serde_json::to_string_pretty(&http_cfg).unwrap_or_default(),
+            stdio_config_json,
+            http_config_json,
         }
     }
 
     pub fn set_enabled(&self, enabled: bool, data_dir: &Path) -> RemoteMcpGatewayStatus {
         self.enabled.store(enabled, Ordering::SeqCst);
+        if !data_dir.as_os_str().is_empty() {
+            kuku_remote::vault::with_migrate_lock(data_dir, || {
+                let mut pol = kuku_remote::vault::load_mcp_local_policy(data_dir);
+                pol.gateway_enabled = enabled;
+                let _ = kuku_remote::vault::save_mcp_local_policy(data_dir, &pol);
+            });
+        }
         self.status(data_dir)
     }
 
@@ -326,16 +424,5 @@ impl OhosMcpState {
 }
 
 pub fn read_mcp_audit_recent(data_dir: &Path, limit: usize) -> Vec<Value> {
-    let max_lines = limit.clamp(1, 200);
-    let path = data_dir.join("mcp_audit.jsonl");
-    let Ok(raw) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
-    let start = lines.len().saturating_sub(max_lines);
-    lines[start..]
-        .iter()
-        .rev()
-        .map(|line| serde_json::from_str::<Value>(line).unwrap_or_else(|_| json!({ "raw": line })))
-        .collect()
+    kuku_remote::vault::read_mcp_audit_tail(data_dir, limit)
 }

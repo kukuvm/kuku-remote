@@ -1,0 +1,138 @@
+name: CI (Zero-Warning Gate)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  KUKU_COMMUNITY_BUILD: "1"
+
+jobs:
+  frontend-and-linux:
+    name: Frontend i18n + Linux & Android 3-Flavor Clippy (-D warnings)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: aarch64-linux-android,wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install Linux Tauri & Android NDK 27 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            pkg-config
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;27.0.12077973" >/dev/null
+          NDK_BIN="$ANDROID_HOME/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$NDK_BIN/aarch64-linux-android29-clang" >> "$GITHUB_ENV"
+          echo "CC_aarch64_linux_android=$NDK_BIN/aarch64-linux-android29-clang" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$NDK_BIN/llvm-ar" >> "$GITHUB_ENV"
+
+      - name: Web WASM microkernel, Frontend i18n & Vite (Tauri + Web) build gate
+        run: |
+          bash scripts/build-web-wasm.sh
+          cargo clippy -p kuku-web-wasm --target wasm32-unknown-unknown -- -D warnings
+          pnpm install --frozen-lockfile
+          pnpm run i18n:check
+          pnpm run build
+          pnpm run build:web
+
+      - name: Linux Rust Clippy (-D warnings) & unit tests
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test -p kuku-remote -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli --locked
+
+      - name: Android 3-Flavor zero-warning Clippy gate
+        run: |
+          cargo clippy -p kuku-remote -p kuku-remote-app --target aarch64-linux-android -- -D warnings
+          cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-controller,community-build -- -D warnings
+          cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-agent,community-build -- -D warnings
+
+  macos-check:
+    name: macOS Apple Silicon Clippy (-D warnings)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+          cargo clippy --workspace --all-targets -- -D warnings
+
+  windows-check:
+    name: Windows x64 MSVC Clippy (-D warnings)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure Git credentials for private sibling repos (if configured)
+        shell: bash
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - shell: bash
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+          cargo clippy -p kuku-remote -p kuku-web-wasm -p kuku-remote-agent -p kuku-cli -p kuku-remote-app --all-targets -- -D warnings

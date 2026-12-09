@@ -42,7 +42,8 @@ interface MobileControlCenterProps {
   autoEquilibriumTier?: number;
   pipelineDiag?: PipelineDiagnostics;
   targetFps: number;
-  onChangeTargetFps: (fps: number) => void;
+  fpsAuto?: boolean;
+  onChangeTargetFps: (fps: number | null) => void;
   qualityPreset: StreamQualityPreset;
   customBitrateMbps: number | null;
   onApplyStreamQuality: (preset: StreamQualityPreset, customMbps: number | null) => void;
@@ -306,6 +307,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     autoEquilibriumTier = 1,
     pipelineDiag,
     targetFps,
+    fpsAuto = true,
     onChangeTargetFps,
     qualityPreset,
     customBitrateMbps,
@@ -406,27 +408,36 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     ? 8
     : 4;
   const autoTierMbpsMap = isDirectTransport
-    ? [20.0, 12.0, 6.0, 3.0, 1.5, 0.8]
-    : [6.0, 4.0, 2.0, 1.0, 0.5, 0.25];
+    ? [24.0, 14.0, 8.0, 5.0, 3.5, 2.5]
+    : [10.0, 6.0, 4.5, 3.5, 2.5, 2.0];
   const effectiveMbps =
     customBitrateMbps != null
       ? customBitrateMbps
-      : qualityPreset === "ultra"
+      : qualityPreset === "original"
+      ? isDirectTransport
+        ? 45.0
+        : 32.0
+      : qualityPreset === "p4k" || qualityPreset === "ultra"
+      ? isDirectTransport
+        ? 32.0
+        : 24.0
+      : qualityPreset === "p2k"
       ? isDirectTransport
         ? 20.0
-        : 10.0
-      : qualityPreset === "balanced"
+        : 15.0
+      : qualityPreset === "p1080" || qualityPreset === "balanced"
       ? isDirectTransport
         ? 12.0
-        : 5.0
-      : qualityPreset === "smooth"
-      ? 2.0
-      : qualityPreset === "low"
-      ? 0.8
-      : qualityPreset === "ultra_low"
-      ? 0.25
+        : 8.0
+      : qualityPreset === "p720" ||
+        qualityPreset === "smooth" ||
+        qualityPreset === "low" ||
+        qualityPreset === "ultra_low"
+      ? isDirectTransport
+        ? 6.0
+        : 4.5
       : autoTierMbpsMap[Math.min(5, Math.max(0, autoEquilibriumTier))] ??
-        (isDirectTransport ? 15.0 : 4.0);
+        (isDirectTransport ? 15.0 : 6.0);
   const fpsOptions = [30, 60, 90, 120, 144] as const;
   const highlightedFps = fpsOptions.reduce((best, cur) =>
     Math.abs(cur - targetFps) < Math.abs(best - targetFps) ? cur : best
@@ -436,16 +447,19 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const qualitySummary =
     customBitrateMbps != null
       ? `${customBitrateMbps}M`
-      : qualityPreset === "ultra"
-      ? t("kuku.qUhdShort")
-      : qualityPreset === "balanced"
-      ? t("kuku.qHdShort")
-      : qualityPreset === "smooth"
-      ? t("kuku.qSmoothShort")
-      : qualityPreset === "low"
-      ? t("kuku.qLowShort")
-      : qualityPreset === "ultra_low"
-      ? t("kuku.qUltraLowShort")
+      : qualityPreset === "original"
+      ? t("kuku.qOriginal")
+      : qualityPreset === "p4k" || qualityPreset === "ultra"
+      ? "4K"
+      : qualityPreset === "p2k"
+      ? "2K"
+      : qualityPreset === "p1080" || qualityPreset === "balanced"
+      ? "1080P"
+      : qualityPreset === "p720" ||
+        qualityPreset === "smooth" ||
+        qualityPreset === "low" ||
+        qualityPreset === "ultra_low"
+      ? "720P"
       : t("kuku.qAuto");
 
   const renderBackHeader = (title: string, backTo: ControlCenterPage = "main") => (
@@ -726,7 +740,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <span>{t("kuku.menuDisplay")}</span>
                 </span>
                 <span className="kr-kuku-nav-right">
-                  <span>{t("kuku.fpsSummary", { fps: targetFps, quality: qualitySummary })}</span>
+                  <span>
+                    {fpsAuto
+                      ? t("kuku.fpsDynamicSummary", { quality: qualitySummary })
+                      : t("kuku.fpsSummary", { fps: targetFps, quality: qualitySummary })}
+                  </span>
                   <span>›</span>
                 </span>
               </button>
@@ -850,13 +868,28 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             )}
 
             <div style={{ fontSize: 12, color: "rgba(212,212,216,0.72)" }}>{t("kuku.lblFps")}</div>
-            <div className="kr-kuku-card-group" style={{ padding: 6 }}>
-              <div className="kr-kuku-segmented">
+            <div className="kr-kuku-card-group" style={{ padding: 10 }}>
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(3, minmax(0, 1fr))",
+                  gap: 6,
+                }}
+              >
+                <button
+                  type="button"
+                  className={`kr-kuku-seg-btn ${fpsAuto ? "active" : ""}`}
+                  style={{ height: 34, fontSize: 12 }}
+                  onClick={() => onChangeTargetFps(null)}
+                >
+                  {t("kuku.fpsDynamic")}
+                </button>
                 {fpsOptions.map((fps) => (
                   <button
                     key={fps}
                     type="button"
-                    className={`kr-kuku-seg-btn ${highlightedFps === fps ? "active" : ""}`}
+                    className={`kr-kuku-seg-btn ${!fpsAuto && highlightedFps === fps ? "active" : ""}`}
+                    style={{ height: 34, fontSize: 12 }}
                     onClick={() => onChangeTargetFps(fps)}
                   >
                     {t("kuku.fpsUnit", { fps })}
@@ -887,7 +920,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     setQualityTab("custom");
                     if (customBitrateMbps == null) {
                       onApplyStreamQuality(
-                        defaultCustomMbps >= 8 ? "ultra" : "balanced",
+                        defaultCustomMbps >= 16 ? "p2k" : "p1080",
                         defaultCustomMbps
                       );
                     }
@@ -906,15 +939,42 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   }}
                 >
                   {[
-                    { label: t("kuku.qAutoSmart"), preset: "auto" as StreamQualityPreset },
-                    { label: t("kuku.qUltraLow"), preset: "ultra_low" as StreamQualityPreset },
-                    { label: t("kuku.qLowFast"), preset: "low" as StreamQualityPreset },
-                    { label: t("kuku.qSmooth1"), preset: "smooth" as StreamQualityPreset },
-                    { label: t("kuku.qHd8"), preset: "balanced" as StreamQualityPreset },
-                    { label: t("kuku.qUhd14"), preset: "ultra" as StreamQualityPreset },
+                    {
+                      label: t("kuku.qAutoSmart"),
+                      preset: "auto" as StreamQualityPreset,
+                      active: qualityPreset === "auto",
+                    },
+                    {
+                      label: t("kuku.q720p"),
+                      preset: "p720" as StreamQualityPreset,
+                      active:
+                        qualityPreset === "p720" ||
+                        qualityPreset === "smooth" ||
+                        qualityPreset === "low" ||
+                        qualityPreset === "ultra_low",
+                    },
+                    {
+                      label: t("kuku.q1080p"),
+                      preset: "p1080" as StreamQualityPreset,
+                      active: qualityPreset === "p1080" || qualityPreset === "balanced",
+                    },
+                    {
+                      label: t("kuku.q2k"),
+                      preset: "p2k" as StreamQualityPreset,
+                      active: qualityPreset === "p2k",
+                    },
+                    {
+                      label: t("kuku.q4k"),
+                      preset: "p4k" as StreamQualityPreset,
+                      active: qualityPreset === "p4k" || qualityPreset === "ultra",
+                    },
+                    {
+                      label: t("kuku.qOriginal"),
+                      preset: "original" as StreamQualityPreset,
+                      active: qualityPreset === "original",
+                    },
                   ].map((opt) => {
-                    const isSelected =
-                      customBitrateMbps == null && qualityPreset === opt.preset;
+                    const isSelected = customBitrateMbps == null && opt.active;
                     return (
                       <button
                         key={opt.preset}
@@ -939,26 +999,26 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     </strong>
                   </div>
                   <InteractiveRangeSlider
-                    min={0.15}
+                    min={1}
                     max={50}
-                    step={0.05}
+                    step={0.5}
                     value={customBitrateMbps ?? defaultCustomMbps}
                     onCommit={(val) => {
                       const basePreset: StreamQualityPreset =
-                        val <= 0.3
-                          ? "ultra_low"
-                          : val <= 0.7
-                          ? "low"
-                          : val <= 1.8
-                          ? "smooth"
-                          : val <= 5
-                          ? "balanced"
-                          : "ultra";
+                        val <= 5
+                          ? "p720"
+                          : val <= 12
+                          ? "p1080"
+                          : val <= 22
+                          ? "p2k"
+                          : val <= 32
+                          ? "p4k"
+                          : "original";
                       onApplyStreamQuality(basePreset, val);
                     }}
                   />
                   <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                    {[0.5, 1, 2, 6, 10, 15, 25, 50].map((mb) => (
+                    {[2, 4, 8, 12, 20, 30, 50].map((mb) => (
                       <button
                         key={mb}
                         type="button"
@@ -966,19 +1026,19 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         style={{ height: 26, minHeight: 26, padding: "0 8px", fontSize: 11.5 }}
                         onClick={() => {
                           const basePreset: StreamQualityPreset =
-                            mb <= 0.3
-                              ? "ultra_low"
-                              : mb <= 0.7
-                              ? "low"
-                              : mb <= 1.8
-                              ? "smooth"
-                              : mb <= 5
-                              ? "balanced"
-                              : "ultra";
+                            mb <= 5
+                              ? "p720"
+                              : mb <= 12
+                              ? "p1080"
+                              : mb <= 22
+                              ? "p2k"
+                              : mb <= 32
+                              ? "p4k"
+                              : "original";
                           onApplyStreamQuality(basePreset, mb);
                         }}
                       >
-                        {mb < 1 ? `${Math.round(mb * 1000)}K` : `${mb}M`}
+                        {`${mb}M`}
                       </button>
                     ))}
                   </div>

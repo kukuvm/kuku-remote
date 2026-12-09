@@ -782,6 +782,7 @@ export class HardwareH264StreamDecoder {
   private useAnnexBFallback = false;
   private waitingForKey = true;
   private lastFedSeq = 0;
+  private nextChunkPts = 0;
   private lastKeyframeReqAt = 0;
   private errorCount = 0;
   private hevcErrorCount = 0;
@@ -790,6 +791,8 @@ export class HardwareH264StreamDecoder {
   private decodedFrameCount = 0;
   private fedChunksWithoutOutput = 0;
   private firstChunkFedAt = 0;
+  private chunksSinceLastOutput = 0;
+  private unansweredChunkSince = 0;
   private lastOutputAt = 0;
   private queueHighSince = 0;
   private disposed = false;
@@ -838,6 +841,19 @@ export class HardwareH264StreamDecoder {
 
   public getDecodedFrameCount(): number {
     return this.decodedFrameCount;
+  }
+
+  /**
+   * Resets frame-sequence tracking and enforces IDR keyframe re-anchoring whenever the controller
+   * re-subscribes after background pause or mid-session stall recovery.
+   */
+  public resetForResubscribe(): void {
+    this.waitingForKey = true;
+    this.lastFedSeq = 0;
+    this.chunksSinceLastOutput = 0;
+    this.unansweredChunkSince = 0;
+    this.queueHighSince = 0;
+    this.metaByTs.clear();
   }
 
   private requestKeyframeThrottled() {
@@ -892,6 +908,8 @@ export class HardwareH264StreamDecoder {
           this.hasDecodedAnyFrame = true;
           this.decodedFrameCount += 1;
           this.lastOutputAt = nowOut;
+          this.chunksSinceLastOutput = 0;
+          this.unansweredChunkSince = 0;
           this.queueHighSince = 0;
           this.errorCount = 0;
           if (pktIsHevc) {
@@ -1195,6 +1213,20 @@ export class HardwareH264StreamDecoder {
         this.onFatalFallback();
         return false;
       }
+    } else if (
+      this.chunksSinceLastOutput >= 3 &&
+      this.unansweredChunkSince > 0 &&
+      nowFeed - this.unansweredChunkSince >= 450
+    ) {
+      logDiag(
+        "warn",
+        "video.decoder",
+        `post-idle zero-output reset after ${this.chunksSinceLastOutput} chunks (${Math.round(nowFeed - this.unansweredChunkSince)}ms) qSize=${qSize} ${w}x${h}`
+      );
+      this.closeDecoder();
+      this.waitingForKey = true;
+      this.requestKeyframeThrottled();
+      return true;
     }
 
     if (qSize > 24 && !isKey) {
@@ -1205,7 +1237,8 @@ export class HardwareH264StreamDecoder {
     }
 
     this.lastFedSeq = seq;
-    const ts = seq * 16667;
+    this.nextChunkPts += 16667;
+    const ts = this.nextChunkPts;
     this.metaByTs.set(ts, { w, h, seq, fedAt: performance.now(), isHevc: pktIsHevc });
     try {
       const chunk = new EncodedVideoChunk({
@@ -1214,6 +1247,10 @@ export class HardwareH264StreamDecoder {
         data: chunkBytes,
       });
       this.decoder.decode(chunk);
+      if (this.chunksSinceLastOutput === 0) {
+        this.unansweredChunkSince = nowFeed;
+      }
+      this.chunksSinceLastOutput += 1;
     } catch {
       if (pktIsHevc) {
         this.hevcErrorCount++;
@@ -1263,6 +1300,8 @@ export class HardwareH264StreamDecoder {
     this.activeAvcC = null;
     this.queueHighSince = 0;
     this.lastOutputAt = 0;
+    this.chunksSinceLastOutput = 0;
+    this.unansweredChunkSince = 0;
     this.metaByTs.clear();
   }
 

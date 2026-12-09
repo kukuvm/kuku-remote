@@ -119,13 +119,16 @@ static void kuku_compute_scstream_dims(
     // hardware WebCodecs decoding across mobile & desktop controllers without 4K/5K bandwidth waste.
     uint32_t maxLongEdge = preferHevc ? 2560u : 1920u;
     if (maxShortEdge > 0) {
-        uint64_t boundLong = ((uint64_t)maxShortEdge * 16ULL) / 9ULL;
-        if (boundLong < (uint64_t)maxShortEdge) {
-            boundLong = (uint64_t)maxShortEdge;
+        uint32_t effShort = maxShortEdge < 720u ? 720u : maxShortEdge;
+        uint64_t boundLong = ((uint64_t)effShort * 16ULL) / 9ULL;
+        if (boundLong < (uint64_t)effShort) {
+            boundLong = (uint64_t)effShort;
         }
-        if (boundLong < (uint64_t)maxLongEdge) {
-            maxLongEdge = (uint32_t)boundLong;
+        if (boundLong > 4096ULL) {
+            boundLong = 4096ULL;
         }
+        maxLongEdge = (uint32_t)boundLong;
+        maxShortEdge = effShort;
     }
     uint32_t longEdge = w > h ? w : h;
     if (longEdge > maxLongEdge && longEdge > 0) {
@@ -1771,7 +1774,7 @@ void kuku_macos_capture_set_h264_bitrate(uint32_t bitrate_bps) {
 
 void kuku_macos_capture_set_max_height(uint32_t max_h) {
     KukuMacCaptureOutput *cap = kuku_get_capture_singleton();
-    if (max_h > 0 && max_h < 240) max_h = 240;
+    if (max_h > 0 && max_h < 720) max_h = 720;
     SCStream *activeStream = nil;
     SCContentFilter *activeFilter = nil;
     uint64_t expectedGen = 0;
@@ -2682,6 +2685,43 @@ uint8_t kuku_macos_current_cursor_shape(void) {
     uint16_t hy = 0;
     kuku_macos_query_cursor_state(&kind, &hx, &hy, NULL, NULL, NULL);
     return kind;
+}
+
+static os_unfair_lock sControllerNapLock = OS_UNFAIR_LOCK_INIT;
+static id<NSObject> sControllerNapToken = nil;
+static int sControllerNapActive = 0;
+
+void kuku_macos_set_controller_app_nap_disabled(int active) {
+    int want = (active != 0) ? 1 : 0;
+    os_unfair_lock_lock(&sControllerNapLock);
+    if (want == sControllerNapActive) {
+        os_unfair_lock_unlock(&sControllerNapLock);
+        return;
+    }
+    id<NSObject> oldToken = sControllerNapToken;
+    sControllerNapToken = nil;
+    sControllerNapActive = want;
+    os_unfair_lock_unlock(&sControllerNapLock);
+
+    @autoreleasepool {
+        if (oldToken != nil) {
+            [[NSProcessInfo processInfo] endActivity:oldToken];
+        }
+        if (want > 0) {
+            id<NSObject> newToken = [[NSProcessInfo processInfo]
+                beginActivityWithOptions:NSActivityUserInitiatedAllowingIdleSystemSleep
+                                  reason:@"KuKu Remote active outbound controller session"];
+            os_unfair_lock_lock(&sControllerNapLock);
+            if (sControllerNapActive == want && sControllerNapToken == nil) {
+                sControllerNapToken = newToken;
+                newToken = nil;
+            }
+            os_unfair_lock_unlock(&sControllerNapLock);
+            if (newToken != nil) {
+                [[NSProcessInfo processInfo] endActivity:newToken];
+            }
+        }
+    }
 }
 
 void kuku_macos_sync_power_assertion(int listening, int active_controllers) {

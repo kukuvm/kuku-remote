@@ -55,6 +55,7 @@ interface RemoteStageViewProps {
   quickTextInput: string;
   setQuickTextInput: (v: string) => void;
   canvasRef: RefObject<HTMLCanvasElement | null>;
+  canvasKey?: number;
   stageBoxRef?: RefObject<HTMLDivElement | null>;
   stageWrapRef?: RefObject<HTMLDivElement | null>;
   stageTransformDomRef?: RefObject<HTMLDivElement | null>;
@@ -69,7 +70,8 @@ interface RemoteStageViewProps {
   qualityPreset?: StreamQualityPreset;
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
   targetFps?: number;
-  onChangeTargetFps?: (fps: number) => void;
+  fpsAuto?: boolean;
+  onChangeTargetFps?: (fps: number | null) => void;
   customBitrateMbps?: number | null;
   onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
   sessionTrafficBytes?: number;
@@ -472,6 +474,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     quickTextInput,
     setQuickTextInput,
     canvasRef,
+    canvasKey = 0,
     stageBoxRef,
     stageWrapRef,
     stageTransformDomRef,
@@ -482,6 +485,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     qualityPreset = "auto",
     onChangeQualityPreset,
     targetFps = 60,
+    fpsAuto = true,
     onChangeTargetFps,
     customBitrateMbps = null,
     onApplyStreamQuality,
@@ -1200,6 +1204,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onToggleShowHudStats={handleToggleShowHudStats}
           qualityPreset={qualityPreset}
           targetFps={targetFps}
+          fpsAuto={fpsAuto}
           customBitrateMbps={customBitrateMbps}
           onChangeQualityPreset={onChangeQualityPreset}
           onChangeTargetFps={onChangeTargetFps}
@@ -1994,6 +1999,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         }}
                       >
                         <canvas
+                          key={canvasKey}
                           ref={canvasRef}
                           data-fit-fill={
                             useDesktopViewportEngine || (fitWindowResolution && !cssRotated90)
@@ -3042,6 +3048,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     autoEquilibriumTier={autoEquilibriumTier}
                     pipelineDiag={pipelineDiag}
                     targetFps={targetFps}
+                    fpsAuto={fpsAuto}
                     onChangeTargetFps={(fps) => onChangeTargetFps?.(fps)}
                     qualityPreset={qualityPreset}
                     customBitrateMbps={customBitrateMbps}

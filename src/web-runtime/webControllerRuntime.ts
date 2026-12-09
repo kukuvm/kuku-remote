@@ -1,0 +1,2397 @@
+/**
+ * Pure Browser Controller Runtime for `https://web-remote.kukuvm.com`
+ * (`docs/19-KUKU-WEB-REMOTE-CONTROLLER-ARCHITECTURE.md`).
+ *
+ * Implements the full `remoteApi` controller command & event contract in pure browser TypeScript
+ * backed by `krpTransport.worker.ts` + `kuku_web_wasm.wasm` and 100% browser-local persistence.
+ */
+import type {
+  AccountSessionView,
+  AgentHostStatusView,
+  AnonymousCrashReportResponse,
+  AppSsoChallengeView,
+  AppUpdateCheckView,
+  BuildFlavorInfo,
+  BuiltinKeymapSummary,
+  ClientAnnouncementItem,
+  CloudFeedbackLookupTicket,
+  CloudFeedbackStatusItem,
+  CloudFeedbackSubmitRequest,
+  CloudFeedbackSubmitResponse,
+  ConnectedHostView,
+  DesktopPermissionStatus,
+  DesktopQrLoginChallengeView,
+  DiagnosticLogSnapshot,
+  DynamicNetworkProfile,
+  EntitlementPolicy,
+  ExecCommandOutcome,
+  HotUiBootDescriptor,
+  InputDomainEvent,
+  KeymapProfile,
+  MacosPreloginStatus,
+  MeshNodeSummary,
+  OfficialRelayNodeCert,
+  PrivateCloudStatusView,
+  PublicChangelogEntry,
+  PublicOAuthProviderBrief,
+  RemoteAppEntry,
+  RemoteDisplayModesView,
+  RemoteFilesListing,
+  RemoteInstallOutcome,
+  RemoteMcpControlState,
+  RemoteMcpGatewayStatus,
+  RemoteSessionLiveMeta,
+  RemoteSystemTelemetry,
+  RemoteTargetSummary,
+  RemoteTerminalAttachedView,
+  RemoteTerminalPollView,
+  RemoteTerminalSummary,
+  SelfHostedRelayNode,
+  TerminalAccessVerifyView,
+  TerminalEnvironmentView,
+  TransportPathKind,
+  WindowsPreloginStatus,
+} from "../types/remote";
+import { resolveStreamQualityWire } from "../types/remote";
+import { logDiag } from "../utils/diagLogger";
+import { loadKukuWebWasm } from "./wasmCryptoBridge";
+import {
+  DEFAULT_CONTROL_REMOTE_URL,
+  getOrCreateWebDeviceIdentity,
+  loadPinnedHostPubkeys,
+  loadPrivateCloudConfig,
+  loadSelfHostedRelays,
+  loadWebAuthSession,
+  loadWebBookmarks,
+  loadWebUiPreferences,
+  type PersistedWebAuthSession,
+  PIONEER_FREE_POLICY,
+  removeWebBookmark,
+  savePinnedHostPubkey,
+  savePrivateCloudConfig,
+  saveSelfHostedRelays,
+  saveWebAuthSession,
+  saveWebUiPreferences,
+  updateWebDeviceName,
+  upsertWebBookmark,
+} from "./webLocalStorage";
+
+declare const __KUKU_WEB_BUILD_VERSION__: string | undefined;
+
+const WEB_APP_VERSION =
+  typeof __KUKU_WEB_BUILD_VERSION__ === "string" && __KUKU_WEB_BUILD_VERSION__
+    ? __KUKU_WEB_BUILD_VERSION__
+    : "0.1.8.0057";
+
+const WEB_EVENT_NAME = "kuku:web-host-event";
+const SSO_STORAGE_KEY = "kuku.web.v1.pending_app_sso";
+const CHUNK_BYTES = 256 * 1024;
+
+// =============================================================================
+// 1. In-Browser Host Event Bus & Diagnostic Ring Buffer
+// =============================================================================
+
+const diagLines: string[] = [];
+
+function pushWebDiag(level: "INFO" | "WARN" | "ERROR", msg: string): void {
+  const line = `[${new Date().toISOString()}] [${level}] ${msg}`;
+  diagLines.push(line);
+  if (diagLines.length > 500) {
+    diagLines.splice(0, diagLines.length - 500);
+  }
+  logDiag(
+    level === "ERROR" ? "error" : level === "WARN" ? "warn" : "info",
+    "web-runtime",
+    msg
+  );
+}
+
+export function emitWebHostEvent<T = unknown>(event: string, payload: T): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(
+    new CustomEvent(WEB_EVENT_NAME, {
+      detail: { event, payload },
+    })
+  );
+}
+
+export function listenWebHostEvent<T = unknown>(
+  eventName: string,
+  handler: (event: { payload: T }) => void
+): Promise<() => void> {
+  if (typeof window === "undefined") {
+    return Promise.resolve(() => {});
+  }
+  const listener = (ev: Event) => {
+    const detail = (ev as CustomEvent<{ event?: string; payload?: T }>).detail;
+    if (detail && detail.event === eventName) {
+      handler({ payload: detail.payload as T });
+    }
+  };
+  window.addEventListener(WEB_EVENT_NAME, listener);
+  return Promise.resolve(() => window.removeEventListener(WEB_EVENT_NAME, listener));
+}
+
+// =============================================================================
+// 2. Web Worker Client & Zero-Copy VirtualFrameSocket
+// =============================================================================
+
+let transportWorker: Worker | null = null;
+let nextWorkerReqId = 1;
+const pendingWorkerCalls = new Map<
+  number,
+  { resolve: (val: unknown) => void; reject: (err: Error) => void }
+>();
+const reconnectTicketsByHost = new Map<string, string>();
+const hostTargetDeviceMap = new Map<string, string>();
+const stagedBrowserFiles = new Map<string, File>();
+
+function ensureTransportWorker(): Worker {
+  if (transportWorker) return transportWorker;
+  const w = new Worker(new URL("./krpTransport.worker.ts", import.meta.url), {
+    type: "module",
+  });
+  w.onmessage = (ev: MessageEvent) => {
+    const data = ev.data as {
+      kind?: string;
+      id?: number;
+      ok?: boolean;
+      result?: unknown;
+      error?: string;
+      event?: string;
+      payload?: unknown;
+    };
+    if (!data || typeof data !== "object") return;
+    if (data.kind === "event" && typeof data.event === "string") {
+      emitWebHostEvent(data.event, data.payload);
+      return;
+    }
+    if (data.kind === "reply" && typeof data.id === "number") {
+      const entry = pendingWorkerCalls.get(data.id);
+      if (!entry) return;
+      pendingWorkerCalls.delete(data.id);
+      if (data.ok) {
+        entry.resolve(data.result);
+      } else {
+        entry.reject(new Error(data.error || "worker call failed"));
+      }
+    }
+  };
+  w.onerror = (err) => {
+    pushWebDiag("ERROR", `krpTransport.worker error: ${err.message || "unknown"}`);
+  };
+  transportWorker = w;
+  return w;
+}
+
+function callWorker<T = unknown>(
+  action: string,
+  params: Record<string, unknown> = {},
+  transfer: Transferable[] = []
+): Promise<T> {
+  const w = ensureTransportWorker();
+  const id = nextWorkerReqId++;
+  return new Promise<T>((resolve, reject) => {
+    pendingWorkerCalls.set(id, {
+      resolve: (v) => resolve(v as T),
+      reject,
+    });
+    w.postMessage({ id, action, params }, transfer);
+  });
+}
+
+/**
+ * Lightweight `WebSocket`-compatible virtual channel backed by a zero-copy `MessageChannel`
+ * attached directly to `krpTransport.worker.ts`, allowing `App.tsx`'s 144Hz WebCodecs & WebAudio
+ * loop to run with zero localhost port and zero JSON serialization.
+ */
+export function openWebVirtualFrameSocket(hostId: string): WebSocket {
+  const channel = new MessageChannel();
+  const port1 = channel.port1;
+  const port2 = channel.port2;
+
+  let readyState = 0; // CONNECTING
+  const virtualWs = {
+    binaryType: "arraybuffer" as BinaryType,
+    bufferedAmount: 0,
+    get readyState() {
+      return readyState;
+    },
+    onopen: null as ((ev: Event) => void) | null,
+    onmessage: null as ((ev: MessageEvent) => void) | null,
+    onerror: null as ((ev: Event) => void) | null,
+    onclose: null as ((ev: CloseEvent) => void) | null,
+    send(data: string | ArrayBufferLike | Blob | ArrayBufferView) {
+      if (readyState !== 1) return;
+      if (typeof data === "string") return;
+      if (data instanceof ArrayBuffer) {
+        const copy = data.slice(0);
+        port1.postMessage(copy, [copy]);
+      } else if (ArrayBuffer.isView(data)) {
+        const copy = data.buffer.slice(
+          data.byteOffset,
+          data.byteOffset + data.byteLength
+        ) as ArrayBuffer;
+        port1.postMessage(copy, [copy]);
+      }
+    },
+    close() {
+      if (readyState >= 2) return;
+      readyState = 3; // CLOSED
+      try {
+        port1.postMessage({ kind: "detach" });
+        port1.close();
+      } catch {
+        // ignore
+      }
+      virtualWs.onclose?.(new CloseEvent("close"));
+    },
+  };
+
+  port1.onmessage = (ev: MessageEvent) => {
+    if (readyState !== 1) return;
+    if (ev.data instanceof ArrayBuffer) {
+      virtualWs.onmessage?.(new MessageEvent("message", { data: ev.data }));
+    } else if (ev.data && typeof ev.data === "object" && ev.data.kind === "closed") {
+      readyState = 3;
+      try {
+        port1.close();
+      } catch {
+        // ignore
+      }
+      virtualWs.onclose?.(new CloseEvent("close"));
+    }
+  };
+
+  callWorker<boolean>("attach_frame_port", { hostId }, [port2])
+    .then(() => {
+      if (readyState !== 0) return;
+      readyState = 1; // OPEN
+      virtualWs.onopen?.(new Event("open"));
+    })
+    .catch(() => {
+      if (readyState >= 2) return;
+      readyState = 3;
+      virtualWs.onerror?.(new Event("error"));
+      virtualWs.onclose?.(new CloseEvent("close"));
+    });
+
+  return virtualWs as unknown as WebSocket;
+}
+
+// =============================================================================
+// 3. Cloud HTTP & Live `/v1/signal` WSS Client
+// =============================================================================
+
+let signalWs: WebSocket | null = null;
+let signalOnline = false;
+let signalReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let signalAuthenticatedToken = "";
+let cachedMeshNodes: MeshNodeSummary[] = [];
+
+function normalizeCloudOrigin(cloudUrl?: string | null): string {
+  const clean = (cloudUrl ?? "").trim().replace(/\/+$/, "");
+  if (clean && /^https?:\/\//i.test(clean)) {
+    return clean;
+  }
+  return loadWebAuthSession()?.cloud_base_url || DEFAULT_CONTROL_REMOTE_URL;
+}
+
+function httpToWsOrigin(httpOrigin: string): string {
+  if (httpOrigin.startsWith("https://")) {
+    return `wss://${httpOrigin.slice("https://".length)}`;
+  }
+  if (httpOrigin.startsWith("http://")) {
+    return `ws://${httpOrigin.slice("http://".length)}`;
+  }
+  return httpOrigin;
+}
+
+async function cloudFetchJson<T>(
+  url: string,
+  init: RequestInit = {},
+  bearerToken?: string | null
+): Promise<T> {
+  const headers = new Headers(init.headers ?? {});
+  if (init.body && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  if (bearerToken) {
+    headers.set("Authorization", `Bearer ${bearerToken}`);
+  }
+  const resp = await fetch(url, {
+    ...init,
+    headers,
+  });
+  if (!resp.ok) {
+    let errText = "";
+    try {
+      const raw = await resp.text();
+      try {
+        const parsed = JSON.parse(raw) as { error?: string; message?: string };
+        errText = parsed.error || parsed.message || raw;
+      } catch {
+        errText = raw;
+      }
+    } catch {
+      errText = resp.statusText;
+    }
+    throw new Error(errText || `HTTP ${resp.status}`);
+  }
+  return (await resp.json()) as T;
+}
+
+function buildAccountSessionView(
+  persisted: PersistedWebAuthSession | null,
+  cloudError: string | null = null
+): AccountSessionView {
+  const dev = getOrCreateWebDeviceIdentity();
+  if (!persisted || !persisted.access_token) {
+    return {
+      signed_in: false,
+      email: null,
+      display_name: null,
+      avatar: null,
+      cloud_url: DEFAULT_CONTROL_REMOTE_URL,
+      device_id: dev.device_id,
+      policy: PIONEER_FREE_POLICY,
+      cloud_online: false,
+      cloud_error: cloudError,
+      trust_mode: "trusted",
+      temp_idle_timeout_mins: 30,
+    };
+  }
+  return {
+    signed_in: true,
+    email: persisted.email,
+    display_name: persisted.display_name,
+    avatar: persisted.avatar ?? null,
+    cloud_url: persisted.cloud_base_url,
+    device_id: dev.device_id,
+    policy: persisted.policy ?? PIONEER_FREE_POLICY,
+    cloud_online: signalOnline,
+    cloud_error: cloudError,
+    trust_mode: persisted.trust_mode ?? "trusted",
+    temp_idle_timeout_mins: persisted.temp_idle_timeout_mins ?? 30,
+  };
+}
+
+function teardownSignalSocket(): void {
+  if (signalReconnectTimer) {
+    clearTimeout(signalReconnectTimer);
+    signalReconnectTimer = null;
+  }
+  signalOnline = false;
+  signalAuthenticatedToken = "";
+  if (signalWs) {
+    const closing = signalWs;
+    signalWs = null;
+    closing.onopen = null;
+    closing.onmessage = null;
+    closing.onerror = null;
+    closing.onclose = null;
+    try {
+      closing.close();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function ensureSignalSocketConnected(): void {
+  if (typeof window === "undefined") return;
+  const sess = loadWebAuthSession();
+  if (!sess || !sess.access_token) {
+    teardownSignalSocket();
+    return;
+  }
+  if (
+    signalWs &&
+    (signalWs.readyState === WebSocket.OPEN || signalWs.readyState === WebSocket.CONNECTING) &&
+    signalAuthenticatedToken === sess.access_token
+  ) {
+    return;
+  }
+
+  teardownSignalSocket();
+  const dev = getOrCreateWebDeviceIdentity();
+  const wsUrl = `${httpToWsOrigin(sess.cloud_base_url)}/v1/signal`;
+  let ws: WebSocket;
+  try {
+    ws = new WebSocket(wsUrl);
+  } catch {
+    return;
+  }
+  signalWs = ws;
+  signalAuthenticatedToken = sess.access_token;
+
+  ws.onopen = () => {
+    if (signalWs !== ws) return;
+    signalOnline = true;
+    ws.send(
+      JSON.stringify({
+        type: "authenticate_session",
+        payload: {
+          access_token: sess.access_token,
+          controller_device_id: dev.device_id,
+        },
+      })
+    );
+  };
+
+  ws.onmessage = (ev) => {
+    if (typeof ev.data !== "string") return;
+    try {
+      const env = JSON.parse(ev.data) as {
+        type?: string;
+        payload?: Record<string, unknown>;
+      };
+      const t = env.type ?? "";
+      const p = env.payload ?? {};
+
+      if (t === "directory_snapshot" && Array.isArray(p.nodes)) {
+        cachedMeshNodes = p.nodes as MeshNodeSummary[];
+      } else if (t === "policy_updated" && p.policy) {
+        const cur = loadWebAuthSession();
+        if (cur) {
+          cur.policy = p.policy as EntitlementPolicy;
+          saveWebAuthSession(cur);
+        }
+      } else if (t === "profile_updated") {
+        const cur = loadWebAuthSession();
+        if (cur) {
+          if (typeof p.display_name === "string" && p.display_name.trim()) {
+            cur.display_name = p.display_name;
+          }
+          if (typeof p.avatar === "string") {
+            cur.avatar = p.avatar;
+          }
+          saveWebAuthSession(cur);
+          emitWebHostEvent("account-profile-updated", buildAccountSessionView(cur));
+        }
+      } else if (t === "remote_account_sign_out") {
+        const targetDevId = String(p.target_device_id ?? "");
+        if (!targetDevId || targetDevId === dev.device_id) {
+          saveWebAuthSession(null);
+          teardownSignalSocket();
+          emitWebHostEvent("account-remotely-signed-out", {
+            by: String(p.reason ?? "remote"),
+          });
+        }
+      }
+    } catch {
+      // ignore malformed signal text
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (signalWs !== ws) return;
+    signalWs = null;
+    signalOnline = false;
+    if (loadWebAuthSession()?.access_token && !signalReconnectTimer) {
+      signalReconnectTimer = setTimeout(() => {
+        signalReconnectTimer = null;
+        ensureSignalSocketConnected();
+      }, 3000);
+    }
+  };
+
+  ws.onerror = scheduleReconnect;
+  ws.onclose = scheduleReconnect;
+}
+
+interface CloudLoginApiResponse {
+  user_id: string;
+  email: string;
+  display_name: string;
+  avatar?: string;
+  access_token: string;
+  refresh_token?: string;
+  policy: EntitlementPolicy;
+  lease: Record<string, unknown>;
+}
+
+function persistCloudLogin(
+  cloudBaseUrl: string,
+  login: CloudLoginApiResponse,
+  trustMode = "trusted",
+  idleTimeoutMins = 30
+): AccountSessionView {
+  const persisted: PersistedWebAuthSession = {
+    cloud_base_url: cloudBaseUrl,
+    access_token: login.access_token,
+    refresh_token: login.refresh_token ?? "",
+    user_id: login.user_id,
+    email: login.email,
+    display_name: login.display_name,
+    avatar: login.avatar ?? null,
+    trust_mode: trustMode,
+    temp_idle_timeout_mins: idleTimeoutMins,
+    policy: login.policy ?? PIONEER_FREE_POLICY,
+    lease: login.lease ?? null,
+    saved_at_ms: Date.now(),
+  };
+  saveWebAuthSession(persisted);
+  ensureSignalSocketConnected();
+  return buildAccountSessionView(persisted);
+}
+
+// =============================================================================
+// 4. PKCE S256 App SSO & QR Login State
+// =============================================================================
+
+interface PendingSsoState {
+  ticket_id: string;
+  verification_code: string;
+  authorize_url: string;
+  control_origin: string;
+  expires_at_ms: number;
+  code_verifier: string;
+  oauth_providers: PublicOAuthProviderBrief[];
+}
+
+interface PendingQrState {
+  qr_id: string;
+  cloud_qr_id: string;
+  secret: string;
+  qr_uri: string;
+  cloud_url: string;
+  expires_at_ms: number;
+}
+
+let activeQrChallenge: PendingQrState | null = null;
+
+async function sha256HexString(input: string): Promise<string> {
+  const bytes = new TextEncoder().encode(input);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return Array.from(digest)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function randomHex(byteLen: number): string {
+  const buf = crypto.getRandomValues(new Uint8Array(byteLen));
+  return Array.from(buf)
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function getControllerPubkeyHex(): Promise<string> {
+  const dev = getOrCreateWebDeviceIdentity();
+  const wasm = await loadKukuWebWasm();
+  return wasm.ctrlPubkeyFromSeed(new Uint8Array(dev.controller_seed_32));
+}
+
+// =============================================================================
+// 5. Connection Broker (`require_wss: true` Official Relay & Self-Hosted WSS)
+// =============================================================================
+
+interface RelaySessionTicketDto {
+  session_id: string;
+  target_device_id: string;
+  relay_ws_url: string;
+  controller_token: string;
+  policy: EntitlementPolicy;
+  relay_node_id?: string | null;
+}
+
+function assertBrowserCompatibleWsUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  const withScheme =
+    trimmed.startsWith("wss://") || trimmed.startsWith("ws://")
+      ? trimmed
+      : trimmed.startsWith("https://")
+        ? `wss://${trimmed.slice("https://".length)}`
+        : trimmed.startsWith("http://")
+          ? `ws://${trimmed.slice("http://".length)}`
+          : `wss://${trimmed}`;
+
+  if (
+    typeof window !== "undefined" &&
+    window.location.protocol === "https:" &&
+    withScheme.startsWith("ws://")
+  ) {
+    throw new Error("BROWSER_WSS_REQUIRED");
+  }
+  return withScheme.replace(/\/+$/, "");
+}
+
+async function openRelayConnectedSession(
+  targetDeviceId: string,
+  securityPin: string | null,
+  preferredOfficialNodeId: string | null,
+  selfHostedRelayId: string | null
+): Promise<ConnectedHostView> {
+  const sess = loadWebAuthSession();
+  if (!sess || !sess.access_token) {
+    throw new Error("unauthorized: sign in to KuKu account first");
+  }
+  const dev = getOrCreateWebDeviceIdentity();
+  const uiPrefs = loadWebUiPreferences();
+  const pinnedMap = loadPinnedHostPubkeys();
+
+  // Optional Tier-1 Self-Hosted WSS Relay bridge via `/v1/signal`
+  if (selfHostedRelayId) {
+    const shNode = loadSelfHostedRelays().find((n) => n.id === selfHostedRelayId);
+    if (shNode && signalWs && signalWs.readyState === WebSocket.OPEN) {
+      const baseWs = assertBrowserCompatibleWsUrl(shNode.ws_url);
+      const sid = `web-${crypto.randomUUID()}`;
+      const sharedKey = (shNode.access_token ?? "").trim();
+      const ctrlUrl = `${baseWs}/v1/relay/${encodeURIComponent(sid)}?role=controller&token=${encodeURIComponent(sharedKey)}`;
+      const hostUrl = `${baseWs}/v1/relay/${encodeURIComponent(sid)}?role=host&token=${encodeURIComponent(sharedKey)}`;
+      signalWs.send(
+        JSON.stringify({
+          type: "ephemeral_self_hosted_bridge",
+          payload: {
+            target_device_id: targetDeviceId,
+            session_id: sid,
+            relay_ws_url: hostUrl,
+            host_token: sharedKey,
+          },
+        })
+      );
+      try {
+        const shRes = await callWorker<{
+          view: ConnectedHostView;
+          hostIdentityPubkeyHex: string | null;
+          reconnectTicket: string | null;
+        }>("connect", {
+          attemptId: crypto.randomUUID(),
+          wsUrl: ctrlUrl,
+          viaRelay: true,
+          transportKind: "self_hosted_relay" satisfies TransportPathKind,
+          expectedHostId: targetDeviceId,
+          pinnedHostPubkeyHex: pinnedMap[targetDeviceId] ?? null,
+          clientName: dev.device_name,
+          clientPlatform: "web",
+          securityPin,
+          accountToken: null,
+          accountUserId: sess.user_id,
+          accountLease: sess.lease,
+          controllerSeed32: dev.controller_seed_32,
+          reconnectTicket: reconnectTicketsByHost.get(targetDeviceId) ?? null,
+          mediaLaneCount: 1,
+        });
+        if (shRes.hostIdentityPubkeyHex) {
+          savePinnedHostPubkey(shRes.view.host_id, shRes.hostIdentityPubkeyHex);
+        }
+        if (shRes.reconnectTicket) {
+          reconnectTicketsByHost.set(shRes.view.host_id, shRes.reconnectTicket);
+        }
+        hostTargetDeviceMap.set(shRes.view.host_id, targetDeviceId);
+        return shRes.view;
+      } catch (shErr) {
+        pushWebDiag("WARN", `Self-hosted WSS relay attempt failed, falling back to official WSS: ${String(shErr)}`);
+      }
+    }
+  }
+
+  // Tier-2 Official / Built-in WSS Relay (`require_wss: true`)
+  const ticket = await cloudFetchJson<RelaySessionTicketDto>(
+    `${sess.cloud_base_url}/v1/mesh/relay/session`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        target_device_id: targetDeviceId,
+        controller_device_id: dev.device_id,
+        controller_device_name: dev.device_name,
+        controller_os: "web",
+        preferred_relay_node_id: preferredOfficialNodeId || undefined,
+        official_only: uiPrefs.prefer_official_relay_only,
+        require_wss:
+          typeof window !== "undefined" ? window.location.protocol === "https:" : true,
+      }),
+    },
+    sess.access_token
+  );
+
+  const sep = ticket.relay_ws_url.includes("?") ? "&" : "?";
+  const fullRelayUrl = `${ticket.relay_ws_url}${sep}role=controller&token=${encodeURIComponent(
+    ticket.controller_token
+  )}`;
+
+  const connected = await callWorker<{
+    view: ConnectedHostView;
+    hostIdentityPubkeyHex: string | null;
+    reconnectTicket: string | null;
+  }>("connect", {
+    attemptId: crypto.randomUUID(),
+    wsUrl: fullRelayUrl,
+    viaRelay: true,
+    transportKind: "official_relay" satisfies TransportPathKind,
+    expectedHostId: targetDeviceId,
+    pinnedHostPubkeyHex: pinnedMap[targetDeviceId] ?? null,
+    clientName: dev.device_name,
+    clientPlatform: "web",
+    securityPin,
+    accountToken: null,
+    accountUserId: sess.user_id,
+    accountLease: sess.lease,
+    controllerSeed32: dev.controller_seed_32,
+    reconnectTicket: reconnectTicketsByHost.get(targetDeviceId) ?? null,
+    mediaLaneCount: 1,
+  });
+
+  if (connected.hostIdentityPubkeyHex) {
+    savePinnedHostPubkey(connected.view.host_id, connected.hostIdentityPubkeyHex);
+  }
+  if (connected.reconnectTicket) {
+    reconnectTicketsByHost.set(connected.view.host_id, connected.reconnectTicket);
+  }
+  hostTargetDeviceMap.set(connected.view.host_id, targetDeviceId);
+  return connected.view;
+}
+
+// =============================================================================
+// 6. Streaming 256 KiB File / APK Upload & Browser File Download
+// =============================================================================
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  const step = 0x6000;
+  for (let i = 0; i < bytes.byteLength; i += step) {
+    const slice = bytes.subarray(i, Math.min(bytes.byteLength, i + step));
+    for (let j = 0; j < slice.byteLength; j++) {
+      bin += String.fromCharCode(slice[j]);
+    }
+  }
+  return btoa(bin);
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    out[i] = bin.charCodeAt(i);
+  }
+  return out;
+}
+
+export function stageWebBrowserFile(file: File): string {
+  const virtualPath = `web://staged/${Date.now()}-${Math.random().toString(36).slice(2, 8)}/${file.name}`;
+  stagedBrowserFiles.set(virtualPath, file);
+  // Evict oldest staged handles if > 32 files staged in one tab
+  if (stagedBrowserFiles.size > 32) {
+    const oldest = stagedBrowserFiles.keys().next().value;
+    if (oldest) stagedBrowserFiles.delete(oldest);
+  }
+  return virtualPath;
+}
+
+async function streamUploadStagedFile(
+  hostId: string,
+  targetId: string,
+  virtualPath: string,
+  opts: {
+    autoLaunch: boolean;
+    transferKind: "package" | "file";
+    destDir: string | null;
+  }
+): Promise<RemoteInstallOutcome> {
+  const file = stagedBrowserFiles.get(virtualPath);
+  if (!file) {
+    throw new Error("Staged local file not found; please re-select or drag the file again");
+  }
+  const wasm = await loadKukuWebWasm();
+  const hasher = wasm.createStreamingSha256();
+  for (let off = 0; off < file.size; off += 1024 * 1024) {
+    const chunkBuf = await file.slice(off, Math.min(file.size, off + 1024 * 1024)).arrayBuffer();
+    hasher.update(new Uint8Array(chunkBuf));
+  }
+  const sha256 = hasher.finalizeHex();
+  const uploadId = `up-${crypto.randomUUID()}`;
+
+  const ready = await callWorker<{ instant_dedup_hit?: boolean }>("upload_init", {
+    hostId,
+    uploadId,
+    targetId,
+    fileName: file.name,
+    totalBytes: file.size,
+    sha256,
+    autoLaunch: opts.autoLaunch,
+    transferKind: opts.transferKind === "file" ? "generic_file" : null,
+    destDir: opts.destDir,
+  });
+
+  const dedupHit = Boolean(ready.instant_dedup_hit);
+  if (!dedupHit) {
+    for (let offset = 0; offset < file.size || offset === 0; offset += CHUNK_BYTES) {
+      const sliceBuf = await file
+        .slice(offset, Math.min(file.size, offset + CHUNK_BYTES))
+        .arrayBuffer();
+      const b64 = bytesToBase64(new Uint8Array(sliceBuf));
+      await callWorker("upload_chunk", {
+        hostId,
+        uploadId,
+        offset,
+        dataBase64: b64,
+      });
+      if (file.size === 0) break;
+    }
+  }
+
+  const commitRes = await callWorker<{
+    status?: string;
+    package_name?: string | null;
+    detail?: string;
+  }>("upload_commit", {
+    hostId,
+    uploadId,
+  });
+  if (commitRes.status === "failed") {
+    throw new Error(commitRes.detail || "Remote file upload or install failed");
+  }
+  return {
+    package_name: commitRes.package_name ?? null,
+    detail: commitRes.detail || `${file.name} uploaded`,
+    instant_dedup_hit: dedupHit,
+  };
+}
+
+interface SaveFilePickerWindow {
+  showSaveFilePicker?: (opts: {
+    suggestedName?: string;
+  }) => Promise<{
+    createWritable(): Promise<{
+      write(data: BufferSource): Promise<void>;
+      close(): Promise<void>;
+    }>;
+  }>;
+}
+
+async function pullRemoteFileToBrowserDownload(
+  hostId: string,
+  targetId: string,
+  remotePath: string
+): Promise<RemoteInstallOutcome> {
+  const transferId = `dl-${crypto.randomUUID()}`;
+  const ready = await callWorker<{
+    file_name?: string;
+    total_bytes?: number;
+  }>("download_init", {
+    hostId,
+    transferId,
+    targetId,
+    remotePath,
+  });
+
+  const fileName =
+    ready.file_name ||
+    remotePath.replace(/\\/g, "/").split("/").filter(Boolean).pop() ||
+    "download.bin";
+  const totalBytes = Number(ready.total_bytes ?? 0);
+
+  const pickerWin =
+    typeof window !== "undefined" ? (window as unknown as SaveFilePickerWindow) : null;
+  let writable: { write(data: BufferSource): Promise<void>; close(): Promise<void> } | null = null;
+  if (pickerWin?.showSaveFilePicker) {
+    try {
+      const handle = await pickerWin.showSaveFilePicker({ suggestedName: fileName });
+      writable = await handle.createWritable();
+    } catch (pickerErr) {
+      if (pickerErr instanceof DOMException && pickerErr.name === "AbortError") {
+        await callWorker("download_close", { hostId, transferId }).catch(() => {});
+        throw new Error("Download save cancelled");
+      }
+      writable = null;
+    }
+  }
+
+  if (!writable && totalBytes > 512 * 1024 * 1024) {
+    await callWorker("download_close", { hostId, transferId }).catch(() => {});
+    throw new Error("FILE_TOO_LARGE");
+  }
+
+  const blobParts: BlobPart[] = [];
+  let offset = 0;
+  try {
+    while (true) {
+      const chunk = await callWorker<{
+        offset?: number;
+        eof?: boolean;
+        data_base64?: string;
+      }>("download_chunk", {
+        hostId,
+        transferId,
+        offset,
+        length: CHUNK_BYTES,
+      });
+      const bytes = chunk.data_base64 ? base64ToBytes(chunk.data_base64) : new Uint8Array(0);
+      if (bytes.byteLength > 0) {
+        const cleanAb = bytes.buffer.slice(
+          bytes.byteOffset,
+          bytes.byteOffset + bytes.byteLength
+        ) as ArrayBuffer;
+        if (writable) {
+          await writable.write(cleanAb);
+        } else {
+          blobParts.push(cleanAb);
+        }
+        offset += bytes.byteLength;
+      }
+      if (chunk.eof || bytes.byteLength === 0 || (totalBytes > 0 && offset >= totalBytes)) {
+        break;
+      }
+    }
+    if (writable) {
+      await writable.close();
+    } else if (typeof document !== "undefined") {
+      const blob = new Blob(blobParts, { type: "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = fileName;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      // Delay revoking URL so Safari/Firefox finishes starting the download
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    }
+  } finally {
+    await callWorker("download_close", { hostId, transferId }).catch(() => {});
+  }
+
+  return {
+    package_name: null,
+    detail: `${fileName} (${offset} bytes)`,
+    instant_dedup_hit: false,
+  };
+}
+
+// =============================================================================
+// 7. Unified Command Dispatcher (`webInvoke`)
+// =============================================================================
+
+const BUILTIN_KEYMAPS: Array<{ summary: BuiltinKeymapSummary; profile: KeymapProfile }> = [
+  {
+    summary: { id: "moba_standard", name: "MOBA Standard (WASD + Space)", binding_count: 5 },
+    profile: {
+      schema_version: 1,
+      package_name: "*",
+      display_name: "MOBA Standard",
+      bindings: [
+        { trigger: "KeyW", action: { kind: "joystick", slot: 0, center_x_norm: 0.16, center_y_norm: 0.76, radius_norm: 0.09, dx: 0, dy: -1 } },
+        { trigger: "KeyS", action: { kind: "joystick", slot: 0, center_x_norm: 0.16, center_y_norm: 0.76, radius_norm: 0.09, dx: 0, dy: 1 } },
+        { trigger: "KeyA", action: { kind: "joystick", slot: 0, center_x_norm: 0.16, center_y_norm: 0.76, radius_norm: 0.09, dx: -1, dy: 0 } },
+        { trigger: "KeyD", action: { kind: "joystick", slot: 0, center_x_norm: 0.16, center_y_norm: 0.76, radius_norm: 0.09, dx: 1, dy: 0 } },
+        { trigger: "Space", action: { kind: "tap", slot: 1, x_norm: 0.88, y_norm: 0.82, pressed: true } },
+      ],
+    },
+  },
+];
+
+const UNSUPPORTED_AGENT_STATUS: AgentHostStatusView = {
+  supported: false,
+  listening: false,
+  shield_paused: false,
+  krp_port: 0,
+  bound_account_user_id: null,
+  blackout_enabled: false,
+  emergency_revoked_count: 0,
+  last_disconnect_reason: null,
+  input_events_received: 0,
+  launched_packages: [],
+};
+
+export async function webInvoke<T>(
+  cmd: string,
+  args: Record<string, unknown> = {}
+): Promise<T> {
+  // Lazily keep `/v1/signal` alive whenever user is signed in
+  if (loadWebAuthSession()?.access_token) {
+    ensureSignalSocketConnected();
+  }
+
+  switch (cmd) {
+    case "get_hot_ui_boot_descriptor": {
+      return {
+        active: false,
+        version: WEB_APP_VERSION,
+        nativeVersion: WEB_APP_VERSION,
+        baseUrl: "",
+        entryJs: "",
+        cssFiles: [],
+      } as unknown as T;
+    }
+
+    case "confirm_hot_ui_healthy":
+    case "report_hot_ui_boot_failure":
+    case "set_mobile_system_bar_theme":
+    case "set_mobile_keep_screen_awake":
+    case "trigger_mobile_haptic":
+    case "set_host_guard_collapsed":
+      return undefined as unknown as T;
+
+    case "get_build_flavor_info": {
+      const sess = loadWebAuthSession();
+      const info: BuildFlavorInfo = {
+        app_version: WEB_APP_VERSION,
+        flavor: "controller",
+        application_id: "com.kukuvm.remote.web",
+        supports_controller_ui: true,
+        supports_agent_target: false,
+        os_platform: "web",
+        policy: sess?.policy ?? PIONEER_FREE_POLICY,
+      };
+      return info as unknown as T;
+    }
+
+    case "get_account_session": {
+      return buildAccountSessionView(loadWebAuthSession()) as unknown as T;
+    }
+
+    case "sign_in_pioneer_account": {
+      const mode = String(args.mode ?? "login");
+      const email = String(args.email ?? "").trim();
+      const password = String(args.password ?? "");
+      const displayName =
+        typeof args.displayName === "string" && args.displayName.trim()
+          ? args.displayName.trim()
+          : email.split("@")[0] || "KuKu User";
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const dev = getOrCreateWebDeviceIdentity();
+      const pubkeyHex = await getControllerPubkeyHex();
+
+      if (mode === "lan") {
+        return buildAccountSessionView(loadWebAuthSession()) as unknown as T;
+      }
+
+      const endpoint = mode === "register" ? "/v1/auth/register" : "/v1/auth/login";
+      const body =
+        mode === "register"
+          ? {
+              email,
+              password,
+              display_name: displayName,
+              device_id: dev.device_id,
+              device_name: dev.device_name,
+              os_platform: "web",
+              node_kind: "mac_os_desktop",
+              apk_flavor: "controller",
+              public_key_hex: pubkeyHex,
+            }
+          : {
+              email,
+              password,
+              device_id: dev.device_id,
+              device_name: dev.device_name,
+              os_platform: "web",
+              node_kind: "mac_os_desktop",
+              apk_flavor: "controller",
+              public_key_hex: pubkeyHex,
+            };
+
+      const login = await cloudFetchJson<CloudLoginApiResponse>(`${base}${endpoint}`, {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      return persistCloudLogin(base, login) as unknown as T;
+    }
+
+    case "sign_out_account":
+    case "expire_temporary_session": {
+      const cur = loadWebAuthSession();
+      if (cur?.access_token) {
+        void fetch(`${cur.cloud_base_url}/v1/auth/logout`, {
+          method: "POST",
+          headers: { Authorization: `Bearer ${cur.access_token}` },
+        }).catch(() => {});
+      }
+      saveWebAuthSession(null);
+      cachedMeshNodes = [];
+      teardownSignalSocket();
+      return buildAccountSessionView(null) as unknown as T;
+    }
+
+    case "refresh_cloud_session": {
+      const cur = loadWebAuthSession();
+      if (!cur) return buildAccountSessionView(null) as unknown as T;
+      const dev = getOrCreateWebDeviceIdentity();
+      if (cur.refresh_token) {
+        try {
+          const refreshed = await cloudFetchJson<CloudLoginApiResponse>(
+            `${cur.cloud_base_url}/v1/auth/refresh`,
+            {
+              method: "POST",
+              body: JSON.stringify({
+                refresh_token: cur.refresh_token,
+                device_id: dev.device_id,
+              }),
+            }
+          );
+          return persistCloudLogin(
+            cur.cloud_base_url,
+            refreshed,
+            cur.trust_mode,
+            cur.temp_idle_timeout_mins
+          ) as unknown as T;
+        } catch (err) {
+          return buildAccountSessionView(cur, String(err)) as unknown as T;
+        }
+      }
+      return buildAccountSessionView(cur) as unknown as T;
+    }
+
+    case "refresh_cloud_policy": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) return buildAccountSessionView(null) as unknown as T;
+      try {
+        const res = await cloudFetchJson<{
+          display_name?: string;
+          avatar?: string;
+          policy: EntitlementPolicy;
+          lease: Record<string, unknown>;
+        }>(`${cur.cloud_base_url}/v1/mesh/policy`, {}, cur.access_token);
+        cur.policy = res.policy ?? cur.policy;
+        cur.lease = res.lease ?? cur.lease;
+        if (res.display_name) cur.display_name = res.display_name;
+        if (typeof res.avatar === "string") cur.avatar = res.avatar;
+        saveWebAuthSession(cur);
+        return buildAccountSessionView(cur) as unknown as T;
+      } catch (err) {
+        return buildAccountSessionView(cur, String(err)) as unknown as T;
+      }
+    }
+
+    case "update_account_profile": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const res = await cloudFetchJson<{
+        display_name: string;
+        avatar?: string;
+      }>(
+        `${cur.cloud_base_url}/v1/auth/profile`,
+        {
+          method: "PUT",
+          body: JSON.stringify({
+            display_name: args.displayName ?? undefined,
+            avatar: args.avatar ?? undefined,
+          }),
+        },
+        cur.access_token
+      );
+      cur.display_name = res.display_name || cur.display_name;
+      if (typeof res.avatar === "string") cur.avatar = res.avatar;
+      saveWebAuthSession(cur);
+      return buildAccountSessionView(cur) as unknown as T;
+    }
+
+    case "change_cloud_password": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      await cloudFetchJson(
+        `${cur.cloud_base_url}/v1/auth/change-password`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            current_password: String(args.currentPassword ?? ""),
+            new_password: String(args.newPassword ?? ""),
+          }),
+        },
+        cur.access_token
+      );
+      return undefined as unknown as T;
+    }
+
+    case "request_cloud_password_reset": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const res = await cloudFetchJson<{ cooldown_secs?: number }>(
+        `${base}/v1/auth/password/forgot`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            email: String(args.email ?? "").trim(),
+            locale: String(args.locale ?? "zh-CN"),
+          }),
+        }
+      );
+      return Number(res.cooldown_secs ?? 60) as unknown as T;
+    }
+
+    case "confirm_cloud_password_reset": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      await cloudFetchJson(`${base}/v1/auth/password/reset`, {
+        method: "POST",
+        body: JSON.stringify({
+          email: String(args.email ?? "").trim(),
+          code: String(args.code ?? "").trim(),
+          new_password: String(args.newPassword ?? ""),
+        }),
+      });
+      return undefined as unknown as T;
+    }
+
+    case "delete_cloud_account": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      await cloudFetchJson(
+        `${cur.cloud_base_url}/v1/auth/delete-account`,
+        {
+          method: "POST",
+          body: JSON.stringify({ password: String(args.password ?? "") }),
+        },
+        cur.access_token
+      );
+      saveWebAuthSession(null);
+      teardownSignalSocket();
+      return buildAccountSessionView(null) as unknown as T;
+    }
+
+    case "list_control_oauth_providers": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const list = await cloudFetchJson<PublicOAuthProviderBrief[]>(
+        `${base}/v1/public/oauth-providers?product=kuku-remote`
+      ).catch(() => []);
+      return list as unknown as T;
+    }
+
+    case "start_control_app_sso_login": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const dev = getOrCreateWebDeviceIdentity();
+      const pubkeyHex = await getControllerPubkeyHex();
+      const codeVerifier = randomHex(32);
+      const codeChallenge = await sha256HexString(codeVerifier);
+      const providerHint =
+        typeof args.providerHint === "string" && args.providerHint.trim()
+          ? args.providerHint.trim()
+          : null;
+
+      const res = await cloudFetchJson<{
+        ticket_id: string;
+        verification_code: string;
+        authorize_url: string;
+        control_origin: string;
+        expires_at_ms: number;
+        oauth_providers?: PublicOAuthProviderBrief[];
+      }>(`${base}/v1/auth/app-sso/start`, {
+        method: "POST",
+        body: JSON.stringify({
+          product: "kuku-remote",
+          code_challenge_sha256: codeChallenge,
+          device_id: dev.device_id,
+          device_name: dev.device_name,
+          os_platform: "web",
+          node_kind: "mac_os_desktop",
+          apk_flavor: "controller",
+          public_key_hex: pubkeyHex,
+          provider_hint: providerHint,
+        }),
+      });
+
+      const pending: PendingSsoState = {
+        ticket_id: res.ticket_id,
+        verification_code: res.verification_code,
+        authorize_url: res.authorize_url,
+        control_origin: res.control_origin || base,
+        expires_at_ms: res.expires_at_ms,
+        code_verifier: codeVerifier,
+        oauth_providers: res.oauth_providers ?? [],
+      };
+      try {
+        window.sessionStorage.setItem(SSO_STORAGE_KEY, JSON.stringify(pending));
+      } catch {
+        // ignore
+      }
+      if (typeof window !== "undefined") {
+        window.open(res.authorize_url, "_blank", "noopener,noreferrer");
+      }
+
+      return {
+        ticket_id: res.ticket_id,
+        verification_code: res.verification_code,
+        authorize_url: res.authorize_url,
+        control_origin: pending.control_origin,
+        expires_at_ms: res.expires_at_ms,
+        status: "pending",
+        approved_email: null,
+        approved_name: null,
+        trust_mode: "trusted",
+        idle_timeout_mins: 30,
+        session: null,
+        oauth_providers: pending.oauth_providers,
+      } satisfies AppSsoChallengeView as unknown as T;
+    }
+
+    case "poll_control_app_sso_login": {
+      const ticketId = String(args.ticketId ?? "");
+      let pending: PendingSsoState | null = null;
+      try {
+        const raw = window.sessionStorage.getItem(SSO_STORAGE_KEY);
+        if (raw) pending = JSON.parse(raw) as PendingSsoState;
+      } catch {
+        pending = null;
+      }
+      if (!pending || pending.ticket_id !== ticketId) {
+        throw new Error("SSO authorization ticket expired");
+      }
+      const dev = getOrCreateWebDeviceIdentity();
+      const polled = await cloudFetchJson<{
+        status: string;
+        approved_email?: string | null;
+        approved_name?: string | null;
+        trust_mode?: string;
+        idle_timeout_mins?: number;
+        login?: CloudLoginApiResponse | null;
+      }>(`${pending.control_origin}/v1/auth/app-sso/${encodeURIComponent(ticketId)}/poll`, {
+        method: "POST",
+        body: JSON.stringify({
+          code_verifier: pending.code_verifier,
+          device_id: dev.device_id,
+        }),
+      });
+
+      let sessionView: AccountSessionView | null = null;
+      if (polled.status === "approved" && polled.login) {
+        try {
+          window.sessionStorage.removeItem(SSO_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+        sessionView = persistCloudLogin(
+          pending.control_origin,
+          polled.login,
+          polled.trust_mode ?? "trusted",
+          polled.idle_timeout_mins ?? 30
+        );
+      }
+      return {
+        ticket_id: pending.ticket_id,
+        verification_code: pending.verification_code,
+        authorize_url: pending.authorize_url,
+        control_origin: pending.control_origin,
+        expires_at_ms: pending.expires_at_ms,
+        status: polled.status,
+        approved_email: polled.approved_email ?? null,
+        approved_name: polled.approved_name ?? null,
+        trust_mode: polled.trust_mode ?? "trusted",
+        idle_timeout_mins: polled.idle_timeout_mins ?? 30,
+        session: sessionView,
+        oauth_providers: pending.oauth_providers,
+      } satisfies AppSsoChallengeView as unknown as T;
+    }
+
+    case "cancel_control_app_sso_login": {
+      try {
+        window.sessionStorage.removeItem(SSO_STORAGE_KEY);
+      } catch {
+        // ignore
+      }
+      return undefined as unknown as T;
+    }
+
+    case "start_desktop_qr_login": {
+      const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const dev = getOrCreateWebDeviceIdentity();
+      const pubkeyHex = await getControllerPubkeyHex();
+      const created = await cloudFetchJson<{
+        qr_id: string;
+        secret: string;
+        expires_at_ms: number;
+      }>(`${base}/v1/auth/qr/create`, {
+        method: "POST",
+        body: JSON.stringify({
+          device_id: dev.device_id,
+          device_name: dev.device_name,
+          os_platform: "web",
+          node_kind: "mac_os_desktop",
+          apk_flavor: "controller",
+          public_key_hex: pubkeyHex,
+        }),
+      });
+      const nonce = randomHex(16);
+      const qrUri =
+        `kukuremote://qrlogin?v=1&id=${encodeURIComponent(created.qr_id)}` +
+        `&n=${encodeURIComponent(nonce)}` +
+        `&dev=${encodeURIComponent(dev.device_id)}` +
+        `&name=${encodeURIComponent(dev.device_name)}` +
+        `&os=web&pk=${encodeURIComponent(pubkeyHex)}` +
+        `&lan=&cid=${encodeURIComponent(created.qr_id)}` +
+        `&cloud=${encodeURIComponent(base)}`;
+
+      activeQrChallenge = {
+        qr_id: created.qr_id,
+        cloud_qr_id: created.qr_id,
+        secret: created.secret,
+        qr_uri: qrUri,
+        cloud_url: base,
+        expires_at_ms: created.expires_at_ms,
+      };
+      return {
+        qr_id: created.qr_id,
+        qr_uri: qrUri,
+        expires_at_ms: created.expires_at_ms,
+        status: "pending",
+        scanner_email: null,
+        scanner_name: null,
+        trust_mode: "trusted",
+        idle_timeout_mins: 30,
+        session: null,
+      } satisfies DesktopQrLoginChallengeView as unknown as T;
+    }
+
+    case "poll_desktop_qr_login": {
+      const qrId = String(args.qrId ?? "");
+      if (!activeQrChallenge || activeQrChallenge.qr_id !== qrId) {
+        return {
+          qr_id: qrId,
+          qr_uri: "",
+          expires_at_ms: 0,
+          status: "expired",
+          scanner_email: null,
+          scanner_name: null,
+          trust_mode: "trusted",
+          idle_timeout_mins: 30,
+          session: null,
+        } satisfies DesktopQrLoginChallengeView as unknown as T;
+      }
+      const st = await cloudFetchJson<{
+        status: string;
+        scanner_email?: string | null;
+        scanner_name?: string | null;
+        trust_mode?: string;
+        idle_timeout_mins?: number;
+        login?: CloudLoginApiResponse | null;
+      }>(
+        `${activeQrChallenge.cloud_url}/v1/auth/qr/${encodeURIComponent(
+          activeQrChallenge.cloud_qr_id
+        )}/status?secret=${encodeURIComponent(activeQrChallenge.secret)}`
+      );
+      let session: AccountSessionView | null = null;
+      if (st.status === "confirmed" && st.login) {
+        session = persistCloudLogin(
+          activeQrChallenge.cloud_url,
+          st.login,
+          st.trust_mode ?? "trusted",
+          st.idle_timeout_mins ?? 30
+        );
+        activeQrChallenge = null;
+      }
+      return {
+        qr_id: qrId,
+        qr_uri: activeQrChallenge?.qr_uri ?? "",
+        expires_at_ms: activeQrChallenge?.expires_at_ms ?? Date.now(),
+        status: st.status,
+        scanner_email: st.scanner_email ?? null,
+        scanner_name: st.scanner_name ?? null,
+        trust_mode: st.trust_mode ?? "trusted",
+        idle_timeout_mins: st.idle_timeout_mins ?? 30,
+        session,
+      } satisfies DesktopQrLoginChallengeView as unknown as T;
+    }
+
+    case "get_ui_preferences": {
+      return loadWebUiPreferences() as unknown as T;
+    }
+
+    case "sync_ui_preferences": {
+      const updated = saveWebUiPreferences({
+        language:
+          args.language !== undefined ? (args.language as string | null) : undefined,
+        theme:
+          args.theme === "dark" || args.theme === "light" ? args.theme : undefined,
+        prefer_official_relay_only:
+          typeof args.preferOfficialRelayOnly === "boolean"
+            ? args.preferOfficialRelayOnly
+            : undefined,
+      });
+      emitWebHostEvent("kuku-ui-preferences-updated", updated);
+      return updated as unknown as T;
+    }
+
+    case "list_cloud_mesh_nodes": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) return [] as unknown as T;
+      const dev = getOrCreateWebDeviceIdentity();
+      try {
+        const nodes = await cloudFetchJson<MeshNodeSummary[]>(
+          `${cur.cloud_base_url}/v1/mesh/nodes`,
+          {},
+          cur.access_token
+        );
+        const filtered = nodes.filter((n) => n.device_id !== dev.device_id);
+        cachedMeshNodes = filtered;
+        return filtered as unknown as T;
+      } catch {
+        return cachedMeshNodes as unknown as T;
+      }
+    }
+
+    case "list_official_relay_nodes": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) return [] as unknown as T;
+      try {
+        const body = await cloudFetchJson<{ nodes?: OfficialRelayNodeCert[] }>(
+          `${cur.cloud_base_url}/v1/mesh/relay/nodes`,
+          {},
+          cur.access_token
+        );
+        const all = Array.isArray(body.nodes) ? body.nodes : [];
+        // On HTTPS pages, only display `wss://` relay nodes in manual picker
+        if (typeof window !== "undefined" && window.location.protocol === "https:") {
+          return all.filter((n) => n.ws_url.trim().toLowerCase().startsWith("wss://")) as unknown as T;
+        }
+        return all as unknown as T;
+      } catch {
+        return [] as unknown as T;
+      }
+    }
+
+    case "create_device_enroll_token": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) {
+        throw new Error("unauthorized");
+      }
+      const presetName =
+        typeof args.presetName === "string" && args.presetName.trim().length > 0
+          ? args.presetName.trim()
+          : undefined;
+      const allowMcp = Boolean(args.allowMcp);
+      return (await cloudFetchJson(
+        `${cur.cloud_base_url}/v1/mesh/devices/enroll-token`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            preset_name: presetName,
+            ttl_secs: 1800,
+            allow_mcp: allowMcp,
+          }),
+        },
+        cur.access_token
+      )) as unknown as T;
+    }
+
+    case "remote_sign_out_desktop_device": {
+      const cur = loadWebAuthSession();
+      if (!cur?.access_token) throw new Error("unauthorized");
+      const targetDeviceId = String(args.targetDeviceId ?? "");
+      await cloudFetchJson(
+        `${cur.cloud_base_url}/v1/mesh/devices/${encodeURIComponent(targetDeviceId)}/signout`,
+        {
+          method: "POST",
+          body: JSON.stringify({ caller_platform: "web" }),
+        },
+        cur.access_token
+      );
+      return undefined as unknown as T;
+    }
+
+    case "list_self_hosted_relays": {
+      return loadSelfHostedRelays() as unknown as T;
+    }
+
+    case "add_self_hosted_relay": {
+      const wsUrl = assertBrowserCompatibleWsUrl(String(args.wsUrl ?? ""));
+      const name = String(args.name ?? "").trim() || wsUrl;
+      const list = loadSelfHostedRelays();
+      const next: SelfHostedRelayNode = {
+        id: `sh-${crypto.randomUUID().slice(0, 8)}`,
+        name,
+        ws_url: wsUrl,
+        access_token:
+          typeof args.accessToken === "string" && args.accessToken.trim()
+            ? args.accessToken.trim()
+            : null,
+        server_pubkey_hex:
+          typeof args.serverPubkeyHex === "string" && args.serverPubkeyHex.trim()
+            ? args.serverPubkeyHex.trim()
+            : null,
+      };
+      return saveSelfHostedRelays([...list, next]) as unknown as T;
+    }
+
+    case "remove_self_hosted_relay": {
+      const id = String(args.id ?? "");
+      return saveSelfHostedRelays(loadSelfHostedRelays().filter((n) => n.id !== id)) as unknown as T;
+    }
+
+    case "get_private_cloud_config": {
+      const cfg = loadPrivateCloudConfig();
+      const dev = getOrCreateWebDeviceIdentity();
+      return {
+        enabled: Boolean(cfg.ws_url),
+        ws_url: cfg.ws_url,
+        has_key: Boolean(cfg.access_key),
+        peer_code: dev.device_id.slice(4, 13).toUpperCase(),
+        device_id: dev.device_id,
+      } satisfies PrivateCloudStatusView as unknown as T;
+    }
+
+    case "set_private_cloud_config": {
+      const wsUrl = assertBrowserCompatibleWsUrl(String(args.nodeAddr ?? ""));
+      const accessKey =
+        typeof args.accessKey === "string" && args.accessKey.trim()
+          ? args.accessKey.trim()
+          : null;
+      savePrivateCloudConfig({ ws_url: wsUrl, access_key: accessKey });
+      return webInvoke<T>("get_private_cloud_config");
+    }
+
+    case "clear_private_cloud_config": {
+      savePrivateCloudConfig(null);
+      return webInvoke<T>("get_private_cloud_config");
+    }
+
+    case "list_private_cloud_peers": {
+      const cfg = loadPrivateCloudConfig();
+      if (!cfg.ws_url) return [] as unknown as T;
+      const httpBase = cfg.ws_url.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+      try {
+        const res = await cloudFetchJson<{ peers?: MeshNodeSummary[] }>(
+          `${httpBase}/v1/peers?token=${encodeURIComponent(cfg.access_key ?? "")}`
+        );
+        return (Array.isArray(res.peers) ? res.peers : []) as unknown as T;
+      } catch {
+        return [] as unknown as T;
+      }
+    }
+
+    case "connect_private_cloud_peer_id": {
+      const cfg = loadPrivateCloudConfig();
+      if (!cfg.ws_url) throw new Error("Private WSS relay URL is not configured");
+      const peerId = String(args.peerId ?? "").trim();
+      const securityPin = typeof args.securityPin === "string" ? args.securityPin : null;
+      return webInvoke<T>("connect_self_hosted_room_node", {
+        wsUrl: cfg.ws_url,
+        roomId: peerId,
+        accessToken: cfg.access_key,
+        securityPin,
+      });
+    }
+
+    case "connect_self_hosted_room_node": {
+      const baseWs = assertBrowserCompatibleWsUrl(String(args.wsUrl ?? ""));
+      const roomId = String(args.roomId ?? "").trim();
+      if (!roomId) throw new Error("Self-hosted relay room ID is required");
+      const token = typeof args.accessToken === "string" ? args.accessToken.trim() : "";
+      const securityPin = typeof args.securityPin === "string" ? args.securityPin : null;
+      const dev = getOrCreateWebDeviceIdentity();
+      const sess = loadWebAuthSession();
+      const fullUrl = `${baseWs}/v1/relay/${encodeURIComponent(roomId)}?role=controller&token=${encodeURIComponent(token)}`;
+
+      const connected = await callWorker<{
+        view: ConnectedHostView;
+        hostIdentityPubkeyHex: string | null;
+        reconnectTicket: string | null;
+      }>("connect", {
+        attemptId: crypto.randomUUID(),
+        wsUrl: fullUrl,
+        viaRelay: true,
+        transportKind: "self_hosted_relay" satisfies TransportPathKind,
+        expectedHostId: null,
+        pinnedHostPubkeyHex: null,
+        clientName: dev.device_name,
+        clientPlatform: "web",
+        securityPin,
+        accountToken: null,
+        accountUserId: sess?.user_id ?? null,
+        accountLease: sess?.lease ?? null,
+        controllerSeed32: dev.controller_seed_32,
+        reconnectTicket: null,
+        mediaLaneCount: 1,
+      });
+      if (connected.hostIdentityPubkeyHex) {
+        savePinnedHostPubkey(connected.view.host_id, connected.hostIdentityPubkeyHex);
+      }
+      return connected.view as unknown as T;
+    }
+
+    case "smart_connect_mesh_node": {
+      const node = args.node as MeshNodeSummary;
+      const securityPin =
+        typeof args.securityPin === "string" && args.securityPin.trim()
+          ? args.securityPin.trim()
+          : null;
+      const selfHostedRelayId =
+        typeof args.selfHostedRelayId === "string" ? args.selfHostedRelayId : null;
+      const preferredOfficialNodeId =
+        typeof args.preferredOfficialNodeId === "string" ? args.preferredOfficialNodeId : null;
+      const view = await openRelayConnectedSession(
+        node.device_id,
+        securityPin,
+        preferredOfficialNodeId,
+        selfHostedRelayId
+      );
+      return view as unknown as T;
+    }
+
+    case "connect_cloud_relay_node": {
+      const targetDeviceId = String(args.targetDeviceId ?? "");
+      const securityPin =
+        typeof args.securityPin === "string" && args.securityPin.trim()
+          ? args.securityPin.trim()
+          : null;
+      const preferredOfficialNodeId =
+        typeof args.preferredOfficialNodeId === "string" ? args.preferredOfficialNodeId : null;
+      const view = await openRelayConnectedSession(
+        targetDeviceId,
+        securityPin,
+        preferredOfficialNodeId,
+        null
+      );
+      return view as unknown as T;
+    }
+
+    case "connect_remote_host": {
+      const rawAddr = String(args.addr ?? "").trim();
+      const wsUrl = assertBrowserCompatibleWsUrl(rawAddr);
+      const securityPin =
+        typeof args.securityPin === "string" && args.securityPin.trim()
+          ? args.securityPin.trim()
+          : null;
+      const remember = args.remember !== false;
+      const dev = getOrCreateWebDeviceIdentity();
+      const sess = loadWebAuthSession();
+
+      const connected = await callWorker<{
+        view: ConnectedHostView;
+        hostIdentityPubkeyHex: string | null;
+        reconnectTicket: string | null;
+      }>("connect", {
+        attemptId: crypto.randomUUID(),
+        wsUrl,
+        viaRelay: wsUrl.includes("/v1/relay/"),
+        transportKind: wsUrl.includes("/v1/relay/")
+          ? ("self_hosted_relay" satisfies TransportPathKind)
+          : ("direct_p2p" satisfies TransportPathKind),
+        expectedHostId: null,
+        pinnedHostPubkeyHex: null,
+        clientName: dev.device_name,
+        clientPlatform: "web",
+        securityPin,
+        accountToken: sess?.access_token ?? null,
+        accountUserId: sess?.user_id ?? null,
+        accountLease: sess?.lease ?? null,
+        controllerSeed32: dev.controller_seed_32,
+        reconnectTicket: null,
+        mediaLaneCount: wsUrl.includes("/v1/relay/") ? 1 : 0,
+      });
+
+      if (connected.hostIdentityPubkeyHex) {
+        savePinnedHostPubkey(connected.view.host_id, connected.hostIdentityPubkeyHex);
+      }
+      if (remember) {
+        await upsertWebBookmark({
+          host_id: connected.view.host_id,
+          host_name: connected.view.host_name,
+          addr: wsUrl,
+          security_pin: securityPin,
+        });
+      }
+      return connected.view as unknown as T;
+    }
+
+    case "reconnect_host_via_relay": {
+      const hostId = String(args.hostId ?? "");
+      const targetDeviceId = hostTargetDeviceMap.get(hostId) ?? hostId;
+      const securityPin =
+        typeof args.securityPin === "string" && args.securityPin.trim()
+          ? args.securityPin.trim()
+          : null;
+      const view = await openRelayConnectedSession(targetDeviceId, securityPin, null, null);
+      return view as unknown as T;
+    }
+
+    case "try_silent_upgrade_connection":
+      return null as unknown as T;
+
+    case "submit_pending_connect_auth": {
+      await callWorker("submit_pending_auth", args);
+      return undefined as unknown as T;
+    }
+
+    case "cancel_pending_connect_auth": {
+      await callWorker("cancel_pending_auth", args);
+      return undefined as unknown as T;
+    }
+
+    case "disconnect_remote_host": {
+      await callWorker("disconnect", { hostId: args.hostId });
+      return undefined as unknown as T;
+    }
+
+    case "list_connected_hosts": {
+      return (await callWorker<ConnectedHostView[]>("list_connected_hosts")) as unknown as T;
+    }
+
+    case "list_saved_bookmarks": {
+      return (await loadWebBookmarks()) as unknown as T;
+    }
+
+    case "remove_saved_bookmark": {
+      return (await removeWebBookmark(
+        args.hostId as string | null | undefined,
+        args.addr as string | null | undefined
+      )) as unknown as T;
+    }
+
+    case "scan_lan_hosts": {
+      // Browser HTTPS sandbox cannot emit raw UDP 17588 broadcasts
+      return [] as unknown as T;
+    }
+
+    case "reset_remote_network_stack": {
+      if (typeof args.evictHostId === "string" && args.evictHostId) {
+        await callWorker("disconnect", { hostId: args.evictHostId }).catch(() => {});
+      }
+      ensureSignalSocketConnected();
+      return true as unknown as T;
+    }
+
+    case "refresh_host_targets": {
+      return (await callWorker<RemoteTargetSummary[]>("refresh_targets", args)) as unknown as T;
+    }
+
+    case "control_remote_target": {
+      return (await callWorker<RemoteTargetSummary[]>("control_target", {
+        hostId: args.hostId,
+        targetId: args.targetId,
+        targetAction: args.action,
+        extra: args.extra,
+      })) as unknown as T;
+    }
+
+    case "subscribe_remote_stream": {
+      await callWorker("subscribe_stream", args);
+      return undefined as unknown as T;
+    }
+
+    case "unsubscribe_remote_stream": {
+      await callWorker("unsubscribe_stream", args);
+      return undefined as unknown as T;
+    }
+
+    case "request_remote_keyframe": {
+      const pkt = new Uint8Array(8);
+      pkt[0] = 0x11;
+      pkt[5] = 0x01;
+      await callWorker("send_binary_input", { hostId: args.hostId, packet: pkt.buffer }, [
+        pkt.buffer,
+      ]);
+      return undefined as unknown as T;
+    }
+
+    case "send_remote_video_ack": {
+      const pkt = new Uint8Array(12);
+      const dv = new DataView(pkt.buffer);
+      pkt[0] = 0x11;
+      dv.setUint32(1, Number(args.ackedSeq ?? 0) >>> 0, true);
+      dv.setUint16(6, Number(args.renderDelayMs ?? 0) & 0xffff, true);
+      dv.setUint16(8, Math.min(65535, Math.round(Number(args.rxKbps ?? 0) / 8)), true);
+      dv.setUint16(10, Number(args.jitterMs ?? 0) & 0xffff, true);
+      await callWorker("send_binary_input", { hostId: args.hostId, packet: pkt.buffer }, [
+        pkt.buffer,
+      ]);
+      return undefined as unknown as T;
+    }
+
+    case "poll_remote_frame": {
+      return (await callWorker<ArrayBuffer>("poll_frame", args)) as unknown as T;
+    }
+
+    case "poll_remote_live_meta": {
+      return (await callWorker<RemoteSessionLiveMeta>("poll_live_meta", args)) as unknown as T;
+    }
+
+    case "set_remote_cursor_capture": {
+      await callWorker("set_cursor_capture", args);
+      return undefined as unknown as T;
+    }
+
+    case "release_remote_modifiers": {
+      await callWorker("release_modifiers", args);
+      return undefined as unknown as T;
+    }
+
+    case "set_remote_stream_quality": {
+      const preset = (args.preset ?? "balanced") as Parameters<typeof resolveStreamQualityWire>[0];
+      const resolved = resolveStreamQualityWire(preset);
+      await callWorker("set_stream_quality", {
+        hostId: args.hostId,
+        targetId: args.targetId,
+        preset: resolved.wirePreset,
+        maxFps: args.maxFps ?? null,
+        maxHeightPx: args.maxHeightPx ?? resolved.maxHeightPx,
+        bitrateKbps: args.bitrateKbps ?? null,
+        dynamicFps: args.dynamicFps ?? undefined,
+      });
+      return undefined as unknown as T;
+    }
+
+    case "list_remote_display_modes": {
+      return (await callWorker<RemoteDisplayModesView>("list_display_modes", args)) as unknown as T;
+    }
+
+    case "set_remote_display_resolution": {
+      return (await callWorker<string>("set_display_resolution", args)) as unknown as T;
+    }
+
+    case "create_remote_virtual_display": {
+      return (await callWorker<RemoteTargetSummary[]>("create_virtual_display", args)) as unknown as T;
+    }
+
+    case "remove_remote_virtual_display": {
+      return (await callWorker<RemoteTargetSummary[]>("remove_virtual_display", args)) as unknown as T;
+    }
+
+    case "send_remote_key_combo": {
+      return (await callWorker<string>("send_key_combo", args)) as unknown as T;
+    }
+
+    case "set_remote_auto_clipboard": {
+      await callWorker("set_auto_clipboard", args);
+      return undefined as unknown as T;
+    }
+
+    case "get_remote_clipboard": {
+      return (await callWorker<string>("get_clipboard", args)) as unknown as T;
+    }
+
+    case "set_remote_clipboard": {
+      await callWorker("set_clipboard", args);
+      return undefined as unknown as T;
+    }
+
+    case "capture_target_thumbnail": {
+      return (await callWorker<string>("capture_thumbnail", args)) as unknown as T;
+    }
+
+    case "list_remote_apps": {
+      return (await callWorker<RemoteAppEntry[]>("list_apps", args)) as unknown as T;
+    }
+
+    case "launch_remote_app": {
+      await callWorker("launch_app", args);
+      return undefined as unknown as T;
+    }
+
+    case "inspect_local_package": {
+      const path = String(args.path ?? "");
+      const file = stagedBrowserFiles.get(path);
+      if (!file) throw new Error("Local APK/APKS file handle expired; please re-select");
+      const wasm = await loadKukuWebWasm();
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      return wasm.inspectApkBytes(bytes, file.name, path) as unknown as T;
+    }
+
+    case "install_local_package_to_remote": {
+      return (await streamUploadStagedFile(
+        String(args.hostId ?? ""),
+        String(args.targetId ?? ""),
+        String(args.packagePath ?? ""),
+        {
+          autoLaunch: args.autoLaunch !== false,
+          transferKind: "package",
+          destDir: null,
+        }
+      )) as unknown as T;
+    }
+
+    case "push_local_file_to_remote": {
+      return (await streamUploadStagedFile(
+        String(args.hostId ?? ""),
+        String(args.targetId ?? ""),
+        String(args.filePath ?? ""),
+        {
+          autoLaunch: false,
+          transferKind: "file",
+          destDir: typeof args.destDir === "string" ? args.destDir : null,
+        }
+      )) as unknown as T;
+    }
+
+    case "list_local_files": {
+      const entries = Array.from(stagedBrowserFiles.entries()).map(([vpath, f]) => ({
+        name: f.name,
+        path: vpath,
+        is_dir: false,
+        size_bytes: f.size,
+        modified_ms: f.lastModified || Date.now(),
+      }));
+      return {
+        target_id: "browser-local",
+        current_path: "browser://staged-files",
+        parent_path: null,
+        entries,
+      } satisfies RemoteFilesListing as unknown as T;
+    }
+
+    case "create_local_dir":
+      throw new Error("PERMISSION_DENIED: browser sandbox does not create local folders");
+
+    case "delete_local_file": {
+      stagedBrowserFiles.delete(String(args.path ?? ""));
+      return undefined as unknown as T;
+    }
+
+    case "list_remote_files": {
+      return (await callWorker<RemoteFilesListing>("list_files", args)) as unknown as T;
+    }
+
+    case "create_remote_dir": {
+      await callWorker("create_dir", args);
+      return undefined as unknown as T;
+    }
+
+    case "delete_remote_file": {
+      await callWorker("delete_file", args);
+      return undefined as unknown as T;
+    }
+
+    case "pull_remote_file_to_local": {
+      return (await pullRemoteFileToBrowserDownload(
+        String(args.hostId ?? ""),
+        String(args.targetId ?? ""),
+        String(args.remotePath ?? "")
+      )) as unknown as T;
+    }
+
+    case "check_remote_terminal_environment": {
+      return (await callWorker<TerminalEnvironmentView>("check_terminal_env", args)) as unknown as T;
+    }
+
+    case "verify_remote_terminal_access": {
+      return (await callWorker<TerminalAccessVerifyView>(
+        "verify_terminal_access",
+        args
+      )) as unknown as T;
+    }
+
+    case "open_remote_local_terminal_co_view": {
+      return (await callWorker<string>("open_local_terminal_coview", args)) as unknown as T;
+    }
+
+    case "list_remote_terminals": {
+      return (await callWorker<RemoteTerminalSummary[]>("list_terminals", args)) as unknown as T;
+    }
+
+    case "open_remote_terminal": {
+      return (await callWorker<RemoteTerminalAttachedView>("open_terminal", args)) as unknown as T;
+    }
+
+    case "attach_remote_terminal": {
+      return (await callWorker<RemoteTerminalAttachedView>("attach_terminal", args)) as unknown as T;
+    }
+
+    case "detach_remote_terminal": {
+      return (await callWorker<RemoteTerminalSummary[]>("detach_terminal", args)) as unknown as T;
+    }
+
+    case "rename_remote_terminal": {
+      return (await callWorker<RemoteTerminalSummary[]>("rename_terminal", args)) as unknown as T;
+    }
+
+    case "close_remote_terminal": {
+      return (await callWorker<RemoteTerminalSummary[]>("close_terminal", args)) as unknown as T;
+    }
+
+    case "write_remote_terminal": {
+      await callWorker("write_terminal", args);
+      return undefined as unknown as T;
+    }
+
+    case "resize_remote_terminal": {
+      await callWorker("resize_terminal", args);
+      return undefined as unknown as T;
+    }
+
+    case "signal_remote_terminal": {
+      await callWorker("signal_terminal", args);
+      return undefined as unknown as T;
+    }
+
+    case "poll_remote_terminal_output": {
+      return (await callWorker<RemoteTerminalPollView>("poll_terminal", args)) as unknown as T;
+    }
+
+    case "exec_remote_command": {
+      return (await callWorker<ExecCommandOutcome>("exec_command", args)) as unknown as T;
+    }
+
+    case "get_remote_system_telemetry": {
+      return (await callWorker<RemoteSystemTelemetry>("get_system_telemetry", args)) as unknown as T;
+    }
+
+    case "list_builtin_keymap_presets": {
+      return BUILTIN_KEYMAPS.map((k) => k.summary) as unknown as T;
+    }
+
+    case "get_builtin_keymap_profile": {
+      const presetId = String(args.presetId ?? "");
+      const pkg = String(args.packageName ?? "*");
+      const found = BUILTIN_KEYMAPS.find((k) => k.summary.id === presetId) ?? BUILTIN_KEYMAPS[0];
+      return { ...found.profile, package_name: pkg } as unknown as T;
+    }
+
+    case "send_remote_domain_event": {
+      const hostId = String(args.hostId ?? "");
+      const ev = args.event as InputDomainEvent;
+      if (ev && ev.kind === "tap") {
+        const buf = new ArrayBuffer(17);
+        const u8 = new Uint8Array(buf);
+        const dv = new DataView(buf);
+        u8[0] = 0x01; // OP_INPUT_MULTITOUCH
+        u8[1] = ev.slot & 0xff;
+        u8[2] = 0x01; // normalized
+        dv.setUint16(3, ev.pressed ? 1000 : 0, true);
+        dv.setInt32(5, ev.pressed ? ev.slot : -1, true);
+        dv.setUint32(9, Math.round(Math.max(0, Math.min(1, ev.x_norm)) * 65535), true);
+        dv.setUint32(13, Math.round(Math.max(0, Math.min(1, ev.y_norm)) * 65535), true);
+        await callWorker("send_binary_input", { hostId, packet: buf }, [buf]);
+      }
+      return undefined as unknown as T;
+    }
+
+    case "fetch_app_changelogs": {
+      const base = normalizeCloudOrigin();
+      const body = await cloudFetchJson<{ items?: PublicChangelogEntry[] }>(
+        `${base}/v1/public/changelogs?product=kuku-remote`
+      ).catch(() => ({ items: [] }));
+      return (Array.isArray(body.items) ? body.items : []) as unknown as T;
+    }
+
+    case "fetch_official_announcements": {
+      const base = normalizeCloudOrigin();
+      const body = await cloudFetchJson<{ items?: ClientAnnouncementItem[] }>(
+        `${base}/v1/public/announcements?product=kuku-remote`
+      ).catch(() => ({ items: [] }));
+      return (Array.isArray(body.items) ? body.items : []) as unknown as T;
+    }
+
+    case "submit_app_feedback": {
+      const base = normalizeCloudOrigin();
+      const payload = args.payload as CloudFeedbackSubmitRequest;
+      return (await cloudFetchJson<CloudFeedbackSubmitResponse>(`${base}/v1/feedback/submit`, {
+        method: "POST",
+        body: JSON.stringify(payload),
+      })) as unknown as T;
+    }
+
+    case "lookup_app_feedback_tickets": {
+      const base = normalizeCloudOrigin();
+      const tickets = args.tickets as CloudFeedbackLookupTicket[];
+      const res = await cloudFetchJson<{ items?: CloudFeedbackStatusItem[] }>(
+        `${base}/v1/feedback/lookup`,
+        {
+          method: "POST",
+          body: JSON.stringify({ tickets }),
+        }
+      ).catch(() => ({ items: [] }));
+      return (Array.isArray(res.items) ? res.items : []) as unknown as T;
+    }
+
+    case "get_diagnostic_log_snapshot": {
+      const maxLines = Number(args.maxLines ?? 250);
+      const warnOnly = Boolean(args.warnOnly);
+      const lines = warnOnly
+        ? diagLines.filter((l) => l.includes("[WARN]") || l.includes("[ERROR]"))
+        : diagLines;
+      const sliced = lines.slice(-maxLines);
+      return {
+        log_text: sliced.join("\n"),
+        total_lines: diagLines.length,
+        warn_error_count: diagLines.filter(
+          (l) => l.includes("[WARN]") || l.includes("[ERROR]")
+        ).length,
+        log_file_path: "browser://memory/kuku-web-diag.log",
+      } satisfies DiagnosticLogSnapshot as unknown as T;
+    }
+
+    case "clear_diagnostic_logs": {
+      diagLines.length = 0;
+      return undefined as unknown as T;
+    }
+
+    case "get_pending_crash_report":
+    case "record_frontend_fatal_error":
+    case "take_pending_launch_uri":
+      return null as unknown as T;
+
+    case "take_pending_package_paths":
+    case "get_mcp_control_states":
+    case "get_mcp_audit_recent":
+    case "list_trusted_controllers":
+    case "list_security_audit_logs":
+      return [] as unknown as T;
+
+    case "submit_anonymous_crash_report":
+      return {
+        accepted: true,
+        crash_id: `web-${Date.now()}`,
+        fingerprint: "web",
+      } satisfies AnonymousCrashReportResponse as unknown as T;
+
+    case "dismiss_pending_crash_report":
+      return undefined as unknown as T;
+
+    case "get_agent_host_status": {
+      const dev = getOrCreateWebDeviceIdentity();
+      return {
+        ...UNSUPPORTED_AGENT_STATUS,
+        host_id: dev.device_id,
+        host_name: dev.device_name,
+      } satisfies AgentHostStatusView as unknown as T;
+    }
+
+    case "set_local_device_name": {
+      const updated = updateWebDeviceName(args.deviceName as string | null);
+      return {
+        ...UNSUPPORTED_AGENT_STATUS,
+        host_id: updated.device_id,
+        host_name: updated.device_name,
+      } satisfies AgentHostStatusView as unknown as T;
+    }
+
+    case "get_desktop_permissions":
+      return {
+        supported: false,
+        platform: "web",
+        screen_capture_granted: false,
+        input_control_granted: false,
+      } satisfies DesktopPermissionStatus as unknown as T;
+
+    case "get_mcp_gateway_status":
+      return {
+        running: false,
+        port: 0,
+        http_url: "",
+        protocol_version: "2025-03-26",
+        tool_count: 0,
+        allow_agent_operate: false,
+        stdio_config_json: "",
+        http_config_json: "",
+      } satisfies RemoteMcpGatewayStatus as unknown as T;
+
+    case "set_mcp_human_pause":
+      return {
+        host_id: String(args.hostId ?? ""),
+        mode: "view",
+        paused: Boolean(args.paused),
+        holder: "human",
+        epoch: 0,
+      } satisfies RemoteMcpControlState as unknown as T;
+
+    case "get_macos_prelogin_status":
+      return {
+        supported: false,
+        service_installed: false,
+        filevault_active: false,
+        authrestart_supported: false,
+      } satisfies MacosPreloginStatus as unknown as T;
+
+    case "get_windows_prelogin_status":
+      return {
+        supported: false,
+        service_installed: false,
+        service_running: false,
+        sas_enabled: false,
+      } satisfies WindowsPreloginStatus as unknown as T;
+
+    case "check_app_update":
+      return {
+        current_version: WEB_APP_VERSION,
+        latest_version: WEB_APP_VERSION,
+        has_update: false,
+        product: "kuku-remote",
+        platform_slot: "web",
+        file_name: "",
+        file_size_bytes: 0,
+        sha256: "",
+        download_url: "",
+        published_at: new Date().toISOString().slice(0, 10),
+        update_mode: "none",
+      } satisfies AppUpdateCheckView as unknown as T;
+
+    case "get_dynamic_network_profile":
+    case "sync_dynamic_network_profile": {
+      const base = normalizeCloudOrigin();
+      const prof = await cloudFetchJson<DynamicNetworkProfile>(
+        `${base}/v1/public/network-profile`
+      ).catch(
+        () =>
+          ({
+            revision: 1,
+            profile_label: "web-wss-default",
+            updated_at_ms: Date.now(),
+            enable_ipv6_direct: false,
+            enable_cgnat_direct: false,
+            enable_stun_discovery: false,
+            stun_servers: [],
+            stun_timeout_ms: 0,
+            enable_udp_hole_punch: false,
+            enable_tcp_simul_open: false,
+            force_relay_only: true,
+            lan_probe_timeout_ms: 0,
+            wan_probe_timeout_ms: 0,
+            lan_head_start_ms: 0,
+            ipv6_head_start_ms: 0,
+            wan_ipv4_head_start_ms: 0,
+            relay_p2p_tiebreak_ms: 0,
+            enable_krp_udp_lan: false,
+            enable_krp_udp_wan: false,
+            enable_relay_udp: false,
+            fec_enabled: false,
+            wan_max_inflight_kb: 512,
+            lan_default_fps: 60,
+            wan_p2p_default_fps: 60,
+            relay_default_fps: 60,
+            lan_auto_bitrate_kbps: 12000,
+            wan_p2p_auto_bitrate_kbps: 8000,
+            relay_auto_bitrate_kbps: 8000,
+            wan_max_height_px: 1440,
+            relay_max_height_px: 1440,
+            multi_viewer_fps_cap: 60,
+            win_prefer_hw_mft: true,
+          }) satisfies DynamicNetworkProfile
+      );
+      return prof as unknown as T;
+    }
+
+    case "open_external_url": {
+      const url = String(args.url ?? "");
+      if (url && typeof window !== "undefined") {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
+      return undefined as unknown as T;
+    }
+
+    case "read_local_clipboard_text": {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+        return (await navigator.clipboard.readText()) as unknown as T;
+      }
+      return "" as unknown as T;
+    }
+
+    case "write_local_clipboard_text": {
+      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(String(args.text ?? ""));
+      }
+      return undefined as unknown as T;
+    }
+
+    case "check_mobile_biometric":
+    case "authenticate_mobile_biometric":
+    case "ensure_mobile_camera_permission":
+    case "set_android_auto_pip_state":
+      return false as unknown as T;
+
+    case "enter_android_pip_mode":
+      return { entered: false, permission_required: false, supported: false } as unknown as T;
+
+    // Reject multi-window Tauri calls so `App.tsx` cleanly transitions in-tab (`setActiveSection("stage" | "settings")`)
+    case "open_vm_remote_window":
+    case "open_settings_window":
+    case "open_standalone_remote_window":
+      throw new Error("web_inline_navigation");
+
+    case "show_main_app_window":
+    case "close_current_remote_window":
+      return undefined as unknown as T;
+
+    default:
+      pushWebDiag("WARN", `Unhandled webInvoke command: ${cmd}`);
+      throw new Error(`Unsupported command in Web Controller mode (${cmd})`);
+  }
+}
+
+export type { HotUiBootDescriptor };

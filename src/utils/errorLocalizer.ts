@@ -162,6 +162,12 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (isPermissionDeniedError(raw)) {
     return t("errors.permissionDenied");
   }
+  if (/BROWSER_WSS_REQUIRED/i.test(raw)) {
+    return t("webLocal.browserWssRequired");
+  }
+  if (/HOST_KEY_CHANGED/i.test(raw)) {
+    return t("webLocal.hostKeyChanged");
+  }
   if (
     /remote RPC timed out|REMOTE_RPC_TIMED_OUT|pre-auth WS upgrade timeout/i.test(raw)
   ) {

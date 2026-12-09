@@ -886,10 +886,25 @@ impl ControllerIdentityKeypair {
 static GLOBAL_CONTROLLER_ID: std::sync::OnceLock<std::sync::RwLock<ControllerIdentityKeypair>> =
     std::sync::OnceLock::new();
 
-#[cfg(test)]
 tokio::task_local! {
     static SCOPED_CONTROLLER_ID: ControllerIdentityKeypair;
+}
+
+#[cfg(test)]
+tokio::task_local! {
     static SCOPED_PINNED_HOSTS: std::sync::Arc<std::sync::RwLock<PinnedHostsSlot>>;
+}
+
+/// Runs `fut` with a task-local `ControllerIdentityKeypair`, isolating multi-connection tests
+/// from concurrent `init_global_controller_identity` calls on sibling test threads.
+pub async fn with_controller_identity_scope<F>(
+    kp: ControllerIdentityKeypair,
+    fut: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    SCOPED_CONTROLLER_ID.scope(kp, fut).await
 }
 
 /// Initializes the process-wide persistent `ControllerIdentityKeypair` from `data_dir` at startup.
@@ -907,7 +922,6 @@ pub fn init_global_controller_identity(data_dir: &std::path::Path) -> Controller
 /// Returns the active local `ControllerIdentityKeypair` (persistent after `init_global_controller_identity`,
 /// or process-consistent ephemeral in pure library unit tests).
 pub fn active_controller_identity() -> ControllerIdentityKeypair {
-    #[cfg(test)]
     if let Ok(scoped) = SCOPED_CONTROLLER_ID.try_with(Clone::clone) {
         return scoped;
     }

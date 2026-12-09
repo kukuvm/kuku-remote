@@ -947,7 +947,7 @@ class KukuMediaProjectionService : Service() {
         if (maxShortEdge != null) {
             // Map default `0` to `720` on mobile so 20:9 phones encode crisp 720x1600 in <2.5ms
             // instead of 1080x2400, while still honoring explicit 1080p HD requests!
-            val normEdge = if (maxShortEdge <= 0) 720 else maxShortEdge.coerceIn(540, 1080)
+            val normEdge = if (maxShortEdge <= 0) 720 else maxShortEdge.coerceIn(720, 1440)
             val prevEdge = targetMaxShortEdge.get()
             if (prevEdge != normEdge && (!capturing.get() || now - lastShapeReconfigMs >= 3000L)) {
                 targetMaxShortEdge.set(normEdge)
@@ -1360,7 +1360,7 @@ class KukuMediaProjectionService : Service() {
                 svc.updateStreamShapeInternal(maxShortEdge, fps, useHevc)
             } else {
                 if (maxShortEdge != null) {
-                    targetMaxShortEdge.set(if (maxShortEdge <= 0) 720 else maxShortEdge.coerceIn(540, 1080))
+                    targetMaxShortEdge.set(if (maxShortEdge <= 0) 720 else maxShortEdge.coerceIn(720, 1440))
                 }
                 if (fps != null) {
                     targetFps.set(fps.coerceIn(15, 120))

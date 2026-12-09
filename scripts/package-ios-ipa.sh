@@ -5,19 +5,27 @@ set -euo pipefail
 # LaunchScreen.storyboardc + Assets.car + Info.plist + web assets into a valid unsigned Apple ARM64
 # `.ipa` bundle (for Sideloadly, AltStore, SideStore, Feather, ESign, 爱思助手, TrollStore, or Xcode).
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+if [ -d "$ROOT_DIR/src-tauri" ]; then
+  REMOTE_DIR="$ROOT_DIR"
+else
+  REMOTE_DIR="$ROOT_DIR/kuku-remote"
+fi
 TARGET_ROOT="${CARGO_TARGET_DIR:-$ROOT_DIR/target}"
 OUT_IPA="${1:-$TARGET_ROOT/aarch64-apple-ios/release/KuKu-Remote-ios-arm64-unsigned.ipa}"
+if [[ "$OUT_IPA" != /* ]]; then
+  OUT_IPA="$PWD/$OUT_IPA"
+fi
 STATIC_LIB="$TARGET_ROOT/aarch64-apple-ios/release/libkuku_remote_app_lib.a"
-APPLE_GEN="$ROOT_DIR/kuku-remote/src-tauri/gen/apple"
+APPLE_GEN="$REMOTE_DIR/src-tauri/gen/apple"
 
 if [ ! -f "$STATIC_LIB" ]; then
   echo "ERROR: Missing $STATIC_LIB — run: cargo build --release --target aarch64-apple-ios --lib -p kuku-remote-app --features tauri/custom-protocol" >&2
   exit 1
 fi
 
-if [ ! -f "$ROOT_DIR/kuku-remote/dist/index.html" ]; then
+if [ ! -f "$REMOTE_DIR/dist/index.html" ]; then
   echo "==> Building kuku-remote frontend dist/..."
-  pnpm --dir "$ROOT_DIR/kuku-remote" build
+  pnpm --dir "$REMOTE_DIR" build
 fi
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -94,13 +102,20 @@ plist_set() {
     /usr/libexec/PlistBuddy -c "Add :$key $type $val" "$APP_DIR/Info.plist"
 }
 
+IOS_BUNDLE_ID="com.kukuvm.remote"
+IOS_DISPLAY_NAME="KuKu Remote"
+if [[ "${KUKU_COMMUNITY_BUILD:-0}" == "1" ]] || { [[ "${KUKU_OFFICIAL_RELEASE:-0}" != "1" ]] && [[ ! -d "$REMOTE_DIR/oss-overlay" ]]; }; then
+  IOS_BUNDLE_ID="com.kukuvm.remote.oss"
+  IOS_DISPLAY_NAME="KuKu Remote OSS"
+fi
+
 cp "$APPLE_GEN/kuku-remote-app_iOS/Info.plist" "$APP_DIR/Info.plist"
 plist_set CFBundleDevelopmentRegion string "zh-CN"
 plist_set CFBundleAllowMixedLocalizations bool true
 plist_set CFBundleExecutable string "KuKu Remote"
-plist_set CFBundleIdentifier string "com.kukuvm.remote"
-plist_set CFBundleName string "KuKu Remote"
-plist_set CFBundleDisplayName string "KuKu Remote"
+plist_set CFBundleIdentifier string "$IOS_BUNDLE_ID"
+plist_set CFBundleName string "$IOS_DISPLAY_NAME"
+plist_set CFBundleDisplayName string "$IOS_DISPLAY_NAME"
 plist_set CFBundleShortVersionString string "$SHORT_VER"
 plist_set CFBundleVersion string "$BUILD_CODE"
 plist_set KukuDisplayVersion string "$APP_VER"
@@ -193,10 +208,10 @@ fi
 plutil -lint "$APP_DIR/Info.plist"
 plutil -convert binary1 "$APP_DIR/Info.plist"
 
-if [ -d "$ROOT_DIR/kuku-remote/dist" ]; then
+if [ -d "$REMOTE_DIR/dist" ]; then
   rm -rf "$APPLE_GEN/assets"
   mkdir -p "$APPLE_GEN/assets"
-  cp -R "$ROOT_DIR/kuku-remote/dist/"* "$APPLE_GEN/assets/"
+  cp -R "$REMOTE_DIR/dist/"* "$APPLE_GEN/assets/"
 fi
 if [ -d "$APPLE_GEN/assets" ]; then
   cp -R "$APPLE_GEN/assets" "$APP_DIR/assets"

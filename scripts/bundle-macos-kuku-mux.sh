@@ -9,7 +9,18 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_PATH="${1:-$REPO_ROOT/target/release/bundle/macos/KuKu Remote.app}"
-SIGN_IDENTITY="${APPLE_SIGNING_IDENTITY:-$(bash "$REPO_ROOT/scripts/ensure-macos-codesign-cert.sh")}"
+if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+  SIGN_IDENTITY="$APPLE_SIGNING_IDENTITY"
+elif [[ -f "$REPO_ROOT/scripts/ensure-macos-codesign-cert.sh" ]]; then
+  SIGN_IDENTITY="$(bash "$REPO_ROOT/scripts/ensure-macos-codesign-cert.sh")"
+else
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk '/"/{print $2; exit}')"
+  if [[ -z "$SIGN_IDENTITY" || "$SIGN_IDENTITY" == "-" ]]; then
+    echo "ERROR: APPLE_SIGNING_IDENTITY is required (ad-hoc '-' signing is forbidden because it breaks macOS TCC permissions)." >&2
+    echo "       Export APPLE_SIGNING_IDENTITY='<Your Code Signing Identity SHA-1 or Common Name>' and retry." >&2
+    exit 1
+  fi
+fi
 
 if [[ ! -d "$APP_PATH/Contents/MacOS" ]]; then
   echo "ERROR: Invalid macOS .app bundle at $APP_PATH" >&2

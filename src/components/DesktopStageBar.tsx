@@ -48,9 +48,10 @@ export interface DesktopStageBarProps {
   onToggleShowHudStats: () => void;
   qualityPreset: StreamQualityPreset;
   targetFps: number;
+  fpsAuto?: boolean;
   customBitrateMbps: number | null;
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
-  onChangeTargetFps?: (fps: number) => void;
+  onChangeTargetFps?: (fps: number | null) => void;
   onApplyStreamQuality?: (preset: StreamQualityPreset, customMbps: number | null) => void;
   relativeMouseLocked: boolean;
   onToggleRelativeMouse?: () => void;
@@ -281,6 +282,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onToggleShowHudStats,
     qualityPreset,
     targetFps,
+    fpsAuto = true,
     customBitrateMbps,
     onChangeQualityPreset,
     onChangeTargetFps,
@@ -608,6 +610,22 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     }
   };
 
+  const qualityBadgeLabel =
+    qualityPreset === "original"
+      ? t("stage.proQualityOriginalShort")
+      : qualityPreset === "p4k" || qualityPreset === "ultra"
+      ? "4K"
+      : qualityPreset === "p2k"
+      ? "2K"
+      : qualityPreset === "p1080" || qualityPreset === "balanced"
+      ? "1080P"
+      : qualityPreset === "p720" ||
+        qualityPreset === "smooth" ||
+        qualityPreset === "low" ||
+        qualityPreset === "ultra_low"
+      ? "720P"
+      : t("stage.proQualityAutoShort");
+
   const hostMonitors = activeHost?.targets ?? [];
   const activeMonitorIndex = activeTarget
     ? Math.max(
@@ -682,7 +700,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
   const transportBadge = activeHost ? resolveTransportBadge(t, activeHost, udpFastActive) : null;
   const liveResW = streamStats.w || activeTarget?.resolution[0] || 0;
   const liveResH = streamStats.h || activeTarget?.resolution[1] || 0;
-  const liveFpsVal = streamStats.fps > 0 ? streamStats.fps : hasFirstFrame ? targetFps : 0;
+  const liveFpsVal = streamStale ? 0 : streamStats.fps;
 
   const blurToolbarButtonOnMouseClick = (e: React.MouseEvent<HTMLElement>) => {
     if (e.detail > 0) {
@@ -1067,11 +1085,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       <span
                         className="kr-pro-hud-metric"
                         title={t("stage.hudFpsTooltip", {
-                          fps: liveFpsVal || targetFps,
+                          fps: liveFpsVal,
                           target: targetFps,
                         })}
                       >
-                        {liveFpsVal > 0 ? `${liveFpsVal} FPS` : "LIVE"}
+                        {streamStale ? "0 FPS" : liveFpsVal > 0 ? `${liveFpsVal} FPS` : "LIVE"}
                       </span>
                       <span className="kr-pro-hud-sep">·</span>
                       <span
@@ -1091,7 +1109,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                             title={t("stage.hudResTooltip", {
                               w: liveResW,
                               h: liveResH,
-                              preset: qualityPreset.toUpperCase(),
+                              preset: qualityBadgeLabel,
                             })}
                           >
                             {liveResW}×{liveResH}
@@ -1150,7 +1168,11 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemFps")}</span>
                         <strong>
-                          {streamStats.fps > 0 ? `${streamStats.fps} fps` : `${targetFps} fps`}
+                          {streamStale
+                            ? "0 fps"
+                            : liveFpsVal > 0
+                            ? `${liveFpsVal} fps`
+                            : `0 / ${targetFps} fps`}
                         </strong>
                       </div>
                       {pipelineDiag && (
@@ -1172,7 +1194,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         <span>{t("stage.proResolutionLabel")}</span>
                         <strong>
                           {streamStats.w || activeTarget.resolution[0]}×
-                          {streamStats.h || activeTarget.resolution[1]} ({qualityPreset.toUpperCase()})
+                          {streamStats.h || activeTarget.resolution[1]} ({qualityBadgeLabel})
                         </strong>
                       </div>
                       <div className="kr-pro-state-row">
@@ -1212,7 +1234,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         const report = [
                           `${t("proHome.telemTitle")} — ${activeHost.host_name}`,
                           `${t("proHome.telemLatency")}: ${effRtt}ms (avg ${avgRtt}ms / max ${maxRtt}ms)`,
-                          `${t("proHome.telemFps")}: ${streamStats.fps || targetFps} fps`,
+                          `${t("proHome.telemFps")}: ${liveFpsVal} / ${targetFps} fps`,
                           `${t("proHome.telemBandwidth")}: ${liveSpeedText} (${formatBytesCompact(sessionTrafficBytes)})`,
                           `${t("stage.proResolutionLabel")}: ${streamStats.w || activeTarget.resolution[0]}x${streamStats.h || activeTarget.resolution[1]}`,
                           `${t("proHome.telemCodec")}: ${activeCodecLabel}`,
@@ -1559,17 +1581,47 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     <div className="kr-pro-seg-row">
                       {(
                         [
-                          { id: "auto", label: t("stage.proQualityAutoShort") },
-                          { id: "ultra", label: t("stage.proQualityUltraShort") },
-                          { id: "balanced", label: t("stage.proQualityBalancedShort") },
-                          { id: "smooth", label: t("stage.proQualitySmoothShort") },
-                        ] as const
+                          {
+                            id: "auto" as StreamQualityPreset,
+                            label: t("stage.proQualityAutoShort"),
+                            active: qualityPreset === "auto",
+                          },
+                          {
+                            id: "p720" as StreamQualityPreset,
+                            label: "720P",
+                            active:
+                              qualityPreset === "p720" ||
+                              qualityPreset === "smooth" ||
+                              qualityPreset === "low" ||
+                              qualityPreset === "ultra_low",
+                          },
+                          {
+                            id: "p1080" as StreamQualityPreset,
+                            label: "1080P",
+                            active: qualityPreset === "p1080" || qualityPreset === "balanced",
+                          },
+                          {
+                            id: "p2k" as StreamQualityPreset,
+                            label: "2K",
+                            active: qualityPreset === "p2k",
+                          },
+                          {
+                            id: "p4k" as StreamQualityPreset,
+                            label: "4K",
+                            active: qualityPreset === "p4k" || qualityPreset === "ultra",
+                          },
+                          {
+                            id: "original" as StreamQualityPreset,
+                            label: t("stage.proQualityOriginalShort"),
+                            active: qualityPreset === "original",
+                          },
+                        ]
                       ).map((q) => (
                         <button
                           key={q.id}
                           type="button"
                           disabled={!isTargetRunning}
-                          className={`kr-pro-seg-btn${qualityPreset === q.id ? " active" : ""}`}
+                          className={`kr-pro-seg-btn${q.active ? " active" : ""}`}
                           onClick={() => applyPreset(q.id)}
                         >
                           {q.label}
@@ -1578,20 +1630,29 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                     </div>
 
                     <div className="kr-pro-seg-row">
+                      <button
+                        type="button"
+                        disabled={!isTargetRunning}
+                        className={`kr-pro-seg-btn${fpsAuto ? " active" : ""}`}
+                        onClick={() => onChangeTargetFps?.(null)}
+                      >
+                        {t("stage.fpsDynamicShort")}
+                      </button>
                       {([30, 60, 90, 120, 144] as const).map((fpsVal) => {
                         const fpsList = [30, 60, 90, 120, 144] as const;
                         const activeFpsChip = fpsList.reduce((best, cur) =>
                           Math.abs(cur - targetFps) < Math.abs(best - targetFps) ? cur : best
                         );
+                        const isChipActive = !fpsAuto && activeFpsChip === fpsVal;
                         return (
                           <button
                             key={fpsVal}
                             type="button"
                             disabled={!isTargetRunning}
-                            className={`kr-pro-seg-btn${activeFpsChip === fpsVal ? " active" : ""}`}
+                            className={`kr-pro-seg-btn${isChipActive ? " active" : ""}`}
                             onClick={() => onChangeTargetFps?.(fpsVal)}
                           >
-                            {fpsVal} FPS
+                            {fpsVal}
                           </button>
                         );
                       })}
@@ -1697,14 +1758,12 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           }}
                         >
                           <option value="">{t("stage.bitrateAuto")}</option>
-                          <option value="0.5">500 Kbps</option>
-                          <option value="1">1 Mbps</option>
                           <option value="2">2 Mbps</option>
-                          <option value="6">6 Mbps</option>
-                          <option value="10">10 Mbps</option>
-                          <option value="15">15 Mbps</option>
+                          <option value="4">4 Mbps</option>
+                          <option value="8">8 Mbps</option>
+                          <option value="12">12 Mbps</option>
+                          <option value="16">16 Mbps</option>
                           <option value="20">20 Mbps</option>
-                          <option value="25">25 Mbps</option>
                           <option value="30">30 Mbps</option>
                           <option value="50">50 Mbps</option>
                         </select>
@@ -2252,7 +2311,13 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                 type="button"
                 className="kr-pro-fb-item"
                 onClick={() =>
-                  applyPreset(qualityPreset === "ultra" ? "auto" : "ultra")
+                  applyPreset(
+                    qualityPreset === "original" ||
+                      qualityPreset === "p4k" ||
+                      qualityPreset === "ultra"
+                      ? "auto"
+                      : "p4k"
+                  )
                 }
               >
                 <span>{t("proHome.fbQuality")}</span>

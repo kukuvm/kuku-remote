@@ -27,6 +27,7 @@ import {
   OfficialAnnouncementsPanel,
   useOfficialAnnouncementsState,
 } from "./UpdateAndAnnouncementCenter";
+import { WebLocalStateCard } from "./WebLocalStateCard";
 import {
   loadStageShortcutPreferences,
   saveStageShortcutPreferences,
@@ -319,16 +320,16 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       const nextPaused = forcePause !== undefined ? forcePause : !mcpEmergencyPaused;
       try {
         const states = await remoteApi.getMcpControlStates().catch(() => []);
-        const targetHostIds =
-          states.length > 0
-            ? states.map((s) => s.host_id).filter(Boolean)
-            : ["__global__"];
+        const targetHostIds = Array.from(
+          new Set(["__global__", ...states.map((s) => s.host_id).filter(Boolean)])
+        );
         await Promise.all(
           targetHostIds.map((hid) =>
             remoteApi.setMcpHumanPause(hid, nextPaused).catch(() => null)
           )
         );
         setMcpEmergencyPaused(nextPaused);
+        window.dispatchEvent(new CustomEvent("kuku-mcp-pause-changed"));
       } catch {
         // ignore transient errors
       }
@@ -350,15 +351,18 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
 
   useEffect(() => {
     if (isMobile) return;
-    const onKeyDown = (ev: KeyboardEvent) => {
-      if (ev.ctrlKey && ev.altKey && ev.shiftKey && (ev.key === "P" || ev.key === "p")) {
-        ev.preventDefault();
-        void handleToggleMcpHumanPause();
-      }
+    const syncPauseState = () => {
+      void remoteApi
+        .getMcpControlStates()
+        .then((states) => {
+          setMcpEmergencyPaused(states.some((s) => s.paused));
+        })
+        .catch(() => {});
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [handleToggleMcpHumanPause, isMobile]);
+    syncPauseState();
+    window.addEventListener("kuku-mcp-pause-changed", syncPauseState);
+    return () => window.removeEventListener("kuku-mcp-pause-changed", syncPauseState);
+  }, [isMobile]);
   const [macPrelogin, setMacPrelogin] = useState<MacosPreloginStatus | null>(null);
   const [macPreloginBusy, setMacPreloginBusy] = useState(false);
   const [macPreloginMsg, setMacPreloginMsg] = useState<string | null>(null);
@@ -383,6 +387,10 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
       void remoteApi
         .getMcpGatewayStatus()
         .then((st) => setMcpGateway(st))
+        .catch(() => {});
+      void remoteApi
+        .getMcpControlStates()
+        .then((states) => setMcpEmergencyPaused(states.some((s) => s.paused)))
         .catch(() => {});
     }
     if (isMacDesktop && (activeMenu === "security" || activeMenu === "general")) {
@@ -1418,6 +1426,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </div>
                   );
                 })()}
+              <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
             </>
           )}
 
@@ -3447,6 +3456,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   </label>
                 </div>
               )}
+              <WebLocalStateCard t={t} onAfterWipe={onSignOut} />
             </div>
           )}
 
@@ -3481,6 +3491,24 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                         version: flavorInfo?.app_version ?? "0.1.8.0010",
                       })}{" "}
                       · {t("app.aboutPlatformBadge", { platform: flavorInfo?.os_platform ?? "native" })}
+                    </div>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
+                        onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-remote")}
+                      >
+                        GitHub · kuku-remote (AGPL-3.0) ↗
+                      </button>
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
+                        onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-relay")}
+                      >
+                        GitHub · kuku-relay (MIT) ↗
+                      </button>
                     </div>
                   </div>
                   <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>

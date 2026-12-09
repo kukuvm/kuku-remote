@@ -746,11 +746,41 @@ pub struct UdpVideoReassembler {
     watermark_initialized: bool,
     last_completed_seq: u32,
     completed_bitmap: u64,
+    last_accept_at: Option<Instant>,
     in_flight: HashMap<u32, PartialUdpFrame>,
 }
 
 impl UdpVideoReassembler {
     const OOO_RECOVERY_GRACE: Duration = Duration::from_millis(220);
+
+    /// Resets completion watermarks and in-flight fragments when the stream subscription restarts
+    /// (e.g. returning from background `UnsubscribeStream` -> `SubscribeStream` or target switch)
+    /// so a restarted host `frame_seq` (`1, 2, ...`) is never dropped as an already-completed duplicate.
+    pub fn reset(&mut self) {
+        self.watermark_initialized = false;
+        self.last_completed_seq = 0;
+        self.completed_bitmap = 0;
+        self.last_accept_at = None;
+        self.in_flight.clear();
+    }
+
+    fn maybe_reset_for_restarted_sequence(&mut self, frame_seq: u32, is_rtx: bool, now: Instant) {
+        if is_rtx
+            || frame_seq == 0
+            || self.last_completed_seq <= 16
+            || frame_seq >= self.last_completed_seq
+        {
+            return;
+        }
+        let idle_gap = self
+            .last_accept_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_millis(750));
+        if frame_seq <= 32
+            || (idle_gap && self.last_completed_seq.saturating_sub(frame_seq) > 64)
+        {
+            self.reset();
+        }
+    }
 
     pub fn has_inflight(&self) -> bool {
         !self.in_flight.is_empty()
@@ -983,10 +1013,14 @@ impl UdpVideoReassembler {
             || frag_total > MAX_VIDEO_FRAGS_PER_FRAME
             || (frag_total > 1 && payload.len() > MAX_UDP_VIDEO_CHUNK)
             || payload.len() > 2048
-            || self.is_already_completed(frame_seq)
         {
             return UdpReassemblyOutcome::default();
         }
+        self.maybe_reset_for_restarted_sequence(frame_seq, is_rtx, now);
+        if self.is_already_completed(frame_seq) {
+            return UdpReassemblyOutcome::default();
+        }
+        self.last_accept_at = Some(now);
 
         // Single-datagram fast path (typical P-frames are 400–1100 bytes -> 1 UDP packet!)
         if frag_total == 1 {
@@ -1100,10 +1134,14 @@ impl UdpVideoReassembler {
             || !(2..=8).contains(&group_count)
             || group_start.saturating_add(u16::from(group_count)) > frag_total
             || xor_payload.len() > MAX_UDP_VIDEO_CHUNK
-            || self.is_already_completed(frame_seq)
         {
             return UdpReassemblyOutcome::default();
         }
+        self.maybe_reset_for_restarted_sequence(frame_seq, false, now);
+        if self.is_already_completed(frame_seq) {
+            return UdpReassemblyOutcome::default();
+        }
+        self.last_accept_at = Some(now);
 
         let loss_detected = self.evict_stale(frame_seq, now);
         let entry = self
@@ -2794,5 +2832,62 @@ mod tests {
             "OS NIC fingerprint transition must bypass cooldown immediately"
         );
         coord.finish_probe(true, t0 + Duration::from_millis(2100));
+    }
+
+    #[test]
+    fn reassembler_accepts_restarted_sequence_after_background_pause_without_dropping_frames() {
+        let mut reasm = UdpVideoReassembler::default();
+        let t0 = Instant::now();
+
+        let make_single_frag = |seq: u32, marker: u8| -> Vec<u8> {
+            let mut plain = Vec::with_capacity(12);
+            plain.extend_from_slice(&seq.to_le_bytes());
+            plain.extend_from_slice(&0u16.to_le_bytes());
+            plain.extend_from_slice(&1u16.to_le_bytes());
+            plain.extend_from_slice(&[0xAA, 0xBB, marker, (seq & 0xFF) as u8]);
+            plain
+        };
+
+        // 1. Advance active foreground stream to high sequence watermark `15_000`
+        for seq in [14_998u32, 14_999, 15_000] {
+            let pkt = make_single_frag(seq, 1);
+            let out = reasm.push_datagram(UDP_PKT_VIDEO_FRAG, &pkt, t0);
+            assert_eq!(
+                out.completed_frame.as_deref(),
+                Some(&[0xAA, 0xBB, 1, (seq & 0xFF) as u8][..])
+            );
+        }
+
+        // Duplicate of `15_000` during active streaming is still dropped
+        let dup = make_single_frag(15_000, 1);
+        assert!(
+            reasm
+                .push_datagram(UDP_PKT_VIDEO_FRAG, &dup, t0 + Duration::from_millis(5))
+                .completed_frame
+                .is_none()
+        );
+
+        // 2. Host restarts stream sequence (`1, 2, 3`) after background UnsubscribeStream -> SubscribeStream
+        //    (even before explicit `reset()`, sequence-restart detection MUST accept `seq = 1..=3`!)
+        let t_resume = t0 + Duration::from_secs(120);
+        for seq in [1u32, 2, 3] {
+            let pkt = make_single_frag(seq, 2);
+            let out = reasm.push_datagram(UDP_PKT_VIDEO_FRAG, &pkt, t_resume);
+            assert_eq!(
+                out.completed_frame.as_deref(),
+                Some(&[0xAA, 0xBB, 2, seq as u8][..]),
+                "restarted post-background sequence {seq} must never be dropped as duplicate of 15000"
+            );
+        }
+
+        // 3. Explicit `reset()` also resets watermarks cleanly even from small sequences (`seq = 3 -> 1`)
+        reasm.reset();
+        let pkt1 = make_single_frag(1, 3);
+        let out1 = reasm.push_datagram(
+            UDP_PKT_VIDEO_FRAG,
+            &pkt1,
+            t_resume + Duration::from_millis(20),
+        );
+        assert_eq!(out1.completed_frame.as_deref(), Some(&[0xAA, 0xBB, 3, 1][..]));
     }
 }

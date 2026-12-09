@@ -1,0 +1,18 @@
+{
+  "name": "KuKu Remote Web — 网页版远控",
+  "short_name": "KuKu 远控",
+  "description": "免安装、全链路端到端加密、100% 浏览器本地状态存储的 KuKu 远程纯主控工作台",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0b0f17",
+  "theme_color": "#0b0f17",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

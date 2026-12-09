@@ -15,7 +15,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
@@ -23,9 +23,10 @@ use std::time::Duration;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use kuku_proto::{
-    CloudLoginRequest, CloudQrCreateRequest, DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_KRP_PORT,
-    DEFAULT_OFFICIAL_CLOUD_URL, EntitlementPolicy, KrpInputPacket, LanDiscoveryBeacon,
-    McpTargetCapabilities, MeshDeviceRegistration, RemoteAppEntry, RemoteFileEntry, RemoteNodeKind,
+    CloudDeviceEnrollRedeemRequest, CloudLoginRequest, CloudQrCreateRequest,
+    DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_KRP_PORT, DEFAULT_OFFICIAL_CLOUD_URL, EntitlementPolicy,
+    KnownUserPaths, KrpInputPacket, LanDiscoveryBeacon, McpTargetCapabilities,
+    MeshDeviceRegistration, ParsedKeyAction, RemoteAppEntry, RemoteFileEntry, RemoteNodeKind,
     RemoteSystemTelemetry, RemoteTargetSummary, TargetCapabilities, account_hint_for_user,
     derive_peer_code, percent_encode, private_node_scope_id,
 };
@@ -416,17 +417,7 @@ impl HeadlessServerBackend {
         }
     }
 
-    fn fs_root_for_scope(scope: &str) -> PathBuf {
-        if scope == "full_filesystem" {
-            #[cfg(windows)]
-            {
-                return PathBuf::from("C:\\");
-            }
-            #[cfg(not(windows))]
-            {
-                return PathBuf::from("/");
-            }
-        }
+    fn detect_user_home_dir() -> PathBuf {
         if let Some(env_home) = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
@@ -459,46 +450,326 @@ impl HeadlessServerBackend {
         std::env::temp_dir()
     }
 
+    fn fs_root_for_scope(&self, scope: &str) -> PathBuf {
+        if scope == "full_filesystem" {
+            #[cfg(windows)]
+            {
+                return PathBuf::from("C:\\");
+            }
+            #[cfg(not(windows))]
+            {
+                return PathBuf::from("/");
+            }
+        }
+        if scope == "sandbox_shared" {
+            let sb = self.staging_dir.join("shared_files");
+            let _ = fs::create_dir_all(&sb);
+            return sb;
+        }
+        Self::detect_user_home_dir()
+    }
+
     pub fn resolve_scoped_path(
         &self,
         raw_path: Option<&str>,
+    ) -> Result<(PathBuf, String, Option<String>), String> {
+        self.resolve_scoped_path_inner(raw_path, false)
+    }
+
+    fn resolve_scoped_path_inner(
+        &self,
+        raw_path: Option<&str>,
+        for_leaf_delete: bool,
     ) -> Result<(PathBuf, String, Option<String>), String> {
         let scope = self
             .cfg
             .read()
             .map(|c| c.filesystem_scope.clone())
             .unwrap_or_else(|_| "user_home".to_owned());
-        let root = Self::fs_root_for_scope(&scope);
-        let trimmed = raw_path.unwrap_or("").trim();
+        let root = self.fs_root_for_scope(&scope);
+        let known = detect_known_user_paths();
 
-        let mut rel_parts: Vec<String> = Vec::new();
-        for comp in Path::new(trimmed).components() {
-            match comp {
-                Component::Normal(os) => {
-                    let s = os.to_string_lossy();
-                    if !s.is_empty() {
-                        rel_parts.push(s.into_owned());
+        let raw_untrimmed = raw_path.unwrap_or("");
+        if raw_untrimmed.contains('\0') {
+            return Err("INVALID_PATH: NUL byte in path is forbidden".to_owned());
+        }
+        let mut trimmed = raw_untrimmed.trim();
+        if let Some(stripped) = trimmed
+            .strip_prefix(r"\\?\")
+            .or_else(|| trimmed.strip_prefix("//?/"))
+        {
+            trimmed = stripped;
+        }
+        if matches!(trimmed, "@drives" | "/@drives") && scope != "full_filesystem" {
+            return Err(
+                "FILESYSTEM_SCOPE_DENIED: @drives requires --fs-scope full_filesystem".to_owned(),
+            );
+        }
+
+        let (_, home_segs) = split_cli_win_or_validated_segments(&known.home, cfg!(windows))?;
+        let scoped_temp_str = if scope == "full_filesystem" {
+            known.temp.clone()
+        } else {
+            root.join(".kuku-tmp").to_string_lossy().into_owned()
+        };
+
+        // Expand `@home`, `@desktop`, `@downloads`, `@documents`, `@temp`, `~`, `$HOME`, `%USERPROFILE%`, `%TEMP%`
+        let expand_prefix = |s: &str| -> Result<Option<(String, String)>, String> {
+            let docs = known
+                .documents
+                .clone()
+                .unwrap_or_else(|| format!("{}/Documents", known.home));
+            let is_sandbox = scope == "sandbox_shared";
+            let deny_sandbox = || -> Result<Option<(String, String)>, String> {
+                Err(
+                    "FILESYSTEM_SCOPE_DENIED: virtual/env prefix outside sandbox_shared is forbidden"
+                        .to_owned(),
+                )
+            };
+            let at_cand = s.strip_prefix('/').unwrap_or(s);
+            if let Some(after_at) = at_cand.strip_prefix('@') {
+                let sp = after_at.find(['/', '\\']).unwrap_or(after_at.len());
+                let tag = after_at[..sp].to_ascii_lowercase();
+                let tail = after_at[sp..].trim_start_matches(['/', '\\']);
+                let base = match tag.as_str() {
+                    "home" => {
+                        if is_sandbox {
+                            return deny_sandbox();
+                        }
+                        Some(known.home.clone())
+                    }
+                    "desktop" => {
+                        if is_sandbox {
+                            return deny_sandbox();
+                        }
+                        Some(known.desktop.clone())
+                    }
+                    "downloads" | "download" => {
+                        if is_sandbox {
+                            Some(root.join("Downloads").to_string_lossy().into_owned())
+                        } else {
+                            Some(known.downloads.clone())
+                        }
+                    }
+                    "documents" | "docs" => {
+                        if is_sandbox {
+                            Some(root.join("Documents").to_string_lossy().into_owned())
+                        } else {
+                            Some(docs)
+                        }
+                    }
+                    "temp" | "tmp" => Some(scoped_temp_str.clone()),
+                    _ => None,
+                };
+                if let Some(b) = base {
+                    return Ok(Some((b, tail.to_owned())));
+                }
+            }
+            if s == "~" || s.starts_with("~/") || s.starts_with("~\\") {
+                if is_sandbox {
+                    return deny_sandbox();
+                }
+                let tail = s[1..].trim_start_matches(['/', '\\']);
+                return Ok(Some((known.home.clone(), tail.to_owned())));
+            }
+            if let Some(after_pct) = s.strip_prefix('%')
+                && let Some(end_pct) = after_pct.find('%')
+            {
+                let var = after_pct[..end_pct].to_ascii_uppercase();
+                let rest = &after_pct[end_pct + 1..];
+                if rest.is_empty() || rest.starts_with(['/', '\\']) {
+                    let tail = rest.trim_start_matches(['/', '\\']);
+                    let base = match var.as_str() {
+                        "USERPROFILE" | "HOME" => {
+                            if is_sandbox {
+                                return deny_sandbox();
+                            }
+                            Some(known.home.clone())
+                        }
+                        "TEMP" | "TMP" => Some(scoped_temp_str.clone()),
+                        "APPDATA" | "LOCALAPPDATA" if is_sandbox => return deny_sandbox(),
+                        _ => None,
+                    };
+                    if let Some(b) = base {
+                        return Ok(Some((b, tail.to_owned())));
                     }
                 }
-                Component::ParentDir => {
-                    return Err("PATH_TRAVERSAL_FORBIDDEN: '..' is not allowed".to_owned());
-                }
-                _ => {}
             }
-        }
-
-        let mut fs_path = root.clone();
-        for p in &rel_parts {
-            fs_path.push(p);
-        }
-
-        // Prevent symlink escape when scoped to `user_home`
-        if scope != "full_filesystem"
-            && let (Ok(canon_root), Ok(canon_target)) =
-                (fs::canonicalize(&root), fs::canonicalize(&fs_path))
-                && !canon_target.starts_with(&canon_root) {
-                    return Err("FILESYSTEM_SCOPE_DENIED: symlink points outside user_home".to_owned());
+            if let Some(after_dollar) = s.strip_prefix('$') {
+                let parsed_dollar = if let Some(braced) = after_dollar.strip_prefix('{') {
+                    braced.find('}').map(|eb| (&braced[..eb], &braced[eb + 1..]))
+                } else {
+                    let sp = after_dollar.find(['/', '\\']).unwrap_or(after_dollar.len());
+                    Some((&after_dollar[..sp], &after_dollar[sp..]))
+                };
+                if let Some((expr, rest)) = parsed_dollar
+                    && (rest.is_empty() || rest.starts_with(['/', '\\']))
+                {
+                    let tail = rest.trim_start_matches(['/', '\\']);
+                    let norm = expr
+                        .strip_prefix("env:")
+                        .or_else(|| expr.strip_prefix("ENV:"))
+                        .unwrap_or(expr)
+                        .to_ascii_uppercase();
+                    let base = match norm.as_str() {
+                        "HOME" | "USERPROFILE" => {
+                            if is_sandbox {
+                                return deny_sandbox();
+                            }
+                            Some(known.home.clone())
+                        }
+                        "TEMP" | "TMP" | "TMPDIR" => Some(scoped_temp_str.clone()),
+                        "APPDATA" | "LOCALAPPDATA" if is_sandbox => return deny_sandbox(),
+                        _ => None,
+                    };
+                    if let Some(b) = base {
+                        return Ok(Some((b, tail.to_owned())));
+                    }
                 }
+            }
+            Ok(None)
+        };
+
+        let expanded = expand_prefix(trimmed)?;
+
+        let (fs_path, rel_parts): (PathBuf, Vec<String>) = if scope == "full_filesystem" {
+            if let Some((base, rel)) = expanded {
+                let (drive_opt, mut b) = split_cli_win_or_validated_segments(&base, cfg!(windows))?;
+                b.extend(split_cli_validated_segments(&rel)?);
+                let mut p = if let Some(ref drv) = drive_opt {
+                    PathBuf::from(format!("{drv}\\"))
+                } else {
+                    root.clone()
+                };
+                for seg in &b {
+                    p.push(seg);
+                }
+                (p, b)
+            } else {
+                let (drive_opt, abs_segs) =
+                    split_cli_win_or_validated_segments(trimmed, cfg!(windows))?;
+                let mut p = if let Some(ref drv) = drive_opt {
+                    PathBuf::from(format!("{drv}\\"))
+                } else {
+                    root.clone()
+                };
+                for seg in &abs_segs {
+                    p.push(seg);
+                }
+                (p, abs_segs)
+            }
+        } else {
+            // `user_home` or `sandbox_shared` scope
+            let (_, root_segs) =
+                split_cli_win_or_validated_segments(&root.to_string_lossy(), cfg!(windows))?;
+            if let Some((base, rel)) = expanded {
+                let (drive_opt, mut abs_segs) =
+                    split_cli_win_or_validated_segments(&base, cfg!(windows))?;
+                abs_segs.extend(split_cli_validated_segments(&rel)?);
+                if !root_segs.is_empty() && abs_segs.starts_with(&root_segs) {
+                    let sub = abs_segs[root_segs.len()..].to_vec();
+                    let mut p = root.clone();
+                    for seg in &sub {
+                        p.push(seg);
+                    }
+                    (p, sub)
+                } else if scope == "user_home" {
+                    let abs_path = if let Some(drv) = drive_opt {
+                        PathBuf::from(format!("{drv}\\{}", abs_segs.join("\\")))
+                    } else {
+                        PathBuf::from(format!("/{}", abs_segs.join("/")))
+                    };
+                    (abs_path, abs_segs)
+                } else {
+                    return Err(
+                        "FILESYSTEM_SCOPE_DENIED: expanded path is outside sandbox_shared"
+                            .to_owned(),
+                    );
+                }
+            } else {
+                let raw_segs = split_cli_validated_segments(trimmed)?;
+                if !root_segs.is_empty() && raw_segs.starts_with(&root_segs) {
+                    // Prevent double-prefixing `/home/ubuntu/foo` -> `/home/ubuntu/home/ubuntu/foo`!
+                    let sub = raw_segs[root_segs.len()..].to_vec();
+                    let mut p = root.clone();
+                    for seg in &sub {
+                        p.push(seg);
+                    }
+                    (p, sub)
+                } else if scope == "user_home"
+                    && !home_segs.is_empty()
+                    && raw_segs.starts_with(&home_segs)
+                {
+                    let sub = raw_segs[home_segs.len()..].to_vec();
+                    let mut p = root.clone();
+                    for seg in &sub {
+                        p.push(seg);
+                    }
+                    (p, sub)
+                } else {
+                    const SYSTEM_ONLY_ROOTS: &[&str] = &[
+                        "etc", "var", "usr", "opt", "proc", "sys", "dev", "run", "srv", "mnt",
+                        "media", "boot", "tmp", "private", "System", "Users", "home", "root",
+                        "Volumes",
+                    ];
+                    if trimmed.starts_with('/')
+                        && raw_segs
+                            .first()
+                            .is_some_and(|first| SYSTEM_ONLY_ROOTS.contains(&first.as_str()))
+                        && !root.join(&raw_segs[0]).exists()
+                    {
+                        return Err(
+                            "FILESYSTEM_SCOPE_DENIED: system path requires --fs-scope full_filesystem"
+                                .to_owned(),
+                        );
+                    }
+                    let mut p = root.clone();
+                    for seg in &raw_segs {
+                        p.push(seg);
+                    }
+                    (p, raw_segs)
+                }
+            }
+        };
+
+        let carveout = (scope == "sandbox_shared").then(|| self.staging_dir.join("shared_files"));
+        let allowed_roots: Vec<PathBuf> = if scope == "full_filesystem" {
+            Vec::new()
+        } else if scope == "sandbox_shared" {
+            vec![root.clone()]
+        } else {
+            let mut roots = vec![
+                root.clone(),
+                PathBuf::from(&known.home),
+                PathBuf::from(&known.desktop),
+                PathBuf::from(&known.downloads),
+            ];
+            if let Some(ref docs) = known.documents {
+                roots.push(PathBuf::from(docs));
+            }
+            roots
+        };
+
+        // Always enforce deepest-existing-ancestor canonical confinement (fail-closed!) and
+        // block `self.data_dir` (`host_ed25519.key` / `agent_config.json`) across ALL scopes!
+        let check_target = if for_leaf_delete
+            && fs::symlink_metadata(&fs_path).is_ok_and(|m| m.file_type().is_symlink())
+        {
+            if cli_path_touches_data_dir(&fs_path, &self.data_dir, carveout.as_deref(), false) {
+                return Err(
+                    "FILESYSTEM_SCOPE_DENIED: access to agent data_dir is forbidden".to_owned(),
+                );
+            }
+            fs_path.parent().unwrap_or(&fs_path)
+        } else {
+            fs_path.as_path()
+        };
+        verify_cli_canonical_ancestor_within_roots(
+            check_target,
+            &allowed_roots,
+            Some(&self.data_dir),
+            carveout.as_deref(),
+        )?;
 
         let display_path = if rel_parts.is_empty() {
             "/".to_owned()
@@ -769,6 +1040,14 @@ impl RemoteHostBackend for HeadlessServerBackend {
             allow_gui_input: false,
             ..Default::default()
         };
+        let mut capabilities = TargetCapabilities::for_linux_server(&cfg.filesystem_scope, mcp);
+        if !cfg.allow_remote_terminal {
+            capabilities.terminal = None;
+        } else if let Some(ref mut term_caps) = capabilities.terminal {
+            term_caps.known_paths = Some(detect_known_user_paths());
+            term_caps.supports_tcp_tunnel = self.allows_remote_terminal();
+            term_caps.tcp_tunnel_scope = self.tcp_tunnel_scope().to_owned();
+        }
         vec![RemoteTargetSummary {
             id: "primary".to_owned(),
             name: cfg.host_name.clone(),
@@ -776,7 +1055,7 @@ impl RemoteHostBackend for HeadlessServerBackend {
             resolution: (0, 0),
             refresh_rate: 0,
             android_api: None,
-            capabilities: TargetCapabilities::for_linux_server(&cfg.filesystem_scope, mcp),
+            capabilities,
             battery_percent: None,
         }]
     }
@@ -868,16 +1147,76 @@ impl RemoteHostBackend for HeadlessServerBackend {
     }
 
     fn delete_remote_file(&self, _target_id: &str, path: &str) -> Result<(), String> {
-        let (fs_path, display_path, _) = self.resolve_scoped_path(Some(path))?;
+        let (fs_path, display_path, _) = self.resolve_scoped_path_inner(Some(path), true)?;
         if display_path == "/" {
-            return Err("cannot delete root directory".to_owned());
+            return Err("DELETE_PROTECTED_PATH: cannot delete root directory".to_owned());
         }
-        let meta = fs::metadata(&fs_path).map_err(|e| format!("not found: {e}"))?;
-        if meta.is_dir() {
+        let scope = self
+            .cfg
+            .read()
+            .map(|c| c.filesystem_scope.clone())
+            .unwrap_or_else(|_| "user_home".to_owned());
+        let shared_root = self.fs_root_for_scope(&scope);
+        let known = detect_known_user_paths();
+        let carveout = (scope == "sandbox_shared").then(|| self.staging_dir.join("shared_files"));
+        ensure_cli_safe_delete_target(
+            &fs_path,
+            &known,
+            &shared_root,
+            &self.data_dir,
+            carveout.as_deref(),
+        )?;
+        let meta = fs::symlink_metadata(&fs_path).map_err(|e| format!("not found: {e}"))?;
+        if meta.file_type().is_symlink() {
+            fs::remove_file(&fs_path)
+                .or_else(|_| fs::remove_dir(&fs_path))
+                .map_err(|e| format!("delete symlink failed: {e}"))
+        } else if meta.is_dir() {
             fs::remove_dir_all(&fs_path).map_err(|e| format!("delete dir failed: {e}"))
         } else {
             fs::remove_file(&fs_path).map_err(|e| format!("delete file failed: {e}"))
         }
+    }
+
+    fn stat_remote_file(
+        &self,
+        _target_id: &str,
+        path: &str,
+    ) -> Result<Option<RemoteFileEntry>, String> {
+        let (fs_path, display_path, _) = self.resolve_scoped_path(Some(path))?;
+        let Ok(meta) = fs::metadata(&fs_path) else {
+            return Ok(None);
+        };
+        let is_dir = meta.is_dir();
+        let size_bytes = if is_dir { 0 } else { meta.len() };
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let name = fs_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&display_path)
+            .to_owned();
+        Ok(Some(RemoteFileEntry {
+            name,
+            path: display_path,
+            is_dir,
+            size_bytes,
+            modified_ms,
+        }))
+    }
+
+    fn push_staged_file(
+        &self,
+        target_id: &str,
+        staged_path: &Path,
+        original_name: &str,
+    ) -> Result<String, String> {
+        self.push_staged_file_to(target_id, staged_path, original_name, None)
     }
 
     fn push_staged_file_to(
@@ -890,16 +1229,14 @@ impl RemoteHostBackend for HeadlessServerBackend {
         let target_dir_str = dest_dir
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("/Downloads/KuKuShare");
+            .unwrap_or("@downloads/KuKuShare");
         let (fs_dir, display_dir, _) = self.resolve_scoped_path(Some(target_dir_str))?;
-        fs::create_dir_all(&fs_dir).map_err(|e| format!("unable to create destination dir: {e}"))?;
         let clean_name = Path::new(original_name)
             .file_name()
             .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && *s != "." && *s != "..")
             .unwrap_or("uploaded.bin");
-        let dest = fs_dir.join(clean_name);
-        fs::copy(staged_path, &dest).map_err(|e| format!("copy failed: {e}"))?;
+        atomic_stage_server_upload(staged_path, &fs_dir, clean_name)?;
         if display_dir == "/" {
             Ok(format!("/{clean_name}"))
         } else {
@@ -943,6 +1280,544 @@ impl RemoteHostBackend for HeadlessServerBackend {
     fn dispatch_input(&self, _target_id: &str, _packet: KrpInputPacket) -> Result<(), String> {
         Err("CAPABILITY_UNSUPPORTED: headless Linux server has no GUI display input".to_owned())
     }
+
+    fn send_key_combo(&self, _target_id: &str, combo: &str) -> Result<String, String> {
+        let parsed = kuku_proto::parse_key_chord(combo, &[])
+            .map_err(|e| format!("INVALID_ARGUMENT: {e}"))?;
+        match parsed {
+            ParsedKeyAction::SystemMacro("release_all_modifiers") => {
+                Ok("no-op modifier release on headless server".into())
+            }
+            ParsedKeyAction::SystemMacro("sleep") => schedule_headless_power_action(false),
+            ParsedKeyAction::SystemMacro("hibernate") => schedule_headless_power_action(true),
+            _ => Err(
+                "CAPABILITY_UNSUPPORTED: headless Linux server has no GUI keyboard input"
+                    .to_owned(),
+            ),
+        }
+    }
+}
+
+fn split_cli_validated_segments(input: &str) -> Result<Vec<String>, String> {
+    if input.contains('\0') {
+        return Err("INVALID_PATH: NUL byte in path segment is forbidden".to_owned());
+    }
+    let mut v = Vec::new();
+    for seg in input.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return Err("PATH_TRAVERSAL_FORBIDDEN: '..' is not allowed".to_owned());
+        }
+        if seg.contains(':') {
+            return Err(
+                "INVALID_PATH: ':' in path segment (NTFS ADS / drive escape) is forbidden"
+                    .to_owned(),
+            );
+        }
+        v.push(seg.to_owned());
+    }
+    Ok(v)
+}
+
+fn split_cli_win_or_validated_segments(
+    input: &str,
+    allow_leading_drive: bool,
+) -> Result<(Option<String>, Vec<String>), String> {
+    if input.contains('\0') {
+        return Err("INVALID_PATH: NUL byte in path is forbidden".to_owned());
+    }
+    let stripped = input
+        .strip_prefix(r"\\?\")
+        .or_else(|| input.strip_prefix("//?/"))
+        .unwrap_or(input);
+    if allow_leading_drive {
+        let cand = if let Some(after_slash) = stripped.strip_prefix('/')
+            && after_slash.len() >= 2
+            && after_slash.as_bytes()[0].is_ascii_alphabetic()
+            && after_slash.as_bytes()[1] == b':'
+            && (after_slash.len() == 2 || matches!(after_slash.as_bytes()[2], b'/' | b'\\'))
+        {
+            after_slash
+        } else {
+            stripped
+        };
+        if cand.len() >= 2
+            && cand.as_bytes()[0].is_ascii_alphabetic()
+            && cand.as_bytes()[1] == b':'
+            && (cand.len() == 2 || matches!(cand.as_bytes()[2], b'/' | b'\\'))
+        {
+            let drv = cand[..2].to_ascii_uppercase();
+            let rest = &cand[2..];
+            return Ok((Some(drv), split_cli_validated_segments(rest)?));
+        }
+    }
+    Ok((None, split_cli_validated_segments(stripped)?))
+}
+
+fn cli_normalize_path_key_and_depth(p: &Path, case_insensitive: bool) -> (String, usize) {
+    let raw = p.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\")
+        .or_else(|| raw.strip_prefix("//?/"))
+        .unwrap_or(&raw);
+    let unified = stripped.replace('\\', "/");
+    let cand = if let Some(after_slash) = unified.strip_prefix('/')
+        && after_slash.len() >= 2
+        && after_slash.as_bytes()[0].is_ascii_alphabetic()
+        && after_slash.as_bytes()[1] == b':'
+        && (after_slash.len() == 2 || after_slash.as_bytes()[2] == b'/')
+    {
+        after_slash
+    } else {
+        unified.as_str()
+    };
+    let (drive, rest, has_unix_root) = if cand.len() >= 2
+        && cand.as_bytes()[0].is_ascii_alphabetic()
+        && cand.as_bytes()[1] == b':'
+        && (cand.len() == 2 || cand.as_bytes()[2] == b'/')
+    {
+        (
+            Some(cand[..2].to_ascii_lowercase()),
+            &cand[2..],
+            false,
+        )
+    } else {
+        (None, cand, cand.starts_with('/'))
+    };
+    let fold = case_insensitive || drive.is_some();
+    let mut segs: Vec<String> = Vec::new();
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            segs.pop();
+            continue;
+        }
+        segs.push(if fold {
+            seg.to_ascii_lowercase()
+        } else {
+            seg.to_owned()
+        });
+    }
+    let depth = segs.len();
+    let key = if let Some(drv) = drive {
+        if segs.is_empty() {
+            drv
+        } else {
+            format!("{drv}/{}", segs.join("/"))
+        }
+    } else if has_unix_root {
+        if segs.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", segs.join("/"))
+        }
+    } else {
+        segs.join("/")
+    };
+    (key, depth)
+}
+
+fn cli_path_key_eq_or_descendant(child_key: &str, root_key: &str) -> bool {
+    if root_key.is_empty() {
+        return false;
+    }
+    if child_key == root_key {
+        return true;
+    }
+    if root_key == "/" {
+        return child_key.starts_with('/');
+    }
+    child_key
+        .strip_prefix(root_key)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn cli_canonical_non_following(p: &Path) -> Option<PathBuf> {
+    let is_sym = fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false);
+    if !is_sym
+        && let Ok(c) = fs::canonicalize(p)
+    {
+        return Some(c);
+    }
+    let parent = p.parent()?;
+    let name = p.file_name()?;
+    fs::canonicalize(parent).ok().map(|cp| cp.join(name))
+}
+
+fn cli_path_touches_data_dir(
+    target: &Path,
+    data_dir: &Path,
+    carveout: Option<&Path>,
+    block_ancestors: bool,
+) -> bool {
+    let ci = cfg!(any(target_os = "windows", target_os = "macos"));
+    let mut non_following_keys = vec![cli_normalize_path_key_and_depth(target, ci).0];
+    if let Some(cnf) = cli_canonical_non_following(target) {
+        non_following_keys.push(cli_normalize_path_key_and_depth(&cnf, ci).0);
+    }
+    let followed_key = fs::canonicalize(target)
+        .ok()
+        .map(|cf| cli_normalize_path_key_and_depth(&cf, ci).0);
+
+    let mut data_keys = vec![cli_normalize_path_key_and_depth(data_dir, ci).0];
+    if let Ok(cd) = fs::canonicalize(data_dir) {
+        data_keys.push(cli_normalize_path_key_and_depth(&cd, ci).0);
+    }
+
+    let mut carve_keys = Vec::new();
+    if let Some(cv) = carveout {
+        carve_keys.push(cli_normalize_path_key_and_depth(cv, ci).0);
+        if let Ok(ccv) = fs::canonicalize(cv) {
+            carve_keys.push(cli_normalize_path_key_and_depth(&ccv, ci).0);
+        }
+    }
+
+    for tk in &non_following_keys {
+        if !carve_keys.is_empty()
+            && carve_keys
+                .iter()
+                .any(|ck| cli_path_key_eq_or_descendant(tk, ck))
+        {
+            continue;
+        }
+        for dk in &data_keys {
+            if cli_path_key_eq_or_descendant(tk, dk)
+                || (block_ancestors && cli_path_key_eq_or_descendant(dk, tk))
+            {
+                return true;
+            }
+        }
+    }
+    if let Some(ref fk) = followed_key
+        && (carve_keys.is_empty()
+            || !carve_keys
+                .iter()
+                .any(|ck| cli_path_key_eq_or_descendant(fk, ck)))
+    {
+        for dk in &data_keys {
+            if cli_path_key_eq_or_descendant(fk, dk) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn verify_cli_canonical_ancestor_within_roots(
+    fs_path: &Path,
+    allowed_roots: &[PathBuf],
+    data_dir: Option<&Path>,
+    carveout: Option<&Path>,
+) -> Result<(), String> {
+    let mut cur_opt = Some(fs_path);
+    let mut found_existing: Option<&Path> = None;
+    while let Some(cur) = cur_opt {
+        if !cur.as_os_str().is_empty() && fs::symlink_metadata(cur).is_ok() {
+            found_existing = Some(cur);
+            break;
+        }
+        cur_opt = cur.parent();
+    }
+    let cur = found_existing.ok_or_else(|| {
+        "FILESYSTEM_SCOPE_DENIED: no existing ancestor directory found".to_owned()
+    })?;
+    let canon_cur = fs::canonicalize(cur).map_err(|e| {
+        format!("FILESYSTEM_SCOPE_DENIED: canonicalization of ancestor failed: {e}")
+    })?;
+    let canon_prospective = match fs_path.strip_prefix(cur) {
+        Ok(rel) if !rel.as_os_str().is_empty() => canon_cur.join(rel),
+        _ => canon_cur.clone(),
+    };
+
+    if !allowed_roots.is_empty() {
+        let canon_roots: Vec<PathBuf> = allowed_roots
+            .iter()
+            .filter_map(|r| fs::canonicalize(r).ok())
+            .collect();
+        if canon_roots.is_empty() {
+            return Err(
+                "FILESYSTEM_SCOPE_DENIED: allowed filesystem_scope roots cannot be canonicalized"
+                    .to_owned(),
+            );
+        }
+        let ok = canon_roots
+            .iter()
+            .any(|cr| canon_cur.starts_with(cr) && canon_prospective.starts_with(cr));
+        if !ok {
+            return Err(
+                "FILESYSTEM_SCOPE_DENIED: canonical ancestor escapes allowed filesystem_scope"
+                    .to_owned(),
+            );
+        }
+    }
+
+    if let Some(dd) = data_dir
+        && (cli_path_touches_data_dir(fs_path, dd, carveout, false)
+            || cli_path_touches_data_dir(&canon_cur, dd, carveout, false)
+            || cli_path_touches_data_dir(&canon_prospective, dd, carveout, false))
+    {
+        return Err("FILESYSTEM_SCOPE_DENIED: access to agent data_dir is forbidden".to_owned());
+    }
+    Ok(())
+}
+
+fn ensure_cli_safe_delete_target(
+    fs_path: &Path,
+    known: &KnownUserPaths,
+    shared_root: &Path,
+    data_dir: &Path,
+    carveout: Option<&Path>,
+) -> Result<(), String> {
+    if fs_path.as_os_str().is_empty() || fs_path.parent().is_none() {
+        return Err("DELETE_PROTECTED_PATH: refusing to delete filesystem root".to_owned());
+    }
+    let ci = cfg!(any(target_os = "windows", target_os = "macos"));
+    let (norm_key, depth) = cli_normalize_path_key_and_depth(fs_path, ci);
+    let (lower_key, _) = cli_normalize_path_key_and_depth(fs_path, true);
+    let normal_comp_count = fs_path
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .count();
+    if depth < 2 || ( !lower_key.contains(':') && normal_comp_count < 2 ) {
+        return Err(format!(
+            "DELETE_PROTECTED_PATH: refusing to delete top-level root path '{}'",
+            fs_path.display()
+        ));
+    }
+
+    const PROTECTED_SYSTEM_KEYS: &[&str] = &[
+        "/",
+        "/users",
+        "/home",
+        "/volumes",
+        "/var",
+        "/private/var",
+        "/etc",
+        "/private/etc",
+        "/tmp",
+        "/private/tmp",
+        "/system",
+        "/root",
+        "c:",
+        "c:/users",
+        "c:/windows",
+        "c:/program files",
+        "c:/program files (x86)",
+        "c:/programdata",
+    ];
+    let check_sys_key = |k_lower: &str| -> bool {
+        if PROTECTED_SYSTEM_KEYS.contains(&k_lower) {
+            return true;
+        }
+        if k_lower.len() >= 2
+            && k_lower.as_bytes()[0].is_ascii_alphabetic()
+            && k_lower.as_bytes()[1] == b':'
+        {
+            let after_drv = &k_lower[2..];
+            if matches!(
+                after_drv,
+                ""
+                    | "/users"
+                    | "/windows"
+                    | "/program files"
+                    | "/program files (x86)"
+                    | "/programdata"
+            ) {
+                return true;
+            }
+        }
+        false
+    };
+    if check_sys_key(&lower_key) {
+        return Err(format!(
+            "DELETE_PROTECTED_PATH: refusing to delete protected system root '{}'",
+            fs_path.display()
+        ));
+    }
+
+    let mut cand_keys = vec![norm_key];
+    if let Some(cnf) = cli_canonical_non_following(fs_path) {
+        let (ck, cdepth) = cli_normalize_path_key_and_depth(&cnf, ci);
+        let (clower, _) = cli_normalize_path_key_and_depth(&cnf, true);
+        if cdepth < 2 || check_sys_key(&clower) {
+            return Err(format!(
+                "DELETE_PROTECTED_PATH: canonical target '{}' is a protected system root",
+                cnf.display()
+            ));
+        }
+        cand_keys.push(ck);
+    }
+
+    let mut protected_roots: Vec<PathBuf> = vec![
+        PathBuf::from(&known.home),
+        PathBuf::from(&known.desktop),
+        PathBuf::from(&known.downloads),
+        PathBuf::from(&known.temp),
+        std::env::temp_dir(),
+        shared_root.to_path_buf(),
+        shared_root.join(".kuku-tmp"),
+    ];
+    if let Some(ref docs) = known.documents {
+        protected_roots.push(PathBuf::from(docs));
+    }
+    if let Some(cv) = carveout {
+        protected_roots.push(cv.to_path_buf());
+    }
+    for pr in &protected_roots {
+        if pr.as_os_str().is_empty() {
+            continue;
+        }
+        let (pk, _) = cli_normalize_path_key_and_depth(pr, ci);
+        if cand_keys.iter().any(|ck| ck == &pk) {
+            return Err(format!(
+                "DELETE_PROTECTED_PATH: refusing to delete protected user/app directory '{}'",
+                fs_path.display()
+            ));
+        }
+        if let Ok(cpr) = fs::canonicalize(pr) {
+            let (cpk, _) = cli_normalize_path_key_and_depth(&cpr, ci);
+            if cand_keys.iter().any(|ck| ck == &cpk) {
+                return Err(format!(
+                    "DELETE_PROTECTED_PATH: refusing to delete protected directory '{}'",
+                    fs_path.display()
+                ));
+            }
+        }
+    }
+
+    if cli_path_touches_data_dir(fs_path, data_dir, carveout, true) {
+        return Err(
+            "DELETE_PROTECTED_PATH: refusing to delete agent data_dir or its ancestors/contents"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+fn detect_known_user_paths() -> KnownUserPaths {
+    let home = HeadlessServerBackend::detect_user_home_dir()
+        .to_string_lossy()
+        .trim_end_matches('/')
+        .to_owned();
+    let xdg_raw = fs::read_to_string(format!("{home}/.config/user-dirs.dirs")).ok();
+    let resolve_xdg = |key: &str, sub: &str| -> String {
+        if let Ok(v) = std::env::var(key) {
+            let t = v.trim();
+            if !t.is_empty() {
+                return t.to_owned();
+            }
+        }
+        if let Some(ref raw) = xdg_raw {
+            for line in raw.lines() {
+                let tr = line.trim();
+                if tr.starts_with('#') || !tr.starts_with(key) {
+                    continue;
+                }
+                if let Some(eq_val) = tr[key.len()..].trim().strip_prefix('=') {
+                    let unq = eq_val.trim().trim_matches('"');
+                    if !unq.is_empty() {
+                        return if let Some(tail) = unq.strip_prefix("$HOME") {
+                            format!("{home}{tail}")
+                        } else {
+                            unq.to_owned()
+                        };
+                    }
+                }
+            }
+        }
+        format!("{home}/{sub}")
+    };
+    KnownUserPaths {
+        desktop: resolve_xdg("XDG_DESKTOP_DIR", "Desktop"),
+        downloads: resolve_xdg("XDG_DOWNLOAD_DIR", "Downloads"),
+        documents: Some(resolve_xdg("XDG_DOCUMENTS_DIR", "Documents")),
+        home,
+        temp: std::env::temp_dir().to_string_lossy().into_owned(),
+    }
+}
+
+fn atomic_stage_server_upload(
+    staged_path: &Path,
+    fs_dir: &Path,
+    clean_name: &str,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(fs_dir).map_err(|e| format!("unable to create destination dir: {e}"))?;
+    let part_path = fs_dir.join(format!(
+        ".kuku-upload-{}.part",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut src_f =
+        fs::File::open(staged_path).map_err(|e| format!("unable to open staged file: {e}"))?;
+    let write_res = (|| -> Result<(), String> {
+        let mut part_f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part_path)
+            .map_err(|e| format!("unable to create .part upload file: {e}"))?;
+        std::io::copy(&mut src_f, &mut part_f)
+            .map_err(|e| format!("unable to write .part upload file: {e}"))?;
+        part_f
+            .flush()
+            .and_then(|_| part_f.sync_all())
+            .map_err(|e| format!("unable to flush .part upload file: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+    let dest = fs_dir.join(clean_name);
+    if let Err(e) = fs::rename(&part_path, &dest) {
+        let _ = fs::remove_file(&part_path);
+        return Err(format!("atomic rename failed: {e}"));
+    }
+    Ok(dest)
+}
+
+fn schedule_headless_power_action(hibernate: bool) -> Result<String, String> {
+    let power_state = fs::read_to_string("/sys/power/state").map_err(|e| {
+        format!("CAPABILITY_UNSUPPORTED: unable to read /sys/power/state on server: {e}")
+    })?;
+    let power_disk = fs::read_to_string("/sys/power/disk").ok();
+    let has_tok = |want: &str| power_state.split_whitespace().any(|t| t == want);
+    if hibernate {
+        if !has_tok("disk") || power_disk.as_deref().is_some_and(|d| d.contains("[disabled]")) {
+            return Err(
+                "CAPABILITY_UNSUPPORTED: Linux /sys/power/state does not advertise hibernation ('disk') on this server"
+                    .into(),
+            );
+        }
+    } else if !has_tok("mem") && !has_tok("freeze") && !has_tok("standby") {
+        return Err(
+            "CAPABILITY_UNSUPPORTED: Linux /sys/power/state does not advertise sleep ('mem'/'freeze') on this server"
+                .into(),
+        );
+    }
+    if !cfg!(test) {
+        let verb = if hibernate { "hibernate" } else { "suspend" };
+        let _ = std::thread::Builder::new()
+            .name("kuku-srv-pwr".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(800));
+                let ok = std::process::Command::new("systemctl")
+                    .arg(verb)
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    let _ = std::process::Command::new("loginctl").arg(verb).status();
+                }
+            });
+    }
+    Ok(format!(
+        "scheduled server {} (800ms flush delay)",
+        if hibernate { "hibernate" } else { "sleep" }
+    ))
 }
 
 fn build_systemd_unit(exe_path: &Path, data_dir: &Path, user_mode: bool) -> String {
@@ -1038,13 +1913,56 @@ fn detect_systemd_unit_installed() -> Option<String> {
     None
 }
 
+fn ensure_bootstrap_pin_sealed(data_dir: &Path, cfg: &mut AgentDaemonConfig) -> Result<(), String> {
+    if cfg.pin_argon2_hash.is_none() || cfg.sealed_pin_verifier_b64.is_none() {
+        let mut bootstrap_pin = generate_strong_random_pin();
+        let (phc, sealed) = hash_and_seal_pin(data_dir, &bootstrap_pin)?;
+        cfg.pin_argon2_hash = Some(phc);
+        cfg.sealed_pin_verifier_b64 = Some(sealed);
+        zeroize_string(&mut bootstrap_pin);
+    }
+    Ok(())
+}
+
+fn notify_or_start_agent_daemon(data_dir: &Path) {
+    #[cfg(unix)]
+    {
+        if let Some(pid) = read_live_daemon_pid(data_dir) {
+            unsafe {
+                let _ = libc::kill(pid as i32, libc::SIGHUP);
+            }
+            return;
+        }
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if is_root && Path::new("/etc/systemd/system/kuku-remote-agent.service").is_file() {
+            let _ = std::process::Command::new("systemctl")
+                .args(["start", "kuku-remote-agent.service"])
+                .status();
+        } else if !is_root
+            && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+            && home
+                .join(".config/systemd/user/kuku-remote-agent.service")
+                .is_file()
+        {
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "start", "kuku-remote-agent.service"])
+                .status();
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = data_dir;
+    }
+}
+
 fn print_usage() {
     eprintln!(
         "kuku-remote-agent v{} — Headless E2EE Remote Terminal & MCP Server Agent\n\n\
          USAGE:\n\
            kuku-remote-agent daemon [--data-dir <dir>] [--name <name>] [--port <u16>] [--fs-scope user_home|full_filesystem] [--allow-mcp]\n\
            kuku-remote-agent set-pin [--data-dir <dir>] [--stdin | --pin <code> | --clear]\n\
-           kuku-remote-agent bind [--data-dir <dir>] [--name <name>] [--cloud-url <url>] [--email <email> [--password-stdin]]\n\
+           kuku-remote-agent bind | login [--data-dir <dir>] [--name <name>] [--token <kkenr_...>] [--allow-mcp] [--cloud-url <url>] [--email <email> [--password-stdin]]\n\
+           kuku-remote-agent enroll [--token] <kkenr_...> [--data-dir <dir>] [--name <name>] [--allow-mcp] [--cloud-url <url>]\n\
            kuku-remote-agent private-relay [--data-dir <dir>] --ws-url <ws://host:port> [--key <access_key>]\n\
            kuku-remote-agent status | --status [--data-dir <dir>] [--json]\n\
            kuku-remote-agent doctor | --doctor [--data-dir <dir>] [--json]\n\
@@ -1199,12 +2117,14 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                 other => Err(format!("unknown trusted action '{other}' (expected list|revoke|clear)")),
             }
         }
-        "bind" => {
+        "bind" | "login" | "enroll" => {
             let mut cfg = AgentDaemonConfig::load_or_init(data_dir)?;
             let host_key = HostIdentityKeypair::load_or_generate(data_dir)?;
             let mut cloud_url = DEFAULT_OFFICIAL_CLOUD_URL.to_owned();
             let mut email = String::new();
+            let mut enroll_token = String::new();
             let mut custom_name: Option<String> = None;
+            let mut allow_mcp_flag = false;
             let mut j = 0usize;
             while j < rest.len() {
                 match rest[j].as_str() {
@@ -1223,15 +2143,93 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                         email = rest[j + 1].trim().to_owned();
                         j += 2;
                     }
+                    "--token" | "--enroll" if j + 1 < rest.len() => {
+                        enroll_token = rest[j + 1].trim().to_owned();
+                        j += 2;
+                    }
+                    "--allow-mcp" => {
+                        allow_mcp_flag = true;
+                        j += 1;
+                    }
+                    "--data-dir" if j + 1 < rest.len() => {
+                        j += 2;
+                    }
+                    arg if subcmd == "enroll" && !arg.starts_with('-') && enroll_token.is_empty() => {
+                        enroll_token = arg.trim().to_owned();
+                        j += 1;
+                    }
+                    arg if arg.starts_with("kkenr_") && enroll_token.is_empty() => {
+                        enroll_token = arg.trim().to_owned();
+                        j += 1;
+                    }
                     _ => j += 1,
                 }
             }
+            if subcmd == "enroll" && enroll_token.is_empty() {
+                return Err(
+                    "usage: kuku-remote-agent enroll [--token] <kkenr_...> [--name <name>] [--allow-mcp]"
+                        .to_owned(),
+                );
+            }
+            let explicit_name_set = custom_name.is_some();
             if let Some(nm) = custom_name {
                 cfg.host_name = nm;
-                cfg.save_atomic(data_dir)?;
             }
+            if allow_mcp_flag {
+                cfg.mcp_allowed = true;
+            }
+            cfg.save_atomic(data_dir)?;
 
             let cli = CloudClient::new(&cloud_url);
+
+            // Fast-path Mode 0: One-Click Single-Use Device Enrollment Token (`kkenr_...`)!
+            if !enroll_token.is_empty() {
+                let redeem_req = CloudDeviceEnrollRedeemRequest {
+                    enroll_token,
+                    device_id: cfg.device_id.clone(),
+                    device_name: cfg.host_name.clone(),
+                    os_platform: "linux_server".to_owned(),
+                    node_kind: RemoteNodeKind::LinuxServer,
+                    apk_flavor: None,
+                    public_key_hex: host_key.pubkey_hex(),
+                };
+                let redeemed = cli.redeem_device_enroll_token(&redeem_req).await?;
+                if !explicit_name_set
+                    && let Some(preset) = redeemed.preset_name.filter(|s| !s.trim().is_empty())
+                {
+                    cfg.host_name = preset;
+                }
+                if redeemed.allow_mcp {
+                    cfg.mcp_allowed = true;
+                }
+                ensure_bootstrap_pin_sealed(data_dir, &mut cfg)?;
+                save_cloud_session(
+                    data_dir,
+                    &PersistedCloudSession {
+                        cloud_base_url: cloud_url.clone(),
+                        access_token: redeemed.login.access_token,
+                        refresh_token: redeemed.login.refresh_token,
+                        lease: redeemed.login.lease.clone(),
+                    },
+                )?;
+                cfg.bound_user_id = Some(redeemed.login.lease.user_id.clone());
+                cfg.save_atomic(data_dir)?;
+                append_audit_event(
+                    data_dir,
+                    "cloud_token_enrolled",
+                    "local_cli",
+                    Some(&format!("user_id={}", redeemed.login.lease.user_id)),
+                );
+                notify_or_start_agent_daemon(data_dir);
+                println!(
+                    "  [Online] Enrolled {} ({} · Peer ID: {}) into KuKu Cloud account {}.",
+                    cfg.host_name,
+                    cfg.device_id,
+                    derive_peer_code(&cfg.device_id),
+                    redeemed.login.lease.email
+                );
+                return Ok(());
+            }
 
             // Default Mode A (`docs/11` §4.2): Zero-password Cloud QR / Shortcode Pairing!
             if email.is_empty() {
@@ -1301,6 +2299,7 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                                     },
                                 )?;
                                 cfg.bound_user_id = Some(resp.lease.user_id.clone());
+                                ensure_bootstrap_pin_sealed(data_dir, &mut cfg)?;
                                 cfg.save_atomic(data_dir)?;
                                 append_audit_event(
                                     data_dir,
@@ -1308,6 +2307,7 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                                     "local_cli",
                                     Some(&format!("user_id={}", resp.lease.user_id)),
                                 );
+                                notify_or_start_agent_daemon(data_dir);
                                 println!(
                                     "  [Confirmed] Bound {} ({}) to KuKu Cloud account {}.",
                                     cfg.host_name, cfg.device_id, resp.lease.email
@@ -1358,6 +2358,7 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                 },
             )?;
             cfg.bound_user_id = Some(resp.lease.user_id.clone());
+            ensure_bootstrap_pin_sealed(data_dir, &mut cfg)?;
             cfg.save_atomic(data_dir)?;
             append_audit_event(
                 data_dir,
@@ -1365,6 +2366,7 @@ async fn run_cli(subcmd: &str, rest: &[String], data_dir: &Path) -> Result<(), S
                 "local_cli",
                 Some(&format!("user_id={}", resp.lease.user_id)),
             );
+            notify_or_start_agent_daemon(data_dir);
             println!(
                 "Bound {} ({}) to KuKu Cloud user {}.",
                 cfg.host_name, cfg.device_id, resp.lease.email
@@ -2250,8 +3252,11 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
             }
             "--fs-scope" if j + 1 < rest.len() => {
                 let sc = rest[j + 1].trim();
-                if !matches!(sc, "user_home" | "full_filesystem") {
-                    return Err("--fs-scope must be 'user_home' or 'full_filesystem'".to_owned());
+                if !matches!(sc, "sandbox_shared" | "user_home" | "full_filesystem") {
+                    return Err(
+                        "--fs-scope must be 'sandbox_shared', 'user_home', or 'full_filesystem'"
+                            .to_owned(),
+                    );
                 }
                 cfg.filesystem_scope = sc.to_owned();
                 changed = true;
@@ -2420,6 +3425,34 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                         *g = reloaded;
                         append_audit_event(data_dir, "config_reloaded_sighup", "system", None);
                     }
+                    if let Some(cs) = load_cloud_session(data_dir) {
+                        let token_changed = active_cloud_sess
+                            .as_ref()
+                            .map(|prev| prev.access_token != cs.access_token)
+                            .unwrap_or(true);
+                        if token_changed {
+                            if let Some(ref old_h) = cloud_handle {
+                                old_h.shutdown();
+                            }
+                            backend.set_bound_user_id(Some(cs.lease.user_id.clone()));
+                            let cur_name = backend
+                                .cfg
+                                .read()
+                                .map(|c| c.host_name.clone())
+                                .unwrap_or_else(|_| host_name.clone());
+                            let new_h = spawn_server_cloud_mesh(
+                                &cs,
+                                &device_id,
+                                &cur_name,
+                                bound_port,
+                                &backend,
+                                &backend_dyn,
+                            );
+                            active_cloud_sess = Some(cs);
+                            cloud_handle = Some(new_h);
+                            signal_backoff_attempt = 0;
+                        }
+                    }
                 }
                 _ = ticker.tick() => {
                     if kick_file.exists() {
@@ -2481,6 +3514,19 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                                 handle.reconnect_now();
                             }
                         }
+                    } else if let Some(cs) = load_cloud_session(data_dir) {
+                        backend.set_bound_user_id(Some(cs.lease.user_id.clone()));
+                        let h = spawn_server_cloud_mesh(
+                            &cs,
+                            &device_id,
+                            &host_name,
+                            bound_port,
+                            &backend,
+                            &backend_dyn,
+                        );
+                        active_cloud_sess = Some(cs);
+                        cloud_handle = Some(h);
+                        signal_backoff_attempt = 0;
                     }
                 }
             }
@@ -2548,6 +3594,19 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                                 handle.reconnect_now();
                             }
                         }
+                    } else if let Some(cs) = load_cloud_session(data_dir) {
+                        backend.set_bound_user_id(Some(cs.lease.user_id.clone()));
+                        let h = spawn_server_cloud_mesh(
+                            &cs,
+                            &device_id,
+                            &host_name,
+                            bound_port,
+                            &backend,
+                            &backend_dyn,
+                        );
+                        active_cloud_sess = Some(cs);
+                        cloud_handle = Some(h);
+                        signal_backoff_attempt = 0;
                     }
                 }
             }
@@ -3005,6 +4064,132 @@ mod tests {
             "doctor must report zero hard failures once zero-trust PIN is sealed: {ready:?}"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_path_no_double_prefix_atomic_upload_and_stat_remote_file_work() {
+        let dir =
+            std::env::temp_dir().join(format!("kuku-agent-cli-paths-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let cfg = AgentDaemonConfig::load_or_init(&dir).unwrap();
+        let backend = HeadlessServerBackend::new(dir.clone(), cfg).unwrap();
+
+        let targets = backend.list_targets();
+        let term = targets[0].capabilities.terminal.as_ref().unwrap();
+        assert!(term.supports_tcp_tunnel);
+        assert_eq!(term.tcp_tunnel_scope, "routable");
+        let kp = term.known_paths.as_ref().expect("known_paths populated");
+        assert!(!kp.home.is_empty());
+
+        // Passing `$HOME/sub/file.txt`, `~/sub/file.txt`, or literal `<home>/sub/file.txt`
+        // must NEVER double-prefix `$HOME`!
+        let literal_abs = format!("{}/sub/file.txt", kp.home);
+        let expected_fs = PathBuf::from(&literal_abs);
+        for candidate in [literal_abs.as_str(), "~/sub/file.txt", "$HOME/sub/file.txt", "@home/sub/file.txt"] {
+            let (resolved_fs, disp, _) = backend.resolve_scoped_path(Some(candidate)).unwrap();
+            assert_eq!(resolved_fs, expected_fs, "candidate={candidate}");
+            assert_eq!(disp, "/sub/file.txt");
+        }
+
+        // System path outside `user_home` is denied unless `--fs-scope full_filesystem`
+        assert!(backend.resolve_scoped_path(Some("/etc/shadow")).is_err());
+
+        // Atomic `.part` upload & `stat_remote_file` via `@temp`
+        let src_staged = dir.join("staged_src.txt");
+        fs::write(&src_staged, b"headless-atomic-ok").unwrap();
+        let sub_dir = format!("@temp/kuku-srv-up-{}", uuid::Uuid::new_v4().simple());
+        backend
+            .push_staged_file_to("primary", &src_staged, "hello.txt", Some(&sub_dir))
+            .unwrap();
+        let st = backend
+            .stat_remote_file("primary", &format!("{sub_dir}/hello.txt"))
+            .unwrap()
+            .expect("uploaded file stat");
+        assert_eq!(st.name, "hello.txt");
+        assert_eq!(st.size_bytes, 18);
+        assert!(
+            backend
+                .stat_remote_file("primary", &format!("{sub_dir}/nope.txt"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .send_key_combo("primary", "bogus_invalid_chord")
+                .unwrap_err()
+                .starts_with("INVALID_ARGUMENT:")
+        );
+
+        let (sub_fs, _, _) = backend.resolve_scoped_path(Some(&sub_dir)).unwrap();
+        assert!(
+            sub_fs.starts_with(Path::new(&kp.home).join(".kuku-tmp")),
+            "@temp in user_home must confine inside <home>/.kuku-tmp, got {}",
+            sub_fs.display()
+        );
+        let _ = fs::remove_dir_all(&sub_fs);
+
+        // ADS (`:`), NUL, and `data_dir` (`host_ed25519.key` / `agent_config.json`) must be rejected
+        assert!(backend.resolve_scoped_path(Some("secret.txt:zone")).is_err());
+        assert!(backend.resolve_scoped_path(Some("bad\0name.txt")).is_err());
+        assert!(
+            backend
+                .resolve_scoped_path(Some(&dir.join("host_ed25519.key").to_string_lossy()))
+                .is_err()
+        );
+        if let Ok(mut g) = backend.cfg.write() {
+            g.filesystem_scope = "full_filesystem".to_owned();
+        }
+        assert!(
+            backend
+                .resolve_scoped_path(Some(&dir.join("host_ed25519.key").to_string_lossy()))
+                .is_err(),
+            "even full_filesystem must block reading/overwriting agent data_dir"
+        );
+        assert!(
+            backend
+                .delete_remote_file("primary", "/")
+                .is_err()
+        );
+        assert!(
+            backend
+                .delete_remote_file("primary", &kp.home)
+                .is_err()
+        );
+
+        // `sandbox_shared` blocks `@home`, parent-symlink escapes, and deletes symlink without `remove_dir_all`
+        if let Ok(mut g) = backend.cfg.write() {
+            g.filesystem_scope = "sandbox_shared".to_owned();
+        }
+        assert!(backend.resolve_scoped_path(Some("@home")).is_err());
+        let sb_root = dir.join("staging").join("shared_files");
+        let outside_dir = std::env::temp_dir().join(format!(
+            "kuku-agent-cli-outside-{}",
+            uuid::Uuid::new_v4()
+        ));
+        fs::create_dir_all(&outside_dir).unwrap();
+        let sentinel = outside_dir.join("must_survive.txt");
+        fs::write(&sentinel, b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            let link_path = sb_root.join("escape_link");
+            std::os::unix::fs::symlink(&outside_dir, &link_path).unwrap();
+            assert!(
+                backend
+                    .resolve_scoped_path(Some("/escape_link/new_sub/pwn.txt"))
+                    .is_err(),
+                "parent symlink outside sandbox_shared must fail closed"
+            );
+            backend
+                .delete_remote_file("primary", "/escape_link")
+                .expect("deleting symlink itself inside sandbox_shared must succeed");
+            assert!(!link_path.exists());
+            assert!(
+                sentinel.is_file(),
+                "deleting a directory symlink must never remove_dir_all its target"
+            );
+        }
+        let _ = fs::remove_dir_all(&outside_dir);
         let _ = fs::remove_dir_all(&dir);
     }
 }

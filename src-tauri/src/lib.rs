@@ -80,15 +80,24 @@ fn init_android_controller_plugin() -> tauri::plugin::TauriPlugin<tauri::Wry> {
         .build()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SavedHostBookmark {
+pub use kuku_remote::SavedHostBookmark;
+
+pub const AUTHORIZED_SESSION_LEASE_TTL_MS: u64 = 24 * 60 * 60 * 1000;
+
+/// 24h in-memory session authorization lease recorded whenever a GUI or MCP connection succeeds.
+/// Stores zero cleartext PINs in memory: any session PIN is immediately AEAD-sealed via
+/// `kuku_remote::seal_pin` (`"enc:v1:..."`) and unsealed transiently on reconnect + zeroized.
+#[derive(Debug, Clone)]
+pub struct AuthorizedSessionLease {
     pub host_id: String,
     pub host_name: String,
-    pub addr: String,
-    #[serde(default)]
-    pub security_pin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_platform: String,
+    pub direct_addr: Option<String>,
+    pub mesh_node: Option<kuku_proto::MeshNodeSummary>,
+    pub peer_code: Option<String>,
     pub host_identity_pubkey_hex: Option<String>,
+    pub sealed_session_pin: Option<String>,
+    pub expires_at_ms: u64,
 }
 
 fn default_trust_mode_str() -> String {
@@ -157,6 +166,8 @@ pub struct BuildFlavorInfo {
     pub supports_agent_target: bool,
     pub os_platform: String,
     pub policy: EntitlementPolicy,
+    #[serde(default)]
+    pub is_community_build: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -386,6 +397,8 @@ pub struct RemoteAppState {
     pub mcp_http_port: std::sync::atomic::AtomicU16,
     pub mcp_engine: Mutex<Option<Arc<kuku_remote::McpAdapterEngine>>>,
     pub bookmarks: RwLock<Vec<SavedHostBookmark>>,
+    pub authorized_leases: RwLock<HashMap<String, AuthorizedSessionLease>>,
+    pub pending_auth_sealed_pins: Mutex<HashMap<String, (String, u64)>>,
     pub account: RwLock<AccountSessionView>,
     pub cloud_handle: Mutex<Option<CloudMeshHandle>>,
     pub qr_challenge: Arc<Mutex<Option<qr_login::ActiveDesktopQrChallenge>>>,
@@ -452,6 +465,174 @@ impl RemoteAppState {
         if let Ok(mut g) = self.silent_upgrade_backoff.lock() {
             g.remove(trimmed);
         }
+    }
+
+    /// Stages a user-submitted interactive auth PIN (immediately AEAD-sealed via `seal_pin`) for up
+    /// to 2 minutes so the awaiting connection task can record it in `AuthorizedSessionLease`.
+    pub fn stage_pending_auth_pin(
+        &self,
+        attempt_id: Option<&str>,
+        host_id: Option<&str>,
+        raw_pin: &str,
+    ) {
+        let trimmed = raw_pin.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Ok(sealed) = kuku_remote::seal_pin(&self.data_dir, trimmed) else {
+            return;
+        };
+        if sealed.is_empty() {
+            return;
+        }
+        let now_ms = now_epoch_ms();
+        let exp = now_ms.saturating_add(120_000);
+        if let Ok(mut map) = self.pending_auth_sealed_pins.lock() {
+            map.retain(|_, (_, expires)| *expires > now_ms);
+            if let Some(hid) = host_id.map(str::trim).filter(|s| !s.is_empty()) {
+                map.insert(format!("host:{hid}"), (sealed.clone(), exp));
+            }
+            if let Some(aid) = attempt_id.map(str::trim).filter(|s| !s.is_empty()) {
+                map.insert(format!("attempt:{aid}"), (sealed, exp));
+            }
+        }
+    }
+
+    fn take_staged_pending_sealed_pin(&self, host_id: &str) -> Option<String> {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let now_ms = now_epoch_ms();
+        let mut map = self.pending_auth_sealed_pins.lock().ok()?;
+        map.retain(|_, (_, expires)| *expires > now_ms);
+        map.remove(&format!("host:{trimmed}")).map(|(s, _)| s)
+    }
+
+    /// Records or refreshes a 24h `AuthorizedSessionLease` for `client.host_id` with AEAD-sealed PIN.
+    pub fn record_authorized_session_lease(
+        &self,
+        client: &KrpRemoteClient,
+        direct_addr: Option<String>,
+        mesh_node: Option<kuku_proto::MeshNodeSummary>,
+        peer_code: Option<String>,
+        raw_pin: Option<&str>,
+    ) {
+        let hid = client.host_id.trim();
+        if hid.is_empty() {
+            return;
+        }
+        let now_ms = now_epoch_ms();
+        let fresh_sealed_pin = raw_pin
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|p| kuku_remote::seal_pin(&self.data_dir, p).ok())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.take_staged_pending_sealed_pin(hid));
+
+        let clean_direct = direct_addr
+            .or_else(|| {
+                let a = client.addr.trim();
+                if !a.is_empty()
+                    && !a.starts_with("relay://")
+                    && !a.starts_with("ws://")
+                    && !a.starts_with("wss://")
+                {
+                    Some(a.to_owned())
+                } else {
+                    None
+                }
+            });
+        let derived_code = peer_code.or_else(|| Some(kuku_proto::derive_peer_code(hid)));
+
+        if let Ok(mut map) = self.authorized_leases.write() {
+            map.retain(|_, l| l.expires_at_ms > now_ms);
+            let prev = map.remove(hid);
+            let merged_sealed = if client.trusted_device_enrolled {
+                // Enrolled Ed25519 controller identity supersedes transient dynamic tokens; preserve
+                // static sealed PIN only if explicitly provided or previously stored.
+                fresh_sealed_pin.or_else(|| prev.as_ref().and_then(|p| p.sealed_session_pin.clone()))
+            } else {
+                fresh_sealed_pin.or_else(|| prev.as_ref().and_then(|p| p.sealed_session_pin.clone()))
+            };
+            let lease = AuthorizedSessionLease {
+                host_id: hid.to_owned(),
+                host_name: client.host_name.clone(),
+                host_platform: client.host_platform.clone(),
+                direct_addr: clean_direct.or_else(|| prev.as_ref().and_then(|p| p.direct_addr.clone())),
+                mesh_node: mesh_node.or_else(|| prev.as_ref().and_then(|p| p.mesh_node.clone())),
+                peer_code: derived_code.or_else(|| prev.as_ref().and_then(|p| p.peer_code.clone())),
+                host_identity_pubkey_hex: client
+                    .host_identity_pubkey_hex
+                    .clone()
+                    .or_else(|| prev.as_ref().and_then(|p| p.host_identity_pubkey_hex.clone())),
+                sealed_session_pin: merged_sealed,
+                expires_at_ms: now_ms.saturating_add(AUTHORIZED_SESSION_LEASE_TTL_MS),
+            };
+            map.insert(hid.to_owned(), lease);
+        }
+    }
+
+    pub fn lookup_authorized_session_lease(&self, host_ref: &str) -> Option<AuthorizedSessionLease> {
+        let trimmed = host_ref.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let clean_digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+        let now_ms = now_epoch_ms();
+        let mut map = self.authorized_leases.write().ok()?;
+        map.retain(|_, l| l.expires_at_ms > now_ms);
+        if let Some(exact) = map.get(trimmed) {
+            return Some(exact.clone());
+        }
+        map.values()
+            .find(|l| {
+                l.direct_addr.as_deref() == Some(trimmed)
+                    || (!clean_digits.is_empty()
+                        && clean_digits.len() == 9
+                        && l.peer_code.as_deref() == Some(clean_digits.as_str()))
+            })
+            .cloned()
+    }
+
+    pub fn unseal_lease_pin(&self, lease: &AuthorizedSessionLease) -> Option<String> {
+        let sealed = lease.sealed_session_pin.as_deref()?;
+        kuku_remote::open_pin(&self.data_dir, sealed)
+            .ok()
+            .map(|(plain, _)| plain)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn remove_authorized_session_lease(&self, host_id: &str) {
+        if let Ok(mut map) = self.authorized_leases.write() {
+            map.remove(host_id.trim());
+        }
+    }
+
+    pub fn clear_authorized_session_leases(&self) {
+        if let Ok(mut map) = self.authorized_leases.write() {
+            map.clear();
+        }
+        if let Ok(mut staged) = self.pending_auth_sealed_pins.lock() {
+            staged.clear();
+        }
+    }
+
+    /// Returns `true` when closing a GUI video window should only unsubscribe video (0% GPU capture)
+    /// while keeping the underlying KRP socket alive for active MCP sessions or E2EE port tunnels!
+    pub fn should_preserve_client_on_window_close(
+        &self,
+        host_id: &str,
+        client: &KrpRemoteClient,
+    ) -> bool {
+        if !client.list_local_port_forwards().is_empty() {
+            return true;
+        }
+        self.mcp_engine
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .is_some_and(|eng| eng.has_active_bound_session(host_id))
     }
 
     pub fn has_any_other_window_viewing_host(
@@ -536,6 +717,7 @@ impl RemoteAppState {
 
     fn with_data_dir_opts(data_dir: PathBuf, publish_cloud_mesh: bool) -> Self {
         let _ = fs::create_dir_all(&data_dir);
+        mcp::sync_mcp_gateway_enabled_from_disk(&data_dir);
         kuku_remote::init_network_profile_cache(&data_dir);
         let _ = kuku_remote::init_global_controller_identity(&data_dir);
         kuku_remote::init_global_pinned_hosts(&data_dir);
@@ -667,6 +849,8 @@ impl RemoteAppState {
             mcp_http_port: std::sync::atomic::AtomicU16::new(0),
             mcp_engine: Mutex::new(None),
             bookmarks: RwLock::new(bookmarks),
+            authorized_leases: RwLock::new(HashMap::new()),
+            pending_auth_sealed_pins: Mutex::new(HashMap::new()),
             account: RwLock::new(account),
             cloud_handle: Mutex::new(cloud_handle),
             qr_challenge: Arc::new(Mutex::new(None)),
@@ -843,96 +1027,15 @@ pub(crate) fn persist_local_device_name(data_dir: &Path, custom: Option<&str>) -
 }
 
 pub(crate) fn resolve_remote_data_dir() -> PathBuf {
-    if let Some(override_dir) = std::env::var_os("KUKU_REMOTE_DATA_DIR") {
-        let p = PathBuf::from(override_dir);
-        if !p.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(&p);
-            return p;
-        }
-    }
-    let base = if cfg!(target_os = "windows") {
-        std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("LOCALAPPDATA"))
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-    } else {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("APPDATA"))
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-    };
-    let dir = if cfg!(target_os = "macos") {
-        base.join("Library/Application Support/com.kukuvm.remote")
-    } else if cfg!(target_os = "windows") {
-        base.join("KuKuRemote")
-    } else {
-        base.join(".config/kuku-remote")
-    };
-    let _ = fs::create_dir_all(&dir);
-    dir
+    kuku_remote::resolve_remote_data_dir()
 }
 
 pub(crate) fn load_bookmarks(data_dir: &Path) -> Vec<SavedHostBookmark> {
-    let mut list: Vec<SavedHostBookmark> = fs::read_to_string(data_dir.join("hosts.json"))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
-    let mut needs_migration = false;
-    for bm in &mut list {
-        if let Some(raw_pin) = bm.security_pin.as_deref() {
-            let trimmed = raw_pin.trim();
-            if trimmed.is_empty() {
-                bm.security_pin = None;
-                continue;
-            }
-            match pin_vault::open_pin(data_dir, trimmed) {
-                Ok((plain, was_cleartext)) => {
-                    if was_cleartext {
-                        needs_migration = true;
-                    }
-                    bm.security_pin = if plain.is_empty() { None } else { Some(plain) };
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        host_id = %bm.host_id,
-                        error = %err,
-                        "failed to decrypt saved host PIN; clearing unreadable entry"
-                    );
-                    bm.security_pin = None;
-                }
-            }
-        }
-    }
-    if needs_migration {
-        let snapshot = list.clone();
-        pin_vault::with_migrate_lock(data_dir, || {
-            save_bookmarks(data_dir, &snapshot);
-        });
-    }
-    list
+    kuku_remote::load_saved_host_bookmarks(data_dir)
 }
 
 pub(crate) fn save_bookmarks(data_dir: &Path, list: &[SavedHostBookmark]) {
-    let sealed_list: Vec<SavedHostBookmark> = list
-        .iter()
-        .cloned()
-        .map(|mut bm| {
-            if let Some(raw_pin) = bm.security_pin.as_deref() {
-                let trimmed = raw_pin.trim();
-                if trimmed.is_empty() {
-                    bm.security_pin = None;
-                } else if let Ok(sealed) = pin_vault::seal_pin(data_dir, trimmed) {
-                    bm.security_pin = Some(sealed);
-                }
-            }
-            bm
-        })
-        .collect();
-    if let Ok(json) = serde_json::to_string_pretty(&sealed_list) {
-        let _ = pin_vault::atomic_write_string(&data_dir.join("hosts.json"), &json);
-    }
+    kuku_remote::save_saved_host_bookmarks(data_dir, list);
 }
 
 fn load_account(data_dir: &Path) -> AccountSessionView {
@@ -1124,6 +1227,21 @@ fn on_standalone_remote_window_closed(app: &AppHandle, label: &str) {
     }
     if let Some(st) = app.try_state::<RemoteAppState>() {
         st.clear_all_streams_for_host(&host_id);
+        let existing_cli = st
+            .clients
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&host_id).cloned());
+        if let Some(cli) = existing_cli
+            && st.should_preserve_client_on_window_close(&host_id, &cli)
+        {
+            // Keep E2EE KRP session alive for active MCP session / local TCP port tunnels while
+            // dropping remote GPU screen capture to 0%!
+            tauri::async_runtime::spawn(async move {
+                let _ = cli.unsubscribe_stream().await;
+            });
+            return;
+        }
         let removed_client = st
             .clients
             .lock()
@@ -1674,19 +1792,6 @@ fn parse_startup_cli() -> (
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     kuku_proto::register_native_build_version(env!("KUKU_NATIVE_BUILD_VERSION"));
-    ota_updater::cleanup_stale_old_executables();
-
-    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-    {
-        let raw_args: Vec<String> = std::env::args().skip(1).collect();
-        if let Some(pos) = raw_args.iter().position(|a| a == "--crash-watchdog") {
-            if let (Some(pid_s), Some(dir_s)) = (raw_args.get(pos + 1), raw_args.get(pos + 2))
-                && let Ok(parent_pid) = pid_s.parse::<u32>() {
-                    kuku_proto::run_crash_watchdog_blocking(parent_pid, Path::new(dir_s));
-                }
-            return;
-        }
-    }
 
     #[cfg(target_os = "windows")]
     {
@@ -1695,8 +1800,19 @@ pub fn run() {
             win_service::run_windows_service_entry();
             return;
         }
+        if let Some(pos) = raw_args.iter().position(|a| a == "--uac-desktop-worker") {
+            let desk = raw_args
+                .get(pos + 1)
+                .map(String::as_str)
+                .unwrap_or("Winlogon");
+            let sup_pid = raw_args
+                .get(pos + 2)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            win_service::run_windows_uac_desktop_worker(desk, sup_pid);
+            return;
+        }
         if raw_args.iter().any(|a| a == "--uac-helper") {
-            desktop_host::init_process_dpi_awareness();
             win_service::run_windows_uac_helper();
             return;
         }
@@ -1713,6 +1829,46 @@ pub fn run() {
         if raw_args.iter().any(|a| a == "--uninstall-windows-prelogin") {
             let _ = win_service::apply_windows_prelogin_uninstall_elevated();
             return;
+        }
+    }
+
+    ota_updater::cleanup_stale_old_executables();
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    {
+        let raw_args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(pos) = raw_args.iter().position(|a| a == "--crash-watchdog") {
+            if let (Some(pid_s), Some(dir_s)) = (raw_args.get(pos + 1), raw_args.get(pos + 2))
+                && let Ok(parent_pid) = pid_s.parse::<u32>() {
+                    kuku_proto::run_crash_watchdog_blocking(parent_pid, Path::new(dir_s));
+                }
+            return;
+        }
+    }
+
+    #[cfg(not(mobile))]
+    {
+        let first_cli_arg = std::env::args().nth(1);
+        if matches!(
+            first_cli_arg.as_deref(),
+            Some(
+                "remote"
+                    | "mcp"
+                    | "login"
+                    | "logout"
+                    | "bind"
+                    | "enroll"
+                    | "auth"
+                    | "--help"
+                    | "-h"
+                    | "--version"
+                    | "-V"
+            )
+        ) {
+            #[cfg(target_os = "windows")]
+            attach_parent_console_on_windows();
+            let exit_code = mcp::run_embedded_cli_from_env();
+            std::process::exit(exit_code);
         }
     }
 
@@ -2136,6 +2292,15 @@ pub fn run() {
                 .store(ws_port, std::sync::atomic::Ordering::SeqCst);
             let auth_pending_app = app.handle().clone();
             kuku_remote::set_auth_pending_notifier(Arc::new(move |notice| {
+                if notice.attempt_id.starts_with("mcp-nowait-") {
+                    if !notice.credential_accepted && !notice.manual_approval_active {
+                        let _ = kuku_remote::cancel_pending_auth(
+                            Some(&notice.attempt_id),
+                            Some(&notice.host_id),
+                        );
+                    }
+                    return;
+                }
                 let _ = auth_pending_app.emit("remote-auth-pending", &notice);
             }));
             #[cfg(feature = "role-agent")]
@@ -2287,6 +2452,19 @@ pub fn run() {
                         }
                     }
                     if tick.is_multiple_of(4) {
+                        #[cfg(target_os = "macos")]
+                        {
+                            let has_live_controller = watcher_app
+                                .try_state::<RemoteAppState>()
+                                .and_then(|st| {
+                                    st.clients
+                                        .lock()
+                                        .ok()
+                                        .map(|g| g.values().any(|c| c.is_connected()))
+                                })
+                                .unwrap_or(false);
+                            desktop_host::sync_controller_app_nap_keepawake(has_live_controller);
+                        }
                         let expired = watcher_app
                             .try_state::<RemoteAppState>()
                             .and_then(|st| {
@@ -2323,6 +2501,7 @@ pub fn run() {
             commands::poll_desktop_qr_login,
             commands::scan_qr_login_uri,
             commands::confirm_qr_login_uri,
+            commands::create_device_enroll_token,
             commands::expire_temporary_session,
             commands::remote_sign_out_desktop_device,
             commands::refresh_cloud_session,
@@ -2553,6 +2732,18 @@ pub fn run() {
     });
 }
 
+#[cfg(target_os = "windows")]
+fn attach_parent_console_on_windows() {
+    const ATTACH_PARENT_PROCESS: u32 = 0xFFFF_FFFF;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AttachConsole(dwProcessId: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2597,5 +2788,69 @@ mod tests {
             plan[3].1.as_deref(),
             Some(base.join("webview2-elevated-fallback").as_path())
         );
+    }
+
+    #[test]
+    fn authorized_session_lease_seals_pin_and_supports_peer_code_lookup_and_revocation() {
+        let dir = std::env::temp_dir().join(format!(
+            "kuku-lease-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let st = RemoteAppState::with_data_dir_headless_mcp(dir.clone());
+        st.stage_pending_auth_pin(Some("att-1"), Some("host-win-01"), "908172");
+        assert!(
+            st.take_staged_pending_sealed_pin("host-unrelated-02")
+                .is_none(),
+            "staged PIN for host-win-01 must NEVER leak to another host"
+        );
+        let staged = st
+            .take_staged_pending_sealed_pin("host-win-01")
+            .expect("staged sealed pin");
+        assert!(
+            staged.starts_with("enc:v1:") && !staged.contains("908172"),
+            "staged auth PIN must be AEAD-sealed in memory"
+        );
+
+        let peer_code = kuku_proto::derive_peer_code("host-win-01");
+        let lease = AuthorizedSessionLease {
+            host_id: "host-win-01".to_owned(),
+            host_name: "Win Workstation".to_owned(),
+            host_platform: "windows".to_owned(),
+            direct_addr: Some("192.168.10.50:19850".to_owned()),
+            mesh_node: None,
+            peer_code: Some(peer_code.clone()),
+            host_identity_pubkey_hex: None,
+            sealed_session_pin: Some(staged),
+            expires_at_ms: now_epoch_ms().saturating_add(AUTHORIZED_SESSION_LEASE_TTL_MS),
+        };
+        st.authorized_leases
+            .write()
+            .unwrap()
+            .insert("host-win-01".to_owned(), lease);
+
+        let found_by_id = st
+            .lookup_authorized_session_lease("host-win-01")
+            .expect("lookup by host_id");
+        assert!(
+            found_by_id
+                .sealed_session_pin
+                .as_deref()
+                .is_some_and(|s| s.starts_with("enc:v1:") && !s.contains("908172"))
+        );
+        assert_eq!(st.unseal_lease_pin(&found_by_id).as_deref(), Some("908172"));
+        assert!(
+            st.lookup_authorized_session_lease("192.168.10.50:19850")
+                .is_some(),
+            "lookup by direct_addr"
+        );
+        assert!(
+            st.lookup_authorized_session_lease(&peer_code).is_some(),
+            "lookup by 9-digit peer_code"
+        );
+
+        st.remove_authorized_session_lease("host-win-01");
+        assert!(st.lookup_authorized_session_lease("host-win-01").is_none());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

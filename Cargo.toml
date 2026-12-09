@@ -2,7 +2,9 @@
 resolver = "2"
 members = [
     "crate",
+    "web-wasm",
     "agent-cli",
+    "cli",
     "src-tauri",
     "src-ohos",
 ]

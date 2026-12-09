@@ -1,0 +1,26 @@
+[package]
+name = "kuku-web-wasm"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+description = "Pure-Rust zero-import WASM KRP v1 E2EE (X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + Ed25519), RGB565 decoder, and APK inspector for web-remote.kukuvm.com"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+curve25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+flate2.workspace = true
+kuku-apk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+kuku-proto.workspace = true
+kuku-remote.workspace = true
+ring.workspace = true
