@@ -886,10 +886,25 @@ impl ControllerIdentityKeypair {
 static GLOBAL_CONTROLLER_ID: std::sync::OnceLock<std::sync::RwLock<ControllerIdentityKeypair>> =
     std::sync::OnceLock::new();
 
-#[cfg(test)]
 tokio::task_local! {
     static SCOPED_CONTROLLER_ID: ControllerIdentityKeypair;
+}
+
+#[cfg(test)]
+tokio::task_local! {
     static SCOPED_PINNED_HOSTS: std::sync::Arc<std::sync::RwLock<PinnedHostsSlot>>;
+}
+
+/// Runs `fut` with a task-local `ControllerIdentityKeypair`, isolating multi-connection tests
+/// from concurrent `init_global_controller_identity` calls on sibling test threads.
+pub async fn with_controller_identity_scope<F>(
+    kp: ControllerIdentityKeypair,
+    fut: F,
+) -> F::Output
+where
+    F: std::future::Future,
+{
+    SCOPED_CONTROLLER_ID.scope(kp, fut).await
 }
 
 /// Initializes the process-wide persistent `ControllerIdentityKeypair` from `data_dir` at startup.
@@ -907,7 +922,6 @@ pub fn init_global_controller_identity(data_dir: &std::path::Path) -> Controller
 /// Returns the active local `ControllerIdentityKeypair` (persistent after `init_global_controller_identity`,
 /// or process-consistent ephemeral in pure library unit tests).
 pub fn active_controller_identity() -> ControllerIdentityKeypair {
-    #[cfg(test)]
     if let Ok(scoped) = SCOPED_CONTROLLER_ID.try_with(Clone::clone) {
         return scoped;
     }
@@ -1253,7 +1267,7 @@ impl TrustedControllerVault {
             self.persist_locked(&mut guard, now_ms);
         }
         let mut out = guard.entries.clone();
-        out.sort_by(|a, b| b.last_used_at_ms.cmp(&a.last_used_at_ms));
+        out.sort_by_key(|a| std::cmp::Reverse(a.last_used_at_ms));
         out
     }
 
@@ -1424,6 +1438,10 @@ fn persist_pinned_hosts_locked(g: &PinnedHostsSlot) {
     let _ = write_atomic_private_text(path, &json);
 }
 
+/// Machine-readable marker appended to TOFU key-change errors so controller UIs can offer an explicit,
+/// user-confirmed "re-trust this host" action (`[HOST_KEY_CHANGED host=<id> old=<fp> new=<fp>]`).
+pub const HOST_KEY_CHANGED_TAG: &str = "HOST_KEY_CHANGED";
+
 /// Verifies `presented_pubkey_hex` against `expected_hint` (if any) AND against the local TOFU
 /// `pinned_hosts.json` store (when initialized), pinning on first trust.
 pub fn verify_or_pin_global_host_key(
@@ -1458,11 +1476,10 @@ pub fn verify_or_pin_global_host_key(
                 if constant_time_eq_str(existing, &clean_presented) {
                     return Ok(());
                 }
+                let old_fp = ed25519_pubkey_fingerprint(existing);
+                let new_fp = ed25519_pubkey_fingerprint(&clean_presented);
                 return Err(format!(
-                    "HOST_IDENTITY_MISMATCH: 设备 [{}] 的本机公钥已发生异常变更（原指纹 {} -> 现指纹 {}），疑似遭受中间人攻击或重装系统！如需重新信任请先移除旧保存设备。",
-                    clean_hid,
-                    ed25519_pubkey_fingerprint(existing),
-                    ed25519_pubkey_fingerprint(&clean_presented),
+                    "HOST_IDENTITY_MISMATCH: 设备 [{clean_hid}] 的本机公钥已发生异常变更（原指纹 {old_fp} -> 现指纹 {new_fp}），疑似遭受中间人攻击或重装系统！如需重新信任请先移除旧保存设备。 [{HOST_KEY_CHANGED_TAG} host={clean_hid} old={old_fp} new={new_fp}]",
                 ));
             }
         }
@@ -1591,7 +1608,7 @@ pub fn read_recent_security_audit_records(
         .filter_map(|l| serde_json::from_str::<kuku_proto::SecurityAuditRecord>(l.trim()).ok())
         .take(cap)
         .collect();
-    out.sort_by(|a, b| b.ts_ms.cmp(&a.ts_ms));
+    out.sort_by_key(|a| std::cmp::Reverse(a.ts_ms));
     out
 }
 

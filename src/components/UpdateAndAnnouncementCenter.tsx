@@ -317,7 +317,22 @@ function UpdateReleaseNotesAndProgress({
                 ? formatBytesSize(dlBytes)
                 : ""}
             </span>
-            <span>{speedStr}</span>
+            <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {speedStr && <span>{speedStr}</span>}
+              {updateInfo.download_url &&
+                updateInfo.update_mode !== "ui_hot" &&
+                updateInfo.update_mode !== "core_silent" &&
+                (progress?.stage === "error" || (installing && dlBytes === 0)) && (
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{ height: 22, minHeight: 22, padding: "0 8px", fontSize: 11 }}
+                    onClick={() => void remoteApi.openExternalUrl(updateInfo.download_url)}
+                  >
+                    {t("proHome.updBrowserDownloadBtn")}
+                  </button>
+                )}
+            </span>
           </div>
         </div>
       )}
@@ -532,8 +547,10 @@ export function StartupUpdateAndAnnouncementPopups({
             <button
               type="button"
               className="kr-btn"
-              disabled={installingUpdate}
-              onClick={() => setDismissedUpdateVer(updatePrompt.latest_version)}
+              onClick={() => {
+                setInstallingUpdate(false);
+                setDismissedUpdateVer(updatePrompt.latest_version);
+              }}
             >
               {t("proHome.updLaterBtn")}
             </button>
@@ -544,6 +561,23 @@ export function StartupUpdateAndAnnouncementPopups({
               onClick={() => {
                 setProgress(null);
                 setInstallingUpdate(true);
+                const stallTimer = window.setTimeout(() => {
+                  setProgress((cur) => {
+                    if (!cur || (cur.stage === "downloading" && cur.downloaded_bytes === 0)) {
+                      setInstallingUpdate(false);
+                      return {
+                        stage: "error",
+                        version: updatePrompt.latest_version,
+                        downloaded_bytes: 0,
+                        total_bytes: updatePrompt.file_size_bytes || 0,
+                        percent: 0,
+                        speed_bps: 0,
+                        detail: t("proHome.updStageError"),
+                      };
+                    }
+                    return cur;
+                  });
+                }, 20_000);
                 void remoteApi
                   .downloadAndInstallAppUpdate()
                   .then((res) => {
@@ -568,7 +602,10 @@ export function StartupUpdateAndAnnouncementPopups({
                     setDismissedUpdateVer(updatePrompt.latest_version);
                   })
                   .catch((e) => onShowToast(String(e)))
-                  .finally(() => setInstallingUpdate(false));
+                  .finally(() => {
+                    window.clearTimeout(stallTimer);
+                    setInstallingUpdate(false);
+                  });
               }}
             >
               {installingUpdate
@@ -819,6 +856,23 @@ export function AppUpdateCard({
               onClick={() => {
                 setProgress(null);
                 setInstalling(true);
+                const stallTimer = window.setTimeout(() => {
+                  setProgress((cur) => {
+                    if (!cur || (cur.stage === "downloading" && cur.downloaded_bytes === 0)) {
+                      setInstalling(false);
+                      return {
+                        stage: "error",
+                        version: updateInfo.latest_version,
+                        downloaded_bytes: 0,
+                        total_bytes: updateInfo.file_size_bytes || 0,
+                        percent: 0,
+                        speed_bps: 0,
+                        detail: t("proHome.updStageError"),
+                      };
+                    }
+                    return cur;
+                  });
+                }, 20_000);
                 void remoteApi
                   .downloadAndInstallAppUpdate()
                   .then((res) => {
@@ -840,7 +894,10 @@ export function AppUpdateCard({
                     );
                   })
                   .catch((e) => onShowToast?.(String(e)))
-                  .finally(() => setInstalling(false));
+                  .finally(() => {
+                    window.clearTimeout(stallTimer);
+                    setInstalling(false);
+                  });
               }}
             >
               {installing

@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   ConnectedHostView,
+  DeviceEnrollTokenView,
   MeshNodeSummary,
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
@@ -9,15 +11,24 @@ import type {
   SelfHostedRelayNode,
 } from "../types/remote";
 
-export type AddDeviceTab = "peer_id" | "lan" | "account";
+export type AddDeviceTab = "peer_id" | "linux" | "lan" | "account";
+
+function shellQuoteDouble(raw: string): string {
+  return `"${raw.replace(/(["\\$`])/g, "\\$1")}"`;
+}
 
 interface AddDeviceModalProps {
   open: boolean;
   initialTab?: AddDeviceTab;
   onClose: () => void;
   t: (key: string, params?: Record<string, string | number>) => string;
+  language?: string;
   isMobile: boolean;
   account: AccountSessionView | null;
+  cloudNodes?: MeshNodeSummary[];
+  onPollCloudNodes?: () => Promise<MeshNodeSummary[]>;
+  onConnectEnrolledNode?: (node: MeshNodeSummary, openTerminal: boolean) => void;
+  onShowToast?: (msg: string) => void;
   privateCloud: PrivateCloudStatusView | null;
   privateNodeInput: string;
   setPrivateNodeInput: (v: string) => void;
@@ -66,8 +77,13 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     initialTab = "peer_id",
     onClose,
     t,
+    language = "zh-CN",
     isMobile,
     account,
+    cloudNodes = [],
+    onPollCloudNodes,
+    onConnectEnrolledNode,
+    onShowToast,
     privateCloud,
     privateNodeInput,
     setPrivateNodeInput,
@@ -112,12 +128,170 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
 
   const [tab, setTab] = useState<AddDeviceTab>(initialTab);
   const [editingPrivateNode, setEditingPrivateNode] = useState(false);
+  const [linuxPresetName, setLinuxPresetName] = useState("");
+  const [linuxInstallMode, setLinuxInstallMode] = useState<"server" | "desktop" | "user">("server");
+  const [linuxMirror, setLinuxMirror] = useState<"cn" | "intl">(() =>
+    language.toLowerCase().startsWith("zh-cn") ? "cn" : "intl"
+  );
+  const [linuxAllowMcp, setLinuxAllowMcp] = useState(false);
+  const [enrollTokenView, setEnrollTokenView] = useState<DeviceEnrollTokenView | null>(null);
+  const [mintingToken, setMintingToken] = useState(false);
+  const [legacyTokenUnsupported, setLegacyTokenUnsupported] = useState(false);
+  const [tokenError, setTokenError] = useState<string | null>(null);
+  const [nowTickMs, setNowTickMs] = useState(() => Date.now());
+  const [newlyOnlineNode, setNewlyOnlineNode] = useState<MeshNodeSummary | null>(null);
+  const baselineOnlineIdsRef = useRef<Set<string> | null>(null);
+
+  const mintEnrollToken = useCallback(
+    async (customName?: string, allowMcpOverride?: boolean) => {
+      if (!account?.signed_in) return;
+      setMintingToken(true);
+      setTokenError(null);
+      try {
+        const res = await remoteApi.createDeviceEnrollToken(
+          customName !== undefined ? customName : linuxPresetName,
+          allowMcpOverride !== undefined ? allowMcpOverride : linuxAllowMcp
+        );
+        setEnrollTokenView(res);
+        setLegacyTokenUnsupported(false);
+        setNewlyOnlineNode(null);
+        baselineOnlineIdsRef.current = new Set(
+          cloudNodes.filter((n) => n.online).map((n) => n.device_id)
+        );
+      } catch (err) {
+        const msg = String(err);
+        if (msg.includes("create_device_enroll_token") && msg.toLowerCase().includes("not found")) {
+          setLegacyTokenUnsupported(true);
+          setEnrollTokenView(null);
+        } else {
+          setTokenError(msg);
+        }
+      } finally {
+        setMintingToken(false);
+      }
+    },
+    [account?.signed_in, cloudNodes, linuxAllowMcp, linuxPresetName]
+  );
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      baselineOnlineIdsRef.current = null;
+      setNewlyOnlineNode(null);
+      return;
+    }
     setTab(initialTab);
     setEditingPrivateNode(false);
-  }, [open, initialTab]);
+    setLinuxMirror(language.toLowerCase().startsWith("zh-cn") ? "cn" : "intl");
+  }, [open, initialTab, language]);
+
+  useEffect(() => {
+    if (!open || tab !== "linux" || !account?.signed_in) return;
+    const expired = !enrollTokenView || enrollTokenView.expires_at_ms <= Date.now() + 15_000;
+    if (expired && !mintingToken && !legacyTokenUnsupported && !tokenError) {
+      void mintEnrollToken();
+    }
+  }, [
+    open,
+    tab,
+    account?.signed_in,
+    enrollTokenView,
+    mintingToken,
+    legacyTokenUnsupported,
+    tokenError,
+    mintEnrollToken,
+  ]);
+
+  useEffect(() => {
+    if (!open || tab !== "linux") return;
+    const timer = window.setInterval(() => setNowTickMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [open, tab]);
+
+  useEffect(() => {
+    if (!open || tab !== "linux" || !account?.signed_in || !onPollCloudNodes) return;
+    if (!baselineOnlineIdsRef.current) {
+      baselineOnlineIdsRef.current = new Set(
+        cloudNodes.filter((n) => n.online).map((n) => n.device_id)
+      );
+    }
+    const pollId = window.setInterval(() => {
+      void onPollCloudNodes()
+        .then((latest) => {
+          const base = baselineOnlineIdsRef.current;
+          if (!base) return;
+          const fresh = latest.find(
+            (n) =>
+              n.online &&
+              !base.has(n.device_id) &&
+              (n.os_platform.toLowerCase().includes("linux") ||
+                n.node_kind === "linux_server" ||
+                n.node_kind === "linux_desktop")
+          );
+          if (fresh) {
+            setNewlyOnlineNode(fresh);
+          }
+        })
+        .catch(() => {});
+    }, 2500);
+    return () => window.clearInterval(pollId);
+  }, [open, tab, account?.signed_in, onPollCloudNodes, cloudNodes]);
+
+  useEffect(() => {
+    if (!open || tab !== "linux" || !baselineOnlineIdsRef.current) return;
+    const base = baselineOnlineIdsRef.current;
+    const fresh = cloudNodes.find(
+      (n) =>
+        n.online &&
+        !base.has(n.device_id) &&
+        (n.os_platform.toLowerCase().includes("linux") ||
+          n.node_kind === "linux_server" ||
+          n.node_kind === "linux_desktop")
+    );
+    if (fresh) {
+      setNewlyOnlineNode(fresh);
+    }
+  }, [open, tab, cloudNodes]);
+
+  const mirrorOrigin =
+    linuxMirror === "cn" ? "https://yc.kukuvm.com" : "https://remote.kukuvm.com";
+  const buildLinuxInstallCommand = (): string => {
+    const scriptUrl = `${mirrorOrigin}/install.sh`;
+    const args: string[] = [];
+    if (linuxInstallMode === "server") {
+      args.push("--agent", "--systemd");
+    } else if (linuxInstallMode === "desktop") {
+      args.push("--desktop", "--systemd");
+    } else {
+      args.push("--user", "--agent");
+    }
+    if (enrollTokenView?.enroll_token) {
+      args.push("--token", enrollTokenView.enroll_token);
+    }
+    const trimmedName = linuxPresetName.trim();
+    if (trimmedName) {
+      args.push("--name", shellQuoteDouble(trimmedName));
+    }
+    if (linuxAllowMcp) {
+      args.push("--allow-mcp");
+    }
+    if (
+      account?.cloud_url &&
+      !account.cloud_url.includes("api.kukuvm.com") &&
+      !account.cloud_url.includes("cloud.kukuvm.com") &&
+      !account.cloud_url.includes("control-remote.kukuvm.com")
+    ) {
+      args.push("--cloud-url", shellQuoteDouble(account.cloud_url));
+    }
+    const runner = linuxInstallMode === "user" ? "bash -s --" : "sudo bash -s --";
+    return `curl -fsSL ${scriptUrl} | ${runner} ${args.join(" ")}`;
+  };
+
+  const remainingSecs = enrollTokenView
+    ? Math.max(0, Math.floor((enrollTokenView.expires_at_ms - nowTickMs) / 1000))
+    : 0;
+  const remainingFmt = `${String(Math.floor(remainingSecs / 60)).padStart(2, "0")}:${String(
+    remainingSecs % 60
+  ).padStart(2, "0")}`;
 
   if (!open) return null;
 
@@ -127,7 +301,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
         className="kr-card"
         style={{
           width: "100%",
-          maxWidth: 460,
+          maxWidth: 500,
           maxHeight: "90vh",
           overflowY: "auto",
           padding: 18,
@@ -144,8 +318,14 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
           </button>
         </div>
 
-        {/* 3-Mode Segmented Tabs: Peer ID (Private Cloud) | LAN / IP | Official Account Sync */}
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
+        {/* 4-Mode Segmented Tabs: Peer ID | 1-Click Linux | LAN / IP | Official Account / QR */}
+        <div
+          style={{
+            display: "grid",
+            gridTemplateColumns: isMobile ? "1fr 1fr" : "repeat(4, 1fr)",
+            gap: 6,
+          }}
+        >
           <button
             type="button"
             className={`kr-btn ${tab === "peer_id" ? "primary" : ""}`}
@@ -153,6 +333,14 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
             onClick={() => setTab("peer_id")}
           >
             {t("hosts.addTabPeerId")}
+          </button>
+          <button
+            type="button"
+            className={`kr-btn ${tab === "linux" ? "primary" : ""}`}
+            style={{ fontSize: 12, padding: "0 6px" }}
+            onClick={() => setTab("linux")}
+          >
+            {t("linuxEnroll.tabTitle")}
           </button>
           <button
             type="button"
@@ -171,6 +359,319 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
             {t("hosts.addTabAccount")}
           </button>
         </div>
+
+        {/* ================= TAB 2: ONE-CLICK LINUX INSTALL & AUTO-ONLINE ================= */}
+        {tab === "linux" && (
+          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+            {!account?.signed_in ? (
+              <div
+                style={{
+                  padding: 12,
+                  borderRadius: 10,
+                  border: "1px solid var(--accent-border)",
+                  background: "var(--accent-soft)",
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 8,
+                }}
+              >
+                <div style={{ fontSize: 13, fontWeight: 700 }}>{t("hosts.signInPromptTitle")}</div>
+                <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                  {t("linuxEnroll.cardDesc")}
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="kr-btn primary"
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      onClose();
+                      onOpenAuthModal(isMobile ? "login" : "qr");
+                    }}
+                  >
+                    {isMobile ? t("app.modeLogin") : t("kuku.modeQrTab")}
+                  </button>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      onClose();
+                      onOpenAuthModal("register");
+                    }}
+                  >
+                    {t("app.modeRegister")}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div
+                  style={{
+                    padding: "11px 12px",
+                    borderRadius: 10,
+                    background: "var(--bg-elevated)",
+                    border: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ fontSize: 13.5, fontWeight: 700 }}>{t("linuxEnroll.cardTitle")}</div>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      {enrollTokenView && (
+                        <span
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 600,
+                            padding: "2px 8px",
+                            borderRadius: 999,
+                            background:
+                              remainingSecs > 0
+                                ? "rgba(16, 185, 129, 0.14)"
+                                : "rgba(239, 68, 68, 0.14)",
+                            color:
+                              remainingSecs > 0 ? "var(--online-text)" : "var(--danger, #ef4444)",
+                          }}
+                        >
+                          {remainingSecs > 0
+                            ? t("linuxEnroll.tokenValidBadge", { time: remainingFmt })
+                            : t("linuxEnroll.tokenExpiredBadge")}
+                        </span>
+                      )}
+                      {!legacyTokenUnsupported && (
+                        <button
+                          type="button"
+                          className="kr-btn"
+                          style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11 }}
+                          disabled={mintingToken}
+                          onClick={() => void mintEnrollToken()}
+                        >
+                          {t("linuxEnroll.refreshTokenBtn")}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                    {t("linuxEnroll.cardDesc")}
+                  </div>
+
+                  {/* Mode selector */}
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 6 }}>
+                    {(
+                      [
+                        ["server", "linuxEnroll.modeServer"],
+                        ["desktop", "linuxEnroll.modeDesktop"],
+                        ["user", "linuxEnroll.modeUser"],
+                      ] as const
+                    ).map(([mKey, labelKey]) => (
+                      <button
+                        key={mKey}
+                        type="button"
+                        className={`kr-btn ${linuxInstallMode === mKey ? "primary" : ""}`}
+                        style={{ fontSize: 11.5, padding: "0 6px", height: 30, minHeight: 30 }}
+                        onClick={() => setLinuxInstallMode(mKey)}
+                      >
+                        {t(labelKey)}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Mirror selector */}
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6 }}>
+                    <button
+                      type="button"
+                      className={`kr-btn ${linuxMirror === "cn" ? "primary" : ""}`}
+                      style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
+                      onClick={() => setLinuxMirror("cn")}
+                    >
+                      {t("linuxEnroll.mirrorCn")}
+                    </button>
+                    <button
+                      type="button"
+                      className={`kr-btn ${linuxMirror === "intl" ? "primary" : ""}`}
+                      style={{ fontSize: 11.5, height: 28, minHeight: 28 }}
+                      onClick={() => setLinuxMirror("intl")}
+                    >
+                      {t("linuxEnroll.mirrorGlobal")}
+                    </button>
+                  </div>
+
+                  {/* Optional Device Name */}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <span style={{ fontSize: 11.5, color: "var(--text-secondary)", fontWeight: 600 }}>
+                      {t("linuxEnroll.nameLabel")}
+                    </span>
+                    <input
+                      className="kr-input"
+                      value={linuxPresetName}
+                      onChange={(e) => setLinuxPresetName(e.target.value)}
+                      placeholder={t("linuxEnroll.namePlaceholder")}
+                    />
+                  </div>
+
+                  {/* Optional MCP toggle */}
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 8,
+                      fontSize: 12,
+                      color: "var(--text-strong)",
+                      cursor: "pointer",
+                      userSelect: "none",
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={linuxAllowMcp}
+                      onChange={(e) => {
+                        const nextVal = e.target.checked;
+                        setLinuxAllowMcp(nextVal);
+                        if (!legacyTokenUnsupported) {
+                          void mintEnrollToken(linuxPresetName, nextVal);
+                        }
+                      }}
+                    />
+                    <span>{t("linuxEnroll.allowMcpLabel")}</span>
+                  </label>
+
+                  {legacyTokenUnsupported && (
+                    <div
+                      style={{
+                        fontSize: 11.5,
+                        color: "var(--text-secondary)",
+                        padding: "6px 8px",
+                        borderRadius: 7,
+                        background: "var(--accent-soft)",
+                      }}
+                    >
+                      {t("linuxEnroll.legacyCoreFallbackHint")}
+                    </div>
+                  )}
+                  {tokenError && (
+                    <div style={{ fontSize: 11.5, color: "var(--danger, #ef4444)" }}>
+                      {tokenError}
+                    </div>
+                  )}
+
+                  {/* Generated 1-liner terminal box */}
+                  <div
+                    style={{
+                      padding: "10px 11px",
+                      borderRadius: 9,
+                      background: "#0b0d14",
+                      border: "1px solid rgba(139, 92, 246, 0.35)",
+                      color: "#e2e8f0",
+                      fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+                      fontSize: 11.5,
+                      lineHeight: 1.55,
+                      wordBreak: "break-all",
+                      userSelect: "all",
+                    }}
+                  >
+                    {mintingToken && !enrollTokenView
+                      ? t("linuxEnroll.mintingHint")
+                      : buildLinuxInstallCommand()}
+                  </div>
+
+                  <button
+                    type="button"
+                    className="kr-btn primary"
+                    disabled={mintingToken && !enrollTokenView && !legacyTokenUnsupported}
+                    onClick={() => {
+                      const cmd = buildLinuxInstallCommand();
+                      void navigator.clipboard?.writeText(cmd).then(() => {
+                        onShowToast?.(t("linuxEnroll.copiedCmdToast"));
+                      });
+                    }}
+                  >
+                    {t("linuxEnroll.copyCmdBtn")}
+                  </button>
+
+                  {newlyOnlineNode ? (
+                    <div
+                      style={{
+                        padding: "10px 12px",
+                        borderRadius: 9,
+                        background: "rgba(16, 185, 129, 0.14)",
+                        border: "1px solid rgba(16, 185, 129, 0.45)",
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--online-text)" }}>
+                        ✓ {t("linuxEnroll.onlineTitle", { name: newlyOnlineNode.display_name })}
+                      </div>
+                      {onConnectEnrolledNode && (
+                        <div style={{ display: "flex", gap: 8 }}>
+                          <button
+                            type="button"
+                            className="kr-btn primary"
+                            style={{ flex: 1 }}
+                            onClick={() => onConnectEnrolledNode(newlyOnlineNode, true)}
+                          >
+                            {t("linuxEnroll.openTerminalBtn")}
+                          </button>
+                          {newlyOnlineNode.node_kind !== "linux_server" && (
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              style={{ flex: 1 }}
+                              onClick={() => onConnectEnrolledNode(newlyOnlineNode, false)}
+                            >
+                              {t("linuxEnroll.openControlBtn")}
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    enrollTokenView && (
+                      <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                        ● {t("linuxEnroll.waitingHint")}
+                      </div>
+                    )
+                  )}
+                </div>
+
+                {/* Secondary path: Terminal QR Code / Pairing URI (`sudo kuku login`) */}
+                <div
+                  style={{
+                    padding: "10px 12px",
+                    borderRadius: 10,
+                    border: "1px solid var(--border-subtle)",
+                    background: "var(--bg-elevated)",
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontSize: 12.5, fontWeight: 700 }}>{t("linuxEnroll.cliQrTitle")}</div>
+                    <div style={{ fontSize: 11, color: "var(--text-secondary)", marginTop: 2, lineHeight: 1.4 }}>
+                      {t("linuxEnroll.cliQrDesc")}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    style={{ flexShrink: 0, fontSize: 12 }}
+                    onClick={() => {
+                      onClose();
+                      onOpenQrScanner();
+                    }}
+                  >
+                    {t("linuxEnroll.cliQrActionBtn")}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        )}
 
         {/* ================= TAB 1: PASSWORD / 9-DIGIT PEER ID CONNECT (OFFICIAL + LAN + PRIVATE) ================= */}
         {tab === "peer_id" && (
@@ -456,41 +957,41 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
           </div>
         )}
 
-        {/* ================= TAB 3: OFFICIAL CLOUD ACCOUNT AUTO-SYNC ================= */}
+        {/* ================= TAB 4: OFFICIAL CLOUD ACCOUNT AUTO-SYNC & CLI QR PAIRING ================= */}
         {tab === "account" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {isMobile && (
-              <div
-                style={{
-                  padding: 12,
-                  borderRadius: 10,
-                  border: "1px solid var(--accent-border)",
-                  background: "var(--accent-soft)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 10,
+            <div
+              style={{
+                padding: 12,
+                borderRadius: 10,
+                border: "1px solid var(--accent-border)",
+                background: "var(--accent-soft)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 10,
+              }}
+            >
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div style={{ fontSize: 13, fontWeight: 700 }}>
+                  {isMobile ? t("kuku.qrScanDesktopBtn") : t("linuxEnroll.cliQrTitle")}
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2, lineHeight: 1.4 }}>
+                  {isMobile ? t("kuku.qrScanDesktopDesc") : t("linuxEnroll.cliQrDesc")}
+                </div>
+              </div>
+              <button
+                type="button"
+                className="kr-btn primary"
+                style={{ flexShrink: 0 }}
+                onClick={() => {
+                  onClose();
+                  onOpenQrScanner();
                 }}
               >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ fontSize: 13, fontWeight: 700 }}>{t("kuku.qrScanDesktopBtn")}</div>
-                  <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginTop: 2, lineHeight: 1.4 }}>
-                    {t("kuku.qrScanDesktopDesc")}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="kr-btn primary"
-                  style={{ flexShrink: 0 }}
-                  onClick={() => {
-                    onClose();
-                    onOpenQrScanner();
-                  }}
-                >
-                  {t("kuku.modeQrTab")}
-                </button>
-              </div>
-            )}
+                {isMobile ? t("kuku.modeQrTab") : t("linuxEnroll.cliQrActionBtn")}
+              </button>
+            </div>
 
             {account?.signed_in ? (
               <div
@@ -805,6 +1306,90 @@ export function VmSwitchGuardModal({
           </button>
           <button type="button" className="kr-btn" onClick={onCancel}>
             {t("hosts.vmGuardViewOnlyBtn")}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export interface HostKeyChangedPromptState {
+  hostId: string;
+  hostLabel: string;
+  oldFp: string;
+  newFp: string;
+}
+
+interface HostKeyChangedModalProps {
+  prompt: HostKeyChangedPromptState | null;
+  busy: boolean;
+  onRetrust: () => void;
+  onCancel: () => void;
+  t: (key: string, params?: Record<string, string | number>) => string;
+}
+
+/**
+ * Explicit, user-confirmed TOFU re-trust dialog shown when a host presents an identity key that
+ * differs from the locally pinned one (Zero Server-Trust: never re-pin silently).
+ */
+export function HostKeyChangedModal({
+  prompt,
+  busy,
+  onRetrust,
+  onCancel,
+  t,
+}: HostKeyChangedModalProps) {
+  if (!prompt) return null;
+  const fpRow = (label: string, fp: string, accent: boolean) => (
+    <div style={{ display: "flex", justifyContent: "space-between", gap: 12, fontSize: 12.5 }}>
+      <span style={{ color: "var(--text-secondary)" }}>{label}</span>
+      <code
+        style={{
+          fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+          fontWeight: 700,
+          letterSpacing: 0.5,
+          color: accent ? "var(--danger, #d14343)" : "var(--text-primary)",
+        }}
+      >
+        {fp}
+      </code>
+    </div>
+  );
+  return (
+    <div className="kr-modal-backdrop" onClick={busy ? undefined : onCancel}>
+      <div
+        className="kr-card"
+        role="alertdialog"
+        aria-modal="true"
+        style={{ width: 440, maxWidth: "100%", display: "flex", flexDirection: "column", gap: 12 }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div style={{ fontSize: 15.5, fontWeight: 700 }}>{t("errors.hostKeyChangedTitle")}</div>
+        <div style={{ fontSize: 12.5, color: "var(--text-secondary)", lineHeight: 1.55 }}>
+          {t("errors.hostKeyChangedDesc", { host: prompt.hostLabel })}
+        </div>
+        <div
+          style={{
+            display: "flex",
+            flexDirection: "column",
+            gap: 6,
+            padding: "10px 12px",
+            borderRadius: 10,
+            background: "var(--bg-subtle, rgba(127, 127, 127, 0.08))",
+          }}
+        >
+          {fpRow(t("errors.hostKeyChangedPinnedFp"), prompt.oldFp, false)}
+          {fpRow(t("errors.hostKeyChangedPresentedFp"), prompt.newFp, true)}
+        </div>
+        <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+          {t("errors.hostKeyChangedVerifyHint")}
+        </div>
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+          <button type="button" className="kr-btn" disabled={busy} onClick={onCancel}>
+            {t("errors.hostKeyChangedCancelBtn")}
+          </button>
+          <button type="button" className="kr-btn primary" disabled={busy} onClick={onRetrust}>
+            {t("errors.hostKeyChangedRetrustBtn")}
           </button>
         </div>
       </div>

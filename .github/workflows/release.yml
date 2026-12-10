@@ -1,0 +1,698 @@
+name: Multi-Platform Official Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag / 4-segment version (e.g. v0.1.8.0064)"
+        required: true
+      platforms:
+        description: "Comma-separated targets (all, ui, web-remote, core, windows, macos, ios, linux, android, android-full)"
+        required: false
+        default: "all"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  KUKU_OFFICIAL_RELEASE: "1"
+
+jobs:
+  gate-and-ui:
+    name: Version Resolve & Shared Frontend / UI OTA Bundle
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      want_ui: ${{ steps.meta.outputs.want_ui }}
+      want_web_remote: ${{ steps.meta.outputs.want_web_remote }}
+      want_macos: ${{ steps.meta.outputs.want_macos }}
+      want_core_macos: ${{ steps.meta.outputs.want_core_macos }}
+      want_ios: ${{ steps.meta.outputs.want_ios }}
+      want_windows: ${{ steps.meta.outputs.want_windows }}
+      want_core_windows: ${{ steps.meta.outputs.want_core_windows }}
+      want_linux: ${{ steps.meta.outputs.want_linux }}
+      want_core_linux: ${{ steps.meta.outputs.want_core_linux }}
+      want_android_all: ${{ steps.meta.outputs.want_android_all }}
+      want_android_full: ${{ steps.meta.outputs.want_android_full }}
+      android_flavors: ${{ steps.meta.outputs.android_flavors }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - name: Resolve 4-segment version & targeted platform flags
+        id: meta
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            RAW_TAG="${{ inputs.release_tag }}"
+            RAW_PLATS="${{ inputs.platforms }}"
+          else
+            RAW_TAG="${GITHUB_REF_NAME}"
+            TAG_ANNOT="$(git tag -l --format='%(contents:subject)' "$RAW_TAG" 2>/dev/null || true)"
+            if [[ "$TAG_ANNOT" =~ \[only:([a-z0-9_,-]+)\] ]]; then
+              RAW_PLATS="${BASH_REMATCH[1]}"
+            else
+              RAW_PLATS="all"
+            fi
+          fi
+          CLEAN_VER="${RAW_TAG#v}"
+          if [[ -z "$CLEAN_VER" && -f VERSION ]]; then
+            CLEAN_VER="$(tr -d '[:space:]' < VERSION)"
+          fi
+          CLEAN_TAG="v${CLEAN_VER}"
+
+          python3 - "$CLEAN_TAG" "$CLEAN_VER" "${RAW_PLATS:-all}" >> "$GITHUB_OUTPUT" <<'PY'
+          import sys
+          tag, ver, raw = sys.argv[1], sys.argv[2], sys.argv[3]
+          t = {x.strip().lower() for x in raw.split(",") if x.strip()}
+          if not t or "all" in t:
+              t = {"all"}
+          def has(*names):
+              return "true" if ("all" in t or any(n in t for n in names)) else "false"
+          print(f"tag={tag}")
+          print(f"version={ver}")
+          print(f"want_ui={has('ui', 'macos', 'core', 'core-macos', 'windows', 'core-windows', 'linux', 'core-linux', 'android', 'android-full')}")
+          print(f"want_web_remote={has('web-remote')}")
+          print(f"want_macos={has('macos')}")
+          print(f"want_core_macos={has('macos', 'core', 'core-macos')}")
+          print(f"want_ios={has('ios')}")
+          print(f"want_windows={has('windows')}")
+          print(f"want_core_windows={has('windows', 'core', 'core-windows')}")
+          print(f"want_linux={has('linux')}")
+          print(f"want_core_linux={has('linux', 'core', 'core-linux')}")
+          print(f"want_android_all={has('android')}")
+          print(f"want_android_full={has('android', 'android-full')}")
+          print('android_flavors=["full","controller","agent"]' if has('android') == 'true' else 'android_flavors=["full"]')
+          PY
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: web-wasm
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build clean WASM microkernel, kuku-remote frontend dist & UI OTA archive
+        run: |
+          set -euo pipefail
+          echo "${{ steps.meta.outputs.version }}" > VERSION
+          bash scripts/build-web-wasm.sh
+          pnpm install --frozen-lockfile
+          pnpm run i18n:check
+          pnpm run build
+          mkdir -p out
+          COPYFILE_DISABLE=1 tar -cf - -C dist . | gzip -n -6 > "out/ui-bundle-${{ steps.meta.outputs.version }}.tar.gz"
+          if [[ "${{ steps.meta.outputs.want_web_remote }}" == "true" ]]; then
+            pnpm run build:web
+            COPYFILE_DISABLE=1 tar -cf - -C dist-web . | gzip -n -6 > "out/web-remote-dist-${{ steps.meta.outputs.version }}.tar.gz"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shared-frontend-dist
+          path: dist
+
+      - if: steps.meta.outputs.want_ui == 'true' || steps.meta.outputs.want_web_remote == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ui-ota
+          path: out/*.tar.gz
+
+  build-macos-arm64:
+    name: macOS Apple Silicon (.dmg + CorePatch + Agent)
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_core_macos == 'true'
+    runs-on: macos-latest
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-arm64
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-frontend-dist
+          path: dist
+
+      - name: Import & verify pinned macOS Code Signing certificate
+        env:
+          KUKU_MACOS_CODESIGN_P12_B64: ${{ secrets.KUKU_MACOS_CODESIGN_P12_B64 }}
+          KUKU_MACOS_CODESIGN_PASS: ${{ secrets.KUKU_MACOS_CODESIGN_PASS }}
+        run: |
+          brew install tmux >/dev/null 2>&1 || true
+          bash scripts/import-macos-ci-cert.sh
+
+      - name: Build & sign KuKu Remote macOS (.dmg, CorePatch & Agent)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          VER="${{ needs.gate-and-ui.outputs.version }}"
+          echo "$VER" > VERSION
+          mkdir -p out
+          pnpm install --frozen-lockfile
+
+          cargo build --release --target aarch64-apple-darwin -p kuku-remote-agent -p kuku-cli
+          cp "target/aarch64-apple-darwin/release/kuku-remote-agent" "out/kuku-remote-agent-darwin-arm64"
+          cp "target/aarch64-apple-darwin/release/kuku" "out/kuku-darwin-arm64"
+          chmod 0755 "out/kuku-remote-agent-darwin-arm64" "out/kuku-darwin-arm64"
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.agent-cli" "out/kuku-remote-agent-darwin-arm64"
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.cli" "out/kuku-darwin-arm64"
+          codesign --verify --strict "out/kuku-remote-agent-darwin-arm64"
+          codesign --verify --strict "out/kuku-darwin-arm64"
+
+          ./node_modules/.bin/tauri build --bundles app --target aarch64-apple-darwin -c '{"build":{"beforeBuildCommand":""}}'
+          APP_BUNDLE="target/aarch64-apple-darwin/release/bundle/macos/KuKu Remote.app"
+          bash scripts/bundle-macos-kuku-mux.sh "$APP_BUNDLE"
+          find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
+          codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
+          codesign --verify --deep --strict "$APP_BUNDLE"
+
+          tar -cf - -C "target/aarch64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-macos-arm64-${VER}.app.tar.gz"
+
+          if [[ "${{ needs.gate-and-ui.outputs.want_macos }}" == "true" ]]; then
+            KUKU_SKIP_APP_RESIGN=1 KUKU_APP_VERSION="$VER" bash scripts/package-remote-dmg.sh \
+              "$APP_BUNDLE" \
+              "out/KuKu-Remote-${VER}-arm64.dmg"
+          fi
+
+      - name: Destroy ephemeral signing keychain
+        if: always()
+        run: |
+          if [[ -n "${KUKU_CI_TEMP_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$KUKU_CI_TEMP_KEYCHAIN" >/dev/null 2>&1 || true
+          fi
+          if [[ -n "${KUKU_CI_TEMP_SIGN_DIR:-}" ]]; then
+            rm -rf "$KUKU_CI_TEMP_SIGN_DIR" || true
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: out/*
+
+  build-ios-arm64:
+    name: iOS / iPadOS ARM64 (.ipa)
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_ios == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-arm64
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-frontend-dist
+          path: dist
+
+      - name: Build KuKu Remote iOS ARM64 (.ipa)
+        run: |
+          set -euo pipefail
+          VER="${{ needs.gate-and-ui.outputs.version }}"
+          echo "$VER" > VERSION
+          mkdir -p out
+          IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo build --release --target aarch64-apple-ios --lib -p kuku-remote-app --features tauri/custom-protocol
+          bash scripts/package-ios-ipa.sh out/KuKu-Remote-ios-arm64-unsigned.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ios-arm64
+          path: out/*.ipa
+
+  build-windows-x64:
+    name: Windows x64 (.exe + .msi + CorePatch)
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_core_windows == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        shell: bash
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x64
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-frontend-dist
+          path: dist
+
+      - name: Build KuKu Remote Windows x64
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.gate-and-ui.outputs.version }}"
+          echo "$VER" > VERSION
+          mkdir -p out
+          pnpm install --frozen-lockfile
+          cargo build --release -p kuku-cli
+          cp target/release/kuku.exe out/kuku-windows-x64.exe
+          if [[ "${{ needs.gate-and-ui.outputs.want_windows }}" == "true" ]]; then
+            ./node_modules/.bin/tauri build --bundles nsis,msi -c '{"build":{"beforeBuildCommand":""}}'
+            cp target/release/bundle/nsis/*.exe out/KuKu-Remote-windows-x64-setup.exe
+            cp target/release/bundle/msi/*.msi out/KuKu-Remote-windows-x64.msi
+          else
+            cargo build --release -p kuku-remote-app --features custom-protocol
+          fi
+          gzip -n -6 -c target/release/kuku-remote-app.exe > "out/kuku-remote-core-win-x64-${VER}.exe.gz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: out/*
+
+  build-linux-x64:
+    name: Linux x64 (.deb + .AppImage + CorePatch + Static Agent)
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_core_linux == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-x64
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-frontend-dist
+          path: dist
+
+      - name: Install Linux Tauri & musl-tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            pkg-config \
+            musl-tools \
+            file
+
+      - name: Build Linux desktop bundles, CorePatch & x86_64 static Agent
+        env:
+          NO_STRIP: "true"
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          set -euo pipefail
+          VER="${{ needs.gate-and-ui.outputs.version }}"
+          echo "$VER" > VERSION
+          mkdir -p out
+          cargo build --release --target x86_64-unknown-linux-musl -p kuku-remote-agent -p kuku-cli
+          cp target/x86_64-unknown-linux-musl/release/kuku-remote-agent out/kuku-remote-agent-linux-x86_64
+          cp target/x86_64-unknown-linux-musl/release/kuku out/kuku-linux-x86_64
+          cp scripts/install-linux.sh out/install.sh
+          chmod 0755 out/kuku-remote-agent-linux-x86_64 out/kuku-linux-x86_64 out/install.sh
+
+          pnpm install --frozen-lockfile
+          if [[ "${{ needs.gate-and-ui.outputs.want_linux }}" == "true" ]]; then
+            ./node_modules/.bin/tauri build --bundles deb,appimage -c '{"build":{"beforeBuildCommand":""}}'
+            cp target/release/bundle/deb/*.deb out/KuKu-Remote-linux-amd64.deb
+            cp target/release/bundle/appimage/*.AppImage out/KuKu-Remote-linux-x86_64.AppImage
+            chmod 0755 out/KuKu-Remote-linux-x86_64.AppImage
+            gzip -n -6 -c out/KuKu-Remote-linux-x86_64.AppImage > "out/kuku-remote-core-linux-x64-${VER}.gz"
+          else
+            ./node_modules/.bin/tauri build --bundles appimage -c '{"build":{"beforeBuildCommand":""}}'
+            APPIMG_PATH="$(find target/release/bundle/appimage -maxdepth 1 -name '*.AppImage' | head -n 1)"
+            gzip -n -6 -c "$APPIMG_PATH" > "out/kuku-remote-core-linux-x64-${VER}.gz"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x64
+          path: out/*
+
+  build-linux-arm64-agent:
+    name: Linux ARM64 Native Static Agent (musl)
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_core_linux == 'true'
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-arm64-agent
+
+      - name: Build static aarch64 musl kuku-remote-agent & kuku CLI
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          echo "${{ needs.gate-and-ui.outputs.version }}" > VERSION
+          mkdir -p out
+          cargo build --release --target aarch64-unknown-linux-musl -p kuku-remote-agent -p kuku-cli
+          cp target/aarch64-unknown-linux-musl/release/kuku-remote-agent out/kuku-remote-agent-linux-aarch64
+          cp target/aarch64-unknown-linux-musl/release/kuku out/kuku-linux-aarch64
+          chmod 0755 out/kuku-remote-agent-linux-aarch64 out/kuku-linux-aarch64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-arm64-agent
+          path: out/*
+
+  build-android-flavors:
+    name: Android Signed APK (${{ matrix.flavor }})
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_android_full == 'true'
+    runs-on: ubuntu-24.04
+    environment: release-signing
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        flavor: ${{ fromJson(needs.gate-and-ui.outputs.android_flavors) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android NDK 27 & Build-Tools 35
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDK_MANAGER="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1)"
+          if [[ -z "$SDK_MANAGER" ]]; then
+            echo "ERROR: sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+          (yes || true) | "$SDK_MANAGER" --sdk_root="$SDK_ROOT" \
+            "platform-tools" \
+            "platforms;android-36" \
+            "platforms;android-35" \
+            "build-tools;36.0.0" \
+            "build-tools;35.0.0" \
+            "ndk;27.0.12077973" >/dev/null
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$SDK_ROOT/ndk/27.0.12077973" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-${{ matrix.flavor }}
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-frontend-dist
+          path: dist
+
+      - name: Initialize Tauri Android & wire ${{ matrix.flavor }} flavor
+        env:
+          KUKU_ANDROID_FLAVOR: ${{ matrix.flavor }}
+        run: |
+          set -euo pipefail
+          echo "${{ needs.gate-and-ui.outputs.version }}" > VERSION
+          pnpm install --frozen-lockfile
+          ./node_modules/.bin/tauri android init --ci
+          ./node_modules/.bin/tauri icon src-tauri/icons/brand-fullbleed.svg
+          python3 scripts/ci_setup_android_flavors.py "${{ matrix.flavor }}"
+
+      - name: Build, enforce permissions & sign Android APK (${{ matrix.flavor }})
+        env:
+          KUKU_ANDROID_KEYSTORE_B64: ${{ secrets.KUKU_ANDROID_KEYSTORE_B64 }}
+          KUKU_ANDROID_KEYSTORE_PASS: ${{ secrets.KUKU_ANDROID_KEYSTORE_PASS }}
+          KUKU_ANDROID_KEY_ALIAS: ${{ secrets.KUKU_ANDROID_KEY_ALIAS }}
+          KUKU_ANDROID_KEY_PASS: ${{ secrets.KUKU_ANDROID_KEY_PASS }}
+        run: |
+          set -euo pipefail
+          FLAVOR="${{ matrix.flavor }}"
+          mkdir -p out
+          if [[ -z "${KUKU_ANDROID_KEYSTORE_B64:-}" ]]; then
+            echo "ERROR: KUKU_ANDROID_KEYSTORE_B64 secret is required! Random CI keystores are strictly forbidden." >&2
+            exit 1
+          fi
+          mkdir -p "${HOME}/.gradle/init.d"
+          cat > "${HOME}/.gradle/init.d/maven-mirror.gradle" <<'GRADLE_INIT'
+          gradle.beforeSettings { settings ->
+              settings.pluginManagement.repositories { repoHandler ->
+                  repoHandler.maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                  repoHandler.gradlePluginPortal()
+                  repoHandler.google()
+                  repoHandler.mavenCentral()
+              }
+          }
+          allprojects {
+              buildscript.repositories { repoHandler ->
+                  def gcs = repoHandler.maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                  repoHandler.remove(gcs)
+                  repoHandler.add(0, gcs)
+              }
+              repositories { repoHandler ->
+                  def gcs = repoHandler.maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2") }
+                  repoHandler.remove(gcs)
+                  repoHandler.add(0, gcs)
+              }
+          }
+          GRADLE_INIT
+          for attempt in 1 2 3; do
+            if KUKU_ANDROID_FLAVOR="$FLAVOR" ./node_modules/.bin/tauri android build --apk --split-per-abi --target aarch64 -c '{"build":{"beforeBuildCommand":""}}'; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              exit 1
+            fi
+            echo "Retrying Android Gradle build (attempt $((attempt + 1))/3) after transient mirror/network error..."
+            sleep 20
+          done
+
+          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n 1)"
+          if [[ -z "$RAW_APK" ]]; then
+            echo "ERROR: Release APK for '$FLAVOR' was not produced by Gradle!" >&2
+            exit 1
+          fi
+
+          if [[ "$FLAVOR" == "controller" ]]; then
+            PERMS="$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump permissions "$RAW_APK" || true)"
+            echo "$PERMS"
+            for forbidden in BIND_ACCESSIBILITY_SERVICE SYSTEM_ALERT_WINDOW REQUEST_INSTALL_PACKAGES FOREGROUND_SERVICE_MEDIA_PROJECTION QUERY_ALL_PACKAGES FOREGROUND_SERVICE_CONNECTED_DEVICE REQUEST_IGNORE_BATTERY_OPTIMIZATIONS RECORD_AUDIO; do
+              if echo "$PERMS" | grep -q "$forbidden"; then
+                echo "ERROR: Store controller APK leaked forbidden permission: $forbidden" >&2
+                exit 1
+              fi
+            done
+          fi
+
+          KEYSTORE="$(mktemp "${RUNNER_TEMP:-/tmp}/kuku-ks.XXXXXX")"
+          ALIGNED="$(mktemp "${RUNNER_TEMP:-/tmp}/kuku-aligned.XXXXXX.apk")"
+          trap 'rm -f "$KEYSTORE" "$ALIGNED"' EXIT
+
+          printf "%s" "$KUKU_ANDROID_KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE"
+          KS_PASS="${KUKU_ANDROID_KEYSTORE_PASS:?KUKU_ANDROID_KEYSTORE_PASS is required}"
+          KEY_ALIAS="${KUKU_ANDROID_KEY_ALIAS:-kukulocal}"
+          KEY_PASS="${KUKU_ANDROID_KEY_PASS:-$KS_PASS}"
+
+          "$ANDROID_HOME/build-tools/35.0.0/zipalign" -f -p 4 "$RAW_APK" "$ALIGNED"
+          OUT_APK="out/kuku-remote-${FLAVOR}-android-arm64.apk"
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" sign \
+            --ks "$KEYSTORE" --ks-pass "pass:${KS_PASS}" --ks-key-alias "$KEY_ALIAS" --key-pass "pass:${KEY_PASS}" \
+            --out "$OUT_APK" "$ALIGNED"
+
+          CERT_INFO="$("$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$OUT_APK")"
+          echo "$CERT_INFO"
+          EXPECTED_DIGEST="3882b74929a47b1fd5abe214fcef97c9831650576b0966acc5165e1f1eba204c"
+          if ! echo "$CERT_INFO" | grep -qi "$EXPECTED_DIGEST"; then
+            echo "ERROR: Signed APK certificate SHA-256 mismatch! Expected $EXPECTED_DIGEST" >&2
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android-${{ matrix.flavor }}
+          path: out/*.apk
+
+  publish-release:
+    name: Attest Provenance & Publish GitHub Release
+    needs:
+      - gate-and-ui
+      - build-macos-arm64
+      - build-ios-arm64
+      - build-windows-x64
+      - build-linux-x64
+      - build-linux-arm64-agent
+      - build-android-flavors
+    if: >-
+      !failure() && !cancelled() && (
+        needs.gate-and-ui.result == 'success'
+      )
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: artifacts
+
+      - name: Stage release files & compute SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          find artifacts -type f -exec mv {} release-files/ \;
+          if [[ -z "$(ls -A release-files)" ]]; then
+            echo "ERROR: Zero release artifacts were produced!" >&2
+            exit 1
+          fi
+          (
+            cd release-files
+            for f in *; do
+              sha256sum "$f" > "${f}.sha256"
+            done
+            sha256sum -- * | grep -v '\.sha256$' > SHA256SUMS.txt
+          )
+          ls -lh release-files/
+          cat release-files/SHA256SUMS.txt
+
+      - name: Generate cryptographic GitHub Build Provenance Attestation
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "release-files/*"
+
+      - name: Publish to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.gate-and-ui.outputs.tag }}
+          name: "KuKu Remote ${{ needs.gate-and-ui.outputs.tag }}"
+          generate_release_notes: true
+          files: release-files/*

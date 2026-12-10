@@ -390,8 +390,10 @@ pub(crate) fn parse_ppm_p6_to_rgba(ppm: &[u8]) -> Result<(u32, u32, Vec<u8>), St
         }
         if maxval == 255 {
             for (src, dst) in payload[..needed]
-                .chunks_exact(3)
-                .zip(rgba.chunks_exact_mut(4))
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
             {
                 dst[0] = src[0];
                 dst[1] = src[1];
@@ -400,8 +402,10 @@ pub(crate) fn parse_ppm_p6_to_rgba(ppm: &[u8]) -> Result<(u32, u32, Vec<u8>), St
             }
         } else {
             for (src, dst) in payload[..needed]
-                .chunks_exact(3)
-                .zip(rgba.chunks_exact_mut(4))
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
             {
                 dst[0] = ((u32::from(src[0]) * 255 + maxval / 2) / maxval) as u8;
                 dst[1] = ((u32::from(src[1]) * 255 + maxval / 2) / maxval) as u8;
@@ -417,8 +421,10 @@ pub(crate) fn parse_ppm_p6_to_rgba(ppm: &[u8]) -> Result<(u32, u32, Vec<u8>), St
             return Err("truncated 16-bit PPM P6 raster".into());
         }
         for (src, dst) in payload[..needed]
-            .chunks_exact(6)
-            .zip(rgba.chunks_exact_mut(4))
+            .as_chunks::<6>()
+            .0
+            .iter()
+            .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
         {
             let r16 = u16::from_be_bytes([src[0], src[1]]) as u32;
             let g16 = u16::from_be_bytes([src[2], src[3]]) as u32;
@@ -487,7 +493,12 @@ pub(crate) fn swizzle_bgra_to_rgba_into(
                 let s_row = &src[y * stride..y * stride + min_row];
                 let d_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
                 if is_rgbx {
-                    for (s, d) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+                    for (s, d) in s_row
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
+                    {
                         d[0] = s[0];
                         d[1] = s[1];
                         d[2] = s[2];
@@ -516,7 +527,12 @@ pub(crate) fn swizzle_bgra_to_rgba_into(
             for y in 0..height {
                 let s_row = &src[y * stride..y * stride + min_row];
                 let d_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
-                for (s, d) in s_row.chunks_exact(3).zip(d_row.chunks_exact_mut(4)) {
+                for (s, d) in s_row
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
+                {
                     if is_rgb {
                         d[0] = s[0];
                         d[1] = s[1];
@@ -547,8 +563,13 @@ pub(crate) fn swizzle_bgra_to_rgba_into(
             for y in 0..height {
                 let s_row = &src[y * stride..y * stride + min_row];
                 let d_row = &mut dst[y * dst_row_bytes..(y + 1) * dst_row_bytes];
-                for (s, d) in s_row.chunks_exact(2).zip(d_row.chunks_exact_mut(4)) {
-                    let px = u16::from_le_bytes([s[0], s[1]]);
+                for (&s, d) in s_row
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(d_row.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    let px = u16::from_le_bytes(s);
                     let r5 = ((px >> 11) & 0x1F) as u8;
                     let g6 = ((px >> 5) & 0x3F) as u8;
                     let b5 = (px & 0x1F) as u8;
@@ -3223,8 +3244,9 @@ impl Drop for X11InputConn {
 
 #[cfg(target_os = "linux")]
 static LINUX_XTEST_CONN: OnceLock<Mutex<Option<X11InputConn>>> = OnceLock::new();
-#[cfg(target_os = "linux")]
-static LINUX_PIXEL_SCROLL_ACCUM: OnceLock<Mutex<(f32, f32)>> = OnceLock::new();
+#[cfg(any(target_os = "linux", test))]
+static LINUX_PIXEL_SCROLL_ACCUM: std::sync::OnceLock<std::sync::Mutex<(f32, f32)>> =
+    std::sync::OnceLock::new();
 
 #[cfg(target_os = "linux")]
 fn with_xtest_conn<F, R>(mut f: F) -> Option<R>
@@ -3267,7 +3289,7 @@ mod sys_uinput {
     pub const O_CLOEXEC: c_int = 0o2_000_000;
 
     unsafe extern "C" {
-        pub fn open(pathname: *const c_char, flags: c_int) -> c_int;
+        pub fn open(pathname: *const c_char, flags: c_int, ...) -> c_int;
         pub fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
         pub fn write(fd: c_int, buf: *const c_void, count: usize) -> isize;
         pub fn close(fd: c_int) -> c_int;
@@ -3802,35 +3824,102 @@ fn spawn_fire_and_forget(bin: &str, args: &[&str]) -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn compute_wheel_clicks(line_units: bool, dx: f32, dy: f32) -> (i32, i32) {
+    if !dx.is_finite() || !dy.is_finite() {
+        return (0, 0);
+    }
+    // KRP wire `dx < 0` means scroll RIGHT (`-WebEvent.deltaX`), whereas Linux `REL_HWHEEL > 0`
+    // and X11 `Button 7` (`sx > 0`) mean scroll RIGHT -> negate `dx` across all Linux tiers.
+    let eff_dx = -dx;
     if line_units {
-        let vx = if dx.abs() < 0.05 {
+        let vx = if eff_dx.abs() < 0.05 {
             0
         } else {
-            dx.round().clamp(-12.0, 12.0) as i32
+            let r = eff_dx.round().clamp(-12.0, 12.0) as i32;
+            if r != 0 {
+                r
+            } else if eff_dx > 0.0 {
+                1
+            } else {
+                -1
+            }
         };
         let vy = if dy.abs() < 0.05 {
             0
         } else {
-            dy.round().clamp(-12.0, 12.0) as i32
+            let r = dy.round().clamp(-12.0, 12.0) as i32;
+            if r != 0 {
+                r
+            } else if dy > 0.0 {
+                1
+            } else {
+                -1
+            }
         };
         return (vx, vy);
     }
-    let acc_lk = LINUX_PIXEL_SCROLL_ACCUM.get_or_init(|| Mutex::new((0.0, 0.0)));
+    let acc_lk = LINUX_PIXEL_SCROLL_ACCUM.get_or_init(|| std::sync::Mutex::new((0.0, 0.0)));
     let Ok(mut acc) = acc_lk.lock() else {
         return (
-            (dx / 32.0).round().clamp(-12.0, 12.0) as i32,
+            (eff_dx / 32.0).round().clamp(-12.0, 12.0) as i32,
             (dy / 32.0).round().clamp(-12.0, 12.0) as i32,
         );
     };
-    acc.0 = (acc.0 + dx).clamp(-640.0, 640.0);
-    acc.1 = (acc.1 + dy).clamp(-640.0, 640.0);
-    let step_x = (acc.0 / 32.0).trunc() as i32;
-    let step_y = (acc.1 / 32.0).trunc() as i32;
-    acc.0 -= (step_x as f32) * 32.0;
-    acc.1 -= (step_y as f32) * 32.0;
-    (step_x.clamp(-12, 12), step_y.clamp(-12, 12))
+    let step_x = if eff_dx.abs() >= 32.0 {
+        acc.0 = 0.0;
+        (eff_dx / 32.0).round().clamp(-12.0, 12.0) as i32
+    } else if eff_dx.abs() < 0.01 {
+        0
+    } else {
+        if acc.0 * eff_dx < 0.0 {
+            acc.0 = 0.0;
+        }
+        acc.0 = (acc.0 + eff_dx).clamp(-640.0, 640.0);
+        let s = (acc.0 / 32.0).trunc() as i32;
+        acc.0 -= (s as f32) * 32.0;
+        s.clamp(-12, 12)
+    };
+    let step_y = if dy.abs() >= 32.0 {
+        acc.1 = 0.0;
+        (dy / 32.0).round().clamp(-12.0, 12.0) as i32
+    } else if dy.abs() < 0.01 {
+        0
+    } else {
+        if acc.1 * dy < 0.0 {
+            acc.1 = 0.0;
+        }
+        acc.1 = (acc.1 + dy).clamp(-640.0, 640.0);
+        let s = (acc.1 / 32.0).trunc() as i32;
+        acc.1 -= (s as f32) * 32.0;
+        s.clamp(-12, 12)
+    };
+    (step_x, step_y)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn validate_linux_sys_power_state(
+    power_state_raw: &str,
+    power_disk_raw: Option<&str>,
+    hibernate: bool,
+) -> Result<(), String> {
+    let has_token = |want: &str| power_state_raw.split_whitespace().any(|t| t == want);
+    if hibernate {
+        if !has_token("disk")
+            || power_disk_raw.is_some_and(|d| d.contains("[disabled]"))
+        {
+            return Err(
+                "CAPABILITY_UNSUPPORTED: Linux kernel /sys/power/state does not support hibernation ('disk') on this host (swap/resume may not be configured)"
+                    .into(),
+            );
+        }
+    } else if !has_token("mem") && !has_token("freeze") && !has_token("standby") {
+        return Err(
+            "CAPABILITY_UNSUPPORTED: Linux kernel /sys/power/state does not support system sleep ('mem'/'freeze') on this host"
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 /// Best-effort release of all held keyboard modifiers on Linux hosts (`docs/11` §8.4).
@@ -4044,31 +4133,10 @@ fn dispatch_input_cli_fallback(
             Ok(())
         }
         KrpInputPacket::Multitouch { normalized, slots } => {
-            if let Some(slot) = slots.first() {
-                let (nx, ny) = if *normalized {
-                    (slot.x as i32, slot.y as i32)
-                } else {
-                    (
-                        ((slot.x as u64 * 65_535) / u64::from(monitor.width.max(1))) as i32,
-                        ((slot.y as u64 * 65_535) / u64::from(monitor.height.max(1))) as i32,
-                    )
-                };
-                let btns = if slot.tracking_id < 0 || slot.pressure == 0 {
-                    0u8
-                } else {
-                    0x01u8
-                };
-                return dispatch_input_cli_fallback(
-                    monitor,
-                    state,
-                    &KrpInputPacket::PointerMouse {
-                        relative: false,
-                        buttons: btns,
-                        x_or_dx: nx,
-                        y_or_dy: ny,
-                    },
-                    None,
-                );
+            if let Some(synthetic) =
+                super::translate_desktop_multitouch_packet(monitor, state, *normalized, slots)
+            {
+                return dispatch_input_cli_fallback(monitor, state, &synthetic, None);
             }
             Ok(())
         }
@@ -4143,13 +4211,53 @@ fn try_dispatch_via_uinput(
         KrpInputPacket::HidKey {
             usb_hid_usage,
             pressed,
+            modifiers,
             ..
         } => {
             let Some(ev_kc) = hid_usage_to_linux_evdev_keycode(*usb_hid_usage) else {
                 return true;
             };
+            let transient_mask = if *pressed && !(0xE0..=0xE7).contains(usb_hid_usage) {
+                *modifiers & !state.held_modifier_mask
+            } else {
+                0
+            };
             with_uinput_injector(|inj| {
-                if inj.inject_key(ev_kc, *pressed) {
+                if transient_mask != 0 {
+                    use uinput_abi::{EV_KEY, LinuxInputEvent};
+                    const EV_MODS: [(u8, u16); 8] = [
+                        (0x01, 29),
+                        (0x02, 42),
+                        (0x04, 56),
+                        (0x08, 125),
+                        (0x10, 97),
+                        (0x20, 54),
+                        (0x40, 100),
+                        (0x80, 126),
+                    ];
+                    let mut active = Vec::with_capacity(4);
+                    for &(bit, mk) in &EV_MODS {
+                        if (transient_mask & bit) != 0 {
+                            active.push(mk);
+                        }
+                    }
+                    let mut seq = Vec::with_capacity((active.len() * 2 + 1) * 2);
+                    for &mk in &active {
+                        seq.push(LinuxInputEvent::new(EV_KEY, mk, 1));
+                        seq.push(LinuxInputEvent::syn_report());
+                    }
+                    seq.push(LinuxInputEvent::new(EV_KEY, ev_kc, 1));
+                    seq.push(LinuxInputEvent::syn_report());
+                    for &mk in active.iter().rev() {
+                        seq.push(LinuxInputEvent::new(EV_KEY, mk, 0));
+                        seq.push(LinuxInputEvent::syn_report());
+                    }
+                    if LinuxUinputInjector::write_events_raw(inj.fd, &seq) {
+                        Ok(())
+                    } else {
+                        Err(())
+                    }
+                } else if inj.inject_key(ev_kc, *pressed) {
                     Ok(())
                 } else {
                     Err(())
@@ -4350,13 +4458,52 @@ fn try_dispatch_via_xtest(
         KrpInputPacket::HidKey {
             usb_hid_usage,
             pressed,
+            modifiers,
             ..
         } => {
             let Some(keysym) = hid_usage_to_x11_keysym(*usb_hid_usage) else {
                 return true;
             };
+            let transient_mask = if *pressed && !(0xE0..=0xE7).contains(usb_hid_usage) {
+                *modifiers & !state.held_modifier_mask
+            } else {
+                0
+            };
             with_xtest_conn(|conn| {
-                if conn.send_key_sym(keysym, *pressed) {
+                if transient_mask != 0 {
+                    const X11_MODS: [(u8, u32); 8] = [
+                        (0x01, 0xFFE3),
+                        (0x02, 0xFFE1),
+                        (0x04, 0xFFE9),
+                        (0x08, 0xFFEB),
+                        (0x10, 0xFFE4),
+                        (0x20, 0xFFE2),
+                        (0x40, 0xFFEA),
+                        (0x80, 0xFFEC),
+                    ];
+                    let mut mod_kcs = Vec::with_capacity(4);
+                    for &(bit, ks) in &X11_MODS {
+                        if (transient_mask & bit) != 0
+                            && let Some(kc) = conn.resolve_keycode(ks)
+                        {
+                            mod_kcs.push(kc);
+                        }
+                    }
+                    let Some(main_kc) = conn.resolve_keycode(keysym) else {
+                        return Err(());
+                    };
+                    let (_, had_err) = conn.x11.with_error_trap(|| unsafe {
+                        for &kc in &mod_kcs {
+                            let _ = (conn.xtst.fake_key)(conn.dpy, kc, 1, 0);
+                        }
+                        let _ = (conn.xtst.fake_key)(conn.dpy, main_kc, 1, 0);
+                        for &kc in mod_kcs.iter().rev() {
+                            let _ = (conn.xtst.fake_key)(conn.dpy, kc, 0, 0);
+                        }
+                        let _ = (conn.x11.flush)(conn.dpy);
+                    });
+                    if had_err { Err(()) } else { Ok(()) }
+                } else if conn.send_key_sym(keysym, *pressed) {
                     Ok(())
                 } else {
                     Err(())
@@ -4471,6 +4618,7 @@ pub fn dispatch_input(
     if matches!(packet, KrpInputPacket::ReleaseAll) {
         let held_btns = state.last_buttons;
         state.last_buttons = 0;
+        state.multitouch_down = false;
         state.held_modifier_mask = 0;
         #[cfg(target_os = "linux")]
         if !cfg!(test) {
@@ -4507,30 +4655,10 @@ pub fn dispatch_input(
     #[cfg(target_os = "linux")]
     {
         if let KrpInputPacket::Multitouch { normalized, slots } = packet {
-            if let Some(slot) = slots.first() {
-                let (nx, ny) = if *normalized {
-                    (slot.x as i32, slot.y as i32)
-                } else {
-                    (
-                        ((slot.x as u64 * 65_535) / u64::from(monitor.width.max(1))) as i32,
-                        ((slot.y as u64 * 65_535) / u64::from(monitor.height.max(1))) as i32,
-                    )
-                };
-                let buttons = if slot.tracking_id < 0 || slot.pressure == 0 {
-                    0u8
-                } else {
-                    0x01u8
-                };
-                return dispatch_input(
-                    monitor,
-                    state,
-                    &KrpInputPacket::PointerMouse {
-                        relative: false,
-                        buttons,
-                        x_or_dx: nx,
-                        y_or_dy: ny,
-                    },
-                );
+            if let Some(synthetic) =
+                super::translate_desktop_multitouch_packet(monitor, state, *normalized, slots)
+            {
+                return dispatch_input(monitor, state, &synthetic);
             }
             return Ok(());
         }
@@ -4674,171 +4802,401 @@ fn inject_combo_with_fallback(
     Err("desktop_key_combo_unavailable".into())
 }
 
+#[cfg(target_os = "linux")]
+fn schedule_linux_power_suspend(hibernate: bool) -> Result<String, String> {
+    let power_state = std::fs::read_to_string("/sys/power/state").map_err(|e| {
+        format!("CAPABILITY_UNSUPPORTED: unable to read /sys/power/state on Linux host: {e}")
+    })?;
+    let power_disk = std::fs::read_to_string("/sys/power/disk").ok();
+    validate_linux_sys_power_state(&power_state, power_disk.as_deref(), hibernate)?;
+
+    if !command_exists("systemctl") && !command_exists("loginctl") {
+        return Err(
+            "CAPABILITY_UNSUPPORTED: neither systemctl nor loginctl is available to trigger power suspend"
+                .into(),
+        );
+    }
+    sync_host_power_keepawake(false, 0);
+    if !cfg!(test) {
+        let verb = if hibernate { "hibernate" } else { "suspend" };
+        let _ = std::thread::Builder::new()
+            .name("kuku-linux-pwr".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(800));
+                let ok = Command::new("systemctl")
+                    .arg(verb)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success());
+                if !ok {
+                    let _ = Command::new("loginctl")
+                        .arg(verb)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status();
+                }
+            });
+    }
+    Ok(format!(
+        "scheduled Linux {} (800ms flush delay)",
+        if hibernate { "hibernate" } else { "sleep" }
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn inject_linux_hid_chord(
+    modifiers: u8,
+    usb_hid_usage: u16,
+    canonical: &str,
+) -> Result<String, String> {
+    if cfg!(test) {
+        if hid_usage_to_x11_keysym(usb_hid_usage).is_none()
+            && hid_usage_to_linux_evdev_keycode(usb_hid_usage).is_none()
+        {
+            return Err(format!(
+                "INVALID_ARGUMENT: key '{canonical}' (HID 0x{usb_hid_usage:02X}) has no Linux keycode mapping"
+            ));
+        }
+        return Ok(format!("sent {canonical}"));
+    }
+    let main_x11 = hid_usage_to_x11_keysym(usb_hid_usage);
+    let main_ev = hid_usage_to_linux_evdev_keycode(usb_hid_usage);
+    if main_x11.is_none() && main_ev.is_none() {
+        return Err(format!(
+            "INVALID_ARGUMENT: key '{canonical}' (HID 0x{usb_hid_usage:02X}) has no Linux keycode mapping"
+        ));
+    }
+
+    const MOD_SPECS: [(u8, u16, u32, &str, u16); 8] = [
+        (kuku_proto::HID_MOD_LCTRL, 0xE0, 0xFFE3, "Control_L", 29),
+        (kuku_proto::HID_MOD_LSHIFT, 0xE1, 0xFFE1, "Shift_L", 42),
+        (kuku_proto::HID_MOD_LALT, 0xE2, 0xFFE9, "Alt_L", 56),
+        (kuku_proto::HID_MOD_LMETA, 0xE3, 0xFFEB, "Super_L", 125),
+        (kuku_proto::HID_MOD_RCTRL, 0xE4, 0xFFE4, "Control_R", 97),
+        (kuku_proto::HID_MOD_RSHIFT, 0xE5, 0xFFE2, "Shift_R", 54),
+        (kuku_proto::HID_MOD_RALT, 0xE6, 0xFFEA, "Alt_R", 100),
+        (kuku_proto::HID_MOD_RMETA, 0xE7, 0xFFEC, "Super_R", 126),
+    ];
+
+    let mut mods_x11: Vec<u32> = Vec::with_capacity(4);
+    let mut xdo_parts: Vec<String> = Vec::with_capacity(5);
+    let mut ev_mods: Vec<u16> = Vec::with_capacity(4);
+    for &(bit, mod_hid, ks, xdo_name, ev_kc) in &MOD_SPECS {
+        if (modifiers & bit) != 0 && mod_hid != usb_hid_usage {
+            mods_x11.push(ks);
+            xdo_parts.push(xdo_name.to_owned());
+            ev_mods.push(ev_kc);
+        }
+    }
+    if let Some(ks) = main_x11 {
+        xdo_parts.push(format!("0x{ks:04x}"));
+    }
+    let xdo_combo = xdo_parts.join("+");
+
+    let mut ydo_owned: Vec<String> = Vec::with_capacity(ev_mods.len() * 2 + 2);
+    if let Some(ev_kc) = main_ev {
+        for &m in &ev_mods {
+            ydo_owned.push(format!("{m}:1"));
+        }
+        ydo_owned.push(format!("{ev_kc}:1"));
+        ydo_owned.push(format!("{ev_kc}:0"));
+        for &m in ev_mods.iter().rev() {
+            ydo_owned.push(format!("{m}:0"));
+        }
+    }
+    let ydo_refs: Vec<&str> = ydo_owned.iter().map(String::as_str).collect();
+    inject_combo_with_fallback(&mods_x11, main_x11, &xdo_combo, &ydo_refs)?;
+    Ok(format!("sent {canonical}"))
+}
+
 pub fn send_key_combo(combo: &str) -> Result<String, String> {
-    let lower = combo.trim().to_ascii_lowercase();
-    if lower == "release_all_modifiers" || lower == "release_all" {
+    use kuku_proto::ParsedKeyAction;
+
+    let parsed = kuku_proto::parse_key_chord(combo, &[])
+        .map_err(|e| format!("INVALID_ARGUMENT: {e}"))?;
+    if matches!(parsed, ParsedKeyAction::SystemMacro("release_all_modifiers")) {
         release_all_modifiers();
         return Ok("released all modifiers".into());
     }
     #[cfg(target_os = "linux")]
     {
-        match lower.as_str() {
-            "lock_screen" | "win_l" => {
-                if run_command_stdout_bounded(
-                    "loginctl",
-                    &["lock-session"],
-                    Duration::from_millis(900),
-                    1024,
-                )
-                .is_some()
-                    || spawn_fire_and_forget("xdg-screensaver", &["lock"])
-                {
-                    return Ok("locked Linux session".into());
+        match parsed {
+            ParsedKeyAction::SystemMacro(macro_name) => match macro_name {
+                "lock_screen" => {
+                    if cfg!(test) {
+                        return Ok("locked Linux session".into());
+                    }
+                    if run_command_stdout_bounded(
+                        "loginctl",
+                        &["lock-session"],
+                        Duration::from_millis(900),
+                        1024,
+                    )
+                    .is_some()
+                        || spawn_fire_and_forget("xdg-screensaver", &["lock"])
+                    {
+                        return Ok("locked Linux session".into());
+                    }
+                    inject_combo_with_fallback(
+                        &[0xFFEB],
+                        Some(0x006C),
+                        "Super_L+l",
+                        &["125:1", "38:1", "38:0", "125:0"],
+                    )?;
+                    Ok("sent Super+L lock shortcut".into())
                 }
-                inject_combo_with_fallback(&[0xFFEB], Some(0x006C), "Super_L+l", &["125:1", "38:1", "38:0", "125:0"])?;
-                Ok("sent Super+L lock shortcut".into())
-            }
-            "wake_screen" => {
-                if has_x11_env() && command_exists("xset") {
-                    let _ = spawn_fire_and_forget("xset", &["dpms", "force", "on"]);
-                    let _ = spawn_fire_and_forget("xset", &["s", "reset"]);
+                "wake_screen" => {
+                    if !cfg!(test) && has_x11_env() && command_exists("xset") {
+                        let _ = spawn_fire_and_forget("xset", &["dpms", "force", "on"]);
+                        let _ = spawn_fire_and_forget("xset", &["s", "reset"]);
+                    }
+                    Ok("woke Linux display".into())
                 }
-                Ok("woke Linux display".into())
-            }
-            "ctrl_alt_del" | "task_manager" | "force_quit" => {
-                inject_combo_with_fallback(
-                    &[0xFFE3, 0xFFE9],
-                    Some(0xFFFF),
-                    "Control_L+Alt_L+Delete",
-                    &["29:1", "56:1", "111:1", "111:0", "56:0", "29:0"],
-                )?;
-                Ok("sent Ctrl+Alt+Delete".into())
-            }
-            "alt_tab" | "cmd_tab" => {
-                inject_combo_with_fallback(
-                    &[0xFFE9],
-                    Some(0xFF09),
-                    "Alt_L+Tab",
-                    &["56:1", "15:1", "15:0", "56:0"],
-                )?;
-                Ok("sent Alt+Tab".into())
-            }
-            "super" | "win" | "mission_control" | "win_tab" | "cmd_space" | "spotlight" => {
-                inject_combo_with_fallback(&[0xFFEB], None, "Super_L", &["125:1", "125:0"])?;
-                Ok("sent Super".into())
-            }
-            "win_d" | "show_desktop" => {
-                inject_combo_with_fallback(
-                    &[0xFFEB],
-                    Some(0x0064),
-                    "Super_L+d",
-                    &["125:1", "32:1", "32:0", "125:0"],
-                )?;
-                Ok("sent Super+D".into())
-            }
-            "alt_f4" | "close_window" | "cmd_w" => {
-                inject_combo_with_fallback(
-                    &[0xFFE9],
-                    Some(0xFFC1),
-                    "Alt_L+F4",
-                    &["56:1", "62:1", "62:0", "56:0"],
-                )?;
-                Ok("sent Alt+F4".into())
-            }
-            "screenshot" => {
-                inject_combo_with_fallback(&[0xFF61], None, "Print", &["99:1", "99:0"])?;
-                Ok("sent PrintScreen".into())
-            }
-            "ctrl_c" | "cmd_c" | "copy" => {
-                inject_combo_with_fallback(
-                    &[0xFFE3],
-                    Some(0x0063),
-                    "Control_L+c",
-                    &["29:1", "46:1", "46:0", "29:0"],
-                )?;
-                Ok("sent Ctrl+C".into())
-            }
-            "ctrl_x" | "cmd_x" | "cut" => {
-                inject_combo_with_fallback(
-                    &[0xFFE3],
-                    Some(0x0078),
-                    "Control_L+x",
-                    &["29:1", "45:1", "45:0", "29:0"],
-                )?;
-                Ok("sent Ctrl+X".into())
-            }
-            "ctrl_v" | "cmd_v" | "paste" => {
-                inject_combo_with_fallback(
-                    &[0xFFE3],
-                    Some(0x0076),
-                    "Control_L+v",
-                    &["29:1", "47:1", "47:0", "29:0"],
-                )?;
-                Ok("sent Ctrl+V".into())
-            }
-            "ctrl_a" | "cmd_a" | "select_all" => {
-                inject_combo_with_fallback(
-                    &[0xFFE3],
-                    Some(0x0061),
-                    "Control_L+a",
-                    &["29:1", "30:1", "30:0", "29:0"],
-                )?;
-                Ok("sent Ctrl+A".into())
-            }
-            "ctrl_z" | "cmd_z" | "undo" => {
-                inject_combo_with_fallback(
-                    &[0xFFE3],
-                    Some(0x007A),
-                    "Control_L+z",
-                    &["29:1", "44:1", "44:0", "29:0"],
-                )?;
-                Ok("sent Ctrl+Z".into())
-            }
-            "ctrl_y" | "cmd_shift_z" | "redo" => {
-                inject_combo_with_fallback(
-                    &[0xFFE3, 0xFFE1],
-                    Some(0x007A),
-                    "Control_L+Shift_L+z",
-                    &["29:1", "42:1", "44:1", "44:0", "42:0", "29:0"],
-                )?;
-                Ok("sent Ctrl+Shift+Z".into())
-            }
-            "ctrl_s" | "cmd_s" | "save" => {
-                inject_combo_with_fallback(
-                    &[0xFFE3],
-                    Some(0x0073),
-                    "Control_L+s",
-                    &["29:1", "31:1", "31:0", "29:0"],
-                )?;
-                Ok("sent Ctrl+S".into())
-            }
-            "ctrl_f" | "cmd_f" | "find" => {
-                inject_combo_with_fallback(
-                    &[0xFFE3],
-                    Some(0x0066),
-                    "Control_L+f",
-                    &["29:1", "33:1", "33:0", "29:0"],
-                )?;
-                Ok("sent Ctrl+F".into())
-            }
-            "host_mute_on" => {
-                if !spawn_fire_and_forget("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "1"]) {
-                    let _ = spawn_fire_and_forget("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "1"]);
+                "ctrl_alt_del" | "task_manager" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3, 0xFFE9],
+                            Some(0xFFFF),
+                            "Control_L+Alt_L+Delete",
+                            &["29:1", "56:1", "111:1", "111:0", "56:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+Alt+Delete".into())
                 }
-                Ok("muted Linux audio output".into())
-            }
-            "host_mute_off" => {
-                if !spawn_fire_and_forget("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "0"]) {
-                    let _ = spawn_fire_and_forget("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "0"]);
+                "mission_control" | "start_menu" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFEB],
+                            None,
+                            "Super_L",
+                            &["125:1", "125:0"],
+                        )?;
+                    }
+                    Ok("sent Super".into())
                 }
-                Ok("unmuted Linux audio output".into())
-            }
-            other => Err(format!("unsupported Linux key combo '{other}'")),
+                "show_desktop" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFEB],
+                            Some(0x0064),
+                            "Super_L+d",
+                            &["125:1", "32:1", "32:0", "125:0"],
+                        )?;
+                    }
+                    Ok("sent Super+D".into())
+                }
+                "close_window" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE9],
+                            Some(0xFFC1),
+                            "Alt_L+F4",
+                            &["56:1", "62:1", "62:0", "56:0"],
+                        )?;
+                    }
+                    Ok("sent Alt+F4".into())
+                }
+                "minimize_window" => {
+                    if cfg!(test) {
+                        return Ok("minimized Linux active window".into());
+                    }
+                    if !is_wayland_session() && has_x11_env() {
+                        if command_exists("xdotool")
+                            && run_command_stdout_bounded(
+                                "xdotool",
+                                &["getactivewindow", "windowminimize"],
+                                Duration::from_millis(600),
+                                512,
+                            )
+                            .is_some()
+                        {
+                            return Ok("minimized active X11 window via xdotool".into());
+                        }
+                        if command_exists("wmctrl")
+                            && run_command_stdout_bounded(
+                                "wmctrl",
+                                &["-r", ":ACTIVE:", "-b", "add,hidden"],
+                                Duration::from_millis(600),
+                                512,
+                            )
+                            .is_some()
+                        {
+                            return Ok("minimized active X11 window via wmctrl".into());
+                        }
+                    }
+                    let de = non_empty_env("XDG_CURRENT_DESKTOP")
+                        .unwrap_or_default()
+                        .to_ascii_uppercase();
+                    if de.contains("KDE") || de.contains("XFCE") || de.contains("MATE") {
+                        inject_combo_with_fallback(
+                            &[0xFFE9],
+                            Some(0xFFC6),
+                            "Alt_L+F9",
+                            &["56:1", "67:1", "67:0", "56:0"],
+                        )?;
+                        Ok("sent Alt+F9 (minimize window)".into())
+                    } else {
+                        inject_combo_with_fallback(
+                            &[0xFFEB],
+                            Some(0x0068),
+                            "Super_L+h",
+                            &["125:1", "35:1", "35:0", "125:0"],
+                        )?;
+                        Ok("sent Super+H (minimize window)".into())
+                    }
+                }
+                "screenshot" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(&[0xFF61], None, "Print", &["99:1", "99:0"])?;
+                    }
+                    Ok("sent PrintScreen".into())
+                }
+                "notifications" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFEB],
+                            Some(0x0076),
+                            "Super_L+v",
+                            &["125:1", "47:1", "47:0", "125:0"],
+                        )?;
+                    }
+                    Ok("sent Super+V (notifications)".into())
+                }
+                "copy" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3],
+                            Some(0x0063),
+                            "Control_L+c",
+                            &["29:1", "46:1", "46:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+C".into())
+                }
+                "cut" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3],
+                            Some(0x0078),
+                            "Control_L+x",
+                            &["29:1", "45:1", "45:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+X".into())
+                }
+                "paste" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3],
+                            Some(0x0076),
+                            "Control_L+v",
+                            &["29:1", "47:1", "47:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+V".into())
+                }
+                "select_all" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3],
+                            Some(0x0061),
+                            "Control_L+a",
+                            &["29:1", "30:1", "30:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+A".into())
+                }
+                "undo" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3],
+                            Some(0x007A),
+                            "Control_L+z",
+                            &["29:1", "44:1", "44:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+Z".into())
+                }
+                "redo" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3],
+                            Some(0x0079),
+                            "Control_L+y",
+                            &["29:1", "21:1", "21:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+Y".into())
+                }
+                "save" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3],
+                            Some(0x0073),
+                            "Control_L+s",
+                            &["29:1", "31:1", "31:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+S".into())
+                }
+                "find" => {
+                    if !cfg!(test) {
+                        inject_combo_with_fallback(
+                            &[0xFFE3],
+                            Some(0x0066),
+                            "Control_L+f",
+                            &["29:1", "33:1", "33:0", "29:0"],
+                        )?;
+                    }
+                    Ok("sent Ctrl+F".into())
+                }
+                "host_mute_on" => {
+                    if !cfg!(test)
+                        && !spawn_fire_and_forget(
+                            "pactl",
+                            &["set-sink-mute", "@DEFAULT_SINK@", "1"],
+                        )
+                    {
+                        let _ = spawn_fire_and_forget(
+                            "wpctl",
+                            &["set-mute", "@DEFAULT_AUDIO_SINK@", "1"],
+                        );
+                    }
+                    Ok("muted Linux audio output".into())
+                }
+                "host_mute_off" => {
+                    if !cfg!(test)
+                        && !spawn_fire_and_forget(
+                            "pactl",
+                            &["set-sink-mute", "@DEFAULT_SINK@", "0"],
+                        )
+                    {
+                        let _ = spawn_fire_and_forget(
+                            "wpctl",
+                            &["set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
+                        );
+                    }
+                    Ok("unmuted Linux audio output".into())
+                }
+                "sleep" => schedule_linux_power_suspend(false),
+                "hibernate" => schedule_linux_power_suspend(true),
+                other => Err(format!(
+                    "CAPABILITY_UNSUPPORTED: system macro '{other}' is unavailable on Linux"
+                )),
+            },
+            ParsedKeyAction::HidChord {
+                modifiers,
+                usb_hid_usage,
+                canonical,
+            } => inject_linux_hid_chord(modifiers, usb_hid_usage, &canonical),
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Err("desktop_key_combo_unsupported".into())
+        Err("CAPABILITY_UNSUPPORTED: desktop_key_combo_unsupported".into())
     }
 }
 
@@ -4846,7 +5204,12 @@ pub fn send_key_combo(combo: &str) -> Result<String, String> {
 // 6. Non-Blocking Clipboard & Session Lock State
 // ============================================================================
 
+#[cfg_attr(test, allow(unreachable_code))]
 pub fn get_clipboard() -> Result<String, String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_get();
+    }
     #[cfg(target_os = "linux")]
     {
         if !has_gui_session() {
@@ -4885,7 +5248,12 @@ pub fn get_clipboard() -> Result<String, String> {
     }
 }
 
+#[cfg_attr(test, allow(unreachable_code))]
 pub fn set_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_set(text);
+    }
     #[cfg(target_os = "linux")]
     {
         if !has_gui_session() {
@@ -5058,7 +5426,7 @@ pub fn list_monitor_display_modes(
         if !unique.contains(&cur) {
             unique.push(cur);
         }
-        unique.sort_by(|a, b| (b.0 as u64 * b.1 as u64).cmp(&(a.0 as u64 * a.1 as u64)));
+        unique.sort_by_key(|a| std::cmp::Reverse(a.0 as u64 * a.1 as u64));
         let modes = unique
             .into_iter()
             .take(40)
@@ -5684,5 +6052,42 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         let x11_missing =
             format_linux_permission_hint(true, false, true, true, false).expect("missing x11 input hint");
         assert!(x11_missing.contains("sudo usermod -aG input $USER"));
+    }
+
+    #[test]
+    fn linux_wheel_horizontal_direction_drift_and_power_preflight_are_exact() {
+        // KRP `dx < 0` = scroll RIGHT -> `sx > 0` (`Button 7` / `REL_HWHEEL > 0`)
+        assert_eq!(compute_wheel_clicks(true, -2.0, 0.0), (2, 0));
+        assert_eq!(compute_wheel_clicks(true, 2.0, -3.0), (-2, -3));
+
+        // Seed sub-step residual (`+20.0`), then verify `|dy| >= 32.0` has ZERO accumulator drift
+        let _ = compute_wheel_clicks(false, 0.0, 20.0);
+        assert_eq!(compute_wheel_clicks(false, -64.0, -128.0), (2, -4));
+
+        // Linux `/sys/power/state` preflight
+        assert!(validate_linux_sys_power_state("freeze mem disk\n", Some("[platform] shutdown reboot\n"), true).is_ok());
+        assert!(validate_linux_sys_power_state("freeze mem\n", None, false).is_ok());
+        assert!(
+            validate_linux_sys_power_state("freeze mem\n", None, true)
+                .unwrap_err()
+                .starts_with("CAPABILITY_UNSUPPORTED:")
+        );
+        assert!(
+            validate_linux_sys_power_state("freeze mem disk\n", Some("[disabled]\n"), true)
+                .unwrap_err()
+                .starts_with("CAPABILITY_UNSUPPORTED:")
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(send_key_combo("ctrl_m").unwrap(), "sent ctrl+m");
+            assert_eq!(send_key_combo("redo").unwrap(), "sent Ctrl+Y");
+            assert!(send_key_combo("minimize_window").is_ok());
+        }
+        assert!(
+            send_key_combo("bogus_nonexistent_chord")
+                .unwrap_err()
+                .starts_with("INVALID_ARGUMENT:")
+        );
     }
 }

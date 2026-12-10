@@ -3,6 +3,7 @@ import {
   copyTextSafe,
   getCurrentWindowLabel,
   isIosClient,
+  isWebControllerRuntime,
   listenHostEvent as listen,
   pasteTextSafe,
   remoteApi,
@@ -10,7 +11,7 @@ import {
 } from "./api/remote";
 import { CrispFrameRenderer } from "./utils/crispCanvas";
 import { logDiag } from "./utils/diagLogger";
-import { localizeRemoteError } from "./utils/errorLocalizer";
+import { localizeRemoteError, parseHostKeyChangedError } from "./utils/errorLocalizer";
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
 import {
   HardwareH264StreamDecoder,
@@ -80,6 +81,9 @@ import {
 import { AboutAndFeedbackModal } from "./components/AboutAndFeedbackModal";
 import {
   AddDeviceModal,
+  type AddDeviceTab,
+  HostKeyChangedModal,
+  type HostKeyChangedPromptState,
   PinPromptModal,
   VmSwitchGuardModal,
   type LivePendingAuthState,
@@ -90,6 +94,7 @@ import {
   MobileQrScannerModal,
 } from "./components/QrLoginAndScanModals";
 import { ControlCenterSsoSection } from "./components/ControlCenterSsoSection";
+import { WebLoginPersistenceToggle } from "./components/WebLocalStateCard";
 import { QuickExitController } from "./utils/quickExitDetector";
 import {
   loadStageShortcutPreferences,
@@ -141,6 +146,7 @@ import type {
   SelfHostedRelayNode,
   StreamQualityPreset,
 } from "./types/remote";
+import { resolveStreamQualityWire } from "./types/remote";
 
 type QueryWindowView =
   | { kind: "main" }
@@ -305,7 +311,7 @@ export default function App() {
   const [aboutModalOpen, setAboutModalOpen] = useState(false);
   const [aboutInitialTab, setAboutInitialTab] = useState<"about" | "feedback" | "history">("about");
   const [aboutInitialCategory, setAboutInitialCategory] = useState<string | undefined>(undefined);
-  const [addDeviceInitialTab, setAddDeviceInitialTab] = useState<"peer_id" | "lan" | "account">("peer_id");
+  const [addDeviceInitialTab, setAddDeviceInitialTab] = useState<AddDeviceTab>("peer_id");
   const [agentPinDraft, setAgentPinDraft] = useState("");
   const apkFileInputRef = useRef<HTMLInputElement | null>(null);
   const genericFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -342,6 +348,19 @@ export default function App() {
   const cachedCanvasRectRef = useRef<DOMRect | null>(null);
   const cachedStageRectRef = useRef<DOMRect | null>(null);
   const cachedWrapRectRef = useRef<DOMRect | null>(null);
+  const lastStageRectSampleMsRef = useRef<number>(0);
+  const hadDomPointerLockRef = useRef<boolean>(false);
+  const pendingNativeWarpRef = useRef<{
+    at: number;
+    targetX: number;
+    targetY: number;
+  } | null>(null);
+  const unlockedOverflowHoverRef = useRef<{
+    active: boolean;
+    localViewX: number;
+    localViewY: number;
+    buttons: number;
+  }>({ active: false, localViewX: 0, localViewY: 0, buttons: 0 });
   const heldFloatingButtonsRef = useRef<number>(0);
   const lastDesktopPosRef = useRef<{ x: number; y: number }>({ x: 32768, y: 32768 });
   const pendingMouseHoverRef = useRef<{ hostId: string; buttons: number; px: number; py: number } | null>(null);
@@ -606,6 +625,9 @@ export default function App() {
     () => new Set()
   );
   const [vmSwitchPrompt, setVmSwitchPrompt] = useState<VmSwitchGuardState | null>(null);
+  const [hostKeyChangedPrompt, setHostKeyChangedPrompt] =
+    useState<HostKeyChangedPromptState | null>(null);
+  const [hostKeyRetrustBusy, setHostKeyRetrustBusy] = useState(false);
 
   const [apps, setApps] = useState<RemoteAppEntry[]>([]);
   const [loadingApps, setLoadingApps] = useState(false);
@@ -639,8 +661,13 @@ export default function App() {
   );
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [canvasRemountKey, setCanvasRemountKey] = useState<number>(0);
+  const canvasForce2dRef = useRef<boolean>(false);
+  const canvasWebglRemountStreakRef = useRef<number>(0);
+  const lastCanvasRemountAtRef = useRef<number>(0);
   const lastSeqRef = useRef<number>(0);
   const renderedFramesInSessionRef = useRef<number>(0);
+  const lastStageUserInputAtRef = useRef<number>(0);
   const h264CodecRef = useRef<H264CodecSupport | null>(null);
   const h264RuntimeFailedRef = useRef<boolean>(false);
   const hevcRuntimeFailedRef = useRef<boolean>(false);
@@ -720,7 +747,6 @@ export default function App() {
   useEffect(() => {
     if (
       isMobileClient() ||
-      isStandaloneSession ||
       windowView.kind === "host-guard" ||
       windowView.kind === "crash"
     ) {
@@ -728,6 +754,7 @@ export default function App() {
     }
     let cancelled = false;
     const pollMcpStates = () => {
+      if (isStandaloneSession) return;
       void remoteApi
         .getMcpControlStates()
         .then((list) => {
@@ -736,10 +763,43 @@ export default function App() {
         .catch(() => {});
     };
     pollMcpStates();
-    const timer = window.setInterval(pollMcpStates, 2000);
+    const timer = isStandaloneSession ? null : window.setInterval(pollMcpStates, 2000);
+    const onMcpPauseChanged = () => pollMcpStates();
+    window.addEventListener("kuku-mcp-pause-changed", onMcpPauseChanged);
+    const onEmergencyPauseKeyDown = (ev: KeyboardEvent) => {
+      if (
+        (ev.ctrlKey || ev.metaKey) &&
+        ev.altKey &&
+        ev.shiftKey &&
+        (ev.code === "KeyP" || ev.key === "P" || ev.key === "p")
+      ) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        void (async () => {
+          try {
+            const states = await remoteApi.getMcpControlStates().catch(() => []);
+            const nextPaused = !states.some((s) => s.paused);
+            const targetHostIds = Array.from(
+              new Set(["__global__", ...states.map((s) => s.host_id).filter(Boolean)])
+            );
+            await Promise.all(
+              targetHostIds.map((hid) =>
+                remoteApi.setMcpHumanPause(hid, nextPaused).catch(() => null)
+              )
+            );
+            window.dispatchEvent(new CustomEvent("kuku-mcp-pause-changed"));
+          } catch {
+            // ignore transient IPC errors
+          }
+        })();
+      }
+    };
+    window.addEventListener("keydown", onEmergencyPauseKeyDown, true);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearInterval(timer);
+      window.removeEventListener("kuku-mcp-pause-changed", onMcpPauseChanged);
+      window.removeEventListener("keydown", onEmergencyPauseKeyDown, true);
     };
   }, [isStandaloneSession, windowView.kind]);
 
@@ -1528,8 +1588,18 @@ export default function App() {
   );
 
   const formatConnectError = useCallback(
-    (err: unknown): string => localizeRemoteError(err, t),
-    [t]
+    (err: unknown): string => {
+      const keyChanged = parseHostKeyChangedError(err);
+      if (keyChanged) {
+        const label =
+          cloudNodes.find((n) => n.device_id === keyChanged.hostId)?.display_name ??
+          bookmarks.find((b) => b.host_id === keyChanged.hostId)?.host_name ??
+          keyChanged.hostId;
+        setHostKeyChangedPrompt({ ...keyChanged, hostLabel: label || keyChanged.hostId });
+      }
+      return localizeRemoteError(err, t);
+    },
+    [bookmarks, cloudNodes, t]
   );
 
   const activateConnectedHost = useCallback(
@@ -2490,17 +2560,54 @@ export default function App() {
     refreshHosts,
   ]);
 
+  const activeHostId = activeHost?.host_id ?? null;
+  const activeHostConnected = activeHost?.connected ?? false;
+  const activeTargetId = activeTarget?.id ?? null;
+  const activeTargetStatus = activeTarget?.status ?? null;
+  const activeTargetRefresh = activeTarget?.refresh_rate ?? 60;
+  const targetStreamFps = userStreamFps ?? Math.min(144, Math.max(60, activeTargetRefresh));
+  const latestQualityConfigRef = useRef<{
+    qualityPreset: StreamQualityPreset;
+    customBitrateMbps: number | null;
+    userStreamFps: number | null;
+    targetStreamFps: number;
+  }>({
+    qualityPreset,
+    customBitrateMbps,
+    userStreamFps,
+    targetStreamFps,
+  });
+  latestQualityConfigRef.current = {
+    qualityPreset,
+    customBitrateMbps,
+    userStreamFps,
+    targetStreamFps,
+  };
+  const activeHostIdRef = useRef<string | null>(activeHostId);
+  activeHostIdRef.current = activeHostId;
+  const activeTargetIdRef = useRef<string | null>(activeTargetId);
+  activeTargetIdRef.current = activeTargetId;
+  const activeHostObjRef = useRef(activeHost);
+  activeHostObjRef.current = activeHost;
+  const activeTargetObjRef = useRef(activeTarget);
+  activeTargetObjRef.current = activeTarget;
+  const tFuncRef = useRef(t);
+  tFuncRef.current = t;
+
   // L3 keyboard-to-multitouch real-time dispatcher when a KeymapProfile HUD is activated.
   useEffect(() => {
-    if (!activeKeymap || !activeHost || !activeTarget) return;
+    if (!activeKeymap || !activeHostId || !activeTargetId) return;
     const held = heldKeysRef.current;
 
     const dispatchJoystickVector = () => {
+      const hostNow = activeHostObjRef.current;
+      const targetNow = activeTargetObjRef.current;
+      if (!hostNow || !targetNow) return;
       const joy = activeKeymap.bindings.find((b) => b.action.kind === "joystick")?.action;
       if (!joy || joy.kind !== "joystick") return;
       const dx = (held.has("KeyD") ? 1 : 0) - (held.has("KeyA") ? 1 : 0);
       const dy = (held.has("KeyS") ? 1 : 0) - (held.has("KeyW") ? 1 : 0);
-      void remoteApi.sendRemoteDomainEvent(activeHost.host_id, activeTarget.id, {
+      void remoteApi.sendRemoteDomainEvent(hostNow.host_id, targetNow.id, {
         ...joy,
         dx,
         dy,
@@ -2511,6 +2618,9 @@ export default function App() {
       code === "KeyW" || code === "KeyA" || code === "KeyS" || code === "KeyD";
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      const hostNow = activeHostObjRef.current;
+      const targetNow = activeTargetObjRef.current;
+      if (!hostNow || !targetNow) return;
       const targetEl = e.target as HTMLElement | null;
       const tag = targetEl?.tagName?.toLowerCase();
       if (
@@ -2523,6 +2633,9 @@ export default function App() {
         return;
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (!viewOnlyModeRef.current) {
+        lastStageUserInputAtRef.current = performance.now();
+      }
       held.add(e.code);
       if (isWasd(e.code)) {
         e.preventDefault();
@@ -2538,7 +2651,7 @@ export default function App() {
               : b.action.kind === "aimed_skill"
               ? { ...b.action, active: true }
               : b.action;
-          void remoteApi.sendRemoteDomainEvent(activeHost.host_id, activeTarget.id, act);
+          void remoteApi.sendRemoteDomainEvent(hostNow.host_id, targetNow.id, act);
         }
       }
     };
@@ -2547,6 +2660,9 @@ export default function App() {
       if (!held.has(e.code)) return;
       e.preventDefault();
       held.delete(e.code);
+      const hostNow = activeHostObjRef.current;
+      const targetNow = activeTargetObjRef.current;
+      if (!hostNow || !targetNow) return;
       if (isWasd(e.code)) {
         dispatchJoystickVector();
         return;
@@ -2554,12 +2670,12 @@ export default function App() {
       for (const b of activeKeymap.bindings) {
         if (b.trigger === e.code) {
           if (b.action.kind === "tap") {
-            void remoteApi.sendRemoteDomainEvent(activeHost.host_id, activeTarget.id, {
+            void remoteApi.sendRemoteDomainEvent(hostNow.host_id, targetNow.id, {
               ...b.action,
               pressed: false,
             });
           } else if (b.action.kind === "rapid_tap") {
-            void remoteApi.sendRemoteDomainEvent(activeHost.host_id, activeTarget.id, {
+            void remoteApi.sendRemoteDomainEvent(hostNow.host_id, targetNow.id, {
               kind: "tap",
               slot: b.action.slot,
               x_norm: b.action.x_norm,
@@ -2567,7 +2683,7 @@ export default function App() {
               pressed: false,
             });
           } else if (b.action.kind === "auto_click") {
-            void remoteApi.sendRemoteDomainEvent(activeHost.host_id, activeTarget.id, {
+            void remoteApi.sendRemoteDomainEvent(hostNow.host_id, targetNow.id, {
               kind: "tap",
               slot: b.action.slot,
               x_norm: b.action.x_norm,
@@ -2575,7 +2691,7 @@ export default function App() {
               pressed: false,
             });
           } else if (b.action.kind === "aimed_skill") {
-            void remoteApi.sendRemoteDomainEvent(activeHost.host_id, activeTarget.id, {
+            void remoteApi.sendRemoteDomainEvent(hostNow.host_id, targetNow.id, {
               ...b.action,
               active: false,
             });
@@ -2591,7 +2707,7 @@ export default function App() {
       window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", handleKeyUp);
     };
-  }, [activeKeymap, activeHost, activeTarget]);
+  }, [activeKeymap, activeHostId, activeTargetId]);
 
   const activeIsDesktop = Boolean(
     activeTarget &&
@@ -2600,17 +2716,6 @@ export default function App() {
         activeTarget.capabilities.node_kind === "mac_os_desktop" ||
         activeTarget.capabilities.node_kind === "linux_desktop")
   );
-
-  const activeHostId = activeHost?.host_id ?? null;
-  const activeHostConnected = activeHost?.connected ?? false;
-  const activeTargetId = activeTarget?.id ?? null;
-  const activeTargetStatus = activeTarget?.status ?? null;
-  const activeTargetRefresh = activeTarget?.refresh_rate ?? 60;
-  const targetStreamFps = userStreamFps ?? Math.min(144, Math.max(60, activeTargetRefresh));
-  const activeHostIdRef = useRef<string | null>(activeHostId);
-  activeHostIdRef.current = activeHostId;
-  const activeTargetIdRef = useRef<string | null>(activeTargetId);
-  activeTargetIdRef.current = activeTargetId;
 
   const exitRelativeMouseLock = useCallback(
     (hostIdOverride?: string | null, targetIdOverride?: string | null) => {
@@ -2624,6 +2729,8 @@ export default function App() {
       }, 80);
       relativeMouseLockedRef.current = false;
       nativePointerLockActiveRef.current = false;
+      hadDomPointerLockRef.current = false;
+      pendingNativeWarpRef.current = null;
       setRelativeMouseLocked(false);
       relRemainderRef.current = { x: 0, y: 0 };
       edgeCompRemainderRef.current = { x: 0, y: 0 };
@@ -2642,12 +2749,12 @@ export default function App() {
             // ignore
           }
         }
-      }
-      const hid = hostIdOverride ?? activeHostIdRef.current;
-      const tid = targetIdOverride ?? activeTargetIdRef.current;
-      if (hid && tid) {
-        void remoteApi.setRemoteCursorCapture(hid, tid, false).catch(() => {});
-        void remoteApi.releaseRemoteModifiers(hid, tid).catch(() => {});
+        const hid = hostIdOverride ?? activeHostIdRef.current;
+        const tid = targetIdOverride ?? activeTargetIdRef.current;
+        if (hid && tid) {
+          void remoteApi.setRemoteCursorCapture(hid, tid, false).catch(() => {});
+          void remoteApi.releaseRemoteModifiers(hid, tid).catch(() => {});
+        }
       }
     },
     []
@@ -2671,9 +2778,19 @@ export default function App() {
       nativePointerLockActiveRef.current = true;
       relativeMouseLockedRef.current = true;
       setRelativeMouseLocked(true);
-      return;
+      const isMacHostOs =
+        typeof navigator !== "undefined" &&
+        /\bMac/i.test(navigator.platform || navigator.userAgent);
+      // On macOS, `CGAssociateMouseAndMouseCursorPosition(false)` already freezes cursor coordinates
+      // while streaming unbounded hardware deltas. On Windows (WebView2 `ClipCursor`) and Linux,
+      // `ClipCursor` alone only confines the OS cursor to the window rectangle — so also request
+      // raw `unadjustedMovement` DOM Pointer Lock (`WM_INPUT` / XInput2) for infinite 360° travel!
+      if (isMacHostOs) {
+        return;
+      }
+    } else {
+      nativePointerLockActiveRef.current = false;
     }
-    nativePointerLockActiveRef.current = false;
     const canvas = canvasRef.current;
     if (!canvas) return;
     try {
@@ -2683,7 +2800,11 @@ export default function App() {
       const maybePromise = req?.call(canvas, { unadjustedMovement: true });
       if (maybePromise && typeof (maybePromise as Promise<void>).catch === "function") {
         await (maybePromise as Promise<void>).catch(() => {
-          canvas.requestPointerLock?.();
+          try {
+            canvas.requestPointerLock?.();
+          } catch {
+            // ignore; `pendingNativeWarpRef` recenter fallback handles non-DOM-locked Windows/Linux
+          }
         });
       }
     } catch {
@@ -2717,11 +2838,16 @@ export default function App() {
 
   // General HID keyboard dispatch when viewing a remote screen without an active game keymap HUD.
   // For Windows/macOS desktop targets, forward full USB HID Page 0x07 keyboard + modifier state.
+  // NOTE: Depends on stable primitive IDs (`activeHostId`, `activeTargetId`) rather than `activeHost` /
+  // `activeTarget` object references so the 2.5s `refreshHosts()` poll never tears down held keys or
+  // fires spurious `releaseRemoteModifiers` packets while viewing a remote desktop!
+  const hasStandaloneReq = Boolean(standaloneReq);
+  const activeTargetNodeKind = activeTarget?.capabilities.node_kind ?? null;
   useEffect(() => {
-    if (activeKeymap || !activeHost || !activeTarget) return;
+    if (activeKeymap || !activeHostId || !activeTargetId) return;
     const stageVisible =
       windowView.kind === "vm" ||
-      Boolean(standaloneReq) ||
+      hasStandaloneReq ||
       (windowView.kind === "main" && activeSection === "stage");
     if (!stageVisible) return;
 
@@ -2737,7 +2863,7 @@ export default function App() {
       ArrowUp: 0x52,
     };
     const fullHidKeyboard =
-      activeIsDesktop || activeTarget.capabilities.node_kind === "kuku_vm_instance";
+      activeIsDesktop || activeTargetNodeKind === "kuku_vm_instance";
     const macChordTimers = new Map<string, number>();
 
     const clearMacChordTimer = (code: string) => {
@@ -2753,32 +2879,46 @@ export default function App() {
         if (usage < 0xe0) {
           clearMacChordTimer(code);
           heldHidUsagesRef.current.delete(code);
-          void remoteApi.sendRemoteHidKey(activeHost.host_id, usage, false, 0);
+          void remoteApi.sendRemoteHidKey(activeHostId, usage, false, 0);
         }
       }
     };
 
-    const releaseAllHeldKeys = () => {
+    const releaseAllHeldKeys = (forceRemoteRelease = false) => {
       for (const tId of macChordTimers.values()) {
         window.clearTimeout(tId);
       }
       macChordTimers.clear();
+      const hadActiveInput =
+        forceRemoteRelease ||
+        heldHidUsagesRef.current.size > 0 ||
+        stickyModifiersRef.current !== 0 ||
+        heldEdgeModifiersRef.current !== 0 ||
+        heldMouseButtonsRef.current !== 0 ||
+        heldFloatingButtonsRef.current !== 0 ||
+        spacePanHeldRef.current;
       if (spacePanHeldRef.current) {
         spacePanHeldRef.current = false;
         setSpacePanHeld(false);
       }
       for (const u of heldHidUsagesRef.current.values()) {
-        void remoteApi.sendRemoteHidKey(activeHost.host_id, u, false, 0);
+        void remoteApi.sendRemoteHidKey(activeHostId, u, false, 0);
       }
       heldHidUsagesRef.current.clear();
       if (stickyModifiersRef.current !== 0) {
         stickyModifiersRef.current = 0;
         setStickyModifiers(0);
       }
-      void remoteApi.releaseRemoteModifiers(activeHost.host_id, activeTarget.id).catch(() => {});
+      if (hadActiveInput) {
+        void remoteApi.releaseRemoteModifiers(activeHostId, activeTargetId).catch(() => {});
+      }
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      const hostNow = activeHostObjRef.current;
+      const targetNow = activeTargetObjRef.current;
+      if (!hostNow || !targetNow) return;
+      const tNow = tFuncRef.current;
       const targetEl = e.target as HTMLElement | null;
       const tag = targetEl?.tagName?.toLowerCase();
       if (
@@ -2799,25 +2939,25 @@ export default function App() {
         if (quickAction.kind === "unlock_ctrl") {
           e.preventDefault();
           e.stopPropagation();
-          releaseAllHeldKeys();
-          exitRelativeMouseLock(activeHost.host_id, activeTarget.id);
-          showStageHudToast(t("stage.hudMouseUnlocked"), 650);
+          releaseAllHeldKeys(true);
+          exitRelativeMouseLock(hostNow.host_id, targetNow.id);
+          showStageHudToast(tNow("stage.hudMouseUnlocked"), 650);
           return;
         }
         if (quickAction.kind === "esc_stage1_unlock_and_arm") {
           e.preventDefault();
           e.stopPropagation();
-          releaseAllHeldKeys();
-          exitRelativeMouseLock(activeHost.host_id, activeTarget.id);
+          releaseAllHeldKeys(true);
+          exitRelativeMouseLock(hostNow.host_id, targetNow.id);
           revealStageToolbarTemporarily(3200);
-          showStageHudToast(t("stage.hudMouseUnlockedEscArmed"), 3000);
+          showStageHudToast(tNow("stage.hudMouseUnlockedEscArmed"), 3000);
           return;
         }
         if (quickAction.kind === "esc_stage2_exit_stage") {
           e.preventDefault();
           e.stopPropagation();
-          releaseAllHeldKeys();
-          exitRelativeMouseLock(activeHost.host_id, activeTarget.id);
+          releaseAllHeldKeys(true);
+          exitRelativeMouseLock(hostNow.host_id, targetNow.id);
           setForceExitFullscreenNonce((n) => n + 1);
           void remoteApi.setWindowFullscreen(false).catch(() => {});
           if (windowView.kind === "vm") {
@@ -2835,16 +2975,16 @@ export default function App() {
           !e.metaKey &&
           !e.shiftKey &&
           (e.code === "KeyM" || e.key === "m" || e.key === "M") &&
-          activeHost.targets.length > 1
+          hostNow.targets.length > 1
         ) {
           e.preventDefault();
           e.stopImmediatePropagation();
-          releaseAllHeldKeys();
-          const curIdx = activeHost.targets.findIndex((tg) => tg.id === activeTarget.id);
+          releaseAllHeldKeys(true);
+          const curIdx = hostNow.targets.findIndex((tg) => tg.id === targetNow.id);
           const nextTg =
-            activeHost.targets[(curIdx >= 0 ? curIdx + 1 : 0) % activeHost.targets.length];
+            hostNow.targets[(curIdx >= 0 ? curIdx + 1 : 0) % hostNow.targets.length];
           if (nextTg) {
-            handleSelectStageTargetRef.current?.(activeHost, nextTg);
+            handleSelectStageTargetRef.current?.(hostNow, nextTg);
           }
           return;
         }
@@ -2902,7 +3042,7 @@ export default function App() {
               };
               stageViewportStateRef.current = nextState;
               setStageViewportState(nextState);
-              showStageHudToast(t("stage.scaleAdaptiveBtn"), 650);
+              showStageHudToast(tNow("stage.scaleAdaptiveBtn"), 650);
               return;
             }
           }
@@ -2937,6 +3077,7 @@ export default function App() {
       const rawUsage = fullHidKeyboard ? codeToHidUsage(e.code) : ANDROID_HID_MAP[e.code];
       if (rawUsage !== undefined) {
         e.preventDefault();
+        lastStageUserInputAtRef.current = performance.now();
         const rawMods = activeIsDesktop
           ? keyboardEventModifiersMask(e) | stickyModifiersRef.current
           : 0;
@@ -2945,7 +3086,7 @@ export default function App() {
           ? adaptHidForTargetDesktop(
               rawUsage,
               rawMods,
-              activeTarget.capabilities.node_kind,
+              targetNow.capabilities.node_kind,
               smartMacWinMap
             )
           : { usage: rawUsage, modifiers: rawMods };
@@ -2958,7 +3099,7 @@ export default function App() {
             if (prevCode !== e.code && prevUsage < 0xe0) {
               clearMacChordTimer(prevCode);
               heldHidUsagesRef.current.delete(prevCode);
-              void remoteApi.sendRemoteHidKey(activeHost.host_id, prevUsage, false, rawMods);
+              void remoteApi.sendRemoteHidKey(hostNow.host_id, prevUsage, false, rawMods);
             }
           }
         }
@@ -2968,7 +3109,7 @@ export default function App() {
           heldHidUsagesRef.current.set(e.code, adapted.usage);
         }
         void remoteApi.sendRemoteHidKey(
-          activeHost.host_id,
+          hostNow.host_id,
           adapted.usage,
           true,
           adapted.modifiers,
@@ -2983,7 +3124,7 @@ export default function App() {
             macChordTimers.delete(codeSnap);
             if (heldHidUsagesRef.current.get(codeSnap) === usageSnap) {
               heldHidUsagesRef.current.delete(codeSnap);
-              void remoteApi.sendRemoteHidKey(activeHost.host_id, usageSnap, false, modsSnap);
+              void remoteApi.sendRemoteHidKey(activeHostId, usageSnap, false, modsSnap);
             }
           }, 65);
           macChordTimers.set(codeSnap, timerId);
@@ -3018,6 +3159,9 @@ export default function App() {
       }
 
       if (viewOnlyModeRef.current) return;
+      const hostNow = activeHostObjRef.current;
+      const targetNow = activeTargetObjRef.current;
+      if (!hostNow || !targetNow) return;
 
       const rawUsage = fullHidKeyboard ? codeToHidUsage(e.code) : ANDROID_HID_MAP[e.code];
       const sentUsage = heldHidUsagesRef.current.get(e.code);
@@ -3032,7 +3176,7 @@ export default function App() {
             ? adaptHidForTargetDesktop(
                 rawUsage,
                 rawMods,
-                activeTarget.capabilities.node_kind,
+                targetNow.capabilities.node_kind,
                 smartMacWinMap
               )
             : { usage: sentUsage ?? rawUsage ?? 0, modifiers: rawMods };
@@ -3040,7 +3184,7 @@ export default function App() {
         clearMacChordTimer(e.code);
         heldHidUsagesRef.current.delete(e.code);
         void remoteApi.sendRemoteHidKey(
-          activeHost.host_id,
+          hostNow.host_id,
           releaseUsage,
           false,
           adapted.modifiers,
@@ -3059,7 +3203,7 @@ export default function App() {
     const onBlur = () => {
       releaseAllHeldKeys();
       if (relativeMouseLockedRef.current || nativePointerLockActiveRef.current) {
-        exitRelativeMouseLock(activeHost.host_id, activeTarget.id);
+        exitRelativeMouseLock(activeHostId, activeTargetId);
       }
     };
 
@@ -3083,17 +3227,17 @@ export default function App() {
     };
   }, [
     activeKeymap,
-    activeHost,
-    activeTarget,
+    activeHostId,
+    activeTargetId,
+    activeTargetNodeKind,
     activeIsDesktop,
     smartMacWinMap,
     windowView.kind,
-    standaloneReq,
+    hasStandaloneReq,
     activeSection,
     exitRelativeMouseLock,
     revealStageToolbarTemporarily,
     showStageHudToast,
-    t,
   ]);
   const [windowDocVisible, setWindowDocVisible] = useState<boolean>(() =>
     typeof document === "undefined" ? true : !document.hidden
@@ -3291,6 +3435,11 @@ export default function App() {
     let pendingBuf: ArrayBuffer | null = null;
     let pendingVideoFrame: { frame: VideoFrame; w: number; h: number; seq: number } | null = null;
     let drawScheduled = false;
+    let drawScheduledAt = 0;
+    let lastWakeKeyframeReqAt = 0;
+    let lastVideoPacketAt = 0;
+    let midSessionStallStreak = 0;
+    let lastMidSessionResubAt = 0;
     let pollingBusy = false;
     let delivered = 0;
     let windowStart = performance.now();
@@ -3305,15 +3454,34 @@ export default function App() {
       const canvas = canvasRef.current;
       if (!canvas) return null;
       if (renderer && !renderer.isBoundTo(canvas)) {
-        const next = new CrispFrameRenderer(canvas);
+        const next = new CrispFrameRenderer(canvas, canvasForce2dRef.current);
         renderer.transferStateTo(next, true);
         renderer.dispose();
         renderer = next;
         lastSeqRef.current = 0;
         void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
       } else if (!renderer) {
-        renderer = new CrispFrameRenderer(canvas);
+        renderer = new CrispFrameRenderer(canvas, canvasForce2dRef.current);
       }
+      if (renderer.needsCanvasRemount()) {
+        const nowRemount = performance.now();
+        if (nowRemount - lastCanvasRemountAtRef.current >= 320) {
+          lastCanvasRemountAtRef.current = nowRemount;
+          canvasWebglRemountStreakRef.current += 1;
+          if (canvasWebglRemountStreakRef.current >= 2) {
+            canvasForce2dRef.current = true;
+          }
+          logDiag(
+            "warn",
+            "video.canvas",
+            `remounting stage canvas after WebGL context loss streak=${canvasWebglRemountStreakRef.current} force2d=${canvasForce2dRef.current}`
+          );
+          setCanvasRemountKey((prev) => prev + 1);
+          void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
+        }
+        return null;
+      }
+      canvasWebglRemountStreakRef.current = 0;
       activeRendererRef.current = renderer;
       renderer.setPixelated(wantPixelatedRef.current);
       renderer.setMinimapCanvas(wantMinimapVisibleRef.current ? minimapCanvasRef.current : null);
@@ -3359,6 +3527,7 @@ export default function App() {
     };
     const notifyFrameAlive = () => {
       renderedFramesInSessionRef.current += 1;
+      midSessionStallStreak = 0;
       clearFirstFrameWatchdog();
       if (!firstFrameNotified) {
         firstFrameNotified = true;
@@ -3389,7 +3558,9 @@ export default function App() {
     };
 
     const drawLatest = () => {
+      rafId = 0;
       drawScheduled = false;
+      drawScheduledAt = 0;
       if (cancelled) return;
 
       if (pendingVideoFrame) {
@@ -3486,11 +3657,21 @@ export default function App() {
             // Present immediately after an idle gap (>=18ms) for 0ms cursor/typing latch, and pace
             // continuous 60–144Hz motion 1:1 with native VSync (`requestAnimationFrame`) so `6.94ms`
             // 144Hz frames never suffer 7.0ms beat-frequency sawtooth drops!
-            if (!drawScheduled) {
-              if (performance.now() - lastFrameAt >= 18.0 || inSystemPipRef.current) {
+            const nowDraw = performance.now();
+            if (drawScheduled && nowDraw - drawScheduledAt >= 90) {
+              if (rafId) {
+                cancelAnimationFrame(rafId);
+                rafId = 0;
+              }
+              drawScheduled = false;
+              drawScheduledAt = 0;
+              drawLatest();
+            } else if (!drawScheduled) {
+              if (nowDraw - lastFrameAt >= 18.0 || inSystemPipRef.current) {
                 drawLatest();
               } else {
                 drawScheduled = true;
+                drawScheduledAt = nowDraw;
                 rafId = requestAnimationFrame(drawLatest);
               }
             }
@@ -3581,18 +3762,19 @@ export default function App() {
         .then(() => {
           if (cancelled) return;
           armFirstFrameWatchdog(280);
-          if (customBitrateMbps != null || qualityPreset !== "auto") {
-            void remoteApi
-              .setRemoteStreamQuality(
-                activeHostId,
-                activeTargetId,
-                qualityPreset,
-                reqFps,
-                null,
-                customBitrateMbps != null ? Math.round(customBitrateMbps * 1000) : null
-              )
-              .catch(() => {});
-          }
+          const qCfg = latestQualityConfigRef.current;
+          const { wirePreset, maxHeightPx } = resolveStreamQualityWire(qCfg.qualityPreset);
+          void remoteApi
+            .setRemoteStreamQuality(
+              activeHostId,
+              activeTargetId,
+              wirePreset,
+              reqFps,
+              maxHeightPx,
+              qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null,
+              qCfg.userStreamFps == null
+            )
+            .catch(() => {});
         })
         .catch(() => {});
     });
@@ -3662,6 +3844,9 @@ export default function App() {
         }
         return;
       }
+      if (buf.byteLength > 20) {
+        lastVideoPacketAt = nowPerf;
+      }
       if (!subscribeDispatched || buf.byteLength < 12) return;
       const dv = new DataView(buf);
       if (buf.byteLength > 20 && dv.getUint32(0, true) === LIVE_H264_PACKET_MAGIC) {
@@ -3691,8 +3876,17 @@ export default function App() {
         return;
       }
       pendingBuf = buf;
-      if (!drawScheduled) {
+      if (drawScheduled && nowPerf - drawScheduledAt >= 90) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        drawScheduled = false;
+        drawScheduledAt = 0;
+        drawLatest();
+      } else if (!drawScheduled) {
         drawScheduled = true;
+        drawScheduledAt = nowPerf;
         rafId = requestAnimationFrame(drawLatest);
       }
     };
@@ -3751,13 +3945,20 @@ export default function App() {
 
     const connectWs = async () => {
       try {
-        const { port, ticket } = await remoteApi.issueRemoteFrameWsTicket(activeHostId);
-        if (cancelled || !port || !ticket) {
-          scheduleFallbackPoll(0);
-          scheduleWsReconnect();
-          return;
+        let socket: WebSocket;
+        let authTicket = "";
+        if (isWebControllerRuntime()) {
+          socket = await remoteApi.openWebFrameSocket(activeHostId);
+        } else {
+          const { port, ticket } = await remoteApi.issueRemoteFrameWsTicket(activeHostId);
+          if (cancelled || !port || !ticket) {
+            scheduleFallbackPoll(0);
+            scheduleWsReconnect();
+            return;
+          }
+          authTicket = ticket;
+          socket = new WebSocket(`ws://127.0.0.1:${port}/stream`);
         }
-        const socket = new WebSocket(`ws://127.0.0.1:${port}/stream`);
         socket.binaryType = "arraybuffer";
         ws = socket;
 
@@ -3766,7 +3967,9 @@ export default function App() {
             socket.close();
             return;
           }
-          socket.send(JSON.stringify({ op: "auth", ticket }));
+          if (authTicket) {
+            socket.send(JSON.stringify({ op: "auth", ticket: authTicket }));
+          }
           wsConnected = true;
           wsReconnectAttempt = 0;
           if (wsReconnectTimer) {
@@ -3833,11 +4036,147 @@ export default function App() {
           if (isStandaloneSessionRef.current) {
             void refreshHosts();
           }
+          const recentPacketsWithoutRender =
+            lastVideoPacketAt > lastFrameAt &&
+            now - lastVideoPacketAt < 1800 &&
+            now - lastFrameAt > 1800;
+          const recentInputWithoutRender =
+            lastStageUserInputAtRef.current > lastFrameAt &&
+            now - lastStageUserInputAtRef.current < 2200 &&
+            now - lastFrameAt > 1800;
+          if (recentPacketsWithoutRender || recentInputWithoutRender) {
+            midSessionStallStreak += 1;
+            void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
+            if (midSessionStallStreak >= 3) {
+              setStreamStale(true);
+              if (now - lastMidSessionResubAt >= 6000) {
+                lastMidSessionResubAt = now;
+                logDiag(
+                  "warn",
+                  "video.watchdog",
+                  `mid-session stall auto-recovery streak=${midSessionStallStreak} pkts=${recentPacketsWithoutRender} input=${recentInputWithoutRender}`
+                );
+                const qCfg = latestQualityConfigRef.current;
+                const resubFps = Math.max(15, qCfg.targetStreamFps || negotiatedFps || 60);
+                subscribedHostInWindowRef.current = activeHostId;
+                lastSeqRef.current = 0;
+                h264Decoder?.resetForResubscribe();
+                void remoteApi
+                  .subscribeRemoteStream(
+                    activeHostId,
+                    activeTargetId,
+                    resubFps,
+                    negotiatedPreferH264 && !h264RuntimeFailedRef.current,
+                    negotiatedPreferHevc && !hevcRuntimeFailedRef.current
+                  )
+                  .then(() => {
+                    if (cancelled) return;
+                    const { wirePreset, maxHeightPx } = resolveStreamQualityWire(
+                      qCfg.qualityPreset
+                    );
+                    void remoteApi
+                      .setRemoteStreamQuality(
+                        activeHostId,
+                        activeTargetId,
+                        wirePreset,
+                        resubFps,
+                        maxHeightPx,
+                        qCfg.customBitrateMbps != null
+                          ? Math.round(qCfg.customBitrateMbps * 1000)
+                          : null,
+                        qCfg.userStreamFps == null
+                      )
+                      .catch(() => {});
+                    void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
+                  })
+                  .catch(() => {});
+              }
+            }
+          } else if (
+            now - lastVideoPacketAt >= 5000 &&
+            now - lastStageUserInputAtRef.current >= 5000
+          ) {
+            midSessionStallStreak = 0;
+          }
         }
       } else if (now - startedAt > 4500) {
         setStreamStale(true);
       }
     }, 1000);
+
+    const handleForegroundResume = () => {
+      if (
+        cancelled ||
+        !activeHostConnected ||
+        (typeof document !== "undefined" && document.hidden)
+      ) {
+        return;
+      }
+      if (!wsConnected) {
+        wsReconnectAttempt = 0;
+        if (wsReconnectTimer) {
+          window.clearTimeout(wsReconnectTimer);
+          wsReconnectTimer = 0;
+        }
+        void connectWs();
+      }
+      if (renderer && renderer.needsCanvasRemount()) {
+        getRenderer();
+      }
+      if (pendingVideoFrame || pendingBuf) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+        drawLatest();
+      }
+      const nowResume = performance.now();
+      if (
+        subscribeDispatched &&
+        nowResume - lastFrameAt > 5000 &&
+        nowResume - lastMidSessionResubAt >= 4000
+      ) {
+        lastMidSessionResubAt = nowResume;
+        lastWakeKeyframeReqAt = nowResume;
+        const qCfg = latestQualityConfigRef.current;
+        const resubFps = Math.max(15, qCfg.targetStreamFps || negotiatedFps || 60);
+        subscribedHostInWindowRef.current = activeHostId;
+        lastSeqRef.current = 0;
+        h264Decoder?.resetForResubscribe();
+        void remoteApi
+          .subscribeRemoteStream(
+            activeHostId,
+            activeTargetId,
+            resubFps,
+            negotiatedPreferH264 && !h264RuntimeFailedRef.current,
+            negotiatedPreferHevc && !hevcRuntimeFailedRef.current
+          )
+          .then(() => {
+            if (cancelled) return;
+            const { wirePreset, maxHeightPx } = resolveStreamQualityWire(qCfg.qualityPreset);
+            void remoteApi
+              .setRemoteStreamQuality(
+                activeHostId,
+                activeTargetId,
+                wirePreset,
+                resubFps,
+                maxHeightPx,
+                qCfg.customBitrateMbps != null ? Math.round(qCfg.customBitrateMbps * 1000) : null,
+                qCfg.userStreamFps == null
+              )
+              .catch(() => {});
+            void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
+          })
+          .catch(() => {});
+      } else if (nowResume - lastFrameAt > 1200 && nowResume - lastWakeKeyframeReqAt > 600) {
+        lastWakeKeyframeReqAt = nowResume;
+        void remoteApi.requestRemoteKeyframe(activeHostId).catch(() => {});
+      }
+    };
+    window.addEventListener("focus", handleForegroundResume);
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", handleForegroundResume);
+    }
 
     const handleWindowUnload = () => {
       clearFirstFrameWatchdog();
@@ -3869,6 +4208,10 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      window.removeEventListener("focus", handleForegroundResume);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", handleForegroundResume);
+      }
       window.removeEventListener("pagehide", handleWindowUnload);
       window.removeEventListener("beforeunload", handleWindowUnload);
       clearFirstFrameWatchdog();
@@ -3975,7 +4318,13 @@ export default function App() {
       }
       const canvas = canvasRef.current;
       if (!canvas || !activeHost || !activeTarget) return;
-      if (phase === "down" || !cachedCanvasRectRef.current) {
+      const nowMs = performance.now();
+      if (!viewOnlyModeRef.current) {
+        lastStageUserInputAtRef.current = nowMs;
+      }
+      const refreshRectsNow =
+        phase === "down" || nowMs - lastStageRectSampleMsRef.current > 100;
+      if (refreshRectsNow || !cachedCanvasRectRef.current) {
         cachedCanvasRectRef.current = canvas.getBoundingClientRect();
       }
       const rect = cachedCanvasRectRef.current;
@@ -3994,11 +4343,14 @@ export default function App() {
       if (activeIsDesktop) {
         const stageEl = stageBoxRef.current ?? canvas;
         const wrapEl = stageWrapRef.current ?? stageEl;
-        if (phase === "down" || !cachedStageRectRef.current) {
+        if (refreshRectsNow || !cachedStageRectRef.current) {
           cachedStageRectRef.current = stageEl.getBoundingClientRect();
         }
-        if (phase === "down" || !cachedWrapRectRef.current) {
+        if (refreshRectsNow || !cachedWrapRectRef.current) {
           cachedWrapRectRef.current = wrapEl.getBoundingClientRect();
+        }
+        if (refreshRectsNow) {
+          lastStageRectSampleMsRef.current = nowMs;
         }
         const stageRect = cachedStageRectRef.current;
         const wrapRect = cachedWrapRectRef.current;
@@ -4463,10 +4815,52 @@ export default function App() {
         };
 
         if (relativeMouseLocked || relativeMouseLockedRef.current) {
+          unlockedOverflowHoverRef.current.active = false;
           const buttons = mouseButtonMask(e, phase === "down");
           heldMouseButtonsRef.current = phase === "up" ? e.buttons & 0x1f : buttons;
-          const sx = (e.movementX || 0) * pointerSpeed + relRemainderRef.current.x;
-          const sy = (e.movementY || 0) * pointerSpeed + relRemainderRef.current.y;
+          const domLockedActive =
+            typeof document !== "undefined" && document.pointerLockElement === canvas;
+          let rawMoveX = e.movementX || 0;
+          let rawMoveY = e.movementY || 0;
+
+          // Fallback recenter when Windows/Linux `ClipCursor` is active without DOM Pointer Lock:
+          // warp back to `(50%, 50%)` before reaching `ClipCursor` window edges and suppress the
+          // single synthetic center-snap delta so mouse travel is 100% unbounded!
+          if (nativePointerLockActiveRef.current && !domLockedActive && phase === "move") {
+            const warp = pendingNativeWarpRef.current;
+            if (warp && nowMs - warp.at < 90) {
+              if (
+                Math.abs(e.clientX - warp.targetX) <= 28 &&
+                Math.abs(e.clientY - warp.targetY) <= 28 &&
+                Math.hypot(rawMoveX, rawMoveY) > 32
+              ) {
+                pendingNativeWarpRef.current = null;
+                rawMoveX = 0;
+                rawMoveY = 0;
+              }
+            } else if (warp) {
+              pendingNativeWarpRef.current = null;
+            }
+            const winW = Math.max(200, window.innerWidth || wrapRect.width || 800);
+            const winH = Math.max(200, window.innerHeight || wrapRect.height || 600);
+            if (
+              !pendingNativeWarpRef.current &&
+              (e.clientX < winW * 0.22 ||
+                e.clientX > winW * 0.78 ||
+                e.clientY < winH * 0.22 ||
+                e.clientY > winH * 0.78)
+            ) {
+              pendingNativeWarpRef.current = {
+                at: nowMs,
+                targetX: winW * 0.5,
+                targetY: winH * 0.5,
+              };
+              void remoteApi.setNativePointerLock(true, 0.5, 0.5).catch(() => {});
+            }
+          }
+
+          const sx = rawMoveX * pointerSpeed + relRemainderRef.current.x;
+          const sy = rawMoveY * pointerSpeed + relRemainderRef.current.y;
           const dx = Math.trunc(sx);
           const dy = Math.trunc(sy);
           relRemainderRef.current.x = sx - dx;
@@ -4498,6 +4892,25 @@ export default function App() {
         }
 
         const desktopStageMetrics = !isMobileClient() ? stageMetricsRef.current : null;
+        if (desktopStageMetrics && desktopStageMetrics.isOverflowing) {
+          const lvX = isRot90 ? e.clientY - wrapRect.top : e.clientX - wrapRect.left;
+          const lvY = isRot90
+            ? wrapRect.left + wrapRect.width - e.clientX
+            : e.clientY - wrapRect.top;
+          const insideViewport =
+            lvX >= 0 &&
+            lvX <= desktopStageMetrics.displayWidth &&
+            lvY >= 0 &&
+            lvY <= desktopStageMetrics.displayHeight;
+          unlockedOverflowHoverRef.current = {
+            active: insideViewport,
+            localViewX: lvX,
+            localViewY: lvY,
+            buttons: phase === "up" ? e.buttons & 0x1f : mouseButtonMask(e, phase === "down"),
+          };
+        } else {
+          unlockedOverflowHoverRef.current.active = false;
+        }
         const { nx: rx, ny: ry } = desktopStageMetrics
           ? projectClientToStageNorm({
               clientX: e.clientX,
@@ -4653,11 +5066,16 @@ export default function App() {
       const domLocked =
         document.pointerLockElement === canvasRef.current && canvasRef.current != null;
       if (domLocked) {
+        hadDomPointerLockRef.current = true;
         relativeMouseLockedRef.current = true;
         setRelativeMouseLocked(true);
         return;
       }
-      if (!nativePointerLockActiveRef.current && relativeMouseLockedRef.current) {
+      if (
+        (hadDomPointerLockRef.current || !nativePointerLockActiveRef.current) &&
+        relativeMouseLockedRef.current
+      ) {
+        hadDomPointerLockRef.current = false;
         const wasIntentional = intentionalUnlockRef.current;
         exitRelativeMouseLock();
         if (!wasIntentional) {
@@ -4705,15 +5123,19 @@ export default function App() {
     };
   }, [exitRelativeMouseLock]);
 
-  // Mode 2 — Locked-Mouse 8% Outer Hot-Zone Auto-Push Pan + Reverse Displacement Compensation (`maxSpeed = 1200 px/s * easeInQuad(depth)`).
+  // Edge Auto-Push Pan (`maxSpeed = 1200 px/s * easeInQuad(depth)`):
+  // - Locked Mouse Mode: pans overflowing stage & applies 1:1 reverse displacement compensation.
+  // - Unlocked Overflow Mode (`1:1` / Custom Zoom > 100%): pans overflowing stage when the user's
+  //   mouse enters the outer 6% viewport edge so the remote cursor is NEVER trapped inside the
+  //   visible controller canvas slice!
   useEffect(() => {
     if (
-      !relativeMouseLocked ||
       !activeIsDesktop ||
       !activeHostId ||
       !activeHostConnected ||
       viewOnlyMode
     ) {
+      unlockedOverflowHoverRef.current.active = false;
       setEdgePushGlow((prev) =>
         prev.left || prev.right || prev.top || prev.bottom
           ? { left: 0, right: 0, top: 0, bottom: 0 }
@@ -4726,13 +5148,33 @@ export default function App() {
     let rafId = 0;
     let prevAt = performance.now();
 
+    const handleWindowOut = (ev: MouseEvent) => {
+      if (!ev.relatedTarget) {
+        unlockedOverflowHoverRef.current.active = false;
+      }
+    };
+    const handleWindowBlur = () => {
+      unlockedOverflowHoverRef.current.active = false;
+    };
+    window.addEventListener("mouseout", handleWindowOut);
+    window.addEventListener("blur", handleWindowBlur);
+
     const tickEdgePan = (now: number) => {
       if (cancelled) return;
       const dtSec = Math.min(0.05, Math.max(0.001, (now - prevAt) / 1000));
       prevAt = now;
 
       const metrics = stageMetricsRef.current;
-      if (!metrics || !metrics.isOverflowing) {
+      const isLocked = relativeMouseLocked || relativeMouseLockedRef.current;
+      const unlockedHover = unlockedOverflowHoverRef.current;
+      const canUnlockedPan =
+        !isLocked &&
+        unlockedHover.active &&
+        !handToolActiveRef.current &&
+        !spacePanHeldRef.current &&
+        !isMobileClient();
+
+      if (!metrics || !metrics.isOverflowing || (!isLocked && !canUnlockedPan)) {
         setEdgePushGlow((prev) =>
           prev.left || prev.right || prev.top || prev.bottom
             ? { left: 0, right: 0, top: 0, bottom: 0 }
@@ -4742,12 +5184,33 @@ export default function App() {
         return;
       }
 
+      const curNx = isLocked
+        ? lockedRemoteCursorNormRef.current.x
+        : Math.min(
+            1,
+            Math.max(
+              0,
+              (unlockedHover.localViewX - metrics.renderedLeft) /
+                Math.max(1, metrics.renderedCssWidth)
+            )
+          );
+      const curNy = isLocked
+        ? lockedRemoteCursorNormRef.current.y
+        : Math.min(
+            1,
+            Math.max(
+              0,
+              (unlockedHover.localViewY - metrics.renderedTop) /
+                Math.max(1, metrics.renderedCssHeight)
+            )
+          );
+
       const step = stepLockedEdgeAutoPan({
-        remoteCursorNx: lockedRemoteCursorNormRef.current.x,
-        remoteCursorNy: lockedRemoteCursorNormRef.current.y,
+        remoteCursorNx: curNx,
+        remoteCursorNy: curNy,
         metrics,
         dtSec,
-        maxSpeedPxPerSec: 1200,
+        maxSpeedPxPerSec: isLocked ? 1200 : 1050,
       });
 
       setEdgePushGlow((prev) => {
@@ -4771,32 +5234,59 @@ export default function App() {
         stageViewportStateRef.current = nextState;
         setStageViewportState(nextState);
 
-        // Reverse displacement compensation: advance remote cursor 1:1 with canvas pan!
-        const cx = step.compRemoteDx + edgeCompRemainderRef.current.x;
-        const cy = step.compRemoteDy + edgeCompRemainderRef.current.y;
-        const cdx = Math.trunc(cx);
-        const cdy = Math.trunc(cy);
-        edgeCompRemainderRef.current.x = cx - cdx;
-        edgeCompRemainderRef.current.y = cy - cdy;
+        if (isLocked) {
+          // Reverse displacement compensation: advance remote cursor 1:1 with canvas pan!
+          const cx = step.compRemoteDx + edgeCompRemainderRef.current.x;
+          const cy = step.compRemoteDy + edgeCompRemainderRef.current.y;
+          const cdx = Math.trunc(cx);
+          const cdy = Math.trunc(cy);
+          edgeCompRemainderRef.current.x = cx - cdx;
+          edgeCompRemainderRef.current.y = cy - cdy;
 
-        if (cdx !== 0 || cdy !== 0) {
-          lockedRemoteCursorNormRef.current = {
-            x: Math.min(
-              1,
-              Math.max(0, lockedRemoteCursorNormRef.current.x + cdx / Math.max(1, metrics.frameWidth))
-            ),
-            y: Math.min(
-              1,
-              Math.max(0, lockedRemoteCursorNormRef.current.y + cdy / Math.max(1, metrics.frameHeight))
-            ),
-          };
-          void remoteApi.sendRemotePointer(
-            activeHostId,
-            true,
-            heldMouseButtonsRef.current,
-            cdx,
-            cdy
+          if (cdx !== 0 || cdy !== 0) {
+            lockedRemoteCursorNormRef.current = {
+              x: Math.min(
+                1,
+                Math.max(0, lockedRemoteCursorNormRef.current.x + cdx / Math.max(1, metrics.frameWidth))
+              ),
+              y: Math.min(
+                1,
+                Math.max(0, lockedRemoteCursorNormRef.current.y + cdy / Math.max(1, metrics.frameHeight))
+              ),
+            };
+            void remoteApi.sendRemotePointer(
+              activeHostId,
+              true,
+              heldMouseButtonsRef.current,
+              cdx,
+              cdy
+            );
+          }
+        } else {
+          // Unlocked overflow hover pan: project the stationary local view position against the
+          // newly panned renderedLeft/renderedTop so the remote cursor smoothly reaches 0..100%!
+          const nextRenderedLeft =
+            (metrics.displayWidth - metrics.renderedCssWidth) / 2 + step.nextPanOffset.x;
+          const nextRenderedTop =
+            (metrics.displayHeight - metrics.renderedCssHeight) / 2 + step.nextPanOffset.y;
+          const nextNx = Math.min(
+            1,
+            Math.max(
+              0,
+              (unlockedHover.localViewX - nextRenderedLeft) / Math.max(1, metrics.renderedCssWidth)
+            )
           );
+          const nextNy = Math.min(
+            1,
+            Math.max(
+              0,
+              (unlockedHover.localViewY - nextRenderedTop) / Math.max(1, metrics.renderedCssHeight)
+            )
+          );
+          const px = Math.round(nextNx * 65535);
+          const py = Math.round(nextNy * 65535);
+          lastDesktopPosRef.current = { x: px, y: py };
+          void remoteApi.sendRemotePointer(activeHostId, false, unlockedHover.buttons, px, py);
         }
       }
 
@@ -4807,6 +5297,8 @@ export default function App() {
     return () => {
       cancelled = true;
       cancelAnimationFrame(rafId);
+      window.removeEventListener("mouseout", handleWindowOut);
+      window.removeEventListener("blur", handleWindowBlur);
     };
   }, [relativeMouseLocked, activeIsDesktop, activeHostId, activeHostConnected, viewOnlyMode]);
 
@@ -5057,7 +5549,15 @@ export default function App() {
     }
     const reqFps = Math.max(15, targetStreamFps || 60);
     void remoteApi
-      .setRemoteStreamQuality(activeHostId, activeTargetId, "auto", reqFps, null, null)
+      .setRemoteStreamQuality(
+        activeHostId,
+        activeTargetId,
+        "auto",
+        reqFps,
+        null,
+        null,
+        userStreamFps == null
+      )
       .catch(() => {});
   }, [
     streamShouldRun,
@@ -5067,6 +5567,7 @@ export default function App() {
     qualityPreset,
     customBitrateMbps,
     targetStreamFps,
+    userStreamFps,
   ]);
 
   // Native HTML5 Gamepad -> KRP `OP_INPUT_GAMEPAD` (0% CPU when no physical controller is attached).
@@ -5159,6 +5660,7 @@ export default function App() {
       }
 
       if (viewOnlyModeRef.current) return;
+      lastStageUserInputAtRef.current = performance.now();
       const { lineUnits, dx, dy } = normalizeDesktopWheel(e);
       void remoteApi.sendRemoteWheel(activeHost.host_id, lineUnits, dx, dy);
     },
@@ -5230,6 +5732,7 @@ export default function App() {
   const handleTapVirtualHidKey = useCallback(
     (usage: number, modifiersOverride?: number) => {
       if (!activeHost || viewOnlyModeRef.current) return;
+      lastStageUserInputAtRef.current = performance.now();
       const mods =
         modifiersOverride !== undefined
           ? modifiersOverride
@@ -5249,6 +5752,7 @@ export default function App() {
   const handleDirectText = useCallback(
     (text: string) => {
       if (!activeHost || !text || viewOnlyModeRef.current) return;
+      lastStageUserInputAtRef.current = performance.now();
       void remoteApi.sendRemoteText(activeHost.host_id, text).catch((err) => showToast(String(err)));
     },
     [activeHost, showToast]
@@ -5275,26 +5779,38 @@ export default function App() {
   }, []);
 
   const handleApplyStreamQuality = useCallback(
-    (preset: StreamQualityPreset, customMbps: number | null, nextFps?: number) => {
-      const fpsVal = nextFps ?? targetStreamFps;
+    (preset: StreamQualityPreset, customMbps: number | null, nextFps?: number | null) => {
+      const nextUserFps = nextFps === undefined ? userStreamFps : nextFps;
+      const isDynamicFps = nextUserFps == null || nextUserFps <= 0;
+      const autoCeilingFps = Math.min(144, Math.max(60, activeTargetRefresh));
+      const fpsVal = isDynamicFps ? autoCeilingFps : nextUserFps;
+      const resolvedUserFps = nextFps === undefined ? userStreamFps : isDynamicFps ? null : nextFps;
+      latestQualityConfigRef.current = {
+        qualityPreset: preset,
+        customBitrateMbps: customMbps,
+        userStreamFps: resolvedUserFps,
+        targetStreamFps: fpsVal,
+      };
       setQualityPreset(preset);
       setCustomBitrateMbps(customMbps);
       if (nextFps !== undefined) {
-        setTargetStreamFps(nextFps);
+        setTargetStreamFps(isDynamicFps ? null : nextFps);
       }
       if (!activeHost || !activeTarget) return;
+      const { wirePreset, maxHeightPx } = resolveStreamQualityWire(preset);
       void remoteApi
         .setRemoteStreamQuality(
           activeHost.host_id,
           activeTarget.id,
-          preset,
+          wirePreset,
           fpsVal,
-          null,
-          customMbps != null ? Math.round(customMbps * 1000) : null
+          maxHeightPx,
+          customMbps != null ? Math.round(customMbps * 1000) : null,
+          isDynamicFps
         )
         .catch((err) => showToast(String(err)));
     },
-    [activeHost, activeTarget, targetStreamFps, showToast]
+    [activeHost, activeTarget, activeTargetRefresh, userStreamFps, showToast]
   );
 
   const handleToggleRelativeMouse = useCallback(() => {
@@ -5318,6 +5834,9 @@ export default function App() {
   const handleSendKeyCombo = useCallback(
     (combo: string) => {
       if (!activeHost || !activeTarget) return;
+      if (!viewOnlyModeRef.current) {
+        lastStageUserInputAtRef.current = performance.now();
+      }
       void remoteApi
         .sendRemoteKeyCombo(activeHost.host_id, activeTarget.id, combo)
         .catch((err) => showToast(String(err)));
@@ -5930,6 +6449,7 @@ export default function App() {
       quickTextInput={quickTextInput}
       setQuickTextInput={setQuickTextInput}
       canvasRef={canvasRef}
+      canvasKey={canvasRemountKey}
       stageBoxRef={stageBoxRef}
       stageWrapRef={stageWrapRef}
       stageTransformDomRef={stageTransformDomRef}
@@ -5967,6 +6487,7 @@ export default function App() {
       qualityPreset={qualityPreset}
       onChangeQualityPreset={(preset) => handleApplyStreamQuality(preset, null)}
       targetFps={targetStreamFps}
+      fpsAuto={userStreamFps == null}
       onChangeTargetFps={(fps) => handleApplyStreamQuality(qualityPreset, customBitrateMbps, fps)}
       customBitrateMbps={customBitrateMbps}
       onApplyStreamQuality={(preset, mbps) => handleApplyStreamQuality(preset, mbps)}
@@ -6652,8 +7173,26 @@ export default function App() {
         initialTab={addDeviceInitialTab}
         onClose={() => setAddDeviceModalOpen(false)}
         t={t}
+        language={language}
         isMobile={isMobileUi}
         account={account}
+        cloudNodes={cloudNodes}
+        onPollCloudNodes={() =>
+          remoteApi.listCloudMeshNodes().then((nodes) => {
+            setCloudNodes(nodes);
+            return nodes;
+          })
+        }
+        onConnectEnrolledNode={(node, openTerminal) => {
+          setAddDeviceModalOpen(false);
+          void handleConnectCloudMesh(
+            node,
+            node.targets[0]?.id,
+            openTerminal ? "terminal" : "window",
+            false
+          );
+        }}
+        onShowToast={showToast}
         privateCloud={privateCloud}
         privateNodeInput={privateNodeInput}
         setPrivateNodeInput={setPrivateNodeInput}
@@ -6819,6 +7358,8 @@ export default function App() {
                 ✕
               </button>
             </div>
+
+            <WebLoginPersistenceToggle t={t} />
 
             {!isMobileUi && authMode === "qr" ? (
               <DesktopQrLoginPanel
@@ -7347,7 +7888,9 @@ export default function App() {
           !isStandaloneSession &&
           windowView.kind === "main" &&
           activeSection !== "stage" &&
-          !appLocked
+          !appLocked &&
+          !flavorInfo?.is_community_build &&
+          (Boolean(account?.signed_in) || selfHostedNodes.length === 0)
         }
         language={language}
         t={t}
@@ -7478,6 +8021,29 @@ export default function App() {
         t={t}
       />
 
+      <HostKeyChangedModal
+        prompt={hostKeyChangedPrompt}
+        busy={hostKeyRetrustBusy}
+        onCancel={() => setHostKeyChangedPrompt(null)}
+        onRetrust={() => {
+          const cur = hostKeyChangedPrompt;
+          if (!cur) return;
+          setHostKeyRetrustBusy(true);
+          // Sanctioned, user-initiated TOFU reset: clears only the pinned host key + cached session
+          // lease so the next connect pins the new identity (saved bookmark and password are kept).
+          void remoteApi
+            .resetHostTrust(cur.hostId)
+            .then(async () => {
+              setBookmarks(await remoteApi.listSavedBookmarks());
+              setHostKeyChangedPrompt(null);
+              showToast(t("errors.hostKeyRetrustedToast"));
+            })
+            .catch((e) => showToast(localizeRemoteError(e, t)))
+            .finally(() => setHostKeyRetrustBusy(false));
+        }}
+        t={t}
+      />
+
       <VmSwitchGuardModal
         prompt={vmSwitchPrompt}
         onStopOthersAndStart={() => {
@@ -7520,7 +8086,10 @@ export default function App() {
         >
           {mcpControlStates.map((st) => {
             const matchedHost = hosts.find((h) => h.host_id === st.host_id);
-            const hostLabel = matchedHost?.host_name || st.host_id;
+            const hostLabel =
+              st.host_id === "__global__"
+                ? t("mcpHost.humanPauseTitle")
+                : matchedHost?.host_name || st.host_id;
             return (
               <div
                 key={st.host_id}
@@ -7562,7 +8131,10 @@ export default function App() {
                   onClick={() => {
                     void remoteApi
                       .setMcpHumanPause(st.host_id, !st.paused)
-                      .then(() => remoteApi.getMcpControlStates())
+                      .then(() => {
+                        window.dispatchEvent(new CustomEvent("kuku-mcp-pause-changed"));
+                        return remoteApi.getMcpControlStates();
+                      })
                       .then(setMcpControlStates)
                       .catch(() => {});
                   }}
@@ -7663,6 +8235,7 @@ export default function App() {
             </div>
           ) : (
             <canvas
+              key={canvasRemountKey}
               ref={canvasRef}
               onPointerDown={(e) => handleCanvasPointer("down", e)}
               onPointerMove={(e) => handleCanvasPointer("move", e)}
@@ -8266,7 +8839,7 @@ export default function App() {
             }
           }}
           onOpenAddModal={() => {
-            setAddDeviceInitialTab("peer_id");
+            setAddDeviceInitialTab("linux");
             setAddDeviceModalOpen(true);
           }}
           onOpenAuthModal={(mode) => {
@@ -8698,6 +9271,7 @@ export default function App() {
               </div>
             </div>
             <canvas
+              key={canvasRemountKey}
               ref={canvasRef}
               onClick={() => {
                 setMiniPipOpen(false);

@@ -1,0 +1,22 @@
+[package]
+name = "kuku-cli"
+version.workspace = true
+edition.workspace = true
+license = "AGPL-3.0-only"
+authors.workspace = true
+description = "Official zero-GUI first-party CLI (`kuku remote` & `kuku mcp stdio`) for KuKu Remote"
+
+[[bin]]
+name = "kuku"
+path = "src/main.rs"
+
+[dependencies]
+kuku-core.workspace = true
+kuku-proto.workspace = true
+kuku-remote.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

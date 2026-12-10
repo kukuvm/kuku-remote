@@ -454,7 +454,7 @@ impl OhosAgentHostBackend {
         let is_2in1 = device_type.eq_ignore_ascii_case("2in1");
         let (def_w, def_h) = if is_2in1 { (1920, 1280) } else { (1080, 2400) };
         let mut standby = vec![18u8; 64 * 64 * 4];
-        for px in standby.chunks_exact_mut(4) {
+        for px in standby.as_chunks_mut::<4>().0 {
             px[0] = 11;
             px[1] = 15;
             px[2] = 25;

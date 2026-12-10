@@ -10,6 +10,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use kuku_proto::{
     AndroidApkFlavor, CloudAppSsoPollRequest, CloudAppSsoPollResponse, CloudAppSsoStartRequest,
     CloudAppSsoStartResponse, CloudChangePasswordRequest, CloudDeleteAccountRequest,
+    CloudDeviceEnrollCreateRequest, CloudDeviceEnrollCreateResponse,
+    CloudDeviceEnrollRedeemRequest, CloudDeviceEnrollRedeemResponse,
     CloudFeedbackLookupRequest, CloudFeedbackLookupTicket, CloudFeedbackStatusItem,
     CloudFeedbackSubmitRequest, CloudFeedbackSubmitResponse, CloudForgotPasswordRequest,
     CloudForgotPasswordResponse, CloudLoginRequest, CloudLoginResponse, CloudPolicyRefreshResponse,
@@ -690,13 +692,9 @@ fn is_ssrf_internal_ws_target(ws_url: &str, allow_trusted_local_self_hosted: boo
             return true;
         }
         let is_cgnat = oct[0] == 100 && (oct[1] & 0xc0) == 64;
-        if (v4.is_private() || is_cgnat)
+        (v4.is_private() || is_cgnat)
             && !(allow_trusted_local_self_hosted
                 && is_trusted_local_self_hosted_authority(ws_url))
-        {
-            return true;
-        }
-        false
     };
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         match ip {
@@ -792,6 +790,10 @@ fn is_relay_open_target_allowed(
         && let Some(cached) = cached_official_relay_certs(active_base_url, Duration::from_secs(600))
         && !cached.is_empty()
     {
+        let active_cloud_auth = extract_ws_authority(active_base_url);
+        if !active_cloud_auth.is_empty() && active_cloud_auth == target_auth {
+            return true;
+        }
         return cached
             .iter()
             .any(|c| extract_ws_authority(&c.ws_url) == target_auth);
@@ -998,7 +1000,13 @@ fn make_http_client_inner(bypass_proxy: bool) -> reqwest::Client {
     if let Ok(tls) = crate::ws::rustls_http_client_config() {
         builder = builder.tls_backend_preconfigured(tls);
     }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    builder.build().unwrap_or_else(|_| {
+        let mut fb = reqwest::Client::builder();
+        if let Ok(tls) = crate::ws::rustls_http_client_config() {
+            fb = fb.tls_backend_preconfigured(tls);
+        }
+        fb.build().expect("pure-rust rustls HTTP client must build")
+    })
 }
 
 fn make_fresh_http_client() -> reqwest::Client {
@@ -1045,7 +1053,13 @@ fn make_ota_http_client_inner(bypass_proxy: bool) -> reqwest::Client {
     if let Ok(tls) = crate::ws::rustls_http_client_config() {
         builder = builder.tls_backend_preconfigured(tls);
     }
-    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+    builder.build().unwrap_or_else(|_| {
+        let mut fb = reqwest::Client::builder();
+        if let Ok(tls) = crate::ws::rustls_http_client_config() {
+            fb = fb.tls_backend_preconfigured(tls);
+        }
+        fb.build().expect("pure-rust rustls HTTP client must build")
+    })
 }
 
 fn ota_http_client() -> reqwest::Client {
@@ -1686,6 +1700,7 @@ impl CloudClient {
             node_rtts: node_rtts.to_vec(),
             exclude_node_ids: exclude_node_ids.to_vec(),
             official_only: prefer_official_relay_only(),
+            require_wss: false,
         };
         for attempt in 0..3u8 {
             let resp = self
@@ -2011,6 +2026,45 @@ impl CloudClient {
         resp.json::<MeshNodeSummary>()
             .await
             .map_err(|e| format!("invalid mesh summary JSON: {e}"))
+    }
+
+    pub async fn create_device_enroll_token(
+        &self,
+        access_token: &str,
+        req: &CloudDeviceEnrollCreateRequest,
+    ) -> Result<CloudDeviceEnrollCreateResponse, String> {
+        let url = format!("{}/v1/mesh/devices/enroll-token", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.post(&url).bearer_auth(access_token).json(req))
+            .await
+            .map_err(|e| format!("create enroll token failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudDeviceEnrollCreateResponse>()
+            .await
+            .map_err(|e| format!("invalid enroll token JSON: {e}"))
+    }
+
+    pub async fn redeem_device_enroll_token(
+        &self,
+        req: &CloudDeviceEnrollRedeemRequest,
+    ) -> Result<CloudDeviceEnrollRedeemResponse, String> {
+        let url = format!("{}/v1/mesh/devices/enroll-redeem", self.base_url);
+        let resp = self
+            .send_resilient(|c| c.post(&url).json(req))
+            .await
+            .map_err(|e| format!("redeem enroll token failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(Self::extract_err_message(status, &text));
+        }
+        resp.json::<CloudDeviceEnrollRedeemResponse>()
+            .await
+            .map_err(|e| format!("invalid enroll redeem JSON: {e}"))
     }
 
     pub async fn sign_out_remote_device(
@@ -3130,11 +3184,7 @@ async fn download_parallel_ranges_to_file(
                         )
                         .is_ok()
                 {
-                    let speed_bps = if elapsed_ms > 0 {
-                        cur_dl.saturating_mul(1000) / elapsed_ms
-                    } else {
-                        0
-                    };
+                    let speed_bps = (cur_dl.saturating_mul(1000)).checked_div(elapsed_ms).unwrap_or(0);
                     prog_cb(cur_dl.min(total_bytes), total_bytes, speed_bps);
                 }
 
@@ -3237,11 +3287,7 @@ async fn stream_single_response_to_file(
         let elapsed_ms = started.elapsed().as_millis() as u64;
         if elapsed_ms.saturating_sub(last_emit_ms) >= 80 {
             last_emit_ms = elapsed_ms;
-            let speed_bps = if elapsed_ms > 0 {
-                downloaded.saturating_mul(1000) / elapsed_ms
-            } else {
-                0
-            };
+            let speed_bps = downloaded.saturating_mul(1000).checked_div(elapsed_ms).unwrap_or(0);
             on_progress(downloaded, total_bytes.max(downloaded), speed_bps);
         }
 
@@ -6956,7 +7002,7 @@ mod tests {
         }
 
         assert!(!is_ssrf_internal_ws_target(
-            "wss://203.0.113.10:17690/v1/relay/x",
+            "wss://1.1.1.1:17690/v1/relay/x",
             false
         ));
         assert!(!is_ssrf_internal_ws_target(

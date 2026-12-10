@@ -373,6 +373,7 @@ fn convert_rgba_band_to_nv12(
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy)]
 enum Nv12BandKind {
     Unscaled {
         src_stride: usize,
@@ -429,27 +430,7 @@ impl Nv12WorkerPool {
                             let uvb = unsafe {
                                 std::slice::from_raw_parts_mut(task.uv_ptr, task.uv_len)
                             };
-                            match task.kind {
-                                Nv12BandKind::Unscaled {
-                                    src_stride,
-                                    ew,
-                                    y_start_row,
-                                } => {
-                                    convert_rgba_band_to_nv12(
-                                        rgba,
-                                        src_stride,
-                                        ew,
-                                        y_start_row,
-                                        yb,
-                                        uvb,
-                                    );
-                                }
-                                Nv12BandKind::Scaled { params, dy_start } => {
-                                    convert_rgba_scaled_band_to_nv12(
-                                        rgba, params, dy_start, yb, uvb,
-                                    );
-                                }
-                            }
+                            run_nv12_band_task(rgba, task.kind, yb, uvb);
                             let _ = task.done.send(());
                         }
                     });
@@ -459,6 +440,76 @@ impl Nv12WorkerPool {
                 workers: [spawn_worker(0), spawn_worker(1), spawn_worker(2)],
             }
         })
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn run_nv12_band_task(rgba: &[u8], kind: Nv12BandKind, yb: &mut [u8], uvb: &mut [u8]) {
+    match kind {
+        Nv12BandKind::Unscaled {
+            src_stride,
+            ew,
+            y_start_row,
+        } => convert_rgba_band_to_nv12(rgba, src_stride, ew, y_start_row, yb, uvb),
+        Nv12BandKind::Scaled { params, dy_start } => {
+            convert_rgba_scaled_band_to_nv12(rgba, params, dy_start, yb, uvb);
+        }
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn dispatch_nv12_bands(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    y_plane: &mut [u8],
+    uv_plane: &mut [u8],
+    make_kind: impl Fn(usize) -> Nv12BandKind,
+) {
+    if w.saturating_mul(h) >= 1280 * 720 && h >= 8 {
+        let band_h = ((h / 4) & !1).max(2);
+        let pool = Nv12WorkerPool::global();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(3);
+        let mut dispatched = 0usize;
+        let mut rem_y = y_plane;
+        let mut rem_uv = uv_plane;
+        let mut row = 0usize;
+        for worker in &pool.workers {
+            let rows = band_h.min(h - row);
+            if rows == 0 {
+                break;
+            }
+            let (yb, next_y) = rem_y.split_at_mut(rows * w);
+            let (uvb, next_uv) = rem_uv.split_at_mut((rows / 2) * w);
+            rem_y = next_y;
+            rem_uv = next_uv;
+            let start_row = row;
+            row += rows;
+            let kind = make_kind(start_row);
+            let task = Nv12BandTask {
+                kind,
+                rgba_ptr: rgba.as_ptr(),
+                rgba_len: rgba.len(),
+                y_ptr: yb.as_mut_ptr(),
+                y_len: yb.len(),
+                uv_ptr: uvb.as_mut_ptr(),
+                uv_len: uvb.len(),
+                done: done_tx.clone(),
+            };
+            if worker.send(task).is_ok() {
+                dispatched += 1;
+            } else {
+                run_nv12_band_task(rgba, kind, yb, uvb);
+            }
+        }
+        if row < h {
+            run_nv12_band_task(rgba, make_kind(row), rem_y, rem_uv);
+        }
+        for _ in 0..dispatched {
+            let _ = done_rx.recv();
+        }
+    } else {
+        run_nv12_band_task(rgba, make_kind(0), y_plane, uv_plane);
     }
 }
 
@@ -499,65 +550,13 @@ pub(crate) fn rgba_to_nv12_into_slice(
         return Err("invalid dimensions or short buffer for NV12 conversion".into());
     }
     let (y_plane, uv_plane) = out_nv12[..total_nv12].split_at_mut(y_size);
-    if ew.saturating_mul(eh) >= 1280 * 720 && eh >= 8 {
-        let mut band_h = (eh / 4) & !1;
-        if band_h < 2 {
-            band_h = 2;
+    dispatch_nv12_bands(rgba, ew, eh, y_plane, uv_plane, |y_start_row| {
+        Nv12BandKind::Unscaled {
+            src_stride,
+            ew,
+            y_start_row,
         }
-        let pool = Nv12WorkerPool::global();
-        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(3);
-        let mut dispatched = 0usize;
-        let mut rem_y = y_plane;
-        let mut rem_uv = uv_plane;
-        let mut row = 0usize;
-        for idx in 0..4 {
-            if row >= eh {
-                break;
-            }
-            let rows = if idx == 3 {
-                eh - row
-            } else {
-                band_h.min(eh - row)
-            };
-            if rows == 0 {
-                break;
-            }
-            let (yb, next_y) = rem_y.split_at_mut(rows * ew);
-            let (uvb, next_uv) = rem_uv.split_at_mut((rows / 2) * ew);
-            rem_y = next_y;
-            rem_uv = next_uv;
-            let start_row = row;
-            row += rows;
-            if idx < 3 {
-                let task = Nv12BandTask {
-                    kind: Nv12BandKind::Unscaled {
-                        src_stride,
-                        ew,
-                        y_start_row: start_row,
-                    },
-                    rgba_ptr: rgba.as_ptr(),
-                    rgba_len: rgba.len(),
-                    y_ptr: yb.as_mut_ptr(),
-                    y_len: yb.len(),
-                    uv_ptr: uvb.as_mut_ptr(),
-                    uv_len: uvb.len(),
-                    done: done_tx.clone(),
-                };
-                if pool.workers[idx].send(task).is_ok() {
-                    dispatched += 1;
-                } else {
-                    convert_rgba_band_to_nv12(rgba, src_stride, ew, start_row, yb, uvb);
-                }
-            } else {
-                convert_rgba_band_to_nv12(rgba, src_stride, ew, start_row, yb, uvb);
-            }
-        }
-        for _ in 0..dispatched {
-            let _ = done_rx.recv();
-        }
-    } else {
-        convert_rgba_band_to_nv12(rgba, src_stride, ew, 0, y_plane, uv_plane);
-    }
+    });
     Ok(())
 }
 
@@ -750,64 +749,9 @@ pub(crate) fn rgba_to_nv12_scaled_into_slice(
         x_taps_len: x_taps.len(),
     };
 
-    if dw.saturating_mul(dh) >= 1280 * 720 && dh >= 8 {
-        let mut band_h = (dh / 4) & !1;
-        if band_h < 2 {
-            band_h = 2;
-        }
-        let pool = Nv12WorkerPool::global();
-        let (done_tx, done_rx) = std::sync::mpsc::sync_channel::<()>(3);
-        let mut dispatched = 0usize;
-        let mut rem_y = y_plane;
-        let mut rem_uv = uv_plane;
-        let mut row = 0usize;
-        for idx in 0..4 {
-            if row >= dh {
-                break;
-            }
-            let rows = if idx == 3 {
-                dh - row
-            } else {
-                band_h.min(dh - row)
-            };
-            if rows == 0 {
-                break;
-            }
-            let (yb, next_y) = rem_y.split_at_mut(rows * dw);
-            let (uvb, next_uv) = rem_uv.split_at_mut((rows / 2) * dw);
-            rem_y = next_y;
-            rem_uv = next_uv;
-            let start_row = row;
-            row += rows;
-            if idx < 3 {
-                let task = Nv12BandTask {
-                    kind: Nv12BandKind::Scaled {
-                        params,
-                        dy_start: start_row,
-                    },
-                    rgba_ptr: rgba.as_ptr(),
-                    rgba_len: rgba.len(),
-                    y_ptr: yb.as_mut_ptr(),
-                    y_len: yb.len(),
-                    uv_ptr: uvb.as_mut_ptr(),
-                    uv_len: uvb.len(),
-                    done: done_tx.clone(),
-                };
-                if pool.workers[idx].send(task).is_ok() {
-                    dispatched += 1;
-                } else {
-                    convert_rgba_scaled_band_to_nv12(rgba, params, start_row, yb, uvb);
-                }
-            } else {
-                convert_rgba_scaled_band_to_nv12(rgba, params, start_row, yb, uvb);
-            }
-        }
-        for _ in 0..dispatched {
-            let _ = done_rx.recv();
-        }
-    } else {
-        convert_rgba_scaled_band_to_nv12(rgba, params, 0, y_plane, uv_plane);
-    }
+    dispatch_nv12_bands(rgba, dw, dh, y_plane, uv_plane, |dy_start| {
+        Nv12BandKind::Scaled { params, dy_start }
+    });
     Ok(())
 }
 
@@ -1496,7 +1440,7 @@ mod macos_vt {
             let even_w = (width & !1).max(16);
             let even_h = (height & !1).max(16);
             let fps_clamped = fps.clamp(1, 144);
-            let bps_clamped = bitrate_bps.clamp(100_000, 40_000_000);
+            let bps_clamped = bitrate_bps.clamp(100_000, 60_000_000);
 
             let mut slot = Box::new(CallbackSlot {
                 is_hevc: prefer_hevc,
@@ -1734,7 +1678,7 @@ mod macos_vt {
         }
 
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
-            let clamped = bitrate_bps.clamp(100_000, 40_000_000);
+            let clamped = bitrate_bps.clamp(100_000, 60_000_000);
             if clamped.abs_diff(self.bitrate_bps) < 35_000 {
                 return;
             }
@@ -1899,6 +1843,14 @@ mod macos_vt {
             None
         }
 
+        /// Polls non-blocking pending hardware encoder outputs without submitting a new input frame.
+        #[allow(clippy::type_complexity)]
+        pub fn poll_pending_outputs(
+            &mut self,
+        ) -> Result<Option<(Vec<u8>, bool, u32, u32)>, String> {
+            Ok(self.take_pending_output())
+        }
+
         /// Hardware-encodes an RGBA8888 frame into Annex-B H.264/HEVC bytes (`(annex_b, is_keyframe)`).
         /// Automatically recreates the compression session if dimensions change.
         pub fn encode_rgba(
@@ -1959,13 +1911,13 @@ mod macos_vt {
                                 dst_base.add(y * dst_stride),
                                 copy_cols * 4,
                             );
-                            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                                let px = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                            for (&s, d) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
+                                let px = u32::from_le_bytes(s);
                                 let bgra = ((px & 0x0000_00FF) << 16)
                                     | (px & 0x0000_FF00)
                                     | ((px >> 16) & 0x0000_00FF)
                                     | 0xFF00_0000;
-                                d.copy_from_slice(&bgra.to_le_bytes());
+                                *d = bgra.to_le_bytes();
                             }
                         }
                     } else {
@@ -2092,6 +2044,7 @@ mod win_mf {
         pending_outputs: std::collections::VecDeque<(Vec<u8>, bool)>,
         need_input_credits: u32,
         async_empty_streak: u32,
+        sync_empty_streak: u32,
         has_emitted_any_frame: bool,
         pending_force_idr: bool,
         awaiting_forced_kf_output: bool,
@@ -2208,12 +2161,12 @@ mod win_mf {
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v_bps);
                 // Tight 1.25x peak cap prevents multi-frame VBR bursts from queueing on WAN/Relay.
                 let max_bps =
-                    ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 45_000_000) as u32;
+                    ((u64::from(bps_clamped) * 5) / 4).clamp(250_000, 75_000_000) as u32;
                 let v_max = make_variant_u32(max_bps);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v_max);
                 // CRITICAL: H.264 `CODECAPI_AVEncCommonBufferSize` is in BYTES (not bits!).
-                // `bps / 24` bytes == `(bps / 3)` bits (333ms HRD/CPB window; floor 64 KiB, cap 1.5 MB).
-                let vbv_bytes = (bps_clamped / 24).clamp(64 * 1024, 1_500_000);
+                // `bps / 24` bytes == `(bps / 3)` bits (333ms HRD/CPB window; floor 64 KiB, cap 2.5 MB).
+                let vbv_bytes = (bps_clamped / 24).clamp(64 * 1024, 2_500_000);
                 let v_vbv = make_variant_u32(vbv_bytes);
                 let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &v_vbv);
 
@@ -2357,7 +2310,7 @@ mod win_mf {
             let orig_even_h = (height & !1).max(16);
             let fps_clamped = fps.clamp(1, 144);
             let nominal_mft_fps = fps_clamped.max(15);
-            let bps_clamped = bitrate_bps.clamp(100_000, 35_000_000);
+            let bps_clamped = bitrate_bps.clamp(100_000, 60_000_000);
 
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -2654,6 +2607,7 @@ mod win_mf {
                     pending_outputs: std::collections::VecDeque::with_capacity(8),
                     need_input_credits: 0,
                     async_empty_streak: 0,
+                    sync_empty_streak: 0,
                     has_emitted_any_frame: false,
                     pending_force_idr: true,
                     awaiting_forced_kf_output: true,
@@ -2748,7 +2702,7 @@ mod win_mf {
         }
 
         pub fn set_bitrate(&mut self, bitrate_bps: u32) {
-            let clamped = bitrate_bps.clamp(100_000, 35_000_000);
+            let clamped = bitrate_bps.clamp(100_000, 60_000_000);
             if clamped.abs_diff(self.bitrate_bps) < 40_000 {
                 return;
             }
@@ -2820,6 +2774,119 @@ mod win_mf {
             self.pending_outputs
                 .pop_front()
                 .map(|(b, k)| (b, k, self.width, self.height))
+        }
+
+        /// Polls non-blocking pending Async/Sync MFT encoder outputs without submitting a new input frame.
+        #[allow(clippy::type_complexity)]
+        pub fn poll_pending_outputs(
+            &mut self,
+        ) -> Result<Option<(Vec<u8>, bool, u32, u32)>, String> {
+            if self.is_async_mft && !self.is_shut_down {
+                use windows::Win32::Media::MediaFoundation::{
+                    METransformHaveOutput, METransformNeedInput, MF_EVENT_FLAG_NO_WAIT,
+                };
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    if let Some(eg) = self.event_gen.clone() {
+                        let mut have_output_count = 0u32;
+                        for _ in 0..32 {
+                            let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) else {
+                                break;
+                            };
+                            let et = ev.GetType().unwrap_or(0);
+                            if et == METransformNeedInput.0 as u32 {
+                                self.need_input_credits = self.need_input_credits.saturating_add(1);
+                            } else if et == METransformHaveOutput.0 as u32 {
+                                have_output_count = have_output_count.saturating_add(1);
+                            }
+                        }
+                        if have_output_count > 0 {
+                            self.drain_async_outputs_once(&mut have_output_count)?;
+                        }
+                    }
+                }
+            }
+            let out = self.take_pending_output();
+            if out.is_some() {
+                self.async_empty_streak = 0;
+                self.sync_empty_streak = 0;
+                self.has_emitted_any_frame = true;
+            }
+            Ok(out)
+        }
+
+        unsafe fn drain_async_outputs_once(
+            &mut self,
+            have_output_count: &mut u32,
+        ) -> Result<(), String> {
+            unsafe {
+                while *have_output_count > 0 {
+                    *have_output_count -= 1;
+                    let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
+                        dwStreamID: 0,
+                        pSample: ManuallyDrop::new(None),
+                        dwStatus: 0,
+                        pEvents: ManuallyDrop::new(None),
+                    }];
+                    let mut status: u32 = 0;
+                    let res = self.transform.ProcessOutput(0, &mut out_data, &mut status);
+                    let out_sample_opt = ManuallyDrop::take(&mut out_data[0].pSample);
+                    let _ = ManuallyDrop::take(&mut out_data[0].pEvents);
+                    match res {
+                        Ok(()) => {
+                            if let Some(out_sample) = out_sample_opt {
+                                let clean_pt = out_sample
+                                    .GetUINT32(&MFSampleExtension_CleanPoint)
+                                    .unwrap_or(0)
+                                    != 0;
+                                let contig = out_sample
+                                    .ConvertToContiguousBuffer()
+                                    .map_err(|e| format!("Async MFT ConvertToContiguousBuffer failed: {e}"))?;
+                                let mut out_ptr: *mut u8 = ptr::null_mut();
+                                let mut cur_len: u32 = 0;
+                                contig
+                                    .Lock(&mut out_ptr, None, Some(&mut cur_len))
+                                    .map_err(|e| format!("Async MFT buffer Lock failed: {e}"))?;
+                                let raw_bytes = if !out_ptr.is_null() && cur_len > 0 {
+                                    std::slice::from_raw_parts(out_ptr, cur_len as usize).to_vec()
+                                } else {
+                                    Vec::new()
+                                };
+                                let _ = contig.Unlock();
+                                if let Some((annex_b, is_kf)) =
+                                    super::normalize_mf_h264_annex_b_with_clean_point(
+                                        &raw_bytes,
+                                        &mut self.cached_sps,
+                                        &mut self.cached_pps,
+                                        clean_pt,
+                                    )
+                                {
+                                    // Preserve EVERY emitted P-frame in exact DPB order!
+                                    self.push_encoded_unit(annex_b, is_kf);
+                                }
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                            if let Ok(new_out) = self.transform.GetOutputAvailableType(0, 0) {
+                                let _ = self.transform.SetOutputType(0, &new_out, 0);
+                                Self::cache_sequence_header_from_media_type(
+                                    &new_out,
+                                    &mut self.cached_sps,
+                                    &mut self.cached_pps,
+                                );
+                            }
+                        }
+                        Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                            *have_output_count = 0;
+                            break;
+                        }
+                        Err(e) => {
+                            return Err(format!("Async MFT ProcessOutput failed: {e}"));
+                        }
+                    }
+                }
+                Ok(())
+            }
         }
 
         unsafe fn drain_sync_outputs(&mut self) -> Result<(), String> {
@@ -3018,7 +3085,9 @@ mod win_mf {
                     };
                     if let Some(eg) = self.event_gen.clone() {
                         let mut have_output_count = 0u32;
-                        // 1. Harvest all non-blocking events without ever discarding NeedInput credits!
+                        // 1. Harvest all non-blocking events without ever discarding NeedInput credits,
+                        //    and drain any ready outputs BEFORE checking/waiting on `need_input_credits`
+                        //    so hardware MFT output surface slots recycle into input credits immediately!
                         for _ in 0..32 {
                             let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) else {
                                 break;
@@ -3028,6 +3097,21 @@ mod win_mf {
                                 self.need_input_credits = self.need_input_credits.saturating_add(1);
                             } else if et == METransformHaveOutput.0 as u32 {
                                 have_output_count = have_output_count.saturating_add(1);
+                            }
+                        }
+                        if have_output_count > 0 {
+                            self.drain_async_outputs_once(&mut have_output_count)?;
+                            while let Ok(ev) = eg.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                                let et = ev.GetType().unwrap_or(0);
+                                if et == METransformNeedInput.0 as u32 {
+                                    self.need_input_credits =
+                                        self.need_input_credits.saturating_add(1);
+                                } else if et == METransformHaveOutput.0 as u32 {
+                                    have_output_count = have_output_count.saturating_add(1);
+                                }
+                            }
+                            if have_output_count > 0 {
+                                self.drain_async_outputs_once(&mut have_output_count)?;
                             }
                         }
                         // 2. Wall-clock bounded wait (<= 3ms; zero-sleep spin-yield for first 400µs)
@@ -3050,6 +3134,9 @@ mod win_mf {
                                         have_output_count = have_output_count.saturating_add(1);
                                     }
                                 }
+                                if have_output_count > 0 {
+                                    self.drain_async_outputs_once(&mut have_output_count)?;
+                                }
                             }
                         }
 
@@ -3068,9 +3155,14 @@ mod win_mf {
 
                         // 3. Sub-millisecond spin-yield (<1ms NVENC/AMF/QSV steady-state), with a
                         // 45ms warmup ceiling on Frame 0 (post-connect / post-resolution-rebuild)
-                        // that seamlessly loops past `MF_E_TRANSFORM_STREAM_CHANGE` to collect the
-                        // very first `SPS + PPS + IDR` access unit in a single call!
-                        let max_wait_ms = if self.has_emitted_any_frame { 8 } else { 45 };
+                        // and a 28ms ceiling when awaiting a forced mid-stream 1080p/2K/4K IDR!
+                        let max_wait_ms = if !self.has_emitted_any_frame {
+                            45
+                        } else if self.awaiting_forced_kf_output {
+                            28
+                        } else {
+                            8
+                        };
                         let t_out = std::time::Instant::now();
                         let mut fed_cold_primer = false;
                         loop {
@@ -3084,78 +3176,13 @@ mod win_mf {
                                 }
                             }
 
-                            while have_output_count > 0 {
-                                have_output_count -= 1;
-                                let mut out_data = [MFT_OUTPUT_DATA_BUFFER {
-                                    dwStreamID: 0,
-                                    pSample: ManuallyDrop::new(None),
-                                    dwStatus: 0,
-                                    pEvents: ManuallyDrop::new(None),
-                                }];
-                                let mut status: u32 = 0;
-                                let res =
-                                    self.transform.ProcessOutput(0, &mut out_data, &mut status);
-                                let out_sample_opt = ManuallyDrop::take(&mut out_data[0].pSample);
-                                let _ = ManuallyDrop::take(&mut out_data[0].pEvents);
-                                match res {
-                                    Ok(()) => {
-                                        if let Some(out_sample) = out_sample_opt {
-                                            let clean_pt = out_sample
-                                                .GetUINT32(&MFSampleExtension_CleanPoint)
-                                                .unwrap_or(0)
-                                                != 0;
-                                            if let Ok(contig) =
-                                                out_sample.ConvertToContiguousBuffer()
-                                            {
-                                                let mut out_ptr: *mut u8 = ptr::null_mut();
-                                                let mut cur_len: u32 = 0;
-                                                if contig
-                                                    .Lock(&mut out_ptr, None, Some(&mut cur_len))
-                                                    .is_ok()
-                                                {
-                                                    let raw_bytes =
-                                                        if !out_ptr.is_null() && cur_len > 0 {
-                                                            std::slice::from_raw_parts(
-                                                                out_ptr,
-                                                                cur_len as usize,
-                                                            )
-                                                            .to_vec()
-                                                        } else {
-                                                            Vec::new()
-                                                        };
-                                                    let _ = contig.Unlock();
-                                                    if let Some((annex_b, is_kf)) =
-                                                        super::normalize_mf_h264_annex_b_with_clean_point(
-                                                            &raw_bytes,
-                                                            &mut self.cached_sps,
-                                                            &mut self.cached_pps,
-                                                            clean_pt,
-                                                        )
-                                                    {
-                                                        // Preserve EVERY emitted P-frame in exact DPB order!
-                                                        self.push_encoded_unit(annex_b, is_kf);
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                                        if let Ok(new_out) =
-                                            self.transform.GetOutputAvailableType(0, 0)
-                                        {
-                                            let _ = self.transform.SetOutputType(0, &new_out, 0);
-                                            Self::cache_sequence_header_from_media_type(
-                                                &new_out,
-                                                &mut self.cached_sps,
-                                                &mut self.cached_pps,
-                                            );
-                                        }
-                                    }
-                                    _ => {}
-                                }
+                            if have_output_count > 0 {
+                                self.drain_async_outputs_once(&mut have_output_count)?;
                             }
 
-                            if !self.pending_outputs.is_empty() || !fed_input {
+                            let has_satisfied_output = !self.pending_outputs.is_empty()
+                                && (!force_keyframe || !self.awaiting_forced_kf_output);
+                            if has_satisfied_output || !fed_input {
                                 break;
                             }
                             let elapsed = t_out.elapsed();
@@ -3257,8 +3284,13 @@ mod win_mf {
 
                 self.drain_sync_outputs()?;
                 if let Some((annex_b, is_kf)) = self.pending_outputs.pop_front() {
+                    self.sync_empty_streak = 0;
                     self.has_emitted_any_frame = true;
                     return Ok((annex_b, is_kf, self.width, self.height));
+                }
+                self.sync_empty_streak = self.sync_empty_streak.saturating_add(1);
+                if self.sync_empty_streak >= 12 {
+                    return Err("Sync MFT produced 12 consecutive empty outputs".into());
                 }
                 Ok((Vec::new(), false, self.width, self.height))
             }
@@ -3326,6 +3358,13 @@ mod stub_vt {
 
         pub fn take_pending_output(&mut self) -> Option<(Vec<u8>, bool, u32, u32)> {
             None
+        }
+
+        #[allow(clippy::type_complexity)]
+        pub fn poll_pending_outputs(
+            &mut self,
+        ) -> Result<Option<(Vec<u8>, bool, u32, u32)>, String> {
+            Ok(self.take_pending_output())
         }
 
         pub fn encode_rgba(
@@ -3551,7 +3590,7 @@ mod cross_platform_h264_tests {
     fn rgba_to_nv12_handles_odd_tail_widths_and_multi_band_frames() {
         for &(w, h) in &[(18u32, 6u32), (26, 8), (34, 10), (1280, 720)] {
             let mut rgba = vec![0u8; (w * h * 4) as usize];
-            for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+            for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                 px[0] = ((i * 73) & 0xff) as u8;
                 px[1] = ((i * 151 + 19) & 0xff) as u8;
                 px[2] = ((i * 211 + 83) & 0xff) as u8;

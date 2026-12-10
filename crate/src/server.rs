@@ -16,13 +16,15 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use kuku_apk::sha256_file_hex;
 use kuku_proto::{
-    CursorShapeSync, DirtyRect, EntitlementPolicy, InputAckPacket, InputAckStatus,
-    KRP_PROTOCOL_VERSION, KrpInputPacket, KrpRpcMessage, KrpRpcRequest, OP_TERM_ACK, OP_TERM_DATA,
-    OP_TERM_RESIZE, OP_TERM_SIGNAL, OP_VIDEO_ACK, QOS_TELEMETRY_FLAG_DEGRADED,
+    CursorShapeSync, DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect, EntitlementPolicy, InputAckPacket,
+    InputAckStatus, KRP_PROTOCOL_VERSION, KrpInputPacket, KrpRpcMessage, KrpRpcRequest,
+    MAX_TUNNEL_DATA_CHUNK, OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE, OP_TERM_SIGNAL,
+    OP_TUNNEL_ACK, OP_TUNNEL_CLOSE, OP_TUNNEL_DATA, OP_VIDEO_ACK, QOS_TELEMETRY_FLAG_DEGRADED,
     QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE, QosPipelineTelemetry,
     RemoteAppEntry, RemoteFileEntry, RemoteTargetSummary, StreamQualityPreset, TermAckPacket,
-    TermResizePacket, TermSignalPacket, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
-    decode_term_data, encode_term_data,
+    TermResizePacket, TermSignalPacket, TunnelAckPacket, TunnelClosePacket, VideoFrameAck,
+    VideoFrameCodec, VideoFrameHeader, decode_term_data, decode_tunnel_data, encode_term_data,
+    encode_tunnel_data,
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -121,7 +123,7 @@ impl AuthBruteForceGuard {
                 }
             }
         } else if let Some(pk) = ctrl_pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
-            format!("relay_pk:{}", &pk[..pk.len().min(16)].to_ascii_lowercase())
+            format!("relay_pk:{}", pk[..pk.len().min(16)].to_ascii_lowercase())
         } else {
             "relay:anonymous".to_owned()
         }
@@ -244,7 +246,10 @@ fn fallback_host_identity_keypair() -> &'static crate::e2ee::HostIdentityKeypair
     KEYPAIR.get_or_init(crate::e2ee::HostIdentityKeypair::generate_ephemeral)
 }
 
-const HOST_RECONNECT_TICKET_TTL_SECS: u64 = 15 * 60;
+/// 24-hour unattended session reconnect lease (`86,400` seconds, `P1-1`): allows authorized
+/// controllers to seamlessly survive overnight VPN/aTrust/NAT drops without re-prompting for PIN,
+/// while still invalidating instantaneously on `rotate_host_reconnect_secret_epoch()` (PIN change or kick-all).
+const HOST_RECONNECT_TICKET_TTL_SECS: u64 = 24 * 60 * 60;
 
 fn now_unix_secs() -> u64 {
     std::time::SystemTime::now()
@@ -426,11 +431,52 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
         if display_path == "/" {
             return Err("cannot delete root directory".into());
         }
-        let meta = fs::metadata(&fs_path).map_err(|e| format!("not found: {e}"))?;
-        if meta.is_dir() {
+        let meta = fs::symlink_metadata(&fs_path).map_err(|e| format!("not found: {e}"))?;
+        if meta.file_type().is_symlink() {
+            fs::remove_file(&fs_path)
+                .or_else(|_| fs::remove_dir(&fs_path))
+                .map_err(|e| format!("unable to delete symlink: {e}"))
+        } else if meta.is_dir() {
             fs::remove_dir_all(&fs_path).map_err(|e| format!("unable to delete folder: {e}"))
         } else {
             fs::remove_file(&fs_path).map_err(|e| format!("unable to delete file: {e}"))
+        }
+    }
+    fn stat_remote_file(
+        &self,
+        _target_id: &str,
+        path: &str,
+    ) -> Result<Option<RemoteFileEntry>, String> {
+        let root = self.staging_dir().join("shared_files");
+        let (fs_path, display_path, _) = resolve_sandbox_subpath(&root, Some(path))?;
+        let Ok(meta) = fs::metadata(&fs_path) else {
+            return Ok(None);
+        };
+        let modified_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let name = fs_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&display_path)
+            .to_owned();
+        Ok(Some(RemoteFileEntry {
+            name,
+            path: display_path,
+            is_dir: meta.is_dir(),
+            size_bytes: if meta.is_dir() { 0 } else { meta.len() },
+            modified_ms,
+        }))
+    }
+    /// Host TCP port-forwarding policy scope: `"routable"` | `"loopback_only"` | `"disabled"`.
+    fn tcp_tunnel_scope(&self) -> &'static str {
+        if self.allows_remote_terminal() {
+            "routable"
+        } else {
+            "disabled"
         }
     }
     fn stage_remote_file_for_download(
@@ -909,12 +955,735 @@ struct InFlightUpload {
     temp_path: PathBuf,
     final_path: PathBuf,
     dedup_ready: bool,
+    mcp_origin: bool,
 }
 
 struct InFlightDownload {
     file_path: PathBuf,
     total_bytes: u64,
     delete_on_close: bool,
+}
+
+const MAX_STAGED_GENERIC_FILES: usize = 4;
+const MAX_STAGED_GENERIC_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
+fn is_generic_staged_cache_filename(name: &str) -> bool {
+    let Some((stem, ext)) = name.split_once('.') else {
+        return false;
+    };
+    if stem.len() != 64 || !stem.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let lower_ext = ext.to_ascii_lowercase();
+    !matches!(lower_ext.as_str(), "apk" | "apks" | "pkg")
+}
+
+/// Bounds generic uploaded file dedup copies in `staging_dir` (`transfer_kind == "file"`) to at
+/// most the 4 most recent files with cumulative size `<= 512 MiB` (immediately removing any single
+/// staged file `> 512 MiB` once `push_staged_file_to` has copied it to its destination).
+fn prune_generic_file_staging_cache(staging_dir: &Path, committed_path: &Path) {
+    prune_generic_file_staging_cache_with_limits(
+        staging_dir,
+        committed_path,
+        MAX_STAGED_GENERIC_FILES,
+        MAX_STAGED_GENERIC_TOTAL_BYTES,
+    );
+}
+
+fn prune_generic_file_staging_cache_with_limits(
+    staging_dir: &Path,
+    committed_path: &Path,
+    max_files: usize,
+    max_total_bytes: u64,
+) {
+    if let Ok(meta) = fs::metadata(committed_path)
+        && meta.is_file()
+        && meta.len() > max_total_bytes
+    {
+        let _ = fs::remove_file(committed_path);
+    }
+    let Ok(rd) = fs::read_dir(staging_dir) else {
+        return;
+    };
+    let mut candidates: Vec<(PathBuf, u64, std::time::SystemTime, bool)> = Vec::new();
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !is_generic_staged_cache_filename(fname) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
+        let is_just_committed = path == committed_path;
+        candidates.push((path, meta.len(), mtime, is_just_committed));
+    }
+    candidates.sort_by(|a, b| {
+        b.3.cmp(&a.3)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    let mut kept_count = 0usize;
+    let mut kept_bytes = 0u64;
+    for (path, len, _, _) in candidates {
+        if kept_count < max_files
+            && len <= max_total_bytes
+            && kept_bytes.saturating_add(len) <= max_total_bytes
+        {
+            kept_count += 1;
+            kept_bytes = kept_bytes.saturating_add(len);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn extract_error_code_or_default(message: &str, fallback_code: &str) -> String {
+    let trimmed = message.trim();
+    if let Some((prefix, _)) = trimmed.split_once(':') {
+        let p = prefix.trim();
+        if p.len() >= 3
+            && p.len() <= 48
+            && p.as_bytes()[0].is_ascii_uppercase()
+            && p.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return p.to_owned();
+        }
+    }
+    fallback_code.to_owned()
+}
+
+const MAX_CONCURRENT_TCP_TUNNELS: usize = 64;
+const TUNNEL_FRAME_FLOOR_BYTES: usize = 256;
+const MAX_TUNNEL_CREDIT_CAP_BYTES: usize = (4 * kuku_proto::DEFAULT_TUNNEL_WINDOW_BYTES) as usize;
+const MAX_TUNNEL_INFLIGHT_RX_BYTES: usize = (4 * kuku_proto::DEFAULT_TUNNEL_WINDOW_BYTES) as usize;
+
+struct HostLoopbackTunnelHandle {
+    in_tx: Option<mpsc::Sender<(Vec<u8>, bool)>>,
+    writer_abort: tokio::task::AbortHandle,
+    reader_abort: tokio::task::AbortHandle,
+}
+
+struct HostSessionLoopbackTunnelsGuard(Arc<Mutex<HashMap<String, HostLoopbackTunnelHandle>>>);
+
+impl Drop for HostSessionLoopbackTunnelsGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.0.lock() {
+            for (_, h) in map.drain() {
+                h.writer_abort.abort();
+                h.reader_abort.abort();
+            }
+        }
+    }
+}
+
+enum HostTunnelInbound {
+    Data(Vec<u8>),
+    Eof,
+    Reset,
+}
+
+struct HostTunnelCredit {
+    available: std::sync::atomic::AtomicUsize,
+    inflight_rx: std::sync::atomic::AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
+    peer_reset: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+struct HostTunnelStreamHandle {
+    in_tx: mpsc::UnboundedSender<HostTunnelInbound>,
+    credit: Arc<HostTunnelCredit>,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+struct HostSessionTcpTunnels {
+    session_closed: std::sync::atomic::AtomicBool,
+    inflight_dials: std::sync::atomic::AtomicUsize,
+    next_dial_id: std::sync::atomic::AtomicU64,
+    pending_dials: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    streams: Mutex<HashMap<u32, HostTunnelStreamHandle>>,
+}
+
+struct HostDialSlotReservation {
+    table: Arc<HostSessionTcpTunnels>,
+    released: bool,
+}
+
+impl HostDialSlotReservation {
+    fn release(&mut self) {
+        if !self.released {
+            self.released = true;
+            self.table
+                .inflight_dials
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for HostDialSlotReservation {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl HostSessionTcpTunnels {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            session_closed: std::sync::atomic::AtomicBool::new(false),
+            inflight_dials: std::sync::atomic::AtomicUsize::new(0),
+            next_dial_id: std::sync::atomic::AtomicU64::new(1),
+            pending_dials: Mutex::new(HashMap::new()),
+            streams: Mutex::new(HashMap::new()),
+        })
+    }
+
+    fn try_reserve_dial(
+        self: &Arc<Self>,
+        stream_id: u32,
+    ) -> Result<HostDialSlotReservation, (&'static str, String)> {
+        if self.session_closed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(("SESSION_LOST", "KRP session is closing".to_owned()));
+        }
+        let map = self
+            .streams
+            .lock()
+            .map_err(|_| ("INTERNAL_ERROR", "tunnel table lock poisoned".to_owned()))?;
+        if map.contains_key(&stream_id) {
+            return Err((
+                "INVALID_ARGUMENT",
+                format!("INVALID_ARGUMENT: tunnel stream_id {stream_id} is already active"),
+            ));
+        }
+        let pending = self
+            .inflight_dials
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        if map.len().saturating_add(pending) >= MAX_CONCURRENT_TCP_TUNNELS {
+            self.inflight_dials
+                .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            return Err((
+                "SESSION_LIMIT",
+                format!(
+                    "SESSION_LIMIT: maximum {MAX_CONCURRENT_TCP_TUNNELS} concurrent TCP tunnel streams reached"
+                ),
+            ));
+        }
+        Ok(HostDialSlotReservation {
+            table: Arc::clone(self),
+            released: false,
+        })
+    }
+
+    fn handle_inbound_data(
+        &self,
+        stream_id: u32,
+        raw: &[u8],
+        ctrl_tx: &mpsc::UnboundedSender<ServerCtrlOutbound>,
+    ) {
+        if raw.is_empty() {
+            return;
+        }
+        let mut overflow_abort = None;
+        if let Ok(mut map) = self.streams.lock()
+            && let Some(entry) = map.get(&stream_id)
+        {
+            let accounted = raw.len().max(TUNNEL_FRAME_FLOOR_BYTES);
+            let prev = entry
+                .credit
+                .inflight_rx
+                .fetch_add(accounted, std::sync::atomic::Ordering::AcqRel);
+            if prev.saturating_add(accounted) > MAX_TUNNEL_INFLIGHT_RX_BYTES {
+                overflow_abort = map.remove(&stream_id);
+            } else {
+                let _ = entry.in_tx.send(HostTunnelInbound::Data(raw.to_vec()));
+            }
+        }
+        if let Some(doomed) = overflow_abort {
+            doomed
+                .credit
+                .closed
+                .store(true, std::sync::atomic::Ordering::Release);
+            doomed.credit.notify.notify_waiters();
+            let _ = doomed.in_tx.send(HostTunnelInbound::Reset);
+            doomed.abort_handle.abort();
+            let rst = TunnelClosePacket::reset(stream_id).encode().to_vec();
+            let _ = ctrl_tx.send(ServerCtrlOutbound::Binary(rst));
+        }
+    }
+
+    fn handle_inbound_ack(&self, ack: TunnelAckPacket) {
+        if ack.credit_bytes == 0 {
+            return;
+        }
+        if let Ok(map) = self.streams.lock()
+            && let Some(entry) = map.get(&ack.stream_id)
+        {
+            let add = ack.credit_bytes as usize;
+            let _ = crate::atomic_usize_update(
+                &entry.credit.available,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |cur| Some(cur.saturating_add(add).min(MAX_TUNNEL_CREDIT_CAP_BYTES)),
+            );
+            entry.credit.notify.notify_one();
+        }
+    }
+
+    fn handle_inbound_close(&self, pkt: TunnelClosePacket) {
+        if pkt.is_reset() {
+            let removed = self
+                .streams
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&pkt.stream_id));
+            if let Some(entry) = removed {
+                entry
+                    .credit
+                    .peer_reset
+                    .store(true, std::sync::atomic::Ordering::Release);
+                entry
+                    .credit
+                    .closed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                entry.credit.notify.notify_waiters();
+                let _ = entry.in_tx.send(HostTunnelInbound::Reset);
+                entry.abort_handle.abort();
+            }
+        } else if pkt.is_eof()
+            && let Ok(map) = self.streams.lock()
+            && let Some(entry) = map.get(&pkt.stream_id)
+        {
+            let _ = entry.in_tx.send(HostTunnelInbound::Eof);
+        }
+    }
+
+    fn shutdown_all(&self) {
+        self.session_closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let drained_dials: Vec<tokio::task::AbortHandle> = self
+            .pending_dials
+            .lock()
+            .map(|mut map| map.drain().map(|(_, h)| h).collect())
+            .unwrap_or_default();
+        for h in drained_dials {
+            h.abort();
+        }
+        let drained: Vec<HostTunnelStreamHandle> = self
+            .streams
+            .lock()
+            .map(|mut map| map.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for entry in drained {
+            entry
+                .credit
+                .peer_reset
+                .store(true, std::sync::atomic::Ordering::Release);
+            entry
+                .credit
+                .closed
+                .store(true, std::sync::atomic::Ordering::Release);
+            entry.credit.notify.notify_waiters();
+            let _ = entry.in_tx.send(HostTunnelInbound::Reset);
+            entry.abort_handle.abort();
+        }
+    }
+}
+
+struct HostSessionTcpTunnelsGuard(Arc<HostSessionTcpTunnels>);
+
+impl Drop for HostSessionTcpTunnelsGuard {
+    fn drop(&mut self) {
+        self.0.shutdown_all();
+    }
+}
+
+fn extract_embedded_ipv4_from_ipv6(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    if let Some(mapped) = v6.to_ipv4_mapped() {
+        return Some(mapped);
+    }
+    let seg = v6.segments();
+    let v4_from_words = |hi_w: u16, lo_w: u16| -> std::net::Ipv4Addr {
+        let hi = hi_w.to_be_bytes();
+        let lo = lo_w.to_be_bytes();
+        std::net::Ipv4Addr::new(hi[0], hi[1], lo[0], lo[1])
+    };
+    // 2. SIIT IPv4-translated `::ffff:0:a.b.c.d` (`seg[0..6] == [0, 0, 0, 0, 0xffff, 0]`)
+    if seg[0..6] == [0, 0, 0, 0, 0xffff, 0] {
+        return Some(v4_from_words(seg[6], seg[7]));
+    }
+    // 3. NAT64 Well-Known Prefix `64:ff9b::a.b.c.d` & Local-Use NAT64 `64:ff9b:1::/48`
+    if seg[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] || seg[0..3] == [0x0064, 0xff9b, 0x0001] {
+        return Some(v4_from_words(seg[6], seg[7]));
+    }
+    // 4. 6to4 `2002::/16` (`seg[0] == 0x2002`, IPv4 in `seg[1..3]`)
+    if seg[0] == 0x2002 {
+        return Some(v4_from_words(seg[1], seg[2]));
+    }
+    // 5. Legacy IPv4-compatible `::a.b.c.d` (`seg[0..6] == [0; 6]`, excluding `::` and `::1`)
+    if seg[0..6] == [0; 6] && !v6.is_unspecified() && !v6.is_loopback() {
+        return Some(v4_from_words(seg[6], seg[7]));
+    }
+    None
+}
+
+fn validate_ipv4_ssrf_and_scope(v4: std::net::Ipv4Addr, clean_scope: &str) -> Result<(), String> {
+    let octets = v4.octets();
+    if v4.is_unspecified() || octets[0] == 0 {
+        return Err(format!("unspecified address {v4} is blocked"));
+    }
+    if v4.is_broadcast() {
+        return Err(format!("broadcast address {v4} is blocked"));
+    }
+    if v4.is_multicast() {
+        return Err(format!("multicast address {v4} is blocked"));
+    }
+    if v4.is_link_local() {
+        return Err(format!(
+            "link-local / cloud metadata SSRF target {v4} (169.254.0.0/16) is blocked"
+        ));
+    }
+    if v4 == std::net::Ipv4Addr::new(100, 100, 100, 200) {
+        return Err("Alibaba Cloud metadata SSRF target 100.100.100.200 is blocked".to_owned());
+    }
+    if octets[0] == 192 && octets[1] == 0 && octets[2] == 0 {
+        return Err(format!(
+            "IETF / Oracle Cloud metadata SSRF target {v4} (192.0.0.0/24) is blocked"
+        ));
+    }
+    if (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || (octets[0] == 198 && (octets[1] == 18 || octets[1] == 19))
+    {
+        return Err(format!("documentation / benchmarking bogon {v4} is blocked"));
+    }
+    if clean_scope == "loopback_only" && !v4.is_loopback() {
+        return Err(format!(
+            "host tcp_tunnel_scope=loopback_only blocks non-loopback target {v4}"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a post-DNS-resolved `IpAddr` against SSRF / cloud-metadata blocks and the host's
+/// `tcp_tunnel_scope` (`"routable"` | `"loopback_only"`).
+pub(crate) fn validate_tcp_tunnel_target_ip(ip: IpAddr, scope: &str) -> Result<(), String> {
+    let clean_scope = scope.trim();
+    if clean_scope != "routable" && clean_scope != "loopback_only" {
+        return Err("TCP port forwarding is disabled by host policy".to_owned());
+    }
+    match ip {
+        IpAddr::V4(v4) => validate_ipv4_ssrf_and_scope(v4, clean_scope),
+        IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return validate_ipv4_ssrf_and_scope(mapped_v4, clean_scope);
+            }
+            if v6.is_unspecified() {
+                return Err("unspecified IPv6 address :: is blocked".to_owned());
+            }
+            if v6.is_multicast() {
+                return Err(format!("multicast IPv6 address {v6} is blocked"));
+            }
+            let seg = v6.segments();
+            if v6.is_unicast_link_local() || (seg[0] & 0xffc0) == 0xfe80 {
+                return Err(format!(
+                    "link-local IPv6 SSRF target {v6} (fe80::/10) is blocked"
+                ));
+            }
+            if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+                return Err(format!("documentation IPv6 bogon {v6} (2001:db8::/32) is blocked"));
+            }
+            let aws_imds_v6 = std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+            if v6 == aws_imds_v6 {
+                return Err("AWS IPv6 metadata SSRF target fd00:ec2::254 is blocked".to_owned());
+            }
+            if let Some(embedded_v4) = extract_embedded_ipv4_from_ipv6(v6) {
+                validate_ipv4_ssrf_and_scope(embedded_v4, clean_scope)?;
+            }
+            if clean_scope == "loopback_only" && !v6.is_loopback() {
+                return Err(format!(
+                    "host tcp_tunnel_scope=loopback_only blocks non-loopback target {v6}"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn register_and_bridge_host_tcp_tunnel<S>(
+    table: &Arc<HostSessionTcpTunnels>,
+    mut reservation: HostDialSlotReservation,
+    stream_id: u32,
+    resolved_peer: std::net::SocketAddr,
+    req_id: Option<u64>,
+    tcp: S,
+    ctrl_tx: mpsc::UnboundedSender<ServerCtrlOutbound>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + 'static,
+{
+    let (mut tcp_read, mut tcp_write) = tokio::io::split(tcp);
+    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<HostTunnelInbound>();
+    let credit = Arc::new(HostTunnelCredit {
+        available: std::sync::atomic::AtomicUsize::new(DEFAULT_TUNNEL_WINDOW_BYTES as usize),
+        inflight_rx: std::sync::atomic::AtomicUsize::new(0),
+        closed: std::sync::atomic::AtomicBool::new(false),
+        peer_reset: std::sync::atomic::AtomicBool::new(false),
+        notify: tokio::sync::Notify::new(),
+    });
+    let (opened_gate_tx, opened_gate_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let table_sup = Arc::clone(table);
+    let credit_sup = Arc::clone(&credit);
+    let ctrl_tx_bridge = ctrl_tx.clone();
+    let sup_join = tokio::spawn(async move {
+        use tokio::io::AsyncWriteExt;
+
+        // Wait until `TcpTunnelOpened` has been enqueued onto `ctrl_tx` so the very first
+        // `OP_TUNNEL_DATA` byte is strictly ordered AFTER `TcpTunnelOpened` on the wire!
+        let _ = opened_gate_rx.await;
+
+        let rst_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let credit_r = Arc::clone(&credit_sup);
+        let ctrl_r = ctrl_tx_bridge.clone();
+        let rst_r = Arc::clone(&rst_sent);
+        let reader_fut = async move {
+            let mut buf = vec![0u8; MAX_TUNNEL_DATA_CHUNK];
+            loop {
+                let budget = loop {
+                    let notified = credit_r.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if credit_r.closed.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let avail = credit_r
+                        .available
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    if avail > 0 {
+                        break avail.min(MAX_TUNNEL_DATA_CHUNK);
+                    }
+                    notified.await;
+                };
+                let read_res = {
+                    let notified = credit_r.notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if credit_r.closed.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = notified => {
+                            if credit_r.closed.load(std::sync::atomic::Ordering::Acquire) {
+                                return;
+                            }
+                            continue;
+                        }
+                        r = tcp_read.read(&mut buf[..budget]) => r,
+                    }
+                };
+                match read_res {
+                    Ok(0) => {
+                        if !credit_r
+                            .peer_reset
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            let eof_pkt = TunnelClosePacket::eof(stream_id).encode().to_vec();
+                            let _ = ctrl_r.send(ServerCtrlOutbound::Binary(eof_pkt));
+                        }
+                        break;
+                    }
+                    Ok(n) => {
+                        credit_r
+                            .available
+                            .fetch_sub(n, std::sync::atomic::Ordering::AcqRel);
+                        let pkt = encode_tunnel_data(stream_id, &buf[..n]);
+                        if ctrl_r.send(ServerCtrlOutbound::Binary(pkt)).is_err() {
+                            credit_r
+                                .closed
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        credit_r
+                            .closed
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        if !credit_r
+                            .peer_reset
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            && !rst_r.swap(true, std::sync::atomic::Ordering::AcqRel)
+                        {
+                            let rst_pkt = TunnelClosePacket::reset(stream_id).encode().to_vec();
+                            let _ = ctrl_r.send(ServerCtrlOutbound::Binary(rst_pkt));
+                        }
+                        break;
+                    }
+                }
+            }
+        };
+
+        let credit_w = Arc::clone(&credit_sup);
+        let ctrl_w = ctrl_tx_bridge;
+        let rst_w = Arc::clone(&rst_sent);
+        let writer_fut = async move {
+            while let Some(msg) = in_rx.recv().await {
+                match msg {
+                    HostTunnelInbound::Data(first) => {
+                        let mut flushed_bytes = 0usize;
+                        let mut accounted_bytes = 0usize;
+                        let mut write_failed = tcp_write.write_all(&first).await.is_err();
+                        flushed_bytes += first.len();
+                        accounted_bytes += first.len().max(TUNNEL_FRAME_FLOOR_BYTES);
+                        let mut deferred_terminal: Option<HostTunnelInbound> = None;
+                        while !write_failed && flushed_bytes < 128 * 1024 {
+                            match in_rx.try_recv() {
+                                Ok(HostTunnelInbound::Data(more)) => {
+                                    if tcp_write.write_all(&more).await.is_err() {
+                                        write_failed = true;
+                                    }
+                                    flushed_bytes += more.len();
+                                    accounted_bytes += more.len().max(TUNNEL_FRAME_FLOOR_BYTES);
+                                }
+                                Ok(other) => {
+                                    deferred_terminal = Some(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let _ = crate::atomic_usize_update(
+                            &credit_w.inflight_rx,
+                            std::sync::atomic::Ordering::AcqRel,
+                            std::sync::atomic::Ordering::Acquire,
+                            |cur| Some(cur.saturating_sub(accounted_bytes)),
+                        );
+                        if write_failed || tcp_write.flush().await.is_err() {
+                            credit_w
+                                .closed
+                                .store(true, std::sync::atomic::Ordering::Release);
+                            credit_w.notify.notify_waiters();
+                            if !credit_w
+                                .peer_reset
+                                .load(std::sync::atomic::Ordering::Acquire)
+                                && !rst_w.swap(true, std::sync::atomic::Ordering::AcqRel)
+                            {
+                                let rst_pkt = TunnelClosePacket::reset(stream_id).encode().to_vec();
+                                let _ = ctrl_w.send(ServerCtrlOutbound::Binary(rst_pkt));
+                            }
+                            break;
+                        }
+                        if flushed_bytes > 0 {
+                            let ack = TunnelAckPacket {
+                                stream_id,
+                                credit_bytes: flushed_bytes as u32,
+                            };
+                            if ctrl_w
+                                .send(ServerCtrlOutbound::Binary(ack.encode().to_vec()))
+                                .is_err()
+                            {
+                                credit_w
+                                    .closed
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                                credit_w.notify.notify_waiters();
+                                break;
+                            }
+                        }
+                        if let Some(term_msg) = deferred_terminal {
+                            match term_msg {
+                                HostTunnelInbound::Eof => {
+                                    let _ = tcp_write.shutdown().await;
+                                    break;
+                                }
+                                HostTunnelInbound::Reset => {
+                                    credit_w
+                                        .closed
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                    credit_w.notify.notify_waiters();
+                                    break;
+                                }
+                                HostTunnelInbound::Data(_) => unreachable!(),
+                            }
+                        }
+                    }
+                    HostTunnelInbound::Eof => {
+                        let _ = tcp_write.shutdown().await;
+                        break;
+                    }
+                    HostTunnelInbound::Reset => {
+                        credit_w
+                            .closed
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        credit_w.notify.notify_waiters();
+                        break;
+                    }
+                }
+            }
+        };
+
+        tokio::join!(reader_fut, writer_fut);
+        if let Ok(mut map) = table_sup.streams.lock() {
+            map.remove(&stream_id);
+        }
+    });
+
+    let abort_handle = sup_join.abort_handle();
+    let inserted = {
+        let mut guard = match table.streams.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                abort_handle.abort();
+                return;
+            }
+        };
+        reservation.release();
+        if table
+            .session_closed
+            .load(std::sync::atomic::Ordering::Acquire)
+            || guard.contains_key(&stream_id)
+            || guard.len() >= MAX_CONCURRENT_TCP_TUNNELS
+        {
+            Err(())
+        } else {
+            guard.insert(
+                stream_id,
+                HostTunnelStreamHandle {
+                    in_tx,
+                    credit,
+                    abort_handle: abort_handle.clone(),
+                },
+            );
+            Ok(())
+        }
+    };
+    if inserted.is_err() {
+        abort_handle.abort();
+        let err_msg = KrpRpcMessage::Error {
+            code: "SESSION_LIMIT".into(),
+            message: "SESSION_LIMIT: concurrent TCP tunnel stream limit exceeded".into(),
+        };
+        if let Ok(json) = serialize_rpc_reply(&err_msg, req_id) {
+            let _ = ctrl_tx.send(ServerCtrlOutbound::Text(json));
+        }
+        return;
+    }
+
+    let opened_msg = KrpRpcMessage::TcpTunnelOpened {
+        stream_id,
+        resolved_addr: Some(resolved_peer.to_string()),
+    };
+    if let Ok(json) = serialize_rpc_reply(&opened_msg, req_id) {
+        let _ = ctrl_tx.send(ServerCtrlOutbound::Text(json));
+    }
+    let _ = opened_gate_tx.send(());
 }
 
 /// Spawns the KRP v1 TCP/WebSocket server on `bind_addr` (e.g. `"0.0.0.0:17582"` or `"127.0.0.1:0"`)
@@ -1329,7 +2098,9 @@ struct SharedStreamHub {
     backend_key: usize,
     backend_weak: std::sync::Weak<dyn RemoteHostBackend>,
     targets: Mutex<HashMap<String, TargetSharedStreamState>>,
+    next_out_seq: std::sync::atomic::AtomicU32,
     frame_notify: tokio::sync::Notify,
+    worker_notify: tokio::sync::Notify,
 }
 
 static GLOBAL_STREAM_HUBS: std::sync::OnceLock<Mutex<HashMap<usize, Arc<SharedStreamHub>>>> =
@@ -1340,18 +2111,35 @@ impl SharedStreamHub {
         let key = Arc::as_ptr(backend) as *const () as usize;
         let map_mutex = GLOBAL_STREAM_HUBS.get_or_init(|| Mutex::new(HashMap::new()));
         let mut map = map_mutex.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&key)
-            && existing.backend_weak.strong_count() > 0 {
-                return Arc::clone(existing);
-            }
+        map.retain(|_, h| h.backend_weak.strong_count() > 0);
+        if let Some(existing) = map.get(&key) {
+            return Arc::clone(existing);
+        }
         let hub = Arc::new(Self {
             backend_key: key,
             backend_weak: Arc::downgrade(backend),
             targets: Mutex::new(HashMap::new()),
+            next_out_seq: std::sync::atomic::AtomicU32::new(0),
             frame_notify: tokio::sync::Notify::new(),
+            worker_notify: tokio::sync::Notify::new(),
         });
         map.insert(key, Arc::clone(&hub));
         hub
+    }
+
+    fn alloc_next_out_seq(&self) -> u32 {
+        use std::sync::atomic::Ordering;
+        loop {
+            let prev = self.next_out_seq.load(Ordering::Relaxed);
+            let next = prev.wrapping_add(1).max(1);
+            if self
+                .next_out_seq
+                .compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return next;
+            }
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -1411,7 +2199,7 @@ impl SharedStreamHub {
             .map(|s| s.qos_ratio)
             .fold(f32::INFINITY, f32::min);
         let agg_ratio = if min_ratio.is_finite() {
-            min_ratio.clamp(0.1, 2.0)
+            min_ratio.clamp(0.1, 2.5)
         } else {
             1.0
         };
@@ -1483,6 +2271,8 @@ impl SharedStreamHub {
         let mut to_apply_max_h = None;
         let mut to_req_kf = false;
         let mut spawn_worker = false;
+        let mut wake_worker = false;
+        let mut wake_backend_fps: Option<u32> = None;
 
         {
             let mut guard = self.targets.lock().unwrap_or_else(|e| e.into_inner());
@@ -1493,6 +2283,7 @@ impl SharedStreamHub {
                 }
             }
             let st = guard.entry(target_id.to_owned()).or_default();
+            let prev_force_kf = st.force_keyframe;
             let is_new_sub = !st.subscribers.contains_key(session_id);
             if is_new_sub {
                 st.subscriber_seqs.entry(session_id.to_owned()).or_insert(0);
@@ -1504,6 +2295,7 @@ impl SharedStreamHub {
             st.subscribers.insert(session_id.to_owned(), spec);
             if force_kf || is_new_sub {
                 st.force_keyframe = true;
+                wake_worker = true;
                 if !spec.want_shared_sw_enc && (spec.accepts_h264 || spec.accepts_hevc) {
                     to_req_kf = true;
                 }
@@ -1520,6 +2312,9 @@ impl SharedStreamHub {
                 all_hevc,
                 any_sw_enc,
             ) = Self::aggregate_for_state(st);
+            if force_kf || is_new_sub {
+                wake_backend_fps = Some(agg_moving_fps);
+            }
             if st.applied_prefer_hevc != Some(all_hevc) {
                 st.applied_prefer_hevc = Some(all_hevc);
                 to_apply_hevc = Some(all_hevc);
@@ -1558,6 +2353,9 @@ impl SharedStreamHub {
                 st.force_keyframe = true;
                 spawn_worker = true;
             }
+            if !prev_force_kf && st.force_keyframe {
+                wake_worker = true;
+            }
         }
 
         if let Some(hevc) = to_apply_hevc {
@@ -1581,6 +2379,12 @@ impl SharedStreamHub {
         if to_req_kf {
             backend.request_h264_keyframe(target_id);
         }
+        if let Some(w_fps) = wake_backend_fps {
+            backend.wake_capture(target_id, w_fps);
+        }
+        if wake_worker {
+            self.worker_notify.notify_one();
+        }
 
         if spawn_worker {
             Self::spawn_shared_encode_worker(
@@ -1589,6 +2393,49 @@ impl SharedStreamHub {
                 target_id.to_owned(),
             );
         }
+    }
+
+    fn poll_delayed_encoder_units(
+        enc: &mut VideoToolboxH264Encoder,
+        rot: u16,
+    ) -> Result<Vec<SharedEncodedVideoUnit>, String> {
+        let out_codec = if enc.is_hevc() {
+            VideoFrameCodec::HevcAnnexB
+        } else {
+            VideoFrameCodec::H264AnnexB
+        };
+        let mut units = Vec::new();
+        if let Some((annex_b, is_key, out_w, out_h)) = enc.poll_pending_outputs()?
+            && !annex_b.is_empty()
+        {
+            units.push(SharedEncodedVideoUnit {
+                codec: out_codec,
+                width: out_w,
+                height: out_h,
+                seq: 0,
+                rot,
+                keyframe: is_key,
+                annex_b: Arc::new(annex_b),
+                capture_tenths_ms: 0,
+                encode_tenths_ms: 0,
+            });
+            while let Some((extra_b, extra_key, extra_w, extra_h)) = enc.take_pending_output() {
+                if !extra_b.is_empty() {
+                    units.push(SharedEncodedVideoUnit {
+                        codec: out_codec,
+                        width: extra_w,
+                        height: extra_h,
+                        seq: 0,
+                        rot,
+                        keyframe: extra_key,
+                        annex_b: Arc::new(extra_b),
+                        capture_tenths_ms: 0,
+                        encode_tenths_ms: 0,
+                    });
+                }
+            }
+        }
+        Ok(units)
     }
 
     fn spawn_shared_encode_worker(
@@ -1600,8 +2447,9 @@ impl SharedStreamHub {
             let mut encoder: Option<VideoToolboxH264Encoder> = None;
             let mut encoder_hevc = false;
             let mut last_captured_seq: u32 = 0;
-            let mut next_out_seq: u32 = 0;
+            let mut emitted_in_worker = false;
             let mut consecutive_enc_errors: u8 = 0;
+            let mut pending_async_polls: u8 = 0;
             let mut next_tick = tokio::time::Instant::now();
             let mut last_motion_at = Instant::now();
             let mut backlog_stall_since: Option<Instant> = None;
@@ -1629,8 +2477,8 @@ impl SharedStreamHub {
                         st.shared_ring.clear();
                         break;
                     }
-                    let mut force_kf = std::mem::replace(&mut st.force_keyframe, false)
-                        || next_out_seq == 0;
+                    let mut force_kf =
+                        std::mem::replace(&mut st.force_keyframe, false) || !emitted_in_worker;
                     let ring_backlog = st.prune_consumed_and_unconsumed_backlog();
                     if ring_backlog >= 12 && !force_kf {
                         let stalled_too_long = backlog_stall_since
@@ -1690,21 +2538,63 @@ impl SharedStreamHub {
                 let eff_force_kf = force_kf || enc_was_none;
 
                 // Zero-idle-poll fast path: when the backend exposes a VBlank `frame_notify`
-                // and no forced IDR is pending, register interest BEFORE checking `latest_frame_seq`
-                // so idle desktops dispatch zero `spawn_blocking` tasks while waking in `<50 µs`.
-                if !eff_force_kf
-                    && let Some(notify) = backend.frame_notify()
-                {
-                    let notified = notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if backend.latest_frame_seq(&target_id) == Some(prev_cap_seq) {
-                        let _ = tokio::time::timeout(Duration::from_millis(16), notified).await;
-                        if backend.latest_frame_seq(&target_id) == Some(prev_cap_seq) {
+                // and no forced IDR is pending, register interest on BOTH `backend.frame_notify()`
+                // AND `hub.worker_notify` BEFORE checking `st.force_keyframe` / `latest_frame_seq`
+                // so idle desktops dispatch zero `spawn_blocking` tasks while waking in `<50 µs`
+                // on either a fresh screen frame OR a new subscriber / PLI keyframe demand!
+                if !eff_force_kf {
+                    if pending_async_polls > 0 {
+                        pending_async_polls -= 1;
+                    } else {
+                        let hub_notified = hub.worker_notify.notified();
+                        tokio::pin!(hub_notified);
+                        hub_notified.as_mut().enable();
+                        if hub
+                            .targets
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.get(&target_id).map(|s| s.force_keyframe))
+                            .unwrap_or(false)
+                        {
                             next_tick = tokio::time::Instant::now();
                             continue;
                         }
+                        if let Some(notify) = backend.frame_notify() {
+                            let notified = notify.notified();
+                            tokio::pin!(notified);
+                            notified.as_mut().enable();
+                            if backend.latest_frame_seq(&target_id) == Some(prev_cap_seq) {
+                                let mut woke_by_hub = false;
+                                let _ =
+                                    tokio::time::timeout(Duration::from_millis(16), async {
+                                        tokio::select! {
+                                            _ = notified => {}
+                                            _ = &mut hub_notified => {
+                                                woke_by_hub = true;
+                                            }
+                                        }
+                                    })
+                                    .await;
+                                if woke_by_hub
+                                    || hub
+                                        .targets
+                                        .lock()
+                                        .ok()
+                                        .and_then(|g| g.get(&target_id).map(|s| s.force_keyframe))
+                                        .unwrap_or(false)
+                                {
+                                    next_tick = tokio::time::Instant::now();
+                                    continue;
+                                }
+                                if backend.latest_frame_seq(&target_id) == Some(prev_cap_seq) {
+                                    next_tick = tokio::time::Instant::now();
+                                    continue;
+                                }
+                            }
+                        }
                     }
+                } else {
+                    pending_async_polls = 0;
                 }
 
                 let b_clone = Arc::clone(&backend);
@@ -1714,9 +2604,27 @@ impl SharedStreamHub {
                 let job = tokio::task::spawn_blocking(move || {
                     let t_cap = Instant::now();
                     let Some((w, h, s, rot, rgba)) = b_clone.latest_rgba_frame(&tid_clone) else {
+                        if let Some(ref mut enc) = enc_take {
+                            match Self::poll_delayed_encoder_units(enc, 0) {
+                                Ok(units) if !units.is_empty() => {
+                                    return (enc_take, false, units, false, prev_cap_seq);
+                                }
+                                Ok(_) => {}
+                                Err(_) => return (None, true, Vec::new(), false, prev_cap_seq),
+                            }
+                        }
                         return (enc_take, false, Vec::new(), false, prev_cap_seq);
                     };
                     if s == prev_cap_seq && !eff_force_kf {
+                        if let Some(ref mut enc) = enc_take {
+                            match Self::poll_delayed_encoder_units(enc, rot) {
+                                Ok(units) if !units.is_empty() => {
+                                    return (enc_take, false, units, false, s);
+                                }
+                                Ok(_) => {}
+                                Err(_) => return (None, true, Vec::new(), false, s),
+                            }
+                        }
                         return (enc_take, false, Vec::new(), true, s);
                     }
                     let capture_tenths_ms = b_clone
@@ -1789,8 +2697,9 @@ impl SharedStreamHub {
                     Ok((ret_enc, fatal_err, units, unchanged, cap_seq)) => {
                         encoder = ret_enc;
                         encoder_hevc = encoder.as_ref().is_some_and(|e| e.is_hevc());
-                        last_captured_seq = cap_seq;
                         if fatal_err {
+                            pending_async_polls = 0;
+                            last_captured_seq = cap_seq;
                             consecutive_enc_errors = consecutive_enc_errors.saturating_add(1);
                             encoder = None;
                             if consecutive_enc_errors >= 8 {
@@ -1807,14 +2716,23 @@ impl SharedStreamHub {
                             continue;
                         }
                         consecutive_enc_errors = 0;
+                        let emitted_kf = units.iter().any(|u| u.keyframe);
+                        let relatch_force_kf = eff_force_kf && !emitted_kf;
+                        if !relatch_force_kf || !units.is_empty() {
+                            last_captured_seq = cap_seq;
+                        }
                         if !units.is_empty() {
+                            emitted_in_worker = true;
+                            pending_async_polls = 0;
                             last_motion_at = Instant::now();
                             let mut guard = hub.targets.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(st) = guard.get_mut(&target_id) {
+                                if relatch_force_kf {
+                                    st.force_keyframe = true;
+                                }
                                 let _ = st.prune_consumed_and_unconsumed_backlog();
                                 for mut unit in units {
-                                    next_out_seq = next_out_seq.wrapping_add(1).max(1);
-                                    unit.seq = next_out_seq;
+                                    unit.seq = hub.alloc_next_out_seq();
                                     if unit.keyframe {
                                         st.shared_ring.clear();
                                     } else if st.shared_ring.len() >= 64 {
@@ -1826,15 +2744,35 @@ impl SharedStreamHub {
                                 }
                             }
                             hub.frame_notify.notify_waiters();
-                        } else if unchanged {
-                            let sleep_ms = if last_motion_at.elapsed() < Duration::from_millis(250) {
-                                1
-                            } else {
-                                5
-                            };
-                            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-                            next_tick = tokio::time::Instant::now();
-                            continue;
+                        } else {
+                            if cap_seq != prev_cap_seq {
+                                pending_async_polls = 3;
+                            }
+                            if relatch_force_kf {
+                                if let Ok(mut guard) = hub.targets.lock()
+                                    && let Some(st) = guard.get_mut(&target_id)
+                                {
+                                    st.force_keyframe = true;
+                                }
+                                tokio::time::sleep(Duration::from_millis(2)).await;
+                                next_tick = tokio::time::Instant::now();
+                                continue;
+                            }
+                            if unchanged {
+                                let sleep_ms =
+                                    if last_motion_at.elapsed() < Duration::from_millis(250) {
+                                        1
+                                    } else {
+                                        5
+                                    };
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(sleep_ms),
+                                    hub.worker_notify.notified(),
+                                )
+                                .await;
+                                next_tick = tokio::time::Instant::now();
+                                continue;
+                            }
                         }
                     }
                     Err(_) => {
@@ -1849,7 +2787,12 @@ impl SharedStreamHub {
                 next_tick += frame_budget;
                 let now_tk = tokio::time::Instant::now();
                 if next_tick > now_tk {
-                    tokio::time::sleep_until(next_tick).await;
+                    if tokio::time::timeout_at(next_tick, hub.worker_notify.notified())
+                        .await
+                        .is_ok()
+                    {
+                        next_tick = tokio::time::Instant::now();
+                    }
                 } else if now_tk.duration_since(next_tick) > frame_budget * 2 {
                     next_tick = now_tk;
                 }
@@ -1893,6 +2836,7 @@ impl SharedStreamHub {
         if let Some(notify) = backend.frame_notify() {
             notify.notify_waiters();
         }
+        self.worker_notify.notify_one();
         self.frame_notify.notify_waiters();
     }
 
@@ -1902,57 +2846,68 @@ impl SharedStreamHub {
         target_id: &str,
         after_seq: u32,
     ) -> Option<SharedEncodedVideoUnit> {
-        let mut guard = self.targets.lock().ok()?;
-        let st = guard.get_mut(target_id)?;
-        if after_seq > 0 {
-            st.subscriber_seqs.insert(session_id.to_owned(), after_seq);
-            let _ = st.prune_consumed_and_unconsumed_backlog();
-        } else {
-            st.subscriber_seqs.insert(session_id.to_owned(), 0);
-        }
-        if st.shared_ring.is_empty() {
-            if after_seq == 0 {
-                st.force_keyframe = true;
+        let mut need_wake_worker = false;
+        let chosen = {
+            let mut guard = self.targets.lock().ok()?;
+            let st = guard.get_mut(target_id)?;
+            if after_seq > 0 {
+                st.subscriber_seqs.insert(session_id.to_owned(), after_seq);
+                let _ = st.prune_consumed_and_unconsumed_backlog();
+            } else {
+                st.subscriber_seqs.insert(session_id.to_owned(), 0);
             }
-            return None;
-        }
-        let chosen = if after_seq == 0 {
-            st.shared_ring
-                .iter()
-                .rposition(|f| f.keyframe)
-                .filter(|&idx| {
-                    let contiguous = st
-                        .shared_ring
-                        .iter()
-                        .skip(idx)
-                        .zip(st.shared_ring.iter().skip(idx + 1))
-                        .all(|(a, b)| b.seq == a.seq.wrapping_add(1));
-                    contiguous && st.shared_ring.len().saturating_sub(idx) <= 8
-                })
-                .and_then(|idx| st.shared_ring.get(idx).cloned())
-        } else if let Some(kf) = st
-            .shared_ring
-            .iter()
-            .rev()
-            .find(|f| f.seq > after_seq && f.keyframe)
-            .cloned()
-        {
-            Some(kf)
-        } else {
-            let expected_next = after_seq.wrapping_add(1);
-            match st.shared_ring.iter().find(|f| f.seq > after_seq) {
-                Some(next_f) if next_f.seq == expected_next => Some(next_f.clone()),
-                Some(_) => {
-                    // An intermediate P-frame was evicted while this subscriber lagged; request a
-                    // fresh IDR keyframe instead of sending an un-decodable orphan P-frame!
+            if st.shared_ring.is_empty() {
+                if after_seq == 0 {
                     st.force_keyframe = true;
-                    None
+                    need_wake_worker = true;
                 }
-                None => None,
+                None
+            } else {
+                let picked = if after_seq == 0 {
+                    st.shared_ring
+                        .iter()
+                        .rposition(|f| f.keyframe)
+                        .filter(|&idx| {
+                            let contiguous = st
+                                .shared_ring
+                                .iter()
+                                .skip(idx)
+                                .zip(st.shared_ring.iter().skip(idx + 1))
+                                .all(|(a, b)| b.seq == a.seq.wrapping_add(1));
+                            contiguous && st.shared_ring.len().saturating_sub(idx) <= 24
+                        })
+                        .and_then(|idx| st.shared_ring.get(idx).cloned())
+                } else if let Some(kf) = st
+                    .shared_ring
+                    .iter()
+                    .rev()
+                    .find(|f| f.seq > after_seq && f.keyframe)
+                    .cloned()
+                {
+                    Some(kf)
+                } else {
+                    let expected_next = after_seq.wrapping_add(1);
+                    match st.shared_ring.iter().find(|f| f.seq > after_seq) {
+                        Some(next_f) if next_f.seq == expected_next => Some(next_f.clone()),
+                        Some(_) => {
+                            // An intermediate P-frame was evicted while this subscriber lagged; request a
+                            // fresh IDR keyframe instead of sending an un-decodable orphan P-frame!
+                            st.force_keyframe = true;
+                            need_wake_worker = true;
+                            None
+                        }
+                        None => None,
+                    }
+                };
+                if picked.is_none() && after_seq == 0 {
+                    st.force_keyframe = true;
+                    need_wake_worker = true;
+                }
+                picked
             }
         };
-        if chosen.is_none() && after_seq == 0 {
-            st.force_keyframe = true;
+        if need_wake_worker {
+            self.worker_notify.notify_one();
         }
         chosen
     }
@@ -1980,17 +2935,21 @@ impl SharedStreamHub {
                 empty_hub = true;
             }
         }
+        // Keep `self` registered in `GLOBAL_STREAM_HUBS` while `backend_weak.strong_count() > 0`
+        // so `self.next_out_seq` stays strictly monotonic across background `UnsubscribeStream` ->
+        // `SubscribeStream` worker pause/resume cycles; only drop dead backend entries.
         if empty_hub
+            && self.backend_weak.strong_count() == 0
             && let Some(map_mutex) = GLOBAL_STREAM_HUBS.get()
-                && let Ok(mut map) = map_mutex.lock()
-                    && self
-                        .targets
-                        .lock()
-                        .map(|g| g.is_empty())
-                        .unwrap_or(false)
-                    {
-                        map.remove(&self.backend_key);
-                    }
+            && let Ok(mut map) = map_mutex.lock()
+            && self
+                .targets
+                .lock()
+                .map(|g| g.is_empty())
+                .unwrap_or(false)
+        {
+            map.remove(&self.backend_key);
+        }
     }
 }
 
@@ -2092,7 +3051,12 @@ async fn serve_krp_ws_stream(
     let mut subscribed_target: Option<String> = None;
     let mut next_term_num: u16 = 1;
     let (pty_ev_tx, mut pty_ev_rx) = mpsc::unbounded_channel::<crate::pty::PtyOutboundEvent>();
-    let mut loopback_tunnels: HashMap<String, mpsc::UnboundedSender<Vec<u8>>> = HashMap::new();
+    let loopback_tunnels: Arc<Mutex<HashMap<String, HostLoopbackTunnelHandle>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let _loopback_tunnels_guard =
+        HostSessionLoopbackTunnelsGuard(Arc::clone(&loopback_tunnels));
+    let tcp_tunnels = HostSessionTcpTunnels::new();
+    let _tcp_tunnels_guard = HostSessionTcpTunnelsGuard(Arc::clone(&tcp_tunnels));
     let mut client_accepts_h264 = false;
     let mut client_accepts_hevc = false;
     let mut target_stream_fps: u32 = 60;
@@ -2394,6 +3358,7 @@ async fn serve_krp_ws_stream(
     let mut last_topology_epoch = backend.targets_topology_epoch();
     let mut terminal_access_verified = false;
     let mut terminal_verify_attempts: u8 = 0;
+    let mut cached_term_lock_state: Option<(Instant, (bool, bool))> = None;
     let mut active_input_target: Option<String> = None;
     let mut next_input_ack_seq: u32 = 0;
     let mut pending_auth: Option<PendingHandshakeAuth> = None;
@@ -2743,7 +3708,36 @@ async fn serve_krp_ws_stream(
                                     .is_ok()
                                 && let Some(pty_mgr) = backend.pty_manager()
                             {
-                                match bin.first().copied().unwrap_or(0) {
+                                let op = bin.first().copied().unwrap_or(0);
+                                if matches!(op, OP_TERM_DATA | OP_TERM_SIGNAL) {
+                                    if !backend.allows_remote_terminal() {
+                                        continue;
+                                    }
+                                    let lock_target = subscribed_target
+                                        .as_deref()
+                                        .or(active_input_target.as_deref())
+                                        .unwrap_or("primary");
+                                    let now_lk = Instant::now();
+                                    let (user_logged_in, screen_locked) = match cached_term_lock_state {
+                                        Some((ts, st))
+                                            if now_lk.saturating_duration_since(ts)
+                                                < Duration::from_millis(500) =>
+                                        {
+                                            st
+                                        }
+                                        _ => {
+                                            let fresh = backend.query_host_lock_state(lock_target);
+                                            cached_term_lock_state = Some((now_lk, fresh));
+                                            fresh
+                                        }
+                                    };
+                                    if !user_logged_in
+                                        || (screen_locked && !terminal_access_verified)
+                                    {
+                                        continue;
+                                    }
+                                }
+                                match op {
                                     OP_TERM_DATA => {
                                         if let Ok((term_num, _off, raw)) = decode_term_data(&bin) {
                                             let _ = pty_mgr.write_by_term_num(&session_id, term_num, raw);
@@ -2783,8 +3777,52 @@ async fn serve_krp_ws_stream(
                                     _ => {}
                                 }
                             }
+                        } else if matches!(
+                            bin.first().copied(),
+                            Some(OP_TUNNEL_DATA | OP_TUNNEL_ACK | OP_TUNNEL_CLOSE)
+                        ) {
+                            if rx_cipher.is_some()
+                                && backend.allows_remote_terminal()
+                                && backend.tcp_tunnel_scope() != "disabled"
+                                && backend
+                                    .check_controller_scope(
+                                        authenticated_ctrl_pubkey.as_deref(),
+                                        "terminal_exec",
+                                    )
+                                    .is_ok()
+                            {
+                                match bin.first().copied().unwrap_or(0) {
+                                    OP_TUNNEL_DATA => {
+                                        if let Ok((stream_id, raw)) = decode_tunnel_data(&bin) {
+                                            tcp_tunnels.handle_inbound_data(
+                                                stream_id,
+                                                raw,
+                                                &ctrl_tx,
+                                            );
+                                        }
+                                    }
+                                    OP_TUNNEL_ACK => {
+                                        if let Ok(ack) = TunnelAckPacket::decode(&bin) {
+                                            tcp_tunnels.handle_inbound_ack(ack);
+                                        }
+                                    }
+                                    OP_TUNNEL_CLOSE => {
+                                        if let Ok(close_pkt) = TunnelClosePacket::decode(&bin) {
+                                            tcp_tunnels.handle_inbound_close(close_pkt);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
                         } else if authenticated && let Ok(pkt) = KrpInputPacket::decode(&bin) {
-                            if e2ee_transcript_id.is_none() {
+                            if e2ee_transcript_id.is_none()
+                                || backend
+                                    .check_controller_scope(
+                                        authenticated_ctrl_pubkey.as_deref(),
+                                        "desktop_control",
+                                    )
+                                    .is_err()
+                            {
                                 next_input_ack_seq = next_input_ack_seq.wrapping_add(1);
                                 if next_input_ack_seq == 0 {
                                     next_input_ack_seq = 1;
@@ -2890,7 +3928,9 @@ async fn serve_krp_ws_stream(
                         &async_rpc_tx,
                         &mut next_term_num,
                         &pty_ev_tx,
-                        &mut loopback_tunnels,
+                        &loopback_tunnels,
+                        &tcp_tunnels,
+                        &ctrl_tx,
                         &mut terminal_access_verified,
                         &mut terminal_verify_attempts,
                         &mut active_input_target,
@@ -3725,6 +4765,7 @@ async fn serve_krp_ws_stream(
                                 pa.account_user_id.as_deref(),
                                 pa.verified_ctrl_pubkey.as_deref(),
                                 trusted_enrolled,
+                                pa.trust_this_device,
                             ));
                         }
                         _ => {
@@ -3857,9 +4898,18 @@ fn build_welcome_message(
     account_user_id: Option<&str>,
     verified_ctrl_pubkey: Option<&str>,
     trusted_enrolled: bool,
+    issue_reconnect_ticket: bool,
 ) -> KrpRpcMessage {
     let (host_id, host_name, host_platform) = backend.host_identity();
-    let reconn = mint_host_reconnect_ticket(&host_id, account_user_id, verified_ctrl_pubkey);
+    let reconnect_ticket = if issue_reconnect_ticket {
+        Some(mint_host_reconnect_ticket(
+            &host_id,
+            account_user_id,
+            verified_ctrl_pubkey,
+        ))
+    } else {
+        None
+    };
     let id_kp = backend
         .host_identity_keypair()
         .unwrap_or_else(|| fallback_host_identity_keypair());
@@ -3874,7 +4924,7 @@ fn build_welcome_message(
         targets: backend.list_targets(),
         udp_port: None,
         udp_key_hex: None,
-        reconnect_ticket: Some(reconn),
+        reconnect_ticket,
         network_profile: Some(crate::net_profile::active_network_profile()),
         host_identity_pubkey_hex,
         host_transcript_sig_hex,
@@ -4111,21 +5161,45 @@ fn is_safe_upload_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
+fn check_file_rpc_mcp_and_lock_gate(
+    backend: &Arc<dyn RemoteHostBackend>,
+    target_id: &str,
+    mcp_origin: bool,
+    mcp_scope: &str,
+    terminal_access_verified: bool,
+) -> Result<(), Box<KrpRpcMessage>> {
+    if let Err(err) = backend.check_mcp_permission(mcp_origin, mcp_scope) {
+        return Err(Box::new(KrpRpcMessage::Error {
+            code: extract_error_code_or_default(&err, "PERM_MCP_DISABLED"),
+            message: err,
+        }));
+    }
+    if mcp_origin {
+        let (user_logged_in, screen_locked) = backend.query_host_lock_state(target_id);
+        if !user_logged_in || (screen_locked && !terminal_access_verified) {
+            return Err(Box::new(KrpRpcMessage::Error {
+                code: "HOST_SCREEN_LOCKED".into(),
+                message: "HOST_SCREEN_LOCKED: verify system password or security code first".into(),
+            }));
+        }
+    }
+    Ok(())
+}
+
 fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
     match req {
         KrpRpcRequest::Hello { .. }
         | KrpRpcRequest::SubmitAuth { .. }
         | KrpRpcRequest::SetCursorCapture { .. }
         | KrpRpcRequest::ListTargets
-        | KrpRpcRequest::ListApps { .. }
-        | KrpRpcRequest::ListDisplayModes { .. }
-        | KrpRpcRequest::GetSystemTelemetry { .. }
         | KrpRpcRequest::UnsubscribeStream
-        | KrpRpcRequest::SetStreamQuality { .. }
-        | KrpRpcRequest::SetAutoClipboard { .. } => None,
+        | KrpRpcRequest::SetStreamQuality { .. } => None,
         KrpRpcRequest::SubscribeStream { .. }
         | KrpRpcRequest::CaptureThumbnail { .. }
-        | KrpRpcRequest::InspectUiTree { .. } => Some("desktop_view"),
+        | KrpRpcRequest::InspectUiTree { .. }
+        | KrpRpcRequest::ListApps { .. }
+        | KrpRpcRequest::ListDisplayModes { .. }
+        | KrpRpcRequest::GetSystemTelemetry { .. } => Some("desktop_view"),
         KrpRpcRequest::StartTarget { .. }
         | KrpRpcRequest::StopTarget { .. }
         | KrpRpcRequest::CloneTarget { .. }
@@ -4134,6 +5208,7 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::SetBlackoutKeepAwake { .. }
         | KrpRpcRequest::GetClipboard { .. }
         | KrpRpcRequest::SetClipboard { .. }
+        | KrpRpcRequest::SetAutoClipboard { .. }
         | KrpRpcRequest::SendKeyCombo { .. }
         | KrpRpcRequest::SignOutHostAccount
         | KrpRpcRequest::SetDisplayResolution { .. }
@@ -4145,6 +5220,7 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::ListFiles { .. }
         | KrpRpcRequest::CreateDir { .. }
         | KrpRpcRequest::DeleteFile { .. }
+        | KrpRpcRequest::StatFile { .. }
         | KrpRpcRequest::DownloadFileInit { .. }
         | KrpRpcRequest::DownloadFileChunk { .. }
         | KrpRpcRequest::DownloadFileClose { .. } => Some("file_transfer"),
@@ -4160,7 +5236,8 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::ExecCommand { .. }
         | KrpRpcRequest::OpenLoopbackTunnel { .. }
         | KrpRpcRequest::LoopbackTunnelWrite { .. }
-        | KrpRpcRequest::CloseLoopbackTunnel { .. } => Some("terminal_exec"),
+        | KrpRpcRequest::CloseLoopbackTunnel { .. }
+        | KrpRpcRequest::OpenTcpTunnel { .. } => Some("terminal_exec"),
     }
 }
 
@@ -4200,7 +5277,9 @@ async fn handle_rpc_text(
     async_rpc_tx: &mpsc::UnboundedSender<(Option<u64>, Vec<KrpRpcMessage>)>,
     next_term_num: &mut u16,
     pty_ev_tx: &mpsc::UnboundedSender<crate::pty::PtyOutboundEvent>,
-    loopback_tunnels: &mut HashMap<String, mpsc::UnboundedSender<Vec<u8>>>,
+    loopback_tunnels: &Arc<Mutex<HashMap<String, HostLoopbackTunnelHandle>>>,
+    tcp_tunnels: &Arc<HostSessionTcpTunnels>,
+    ctrl_tx: &mpsc::UnboundedSender<ServerCtrlOutbound>,
     terminal_access_verified: &mut bool,
     terminal_verify_attempts: &mut u8,
     active_input_target: &mut Option<String>,
@@ -4365,15 +5444,14 @@ async fn handle_rpc_text(
             // the legitimate owner's paired phone/laptop!
             let verified_by_reconn = verify_host_reconnect_ticket(
                 &self_host_id,
-                account_user_id.as_deref(),
+                verified_cloud_uid,
                 verified_ctrl_pubkey.as_deref(),
                 reconnect_ticket.as_deref(),
                 Some(tid),
             ) || (verified_cloud_uid.is_some()
-                && verified_cloud_uid != account_user_id.as_deref()
                 && verify_host_reconnect_ticket(
                     &self_host_id,
-                    verified_cloud_uid,
+                    None,
                     verified_ctrl_pubkey.as_deref(),
                     reconnect_ticket.as_deref(),
                     Some(tid),
@@ -4528,9 +5606,7 @@ async fn handle_rpc_text(
                     };
                     let manual_active = manual_rx.is_some();
                     let cred_accepted = backend.has_credential_auth();
-                    let effective_uid_for_reconn = verified_cloud_uid
-                        .map(str::to_owned)
-                        .or_else(|| account_user_id.clone());
+                    let effective_uid_for_reconn = verified_cloud_uid.map(str::to_owned);
                     *pending_auth = Some(PendingHandshakeAuth {
                         backend: Arc::clone(backend),
                         request_id: req_id_str.clone(),
@@ -4572,15 +5648,16 @@ async fn handle_rpc_text(
         };
         *authenticated_client_platform = client_platform.trim().to_ascii_lowercase();
         *failed_auth_attempts = 0;
-        let reconn_uid = verified_cloud_uid.or(account_user_id.as_deref());
+        let issue_reconn = trust_this_device.unwrap_or(true);
         return (
             vec![build_welcome_message(
                 backend,
                 effective_policy,
                 tid,
-                reconn_uid,
+                verified_cloud_uid,
                 verified_ctrl_pubkey.as_deref(),
                 trusted_enrolled,
+                issue_reconn,
             )],
             false,
         );
@@ -4685,6 +5762,7 @@ async fn handle_rpc_text(
                     pa.account_user_id.as_deref(),
                     pa.verified_ctrl_pubkey.as_deref(),
                     trusted_enrolled,
+                    want_trust,
                 )],
                 false,
             );
@@ -4753,22 +5831,33 @@ async fn handle_rpc_text(
         );
     }
 
-    if let Some(req_scope) = required_scope_for_rpc(&req)
-        && let Err(scope_err) =
+    if let Some(req_scope) = required_scope_for_rpc(&req) {
+        let scope_res = if matches!(req, KrpRpcRequest::GetSystemTelemetry { .. }) {
+            backend
+                .check_controller_scope(authenticated_ctrl_pubkey.as_deref(), "desktop_view")
+                .or_else(|_| {
+                    backend.check_controller_scope(
+                        authenticated_ctrl_pubkey.as_deref(),
+                        "terminal_exec",
+                    )
+                })
+        } else {
             backend.check_controller_scope(authenticated_ctrl_pubkey.as_deref(), req_scope)
-    {
-        backend.on_security_event(
-            "scope_denied",
-            session_id,
-            Some(&format!("scope={req_scope} err={scope_err}")),
-        );
-        return (
-            vec![KrpRpcMessage::Error {
-                code: "scope_denied".into(),
-                message: scope_err,
-            }],
-            false,
-        );
+        };
+        if let Err(scope_err) = scope_res {
+            backend.on_security_event(
+                "scope_denied",
+                session_id,
+                Some(&format!("scope={req_scope} err={scope_err}")),
+            );
+            return (
+                vec![KrpRpcMessage::Error {
+                    code: "scope_denied".into(),
+                    message: scope_err,
+                }],
+                false,
+            );
+        }
     }
 
     let replies = match req {
@@ -4988,7 +6077,17 @@ async fn handle_rpc_text(
             auto_launch,
             transfer_kind,
             dest_dir,
+            mcp_origin,
         } => {
+            if let Err(err_msg) = check_file_rpc_mcp_and_lock_gate(
+                backend,
+                &target_id,
+                mcp_origin,
+                "file_write",
+                *terminal_access_verified,
+            ) {
+                return (vec![*err_msg], false);
+            }
             if !is_safe_upload_id(&upload_id) {
                 return (
                     vec![KrpRpcMessage::Error {
@@ -5098,6 +6197,7 @@ async fn handle_rpc_text(
                     temp_path,
                     final_path,
                     dedup_ready: dedup_hit,
+                    mcp_origin,
                 },
             );
             vec![KrpRpcMessage::UploadReady {
@@ -5179,6 +6279,18 @@ async fn handle_rpc_text(
                     false,
                 );
             };
+            if let Err(err_msg) = check_file_rpc_mcp_and_lock_gate(
+                backend,
+                &up.target_id,
+                up.mcp_origin,
+                "file_write",
+                *terminal_access_verified,
+            ) {
+                if !up.dedup_ready {
+                    let _ = fs::remove_file(&up.temp_path);
+                }
+                return (vec![*err_msg], false);
+            }
             let b = Arc::clone(backend);
             let tx = async_rpc_tx.clone();
             tokio::spawn(async move {
@@ -5227,14 +6339,22 @@ async fn handle_rpc_text(
 
                 let tid = up.target_id.clone();
                 let final_path = up.final_path.clone();
+                let staging_dir_for_prune = b.staging_dir();
                 let auto_launch = up.auto_launch;
                 let file_name = up.file_name.clone();
                 let dest_dir = up.dest_dir.clone();
                 let is_generic_file = up.transfer_kind == "file";
+                let dedup_was_ready = up.dedup_ready;
                 let msg = match tokio::task::spawn_blocking(move || {
                     if is_generic_file {
-                        b.push_staged_file_to(&tid, &final_path, &file_name, dest_dir.as_deref())
-                            .map(|dest| (None, dest))
+                        let res = b
+                            .push_staged_file_to(&tid, &final_path, &file_name, dest_dir.as_deref())
+                            .map(|dest| (None, dest));
+                        if res.is_err() && !dedup_was_ready {
+                            let _ = fs::remove_file(&final_path);
+                        }
+                        prune_generic_file_staging_cache(&staging_dir_for_prune, &final_path);
+                        res
                     } else {
                         b.install_staged_package(&tid, &final_path, auto_launch)
                     }
@@ -5450,7 +6570,20 @@ async fn handle_rpc_text(
                 }],
             }
         }
-        KrpRpcRequest::ListFiles { target_id, path } => {
+        KrpRpcRequest::ListFiles {
+            target_id,
+            path,
+            mcp_origin,
+        } => {
+            if let Err(err_msg) = check_file_rpc_mcp_and_lock_gate(
+                backend,
+                &target_id,
+                mcp_origin,
+                "file_read",
+                *terminal_access_verified,
+            ) {
+                return (vec![*err_msg], false);
+            }
             let b = Arc::clone(backend);
             match tokio::task::spawn_blocking(move || b.list_remote_files(&target_id, path.as_deref()).map(|res| (target_id, res))).await {
                 Ok(Ok((tid, (current_path, parent_path, entries)))) => vec![KrpRpcMessage::FilesList {
@@ -5460,7 +6593,7 @@ async fn handle_rpc_text(
                     entries,
                 }],
                 Ok(Err(message)) => vec![KrpRpcMessage::Error {
-                    code: "list_files_failed".into(),
+                    code: extract_error_code_or_default(&message, "list_files_failed"),
                     message,
                 }],
                 Err(e) => vec![KrpRpcMessage::Error {
@@ -5469,7 +6602,20 @@ async fn handle_rpc_text(
                 }],
             }
         }
-        KrpRpcRequest::CreateDir { target_id, path } => {
+        KrpRpcRequest::CreateDir {
+            target_id,
+            path,
+            mcp_origin,
+        } => {
+            if let Err(err_msg) = check_file_rpc_mcp_and_lock_gate(
+                backend,
+                &target_id,
+                mcp_origin,
+                "file_write",
+                *terminal_access_verified,
+            ) {
+                return (vec![*err_msg], false);
+            }
             let b = Arc::clone(backend);
             match tokio::task::spawn_blocking(move || b.create_remote_dir(&target_id, &path)).await {
                 Ok(Ok(())) => vec![KrpRpcMessage::ActionOk {
@@ -5477,7 +6623,7 @@ async fn handle_rpc_text(
                     detail: "created".into(),
                 }],
                 Ok(Err(message)) => vec![KrpRpcMessage::Error {
-                    code: "create_dir_failed".into(),
+                    code: extract_error_code_or_default(&message, "create_dir_failed"),
                     message,
                 }],
                 Err(e) => vec![KrpRpcMessage::Error {
@@ -5486,7 +6632,20 @@ async fn handle_rpc_text(
                 }],
             }
         }
-        KrpRpcRequest::DeleteFile { target_id, path } => {
+        KrpRpcRequest::DeleteFile {
+            target_id,
+            path,
+            mcp_origin,
+        } => {
+            if let Err(err_msg) = check_file_rpc_mcp_and_lock_gate(
+                backend,
+                &target_id,
+                mcp_origin,
+                "file_write",
+                *terminal_access_verified,
+            ) {
+                return (vec![*err_msg], false);
+            }
             let b = Arc::clone(backend);
             match tokio::task::spawn_blocking(move || b.delete_remote_file(&target_id, &path)).await {
                 Ok(Ok(())) => vec![KrpRpcMessage::ActionOk {
@@ -5494,7 +6653,39 @@ async fn handle_rpc_text(
                     detail: "deleted".into(),
                 }],
                 Ok(Err(message)) => vec![KrpRpcMessage::Error {
-                    code: "delete_file_failed".into(),
+                    code: extract_error_code_or_default(&message, "delete_file_failed"),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::StatFile {
+            target_id,
+            path,
+            mcp_origin,
+        } => {
+            if let Err(err_msg) = check_file_rpc_mcp_and_lock_gate(
+                backend,
+                &target_id,
+                mcp_origin,
+                "file_read",
+                *terminal_access_verified,
+            ) {
+                return (vec![*err_msg], false);
+            }
+            let b = Arc::clone(backend);
+            let tid_out = target_id.clone();
+            match tokio::task::spawn_blocking(move || b.stat_remote_file(&target_id, &path)).await {
+                Ok(Ok(entry)) => vec![KrpRpcMessage::FileStat {
+                    target_id: tid_out,
+                    exists: entry.is_some(),
+                    entry,
+                }],
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: extract_error_code_or_default(&message, "stat_file_failed"),
                     message,
                 }],
                 Err(e) => vec![KrpRpcMessage::Error {
@@ -5507,7 +6698,17 @@ async fn handle_rpc_text(
             transfer_id,
             target_id,
             remote_path,
+            mcp_origin,
         } => {
+            if let Err(err_msg) = check_file_rpc_mcp_and_lock_gate(
+                backend,
+                &target_id,
+                mcp_origin,
+                "file_read",
+                *terminal_access_verified,
+            ) {
+                return (vec![*err_msg], false);
+            }
             backend.on_controller_activity(session_id, "file_download", Some(&remote_path));
             if !is_safe_upload_id(&transfer_id) {
                 return (
@@ -5576,7 +6777,7 @@ async fn handle_rpc_text(
                     }]
                 }
                 Ok(Err(message)) => vec![KrpRpcMessage::Error {
-                    code: "download_init_failed".into(),
+                    code: extract_error_code_or_default(&message, "download_init_failed"),
                     message,
                 }],
                 Err(e) => vec![KrpRpcMessage::Error {
@@ -5655,14 +6856,17 @@ async fn handle_rpc_text(
             max_fps,
             max_height_px,
             bitrate_kbps,
+            dynamic_fps,
         } => {
-            if let Some(fps_req) = max_fps {
+            qos.set_dynamic_fps(dynamic_fps);
+            if let Some(fps_req) = max_fps.filter(|&f| f > 0) {
                 let eff_fps = effective_policy.effective_fps(fps_req, !is_relay).max(1);
                 *target_stream_fps = eff_fps;
                 qos.set_fps_cap(eff_fps);
+                let paced_fps = qos.effective_stream_fps(eff_fps, is_relay || !is_lan);
                 *frame_interval =
-                    Duration::from_micros((1_000_000 / eff_fps as u64).max(4_500));
-                backend.set_h264_fps(&target_id, eff_fps);
+                    Duration::from_micros((1_000_000 / paced_fps.max(1) as u64).max(4_500));
+                backend.set_h264_fps(&target_id, paced_fps);
             }
             qos.apply_quality_preset(preset, max_height_px, bitrate_kbps);
             let (qp_min, qp_max) = qos.h264_qp_bounds();
@@ -6182,6 +7386,8 @@ async fn handle_rpc_text(
             req_tag,
             target_id,
             command,
+            args,
+            stdin,
             shell,
             cwd,
             env,
@@ -6210,8 +7416,10 @@ async fn handle_rpc_text(
                 backend.on_controller_activity(session_id, act, None);
                 let tx = async_rpc_tx.clone();
                 tokio::spawn(async move {
-                    let msg = match crate::pty::exec_login_shell_command(
+                    let msg = match crate::pty::exec_login_shell_command_ext(
                         &command,
+                        &args,
+                        stdin.as_deref(),
                         shell.as_deref(),
                         cwd.as_deref(),
                         &env,
@@ -6230,7 +7438,7 @@ async fn handle_rpc_text(
                             duration_ms: out.duration_ms,
                         },
                         Err(message) => KrpRpcMessage::Error {
-                            code: "exec_command_failed".into(),
+                            code: extract_error_code_or_default(&message, "exec_command_failed"),
                             message,
                         },
                     };
@@ -6252,118 +7460,209 @@ async fn handle_rpc_text(
         },
         KrpRpcRequest::OpenLoopbackTunnel {
             tunnel_id,
-            target_id: _,
+            target_id,
             remote_loopback_port,
             ttl_secs,
+            mcp_origin,
         } => {
-            if remote_loopback_port < 1024 {
+            let (user_logged_in, screen_locked) = backend.query_host_lock_state(&target_id);
+            if let Err(err) = backend.check_mcp_permission(mcp_origin, "terminal_exec") {
+                vec![KrpRpcMessage::Error {
+                    code: extract_error_code_or_default(&err, "PERM_MCP_DISABLED"),
+                    message: err,
+                }]
+            } else if !backend.allows_remote_terminal() {
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_TERMINAL_DISABLED".into(),
+                    message: "PERM_TERMINAL_DISABLED: remote terminal and loopback tunnels are disabled on host".into(),
+                }]
+            } else if !user_logged_in || (screen_locked && !*terminal_access_verified) {
+                vec![KrpRpcMessage::Error {
+                    code: "HOST_SCREEN_LOCKED".into(),
+                    message: "HOST_SCREEN_LOCKED: verify system password or security code first".into(),
+                }]
+            } else if !is_safe_upload_id(&tunnel_id) {
+                vec![KrpRpcMessage::Error {
+                    code: "INVALID_ARGUMENT".into(),
+                    message: "INVALID_ARGUMENT: invalid tunnel_id".into(),
+                }]
+            } else if remote_loopback_port < 1024 {
                 vec![KrpRpcMessage::Error {
                     code: "PERM_PRIVILEGED_PORT_BLOCKED".into(),
                     message: "仅允许转发本机 1024..=65535 非特权本地回调端口".into(),
                 }]
-            } else if loopback_tunnels.len() >= 8 {
-                vec![KrpRpcMessage::Error {
-                    code: "SESSION_LIMIT".into(),
-                    message: "并发本地回调隧道已达上限".into(),
-                }]
             } else {
-                let target_addr = format!("127.0.0.1:{remote_loopback_port}");
-                match tokio::time::timeout(
-                    Duration::from_secs(3),
-                    TcpStream::connect(&target_addr),
-                )
-                .await
-                {
-                    Ok(Ok(tcp)) => {
-                        let (mut r_half, mut w_half) = tokio::io::split(tcp);
-                        let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                        loopback_tunnels.insert(tunnel_id.clone(), in_tx);
-                        let ttl = Duration::from_secs(
-                            u64::from(ttl_secs.unwrap_or(180)).clamp(5, 180),
-                        );
-                        let tid_r = tunnel_id.clone();
-                        let out_tx = async_rpc_tx.clone();
-                        tokio::spawn(async move {
-                            use tokio::io::AsyncWriteExt;
-                            let deadline = tokio::time::Instant::now() + ttl;
-                            loop {
-                                tokio::select! {
-                                    _ = tokio::time::sleep_until(deadline) => break,
-                                    item = in_rx.recv() => match item {
-                                        Some(bytes) if !bytes.is_empty() => {
-                                            if w_half.write_all(&bytes).await.is_err() {
+                let cap_error = if let Ok(mut map) = loopback_tunnels.lock() {
+                    map.retain(|_, h| {
+                        if h.reader_abort.is_finished() {
+                            if h.in_tx.is_none() || h.writer_abort.is_finished() {
+                                h.writer_abort.abort();
+                                return false;
+                            }
+                            if h.in_tx.as_ref().is_some_and(|tx| tx.is_closed()) {
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                    if map.contains_key(&tunnel_id) {
+                        Some(KrpRpcMessage::Error {
+                            code: "INVALID_ARGUMENT".into(),
+                            message: "INVALID_ARGUMENT: tunnel_id is already active".into(),
+                        })
+                    } else if map.len() >= 8 {
+                        Some(KrpRpcMessage::Error {
+                            code: "SESSION_LIMIT".into(),
+                            message: "并发本地回调隧道已达上限".into(),
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(KrpRpcMessage::Error {
+                        code: "INTERNAL_ERROR".into(),
+                        message: "loopback tunnel table lock poisoned".into(),
+                    })
+                };
+
+                if let Some(err_msg) = cap_error {
+                    vec![err_msg]
+                } else {
+                    let target_addr = format!("127.0.0.1:{remote_loopback_port}");
+                    match tokio::time::timeout(
+                        Duration::from_secs(3),
+                        TcpStream::connect(&target_addr),
+                    )
+                    .await
+                    {
+                        Ok(Ok(tcp)) => {
+                            let (mut r_half, mut w_half) = tokio::io::split(tcp);
+                            let (in_tx, mut in_rx) = mpsc::channel::<(Vec<u8>, bool)>(64);
+                            let ttl = Duration::from_secs(
+                                u64::from(ttl_secs.unwrap_or(180)).clamp(5, 180),
+                            );
+                            let tid_r = tunnel_id.clone();
+                            let out_tx = async_rpc_tx.clone();
+                            let writer_join = tokio::spawn(async move {
+                                use tokio::io::AsyncWriteExt;
+                                let deadline = tokio::time::Instant::now() + ttl;
+                                loop {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep_until(deadline) => break,
+                                        item = in_rx.recv() => match item {
+                                            Some((bytes, is_eof)) => {
+                                                if !bytes.is_empty() {
+                                                    if w_half.write_all(&bytes).await.is_err() {
+                                                        break;
+                                                    }
+                                                    let _ = w_half.flush().await;
+                                                }
+                                                if is_eof {
+                                                    let _ = w_half.shutdown().await;
+                                                    break;
+                                                }
+                                            }
+                                            None => {
+                                                let _ = w_half.shutdown().await;
                                                 break;
                                             }
-                                            let _ = w_half.flush().await;
-                                        }
-                                        _ => {
-                                            let _ = w_half.shutdown().await;
-                                            break;
                                         }
                                     }
                                 }
-                            }
-                        });
-                        tokio::spawn(async move {
-                            let mut buf = [0u8; 16 * 1024];
-                            let deadline = tokio::time::Instant::now() + ttl;
-                            loop {
-                                tokio::select! {
-                                    _ = tokio::time::sleep_until(deadline) => {
-                                        let _ = out_tx.send((
-                                            None,
-                                            vec![KrpRpcMessage::LoopbackTunnelClosed {
-                                                tunnel_id: tid_r,
-                                                reason: "ttl_expired".into(),
-                                            }],
-                                        ));
-                                        break;
-                                    }
-                                    res = r_half.read(&mut buf) => match res {
-                                        Ok(0) => {
-                                            let _ = out_tx.send((
-                                                None,
-                                                vec![KrpRpcMessage::LoopbackTunnelData {
-                                                    tunnel_id: tid_r.clone(),
-                                                    data_base64: String::new(),
-                                                    eof: true,
-                                                }],
-                                            ));
-                                            break;
-                                        }
-                                        Ok(n) => {
-                                            let _ = out_tx.send((
-                                                None,
-                                                vec![KrpRpcMessage::LoopbackTunnelData {
-                                                    tunnel_id: tid_r.clone(),
-                                                    data_base64: crate::ws::base64_encode(&buf[..n]),
-                                                    eof: false,
-                                                }],
-                                            ));
-                                        }
-                                        Err(e) => {
+                            });
+                            let reader_join = tokio::spawn(async move {
+                                let mut buf = [0u8; 16 * 1024];
+                                let deadline = tokio::time::Instant::now() + ttl;
+                                loop {
+                                    tokio::select! {
+                                        _ = tokio::time::sleep_until(deadline) => {
                                             let _ = out_tx.send((
                                                 None,
                                                 vec![KrpRpcMessage::LoopbackTunnelClosed {
                                                     tunnel_id: tid_r,
-                                                    reason: e.to_string(),
+                                                    reason: "ttl_expired".into(),
                                                 }],
                                             ));
                                             break;
                                         }
+                                        res = r_half.read(&mut buf) => match res {
+                                            Ok(0) => {
+                                                let _ = out_tx.send((
+                                                    None,
+                                                    vec![KrpRpcMessage::LoopbackTunnelData {
+                                                        tunnel_id: tid_r.clone(),
+                                                        data_base64: String::new(),
+                                                        eof: true,
+                                                    }],
+                                                ));
+                                                break;
+                                            }
+                                            Ok(n) => {
+                                                let _ = out_tx.send((
+                                                    None,
+                                                    vec![KrpRpcMessage::LoopbackTunnelData {
+                                                        tunnel_id: tid_r.clone(),
+                                                        data_base64: crate::ws::base64_encode(&buf[..n]),
+                                                        eof: false,
+                                                    }],
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                let _ = out_tx.send((
+                                                    None,
+                                                    vec![KrpRpcMessage::LoopbackTunnelClosed {
+                                                        tunnel_id: tid_r,
+                                                        reason: e.to_string(),
+                                                    }],
+                                                ));
+                                                break;
+                                            }
+                                        }
                                     }
                                 }
+                            });
+                            let writer_abort = writer_join.abort_handle();
+                            let reader_abort = reader_join.abort_handle();
+                            let inserted = if let Ok(mut map) = loopback_tunnels.lock() {
+                                map.retain(|_, h| {
+                                    !(h.reader_abort.is_finished()
+                                        && (h.writer_abort.is_finished() || h.in_tx.is_none()))
+                                });
+                                if map.contains_key(&tunnel_id) || map.len() >= 8 {
+                                    false
+                                } else {
+                                    map.insert(
+                                        tunnel_id.clone(),
+                                        HostLoopbackTunnelHandle {
+                                            in_tx: Some(in_tx),
+                                            writer_abort: writer_abort.clone(),
+                                            reader_abort: reader_abort.clone(),
+                                        },
+                                    );
+                                    true
+                                }
+                            } else {
+                                false
+                            };
+                            if !inserted {
+                                writer_abort.abort();
+                                reader_abort.abort();
+                                vec![KrpRpcMessage::Error {
+                                    code: "SESSION_LIMIT".into(),
+                                    message: "并发本地回调隧道已达上限".into(),
+                                }]
+                            } else {
+                                vec![KrpRpcMessage::LoopbackTunnelOpened {
+                                    tunnel_id,
+                                    remote_loopback_port,
+                                }]
                             }
-                        });
-                        vec![KrpRpcMessage::LoopbackTunnelOpened {
-                            tunnel_id,
-                            remote_loopback_port,
-                        }]
+                        }
+                        _ => vec![KrpRpcMessage::Error {
+                            code: "tunnel_connect_failed".into(),
+                            message: format!("远端本机 127.0.0.1:{remote_loopback_port} 未监听"),
+                        }],
                     }
-                    _ => vec![KrpRpcMessage::Error {
-                        code: "tunnel_connect_failed".into(),
-                        message: format!("远端本机 127.0.0.1:{remote_loopback_port} 未监听"),
-                    }],
                 }
             }
         }
@@ -6372,14 +7671,61 @@ async fn handle_rpc_text(
             data_base64,
             eof,
         } => {
-            if let Some(tx) = loopback_tunnels.get(&tunnel_id) {
-                if let Some(bytes) = base64_decode(&data_base64)
-                    && !bytes.is_empty() {
-                        let _ = tx.send(bytes);
+            const MAX_LOOPBACK_WRITE_CHUNK: usize = 64 * 1024;
+            if data_base64.len() > 96 * 1024 {
+                return (
+                    vec![KrpRpcMessage::Error {
+                        code: "INVALID_ARGUMENT".into(),
+                        message: "INVALID_ARGUMENT: loopback tunnel write chunk exceeds 64 KiB limit"
+                            .into(),
+                    }],
+                    false,
+                );
+            }
+            let decoded = if data_base64.trim().is_empty() {
+                Vec::new()
+            } else {
+                let Some(bytes) = base64_decode(&data_base64) else {
+                    return (
+                        vec![KrpRpcMessage::Error {
+                            code: "bad_base64".into(),
+                            message: "invalid loopback tunnel base64".into(),
+                        }],
+                        false,
+                    );
+                };
+                if bytes.len() > MAX_LOOPBACK_WRITE_CHUNK {
+                    return (
+                        vec![KrpRpcMessage::Error {
+                            code: "INVALID_ARGUMENT".into(),
+                            message: "INVALID_ARGUMENT: loopback tunnel write chunk exceeds 64 KiB limit"
+                                .into(),
+                        }],
+                        false,
+                    );
+                }
+                bytes
+            };
+            let tx_opt = loopback_tunnels
+                .lock()
+                .ok()
+                .and_then(|mut map| {
+                    let h = map.get_mut(&tunnel_id)?;
+                    if eof {
+                        h.in_tx.take()
+                    } else {
+                        h.in_tx.clone()
                     }
-                if eof {
-                    let _ = tx.send(Vec::new());
-                    loopback_tunnels.remove(&tunnel_id);
+                });
+            if let Some(tx) = tx_opt {
+                if (!decoded.is_empty() || eof) && tx.try_send((decoded, eof)).is_err() {
+                    return (
+                        vec![KrpRpcMessage::Error {
+                            code: "TUNNEL_BACKPRESSURE".into(),
+                            message: "loopback tunnel send buffer full or closed".into(),
+                        }],
+                        false,
+                    );
                 }
                 vec![KrpRpcMessage::ActionOk {
                     action: "loopback_tunnel_write".into(),
@@ -6393,13 +7739,282 @@ async fn handle_rpc_text(
             }
         }
         KrpRpcRequest::CloseLoopbackTunnel { tunnel_id } => {
-            if let Some(tx) = loopback_tunnels.remove(&tunnel_id) {
-                let _ = tx.send(Vec::new());
+            let removed = loopback_tunnels
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(&tunnel_id));
+            if let Some(mut h) = removed {
+                if let Some(tx) = h.in_tx.take() {
+                    let _ = tx.try_send((Vec::new(), true));
+                }
+                h.writer_abort.abort();
+                h.reader_abort.abort();
             }
             vec![KrpRpcMessage::LoopbackTunnelClosed {
                 tunnel_id,
                 reason: "closed_by_client".into(),
             }]
+        }
+        KrpRpcRequest::OpenTcpTunnel {
+            stream_id,
+            target_id,
+            remote_host,
+            remote_port,
+            mcp_origin,
+        } => {
+            let (user_logged_in, screen_locked) = backend.query_host_lock_state(&target_id);
+            let tunnel_scope = backend.tcp_tunnel_scope();
+            let clean_host = remote_host
+                .trim()
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_owned();
+            if e2ee_transcript_id.is_none() {
+                vec![KrpRpcMessage::Error {
+                    code: "E2EE_REQUIRED".into(),
+                    message: "OpenTcpTunnel requires an established E2EE session".into(),
+                }]
+            } else if let Err(err) = backend.check_mcp_permission(mcp_origin, "terminal_exec") {
+                vec![KrpRpcMessage::Error {
+                    code: extract_error_code_or_default(&err, "PERM_MCP_DISABLED"),
+                    message: err,
+                }]
+            } else if !backend.allows_remote_terminal() {
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_TERMINAL_DISABLED".into(),
+                    message: "PERM_TERMINAL_DISABLED: remote terminal and TCP port forwarding are disabled on host".into(),
+                }]
+            } else if tunnel_scope == "disabled" {
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_TUNNEL_TARGET_BLOCKED".into(),
+                    message: "PERM_TUNNEL_TARGET_BLOCKED: TCP port forwarding is disabled on this host".into(),
+                }]
+            } else if !user_logged_in || (screen_locked && !*terminal_access_verified) {
+                vec![KrpRpcMessage::Error {
+                    code: "HOST_SCREEN_LOCKED".into(),
+                    message: "HOST_SCREEN_LOCKED: verify system password or security code first".into(),
+                }]
+            } else if stream_id == 0 || remote_port == 0 || clean_host.is_empty() {
+                vec![KrpRpcMessage::Error {
+                    code: "INVALID_ARGUMENT".into(),
+                    message: "INVALID_ARGUMENT: stream_id, remote_host, and remote_port (1..=65535) must be valid".into(),
+                }]
+            } else {
+                match tcp_tunnels.try_reserve_dial(stream_id) {
+                    Err((code, message)) => vec![KrpRpcMessage::Error {
+                        code: code.into(),
+                        message,
+                    }],
+                    Ok(reservation) => {
+                        struct PendingDialCleanupGuard {
+                            table: Arc<HostSessionTcpTunnels>,
+                            dial_id: u64,
+                        }
+                        impl Drop for PendingDialCleanupGuard {
+                            fn drop(&mut self) {
+                                if let Ok(mut pending) = self.table.pending_dials.lock() {
+                                    pending.remove(&self.dial_id);
+                                }
+                            }
+                        }
+
+                        let dial_id = tcp_tunnels
+                            .next_dial_id
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let table_for_guard = Arc::clone(tcp_tunnels);
+                        let table_clone = Arc::clone(tcp_tunnels);
+                        let backend_clone = Arc::clone(backend);
+                        let sid_owned = session_id.to_owned();
+                        let ctrl_tx_dial = ctrl_tx.clone();
+                        let rpc_tx_err = async_rpc_tx.clone();
+                        let scope_owned = tunnel_scope.to_owned();
+                        let raw_host_display = remote_host.trim().to_owned();
+                        let dial_join = tokio::spawn(async move {
+                            let _dial_guard = PendingDialCleanupGuard {
+                                table: table_for_guard,
+                                dial_id,
+                            };
+                            let resolved_addrs: Vec<std::net::SocketAddr> =
+                                if let Ok(ip_lit) = clean_host.parse::<IpAddr>() {
+                                    vec![std::net::SocketAddr::new(ip_lit, remote_port)]
+                                } else {
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        tokio::net::lookup_host((clean_host.as_str(), remote_port)),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(iter)) => iter.collect(),
+                                        Ok(Err(e)) => {
+                                            let _ = rpc_tx_err.send((
+                                                req_id,
+                                                vec![KrpRpcMessage::Error {
+                                                    code: "TUNNEL_RESOLVE_FAILED".into(),
+                                                    message: format!(
+                                                        "DNS lookup failed for {raw_host_display}:{remote_port}: {e}"
+                                                    ),
+                                                }],
+                                            ));
+                                            return;
+                                        }
+                                        Err(_) => {
+                                            let _ = rpc_tx_err.send((
+                                                req_id,
+                                                vec![KrpRpcMessage::Error {
+                                                    code: "TUNNEL_RESOLVE_FAILED".into(),
+                                                    message: format!(
+                                                        "DNS lookup timed out for {raw_host_display}:{remote_port}"
+                                                    ),
+                                                }],
+                                            ));
+                                            return;
+                                        }
+                                    }
+                                };
+
+                            if resolved_addrs.is_empty() {
+                                let _ = rpc_tx_err.send((
+                                    req_id,
+                                    vec![KrpRpcMessage::Error {
+                                        code: "TUNNEL_RESOLVE_FAILED".into(),
+                                        message: format!(
+                                            "no addresses resolved for {raw_host_display}:{remote_port}"
+                                        ),
+                                    }],
+                                ));
+                                return;
+                            }
+
+                            // Defeat DNS rebinding: validate EVERY resolved candidate SocketAddr
+                            // before connecting to any of them!
+                            for cand in &resolved_addrs {
+                                if let Err(reason) =
+                                    validate_tcp_tunnel_target_ip(cand.ip(), &scope_owned)
+                                {
+                                    backend_clone.on_security_event(
+                                        "tcp_tunnel_ssrf_blocked",
+                                        &sid_owned,
+                                        Some(&format!(
+                                            "target={raw_host_display}:{remote_port} ip={} reason={reason}",
+                                            cand.ip()
+                                        )),
+                                    );
+                                    let _ = rpc_tx_err.send((
+                                        req_id,
+                                        vec![KrpRpcMessage::Error {
+                                            code: "PERM_TUNNEL_TARGET_BLOCKED".into(),
+                                            message: format!(
+                                                "PERM_TUNNEL_TARGET_BLOCKED: {reason}"
+                                            ),
+                                        }],
+                                    ));
+                                    return;
+                                }
+                            }
+
+                            let connect_res = tokio::time::timeout(Duration::from_secs(6), async {
+                                let mut last_err = None;
+                                for cand in &resolved_addrs {
+                                    match tokio::time::timeout(
+                                        Duration::from_secs(2),
+                                        TcpStream::connect(*cand),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(sock)) => return Ok((sock, *cand)),
+                                        Ok(Err(e)) => last_err = Some(e),
+                                        Err(_) => {
+                                            last_err = Some(std::io::Error::new(
+                                                std::io::ErrorKind::TimedOut,
+                                                format!("connect to {cand} timed out after 2s"),
+                                            ));
+                                        }
+                                    }
+                                }
+                                Err(last_err.unwrap_or_else(|| {
+                                    std::io::Error::new(
+                                        std::io::ErrorKind::AddrNotAvailable,
+                                        "no reachable socket address",
+                                    )
+                                }))
+                            })
+                            .await;
+
+                            match connect_res {
+                                Ok(Ok((tcp, connected_peer))) => {
+                                    let _ = tcp.set_nodelay(true);
+                                    let actual_peer = tcp.peer_addr().unwrap_or(connected_peer);
+                                    backend_clone.on_controller_activity(
+                                        &sid_owned,
+                                        "tcp_tunnel_open",
+                                        Some(&format!("{raw_host_display}:{remote_port}")),
+                                    );
+                                    register_and_bridge_host_tcp_tunnel(
+                                        &table_clone,
+                                        reservation,
+                                        stream_id,
+                                        actual_peer,
+                                        req_id,
+                                        tcp,
+                                        ctrl_tx_dial,
+                                    );
+                                }
+                                Ok(Err(e)) => {
+                                    let _ = rpc_tx_err.send((
+                                        req_id,
+                                        vec![KrpRpcMessage::Error {
+                                            code: "TUNNEL_CONNECT_FAILED".into(),
+                                            message: format!(
+                                                "unable to connect to {raw_host_display}:{remote_port}: {e}"
+                                            ),
+                                        }],
+                                    ));
+                                }
+                                Err(_) => {
+                                    let _ = rpc_tx_err.send((
+                                        req_id,
+                                        vec![KrpRpcMessage::Error {
+                                            code: "TUNNEL_CONNECT_TIMEOUT".into(),
+                                            message: format!(
+                                                "connection to {raw_host_display}:{remote_port} timed out after 6s"
+                                            ),
+                                        }],
+                                    ));
+                                }
+                            }
+                        });
+                        if !dial_join.is_finished() {
+                            let abort_h = dial_join.abort_handle();
+                            if tcp_tunnels
+                                .session_closed
+                                .load(std::sync::atomic::Ordering::Acquire)
+                            {
+                                abort_h.abort();
+                            } else {
+                                if let Ok(mut pending) = tcp_tunnels.pending_dials.lock() {
+                                    pending.insert(dial_id, abort_h.clone());
+                                }
+                                if dial_join.is_finished()
+                                    || tcp_tunnels
+                                        .session_closed
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    if let Ok(mut pending) = tcp_tunnels.pending_dials.lock() {
+                                        pending.remove(&dial_id);
+                                    }
+                                    if tcp_tunnels
+                                        .session_closed
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                    {
+                                        abort_h.abort();
+                                    }
+                                }
+                            }
+                        }
+                        Vec::new()
+                    }
+                }
+            }
         }
     };
     (replies, false)
@@ -6676,7 +8291,7 @@ pub fn downscale_rgba_if_needed(
         let row1 = &rgba[y1 * src_row_bytes..y1 * src_row_bytes + src_row_bytes];
         let dst_row = &mut out[(dy as usize) * dst_row_bytes..(dy as usize + 1) * dst_row_bytes];
 
-        for (&(x0b, x1b, wx), dst_px) in x_taps.iter().zip(dst_row.chunks_exact_mut(4)) {
+        for (&(x0b, x1b, wx), dst_px) in x_taps.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut()) {
             let ix = 256 - wx;
             let w00 = ix * iy;
             let w10 = wx * iy;
@@ -6753,7 +8368,7 @@ fn rgba_to_rgb565(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(px_count * 2);
-    for px in rgba[..needed].chunks_exact(4) {
+    for px in rgba[..needed].as_chunks::<4>().0 {
         let r5 = u16::from(px[0] >> 3);
         let g6 = u16::from(px[1] >> 2);
         let b5 = u16::from(px[2] >> 3);
@@ -6809,14 +8424,12 @@ pub fn compute_dirty_rect_rgb565(
         let rp = &prev[row_off..row_off + row_bytes];
         let rc = &cur[row_off..row_off + row_bytes];
         let mut x = 0u32;
-        let cp = rp.chunks_exact(8);
-        let cc = rc.chunks_exact(8);
-        let rp_rem = cp.remainder();
-        let rc_rem = cc.remainder();
+        let (cp, rp_rem) = rp.as_chunks::<8>();
+        let (cc, rc_rem) = rc.as_chunks::<8>();
         let mut row_dirty = false;
-        for (a, b) in cp.zip(cc) {
-            let va = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
-            let vb = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        for (a, b) in cp.iter().zip(cc.iter()) {
+            let va = u64::from_ne_bytes(*a);
+            let vb = u64::from_ne_bytes(*b);
             if va != vb {
                 row_dirty = true;
                 for sub in 0..4usize {
@@ -6831,7 +8444,7 @@ pub fn compute_dirty_rect_rgb565(
             }
             x += 4;
         }
-        for (sub, (pa, pb)) in rp_rem.chunks_exact(2).zip(rc_rem.chunks_exact(2)).enumerate() {
+        for (sub, (pa, pb)) in rp_rem.as_chunks::<2>().0.iter().zip(rc_rem.as_chunks::<2>().0.iter()).enumerate() {
             if pa[0] != pb[0] || pa[1] != pb[1] {
                 row_dirty = true;
                 let px_x = x + (sub as u32);
@@ -6900,7 +8513,7 @@ fn encode_wan_rgb565_packet_quantized(
     if quality_tier >= 3 {
         let mask16: u16 = if quality_tier >= 4 { 0xE71C } else { 0xF79E };
         let mask_bytes = mask16.to_le_bytes();
-        for pair in cur.chunks_exact_mut(2) {
+        for pair in cur.as_chunks_mut::<2>().0 {
             pair[0] &= mask_bytes[0];
             pair[1] &= mask_bytes[1];
         }
@@ -6921,19 +8534,16 @@ fn encode_wan_rgb565_packet_quantized(
             let cur_slice = &cur[byte_start..byte_end];
             let prev_slice = &prev[byte_start..byte_end];
             let delta_slice = &mut delta[byte_start..byte_end];
-            let cur_chunks = cur_slice.chunks_exact(8);
-            let prev_chunks = prev_slice.chunks_exact(8);
-            let delta_chunks = delta_slice.chunks_exact_mut(8);
-            let cur_rem = cur_chunks.remainder();
-            let prev_rem = prev_chunks.remainder();
-            for ((a, b), d) in cur_chunks.zip(prev_chunks).zip(delta_chunks) {
-                let va = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
-                let vb = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-                d.copy_from_slice(&(va ^ vb).to_ne_bytes());
+            let (cur_chunks, cur_rem) = cur_slice.as_chunks::<8>();
+            let (prev_chunks, prev_rem) = prev_slice.as_chunks::<8>();
+            let (delta_chunks, delta_rem) = delta_slice.as_chunks_mut::<8>();
+            for ((a, b), d) in cur_chunks.iter().zip(prev_chunks.iter()).zip(delta_chunks.iter_mut()) {
+                let va = u64::from_ne_bytes(*a);
+                let vb = u64::from_ne_bytes(*b);
+                *d = (va ^ vb).to_ne_bytes();
             }
-            let tail_start = delta_slice.len() - cur_rem.len();
-            for i in 0..cur_rem.len() {
-                delta_slice[tail_start + i] = cur_rem[i] ^ prev_rem[i];
+            for ((dst, &c), &p) in delta_rem.iter_mut().zip(cur_rem.iter()).zip(prev_rem.iter()) {
+                *dst = c ^ p;
             }
             (VideoFrameCodec::ZlibRgb565Delta, delta, false)
         }
@@ -7216,6 +8826,7 @@ pub(crate) struct VideoQosController {
     ewma_encode_tenths_ms: u16,
     ewma_pacer_tenths_ms: u16,
     preset: StreamQualityPreset,
+    dynamic_fps_override: Option<bool>,
     manual_max_height_px: Option<u32>,
     manual_bitrate_bps: Option<u32>,
     force_keyframe: bool,
@@ -7303,6 +8914,7 @@ impl VideoQosController {
             ewma_encode_tenths_ms: 0,
             ewma_pacer_tenths_ms: 0,
             preset: StreamQualityPreset::Auto,
+            dynamic_fps_override: None,
             manual_max_height_px: None,
             manual_bitrate_bps: None,
             force_keyframe: true,
@@ -7346,7 +8958,7 @@ impl VideoQosController {
         self.ewma_goodput_bps = None;
         self.slow_send_streak = 0;
         self.quality_tier = match self.preset {
-            StreamQualityPreset::Ultra => 0,
+            StreamQualityPreset::Original | StreamQualityPreset::Ultra => 0,
             StreamQualityPreset::Balanced => 1,
             StreamQualityPreset::Smooth => 2,
             StreamQualityPreset::Low => 4,
@@ -7380,6 +8992,22 @@ impl VideoQosController {
         self.h264_active = active;
     }
 
+    pub fn set_dynamic_fps(&mut self, dynamic_fps: Option<bool>) {
+        let prev = self.dynamic_fps_override;
+        self.dynamic_fps_override = dynamic_fps;
+        if dynamic_fps == Some(true) && prev != Some(true) {
+            let start_fps = if self.is_wan_default { 60 } else { self.fps_cap };
+            self.current_fps = self
+                .current_fps
+                .max(start_fps.min(self.fps_cap.clamp(1, 144)));
+        }
+    }
+
+    fn is_fps_dynamic(&self) -> bool {
+        self.dynamic_fps_override
+            .unwrap_or(self.preset == StreamQualityPreset::Auto)
+    }
+
     pub fn set_fps_cap(&mut self, fps_cap: u32) {
         let clamped = fps_cap.clamp(1, 144);
         let prev_cap = self.fps_cap;
@@ -7400,6 +9028,7 @@ impl VideoQosController {
 
     pub fn target_ratio(&self) -> f32 {
         match self.preset {
+            StreamQualityPreset::Original => 2.5,
             StreamQualityPreset::Ultra => 2.0,
             StreamQualityPreset::Balanced => 1.2,
             StreamQualityPreset::Smooth => 0.85,
@@ -7410,6 +9039,9 @@ impl VideoQosController {
     }
 
     pub fn h264_qp_bounds(&self) -> (u8, u8) {
+        if self.preset == StreamQualityPreset::Original {
+            return (10, 22);
+        }
         calc_h264_qp_bounds(self.target_ratio())
     }
 
@@ -7588,12 +9220,14 @@ impl VideoQosController {
         let prev_h = self.manual_max_height_px;
         let prev_bps = self.manual_bitrate_bps;
         self.preset = preset;
-        self.manual_max_height_px = max_height_px.filter(|&h| h > 0);
+        self.manual_max_height_px = max_height_px
+            .filter(|&h| h > 0)
+            .map(|h| h.clamp(720, 2160));
         self.manual_bitrate_bps = bitrate_kbps
             .filter(|&k| k > 0)
             .map(|k| k.saturating_mul(1000).clamp(100_000, 60_000_000));
         self.quality_tier = match preset {
-            StreamQualityPreset::Ultra => 0,
+            StreamQualityPreset::Original | StreamQualityPreset::Ultra => 0,
             StreamQualityPreset::Balanced => 1,
             StreamQualityPreset::Smooth => 2,
             StreamQualityPreset::Low => 4,
@@ -7693,7 +9327,7 @@ impl VideoQosController {
     ) {
         self.ewma_pacer_tenths_ms =
             ewma_u16(self.ewma_pacer_tenths_ms, duration_to_tenths_ms(send_dur));
-        if self.preset == StreamQualityPreset::Auto {
+        if self.is_fps_dynamic() || self.preset == StreamQualityPreset::Auto {
             let send_us = (send_dur.as_micros() as u64).max(1);
             let instant_bps = ((sent_bytes as u64).saturating_mul(8_000_000)) / send_us;
             if send_dur >= Duration::from_millis(55) && instant_bps < 8_000_000 {
@@ -7707,21 +9341,25 @@ impl VideoQosController {
                     self.fec.on_sustained_overuse();
                     let prev = self.quality_tier;
                     self.quality_tier = (self.quality_tier + 1).min(Self::MAX_TIER);
-                    let floor = self.ratio_floor();
-                    self.target_ratio =
-                        (self.target_ratio * if emergency { 0.72 } else { 0.85 }).max(floor);
-                    let tier_fps_cap = match self.quality_tier {
-                        0 => 144,
-                        1 => 90,
-                        2 => 45,
-                        3 => 24,
-                        4 => 14,
-                        _ => 6,
-                    };
-                    self.current_fps = self
-                        .current_fps
-                        .min(tier_fps_cap)
-                        .clamp(1, self.fps_cap.clamp(1, 144));
+                    if self.preset == StreamQualityPreset::Auto {
+                        let floor = self.ratio_floor();
+                        self.target_ratio =
+                            (self.target_ratio * if emergency { 0.72 } else { 0.85 }).max(floor);
+                    }
+                    if self.is_fps_dynamic() {
+                        let tier_fps_cap = match self.quality_tier {
+                            0 => 144,
+                            1 => 90,
+                            2 => 45,
+                            3 => 24,
+                            4 => 14,
+                            _ => 6,
+                        };
+                        self.current_fps = self
+                            .current_fps
+                            .min(tier_fps_cap)
+                            .clamp(1, self.fps_cap.clamp(1, 144));
+                    }
                     if self.quality_tier >= 3 {
                         kuku_proto::record_diag(
                             kuku_proto::DiagLevel::Warn,
@@ -7789,7 +9427,7 @@ impl VideoQosController {
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= Self::MIN_KEYFRAME_INTERVAL);
             let est_bps = self.estimated_budget_bps();
             let deferral_cap_reached = self.deferred_pli_pending
-                && ack.acked_seq >= self.last_pli_emitted_seq
+                && (ack.acked_seq == 0 || ack.acked_seq >= self.last_pli_emitted_seq)
                 && self
                     .deferred_pli_since
                     .is_some_and(|since| now.saturating_duration_since(since) >= Self::MAX_PLI_DEFERRAL);
@@ -7983,8 +9621,8 @@ impl VideoQosController {
         }
 
         let mut stepped_up = false;
+        let fps_cap = self.fps_cap.clamp(1, 144);
         if self.preset == StreamQualityPreset::Auto {
-            let fps_cap = self.fps_cap.clamp(1, 144);
             let (_, pre_normal_fps) = Self::fps_anchors_for_ratio(self.target_ratio);
             let pre_normal_clamped = pre_normal_fps.min(fps_cap);
 
@@ -8027,8 +9665,11 @@ impl VideoQosController {
                     self.last_ratio_adjust_at = Some(now);
                 }
             }
+        }
 
-            let (min_fps, raw_normal_fps) = Self::fps_anchors_for_ratio(self.target_ratio);
+        if self.is_fps_dynamic() {
+            let eff_ratio = self.target_ratio();
+            let (min_fps, raw_normal_fps) = Self::fps_anchors_for_ratio(eff_ratio);
             let normal_fps = raw_normal_fps.min(fps_cap);
 
             if eff_delay_ms < 50.0 {
@@ -8070,7 +9711,8 @@ impl VideoQosController {
             } else {
                 self.quick_increase_fps_count = 0;
                 self.fps_bad_samples = self.fps_bad_samples.saturating_add(1);
-                let bitrate_first_ok = self.target_ratio <= ratio_floor + 1e-4
+                let bitrate_first_ok = self.preset != StreamQualityPreset::Auto
+                    || self.target_ratio <= ratio_floor + 1e-4
                     || self.replies_after_bitrate_reduction.is_some_and(|r| r >= 2)
                     || eff_delay_ms >= 300.0;
                 if (self.fps_bad_samples >= 3 || eff_delay_ms >= 1000.0) && bitrate_first_ok {
@@ -8092,9 +9734,12 @@ impl VideoQosController {
                 }
             }
             self.current_fps = self.current_fps.clamp(1, fps_cap.min(144));
-            if stepped_up {
-                self.samples_since_restore = Some(0);
-            }
+        }
+
+        if stepped_up {
+            self.samples_since_restore = Some(0);
+        }
+        if self.preset == StreamQualityPreset::Auto {
             self.sync_quality_tier_from_state(now);
         }
     }
@@ -8191,7 +9836,8 @@ impl VideoQosController {
             return;
         }
         let est_bps = self.estimated_budget_bps();
-        let deferral_cap_reached = self.deferred_pli_acked_seq >= self.last_pli_emitted_seq
+        let deferral_cap_reached = (self.deferred_pli_acked_seq == 0
+            || self.deferred_pli_acked_seq >= self.last_pli_emitted_seq)
             && self
                 .deferred_pli_since
                 .is_some_and(|since| now.saturating_duration_since(since) >= Self::MAX_PLI_DEFERRAL);
@@ -8223,27 +9869,39 @@ impl VideoQosController {
         self.quality_tier
     }
 
-    /// Delay-first FPS pacer: scales frame cadence smoothly across `1..=144 FPS` under extreme
-    /// congestion while holding spatial resolution sharp (`1080p+`).
+    /// Delay-first FPS pacer: scales frame cadence smoothly across `1..=144 FPS` under congestion
+    /// whenever `dynamic_fps` is active (across `Auto` AND pinned `720P`/`1080P`/`2K`/`4K` tiers),
+    /// or honors the explicit manual `requested_fps` when `dynamic_fps == Some(false)`.
     pub fn effective_stream_fps(&self, requested_fps: u32, is_wan_or_relay: bool) -> u32 {
         let req = requested_fps.clamp(1, 144);
-        match self.preset {
-            StreamQualityPreset::Ultra => req,
-            StreamQualityPreset::Balanced => req.min(90),
-            StreamQualityPreset::Smooth => req.min(30),
-            StreamQualityPreset::Low => req.min(18),
-            StreamQualityPreset::UltraLow => req.min(10),
-            StreamQualityPreset::Auto => {
+        match self.dynamic_fps_override {
+            Some(true) => {
                 if !self.peer_supports_ack && !is_wan_or_relay && self.quality_tier == 0 {
                     req
                 } else {
                     self.current_fps.clamp(1, req)
                 }
             }
+            Some(false) => req,
+            None => match self.preset {
+                StreamQualityPreset::Original | StreamQualityPreset::Ultra => req,
+                StreamQualityPreset::Balanced => req.min(90),
+                StreamQualityPreset::Smooth => req.min(30),
+                StreamQualityPreset::Low => req.min(18),
+                StreamQualityPreset::UltraLow => req.min(10),
+                StreamQualityPreset::Auto => {
+                    if !self.peer_supports_ack && !is_wan_or_relay && self.quality_tier == 0 {
+                        req
+                    } else {
+                        self.current_fps.clamp(1, req)
+                    }
+                }
+            },
         }
     }
 
-    /// Spatial resolution gate: LAN uses native (`0`), WAN/Relay keeps crisp `1080p` (`1440p` for `Ultra`).
+    /// Spatial resolution gate: enforces a strict `>= 720p` minimum clarity floor (never `360p` or `480p`),
+    /// while honoring explicit `720P` (`720`), `1080P` (`1080`), `2K` (`1440`), and `4K` (`2160`) tiers.
     pub fn target_max_height(
         &self,
         base_max_h: u32,
@@ -8251,6 +9909,20 @@ impl VideoQosController {
         is_wan_or_relay: bool,
         _is_h264: bool,
     ) -> u32 {
+        let floored_base = if base_max_h == 0 {
+            0
+        } else {
+            base_max_h.clamp(720, 2160)
+        };
+        if let Some(manual_h) = self.manual_max_height_px {
+            let hc = manual_h.clamp(720, 2160);
+            return if floored_base > 0 {
+                hc.min(floored_base)
+            } else {
+                hc
+            };
+        }
+
         let wan_cap = crate::net_profile::active_network_profile().wan_max_height_px;
         let tier_cap = if !is_wan_or_relay {
             if cfg!(target_os = "windows") {
@@ -8269,6 +9941,7 @@ impl VideoQosController {
         };
 
         let preset_cap = match self.preset {
+            StreamQualityPreset::Original => 0,
             StreamQualityPreset::Ultra => {
                 if is_wan_or_relay {
                     1440
@@ -8288,9 +9961,8 @@ impl VideoQosController {
             }
             StreamQualityPreset::Auto => tier_cap,
         };
-        let eff_cap = self.manual_max_height_px.unwrap_or(preset_cap);
 
-        match (base_max_h, eff_cap) {
+        match (floored_base, preset_cap) {
             (0, c) => c,
             (b, 0) => b,
             (b, c) => b.min(c),
@@ -8308,9 +9980,29 @@ impl VideoQosController {
         }
         let prof = crate::net_profile::active_network_profile();
         let is_auto = matches!(self.preset, StreamQualityPreset::Auto);
+        let is_4k = self.manual_max_height_px.is_some_and(|h| h >= 2000);
         let mut raw_bps: u32 = match self.preset {
-            StreamQualityPreset::Ultra => {
+            StreamQualityPreset::Original => {
                 if is_lan && !is_relay {
+                    prof.lan_auto_bitrate_kbps
+                        .saturating_mul(1000)
+                        .clamp(45_000_000, 60_000_000)
+                } else if !is_relay {
+                    38_000_000
+                } else {
+                    32_000_000
+                }
+            }
+            StreamQualityPreset::Ultra => {
+                if is_4k {
+                    if is_lan && !is_relay {
+                        prof.lan_auto_bitrate_kbps
+                            .saturating_mul(1000)
+                            .clamp(32_000_000, 60_000_000)
+                    } else {
+                        26_000_000
+                    }
+                } else if is_lan && !is_relay {
                     prof.lan_auto_bitrate_kbps
                         .saturating_mul(1000)
                         .clamp(16_000_000, 60_000_000)
@@ -8325,15 +10017,15 @@ impl VideoQosController {
                     8_000_000
                 }
             }
-            StreamQualityPreset::Smooth => {
+            StreamQualityPreset::Smooth
+            | StreamQualityPreset::Low
+            | StreamQualityPreset::UltraLow => {
                 if is_lan && !is_relay {
                     6_000_000
                 } else {
                     4_500_000
                 }
             }
-            StreamQualityPreset::Low => 2_600_000,
-            StreamQualityPreset::UltraLow => 2_200_000,
             StreamQualityPreset::Auto => {
                 let base_bps = if is_lan && !is_relay {
                     let lan_ceil = if cfg!(target_os = "windows") {
@@ -8472,8 +10164,8 @@ mod tests {
     #[test]
     fn wan_rgb565_keyframe_and_delta_roundtrip_and_skip_unchanged() {
         let mut frame1 = vec![0u8; 32 * 16 * 4];
-        for px in frame1.chunks_exact_mut(4) {
-            px.copy_from_slice(&[32, 160, 224, 255]);
+        for px in frame1.as_chunks_mut::<4>().0 {
+            *px = [32, 160, 224, 255];
         }
         let (pkt1, state1, unchanged1) = encode_wan_rgb565_packet(&frame1, 32, 16, 1, 0, 16, None);
         assert!(!unchanged1);
@@ -8635,6 +10327,33 @@ mod tests {
             qos.target_h264_bitrate_bps(true, false, true)
                 < qos.target_h264_bitrate_bps(true, false, false)
         );
+
+        // Explicit 720P / 1080P / 2K / 4K tiers enforce a >= 720p floor (never 360p/480p)
+        // and pair orthogonally with dynamic vs manual FPS!
+        qos.apply_quality_preset(StreamQualityPreset::Smooth, Some(360), None);
+        assert_eq!(qos.target_max_height(0, false, true, true), 720);
+        qos.apply_quality_preset(StreamQualityPreset::Balanced, Some(1080), None);
+        assert_eq!(qos.target_max_height(0, false, true, true), 1080);
+        qos.apply_quality_preset(StreamQualityPreset::Ultra, Some(1440), None);
+        assert_eq!(qos.target_max_height(0, false, true, true), 1440);
+        qos.apply_quality_preset(StreamQualityPreset::Ultra, Some(2160), None);
+        assert_eq!(qos.target_max_height(0, false, true, true), 2160);
+        assert!(qos.target_h264_bitrate_bps(false, true, false) >= 32_000_000);
+
+        // Dynamic FPS balancing works even when pinned to 2K (`1440p`)!
+        qos.set_fps_cap(120);
+        qos.set_dynamic_fps(Some(true));
+        for step in 1..=4u32 {
+            qos.record_sent_with_backpressure(
+                100 + step,
+                64 * 1024,
+                Duration::from_millis(130),
+                t0 + Duration::from_secs(10) + Duration::from_millis(u64::from(step) * 100),
+            );
+        }
+        assert!(qos.effective_stream_fps(120, true) < 120);
+        qos.set_dynamic_fps(Some(false));
+        assert_eq!(qos.effective_stream_fps(120, true), 120);
     }
 
     #[tokio::test]
@@ -10278,5 +11997,652 @@ mod tests {
 
         client.disconnect();
         let _ = shut_tx.send(true);
+    }
+
+    #[test]
+    fn stream_quality_preset_original_preserves_native_resolution_qp_bounds_and_bitrates() {
+        let mut qos = VideoQosController::new_for_link(true);
+        qos.apply_quality_preset(StreamQualityPreset::Original, None, None);
+        assert!(qos.take_force_keyframe());
+        assert_eq!(qos.quality_tier(), 0);
+        assert!((qos.target_ratio() - 2.5).abs() < 1e-5);
+        assert_eq!(qos.h264_qp_bounds(), (10, 22));
+        assert_eq!(qos.effective_stream_fps(144, true), 144);
+        assert_eq!(qos.effective_stream_fps(144, false), 144);
+
+        // 1:1 native pixel resolution (`0` downscaling cap) on BOTH LAN and WAN/Relay
+        assert_eq!(qos.target_max_height(0, false, false, true), 0);
+        assert_eq!(qos.target_max_height(0, false, true, true), 0);
+        // Host entitlement policy floor (`base_max_h > 0`) is still honored if explicitly set
+        assert_eq!(qos.target_max_height(1440, false, true, true), 1440);
+
+        // Bitrates: >= 45 Mbps LAN, 38 Mbps WAN P2P, 32 Mbps Relay
+        let lan_bps = qos.target_h264_bitrate_bps(false, true, false);
+        assert!(
+            (45_000_000..=60_000_000).contains(&lan_bps),
+            "expected LAN Original bitrate in 45..=60 Mbps, got {lan_bps}"
+        );
+        assert_eq!(qos.target_h264_bitrate_bps(false, false, false), 38_000_000);
+        assert_eq!(qos.target_h264_bitrate_bps(true, false, false), 32_000_000);
+
+        // Link reset preserves tier 0 for Original on both WAN and LAN
+        qos.reset_for_link(true);
+        assert_eq!(qos.quality_tier(), 0);
+        qos.reset_for_link(false);
+        assert_eq!(qos.quality_tier(), 0);
+    }
+
+    #[tokio::test]
+    async fn shared_stream_hub_take_shared_frame_reuses_24_frame_window_and_wakes_worker_on_stale_gop() {
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(ZeroAuthHost);
+        let hub = SharedStreamHub::for_backend(&backend);
+        let tid = "display-0";
+        let sid = "late-joiner";
+
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.entry(tid.to_owned()).or_default();
+            st.subscribers.insert(
+                sid.to_owned(),
+                SubscriberStreamSpec {
+                    qos_fps: 60,
+                    is_still: false,
+                    qos_ratio: 1.0,
+                    h264_qp_min: 15,
+                    h264_qp_max: 37,
+                    target_bps: 12_000_000,
+                    max_height: 0,
+                    accepts_h264: true,
+                    accepts_hevc: false,
+                    want_shared_sw_enc: true,
+                },
+            );
+            // Push 1 IDR (seq=1) + 23 contiguous P-frames (seq=2..=24) -> total 24 frames (`<= 24`)
+            for seq in 1..=24u32 {
+                let is_kf = seq == 1;
+                st.shared_ring.push_back(SharedEncodedVideoUnit {
+                    codec: VideoFrameCodec::H264AnnexB,
+                    width: 1920,
+                    height: 1080,
+                    seq,
+                    rot: 0,
+                    keyframe: is_kf,
+                    annex_b: Arc::new(vec![0, 0, 0, 1, if is_kf { 0x65 } else { 0x41 }, seq as u8]),
+                    capture_tenths_ms: 4,
+                    encode_tenths_ms: 8,
+                });
+            }
+            st.force_keyframe = false;
+        }
+
+        // Within `<= 24` window, `after_seq == 0` reuses the buffered IDR immediately without forcing a new one
+        let reused = hub
+            .take_shared_frame(sid, tid, 0)
+            .expect("contiguous 24-frame GOP should reuse buffered IDR");
+        assert_eq!(reused.seq, 1);
+        assert!(reused.keyframe);
+        assert!(!hub.targets.lock().unwrap().get(tid).unwrap().force_keyframe);
+
+        // Append 25th frame (`seq = 25`, 24 P-frames after seq=1 -> `len - idx == 25 > 24`)
+        {
+            let mut guard = hub.targets.lock().unwrap();
+            let st = guard.get_mut(tid).unwrap();
+            st.shared_ring.push_back(SharedEncodedVideoUnit {
+                codec: VideoFrameCodec::H264AnnexB,
+                width: 1920,
+                height: 1080,
+                seq: 25,
+                rot: 0,
+                keyframe: false,
+                annex_b: Arc::new(vec![0, 0, 0, 1, 0x41, 25]),
+                capture_tenths_ms: 4,
+                encode_tenths_ms: 8,
+            });
+            st.force_keyframe = false;
+        }
+
+        let worker_woke = hub.worker_notify.notified();
+        tokio::pin!(worker_woke);
+        worker_woke.as_mut().enable();
+
+        assert!(
+            hub.take_shared_frame(sid, tid, 0).is_none(),
+            ">24 frames after old IDR must request a fresh IDR instead of burst-sending >24 P-frames"
+        );
+        assert!(
+            hub.targets.lock().unwrap().get(tid).unwrap().force_keyframe,
+            "stale GOP on after_seq=0 must set force_keyframe = true"
+        );
+        tokio::time::timeout(Duration::from_millis(20), worker_woke)
+            .await
+            .expect("take_shared_frame setting force_keyframe must notify worker_notify");
+
+        hub.remove_session(sid);
+    }
+
+    #[test]
+    fn validate_tcp_tunnel_target_ip_blocks_ssrf_and_enforces_scope() {
+        for blocked in [
+            "0.0.0.0",
+            "::",
+            "255.255.255.255",
+            "224.0.0.1",
+            "ff02::1",
+            "fe80::1",
+            "feBF::1234",
+            "169.254.169.254",
+            "169.254.0.10",
+            "::ffff:169.254.169.254",
+            "::ffff:0:169.254.169.254",
+            "::169.254.169.254",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a9fe:a9fe",
+            "2002:a9fe:a9fe::1",
+            "100.100.100.200",
+            "::ffff:100.100.100.200",
+            "64:ff9b::6464:64c8",
+            "2002:6464:64c8::1",
+            "192.0.0.192",
+            "192.0.0.1",
+            "64:ff9b::c000:c0",
+            "2002:c000:00c0::1",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "2001:db8::1",
+            "fd00:ec2::254",
+        ] {
+            let ip: IpAddr = blocked.parse().unwrap();
+            assert!(
+                validate_tcp_tunnel_target_ip(ip, "routable").is_err(),
+                "SSRF target {blocked} must be blocked under routable scope"
+            );
+            assert!(
+                validate_tcp_tunnel_target_ip(ip, "loopback_only").is_err(),
+                "SSRF target {blocked} must be blocked under loopback_only scope"
+            );
+        }
+
+        for loopback in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = loopback.parse().unwrap();
+            assert!(validate_tcp_tunnel_target_ip(ip, "routable").is_ok());
+            assert!(validate_tcp_tunnel_target_ip(ip, "loopback_only").is_ok());
+            assert!(validate_tcp_tunnel_target_ip(ip, "disabled").is_err());
+        }
+
+        // Enterprise intranet & jump-host addresses pass `routable` and are blocked by `loopback_only`
+        for enterprise in ["10.220.116.121", "192.171.116.121", "172.16.42.9"] {
+            let ip: IpAddr = enterprise.parse().unwrap();
+            assert!(
+                validate_tcp_tunnel_target_ip(ip, "routable").is_ok(),
+                "enterprise target {enterprise} must be allowed under routable scope"
+            );
+            assert!(
+                validate_tcp_tunnel_target_ip(ip, "loopback_only").is_err(),
+                "enterprise target {enterprise} must be blocked under loopback_only scope"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_generic_file_staging_cache_enforces_4_file_and_512_mib_cap() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "kuku_stage_prune_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(tmp_dir.join("shared_files")).unwrap();
+        fs::write(tmp_dir.join("shared_files").join("keep.txt"), b"dest-file").unwrap();
+        fs::write(tmp_dir.join("keep_package.apk"), b"apk-payload").unwrap();
+
+        let mut created_files = Vec::new();
+        for idx in 0..6u8 {
+            let p = tmp_dir.join(format!("{:064x}.bin", idx + 1));
+            fs::write(&p, vec![idx; 4096]).unwrap();
+            std::thread::sleep(Duration::from_millis(12));
+            created_files.push(p);
+        }
+
+        prune_generic_file_staging_cache(&tmp_dir, &created_files[5]);
+
+        // `.apk` and `shared_files/` must remain untouched; only the 4 most recent generic files stay
+        assert!(tmp_dir.join("keep_package.apk").is_file());
+        assert!(tmp_dir.join("shared_files").join("keep.txt").is_file());
+        assert!(!created_files[0].exists(), "oldest file 0 must be pruned");
+        assert!(!created_files[1].exists(), "oldest file 1 must be pruned");
+        for kept in &created_files[2..6] {
+            assert!(kept.is_file(), "recent staged file {kept:?} must be retained");
+        }
+
+        // Single huge file (> byte cap) is removed immediately after push completes
+        let huge = tmp_dir.join(format!("{:064x}.iso", 99u8));
+        fs::write(&huge, vec![0xAB; 16_384]).unwrap();
+        prune_generic_file_staging_cache_with_limits(&tmp_dir, &huge, MAX_STAGED_GENERIC_FILES, 8192);
+        assert!(
+            !huge.exists(),
+            "oversized staged file copy must be deleted immediately after push"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn host_tcp_tunnel_sliding_window_half_close_and_64_stream_cap_over_duplex() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Verify strict 64-stream `SESSION_LIMIT` reservation cap + RAII slot release
+        let table = HostSessionTcpTunnels::new();
+        let mut guards = Vec::with_capacity(MAX_CONCURRENT_TCP_TUNNELS);
+        for sid in 1..=(MAX_CONCURRENT_TCP_TUNNELS as u32) {
+            guards.push(
+                table
+                    .try_reserve_dial(sid)
+                    .expect("slot <= 64 must succeed"),
+            );
+        }
+        match table.try_reserve_dial(999) {
+            Err((code, msg)) => {
+                assert_eq!(code, "SESSION_LIMIT");
+                assert!(msg.starts_with("SESSION_LIMIT:"));
+            }
+            Ok(_) => panic!("65th concurrent TCP tunnel stream must fail with SESSION_LIMIT"),
+        }
+        drop(guards);
+
+        // 2. Verify `TcpTunnelOpened` wire ordering BEFORE initial banner, 512 KiB credit window
+        //    pause/resume across 1.5 MiB bidirectional transfer, and TCP half-close (`EOF`).
+        let (host_side, mut remote_app) = tokio::io::duplex(64 * 1024);
+        // Pre-write an immediate server-first banner (like SSH-2.0 greeting) BEFORE bridging!
+        remote_app
+            .write_all(b"SSH-2.0-KuKuBanner\r\n")
+            .await
+            .unwrap();
+
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ServerCtrlOutbound>();
+        let resv = table.try_reserve_dial(7).expect("reserve stream 7");
+        let peer_sa: std::net::SocketAddr = "127.0.0.1:22".parse().unwrap();
+        register_and_bridge_host_tcp_tunnel(
+            &table,
+            resv,
+            7,
+            peer_sa,
+            Some(42),
+            host_side,
+            ctrl_tx.clone(),
+        );
+
+        // The VERY FIRST outbound frame MUST be `TcpTunnelOpened` JSON text, strictly before `OP_TUNNEL_DATA`!
+        let first_out = tokio::time::timeout(Duration::from_secs(2), ctrl_rx.recv())
+            .await
+            .unwrap()
+            .expect("first frame");
+        match first_out {
+            ServerCtrlOutbound::Text(json) => {
+                assert!(
+                    json.contains("tcp_tunnel_opened") && json.contains("\"req_id\":42"),
+                    "expected TcpTunnelOpened with req_id 42 first, got: {json}"
+                );
+            }
+            ServerCtrlOutbound::Binary(_) => {
+                panic!("OP_TUNNEL_DATA overtook TcpTunnelOpened on ctrl_tx!")
+            }
+            _ => panic!("unexpected ServerCtrlOutbound variant before TcpTunnelOpened"),
+        }
+
+        // Spawn remote target echo+trailer loop on `remote_app`
+        let payload_len = 1536 * 1024; // 1.5 MiB (`3x` DEFAULT_TUNNEL_WINDOW_BYTES)
+        let remote_task = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(remote_app);
+            let mut buf = vec![0u8; 32 * 1024];
+            let mut total_rx = 0usize;
+            loop {
+                match r.read(&mut buf).await {
+                    Ok(0) => {
+                        w.write_all(b"--DUPLEX-EOF-OK--").await.unwrap();
+                        w.shutdown().await.unwrap();
+                        break;
+                    }
+                    Ok(n) => {
+                        total_rx += n;
+                        w.write_all(&buf[..n]).await.unwrap();
+                    }
+                    Err(e) => panic!("remote_app read error: {e}"),
+                }
+            }
+            total_rx
+        });
+
+        // Push 1.5 MiB from controller -> host in 24 KiB chunks, followed by `OP_TUNNEL_CLOSE(EOF)`
+        let mut sent_payload = vec![0u8; payload_len];
+        for (i, b) in sent_payload.iter_mut().enumerate() {
+            *b = ((i * 29 + 7) & 0xFF) as u8;
+        }
+        for chunk in sent_payload.chunks(24 * 1024) {
+            table.handle_inbound_data(7, chunk, &ctrl_tx);
+        }
+        table.handle_inbound_close(kuku_proto::TunnelClosePacket::eof(7));
+
+        // Drain outbound frames from host -> controller, returning `OP_TUNNEL_ACK` credits as we consume
+        // `OP_TUNNEL_DATA` so the 512 KiB window advances through the full 1.5 MiB!
+        let mut rx_bytes = Vec::with_capacity(payload_len + 64);
+        let mut acked_inbound_credits = 0u64;
+        let mut saw_remote_eof = false;
+        while !saw_remote_eof {
+            let item = tokio::time::timeout(Duration::from_secs(5), ctrl_rx.recv())
+                .await
+                .expect("timed out draining multi-MB tunnel stream")
+                .expect("ctrl_tx closed prematurely");
+            if let ServerCtrlOutbound::Binary(bin) = item {
+                match bin.first().copied() {
+                    Some(kuku_proto::OP_TUNNEL_DATA) => {
+                        let (sid, data) = kuku_proto::decode_tunnel_data(&bin).unwrap();
+                        assert_eq!(sid, 7);
+                        rx_bytes.extend_from_slice(data);
+                        table.handle_inbound_ack(kuku_proto::TunnelAckPacket {
+                            stream_id: 7,
+                            credit_bytes: data.len() as u32,
+                        });
+                    }
+                    Some(kuku_proto::OP_TUNNEL_ACK) => {
+                        let ack = kuku_proto::TunnelAckPacket::decode(&bin).unwrap();
+                        assert_eq!(ack.stream_id, 7);
+                        acked_inbound_credits += u64::from(ack.credit_bytes);
+                    }
+                    Some(kuku_proto::OP_TUNNEL_CLOSE) => {
+                        let cls = kuku_proto::TunnelClosePacket::decode(&bin).unwrap();
+                        assert_eq!(cls.stream_id, 7);
+                        assert!(cls.is_eof(), "expected graceful EOF close");
+                        saw_remote_eof = true;
+                    }
+                    other => panic!("unexpected binary opcode: {other:?}"),
+                }
+            }
+        }
+
+        let remote_seen = remote_task.await.unwrap();
+        assert_eq!(remote_seen, payload_len);
+        assert_eq!(acked_inbound_credits, payload_len as u64);
+
+        let mut expected = b"SSH-2.0-KuKuBanner\r\n".to_vec();
+        expected.extend_from_slice(&sent_payload);
+        expected.extend_from_slice(b"--DUPLEX-EOF-OK--");
+        assert_eq!(rx_bytes.len(), expected.len());
+        assert_eq!(rx_bytes, expected);
+    }
+
+    #[tokio::test]
+    async fn krp_e2ee_multiplexed_tcp_port_forward_streams_multi_mb_with_credit_acks_and_ssrf_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct TunnelTestHost {
+            host_id: String,
+            staging: PathBuf,
+        }
+        impl RemoteHostBackend for TunnelTestHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "TunnelHost".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("246810")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "246810",
+                ))
+            }
+            fn allows_remote_terminal(&self) -> bool {
+                true
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "primary".into(),
+                    name: "Primary Desktop".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        // 1. Spawn target TCP echo+trailer server on loopback (`127.0.0.1:0`)
+        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_port = target_listener.local_addr().unwrap().port();
+        let (echo_stop_tx, mut echo_stop_rx) = watch::channel(false);
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = echo_stop_rx.changed() => break,
+                    r = target_listener.accept() => match r {
+                        Ok((s, _)) => s,
+                        Err(_) => break,
+                    }
+                };
+                tokio::spawn(async move {
+                    let (mut r, mut w) = tokio::io::split(accepted);
+                    let mut buf = vec![0u8; 32 * 1024];
+                    loop {
+                        match r.read(&mut buf).await {
+                            Ok(0) => {
+                                // Client half-closed (`EOF`) -> append deterministic trailer & close
+                                let _ = w.write_all(b"--KUKU-HALF-CLOSE-OK--").await;
+                                let _ = w.shutdown().await;
+                                break;
+                            }
+                            Ok(n) => {
+                                if w.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        // 2. Spawn KRP host server & connect authenticated E2EE `KrpRemoteClient`
+        let stage_dir = std::env::temp_dir().join(format!(
+            "kuku_tun_e2e_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&stage_dir);
+        let backend: Arc<dyn RemoteHostBackend> = Arc::new(TunnelTestHost {
+            host_id: format!("host-tun-{}", uuid::Uuid::new_v4().simple()),
+            staging: stage_dir.clone(),
+        });
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let krp_port = spawn_krp_host_server("127.0.0.1:0", backend, shut_rx).unwrap();
+        let client = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{krp_port}"),
+            "TunnelCtrl",
+            "macos",
+            Some("246810".into()),
+            None,
+        )
+        .await
+        .expect("connect E2EE KRP client");
+        assert!(client.is_e2ee(), "loopback KRP session must negotiate E2EE");
+
+        // 3. Open local TCP port forward (`0` -> OS ephemeral port -> remote `127.0.0.1:target_port`)
+        let fwd = client
+            .open_local_port_forward(
+                "primary",
+                "127.0.0.1",
+                0,
+                "127.0.0.1",
+                target_port,
+                Some("ssh-jump-test".into()),
+                Some(120),
+            )
+            .await
+            .expect("open_local_port_forward");
+        assert!(fwd.local_port > 0);
+        assert_eq!(fwd.remote_port, target_port);
+
+        // 4. Drive 4 concurrent streams x 1.5 MiB each (3x the 512 KiB window per stream!)
+        //    with full-duplex read + write and TCP half-close (`shutdown()`).
+        let payload_len = 1536 * 1024; // 1.5 MiB > 512 KiB DEFAULT_TUNNEL_WINDOW_BYTES
+        let mut handles = Vec::new();
+        for stream_idx in 0..4u8 {
+            let port = fwd.local_port;
+            handles.push(tokio::spawn(async move {
+                let mut payload = vec![0u8; payload_len];
+                for (i, b) in payload.iter_mut().enumerate() {
+                    *b = ((i * 31 + usize::from(stream_idx) * 17) & 0xFF) as u8;
+                }
+                let sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .expect("connect to local port-forward listener");
+                let (mut rd, mut wr) = sock.into_split();
+                let expected_payload = payload.clone();
+                let writer = tokio::spawn(async move {
+                    for chunk in payload.chunks(49_152) {
+                        wr.write_all(chunk).await.expect("write chunk to local forward");
+                    }
+                    wr.shutdown().await.expect("half-close local client write half");
+                });
+                let mut received = Vec::with_capacity(payload_len + 32);
+                rd.read_to_end(&mut received)
+                    .await
+                    .expect("read echoed multi-MB stream + half-close trailer");
+                writer.await.unwrap();
+
+                let mut expected_total = expected_payload;
+                expected_total.extend_from_slice(b"--KUKU-HALF-CLOSE-OK--");
+                assert_eq!(
+                    received.len(),
+                    expected_total.len(),
+                    "stream {stream_idx} byte length mismatch"
+                );
+                assert_eq!(
+                    received, expected_total,
+                    "stream {stream_idx} payload corrupted across E2EE tunnel"
+                );
+            }));
+        }
+        for h in handles {
+            tokio::time::timeout(Duration::from_secs(15), h)
+                .await
+                .expect("multi-MB concurrent TCP tunnel streams timed out")
+                .unwrap();
+        }
+
+        // Verify live telemetry snapshot (`total_connections`, `bytes_tx`, `bytes_rx`)
+        let listed = client.list_local_port_forwards();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].tunnel_id, fwd.tunnel_id);
+        assert_eq!(listed[0].total_connections, 4);
+        assert_eq!(listed[0].bytes_tx, (payload_len as u64) * 4);
+        assert_eq!(
+            listed[0].bytes_rx,
+            ((payload_len + b"--KUKU-HALF-CLOSE-OK--".len()) as u64) * 4
+        );
+
+        // 5. Verify SSRF cloud metadata block over live KRP RPC preserves structured `PERM_TUNNEL_TARGET_BLOCKED` code!
+        let ssrf_err = client
+            .call_rpc(
+                KrpRpcRequest::OpenTcpTunnel {
+                    stream_id: 99_991,
+                    target_id: "primary".into(),
+                    remote_host: "169.254.169.254".into(),
+                    remote_port: 80,
+                    mcp_origin: false,
+                },
+                5,
+            )
+            .await
+            .expect_err("cloud metadata SSRF target must be rejected");
+        assert!(
+            ssrf_err.starts_with("PERM_TUNNEL_TARGET_BLOCKED:"),
+            "expected structured PERM_TUNNEL_TARGET_BLOCKED code, got: {ssrf_err}"
+        );
+
+        // 6. Verify `exec_command_ext` structured `INVALID_ARGUMENT` propagation over KRP RPC
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+        {
+            let cwd_err = client
+                .exec_command_ext(
+                    "primary",
+                    "pwd",
+                    Vec::new(),
+                    None,
+                    None,
+                    Some("/nonexistent/kuku_rpc_cwd_check_404".to_owned()),
+                    HashMap::new(),
+                    Some(3_000),
+                    None,
+                    false,
+                )
+                .await
+                .expect_err("invalid cwd over KRP RPC must fail");
+            assert!(
+                cwd_err.starts_with("INVALID_ARGUMENT:"),
+                "expected structured INVALID_ARGUMENT code over KRP RPC, got: {cwd_err}"
+            );
+        }
+
+        // 7. Close port forward cleanly
+        assert_eq!(client.close_local_port_forward(Some(&fwd.tunnel_id)), 1);
+        assert!(client.list_local_port_forwards().is_empty());
+
+        client.disconnect();
+        let _ = echo_stop_tx.send(true);
+        let _ = shut_tx.send(true);
+        let _ = fs::remove_dir_all(&stage_dir);
     }
 }

@@ -82,7 +82,7 @@ impl FrameWsTicketStore {
 fn base64url_encode_24(bytes: &[u8; 24]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::with_capacity(32);
-    for chunk in bytes.chunks_exact(3) {
+    for chunk in bytes.as_chunks::<3>().0 {
         let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
         out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
         out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
@@ -90,6 +90,17 @@ fn base64url_encode_24(bytes: &[u8; 24]) -> String {
         out.push(TABLE[(n & 0x3f) as usize] as char);
     }
     out
+}
+
+fn has_valid_loopback_port_suffix(after_colon: &str, allow_trailing_slash: bool) -> bool {
+    let port_str = if allow_trailing_slash {
+        after_colon.strip_suffix('/').unwrap_or(after_colon)
+    } else {
+        after_colon
+    };
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
 pub fn is_valid_loopback_host_header(host_hdr: Option<&str>, expected_port: u16) -> bool {
@@ -104,18 +115,20 @@ pub fn is_valid_loopback_host_header(host_hdr: Option<&str>, expected_port: u16)
         return lower == format!("127.0.0.1:{expected_port}")
             || lower == format!("localhost:{expected_port}");
     }
-    lower.starts_with("127.0.0.1:") || lower.starts_with("localhost:")
+    lower
+        .strip_prefix("127.0.0.1:")
+        .or_else(|| lower.strip_prefix("localhost:"))
+        .is_some_and(|rest| has_valid_loopback_port_suffix(rest, false))
 }
 
 pub fn is_trusted_local_origin(origin_hdr: Option<&str>) -> bool {
     let Some(raw) = origin_hdr.map(str::trim).filter(|s| !s.is_empty()) else {
-        // Non-browser native clients (and rawfile:// ArkWeb loads that omit/null Origin) may omit Origin;
-        // external browser cross-site WebSockets ALWAYS send an explicit http(s) Origin.
+        // Non-browser native clients may omit Origin; external browser cross-site WebSockets
+        // ALWAYS send an explicit Origin (or `Origin: null` from sandboxed iframes, rejected below).
         return true;
     };
     let lower = raw.to_ascii_lowercase();
-    lower == "null"
-        || lower == "tauri://localhost"
+    lower == "tauri://localhost"
         || lower == "http://tauri.localhost"
         || lower == "https://tauri.localhost"
         || lower == "resource://rawfile"
@@ -124,9 +137,15 @@ pub fn is_trusted_local_origin(origin_hdr: Option<&str>) -> bool {
         || lower == "https://kuku.localhost"
         || lower == "arkweb://localhost"
         || lower == "http://127.0.0.1"
-        || lower.starts_with("http://127.0.0.1:")
+        || lower == "http://127.0.0.1/"
+        || lower
+            .strip_prefix("http://127.0.0.1:")
+            .is_some_and(|rest| has_valid_loopback_port_suffix(rest, true))
         || lower == "http://localhost"
-        || lower.starts_with("http://localhost:")
+        || lower == "http://localhost/"
+        || lower
+            .strip_prefix("http://localhost:")
+            .is_some_and(|rest| has_valid_loopback_port_suffix(rest, true))
 }
 
 /// Spawns the localhost binary WebSocket frame & input server on `127.0.0.1:0` using the supplied
@@ -306,6 +325,7 @@ async fn handle_ws_client(
     let mut audio_rx = client.subscribe_audio();
     let mut client_disconnect_rx = client.subscribe_disconnect();
     let mut last_seq = 0u32;
+    let mut observed_stream_epoch = client.frames.stream_epoch();
     let mut last_audio_seq = 0u32;
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut last_kf_req = std::time::Instant::now() - Duration::from_secs(5);
@@ -340,6 +360,7 @@ async fn handle_ws_client(
                     audio_rx = client.subscribe_audio();
                     client_disconnect_rx = client.subscribe_disconnect();
                     last_seq = 0;
+                    observed_stream_epoch = client.frames.stream_epoch();
                     last_audio_seq = 0;
                     last_sent_cursor = None;
                     if client.is_stream_subscribed() && client.frames.needs_bootstrap_keyframe() {
@@ -370,6 +391,12 @@ async fn handle_ws_client(
                 break;
             }
             last_sent_cursor = Some(cur_shape);
+        }
+
+        let cur_stream_epoch = client.frames.stream_epoch();
+        if cur_stream_epoch != observed_stream_epoch {
+            observed_stream_epoch = cur_stream_epoch;
+            last_seq = 0;
         }
 
         if client.frames.has_h264_frames() {
@@ -575,12 +602,12 @@ pub fn try_decode_client_ws_frame(buf: &mut Vec<u8>) -> Option<(u8, Vec<u8>)> {
         let mask64 = u64::from_ne_bytes([
             mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
         ]);
-        let mut chunks = payload.chunks_exact_mut(8);
-        for c in &mut chunks {
-            let w = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
-            c.copy_from_slice(&(w ^ mask64).to_ne_bytes());
+        let (chunks, rem) = payload.as_chunks_mut::<8>();
+        for c in chunks {
+            let w = u64::from_ne_bytes(*c);
+            *c = (w ^ mask64).to_ne_bytes();
         }
-        for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+        for (i, b) in rem.iter_mut().enumerate() {
             *b ^= mask[i & 3];
         }
     } else {
@@ -694,14 +721,28 @@ mod tests {
         );
 
         assert!(is_valid_loopback_host_header(Some("127.0.0.1:51234"), 51234));
+        assert!(is_valid_loopback_host_header(Some("localhost:51234"), 0));
         assert!(!is_valid_loopback_host_header(
             Some("evil-rebind.example:51234"),
             51234
         ));
+        assert!(!is_valid_loopback_host_header(
+            Some("localhost:80.evil.com"),
+            0
+        ));
+        assert!(is_trusted_local_origin(None));
         assert!(is_trusted_local_origin(Some("tauri://localhost")));
         assert!(is_trusted_local_origin(Some("resource://rawfile")));
         assert!(is_trusted_local_origin(Some("app://kuku.localhost")));
         assert!(is_trusted_local_origin(Some("http://localhost:1420")));
+        assert!(is_trusted_local_origin(Some("http://127.0.0.1:1420/")));
+        assert!(!is_trusted_local_origin(Some("null")));
+        assert!(!is_trusted_local_origin(Some("NULL")));
+        assert!(!is_trusted_local_origin(Some("http://localhost:80.evil.com")));
+        assert!(!is_trusted_local_origin(Some("http://127.0.0.1:80.evil.com")));
+        assert!(!is_trusted_local_origin(Some("http://localhost:0")));
+        assert!(!is_trusted_local_origin(Some("http://localhost:70000")));
+        assert!(!is_trusted_local_origin(Some("http://localhost:1420/path")));
         assert!(!is_trusted_local_origin(Some("https://evil.example")));
     }
 

@@ -1,9 +1,22 @@
 // macOS Desktop Host Implementation (`ScreenCaptureKit` + `CoreGraphics`)
 use super::*;
 use std::ffi::c_void;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 use std::ptr;
+
+fn spawn_reaped_macos_child(mut cmd: Command) {
+    if let Ok(mut child) = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -59,6 +72,7 @@ const K_CG_EVENT_FLAG_CONTROL: u64 = 0x0004_0000;
 const K_CG_EVENT_FLAG_ALTERNATE: u64 = 0x0008_0000;
 const K_CG_EVENT_FLAG_COMMAND: u64 = 0x0010_0000;
 const K_CG_EVENT_FLAGS_CHANGED: u32 = 12;
+const RTLD_LAZY: i32 = 0x1;
 
 static LAST_CAPTURE_SPEC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -125,6 +139,7 @@ unsafe extern "C" {
     ) -> i32;
     fn kuku_macos_cache_custom_cursor_kind(classified_kind: u8);
     fn kuku_macos_sync_power_assertion(listening: i32, active_controllers: i32);
+    fn kuku_macos_set_controller_app_nap_disabled(active: i32);
     fn kuku_macos_trigger_dock_action(kind: i32) -> i32;
     fn kuku_macos_set_privacy_blackout(enabled: i32);
     fn kuku_macos_capture_notify_display_resized(display_id: u32);
@@ -216,6 +231,8 @@ unsafe extern "C" {
     fn CGEventSetDoubleValueField(event: *mut c_void, field: u32, value: f64);
     fn CGEventPost(tap: u32, event: *mut c_void);
     fn CFRelease(cf: *const c_void);
+    fn dlopen(filename: *const std::ffi::c_char, flags: i32) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
 }
 
 pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
@@ -680,7 +697,7 @@ pub fn list_monitor_display_modes(
     if !unique.contains(&cur) {
         unique.push(cur);
     }
-    unique.sort_by(|a, b| (b.0 as u64 * b.1 as u64).cmp(&(a.0 as u64 * a.1 as u64)));
+    unique.sort_by_key(|a| std::cmp::Reverse(a.0 as u64 * a.1 as u64));
     let modes = unique
         .into_iter()
         .take(40)
@@ -838,6 +855,15 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     }
 }
 
+pub fn sync_controller_app_nap_keepawake(active: bool) {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        kuku_macos_set_controller_app_nap_disabled(i32::from(active));
+    }
+}
+
 static MONITOR_TOPOLOGY_CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, u64)>> =
     std::sync::OnceLock::new();
 
@@ -950,9 +976,11 @@ pub fn request_permission(kind: &str) -> bool {
             // Never call `tccutil reset` here: resetting TCC wipes existing user grants!
             let ok = unsafe { kuku_macos_request_screen_capture() != 0 };
             if !ok {
-                let _ = Command::new("open")
-                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-                    .spawn();
+                let mut cmd = Command::new("open");
+                cmd.arg(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+                );
+                spawn_reaped_macos_child(cmd);
             }
             ok
         }
@@ -962,9 +990,11 @@ pub fn request_permission(kind: &str) -> bool {
             }
             let ok = unsafe { kuku_macos_prompt_accessibility() != 0 };
             if !ok {
-                let _ = Command::new("open")
-                    .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-                    .spawn();
+                let mut cmd = Command::new("open");
+                cmd.arg(
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                );
+                spawn_reaped_macos_child(cmd);
             }
             ok
         }
@@ -1511,13 +1541,25 @@ pub fn dispatch_input(
             x_or_dx,
             y_or_dy,
         } => {
+            if *relative && *x_or_dx == 0 && *y_or_dy == 0 && state.last_buttons == *buttons {
+                return Ok(());
+            }
             let (ox, oy, mw, mh) = resolve_live_monitor_bounds_f64(monitor);
-            let prev_abs = state.seeded_abs.then_some((state.last_abs_x, state.last_abs_y));
+            let now_ms = now_monotonic_ms();
             let live_cur = if *relative && !cfg!(test) {
                 current_quartz_cursor_pos()
             } else {
                 None
             };
+            if *relative
+                && let Some((cx, cy)) = live_cur
+                && (!state.seeded_abs || now_ms.saturating_sub(state.last_rel_move_ms) > 120)
+            {
+                state.last_abs_x = cx;
+                state.last_abs_y = cy;
+                state.seeded_abs = true;
+            }
+            let prev_abs = state.seeded_abs.then_some((state.last_abs_x, state.last_abs_y));
             let (gx, gy) = compute_macos_pointer_target(
                 ox,
                 oy,
@@ -1529,6 +1571,9 @@ pub fn dispatch_input(
                 state,
                 live_cur,
             );
+            if *relative && (*x_or_dx != 0 || *y_or_dy != 0) {
+                state.last_rel_move_ms = now_ms;
+            }
             let pt = CGPoint { x: gx, y: gy };
             let prev = state.last_buttons;
             let cur = *buttons;
@@ -1647,31 +1692,11 @@ pub fn dispatch_input(
             state.last_buttons = cur;
         }
         KrpInputPacket::Multitouch { normalized, slots } => {
-            // Mobile phone controlling a macOS desktop: map primary finger to Left Mouse.
-            if let Some(slot) = slots.first() {
-                let (nx, ny) = if *normalized {
-                    (slot.x as i32, slot.y as i32)
-                } else {
-                    (
-                        ((u64::from(slot.x) * 65_535)
-                            / u64::from(monitor.width.saturating_sub(1).max(1)))
-                            as i32,
-                        ((u64::from(slot.y) * 65_535)
-                            / u64::from(monitor.height.saturating_sub(1).max(1)))
-                            as i32,
-                    )
-                };
-                let buttons = if slot.tracking_id < 0 || slot.pressure == 0 {
-                    0u8
-                } else {
-                    0x01u8
-                };
-                let synthetic = KrpInputPacket::PointerMouse {
-                    relative: false,
-                    buttons,
-                    x_or_dx: nx,
-                    y_or_dy: ny,
-                };
+            // Mobile phone controlling a macOS desktop: map active primary finger to Left Mouse,
+            // while ignoring idle `(0, 0)` touch-release sweeps so the Mac's physical mouse is never reset.
+            if let Some(synthetic) =
+                super::translate_desktop_multitouch_packet(monitor, state, *normalized, slots)
+            {
                 return dispatch_input(monitor, state, &synthetic);
             }
         }
@@ -1826,10 +1851,12 @@ pub fn dispatch_input(
         }
         KrpInputPacket::NavAction(code) => match code {
             NavActionCode::LockScreen => {
-                let _ = Command::new("pmset").arg("displaysleepnow").spawn();
+                lock_macos_screen_immediate();
             }
             NavActionCode::WakeScreen => {
-                let _ = Command::new("caffeinate").args(["-u", "-t", "2"]).spawn();
+                let mut cmd = Command::new("caffeinate");
+                cmd.args(["-u", "-t", "2"]);
+                spawn_reaped_macos_child(cmd);
             }
             NavActionCode::Back => {
                 // Escape key
@@ -1860,6 +1887,7 @@ pub fn dispatch_input(
         KrpInputPacket::ReleaseAll => {
             release_all_modifiers();
             state.held_modifier_mask = 0;
+            state.multitouch_down = false;
             let held_btns = state.last_buttons;
             state.last_buttons = 0;
             if held_btns != 0 && !cfg!(test) {
@@ -1923,22 +1951,81 @@ pub fn dispatch_input(
     Ok(())
 }
 
+#[cfg_attr(test, allow(unreachable_code))]
 pub fn get_clipboard() -> Result<String, String> {
-    let out = Command::new("pbpaste")
-        .output()
+    #[cfg(test)]
+    {
+        return super::test_clipboard_get();
+    }
+    const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+    let mut child = Command::new("pbpaste")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_CTYPE", "UTF-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| format!("pbpaste failed: {e}"))?;
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    let mut buf = Vec::new();
+    if let Some(stdout) = child.stdout.take()
+        && let Err(e) = stdout
+            .take((MAX_CLIPBOARD_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("pbpaste stdout read failed: {e}"));
+    }
+    if buf.len() > MAX_CLIPBOARD_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
+        buf.truncate(MAX_CLIPBOARD_BYTES);
+        let text = match std::str::from_utf8(&buf) {
+            Ok(s) => s.to_owned(),
+            Err(e) if e.error_len().is_none() => {
+                String::from_utf8_lossy(&buf[..e.valid_up_to()]).into_owned()
+            }
+            Err(_) => String::from_utf8_lossy(&buf).into_owned(),
+        };
+        return Ok(text);
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("pbpaste wait failed: {e}"))?;
+    if !status.success() {
+        return Err(format!("pbpaste exited with status {status}"));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+#[cfg_attr(test, allow(unreachable_code))]
 pub fn set_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_set(text);
+    }
     let mut child = Command::new("pbcopy")
+        .env("LANG", "en_US.UTF-8")
+        .env("LC_CTYPE", "UTF-8")
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("pbcopy failed: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(text.as_bytes());
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(e) = stdin.write_all(text.as_bytes())
+    {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("pbcopy stdin write failed: {e}"));
     }
-    let _ = child.wait();
+    let status = child
+        .wait()
+        .map_err(|e| format!("pbcopy wait failed: {e}"))?;
+    if !status.success() {
+        return Err(format!("pbcopy exited with status {status}"));
+    }
     Ok(())
 }
 
@@ -1988,18 +2075,21 @@ pub fn current_cursor_shape() -> CursorShapeSync {
     }
 }
 
-fn tap_macos_combo(keycode: u16, flags: u64) {
+fn tap_macos_combo_with_up_flags(keycode: u16, down_flags: u64, up_flags: u64) {
+    if cfg!(test) {
+        return;
+    }
     unsafe {
         let src = CGEventSourceCreate(1);
         let down = CGEventCreateKeyboardEvent(src, keycode, true);
         if !down.is_null() {
-            CGEventSetFlags(down, flags);
+            CGEventSetFlags(down, down_flags);
             CGEventPost(K_CG_HID_EVENT_TAP, down);
             CFRelease(down.cast());
         }
         let up = CGEventCreateKeyboardEvent(src, keycode, false);
         if !up.is_null() {
-            CGEventSetFlags(up, flags);
+            CGEventSetFlags(up, up_flags);
             CGEventPost(K_CG_HID_EVENT_TAP, up);
             CFRelease(up.cast());
         }
@@ -2009,102 +2099,198 @@ fn tap_macos_combo(keycode: u16, flags: u64) {
     }
 }
 
+fn tap_macos_combo(keycode: u16, flags: u64) {
+    tap_macos_combo_with_up_flags(keycode, flags, flags);
+}
+
+/// Immediately locks the macOS interactive login session via `login.framework`'s
+/// `SACLockScreenImmediate` (which locks regardless of screen-saver password delay), falling back
+/// to `Ctrl+Cmd+Q` (`0x0C`) if the private framework symbol is unavailable.
+fn lock_macos_screen_immediate() {
+    if cfg!(test) {
+        return;
+    }
+    type SacLockFn = unsafe extern "C" fn();
+    static SAC_LOCK_FN: std::sync::OnceLock<Option<SacLockFn>> = std::sync::OnceLock::new();
+    let lock_fn_opt = *SAC_LOCK_FN.get_or_init(|| unsafe {
+        let handle = dlopen(
+            c"/System/Library/PrivateFrameworks/login.framework/Versions/A/login".as_ptr(),
+            RTLD_LAZY,
+        );
+        if handle.is_null() {
+            return None;
+        }
+        let sym = dlsym(handle, c"SACLockScreenImmediate".as_ptr());
+        if sym.is_null() {
+            None
+        } else {
+            Some(std::mem::transmute::<*mut c_void, SacLockFn>(sym))
+        }
+    });
+    if let Some(sac_lock) = lock_fn_opt {
+        unsafe {
+            sac_lock();
+        }
+    } else {
+        tap_macos_combo(0x0C, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_CONTROL);
+    }
+}
+
 pub fn send_key_combo(combo: &str) -> Result<String, String> {
-    match combo.trim().to_ascii_lowercase().as_str() {
-        "lock_screen" | "win_l" => {
-            let _ = Command::new("pmset").arg("displaysleepnow").spawn();
-            Ok("locked macOS display".into())
-        }
-        "wake_screen" => {
-            let _ = Command::new("caffeinate").args(["-u", "-t", "2"]).spawn();
-            Ok("woke macOS display".into())
-        }
-        "host_mute_on" => {
-            let _ = Command::new("osascript")
-                .args(["-e", "set volume with output muted"])
-                .spawn();
-            Ok("muted macOS host output".into())
-        }
-        "host_mute_off" => {
-            let _ = Command::new("osascript")
-                .args(["-e", "set volume without output muted"])
-                .spawn();
-            Ok("unmuted macOS host output".into())
-        }
-        "screenshot" => {
-            tap_macos_combo(0x14, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_SHIFT); // Cmd+Shift+3
-            Ok("captured macOS screenshot".into())
-        }
-        "alt_tab" | "cmd_tab" => {
-            tap_macos_combo(0x30, K_CG_EVENT_FLAG_COMMAND); // Cmd+Tab
-            Ok("sent Cmd+Tab".into())
-        }
-        "cmd_space" | "spotlight" => {
-            tap_macos_combo(0x31, K_CG_EVENT_FLAG_COMMAND); // Cmd+Space
-            Ok("sent Cmd+Space".into())
-        }
-        "mission_control" | "win_tab" => {
-            unsafe {
-                let _ = kuku_macos_trigger_dock_action(1);
+    use kuku_proto::ParsedKeyAction;
+
+    let parsed = kuku_proto::parse_key_chord(combo, &[])
+        .map_err(|e| format!("INVALID_ARGUMENT: {e}"))?;
+    match parsed {
+        ParsedKeyAction::SystemMacro(macro_name) => match macro_name {
+            "lock_screen" => {
+                lock_macos_screen_immediate();
+                Ok("locked macOS screen".into())
             }
-            Ok("triggered macOS Mission Control".into())
-        }
-        "win_d" | "show_desktop" => {
-            unsafe {
-                let _ = kuku_macos_trigger_dock_action(2);
+            "wake_screen" => {
+                if !cfg!(test) {
+                    let mut cmd = Command::new("caffeinate");
+                    cmd.args(["-u", "-t", "2"]);
+                    spawn_reaped_macos_child(cmd);
+                }
+                Ok("woke macOS display".into())
             }
-            Ok("triggered macOS Show Desktop".into())
+            "host_mute_on" => {
+                if !cfg!(test) {
+                    let mut cmd = Command::new("osascript");
+                    cmd.args(["-e", "set volume with output muted"]);
+                    spawn_reaped_macos_child(cmd);
+                }
+                Ok("muted macOS host output".into())
+            }
+            "host_mute_off" => {
+                if !cfg!(test) {
+                    let mut cmd = Command::new("osascript");
+                    cmd.args(["-e", "set volume without output muted"]);
+                    spawn_reaped_macos_child(cmd);
+                }
+                Ok("unmuted macOS host output".into())
+            }
+            "screenshot" => {
+                tap_macos_combo(0x14, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_SHIFT);
+                Ok("captured macOS screenshot".into())
+            }
+            "start_menu" => {
+                tap_macos_combo(0x31, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+Space (Spotlight)".into())
+            }
+            "mission_control" => {
+                if !cfg!(test) {
+                    unsafe {
+                        let _ = kuku_macos_trigger_dock_action(1);
+                    }
+                }
+                Ok("triggered macOS Mission Control".into())
+            }
+            "show_desktop" => {
+                if !cfg!(test) {
+                    unsafe {
+                        let _ = kuku_macos_trigger_dock_action(2);
+                    }
+                }
+                Ok("triggered macOS Show Desktop".into())
+            }
+            "task_manager" | "ctrl_alt_del" => {
+                tap_macos_combo(0x35, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_ALTERNATE);
+                Ok("sent Force Quit (Cmd+Option+Esc)".into())
+            }
+            "copy" => {
+                tap_macos_combo(0x08, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+C".into())
+            }
+            "cut" => {
+                tap_macos_combo(0x07, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+X".into())
+            }
+            "paste" => {
+                tap_macos_combo(0x09, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+V".into())
+            }
+            "select_all" => {
+                tap_macos_combo(0x00, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+A".into())
+            }
+            "undo" => {
+                tap_macos_combo(0x06, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+Z".into())
+            }
+            "redo" => {
+                tap_macos_combo(0x06, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_SHIFT);
+                Ok("sent Cmd+Shift+Z".into())
+            }
+            "save" => {
+                tap_macos_combo(0x01, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+S".into())
+            }
+            "find" => {
+                tap_macos_combo(0x03, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+F".into())
+            }
+            "close_window" => {
+                tap_macos_combo(0x0D, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+W".into())
+            }
+            "minimize_window" => {
+                tap_macos_combo(0x2E, K_CG_EVENT_FLAG_COMMAND);
+                Ok("sent Cmd+M".into())
+            }
+            "notifications" => {
+                if !cfg!(test) {
+                    let mut cmd = Command::new("open");
+                    cmd.arg("/System/Library/CoreServices/NotificationCenter.app");
+                    spawn_reaped_macos_child(cmd);
+                }
+                Ok("opened macOS Notification Center".into())
+            }
+            "release_all_modifiers" => {
+                release_all_modifiers();
+                Ok("released all macOS modifiers".into())
+            }
+            "hibernate" => Err(
+                "CAPABILITY_UNSUPPORTED: macOS manages unified sleep/safe-sleep automatically; use action='sleep'"
+                    .into(),
+            ),
+            "sleep" => {
+                sync_host_power_keepawake(false, 0);
+                if !cfg!(test) {
+                    let _ = std::thread::Builder::new()
+                        .name("kuku-mac-sleep".into())
+                        .spawn(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(800));
+                            let _ = Command::new("pmset").arg("sleepnow").status();
+                        });
+                }
+                Ok("scheduled macOS system sleep (800ms flush delay)".into())
+            }
+            other => Err(format!(
+                "CAPABILITY_UNSUPPORTED: system macro '{other}' is unavailable on macOS"
+            )),
+        },
+        ParsedKeyAction::HidChord {
+            modifiers,
+            usb_hid_usage,
+            canonical,
+        } => {
+            let Some(kc) = super::hid_usage_to_macos_keycode(usb_hid_usage) else {
+                return Err(format!(
+                    "INVALID_ARGUMENT: key '{canonical}' (HID 0x{usb_hid_usage:02X}) has no macOS CGKeyCode mapping"
+                ));
+            };
+            if (0xE0..=0xE7).contains(&usb_hid_usage) {
+                let self_bit = 1u8 << (usb_hid_usage - 0xE0);
+                let down_flags = modifiers_to_cg_flags(modifiers | self_bit);
+                let up_flags = modifiers_to_cg_flags(modifiers & !self_bit);
+                tap_macos_combo_with_up_flags(kc, down_flags, up_flags);
+            } else {
+                tap_macos_combo(kc, modifiers_to_cg_flags(modifiers));
+            }
+            Ok(format!("sent {canonical}"))
         }
-        "task_manager" | "ctrl_alt_del" | "force_quit" => {
-            // Cmd+Option+Esc opens macOS Force Quit Applications window
-            tap_macos_combo(0x35, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_ALTERNATE);
-            Ok("sent Force Quit (Cmd+Option+Esc)".into())
-        }
-        "ctrl_c" | "cmd_c" | "copy" => {
-            tap_macos_combo(0x08, K_CG_EVENT_FLAG_COMMAND);
-            Ok("sent Cmd+C".into())
-        }
-        "ctrl_x" | "cmd_x" | "cut" => {
-            tap_macos_combo(0x07, K_CG_EVENT_FLAG_COMMAND);
-            Ok("sent Cmd+X".into())
-        }
-        "ctrl_v" | "cmd_v" | "paste" => {
-            tap_macos_combo(0x09, K_CG_EVENT_FLAG_COMMAND);
-            Ok("sent Cmd+V".into())
-        }
-        "ctrl_a" | "cmd_a" | "select_all" => {
-            tap_macos_combo(0x00, K_CG_EVENT_FLAG_COMMAND);
-            Ok("sent Cmd+A".into())
-        }
-        "ctrl_z" | "cmd_z" | "undo" => {
-            tap_macos_combo(0x06, K_CG_EVENT_FLAG_COMMAND);
-            Ok("sent Cmd+Z".into())
-        }
-        "ctrl_y" | "cmd_shift_z" | "redo" => {
-            tap_macos_combo(0x06, K_CG_EVENT_FLAG_COMMAND | K_CG_EVENT_FLAG_SHIFT);
-            Ok("sent Cmd+Shift+Z".into())
-        }
-        "ctrl_s" | "cmd_s" | "save" => {
-            tap_macos_combo(0x01, K_CG_EVENT_FLAG_COMMAND);
-            Ok("sent Cmd+S".into())
-        }
-        "ctrl_f" | "cmd_f" | "find" => {
-            tap_macos_combo(0x03, K_CG_EVENT_FLAG_COMMAND);
-            Ok("sent Cmd+F".into())
-        }
-        "close_window" | "cmd_w" | "alt_f4" => {
-            tap_macos_combo(0x0D, K_CG_EVENT_FLAG_COMMAND);
-            Ok("sent Cmd+W".into())
-        }
-        "minimize_window" | "cmd_m" => {
-            tap_macos_combo(0x2E, K_CG_EVENT_FLAG_COMMAND);
-            Ok("sent Cmd+M".into())
-        }
-        "release_all_modifiers" | "release_all" => {
-            release_all_modifiers();
-            Ok("released all macOS modifiers".into())
-        }
-        other => Err(format!("unsupported macOS key combo '{other}'")),
     }
 }
 
@@ -2375,5 +2561,28 @@ mod macos_host_tests {
         assert!(!mons.is_empty());
         let (_, _, listed) = list_monitor_display_modes(&mons[0]).expect("enumerate macOS modes");
         assert!(!listed.is_empty());
+    }
+
+    #[test]
+    fn macos_send_key_combo_executes_chords_macros_and_prefixes_invalid_argument() {
+        assert_eq!(send_key_combo("enter").unwrap(), "sent enter");
+        assert_eq!(send_key_combo("Escape").unwrap(), "sent escape");
+        assert_eq!(send_key_combo("ctrl_m").unwrap(), "sent ctrl+m");
+        assert_eq!(
+            send_key_combo("Control+Shift+I").unwrap(),
+            "sent ctrl+shift+i"
+        );
+        assert_eq!(send_key_combo("F13").unwrap(), "sent f13");
+        assert_eq!(send_key_combo("copy").unwrap(), "sent Cmd+C");
+        assert_eq!(send_key_combo("redo").unwrap(), "sent Cmd+Shift+Z");
+        assert!(send_key_combo("task_view").unwrap().contains("Mission Control"));
+        assert!(send_key_combo("lock_screen").is_ok());
+        assert!(send_key_combo("sleep").is_ok());
+
+        let hib_err = send_key_combo("hibernate").unwrap_err();
+        assert!(hib_err.starts_with("CAPABILITY_UNSUPPORTED:"));
+
+        let bad_err = send_key_combo("bogus_nonexistent_chord").unwrap_err();
+        assert!(bad_err.starts_with("INVALID_ARGUMENT:"));
     }
 }

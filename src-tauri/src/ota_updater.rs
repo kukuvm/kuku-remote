@@ -61,14 +61,7 @@ pub const fn is_community_build() -> bool {
 /// Compile-time & runtime gate enforcing User Rule #1 (Store `controller` APK disables hot-update),
 /// iOS merged `.ipa` packaging, and open-source `community-build` Split OTA isolation.
 pub const fn is_split_ota_allowed() -> bool {
-    if is_community_build() {
-        return false;
-    }
-    #[cfg(target_os = "ios")]
-    {
-        false
-    }
-    #[cfg(all(target_os = "android", not(feature = "role-agent")))]
+    #[cfg(any(target_os = "ios", all(target_os = "android", not(feature = "role-agent"))))]
     {
         false
     }
@@ -77,7 +70,7 @@ pub const fn is_split_ota_allowed() -> bool {
         all(target_os = "android", not(feature = "role-agent"))
     )))]
     {
-        true
+        !is_community_build()
     }
 }
 
@@ -708,10 +701,11 @@ pub fn emit_app_update_progress(
     };
     let percent = if matches!(stage, "verifying" | "applying" | "done") {
         100u8
-    } else if total_bytes > 0 {
-        ((downloaded_bytes.saturating_mul(100)) / total_bytes).min(100) as u8
     } else {
-        0u8
+        (downloaded_bytes.saturating_mul(100))
+            .checked_div(total_bytes)
+            .map(|p| p.min(100) as u8)
+            .unwrap_or(0)
     };
     let payload = AppUpdateProgressEvent {
         stage: stage.to_owned(),
@@ -1091,9 +1085,16 @@ fn write_slice_at_offset(file: &std::fs::File, offset: u64, data: &[u8]) -> Resu
     ))
 ))]
 fn build_ota_http_client(no_proxy: bool) -> Result<reqwest::Client, String> {
+    let tls = kuku_remote::rustls_http_client_config()
+        .map_err(|e| format!("初始化内置 TLS 根证书失败: {e}"))?;
     let mut b = reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
         .connect_timeout(std::time::Duration::from_secs(8))
-        .read_timeout(std::time::Duration::from_secs(45));
+        .read_timeout(std::time::Duration::from_secs(45))
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(std::time::Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .user_agent(concat!("KuKuUpdater/", env!("CARGO_PKG_VERSION")));
     if no_proxy {
         b = b.no_proxy();
     }
@@ -1200,11 +1201,10 @@ async fn download_ota_parallel_ranges(
                         )
                         .is_ok()
                 {
-                    let speed_bps = if elapsed_ms > 0 {
-                        cur_dl.saturating_mul(1000) / elapsed_ms
-                    } else {
-                        0
-                    };
+                    let speed_bps = cur_dl
+                        .saturating_mul(1000)
+                        .checked_div(elapsed_ms)
+                        .unwrap_or(0);
                     prog_cb(cur_dl.min(total_bytes), total_bytes, speed_bps);
                 }
 
@@ -1319,11 +1319,10 @@ async fn stream_ota_single_response_to_file(
         let elapsed_ms = started.elapsed().as_millis() as u64;
         if elapsed_ms.saturating_sub(last_emit_ms) >= 80 {
             last_emit_ms = elapsed_ms;
-            let speed_bps = if elapsed_ms > 0 {
-                downloaded.saturating_mul(1000) / elapsed_ms
-            } else {
-                0
-            };
+            let speed_bps = downloaded
+                .saturating_mul(1000)
+                .checked_div(elapsed_ms)
+                .unwrap_or(0);
             on_progress(downloaded, total_bytes.max(downloaded), speed_bps);
         }
 
@@ -1442,6 +1441,7 @@ async fn download_verified_ota_artifact_unboxed(
     }
 
     let tmp_path = dest_path.with_extension(format!("part.{}", uuid::Uuid::new_v4().simple()));
+    on_progress(0, 0, 0);
     let primary_client = build_ota_http_client(false)?;
 
     // Probe 1-byte Range (`bytes=0-0`); if system proxy hangs/fails, transparently retry `no_proxy()`.
@@ -1943,8 +1943,6 @@ fn apply_windows_core_patch_in_place(
     new_version: &str,
 ) -> Result<(), String> {
     use std::io::{Read as _, Write as _};
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let cur_exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
     let exe_dir = cur_exe
@@ -1989,16 +1987,7 @@ fn apply_windows_core_patch_in_place(
 
     let svc_status = crate::win_service::get_windows_prelogin_status();
     if svc_status.service_running {
-        let _ = std::process::Command::new("sc")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["stop", crate::win_service::WINDOWS_SERVICE_NAME])
-            .output();
-        for _ in 0..12 {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            if !crate::win_service::get_windows_prelogin_status().service_running {
-                break;
-            }
-        }
+        let _ = crate::win_service::stop_and_wait_windows_service_stopped(5_000);
     }
 
     let _ = fs::remove_file(&old_exe);
@@ -2012,19 +2001,18 @@ fn apply_windows_core_patch_in_place(
     }
 
     if svc_status.service_installed {
+        let clean_exe =
+            crate::autostart::normalize_windows_exe_path(&cur_exe.to_string_lossy());
         let stamp_path = PathBuf::from(crate::win_service::WINDOWS_SYSTEM_HOST_DATA_DIR)
             .join("service_stamp.json");
         let stamp = serde_json::json!({
             "version": new_version,
-            "exe": cur_exe.to_string_lossy(),
+            "exe": clean_exe,
         });
         if let Ok(bytes) = serde_json::to_vec(&stamp) {
             let _ = fs::write(&stamp_path, bytes);
         }
-        let _ = std::process::Command::new("sc")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["start", crate::win_service::WINDOWS_SERVICE_NAME])
-            .output();
+        let _ = crate::win_service::start_and_wait_windows_service_running(3_500);
     }
 
     let _ = fs::remove_file(saved_gz_path);
@@ -2559,5 +2547,13 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ota_http_client_builds_with_pure_rust_webpki_tls_without_platform_verifier() {
+        let _c_default = build_ota_http_client(false)
+            .expect("OTA HTTP client (proxy-aware) must build with preconfigured webpki-roots TLS");
+        let _c_direct = build_ota_http_client(true)
+            .expect("OTA HTTP client (direct) must build with preconfigured webpki-roots TLS");
     }
 }

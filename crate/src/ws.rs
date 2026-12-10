@@ -41,7 +41,7 @@ pub(crate) fn rustls_client_config() -> io::Result<Arc<rustls::ClientConfig>> {
 /// on Android where `rustls-platform-verifier-android` is not JVM-initialized by Tauri, and for
 /// pooled multi-connection OTA range downloads (clones the shared `ClientConfig` so TLS 1.3 session
 /// tickets resume in 0-RTT across parallel range workers while matching `reqwest`'s HTTP/1.1 codec).
-pub(crate) fn rustls_http_client_config() -> io::Result<rustls::ClientConfig> {
+pub fn rustls_http_client_config() -> io::Result<rustls::ClientConfig> {
     let mut cfg = (*rustls_client_config()?).clone();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(cfg)
@@ -1044,14 +1044,12 @@ pub(crate) fn xor_mask_in_place(data: &mut [u8], mask: [u8; 4]) {
     let mask64 = u64::from_ne_bytes([
         mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
     ]);
-    let mut chunks = data.chunks_exact_mut(8);
-    for chunk in &mut chunks {
-        let w = u64::from_ne_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
-        chunk.copy_from_slice(&(w ^ mask64).to_ne_bytes());
+    let (chunks, rem) = data.as_chunks_mut::<8>();
+    for chunk in chunks {
+        let w = u64::from_ne_bytes(*chunk);
+        *chunk = (w ^ mask64).to_ne_bytes();
     }
-    for (i, b) in chunks.into_remainder().iter_mut().enumerate() {
+    for (i, b) in rem.iter_mut().enumerate() {
         *b ^= mask[i & 3];
     }
 }
@@ -1706,7 +1704,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     }
     msg.extend_from_slice(&bit_len.to_be_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
         for (i, slot) in w[..16].iter_mut().enumerate() {
             let j = i * 4;

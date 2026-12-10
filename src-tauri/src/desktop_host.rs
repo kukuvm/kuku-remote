@@ -58,6 +58,8 @@ pub struct DesktopInputState {
     pub last_abs_x: f64,
     pub last_abs_y: f64,
     pub seeded_abs: bool,
+    pub last_rel_move_ms: u64,
+    pub multitouch_down: bool,
     pub held_modifier_mask: u8,
     pub last_left_down_ms: u64,
     pub last_left_down_x: f64,
@@ -67,6 +69,70 @@ pub struct DesktopInputState {
     pub pending_caps_sync: Option<(bool, u64)>,
     #[cfg(target_os = "windows")]
     pub pending_num_sync: Option<(bool, u64)>,
+}
+
+/// Translates a `KrpInputPacket::Multitouch` packet arriving at a desktop host (`macOS`, `Windows`,
+/// `Linux`) into an optional `KrpInputPacket::PointerMouse` packet while tracking `state.multitouch_down`.
+///
+/// Lift-only packets (`tracking_id < 0 || pressure == 0`) when `!state.multitouch_down` (such as
+/// defensive 10-slot release sweeps at `(0, 0)`) return `None` so a connected mobile controller
+/// never warps or snaps the desktop host's physical mouse cursor back to `(0, 0)`.
+pub fn translate_desktop_multitouch_packet(
+    monitor: &DesktopMonitorInfo,
+    state: &mut DesktopInputState,
+    normalized: bool,
+    slots: &[kuku_core::TouchSlotCommand],
+) -> Option<kuku_proto::KrpInputPacket> {
+    let map_coords = |slot: &kuku_core::TouchSlotCommand| -> (i32, i32) {
+        if normalized {
+            (slot.x as i32, slot.y as i32)
+        } else {
+            (
+                ((u64::from(slot.x) * 65_535) / u64::from(monitor.width.saturating_sub(1).max(1)))
+                    as i32,
+                ((u64::from(slot.y) * 65_535) / u64::from(monitor.height.saturating_sub(1).max(1)))
+                    as i32,
+            )
+        }
+    };
+
+    if let Some(active) = slots.iter().find(|s| s.tracking_id >= 0 && s.pressure > 0) {
+        state.multitouch_down = true;
+        let (nx, ny) = map_coords(active);
+        return Some(kuku_proto::KrpInputPacket::PointerMouse {
+            relative: false,
+            buttons: state.last_buttons | 0x01,
+            x_or_dx: nx,
+            y_or_dy: ny,
+        });
+    }
+
+    if !state.multitouch_down {
+        return None;
+    }
+    state.multitouch_down = false;
+
+    let is_bulk_or_zero_release = slots.len() > 1
+        || slots
+            .first()
+            .is_none_or(|s| s.x == 0 && s.y == 0 && s.tracking_id < 0);
+    if is_bulk_or_zero_release {
+        return Some(kuku_proto::KrpInputPacket::PointerMouse {
+            relative: true,
+            buttons: state.last_buttons & !0x01,
+            x_or_dx: 0,
+            y_or_dy: 0,
+        });
+    }
+
+    let slot = slots.first()?;
+    let (nx, ny) = map_coords(slot);
+    Some(kuku_proto::KrpInputPacket::PointerMouse {
+        relative: false,
+        buttons: state.last_buttons & !0x01,
+        x_or_dx: nx,
+        y_or_dy: ny,
+    })
 }
 
 /// Computes a deterministic 64-bit FNV-1a signature over a monitor topology slice so hosts can
@@ -378,8 +444,7 @@ pub fn fast_hash_frame_u64(bytes: &[u8]) -> u64 {
     let mut h2: u64 = 0x517c_c1b7_2722_0a95;
     let mut h3: u64 = 0x2722_0a95_517c_c1b7;
 
-    let chunks32 = bytes.chunks_exact(32);
-    let rem32 = chunks32.remainder();
+    let (chunks32, rem32) = bytes.as_chunks::<32>();
     for c in chunks32 {
         let w0 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
         let w1 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
@@ -396,10 +461,9 @@ pub fn fast_hash_frame_u64(bytes: &[u8]) -> u64 {
         ^ h1.rotate_left(17)
         ^ h2.rotate_left(31)
         ^ h3.rotate_left(47);
-    let chunks8 = rem32.chunks_exact(8);
-    let rem = chunks8.remainder();
+    let (chunks8, rem) = rem32.as_chunks::<8>();
     for c in chunks8 {
-        let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let w = u64::from_le_bytes(*c);
         h = (h ^ w).wrapping_mul(P0);
     }
     for &b in rem {
@@ -410,13 +474,13 @@ pub fn fast_hash_frame_u64(bytes: &[u8]) -> u64 {
 
 /// Fast 32-bit word BGRA -> RGBA swizzle (sets alpha = 255) for desktop framebuffer capture.
 pub fn bgra_to_rgba_u32(src: &[u8], dst: &mut [u8]) {
-    for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-        let px = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+    for (&s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+        let px = u32::from_le_bytes(s);
         let rgba = ((px & 0x0000_00FF) << 16)
             | (px & 0x0000_FF00)
             | ((px >> 16) & 0x0000_00FF)
             | 0xFF00_0000;
-        d.copy_from_slice(&rgba.to_le_bytes());
+        *d = rgba.to_le_bytes();
     }
 }
 
@@ -567,6 +631,32 @@ pub fn hid_usage_to_macos_keycode(usage: u16) -> Option<u16> {
         0x50 => 0x7B, // LeftArrow
         0x51 => 0x7D, // DownArrow
         0x52 => 0x7E, // UpArrow
+        0x53 => 0x47, // KeypadClear / NumLock
+        0x54 => 0x4B, // KeypadDivide
+        0x55 => 0x43, // KeypadMultiply
+        0x56 => 0x4E, // KeypadMinus
+        0x57 => 0x45, // KeypadPlus
+        0x58 => 0x4C, // KeypadEnter
+        0x59 => 0x53, // Keypad1
+        0x5A => 0x54, // Keypad2
+        0x5B => 0x55, // Keypad3
+        0x5C => 0x56, // Keypad4
+        0x5D => 0x57, // Keypad5
+        0x5E => 0x58, // Keypad6
+        0x5F => 0x59, // Keypad7
+        0x60 => 0x5B, // Keypad8
+        0x61 => 0x5C, // Keypad9
+        0x62 => 0x52, // Keypad0
+        0x63 => 0x41, // KeypadDecimal
+        0x65 => 0x6E, // ContextualMenu
+        0x68 => 0x69, // F13
+        0x69 => 0x6B, // F14
+        0x6A => 0x71, // F15
+        0x6B => 0x6A, // F16
+        0x6C => 0x40, // F17
+        0x6D => 0x4F, // F18
+        0x6E => 0x50, // F19
+        0x6F => 0x5A, // F20
         0xE0 => 0x3B, // LeftControl
         0xE1 => 0x38, // LeftShift
         0xE2 => 0x3A, // LeftAlt/Option
@@ -628,6 +718,10 @@ pub fn hid_usage_to_windows_vk(usage: u16) -> Option<u16> {
         0x63 => 0x6E,                         // VK_DECIMAL
         0x64 => 0xE2,                         // VK_OEM_102
         0x65 => 0x5D,                         // VK_APPS (Context Menu)
+        0x68..=0x73 => 0x7C + (usage - 0x68), // VK_F13..=VK_F24
+        0x7F => 0xAD,                         // VK_VOLUME_MUTE
+        0x80 => 0xAF,                         // VK_VOLUME_UP
+        0x81 => 0xAE,                         // VK_VOLUME_DOWN
         0xE0 => 0xA2,                         // VK_LCONTROL
         0xE1 => 0xA0,                         // VK_LSHIFT
         0xE2 => 0xA4,                         // VK_LMENU
@@ -651,6 +745,55 @@ pub fn is_windows_extended_vk(vk: u16, hid_usage: u16) -> bool {
         vk,
         0x21..=0x28 | 0x2C | 0x2D | 0x2E | 0x5B | 0x5C | 0x5D | 0x6F | 0x90 | 0xA3 | 0xA5
     )
+}
+
+#[cfg(test)]
+struct TestClipboardSlot {
+    text: String,
+    forced_err: Option<String>,
+}
+
+#[cfg(test)]
+fn test_clipboard_store() -> &'static std::sync::Mutex<TestClipboardSlot> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<TestClipboardSlot>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| {
+        std::sync::Mutex::new(TestClipboardSlot {
+            text: String::new(),
+            forced_err: None,
+        })
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn test_clipboard_get() -> Result<String, String> {
+    let g = test_clipboard_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(ref err) = g.forced_err {
+        return Err(err.clone());
+    }
+    Ok(g.text.clone())
+}
+
+#[cfg(test)]
+pub(crate) fn test_clipboard_set(text: &str) -> Result<(), String> {
+    let mut g = test_clipboard_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(ref err) = g.forced_err {
+        return Err(err.clone());
+    }
+    g.text = text.to_owned();
+    Ok(())
+}
+
+#[cfg(all(test, feature = "role-agent"))]
+pub(crate) fn set_test_clipboard_forced_error(err: Option<String>) {
+    let mut g = test_clipboard_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    g.forced_err = err;
 }
 
 // ============================================================================
@@ -679,13 +822,16 @@ pub use platform::{
     try_acquire_single_instance_or_signal_existing, wake_capture,
 };
 
+#[cfg(target_os = "macos")]
+pub use platform::sync_controller_app_nap_keepawake;
+
 #[cfg(target_os = "windows")]
 pub use platform::{
     UacBoundCaptureState, UacHelperCaptureOutcome, bind_fresh_thread_to_active_input_desktop,
-    capture_monitor_rgba_now, dispatch_input_on_bound_desktop, is_process_elevated,
-    last_capture_tenths_ms_for, latest_capture_seq_for, latest_captured_rgba_arc,
-    mark_system_desktop_worker_mode, query_active_input_desktop_name, recycle_rgba_arc,
-    register_frame_notify,
+    capture_monitor_rgba_now, dispatch_input_on_bound_desktop, init_worker_dpi_and_timer,
+    is_process_elevated, last_capture_tenths_ms_for, latest_capture_seq_for,
+    latest_captured_rgba_arc, mark_system_desktop_worker_mode, query_active_input_desktop_name,
+    recycle_rgba_arc, register_frame_notify,
 };
 
 #[cfg(test)]
@@ -763,6 +909,9 @@ mod tests {
     fn hid_usage_tables_map_letters_arrows_and_modifiers_on_macos_and_windows() {
         assert_eq!(hid_usage_to_macos_keycode(0x04), Some(0x00)); // A
         assert_eq!(hid_usage_to_macos_keycode(0x28), Some(0x24)); // Enter
+        assert_eq!(hid_usage_to_macos_keycode(0x58), Some(0x4C)); // KeypadEnter
+        assert_eq!(hid_usage_to_macos_keycode(0x68), Some(0x69)); // F13
+        assert_eq!(hid_usage_to_macos_keycode(0x6F), Some(0x5A)); // F20
         assert_eq!(hid_usage_to_macos_keycode(0xE3), Some(0x37)); // Left Command
         assert_eq!(hid_usage_to_windows_vk(0x04), Some(0x41)); // VK_A
         assert_eq!(hid_usage_to_windows_vk(0x28), Some(0x0D)); // VK_RETURN
@@ -770,6 +919,8 @@ mod tests {
         assert_eq!(hid_usage_to_windows_vk(0x58), Some(0x0D)); // Numpad Enter
         assert_eq!(hid_usage_to_windows_vk(0x59), Some(0x61)); // VK_NUMPAD1
         assert_eq!(hid_usage_to_windows_vk(0x65), Some(0x5D)); // VK_APPS
+        assert_eq!(hid_usage_to_windows_vk(0x68), Some(0x7C)); // VK_F13
+        assert_eq!(hid_usage_to_windows_vk(0x73), Some(0x87)); // VK_F24
         assert!(is_windows_extended_vk(0x25, 0x50)); // VK_LEFT
         assert!(is_windows_extended_vk(0x2E, 0x4C)); // VK_DELETE
         assert!(is_windows_extended_vk(0x0D, 0x58)); // Numpad Enter is extended
@@ -821,12 +972,83 @@ mod tests {
         };
         let mut st = DesktopInputState {
             last_buttons: 0x03,
+            multitouch_down: true,
             held_modifier_mask: 0x05,
             ..DesktopInputState::default()
         };
         dispatch_input(&mon, &mut st, &KrpInputPacket::ReleaseAll).unwrap();
         assert_eq!(st.last_buttons, 0);
+        assert!(!st.multitouch_down);
         assert_eq!(st.held_modifier_mask, 0);
         assert!(send_key_combo("release_all_modifiers").is_ok());
+
+        // Idle 10-slot Multitouch(0,0) release sweep MUST NOT synthesize a PointerMouse jump to (0,0)!
+        let mut idle_st = DesktopInputState {
+            last_abs_x: 1420.0,
+            last_abs_y: 860.0,
+            seeded_abs: true,
+            ..DesktopInputState::default()
+        };
+        let sweep_slots: Vec<kuku_core::TouchSlotCommand> = (0..10u32)
+            .map(|slot| kuku_core::TouchSlotCommand {
+                slot,
+                tracking_id: -1,
+                x: 0,
+                y: 0,
+                pressure: 0,
+            })
+            .collect();
+        assert!(
+            translate_desktop_multitouch_packet(&mon, &mut idle_st, true, &sweep_slots).is_none()
+        );
+        dispatch_input(
+            &mon,
+            &mut idle_st,
+            &KrpInputPacket::Multitouch {
+                normalized: true,
+                slots: sweep_slots.clone(),
+            },
+        )
+        .unwrap();
+        assert_eq!(idle_st.last_abs_x, 1420.0);
+        assert_eq!(idle_st.last_abs_y, 860.0);
+
+        // Active touch-down followed by a 10-slot (0,0) release sweep releases Left button in-place
+        let down_pkt = translate_desktop_multitouch_packet(
+            &mon,
+            &mut idle_st,
+            true,
+            &[kuku_core::TouchSlotCommand {
+                slot: 0,
+                tracking_id: 1,
+                x: 32_768,
+                y: 32_768,
+                pressure: 1024,
+            }],
+        )
+        .expect("touch down translates to pointer down");
+        assert!(idle_st.multitouch_down);
+        assert_eq!(
+            down_pkt,
+            KrpInputPacket::PointerMouse {
+                relative: false,
+                buttons: 0x01,
+                x_or_dx: 32_768,
+                y_or_dy: 32_768,
+            }
+        );
+        idle_st.last_buttons = 0x01;
+        let up_pkt = translate_desktop_multitouch_packet(&mon, &mut idle_st, true, &sweep_slots)
+            .expect("active touch sweep translates to in-place button up");
+        assert!(!idle_st.multitouch_down);
+        assert_eq!(
+            up_pkt,
+            KrpInputPacket::PointerMouse {
+                relative: true,
+                buttons: 0,
+                x_or_dx: 0,
+                y_or_dy: 0,
+            }
+        );
     }
 }

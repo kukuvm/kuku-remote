@@ -96,6 +96,21 @@ function hasNativeRuntime(): boolean {
   );
 }
 
+export function isWebControllerRuntime(): boolean {
+  return typeof window !== "undefined" && !hasNativeRuntime();
+}
+
+let cachedWebRuntimePromise: Promise<
+  typeof import("../web-runtime/webControllerRuntime")
+> | null = null;
+
+function loadWebRuntime() {
+  if (!cachedWebRuntimePromise) {
+    cachedWebRuntimePromise = import("../web-runtime/webControllerRuntime");
+  }
+  return cachedWebRuntimePromise;
+}
+
 async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (typeof window !== "undefined" && window.__KUKU_OHOS__) {
     const raw = await window.__KUKU_OHOS__.invoke(cmd, JSON.stringify(args ?? {}));
@@ -104,12 +119,16 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
     }
     return JSON.parse(raw) as T;
   }
+  if (!hasNativeRuntime()) {
+    const rt = await loadWebRuntime();
+    return rt.webInvoke<T>(cmd, args ?? {});
+  }
   return tauriInvoke<T>(cmd, args);
 }
 
 /**
- * Unified host event subscription across Tauri 5-OS (`@tauri-apps/api/event`) and HarmonyOS
- * `ArkWeb` (`CustomEvent("kuku:ohos-event")` dispatched via `WebviewController.runJavaScript`).
+ * Unified host event subscription across Tauri 5-OS (`@tauri-apps/api/event`), HarmonyOS
+ * `ArkWeb` (`CustomEvent("kuku:ohos-event")`), and pure Browser Web Controller (`web-remote.kukuvm.com`).
  */
 export async function listenHostEvent<T = unknown>(
   eventName: string,
@@ -125,6 +144,10 @@ export async function listenHostEvent<T = unknown>(
     window.addEventListener("kuku:ohos-event", listener);
     return () => window.removeEventListener("kuku:ohos-event", listener);
   }
+  if (!hasNativeRuntime()) {
+    const rt = await loadWebRuntime();
+    return rt.listenWebHostEvent<T>(eventName, handler);
+  }
   return tauriListen<T>(eventName, handler);
 }
 
@@ -132,6 +155,11 @@ export async function listenHostEvent<T = unknown>(
  * Sole IPC boundary for `apps/kuku-remote` (`docs/04-AI-VIBE-CODING-RULES.md` §2.2).
  */
 export const remoteApi = {
+  async openWebFrameSocket(hostId: string): Promise<WebSocket> {
+    const rt = await loadWebRuntime();
+    return rt.openWebVirtualFrameSocket(hostId);
+  },
+
   registerLiveFrameSocket(hostId: string, ws: WebSocket): void {
     liveFrameSockets.set(hostId, ws);
   },
@@ -472,9 +500,6 @@ export const remoteApi = {
     securityPin: string;
     trustDevice?: boolean;
   }): Promise<void> {
-    if (!hasNativeRuntime()) {
-      return Promise.resolve();
-    }
     return invoke<void>("submit_pending_connect_auth", {
       attemptId: params.attemptId ?? null,
       hostId: params.hostId ?? null,
@@ -487,9 +512,6 @@ export const remoteApi = {
     attemptId?: string | null;
     hostId?: string | null;
   }): Promise<void> {
-    if (!hasNativeRuntime()) {
-      return Promise.resolve();
-    }
     return invoke<void>("cancel_pending_connect_auth", {
       attemptId: params.attemptId ?? null,
       hostId: params.hostId ?? null,
@@ -514,9 +536,6 @@ export const remoteApi = {
     targetId: string,
     captureCursor: boolean
   ): Promise<void> {
-    if (!hasNativeRuntime()) {
-      return Promise.resolve();
-    }
     return invoke<void>("set_remote_cursor_capture", {
       hostId,
       targetId,
@@ -525,9 +544,6 @@ export const remoteApi = {
   },
 
   releaseRemoteModifiers(hostId: string, targetId: string): Promise<void> {
-    if (!hasNativeRuntime()) {
-      return Promise.resolve();
-    }
     return invoke<void>("release_remote_modifiers", {
       hostId,
       targetId,
@@ -556,9 +572,16 @@ export const remoteApi = {
     }
     if (typeof document !== "undefined") {
       try {
+        const kb = (
+          navigator as unknown as {
+            keyboard?: { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void };
+          }
+        ).keyboard;
         if (fullscreen && !document.fullscreenElement) {
           await document.documentElement.requestFullscreen?.();
+          await kb?.lock?.(["Escape", "Tab", "MetaLeft", "MetaRight"]).catch(() => {});
         } else if (!fullscreen && document.fullscreenElement) {
+          kb?.unlock?.();
           await document.exitFullscreen?.();
         }
       } catch {
@@ -571,6 +594,24 @@ export const remoteApi = {
 
   disconnectRemoteHost(hostId: string): Promise<void> {
     return invoke<void>("disconnect_remote_host", { hostId });
+  },
+
+  /**
+   * User-confirmed TOFU re-trust after a `HOST_KEY_CHANGED` mismatch: clears only the pinned host key
+   * (and cached session lease). Falls back to `remove_saved_bookmark` on older native cores that do not
+   * expose `reset_host_trust` yet, so a hot-updated UI bundle never needs an IPC ABI bump.
+   */
+  async resetHostTrust(hostId: string): Promise<void> {
+    const hid = hostId.trim();
+    if (!hid) return;
+    try {
+      await invoke<void>("reset_host_trust", { hostId: hid });
+    } catch (err) {
+      if (!/reset_host_trust|not found|unknown command|unsupported/i.test(String(err))) {
+        throw err;
+      }
+      await invoke<SavedHostBookmark[]>("remove_saved_bookmark", { hostId: hid, addr: null });
+    }
   },
 
   removeSavedBookmark(
@@ -1213,7 +1254,8 @@ export const remoteApi = {
     preset: StreamQualityPreset,
     maxFps?: number | null,
     maxHeightPx?: number | null,
-    bitrateKbps?: number | null
+    bitrateKbps?: number | null,
+    dynamicFps?: boolean | null
   ): Promise<void> {
     return invoke<void>("set_remote_stream_quality", {
       hostId,
@@ -1222,6 +1264,7 @@ export const remoteApi = {
       maxFps: maxFps ?? null,
       maxHeightPx: maxHeightPx ?? null,
       bitrateKbps: bitrateKbps ?? null,
+      dynamicFps: dynamicFps ?? null,
     });
   },
 
@@ -1683,6 +1726,16 @@ export const remoteApi = {
     });
   },
 
+  createDeviceEnrollToken(presetName?: string | null, allowMcp?: boolean) {
+    return invoke<import("../types/remote").DeviceEnrollTokenView>(
+      "create_device_enroll_token",
+      {
+        presetName: presetName?.trim() ? presetName.trim() : null,
+        allowMcp: Boolean(allowMcp),
+      }
+    );
+  },
+
   expireTemporarySession() {
     return invoke<import("../types/remote").AccountSessionView>("expire_temporary_session");
   },
@@ -1839,6 +1892,10 @@ export const remoteApi = {
   },
 
   async stageLocalPackageFile(file: File): Promise<string> {
+    if (!hasNativeRuntime()) {
+      const rt = await loadWebRuntime();
+      return rt.stageWebBrowserFile(file);
+    }
     const uploadId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
     const buf = new Uint8Array(await file.arrayBuffer());
     const chunkSize = 1024 * 1024;

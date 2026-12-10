@@ -2,10 +2,10 @@
 set -euo pipefail
 
 # KuKu Remote — HarmonyOS NEXT (`aarch64-unknown-linux-ohos`, API 12+ / 5.0 / 6.0 / 2in1 PC)
-# Build, Host-Verification & Packaging Script (`docs/12-HARMONYOS-REMOTE-ARCHITECTURE.md`)
+# Build, Host-Verification & Packaging Script
 #
-# Enforces `CONTRIBUTING.md` & `docs/12` rules:
-#   1. Zero bytes on `/` when `/workspace` is mounted (`CARGO_TARGET_DIR`, `TMPDIR`, `CMAKE_BUILD_DIR`).
+# Build invariants:
+#   1. External cache support via `KUKU_BUILD_CACHE_ROOT` / `CARGO_TARGET_DIR` (avoids filling `/`).
 #   2. Fixed persistent release signing (`~/.kukuvm/signing/kuku-ohos-release.*`) — NEVER random signing.
 #   3. Zero-warning verification gate (`cargo clippy -p kuku-remote-ohos -- -D warnings` + `clang++ -Werror`).
 #   4. Pure Rust `libkuku_remote_ohos.so` + runtime-`dlopen` C++17 `libkuku_ohos_ndk.so` (H2/H3/H4).
@@ -19,16 +19,23 @@ set -euo pipefail
 export PATH="/opt/homebrew/bin:$HOME/.cargo/bin:$PATH"
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OHOS_DIR="$REPO_ROOT/kuku-remote/ohos"
+if [[ -d "$REPO_ROOT/ohos" ]]; then
+  REMOTE_DIR="$REPO_ROOT"
+else
+  REMOTE_DIR="$REPO_ROOT/kuku-remote"
+fi
+OHOS_DIR="$REMOTE_DIR/ohos"
 CPP_DIR="$OHOS_DIR/entry/src/main/cpp"
 RAWFILE_DIR="$OHOS_DIR/entry/src/main/resources/rawfile"
 JNI_ARM64_DIR="$OHOS_DIR/entry/libs/arm64-v8a"
 TARGET_TRIPLE="${OHOS_RUST_TARGET:-aarch64-unknown-linux-ohos}"
 
-if [[ -d "/workspace" ]]; then
-  CACHE_ROOT="${KUKU_BUILD_CACHE_ROOT:-.tmp_build/kuku-build-cache}"
+if [[ -n "${KUKU_BUILD_CACHE_ROOT:-}" ]]; then
+  CACHE_ROOT="$KUKU_BUILD_CACHE_ROOT"
+elif [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  CACHE_ROOT="$(dirname "$CARGO_TARGET_DIR")"
 else
-  CACHE_ROOT="${KUKU_BUILD_CACHE_ROOT:-${TMPDIR:-/tmp}/kuku-build-cache}"
+  CACHE_ROOT="${TMPDIR:-/tmp}/kuku-build-cache"
 fi
 mkdir -p "$CACHE_ROOT/tmp" "$CACHE_ROOT/cargo-target-apple" "$CACHE_ROOT/cargo-target-ohos" "$CACHE_ROOT/ohos-cmake-build"
 export TMPDIR="${TMPDIR:-$CACHE_ROOT/tmp}"
@@ -103,7 +110,9 @@ for rel in [
     assert isinstance(data, dict), f"{rel} root must be an object"
 
 app_cfg = json.loads((ohos / "AppScope/app.json5").read_text(encoding="utf-8"))["app"]
-assert app_cfg["bundleName"] == "com.kukuvm.remote.hm", "bundleName must be com.kukuvm.remote.hm"
+assert app_cfg["bundleName"] in ("com.kukuvm.remote.hm", "com.kukuvm.remote.hm.oss"), (
+    "bundleName must be com.kukuvm.remote.hm (official) or com.kukuvm.remote.hm.oss (community)"
+)
 mod_cfg = json.loads((ohos / "entry/src/main/module.json5").read_text(encoding="utf-8"))["module"]
 assert set(mod_cfg["deviceTypes"]) == {"phone", "tablet", "2in1"}, "deviceTypes must cover phone, tablet, 2in1"
 PY
@@ -213,7 +222,7 @@ if [[ "$SIGNED_RELEASE" -eq 1 ]]; then
   for f in "$KUKU_OHOS_KEYSTORE_FILE" "$KUKU_OHOS_CERT_FILE" "$KUKU_OHOS_PROFILE_FILE"; do
     if [[ ! -f "$f" ]]; then
       echo "ERROR: Missing fixed HarmonyOS signing file: $f" >&2
-      echo "Refusing to generate temporary/random certificates per CONTRIBUTING.md rule #2." >&2
+      echo "Refusing to generate temporary/random release certificates." >&2
       exit 3
     fi
   done
@@ -221,11 +230,11 @@ fi
 
 # 1. Build shared React 19 frontend and sync into ArkWeb `rawfile/`
 echo "==> [1/4] Building shared kuku-remote React 19 bundle..."
-pnpm --dir "$REPO_ROOT/kuku-remote" run i18n:check
-pnpm --dir "$REPO_ROOT/kuku-remote" run build
+pnpm --dir "$REMOTE_DIR" run i18n:check
+pnpm --dir "$REMOTE_DIR" run build
 rm -rf "$RAWFILE_DIR"
 mkdir -p "$RAWFILE_DIR"
-cp -R "$REPO_ROOT/kuku-remote/dist/"* "$RAWFILE_DIR/"
+cp -R "$REMOTE_DIR/dist/"* "$RAWFILE_DIR/"
 
 # 2. Cross-compile `kuku-remote-ohos` (`libkuku_remote_ohos.so`) via OpenHarmony LLVM
 echo "==> [2/4] Cross-compiling kuku-remote-ohos for $TARGET_TRIPLE into $OHOS_CARGO_TARGET_DIR..."

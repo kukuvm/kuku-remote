@@ -36,10 +36,11 @@ export class CrispFrameRenderer {
   private cssH = 0;
   private resizeObserver: ResizeObserver | null = null;
   private glFailed = false;
+  private webglTainted = false;
   private onContextLostBound: ((e: Event) => void) | null = null;
   private onContextRestoredBound: () => void;
 
-  constructor(canvas: HTMLCanvasElement) {
+  constructor(canvas: HTMLCanvasElement, forceDirect2d = false) {
     this.canvas = canvas;
     this.pixelated = canvas.dataset.pixelated === "1";
     this.isWindows =
@@ -60,7 +61,7 @@ export class CrispFrameRenderer {
     //   5-tap fragment shader pass. Drawing directly to Skia-accelerated 2D Canvas (`alpha: false`)
     //   at native video resolution and calling `frame.close()` immediately frees the `AImage` slot
     //   in <0.5ms for locked 60 FPS!
-    this.preferDirect2dVideo = this.isWindows || this.isAndroid;
+    this.preferDirect2dVideo = forceDirect2d || this.isWindows || this.isAndroid;
     const initRect = canvas.getBoundingClientRect();
     this.cssW = initRect.width;
     this.cssH = initRect.height;
@@ -97,6 +98,22 @@ export class CrispFrameRenderer {
 
   public isBoundTo(target: HTMLCanvasElement): boolean {
     return this.canvas === target;
+  }
+
+  /**
+   * Returns `true` when this canvas previously bound a WebGL context (permanently locking out
+   * HTML5 `getContext("2d")` on the same DOM element) and that WebGL context is lost or failed.
+   * Callers should remount a fresh `<canvas>` DOM element so WebGL (or 2D fallback) recovers cleanly.
+   */
+  public needsCanvasRemount(): boolean {
+    if (this.preferDirect2dVideo || !this.webglTainted) return false;
+    const webglBroken =
+      this.glFailed ||
+      !this.gl ||
+      this.gl.isContextLost() ||
+      !this.program ||
+      !this.texture;
+    return webglBroken && !this.ctx2d;
   }
 
   private resolveIsPixelated(): boolean {
@@ -347,20 +364,33 @@ export class CrispFrameRenderer {
   }
 
   private initWebGL() {
-    if (this.gl || this.glFailed) return;
+    if (
+      (this.gl && !this.gl.isContextLost() && this.program && this.texture) ||
+      this.glFailed
+    ) {
+      return;
+    }
+    this.webglTainted = true;
     // Note: Keep `desynchronized: false` on Windows so ANGLE's DXGI flip-model swapchain stays
     // synchronized with DWM (eliminating Multiplane Overlay MPO flashes and mid-scanout tearing!).
-    const gl = this.canvas.getContext("webgl", {
-      alpha: false,
-      antialias: false,
-      depth: false,
-      stencil: false,
-      preserveDrawingBuffer: false,
-      desynchronized: !this.isWindows,
-      powerPreference: "high-performance",
-    } as WebGLContextAttributes);
+    const gl =
+      this.gl && !this.gl.isContextLost()
+        ? this.gl
+        : this.canvas.getContext("webgl", {
+            alpha: false,
+            antialias: false,
+            depth: false,
+            stencil: false,
+            preserveDrawingBuffer: false,
+            desynchronized: !this.isWindows,
+            powerPreference: "high-performance",
+          } as WebGLContextAttributes);
     if (!gl) {
       this.glFailed = true;
+      return;
+    }
+    this.gl = gl;
+    if (gl.isContextLost()) {
       return;
     }
 
@@ -494,6 +524,14 @@ export class CrispFrameRenderer {
     this.blitMinimapFromRgba(buf, byteOffset, w, h);
 
     const isPix = this.resolveIsPixelated();
+    if (
+      !this.preferDirect2dVideo &&
+      this.gl &&
+      !this.gl.isContextLost() &&
+      (!this.program || !this.texture)
+    ) {
+      this.initWebGL();
+    }
     if (this.gl && !this.gl.isContextLost() && this.program && this.texture) {
       const gl = this.gl;
       this.syncWebGLFilter(isPix);
@@ -627,6 +665,14 @@ export class CrispFrameRenderer {
     this.blitMinimapFromSource(frame as unknown as CanvasImageSource, w, h);
 
     const isPix = this.resolveIsPixelated();
+    if (
+      !this.preferDirect2dVideo &&
+      this.gl &&
+      !this.gl.isContextLost() &&
+      (!this.program || !this.texture)
+    ) {
+      this.initWebGL();
+    }
 
     if (
       this.preferDirect2dVideo ||

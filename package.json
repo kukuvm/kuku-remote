@@ -6,7 +6,9 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:web": "vite --config vite.web.config.ts",
     "build": "tsc && vite build",
+    "build:web": "tsc && vite build --config vite.web.config.ts",
     "preview": "vite preview",
     "tauri": "tauri",
     "i18n:check": "node scripts/i18n.mjs check",

@@ -1083,6 +1083,408 @@ pub fn strip_ansi_for_incremental(raw: &[u8]) -> String {
     out
 }
 
+/// Decodes raw stdout/stderr pipe bytes cleanly:
+/// - Fast zero-loss UTF-8 path when `raw` is valid UTF-8;
+/// - On Windows, line-by-line `CP_ACP` (`MultiByteToWideChar`) fallback for legacy native tools
+///   (such as `ipconfig` / `ping` / `netstat` emitting GBK/CP936/CP1252) so mixed UTF-8 + legacy
+///   native tool outputs never degrade into `U+FFFD` mojibake.
+pub fn decode_pipe_bytes_smart(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if let Ok(valid) = std::str::from_utf8(raw) {
+        return valid.to_owned();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        platform_pty::decode_pipe_bytes_win_acp_fallback(raw)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::from_utf8_lossy(raw).into_owned()
+    }
+}
+
+fn decode_xml_entities_once(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp_idx) = rest.find('&') {
+        out.push_str(&rest[..amp_idx]);
+        let after_amp = &rest[amp_idx + 1..];
+        if let Some(semi_idx) = after_amp.find(';')
+            && semi_idx <= 12
+        {
+            let ent = &after_amp[..semi_idx];
+            let decoded_char = match ent {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                    u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+                }
+                _ if ent.starts_with('#') => {
+                    ent[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                rest = &after_amp[semi_idx + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_clixml_hex_escape(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 7
+        || bytes[0] != b'_'
+        || (bytes[1] != b'x' && bytes[1] != b'X')
+        || bytes[6] != b'_'
+    {
+        return None;
+    }
+    let hex_str = std::str::from_utf8(&bytes[2..6]).ok()?;
+    if !hex_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(hex_str, 16).ok()
+}
+
+fn unescape_clixml_text(raw: &str) -> String {
+    let xml_unescaped = decode_xml_entities_once(raw);
+    let bytes = xml_unescaped.as_bytes();
+    let mut decoded = String::with_capacity(xml_unescaped.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(code1) = parse_clixml_hex_escape(&bytes[i..]) {
+            if (0xD800..=0xDBFF).contains(&code1)
+                && let Some(code2) = parse_clixml_hex_escape(bytes.get(i + 7..).unwrap_or(&[]))
+                && (0xDC00..=0xDFFF).contains(&code2)
+            {
+                let cp = 0x10000
+                    + (((u32::from(code1) - 0xD800) << 10) | (u32::from(code2) - 0xDC00));
+                if let Some(ch) = char::from_u32(cp) {
+                    decoded.push(ch);
+                    i += 14;
+                    continue;
+                }
+            }
+            if let Some(ch) = char::from_u32(u32::from(code1)) {
+                decoded.push(ch);
+                i += 7;
+                continue;
+            }
+        }
+        let Some(ch) = xml_unescaped[i..].chars().next() else {
+            break;
+        };
+        decoded.push(ch);
+        i += ch.len_utf8();
+    }
+    decoded.replace("\r\n", "\n")
+}
+
+fn extract_clixml_objs_errors_and_warnings(objs_xml: &str) -> String {
+    let bytes = objs_xml.as_bytes();
+    let mut out = String::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel_lt) = objs_xml[pos..].find('<') else {
+            break;
+        };
+        let tag_start = pos + rel_lt;
+        let Some(rel_gt) = objs_xml[tag_start..].find('>') else {
+            break;
+        };
+        let tag_end = tag_start + rel_gt;
+        let tag_inner = &objs_xml[tag_start + 1..tag_end];
+        let self_closing = tag_inner.trim_end().ends_with('/');
+
+        // Strip `<Obj S="progress" ...>...</Obj>` subtrees completely (handling nested `<Obj>`).
+        if (tag_inner == "Obj"
+            || tag_inner
+                .strip_prefix("Obj")
+                .is_some_and(|r| r.starts_with(char::is_whitespace) || r.starts_with('/')))
+            && !self_closing
+        {
+            let lower = tag_inner.to_ascii_lowercase();
+            if lower.contains("s=\"progress\"") || lower.contains("s='progress'") {
+                let mut depth = 1usize;
+                let mut scan = tag_end + 1;
+                while scan < bytes.len() && depth > 0 {
+                    let Some(next_lt_rel) = objs_xml[scan..].find('<') else {
+                        scan = bytes.len();
+                        break;
+                    };
+                    let lt = scan + next_lt_rel;
+                    let Some(next_gt_rel) = objs_xml[lt..].find('>') else {
+                        scan = bytes.len();
+                        break;
+                    };
+                    let gt = lt + next_gt_rel;
+                    let inner = objs_xml[lt + 1..gt].trim();
+                    if inner == "/Obj" || inner.starts_with("/Obj ") {
+                        depth -= 1;
+                    } else if (inner == "Obj"
+                        || inner
+                            .strip_prefix("Obj")
+                            .is_some_and(|r| r.starts_with(char::is_whitespace)))
+                        && !inner.ends_with('/')
+                    {
+                        depth += 1;
+                    }
+                    scan = gt + 1;
+                }
+                pos = scan;
+                continue;
+            }
+        }
+
+        // Also strip standalone `<PR ...>...</PR>` progress records if emitted outside `S="progress"`.
+        if (tag_inner == "PR"
+            || tag_inner
+                .strip_prefix("PR")
+                .is_some_and(|r| r.starts_with(char::is_whitespace)))
+            && !self_closing
+            && let Some(close_pr) = objs_xml[tag_end + 1..].find("</PR>")
+        {
+            pos = tag_end + 1 + close_pr + "</PR>".len();
+            continue;
+        }
+
+        // Extract `<S S="Error">...</S>` and `<S S="Warning">...</S>`.
+        if tag_inner
+            .strip_prefix('S')
+            .is_some_and(|r| r.starts_with(char::is_whitespace))
+            && !self_closing
+        {
+            let lower = tag_inner.to_ascii_lowercase();
+            let is_err_or_warn = lower.contains("s=\"error\"")
+                || lower.contains("s='error'")
+                || lower.contains("s=\"warning\"")
+                || lower.contains("s='warning'");
+            let content_start = tag_end + 1;
+            if let Some(close_s_rel) = objs_xml[content_start..].find("</S>") {
+                let content_end = content_start + close_s_rel;
+                if is_err_or_warn {
+                    let text = unescape_clixml_text(&objs_xml[content_start..content_end]);
+                    out.push_str(&text);
+                }
+                pos = content_end + "</S>".len();
+                continue;
+            }
+        }
+
+        pos = tag_end + 1;
+    }
+    out
+}
+
+/// Sanitizes PowerShell `#< CLIXML` serialized stderr records (`P1-5`):
+/// - Strips `<Obj S="progress">...</Obj>` / `<PR>` progress records completely;
+/// - Extracts `<S S="Error">...</S>` and `<S S="Warning">...</S>` text (unescaping `_x000D__x000A_`
+///   and XML entities `&lt;` / `&gt;` / `&amp;` / `&quot;` / `&apos;`);
+/// - Preserves all normal non-CLIXML stderr lines (e.g. `git push`, `cargo`, `curl` output) verbatim.
+pub fn strip_powershell_clixml(stderr: &str) -> String {
+    if !stderr.contains("#< CLIXML") {
+        return stderr.to_owned();
+    }
+    let mut out = String::with_capacity(stderr.len());
+    let mut pos = 0usize;
+    while pos < stderr.len() {
+        let Some(rel_marker) = stderr[pos..].find("#< CLIXML") else {
+            out.push_str(&stderr[pos..]);
+            break;
+        };
+        let marker_idx = pos + rel_marker;
+        out.push_str(&stderr[pos..marker_idx]);
+        let mut cursor = marker_idx + "#< CLIXML".len();
+        while cursor < stderr.len() && matches!(stderr.as_bytes()[cursor], b' ' | b'\t') {
+            cursor += 1;
+        }
+        if stderr[cursor..].starts_with("\r\n") {
+            cursor += 2;
+        } else if stderr[cursor..].starts_with('\n') {
+            cursor += 1;
+        }
+        let mut ws_cursor = cursor;
+        while ws_cursor < stderr.len() && matches!(stderr.as_bytes()[ws_cursor], b' ' | b'\t') {
+            ws_cursor += 1;
+        }
+        if stderr[ws_cursor..].starts_with("<Objs") {
+            let (objs_slice, mut after_objs) = match stderr[ws_cursor..].find("</Objs>") {
+                Some(close_rel) => {
+                    let end = ws_cursor + close_rel + "</Objs>".len();
+                    (&stderr[ws_cursor..end], end)
+                }
+                None => (&stderr[ws_cursor..], stderr.len()),
+            };
+            let extracted = extract_clixml_objs_errors_and_warnings(objs_slice);
+            if extracted.is_empty() || extracted.ends_with('\n') {
+                if stderr[after_objs..].starts_with("\r\n") {
+                    after_objs += 2;
+                } else if stderr[after_objs..].starts_with('\n') {
+                    after_objs += 1;
+                }
+            }
+            out.push_str(&extracted);
+            pos = after_objs;
+        } else {
+            pos = cursor;
+        }
+    }
+    out
+}
+
+/// Normalizes a cross-platform `cwd` path string (`~` / `~/...`, `%USERPROFILE%\...` / `%VAR%`,
+/// and MSYS/URL-style `/C:/Users/...` -> `C:\Users\...` on Windows or `C:/Users/...`).
+pub fn normalize_exec_cwd_string(raw_cwd: &str, home_dir: &Path, target_windows: bool) -> String {
+    let trimmed = raw_cwd.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    // 1. Expand `%VAR%` environment placeholders (e.g. `%USERPROFILE%\Desktop`, `%TEMP%`).
+    let mut expanded = String::with_capacity(trimmed.len());
+    let mut rest = trimmed;
+    while let Some(p1) = rest.find('%') {
+        expanded.push_str(&rest[..p1]);
+        let after_p1 = &rest[p1 + 1..];
+        if let Some(p2) = after_p1.find('%')
+            && (1..=64).contains(&p2)
+            && after_p1[..p2]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            let var_name = &after_p1[..p2];
+            let resolved_val = std::env::var(var_name)
+                .ok()
+                .or_else(|| {
+                    std::env::vars()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(var_name))
+                        .map(|(_, v)| v)
+                })
+                .or_else(|| {
+                    if var_name.eq_ignore_ascii_case("USERPROFILE")
+                        || var_name.eq_ignore_ascii_case("HOME")
+                    {
+                        Some(home_dir.to_string_lossy().into_owned())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(val) = resolved_val {
+                expanded.push_str(&val);
+                rest = &after_p1[p2 + 1..];
+                continue;
+            }
+        }
+        expanded.push('%');
+        rest = after_p1;
+    }
+    expanded.push_str(rest);
+
+    // 2. Expand leading `~` or `~/...` / `~\...`
+    let tilde_expanded = if expanded == "~" {
+        home_dir.to_string_lossy().into_owned()
+    } else if let Some(sub) = expanded
+        .strip_prefix("~/")
+        .or_else(|| expanded.strip_prefix("~\\"))
+    {
+        home_dir.join(sub).to_string_lossy().into_owned()
+    } else {
+        expanded
+    };
+
+    // 3. Normalize `/C:/Users/...` or `\C:\Users\...` drive-prefixed paths
+    let bytes = tilde_expanded.as_bytes();
+    let drive_stripped = if bytes.len() >= 3
+        && (bytes[0] == b'/' || bytes[0] == b'\\')
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (bytes.len() == 3 || bytes[3] == b'/' || bytes[3] == b'\\')
+    {
+        tilde_expanded[1..].to_owned()
+    } else {
+        tilde_expanded
+    };
+
+    let dbytes = drive_stripped.as_bytes();
+    let has_win_drive = dbytes.len() >= 2 && dbytes[0].is_ascii_alphabetic() && dbytes[1] == b':';
+    if target_windows || has_win_drive {
+        let mut win_norm = drive_stripped.replace('/', "\\");
+        if win_norm.len() == 2 && has_win_drive {
+            win_norm.push('\\');
+        }
+        win_norm
+    } else {
+        drive_stripped
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+fn resolve_and_validate_exec_cwd(raw_cwd: Option<&str>, default_home: &Path) -> Result<PathBuf, String> {
+    let Some(raw) = raw_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        if default_home.is_dir() {
+            return Ok(default_home.to_path_buf());
+        }
+        return Ok(std::env::temp_dir());
+    };
+    let normalized = normalize_exec_cwd_string(raw, default_home, cfg!(target_os = "windows"));
+    let resolved = PathBuf::from(&normalized);
+    if !resolved.is_dir() {
+        return Err(format!(
+            "INVALID_ARGUMENT: working directory '{}' does not exist or is not a directory",
+            raw
+        ));
+    }
+    Ok(resolved)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+fn is_dangerous_extra_env_key(key: &str) -> bool {
+    let clean = key.trim();
+    clean.eq_ignore_ascii_case("LD_PRELOAD")
+        || clean.eq_ignore_ascii_case("LD_LIBRARY_PATH")
+        || clean.eq_ignore_ascii_case("LD_AUDIT")
+        || clean.eq_ignore_ascii_case("DYLD_INSERT_LIBRARIES")
+        || clean.eq_ignore_ascii_case("DYLD_LIBRARY_PATH")
+        || clean.eq_ignore_ascii_case("DYLD_FRAMEWORK_PATH")
+        || clean.eq_ignore_ascii_case("BASH_ENV")
+        || clean.eq_ignore_ascii_case("ENV")
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+fn validate_extra_env_no_nul(extra_env: &HashMap<String, String>) -> Result<(), String> {
+    for (k, v) in extra_env {
+        if k.contains('\0') || v.contains('\0') {
+            return Err(
+                "INVALID_ARGUMENT: environment variable keys and values must not contain NUL bytes"
+                    .to_owned(),
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+fn is_direct_exec_mode(args: &[String], shell_hint: Option<&str>) -> bool {
+    !args.is_empty()
+        || shell_hint
+            .map(str::trim)
+            .is_some_and(|s| s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("direct"))
+}
+
 /// Executes a stateless login-shell command (`ExecCommand` / `kuku_exec_command`, `docs/11` §6.1.4).
 pub async fn exec_login_shell_command(
     command: &str,
@@ -1092,19 +1494,66 @@ pub async fn exec_login_shell_command(
     timeout_ms: Option<u64>,
     max_output_bytes: Option<u32>,
 ) -> Result<ExecCommandOutcome, String> {
+    exec_login_shell_command_ext(
+        command,
+        &[],
+        None,
+        shell_hint,
+        cwd,
+        extra_env,
+        timeout_ms,
+        max_output_bytes,
+    )
+    .await
+}
+
+/// Extended stateless command executor supporting direct-argv (`args` / `shell = "none" | "direct"`),
+/// piped `stdin_data` with automatic EOF close, strict `cwd` validation, partial `stdout`/`stderr`
+/// retention on timeout, Win32 JobObject tree kill, and PowerShell `#< CLIXML` sanitization (`P1-5`).
+#[allow(clippy::too_many_arguments)]
+pub async fn exec_login_shell_command_ext(
+    command: &str,
+    args: &[String],
+    stdin_data: Option<&str>,
+    shell_hint: Option<&str>,
+    cwd: Option<&str>,
+    extra_env: &HashMap<String, String>,
+    timeout_ms: Option<u64>,
+    max_output_bytes: Option<u32>,
+) -> Result<ExecCommandOutcome, String> {
     #[cfg(any(target_os = "android", target_os = "ios", target_env = "ohos"))]
     {
-        let _ = (command, shell_hint, cwd, extra_env, timeout_ms, max_output_bytes);
+        let _ = (
+            command,
+            args,
+            stdin_data,
+            shell_hint,
+            cwd,
+            extra_env,
+            timeout_ms,
+            max_output_bytes,
+        );
         Err("PLATFORM_CAP_UNSUPPORTED: host shell execution unavailable on mobile OS".into())
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
     {
-        use tokio::io::AsyncReadExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        if command.contains('\0') {
+            return Err("INVALID_ARGUMENT: command must not contain NUL bytes".to_owned());
+        }
+        if args.iter().any(|a| a.contains('\0')) {
+            return Err("INVALID_ARGUMENT: command arguments must not contain NUL bytes".to_owned());
+        }
+        if shell_hint.is_some_and(|s| s.contains('\0')) || cwd.is_some_and(|c| c.contains('\0')) {
+            return Err("INVALID_ARGUMENT: shell and cwd must not contain NUL bytes".to_owned());
+        }
+        validate_extra_env_no_nul(extra_env)?;
 
         let trimmed = command.trim();
         if trimmed.is_empty() {
-            return Err("command must not be empty".to_owned());
+            return Err("INVALID_ARGUMENT: command must not be empty".to_owned());
         }
         let dur = Duration::from_millis(
             timeout_ms
@@ -1116,8 +1565,13 @@ pub async fn exec_login_shell_command(
             .unwrap_or(DEFAULT_EXEC_MAX_BYTES))
         .clamp(4096, 2 * 1024 * 1024);
 
-        let mut cmd = build_stateless_login_command(trimmed, shell_hint, cwd, extra_env)?;
-        cmd.stdin(std::process::Stdio::null());
+        let mut cmd =
+            build_stateless_login_command(trimmed, args, shell_hint, cwd, extra_env)?;
+        if stdin_data.is_some() {
+            cmd.stdin(std::process::Stdio::piped());
+        } else {
+            cmd.stdin(std::process::Stdio::null());
+        }
         cmd.stdout(std::process::Stdio::piped());
         cmd.stderr(std::process::Stdio::piped());
 
@@ -1133,65 +1587,93 @@ pub async fn exec_login_shell_command(
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("failed to spawn command: {e}"))?;
+        #[cfg(unix)]
         let child_pid = child.id();
+        #[cfg(target_os = "windows")]
+        let mut win_job_guard = platform_pty::StatelessProcessJobGuard::attach(&child);
 
-        let mut out_pipe = child.stdout.take();
-        let mut err_pipe = child.stderr.take();
+        let stdin_fut = if let Some(s) = stdin_data
+            && let Some(mut child_in) = child.stdin.take()
+        {
+            let stdin_bytes = s.as_bytes().to_vec();
+            Some(tokio::spawn(async move {
+                if !stdin_bytes.is_empty() {
+                    let _ = child_in.write_all(&stdin_bytes).await;
+                }
+                let _ = child_in.flush().await;
+                drop(child_in);
+            }))
+        } else {
+            None
+        };
 
-        let read_capped = |mut pipe_opt: Option<tokio::process::ChildStdout>, limit: usize| async move {
-            let mut buf = Vec::new();
-            let mut truncated = false;
-            if let Some(ref mut p) = pipe_opt {
+        let out_pipe = child.stdout.take();
+        let err_pipe = child.stderr.take();
+
+        let stdout_acc = Arc::new(Mutex::new((Vec::new(), false)));
+        let stderr_acc = Arc::new(Mutex::new((Vec::new(), false)));
+
+        let out_acc_task = Arc::clone(&stdout_acc);
+        let mut stdout_fut = tokio::spawn(async move {
+            if let Some(mut p) = out_pipe {
                 let mut tmp = [0u8; 8192];
                 while let Ok(n) = p.read(&mut tmp).await {
                     if n == 0 {
                         break;
                     }
-                    if buf.len() < limit {
-                        let rem = limit - buf.len();
-                        let take = rem.min(n);
-                        buf.extend_from_slice(&tmp[..take]);
-                        if take < n {
-                            truncated = true;
+                    if let Ok(mut guard) = out_acc_task.lock() {
+                        let (ref mut buf, ref mut truncated) = *guard;
+                        if buf.len() < cap {
+                            let rem = cap - buf.len();
+                            let take = rem.min(n);
+                            buf.extend_from_slice(&tmp[..take]);
+                            if take < n {
+                                *truncated = true;
+                            }
+                        } else {
+                            *truncated = true;
                         }
-                    } else {
-                        truncated = true;
                     }
                 }
             }
-            (String::from_utf8_lossy(&buf).into_owned(), truncated)
-        };
-        let read_capped_err = |mut pipe_opt: Option<tokio::process::ChildStderr>, limit: usize| async move {
-            let mut buf = Vec::new();
-            let mut truncated = false;
-            if let Some(ref mut p) = pipe_opt {
+        });
+
+        let err_acc_task = Arc::clone(&stderr_acc);
+        let mut stderr_fut = tokio::spawn(async move {
+            if let Some(mut p) = err_pipe {
                 let mut tmp = [0u8; 8192];
                 while let Ok(n) = p.read(&mut tmp).await {
                     if n == 0 {
                         break;
                     }
-                    if buf.len() < limit {
-                        let rem = limit - buf.len();
-                        let take = rem.min(n);
-                        buf.extend_from_slice(&tmp[..take]);
-                        if take < n {
-                            truncated = true;
+                    if let Ok(mut guard) = err_acc_task.lock() {
+                        let (ref mut buf, ref mut truncated) = *guard;
+                        if buf.len() < cap {
+                            let rem = cap - buf.len();
+                            let take = rem.min(n);
+                            buf.extend_from_slice(&tmp[..take]);
+                            if take < n {
+                                *truncated = true;
+                            }
+                        } else {
+                            *truncated = true;
                         }
-                    } else {
-                        truncated = true;
                     }
                 }
             }
-            (String::from_utf8_lossy(&buf).into_owned(), truncated)
-        };
-
-        let stdout_fut = tokio::spawn(read_capped(out_pipe.take(), cap));
-        let stderr_fut = tokio::spawn(read_capped_err(err_pipe.take(), cap));
+        });
 
         let wait_res = tokio::time::timeout(dur, child.wait()).await;
+        if let Some(h) = stdin_fut {
+            h.abort();
+        }
         let (exit_code, timed_out) = match wait_res {
             Ok(Ok(status)) => (status.code(), false),
-            Ok(Err(e)) => return Err(format!("wait error: {e}")),
+            Ok(Err(e)) => {
+                stdout_fut.abort();
+                stderr_fut.abort();
+                return Err(format!("wait error: {e}"));
+            }
             Err(_) => {
                 #[cfg(unix)]
                 if let Some(pid) = child_pid {
@@ -1200,12 +1682,8 @@ pub async fn exec_login_shell_command(
                     }
                 }
                 #[cfg(target_os = "windows")]
-                if let Some(pid) = child_pid {
-                    let _ = std::process::Command::new("taskkill")
-                        .args(["/T", "/F", "/PID", &pid.to_string()])
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .status();
+                {
+                    win_job_guard.terminate_tree_now();
                 }
                 let _ = child.start_kill();
                 let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
@@ -1213,16 +1691,27 @@ pub async fn exec_login_shell_command(
             }
         };
 
-        let (stdout, out_trunc) = tokio::time::timeout(Duration::from_millis(500), stdout_fut)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
+        if tokio::time::timeout(Duration::from_millis(500), async {
+            let _ = tokio::join!(&mut stdout_fut, &mut stderr_fut);
+        })
+        .await
+        .is_err()
+        {
+            stdout_fut.abort();
+            stderr_fut.abort();
+        }
+
+        let (raw_out, out_trunc) = stdout_acc
+            .lock()
+            .map(|mut g| (std::mem::take(&mut g.0), g.1))
             .unwrap_or_default();
-        let (stderr, err_trunc) = tokio::time::timeout(Duration::from_millis(500), stderr_fut)
-            .await
-            .ok()
-            .and_then(|r| r.ok())
+        let (raw_err, err_trunc) = stderr_acc
+            .lock()
+            .map(|mut g| (std::mem::take(&mut g.0), g.1))
             .unwrap_or_default();
+
+        let stdout = decode_pipe_bytes_smart(&raw_out);
+        let stderr = strip_powershell_clixml(&decode_pipe_bytes_smart(&raw_err));
 
         Ok(ExecCommandOutcome {
             exit_code,
@@ -1429,7 +1918,8 @@ fn sample_os_mem_and_load(cpu_cores: u32) -> (u64, f32, u64, u64) {
             ull_avail_extended_virtual: 0,
         };
         if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 {
-            (uptime, 0.0, st.ull_total_phys, st.ull_avail_phys)
+            let used_phys = st.ull_total_phys.saturating_sub(st.ull_avail_phys);
+            (uptime, 0.0, st.ull_total_phys, used_phys)
         } else {
             (uptime, 0.0, 0, 0)
         }
@@ -2366,6 +2856,13 @@ mod platform_pty {
         cwd_hint: Option<&str>,
         extra_env: &HashMap<String, String>,
     ) -> Result<(String, u32, Arc<dyn NativePtyControl>, UnixPtyReader), String> {
+        if title_hint.is_some_and(|t| t.contains('\0'))
+            || shell_hint.is_some_and(|s| s.contains('\0'))
+            || cwd_hint.is_some_and(|c| c.contains('\0'))
+        {
+            return Err("INVALID_ARGUMENT: terminal options must not contain NUL bytes".to_owned());
+        }
+        super::validate_extra_env_no_nul(extra_env)?;
         let (home, shell_path, user_name) = resolve_user_home_and_shell(shell_hint);
         let shell_name = shell_path
             .file_name()
@@ -2449,9 +2946,14 @@ mod platform_pty {
                     new_sess.env("TERMINFO", ti);
                 }
                 for (k, v) in extra_env {
-                    if !k.trim().is_empty() && !k.contains('=') && !k.contains('\0') {
-                        new_sess.env(k, v);
-                        new_sess.args(["-e", &format!("{k}={v}")]);
+                    let kt = k.trim();
+                    if !kt.is_empty()
+                        && !kt.contains('=')
+                        && !kt.contains('\0')
+                        && !v.contains('\0')
+                        && !super::is_dangerous_extra_env_key(kt)
+                    {
+                        new_sess.args(["-e", &format!("{kt}={v}")]);
                     }
                 }
                 new_sess.arg("/bin/sh").arg("-c").arg(&wrapper_cmd);
@@ -2527,8 +3029,14 @@ mod platform_pty {
         cmd.env("TERM_PROGRAM", "KuKuRemote");
         cmd.env("LANG", ensure_utf8_locale());
         for (k, v) in extra_env {
-            if !k.trim().is_empty() && !k.contains('=') && !k.contains('\0') {
-                cmd.env(k, v);
+            let kt = k.trim();
+            if !kt.is_empty()
+                && !kt.contains('=')
+                && !kt.contains('\0')
+                && !v.contains('\0')
+                && !super::is_dangerous_extra_env_key(kt)
+            {
+                cmd.env(kt, v);
             }
         }
 
@@ -2681,25 +3189,39 @@ mod platform_pty {
 
     pub fn build_stateless_login_command(
         command: &str,
+        args: &[String],
         shell_hint: Option<&str>,
         cwd: Option<&str>,
         extra_env: &HashMap<String, String>,
     ) -> Result<tokio::process::Command, String> {
-        let (home, shell_path, user_name) = resolve_user_home_and_shell(shell_hint);
-        let work_dir = cwd
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| home.clone());
-        let mut cmd = tokio::process::Command::new(&shell_path);
-        let shell_base = shell_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("sh");
-        if shell_base == "zsh" || shell_base == "bash" {
-            cmd.args(["-lc", command]);
-        } else {
-            cmd.args(["-c", command]);
+        if command.contains('\0') || args.iter().any(|a| a.contains('\0')) {
+            return Err("INVALID_ARGUMENT: command and arguments must not contain NUL bytes".to_owned());
         }
+        if shell_hint.is_some_and(|s| s.contains('\0')) || cwd.is_some_and(|c| c.contains('\0')) {
+            return Err("INVALID_ARGUMENT: shell and cwd must not contain NUL bytes".to_owned());
+        }
+        super::validate_extra_env_no_nul(extra_env)?;
+        let direct = super::is_direct_exec_mode(args, shell_hint);
+        let (home, shell_path, user_name) =
+            resolve_user_home_and_shell(if direct { None } else { shell_hint });
+        let work_dir = super::resolve_and_validate_exec_cwd(cwd, &home)?;
+        let mut cmd = if direct {
+            let mut c = tokio::process::Command::new(command);
+            c.args(args);
+            c
+        } else {
+            let mut c = tokio::process::Command::new(&shell_path);
+            let shell_base = shell_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sh");
+            if shell_base == "zsh" || shell_base == "bash" {
+                c.args(["-lc", command]);
+            } else {
+                c.args(["-c", command]);
+            }
+            c
+        };
         cmd.current_dir(work_dir);
         cmd.env_remove("TMUX");
         cmd.env_remove("TMUX_PANE");
@@ -2712,8 +3234,14 @@ mod platform_pty {
         cmd.env("COLORTERM", "truecolor");
         cmd.env("LANG", ensure_utf8_locale());
         for (k, v) in extra_env {
-            if !k.trim().is_empty() && !k.contains('=') && !k.contains('\0') {
-                cmd.env(k, v);
+            let kt = k.trim();
+            if !kt.is_empty()
+                && !kt.contains('=')
+                && !kt.contains('\0')
+                && !v.contains('\0')
+                && !super::is_dangerous_extra_env_key(kt)
+            {
+                cmd.env(kt, v);
             }
         }
         let _ = OsStrExt::as_bytes(shell_path.as_os_str());
@@ -2956,6 +3484,7 @@ mod platform_pty {
     }
 
     const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
     const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
@@ -3020,6 +3549,14 @@ mod platform_pty {
         fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
         fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut u32) -> i32;
         fn CloseHandle(h_object: HANDLE) -> i32;
+        fn MultiByteToWideChar(
+            code_page: u32,
+            dw_flags: u32,
+            lp_multi_byte_str: *const u8,
+            cb_multi_byte: i32,
+            lp_wide_char_str: *mut u16,
+            cch_wide_char: i32,
+        ) -> i32;
     }
 
     #[link(name = "advapi32")]
@@ -3232,8 +3769,10 @@ mod platform_pty {
                 return None;
             }
             let mut wide: Vec<u16> = buf
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_le_bytes(*c))
                 .collect();
             while wide.last() == Some(&0) {
                 wide.pop();
@@ -3316,7 +3855,12 @@ mod platform_pty {
         }
         for (k, v) in extra_env {
             let clean = k.trim();
-            if !clean.is_empty() && !clean.contains('=') && !clean.contains('\0') && !v.contains('\0') {
+            if !clean.is_empty()
+                && !clean.contains('=')
+                && !clean.contains('\0')
+                && !v.contains('\0')
+                && !super::is_dangerous_extra_env_key(clean)
+            {
                 merged.insert(clean.to_ascii_uppercase(), (clean.to_owned(), v.clone()));
             }
         }
@@ -3335,7 +3879,7 @@ mod platform_pty {
     pub fn spawn_native_pty(
         _mux_dir: &Path,
         _term_id: &str,
-        _title_hint: Option<&str>,
+        title_hint: Option<&str>,
         _persistent: bool,
         cols: u16,
         rows: u16,
@@ -3343,6 +3887,13 @@ mod platform_pty {
         cwd_hint: Option<&str>,
         extra_env: &HashMap<String, String>,
     ) -> Result<(String, u32, Arc<dyn NativePtyControl>, WinPtyReader), String> {
+        if title_hint.is_some_and(|t| t.contains('\0'))
+            || shell_hint.is_some_and(|s| s.contains('\0'))
+            || cwd_hint.is_some_and(|c| c.contains('\0'))
+        {
+            return Err("INVALID_ARGUMENT: terminal options must not contain NUL bytes".to_owned());
+        }
+        super::validate_extra_env_no_nul(extra_env)?;
         unsafe {
             let mut in_read: HANDLE = ptr::null_mut();
             let mut in_write: HANDLE = ptr::null_mut();
@@ -3520,30 +4071,187 @@ mod platform_pty {
             });
     }
 
+    const POWERSHELL_EXEC_BOOTSTRAP: &str = "$ProgressPreference = 'SilentlyContinue'; \
+$utf8 = [System.Text.UTF8Encoding]::new($false); \
+[Console]::InputEncoding = $utf8; \
+[Console]::OutputEncoding = $utf8; \
+$OutputEncoding = $utf8; \
+try { chcp.com 65001 >$null 2>$null } catch {}; \
+$global:LASTEXITCODE = 0; \
+$__kuku_s = $env:KUKU_EXEC_SCRIPT; \
+Remove-Item Env:KUKU_EXEC_SCRIPT -ErrorAction SilentlyContinue; \
+& ([ScriptBlock]::Create($__kuku_s)); \
+if ($LASTEXITCODE -ne $null -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }";
+
+    pub struct StatelessProcessJobGuard {
+        h_job: usize,
+    }
+
+    impl StatelessProcessJobGuard {
+        pub fn attach(child: &tokio::process::Child) -> Self {
+            let Some(raw_proc) = child.raw_handle() else {
+                return Self { h_job: 0 };
+            };
+            unsafe {
+                let h_job = CreateJobObjectW(ptr::null(), ptr::null());
+                if h_job.is_null() {
+                    return Self { h_job: 0 };
+                }
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = SetInformationJobObject(
+                    h_job,
+                    JOB_OBJECT_EXTENDED_LIMIT_CLASS,
+                    &info as *const _ as *const c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                );
+                if AssignProcessToJobObject(h_job, raw_proc as HANDLE) == 0 {
+                    let _ = CloseHandle(h_job);
+                    return Self { h_job: 0 };
+                }
+                Self {
+                    h_job: h_job as usize,
+                }
+            }
+        }
+
+        pub fn terminate_tree_now(&mut self) {
+            if self.h_job != 0 {
+                unsafe {
+                    let _ = TerminateJobObject(self.h_job as HANDLE, 1);
+                    let _ = CloseHandle(self.h_job as HANDLE);
+                }
+                self.h_job = 0;
+            }
+        }
+    }
+
+    impl Drop for StatelessProcessJobGuard {
+        fn drop(&mut self) {
+            if self.h_job != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.h_job as HANDLE);
+                }
+                self.h_job = 0;
+            }
+        }
+    }
+
+    fn decode_win_acp_slice(slice: &[u8]) -> String {
+        if slice.is_empty() {
+            return String::new();
+        }
+        if let Ok(s) = std::str::from_utf8(slice) {
+            return s.to_owned();
+        }
+        if slice.len() > i32::MAX as usize {
+            return String::from_utf8_lossy(slice).into_owned();
+        }
+        unsafe {
+            let needed = MultiByteToWideChar(
+                0, // CP_ACP
+                0,
+                slice.as_ptr(),
+                slice.len() as i32,
+                ptr::null_mut(),
+                0,
+            );
+            if needed <= 0 {
+                return String::from_utf8_lossy(slice).into_owned();
+            }
+            let mut wide = vec![0u16; needed as usize];
+            let written = MultiByteToWideChar(
+                0, // CP_ACP
+                0,
+                slice.as_ptr(),
+                slice.len() as i32,
+                wide.as_mut_ptr(),
+                needed,
+            );
+            if written <= 0 {
+                return String::from_utf8_lossy(slice).into_owned();
+            }
+            String::from_utf16_lossy(&wide[..written as usize])
+        }
+    }
+
+    pub fn decode_pipe_bytes_win_acp_fallback(raw: &[u8]) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut start = 0usize;
+        for (idx, &b) in raw.iter().enumerate() {
+            if b == b'\n' {
+                out.push_str(&decode_win_acp_slice(&raw[start..=idx]));
+                start = idx + 1;
+            }
+        }
+        if start < raw.len() {
+            out.push_str(&decode_win_acp_slice(&raw[start..]));
+        }
+        out
+    }
+
     pub fn build_stateless_login_command(
         command: &str,
+        args: &[String],
         shell_hint: Option<&str>,
         cwd: Option<&str>,
         extra_env: &HashMap<String, String>,
     ) -> Result<tokio::process::Command, String> {
-        let hint = shell_hint.unwrap_or("powershell").trim().to_ascii_lowercase();
-        let mut cmd = if hint == "cmd" || hint == "cmd.exe" {
-            let mut c = tokio::process::Command::new("cmd.exe");
-            c.args(["/C", command]);
-            c
-        } else if hint == "pwsh" || hint == "pwsh.exe" {
-            let mut c = tokio::process::Command::new("pwsh.exe");
-            c.args(["-NoLogo", "-NonInteractive", "-Command", command]);
-            c
-        } else if hint == "wsl" || hint == "wsl.exe" {
-            let mut c = tokio::process::Command::new("wsl.exe");
-            c.args(["--", "sh", "-lc", command]);
+        use std::os::windows::process::CommandExt;
+
+        if command.contains('\0') || args.iter().any(|a| a.contains('\0')) {
+            return Err("INVALID_ARGUMENT: command and arguments must not contain NUL bytes".to_owned());
+        }
+        if shell_hint.is_some_and(|s| s.contains('\0')) || cwd.is_some_and(|c| c.contains('\0')) {
+            return Err("INVALID_ARGUMENT: shell and cwd must not contain NUL bytes".to_owned());
+        }
+        super::validate_extra_env_no_nul(extra_env)?;
+
+        let default_home = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| PathBuf::from(r"C:\"));
+        let work_dir = super::resolve_and_validate_exec_cwd(cwd, &default_home)?;
+        let direct = super::is_direct_exec_mode(args, shell_hint);
+
+        let mut is_powershell_bootstrap = false;
+        let mut std_cmd = if direct {
+            let mut c = std::process::Command::new(command);
+            c.args(args);
             c
         } else {
-            let mut c = tokio::process::Command::new("powershell.exe");
-            c.args(["-NoLogo", "-NonInteractive", "-Command", command]);
-            c
+            let hint = shell_hint.unwrap_or("powershell").trim().to_ascii_lowercase();
+            if hint == "cmd" || hint == "cmd.exe" {
+                let mut c = std::process::Command::new("cmd.exe");
+                c.raw_arg(format!("/D /S /C \"chcp 65001 >nul 2>nul & {command}\""));
+                c
+            } else if hint == "wsl" || hint == "wsl.exe" {
+                let mut c = std::process::Command::new("wsl.exe");
+                c.args(["--", "sh", "-lc", command]);
+                c
+            } else {
+                let ps_exe = if hint == "pwsh" || hint == "pwsh.exe" {
+                    "pwsh.exe"
+                } else {
+                    "powershell.exe"
+                };
+                is_powershell_bootstrap = true;
+                let mut c = std::process::Command::new(ps_exe);
+                c.args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-InputFormat",
+                    "None",
+                    "-OutputFormat",
+                    "Text",
+                    "-Command",
+                    POWERSHELL_EXEC_BOOTSTRAP,
+                ]);
+                c
+            }
         };
+        std_cmd.creation_flags(CREATE_NO_WINDOW);
         if let Some(reg_path) = read_win_registry_env_path() {
             let cur = std::env::var("PATH").unwrap_or_default();
             let mut merged_parts: Vec<String> = reg_path
@@ -3557,19 +4265,24 @@ mod platform_pty {
                     merged_parts.push(seg.to_owned());
                 }
             }
-            cmd.env("Path", merged_parts.join(";"));
+            std_cmd.env("Path", merged_parts.join(";"));
         }
-        if let Some(dir) = cwd.map(PathBuf::from).filter(|p| p.is_dir()) {
-            cmd.current_dir(dir);
-        } else if let Some(home) = std::env::var_os("USERPROFILE") {
-            cmd.current_dir(home);
-        }
+        std_cmd.current_dir(work_dir);
         for (k, v) in extra_env {
-            if !k.trim().is_empty() && !k.contains('=') && !k.contains('\0') {
-                cmd.env(k, v);
+            let kt = k.trim();
+            if !kt.is_empty()
+                && !kt.contains('=')
+                && !kt.contains('\0')
+                && !v.contains('\0')
+                && !super::is_dangerous_extra_env_key(kt)
+            {
+                std_cmd.env(kt, v);
             }
         }
-        Ok(cmd)
+        if is_powershell_bootstrap {
+            std_cmd.env("KUKU_EXEC_SCRIPT", command);
+        }
+        Ok(tokio::process::Command::from(std_cmd))
     }
 
     pub fn probe_foreground_cmd(_pid: u32, fallback: &str) -> String {
@@ -3636,10 +4349,14 @@ mod platform_pty {
                 return Ok("Windows Terminal".to_owned());
             }
         }
-        std::process::Command::new("cmd.exe")
-            .args(["/C", "start", "", "powershell.exe", "-NoLogo"])
-            .spawn()
-            .map_err(|e| format!("unable to open local console window: {e}"))?;
+        {
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new("cmd.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/C", "start", "", "powershell.exe", "-NoLogo"])
+                .spawn()
+                .map_err(|e| format!("unable to open local console window: {e}"))?;
+        }
         Ok("PowerShell".to_owned())
     }
 }
@@ -4370,5 +5087,206 @@ mod tests {
             reaped,
             "closed PTY child pid={child_pid} must be reaped (`ECHILD`), never left `<defunct>`"
         );
+    }
+
+    #[test]
+    fn strip_powershell_clixml_removes_progress_unescapes_errors_and_preserves_normal_stderr() {
+        let raw = concat!(
+            "Enumerating objects: 12, done.\n",
+            "#< CLIXML\r\n",
+            "<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">",
+            "<Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T></TN>",
+            "<MS><I64 N=\"SourceId\">1</I64><Obj N=\"Record\" RefId=\"1\"><MS><S N=\"Activity\">Preparing modules for first use.</S>",
+            "<PR><AV>Preparing modules...</AV><PC>45</PC></PR></MS></Obj></MS></Obj>",
+            "<S S=\"Warning\">warn &lt;alpha&gt; &amp; &quot;beta&quot;_x000D__x000A_</S>",
+            "<S S=\"Error\">fatal: path &apos;C:\\repo&apos; failed _xD83D__xDE80__x000A_</S>",
+            "<S S=\"verbose\">hidden verbose stream</S>",
+            "</Objs>\r\n",
+            "To github.com:kukuvm/kukuvm.git\n"
+        );
+        let cleaned = strip_powershell_clixml(raw);
+        assert!(
+            !cleaned.contains("CLIXML")
+                && !cleaned.contains("<Objs")
+                && !cleaned.contains("Preparing modules")
+                && !cleaned.contains("hidden verbose stream"),
+            "CLIXML tags and progress records must be stripped completely: {cleaned}"
+        );
+        assert_eq!(
+            cleaned,
+            concat!(
+                "Enumerating objects: 12, done.\n",
+                "warn <alpha> & \"beta\"\n",
+                "fatal: path 'C:\\repo' failed \u{1F680}\n",
+                "To github.com:kukuvm/kukuvm.git\n"
+            )
+        );
+
+        // Plain non-CLIXML stderr passes through untouched
+        let plain = "remote: Counting objects: 100% (8/8), done.\n";
+        assert_eq!(strip_powershell_clixml(plain), plain);
+    }
+
+    #[tokio::test]
+    async fn normalize_exec_cwd_and_strict_invalid_cwd_rejection() {
+        assert_eq!(
+            normalize_exec_cwd_string(
+                "/C:/Users/Administrator/repo",
+                Path::new(r"C:\Users\Administrator"),
+                true
+            ),
+            r"C:\Users\Administrator\repo"
+        );
+        assert_eq!(
+            normalize_exec_cwd_string("~/workspace/kuku", Path::new("/Users/tester"), false),
+            "/Users/tester/workspace/kuku"
+        );
+        let win_home = Path::new(r"C:\Users\FallbackDev");
+        let expanded_win = normalize_exec_cwd_string(r"%USERPROFILE%\Desktop\demo", win_home, true);
+        assert!(
+            expanded_win.ends_with(r"\Desktop\demo") && !expanded_win.contains("%USERPROFILE%"),
+            "unexpected expandedUSERPROFILE path: {expanded_win}"
+        );
+
+        #[cfg(not(any(target_os = "android", target_os = "ios", target_env = "ohos")))]
+        {
+            let missing_cwd = "/definitely/nonexistent/kuku_invalid_cwd_99887766";
+            let err = exec_login_shell_command_ext(
+                "pwd",
+                &[],
+                None,
+                None,
+                Some(missing_cwd),
+                &HashMap::new(),
+                Some(3_000),
+                None,
+            )
+            .await
+            .expect_err("non-existent non-empty cwd must return INVALID_ARGUMENT error");
+            assert!(
+                err.starts_with("INVALID_ARGUMENT:") && err.contains(missing_cwd),
+                "expected INVALID_ARGUMENT mentioning missing cwd, got: {err}"
+            );
+        }
+    }
+
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
+    #[tokio::test]
+    async fn exec_login_shell_command_ext_direct_argv_stdin_and_timeout_partial_output() {
+        let special_arg = "$UNEXPANDED_VAR \"double\" 'single' ; echo not_injected";
+        let args = vec![
+            "-c".to_owned(),
+            "printf 'ARG=%s|IN=' \"$1\"; cat".to_owned(),
+            "sh".to_owned(),
+            special_arg.to_owned(),
+        ];
+        let res = exec_login_shell_command_ext(
+            "/bin/sh",
+            &args,
+            Some("piped-payload-line\n"),
+            Some("direct"),
+            None,
+            &HashMap::new(),
+            Some(5_000),
+            None,
+        )
+        .await
+        .expect("direct argv + stdin execution");
+        assert_eq!(res.exit_code, Some(0));
+        assert!(!res.timed_out);
+        assert_eq!(
+            res.stdout,
+            format!("ARG={special_arg}|IN=piped-payload-line\n")
+        );
+
+        // Partial stdout + stderr MUST be preserved when command times out while holding FDs open!
+        let partial = exec_login_shell_command_ext(
+            "printf 'PARTIAL_OUT_777\\n'; printf 'PARTIAL_ERR_888\\n' >&2; (sleep 10 &); sleep 10",
+            &[],
+            None,
+            Some("/bin/sh"),
+            None,
+            &HashMap::new(),
+            Some(300),
+            None,
+        )
+        .await
+        .expect("timeout returns Ok(ExecCommandOutcome { timed_out: true, .. })");
+        assert!(partial.timed_out, "expected command to time out");
+        assert!(
+            partial.stdout.contains("PARTIAL_OUT_777"),
+            "partial stdout must not be wiped on timeout: {:?}",
+            partial.stdout
+        );
+        assert!(
+            partial.stderr.contains("PARTIAL_ERR_888"),
+            "partial stderr must not be wiped on timeout: {:?}",
+            partial.stderr
+        );
+    }
+
+    #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
+    #[tokio::test]
+    async fn exec_and_pty_reject_nul_bytes_and_filter_dangerous_loader_env_keys() {
+        let nul_cmd = exec_login_shell_command_ext(
+            "echo\0evil",
+            &[],
+            None,
+            Some("/bin/sh"),
+            None,
+            &HashMap::new(),
+            Some(2_000),
+            None,
+        )
+        .await;
+        assert!(nul_cmd.is_err());
+
+        let nul_arg = exec_login_shell_command_ext(
+            "/bin/echo",
+            &["ok\0bad".to_owned()],
+            None,
+            Some("direct"),
+            None,
+            &HashMap::new(),
+            Some(2_000),
+            None,
+        )
+        .await;
+        assert!(nul_arg.is_err());
+
+        let mut nul_env = HashMap::new();
+        nul_env.insert("SAFE_KEY".to_owned(), "bad\0val".to_owned());
+        let nul_env_res = exec_login_shell_command_ext(
+            "true",
+            &[],
+            None,
+            Some("/bin/sh"),
+            None,
+            &nul_env,
+            Some(2_000),
+            None,
+        )
+        .await;
+        assert!(nul_env_res.is_err());
+
+        let mut hijack_env = HashMap::new();
+        hijack_env.insert("LD_PRELOAD".to_owned(), "/tmp/evil.so".to_owned());
+        hijack_env.insert("DYLD_INSERT_LIBRARIES".to_owned(), "/tmp/evil.dylib".to_owned());
+        hijack_env.insert("BASH_ENV".to_owned(), "/tmp/evil.sh".to_owned());
+        hijack_env.insert("ENV".to_owned(), "/tmp/evil_sh.sh".to_owned());
+        hijack_env.insert("KUKU_SAFE_VAR".to_owned(), "allowed_val".to_owned());
+        let res = exec_login_shell_command_ext(
+            "printf '%s|%s|%s|%s|%s' \"${LD_PRELOAD:-}\" \"${DYLD_INSERT_LIBRARIES:-}\" \"${BASH_ENV:-}\" \"${ENV:-}\" \"${KUKU_SAFE_VAR:-}\"",
+            &[],
+            None,
+            Some("/bin/sh"),
+            None,
+            &hijack_env,
+            Some(3_000),
+            None,
+        )
+        .await
+        .expect("filtered env exec");
+        assert_eq!(res.stdout, "||||allowed_val");
     }
 }

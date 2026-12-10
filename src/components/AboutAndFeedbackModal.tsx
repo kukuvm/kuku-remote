@@ -419,6 +419,24 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                     {t("app.aboutCurrentVersion", { version: appVersion })} ·{" "}
                     {t("app.aboutPlatformBadge", { platform: flavorInfo?.os_platform ?? "native" })}
                   </div>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
+                      onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-remote")}
+                    >
+                      GitHub · kuku-remote (AGPL-3.0) ↗
+                    </button>
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ height: 26, minHeight: 26, padding: "0 10px", fontSize: 11.5 }}
+                      onClick={() => void remoteApi.openExternalUrl("https://github.com/kukuvm/kuku-relay")}
+                    >
+                      GitHub · kuku-relay (MIT) ↗
+                    </button>
+                  </div>
                 </div>
                 <button
                   type="button"

@@ -13,6 +13,24 @@ function extractCooldownSeconds(raw: string): number | null {
   return Number.isFinite(n) && n > 0 ? n : null;
 }
 
+export interface HostKeyChangedInfo {
+  hostId: string;
+  oldFp: string;
+  newFp: string;
+}
+
+/**
+ * Parses the machine-readable TOFU key-change marker emitted by `kuku-remote` core
+ * (`[HOST_KEY_CHANGED host=<id> old=<fp> new=<fp>]`) so the UI can offer an explicit re-trust action.
+ */
+export function parseHostKeyChangedError(err: unknown): HostKeyChangedInfo | null {
+  const m = /\[HOST_KEY_CHANGED host=(\S+) old=([0-9A-Z-]+) new=([0-9A-Z-]+)\]/.exec(
+    String(err ?? "")
+  );
+  if (!m) return null;
+  return { hostId: m[1], oldFp: m[2], newFp: m[3] };
+}
+
 export function isPermissionDeniedError(err: unknown): boolean {
   const raw = String(err ?? "");
   return /PERMISSION_DENIED|permission denied|access is denied|operation not permitted|os error 13|os error 5|\u62d2\u7edd\u8bbf\u95ee|\u6743\u9650\u4e0d\u8db3/i.test(
@@ -49,6 +67,10 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
   if (/INVALID_PIN_OR_TOKEN|invalid_pin_or_token|\bunauthorized\b/i.test(raw)) {
     return t("errors.invalidPinOrToken");
+  }
+  const keyChanged = parseHostKeyChangedError(raw);
+  if (keyChanged) {
+    return t("errors.hostKeyChanged", { oldFp: keyChanged.oldFp, newFp: keyChanged.newFp });
   }
   if (
     /E2EE_REQUIRED|e2ee_required|HOST_IDENTITY_MISMATCH|host_identity_mismatch|invalid_controller_signature|INVALID_CONTROLLER_SIGNATURE/i.test(
@@ -161,6 +183,12 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   }
   if (isPermissionDeniedError(raw)) {
     return t("errors.permissionDenied");
+  }
+  if (/BROWSER_WSS_REQUIRED/i.test(raw)) {
+    return t("webLocal.browserWssRequired");
+  }
+  if (/HOST_KEY_CHANGED/i.test(raw)) {
+    return t("webLocal.hostKeyChanged");
   }
   if (
     /remote RPC timed out|REMOTE_RPC_TIMED_OUT|pre-auth WS upgrade timeout/i.test(raw)

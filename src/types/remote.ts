@@ -1,11 +1,42 @@
 export type AndroidApkFlavor = "controller" | "agent" | "full";
 export type StreamQualityPreset =
   | "auto"
+  | "p720"
+  | "p1080"
+  | "p2k"
+  | "p4k"
+  | "original"
   | "ultra"
   | "balanced"
   | "smooth"
   | "low"
   | "ultra_low";
+
+export function resolveStreamQualityWire(preset: StreamQualityPreset): {
+  wirePreset: "auto" | "smooth" | "balanced" | "ultra" | "original";
+  maxHeightPx: number | null;
+} {
+  switch (preset) {
+    case "p720":
+    case "smooth":
+    case "low":
+    case "ultra_low":
+      return { wirePreset: "smooth", maxHeightPx: 720 };
+    case "p1080":
+    case "balanced":
+      return { wirePreset: "balanced", maxHeightPx: 1080 };
+    case "p2k":
+      return { wirePreset: "ultra", maxHeightPx: 1440 };
+    case "p4k":
+    case "ultra":
+      return { wirePreset: "ultra", maxHeightPx: 2160 };
+    case "original":
+      return { wirePreset: "original", maxHeightPx: null };
+    case "auto":
+    default:
+      return { wirePreset: "auto", maxHeightPx: null };
+  }
+}
 export interface PipelineDiagnostics {
   captureMs: number;
   encodeMs: number;
@@ -99,6 +130,7 @@ export interface BuildFlavorInfo {
   supports_agent_target: boolean;
   os_platform: string;
   policy: EntitlementPolicy;
+  is_community_build?: boolean;
 }
 
 export interface AccountSessionView {
@@ -159,6 +191,13 @@ export interface ScannedQrLoginInfo {
   cloud_url: string;
 }
 
+export interface DeviceEnrollTokenView {
+  enroll_token: string;
+  expires_at_ms: number;
+  preset_name?: string | null;
+  allow_mcp: boolean;
+}
+
 export interface PendingControlApprovalView {
   request_id: string;
   client_name: string;
@@ -202,6 +241,14 @@ export interface DesktopTargetCapabilities {
   supports_virtual_display?: boolean;
 }
 
+export interface KnownUserPaths {
+  home: string;
+  desktop: string;
+  downloads: string;
+  documents?: string | null;
+  temp: string;
+}
+
 export interface TerminalTargetCapabilities {
   pty_backend: string;
   available_shells: string[];
@@ -213,6 +260,9 @@ export interface TerminalTargetCapabilities {
   mux_available?: boolean;
   mux_version?: string | null;
   supports_local_co_view?: boolean;
+  supports_tcp_tunnel?: boolean;
+  tcp_tunnel_scope?: string;
+  known_paths?: KnownUserPaths | null;
 }
 
 export interface TerminalEnvironmentView {

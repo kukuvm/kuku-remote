@@ -21,12 +21,54 @@ pub mod server;
 pub mod shortcut;
 pub mod udp_fast;
 pub mod udp_stream;
+pub mod vault;
 pub mod ws;
+
+/// Atomically updates an [`AtomicUsize`] via CAS without relying on unstable/deprecated aliases.
+#[inline]
+pub(crate) fn atomic_usize_update(
+    atom: &std::sync::atomic::AtomicUsize,
+    set_order: std::sync::atomic::Ordering,
+    fetch_order: std::sync::atomic::Ordering,
+    mut f: impl FnMut(usize) -> Option<usize>,
+) -> Result<usize, usize> {
+    let mut prev = atom.load(fetch_order);
+    loop {
+        match f(prev) {
+            Some(next) => match atom.compare_exchange_weak(prev, next, set_order, fetch_order) {
+                Ok(actual) => return Ok(actual),
+                Err(actual) => prev = actual,
+            },
+            None => return Err(prev),
+        }
+    }
+}
+
+/// Atomically updates an [`AtomicU64`] via CAS without relying on unstable/deprecated aliases.
+#[inline]
+pub(crate) fn atomic_u64_update(
+    atom: &std::sync::atomic::AtomicU64,
+    set_order: std::sync::atomic::Ordering,
+    fetch_order: std::sync::atomic::Ordering,
+    mut f: impl FnMut(u64) -> Option<u64>,
+) -> Result<u64, u64> {
+    let mut prev = atom.load(fetch_order);
+    loop {
+        match f(prev) {
+            Some(next) => match atom.compare_exchange_weak(prev, next, set_order, fetch_order) {
+                Ok(actual) => return Ok(actual),
+                Err(actual) => prev = actual,
+            },
+            None => return Err(prev),
+        }
+    }
+}
 
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};
 pub use client::{
     AuthPendingNotice, ClientPipelineTelemetry, DecodedRemoteFrame, EncodedH264Frame,
-    KrpRemoteClient, LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore, RemoteCapturedSnapshot,
+    KrpRemoteClient, LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore, LocalPortForwardInfo,
+    RemoteCapturedSnapshot,
     cancel_pending_auth, current_connect_attempt_id, set_auth_pending_notifier,
     submit_pending_auth, with_connect_attempt_id,
 };
@@ -59,7 +101,7 @@ pub use e2ee::{
     remove_global_pinned_host_key, seal_secret_at_rest, transcript_sas_code,
     verify_controller_transcript_signature, verify_dynamic_token_channel_binding,
     verify_exact_pin_channel_binding, verify_host_transcript_signature,
-    verify_or_pin_global_host_key, zeroize_bytes, zeroize_string,
+    verify_or_pin_global_host_key, with_controller_identity_scope, zeroize_bytes, zeroize_string,
 };
 pub use pty::{
     ExecCommandOutcome, HydratedTerminalSession, KukuMuxProbeInfo, MAX_CONCURRENT_TERMINALS,
@@ -70,9 +112,9 @@ pub use pty::{
     verify_host_os_password_non_unlocking,
 };
 pub use mcp_core::{
-    DEFAULT_REMOTE_MCP_PORT, MAX_MCP_IN_FLIGHT, MAX_MCP_JSON_DEPTH, MAX_MCP_REQUEST_BYTES,
-    MCP_PROTOCOL_VERSION, MCP_SESSION_INSTRUCTIONS, McpAdapterEngine, McpBackendHost,
-    McpControlHolder, McpControlMode, McpSessionTriad, McpStructuredError,
+    DEFAULT_REMOTE_MCP_PORT, MAX_MCP_CONCURRENT_SESSIONS, MAX_MCP_IN_FLIGHT, MAX_MCP_JSON_DEPTH,
+    MAX_MCP_REQUEST_BYTES, MCP_PROTOCOL_VERSION, MCP_SESSION_INSTRUCTIONS, McpAdapterEngine,
+    McpBackendHost, McpControlHolder, McpControlMode, McpSessionTriad, McpStructuredError,
     build_mcp_tool_definitions, check_json_depth, project_snapshot_coord_to_remote_norm,
 };
 pub use net_profile::{
@@ -93,7 +135,13 @@ pub use shortcut::{
     create_linux_xdg_shortcut, create_macos_remote_wrapper, create_native_remote_shortcut,
     create_windows_remote_shortcut, wrap_png_in_ico,
 };
-pub use ws::{base64_decode, base64_encode};
+pub use vault::{
+    PersistedMcpLocalPolicy, SavedHostBookmark, atomic_write_bytes, atomic_write_string,
+    load_mcp_local_policy, load_or_create_master_key, load_saved_host_bookmarks, open_pin,
+    read_mcp_audit_tail, resolve_remote_data_dir, save_mcp_local_policy,
+    save_saved_host_bookmarks, seal_pin, with_migrate_lock,
+};
+pub use ws::{base64_decode, base64_encode, rustls_http_client_config};
 
 /// Spawns `fut` onto the active Tokio runtime when present, or onto a dedicated background runtime
 /// thread so callers outside a Tokio context (e.g. AppKit main thread in Tauri `setup`) never panic.
@@ -262,6 +310,123 @@ mod tests {
         }
     }
 
+    /// Synthesizes a minimal stored-ZIP Android APK with a valid binary-AXML `AndroidManifest.xml`
+    /// so standalone `kuku-remote` repositories pass full E2E APK upload + SHA-256 deduplication tests
+    /// without requiring external binary fixtures.
+    fn build_minimal_test_apk_bytes(package_name: &str) -> Vec<u8> {
+        let strings = ["manifest", "package", package_name];
+        let mut pool_data = Vec::new();
+        let mut offsets = Vec::with_capacity(strings.len());
+        for s in strings {
+            offsets.push(pool_data.len() as u32);
+            let b = s.as_bytes();
+            assert!(b.len() < 128);
+            pool_data.push(b.len() as u8);
+            pool_data.push(b.len() as u8);
+            pool_data.extend_from_slice(b);
+            pool_data.push(0);
+        }
+        while pool_data.len() % 4 != 0 {
+            pool_data.push(0);
+        }
+        let sp_header_size: u16 = 28;
+        let strings_start: u32 = u32::from(sp_header_size) + (strings.len() as u32) * 4;
+        let sp_chunk_size: u32 = strings_start + (pool_data.len() as u32);
+
+        let mut sp = Vec::with_capacity(sp_chunk_size as usize);
+        sp.extend_from_slice(&0x0001u16.to_le_bytes());
+        sp.extend_from_slice(&sp_header_size.to_le_bytes());
+        sp.extend_from_slice(&sp_chunk_size.to_le_bytes());
+        sp.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        sp.extend_from_slice(&0u32.to_le_bytes());
+        sp.extend_from_slice(&(1u32 << 8).to_le_bytes());
+        sp.extend_from_slice(&strings_start.to_le_bytes());
+        sp.extend_from_slice(&0u32.to_le_bytes());
+        for off in offsets {
+            sp.extend_from_slice(&off.to_le_bytes());
+        }
+        sp.extend_from_slice(&pool_data);
+
+        let mut start_el = Vec::with_capacity(56);
+        start_el.extend_from_slice(&0x0102u16.to_le_bytes());
+        start_el.extend_from_slice(&16u16.to_le_bytes());
+        start_el.extend_from_slice(&56u32.to_le_bytes());
+        start_el.extend_from_slice(&1u32.to_le_bytes());
+        start_el.extend_from_slice(&u32::MAX.to_le_bytes());
+        start_el.extend_from_slice(&u32::MAX.to_le_bytes());
+        start_el.extend_from_slice(&0u32.to_le_bytes());
+        start_el.extend_from_slice(&20u16.to_le_bytes());
+        start_el.extend_from_slice(&20u16.to_le_bytes());
+        start_el.extend_from_slice(&1u16.to_le_bytes());
+        start_el.extend_from_slice(&0u16.to_le_bytes());
+        start_el.extend_from_slice(&0u16.to_le_bytes());
+        start_el.extend_from_slice(&0u16.to_le_bytes());
+        start_el.extend_from_slice(&u32::MAX.to_le_bytes());
+        start_el.extend_from_slice(&1u32.to_le_bytes());
+        start_el.extend_from_slice(&2u32.to_le_bytes());
+        start_el.extend_from_slice(&8u16.to_le_bytes());
+        start_el.push(0);
+        start_el.push(0x03);
+        start_el.extend_from_slice(&2u32.to_le_bytes());
+
+        let total_size = 8 + (sp.len() as u32) + (start_el.len() as u32);
+        let mut axml = Vec::with_capacity(total_size as usize);
+        axml.extend_from_slice(&0x0003u16.to_le_bytes());
+        axml.extend_from_slice(&8u16.to_le_bytes());
+        axml.extend_from_slice(&total_size.to_le_bytes());
+        axml.extend_from_slice(&sp);
+        axml.extend_from_slice(&start_el);
+
+        let name = b"AndroidManifest.xml";
+        let mut zip = Vec::new();
+        zip.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(axml.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(axml.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(&axml);
+
+        let cd_offset = zip.len() as u32;
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&(axml.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(axml.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(name);
+
+        let cd_size = cd.len() as u32;
+        zip.extend_from_slice(&cd);
+        zip.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip
+    }
+
     #[tokio::test]
     async fn end_to_end_krp_stream_multitouch_sync_and_sha256_apk_dedup_roundtrip() {
         let scratch = std::env::temp_dir().join(format!("kuku-remote-e2e-{}", uuid::Uuid::new_v4()));
@@ -358,13 +523,19 @@ mod tests {
         assert_eq!(touches.lock().unwrap().len(), 2);
         assert_eq!(navs.lock().unwrap().as_slice(), &[NavActionCode::Home]);
 
-        // 4. Upload real `kuku-launcher.apk` twice: 1st upload streams chunks, 2nd hits instant SHA-256 dedup!
+        // 4. Upload `kuku-launcher.apk` twice: 1st upload streams chunks, 2nd hits instant SHA-256 dedup!
         let mono_apk = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("./fixtures/kuku-launcher.apk");
+            .join("../fixtures/kuku-launcher.apk");
+        let alt_apk =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/bin/kuku-launcher.apk");
         let apk_path = if mono_apk.is_file() {
             mono_apk
+        } else if alt_apk.is_file() {
+            alt_apk
         } else {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../resources/bin/kuku-launcher.apk")
+            let synth = scratch.join("kuku-launcher.apk");
+            std::fs::write(&synth, build_minimal_test_apk_bytes("com.kukuvm.launcher")).unwrap();
+            synth
         };
         let (pkg1, _, dedup1) = client
             .upload_and_install_package(&apk_path, "primary", true)
@@ -672,12 +843,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&scratch);
     }
 
+    #[cfg(unix)]
     struct FakeLinuxServerBackend {
         staging: PathBuf,
         pty_mgr: crate::pty::PtySessionManager,
         host_key: crate::e2ee::HostIdentityKeypair,
     }
 
+    #[cfg(unix)]
     impl RemoteHostBackend for FakeLinuxServerBackend {
         fn host_identity(&self) -> (String, String, String) {
             (
@@ -2452,6 +2625,13 @@ mod tests {
                 assert!(
                     mitm_err.contains("HOST_IDENTITY_MISMATCH"),
                     "expected HOST_IDENTITY_MISMATCH, got: {mitm_err}"
+                );
+                assert!(
+                    mitm_err.contains(&format!(
+                        "[{} host={unique_hid} old=",
+                        crate::e2ee::HOST_KEY_CHANGED_TAG
+                    )),
+                    "TOFU key-change errors must carry the machine-readable re-trust tag, got: {mitm_err}"
                 );
             })
             .await;

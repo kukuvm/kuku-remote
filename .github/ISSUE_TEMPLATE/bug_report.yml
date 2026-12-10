@@ -1,0 +1,53 @@
+name: Bug Report / 问题反馈
+description: Report a bug or connection/rendering issue in KuKu Remote
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **KuKu Remote**! Never paste passwords, Security PINs, or private Access Keys here.
+  - type: input
+    id: version
+    attributes:
+      label: App Version / 客户端版本号
+      description: 4-segment build version shown in Settings -> About (e.g. 0.1.8.0040)
+      placeholder: "0.1.8.xxxx"
+    validations:
+      required: true
+  - type: dropdown
+    id: controller_os
+    attributes:
+      label: Controller Platform / 主控端系统
+      options:
+        - Windows 10/11 (x64)
+        - macOS (Apple Silicon)
+        - Linux Desktop
+        - Android (full / controller)
+        - iOS / iPadOS
+        - HarmonyOS NEXT
+    validations:
+      required: true
+  - type: dropdown
+    id: target_os
+    attributes:
+      label: Host Target / 被控端类型
+      options:
+        - Windows Desktop
+        - macOS Desktop
+        - Linux Headless Server (kuku-remote-agent)
+        - Android Phone (full / agent)
+        - KuKuVM Android Instance
+        - N/A (Local UI issue)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce & Expected Behavior / 复现步骤与期望表现
+      placeholder: |
+        1. Connect via LAN / P2P / Self-Hosted Relay / Cloud...
+        2. Click...
+        3. Observed...
+    validations:
+      required: true

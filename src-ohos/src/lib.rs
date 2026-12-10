@@ -2696,6 +2696,18 @@ impl OhosRemoteRuntime {
                 save_bookmarks(&self.current_files_dir(), &list);
                 serde_json::to_value(list.clone()).map_err(|e| e.to_string())
             }
+            "reset_host_trust" => {
+                let hid = args
+                    .get("hostId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if hid.is_empty() {
+                    return Err("host_id is required".to_owned());
+                }
+                remove_global_pinned_host_key(hid);
+                Ok(Value::Null)
+            }
             "remove_saved_bookmark" | "remove_host_bookmark" => {
                 let hid = args
                     .get("hostId")
@@ -3505,7 +3517,7 @@ impl OhosRemoteRuntime {
                     .get("targetId")
                     .and_then(Value::as_str)
                     .unwrap_or("display-0");
-                let preset = match args
+                let (preset, implied_height) = match args
                     .get("preset")
                     .and_then(Value::as_str)
                     .unwrap_or("auto")
@@ -3513,24 +3525,37 @@ impl OhosRemoteRuntime {
                     .to_ascii_lowercase()
                     .as_str()
                 {
-                    "ultra" => kuku_proto::StreamQualityPreset::Ultra,
-                    "balanced" => kuku_proto::StreamQualityPreset::Balanced,
-                    "smooth" => kuku_proto::StreamQualityPreset::Smooth,
-                    "low" => kuku_proto::StreamQualityPreset::Low,
-                    "ultra_low" => kuku_proto::StreamQualityPreset::UltraLow,
-                    _ => kuku_proto::StreamQualityPreset::Auto,
+                    "p4k" => (kuku_proto::StreamQualityPreset::Ultra, Some(2160)),
+                    "p2k" => (kuku_proto::StreamQualityPreset::Ultra, Some(1440)),
+                    "ultra" => (kuku_proto::StreamQualityPreset::Ultra, None),
+                    "p1080" | "balanced" => (kuku_proto::StreamQualityPreset::Balanced, Some(1080)),
+                    "p720" | "smooth" | "low" | "ultra_low" => {
+                        (kuku_proto::StreamQualityPreset::Smooth, Some(720))
+                    }
+                    _ => (kuku_proto::StreamQualityPreset::Auto, None),
                 };
                 let max_fps = args.get("maxFps").and_then(Value::as_u64).map(|v| v as u32);
                 let max_height_px = args
                     .get("maxHeightPx")
                     .and_then(Value::as_u64)
-                    .map(|v| v as u32);
+                    .map(|v| v as u32)
+                    .filter(|&h| h > 0)
+                    .or(implied_height)
+                    .map(|h| h.clamp(720, 2160));
                 let bitrate_kbps = args
                     .get("bitrateKbps")
                     .and_then(Value::as_u64)
                     .map(|v| v as u32);
+                let dynamic_fps = args.get("dynamicFps").and_then(Value::as_bool);
                 self.get_client(host_id)?
-                    .set_stream_quality(target_id, preset, max_fps, max_height_px, bitrate_kbps)
+                    .set_stream_quality_ex(
+                        target_id,
+                        preset,
+                        max_fps,
+                        max_height_px,
+                        bitrate_kbps,
+                        dynamic_fps,
+                    )
                     .await?;
                 Ok(Value::Null)
             }

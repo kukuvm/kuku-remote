@@ -1,0 +1,470 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		3026245995B3FC5EBFB26759 /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 8328348C5F2E72A992D23ABF /* QuartzCore.framework */; };
+		475772638584DE21D7C338F3 /* main.mm in Sources */ = {isa = PBXBuildFile; fileRef = F68DC1A3977A439406986554 /* main.mm */; };
+		54B3E4BF41A601FDFA60831C /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = DD7D1071D34BA930F9D3B047 /* MetalKit.framework */; };
+		720758184EE390BFF9C73E86 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B8687F16085A6A71BB777246 /* UIKit.framework */; };
+		882417F80129384D205DD564 /* assets in Resources */ = {isa = PBXBuildFile; fileRef = 369E3D4DE4236A8637450100 /* assets */; };
+		922B23A6C00106218E209FA3 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9698E15C6A40E15C0FC6243F /* WebKit.framework */; };
+		939C042F176DCB095D40E4AA /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = D6B4AA9EB4278EF89BFD4E8B /* LaunchScreen.storyboard */; };
+		99DDF7E963A500140F33BFC7 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = AE70F39AC84487E377EE7341 /* Assets.xcassets */; };
+		9B96A62AB48B7B058F637EFB /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 644258D1964486C45944952E /* Security.framework */; };
+		BB159101399165FEEEB3EA54 /* libapp.a in Frameworks */ = {isa = PBXBuildFile; fileRef = F4F0DDFCF3E5FEB9D71836A0 /* libapp.a */; };
+		D72638978521C893583D2E91 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 137381036C93A56E1144C84B /* Metal.framework */; };
+		FB11F87329D4EC4D653A7DC8 /* CoreGraphics.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 589B2E8F06E2F1026E65E67E /* CoreGraphics.framework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		137381036C93A56E1144C84B /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		283861A507DEF613D1C24478 /* kuku-remote-app_iOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = "kuku-remote-app_iOS.app"; sourceTree = BUILT_PRODUCTS_DIR; };
+		369E3D4DE4236A8637450100 /* assets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = assets; sourceTree = SOURCE_ROOT; };
+		386EF4EA05FA38813E66432B /* macos_capture.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = macos_capture.m; sourceTree = "<group>"; };
+		3A760148135B5B699E34F2F6 /* agent_host.rs */ = {isa = PBXFileReference; path = agent_host.rs; sourceTree = "<group>"; };
+		4EBA1CB65CD942F1FA49EA61 /* kuku-remote-app_iOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = "kuku-remote-app_iOS.entitlements"; sourceTree = "<group>"; };
+		589B2E8F06E2F1026E65E67E /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
+		644258D1964486C45944952E /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		7A1388055C6E1467F1020664 /* main.rs */ = {isa = PBXFileReference; path = main.rs; sourceTree = "<group>"; };
+		8328348C5F2E72A992D23ABF /* QuartzCore.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = QuartzCore.framework; path = System/Library/Frameworks/QuartzCore.framework; sourceTree = SDKROOT; };
+		9698E15C6A40E15C0FC6243F /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
+		A79C60A477F6FF3C498E3BB5 /* frame_ws.rs */ = {isa = PBXFileReference; path = frame_ws.rs; sourceTree = "<group>"; };
+		AE70F39AC84487E377EE7341 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		B33DACAB62257464FC578B5C /* bindings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = bindings.h; sourceTree = "<group>"; };
+		B8687F16085A6A71BB777246 /* UIKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UIKit.framework; path = System/Library/Frameworks/UIKit.framework; sourceTree = SDKROOT; };
+		CB0CC570DC17A96300E229F5 /* desktop_host.rs */ = {isa = PBXFileReference; path = desktop_host.rs; sourceTree = "<group>"; };
+		CE85A13E32B816A5FE2DFB21 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		D6B4AA9EB4278EF89BFD4E8B /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
+		DD7D1071D34BA930F9D3B047 /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
+		E34CE1502D981887279BE5FD /* commands.rs */ = {isa = PBXFileReference; path = commands.rs; sourceTree = "<group>"; };
+		F4F0DDFCF3E5FEB9D71836A0 /* libapp.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libapp.a; sourceTree = "<group>"; };
+		F68DC1A3977A439406986554 /* main.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = main.mm; sourceTree = "<group>"; };
+		FF1ABD1E1D9015D37433113B /* lib.rs */ = {isa = PBXFileReference; path = lib.rs; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		9C9D038EDB53E5801E62B790 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				BB159101399165FEEEB3EA54 /* libapp.a in Frameworks */,
+				FB11F87329D4EC4D653A7DC8 /* CoreGraphics.framework in Frameworks */,
+				D72638978521C893583D2E91 /* Metal.framework in Frameworks */,
+				54B3E4BF41A601FDFA60831C /* MetalKit.framework in Frameworks */,
+				3026245995B3FC5EBFB26759 /* QuartzCore.framework in Frameworks */,
+				9B96A62AB48B7B058F637EFB /* Security.framework in Frameworks */,
+				720758184EE390BFF9C73E86 /* UIKit.framework in Frameworks */,
+				922B23A6C00106218E209FA3 /* WebKit.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		082EA0F1558B7F95D885C284 /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				589B2E8F06E2F1026E65E67E /* CoreGraphics.framework */,
+				F4F0DDFCF3E5FEB9D71836A0 /* libapp.a */,
+				137381036C93A56E1144C84B /* Metal.framework */,
+				DD7D1071D34BA930F9D3B047 /* MetalKit.framework */,
+				8328348C5F2E72A992D23ABF /* QuartzCore.framework */,
+				644258D1964486C45944952E /* Security.framework */,
+				B8687F16085A6A71BB777246 /* UIKit.framework */,
+				9698E15C6A40E15C0FC6243F /* WebKit.framework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		160FDB9F857D220526B3449A /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				283861A507DEF613D1C24478 /* kuku-remote-app_iOS.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		1F515BE73E2773E6C340EBC3 /* kuku-remote-app */ = {
+			isa = PBXGroup;
+			children = (
+				F68DC1A3977A439406986554 /* main.mm */,
+				AA0C2E50D413B652DEE41DB8 /* bindings */,
+			);
+			path = "kuku-remote-app";
+			sourceTree = "<group>";
+		};
+		4C90705B800FA0CC2BB55E23 /* kuku-remote-app_iOS */ = {
+			isa = PBXGroup;
+			children = (
+				CE85A13E32B816A5FE2DFB21 /* Info.plist */,
+				4EBA1CB65CD942F1FA49EA61 /* kuku-remote-app_iOS.entitlements */,
+			);
+			path = "kuku-remote-app_iOS";
+			sourceTree = "<group>";
+		};
+		5F555BE27721313B42B8469B = {
+			isa = PBXGroup;
+			children = (
+				369E3D4DE4236A8637450100 /* assets */,
+				AE70F39AC84487E377EE7341 /* Assets.xcassets */,
+				D6B4AA9EB4278EF89BFD4E8B /* LaunchScreen.storyboard */,
+				DC519871E0FC8069F3F3BB5D /* Externals */,
+				4C90705B800FA0CC2BB55E23 /* kuku-remote-app_iOS */,
+				A96AAF4BD203D5117935BBF6 /* Sources */,
+				EFF839F2A15EA88D9F075F98 /* src */,
+				082EA0F1558B7F95D885C284 /* Frameworks */,
+				160FDB9F857D220526B3449A /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A96AAF4BD203D5117935BBF6 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				1F515BE73E2773E6C340EBC3 /* kuku-remote-app */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		AA0C2E50D413B652DEE41DB8 /* bindings */ = {
+			isa = PBXGroup;
+			children = (
+				B33DACAB62257464FC578B5C /* bindings.h */,
+			);
+			path = bindings;
+			sourceTree = "<group>";
+		};
+		DC519871E0FC8069F3F3BB5D /* Externals */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = Externals;
+			sourceTree = "<group>";
+		};
+		EFF839F2A15EA88D9F075F98 /* src */ = {
+			isa = PBXGroup;
+			children = (
+				3A760148135B5B699E34F2F6 /* agent_host.rs */,
+				E34CE1502D981887279BE5FD /* commands.rs */,
+				CB0CC570DC17A96300E229F5 /* desktop_host.rs */,
+				A79C60A477F6FF3C498E3BB5 /* frame_ws.rs */,
+				FF1ABD1E1D9015D37433113B /* lib.rs */,
+				386EF4EA05FA38813E66432B /* macos_capture.m */,
+				7A1388055C6E1467F1020664 /* main.rs */,
+			);
+			name = src;
+			path = ../../src;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		9A010B6420916FC254200BB0 /* kuku-remote-app_iOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = D42327C2474E3F085D011DF9 /* Build configuration list for PBXNativeTarget "kuku-remote-app_iOS" */;
+			buildPhases = (
+				4C989F6070B6E63890BDC182 /* Build Rust Code */,
+				C5947768800A8F512A1E5659 /* Sources */,
+				E9530CA17F97C4935038FE6B /* Resources */,
+				9C9D038EDB53E5801E62B790 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = "kuku-remote-app_iOS";
+			packageProductDependencies = (
+			);
+			productName = "kuku-remote-app_iOS";
+			productReference = 283861A507DEF613D1C24478 /* kuku-remote-app_iOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		24938DC6276A9ACD73113ACA /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+				};
+			};
+			buildConfigurationList = BD9A126CA583540E93FCE6BB /* Build configuration list for PBXProject "kuku-remote-app" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 5F555BE27721313B42B8469B;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 160FDB9F857D220526B3449A /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				9A010B6420916FC254200BB0 /* kuku-remote-app_iOS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		E9530CA17F97C4935038FE6B /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				99DDF7E963A500140F33BFC7 /* Assets.xcassets in Resources */,
+				939C042F176DCB095D40E4AA /* LaunchScreen.storyboard in Resources */,
+				882417F80129384D205DD564 /* assets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXShellScriptBuildPhase section */
+		4C989F6070B6E63890BDC182 /* Build Rust Code */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+			);
+			name = "Build Rust Code";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+				"$(SRCROOT)/Externals/x86_64/${CONFIGURATION}/libapp.a",
+				"$(SRCROOT)/Externals/arm64/${CONFIGURATION}/libapp.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "pnpm tauri ios xcode-script -v --platform \"${PLATFORM_DISPLAY_NAME:?}\" --sdk-root \"${SDKROOT:?}\" --framework-search-paths \"${FRAMEWORK_SEARCH_PATHS:?}\" --header-search-paths \"${HEADER_SEARCH_PATHS:?}\" --gcc-preprocessor-definitions \"${GCC_PREPROCESSOR_DEFINITIONS:-}\" --configuration \"${CONFIGURATION:?}\" ${FORCE_COLOR} ${ARCHS:?}\n";
+		};
+/* End PBXShellScriptBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		C5947768800A8F512A1E5659 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				475772638584DE21D7C338F3 /* main.mm in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		244B00297263EF5E8D8CB2A8 /* debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = debug;
+		};
+		85B2D27A0034A61E941854DC /* release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES;
+				ARCHS = (
+					arm64,
+				);
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "kuku-remote-app_iOS/kuku-remote-app_iOS.entitlements";
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				ENABLE_BITCODE = NO;
+				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\".\"",
+				);
+				INFOPLIST_FILE = "kuku-remote-app_iOS/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
+				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = com.kukuvm.remote;
+				PRODUCT_NAME = "KuKu Remote";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALID_ARCHS = arm64;
+			};
+			name = release;
+		};
+		C3F6167CBD9B2C60697E7030 /* debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES = YES;
+				ARCHS = (
+					arm64,
+				);
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_ENTITLEMENTS = "kuku-remote-app_iOS/kuku-remote-app_iOS.entitlements";
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				ENABLE_BITCODE = NO;
+				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"\".\"",
+				);
+				INFOPLIST_FILE = "kuku-remote-app_iOS/Info.plist";
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
+				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
+				PRODUCT_BUNDLE_IDENTIFIER = com.kukuvm.remote;
+				PRODUCT_NAME = "KuKu Remote";
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+				VALID_ARCHS = arm64;
+			};
+			name = debug;
+		};
+		FBF031BBAD363993C5DC2CA8 /* release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		BD9A126CA583540E93FCE6BB /* Build configuration list for PBXProject "kuku-remote-app" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				244B00297263EF5E8D8CB2A8 /* debug */,
+				FBF031BBAD363993C5DC2CA8 /* release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = debug;
+		};
+		D42327C2474E3F085D011DF9 /* Build configuration list for PBXNativeTarget "kuku-remote-app_iOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C3F6167CBD9B2C60697E7030 /* debug */,
+				85B2D27A0034A61E941854DC /* release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 24938DC6276A9ACD73113ACA /* Project object */;
+}

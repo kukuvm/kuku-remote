@@ -218,6 +218,116 @@ pub fn apply_windows_prelogin_install_elevated(user_data_dir: &Path) -> Result<(
 }
 
 #[cfg(target_os = "windows")]
+pub(crate) fn stop_and_wait_windows_service_stopped(max_wait_ms: u64) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+        SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_STATUS,
+        SERVICE_STOP, SERVICE_STOPPED,
+    };
+
+    let svc_name: Vec<u16> = WINDOWS_SERVICE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return false;
+        };
+        let Ok(svc) = OpenServiceW(
+            scm,
+            PCWSTR(svc_name.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        ) else {
+            let _ = CloseServiceHandle(scm);
+            return true;
+        };
+        let mut status = SERVICE_STATUS::default();
+        if QueryServiceStatus(svc, &mut status).is_ok() && status.dwCurrentState == SERVICE_STOPPED {
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            return true;
+        }
+        let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+        loop {
+            if QueryServiceStatus(svc, &mut status).is_ok()
+                && status.dwCurrentState == SERVICE_STOPPED
+            {
+                let _ = CloseServiceHandle(svc);
+                let _ = CloseServiceHandle(scm);
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn start_and_wait_windows_service_running(max_wait_ms: u64) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, StartServiceW,
+        SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_STATUS,
+        SERVICE_STOP_PENDING,
+    };
+
+    let svc_name: Vec<u16> = WINDOWS_SERVICE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(max_wait_ms);
+    unsafe {
+        let Ok(scm) = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) else {
+            return false;
+        };
+        let Ok(svc) = OpenServiceW(
+            scm,
+            PCWSTR(svc_name.as_ptr()),
+            SERVICE_START | SERVICE_QUERY_STATUS,
+        ) else {
+            let _ = CloseServiceHandle(scm);
+            return false;
+        };
+        let mut status = SERVICE_STATUS::default();
+        while QueryServiceStatus(svc, &mut status).is_ok()
+            && status.dwCurrentState == SERVICE_STOP_PENDING
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        if QueryServiceStatus(svc, &mut status).is_ok() && status.dwCurrentState == SERVICE_RUNNING {
+            let _ = CloseServiceHandle(svc);
+            let _ = CloseServiceHandle(scm);
+            return true;
+        }
+        let _ = StartServiceW(svc, None);
+        loop {
+            if QueryServiceStatus(svc, &mut status).is_ok()
+                && status.dwCurrentState == SERVICE_RUNNING
+            {
+                let _ = CloseServiceHandle(svc);
+                let _ = CloseServiceHandle(scm);
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        }
+        let _ = CloseServiceHandle(svc);
+        let _ = CloseServiceHandle(scm);
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
 fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -244,7 +354,7 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
             "/t",
             "REG_DWORD",
             "/d",
-            "1",
+            "3",
             "/f",
         ])
         .output();
@@ -252,11 +362,7 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
     let bin_value = format!("\"{exe}\" --windows-service");
     let exists = get_windows_prelogin_status().service_installed;
     if exists {
-        let _ = std::process::Command::new("sc")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["stop", WINDOWS_SERVICE_NAME])
-            .output();
-        std::thread::sleep(std::time::Duration::from_millis(350));
+        let _ = stop_and_wait_windows_service_stopped(5_000);
         let cfg_out = std::process::Command::new("sc")
             .creation_flags(CREATE_NO_WINDOW)
             .args([
@@ -322,18 +428,17 @@ fn apply_windows_service_install_elevated_opt(user_data_dir: Option<&Path>) -> R
             "restart/3000/restart/5000/restart/10000",
         ])
         .output();
-    let _ = std::process::Command::new("sc")
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["start", WINDOWS_SERVICE_NAME])
-        .output();
 
-    let stamp_path = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR).join("service_stamp.json");
-    let stamp = serde_json::json!({
-        "version": kuku_proto::native_build_version(),
-        "exe": exe,
-    });
-    if let Ok(bytes) = serde_json::to_vec(&stamp) {
-        let _ = fs::write(&stamp_path, bytes);
+    let started = start_and_wait_windows_service_running(4_500);
+    if started {
+        let stamp_path = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR).join("service_stamp.json");
+        let stamp = serde_json::json!({
+            "version": kuku_proto::native_build_version(),
+            "exe": exe,
+        });
+        if let Ok(bytes) = serde_json::to_vec(&stamp) {
+            let _ = fs::write(&stamp_path, bytes);
+        }
     }
 
     Ok(())
@@ -358,11 +463,12 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .is_some_and(|v| {
             let v_ver = v.get("version").and_then(|x| x.as_str()).unwrap_or("");
-            let v_exe = v.get("exe").and_then(|x| x.as_str()).unwrap_or("");
+            let v_exe_raw = v.get("exe").and_then(|x| x.as_str()).unwrap_or("");
+            let v_exe = crate::autostart::normalize_windows_exe_path(v_exe_raw);
             v_ver == cur_ver && v_exe.eq_ignore_ascii_case(&cur_exe)
         });
 
-    if st.service_installed && st.service_running && stamp_matches {
+    if st.service_installed && stamp_matches {
         if let Some(dir) = user_data_dir {
             let src_marker = PathBuf::from(WINDOWS_SYSTEM_HOST_DATA_DIR).join(SOURCE_USER_DIR_FILE);
             if !src_marker.is_file() {
@@ -370,7 +476,9 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
                 lock_down_system_host_dir_acl();
             }
         }
-        return;
+        if st.service_running || start_and_wait_windows_service_running(3_500) {
+            return;
+        }
     }
 
     let _ = apply_windows_service_install_elevated_opt(user_data_dir);
@@ -776,19 +884,274 @@ fn report_scm_state(
 }
 
 #[cfg(target_os = "windows")]
-fn spawn_console_system_worker(
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinLuid {
+    low_part: u32,
+    high_part: i32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinLuidAndAttributes {
+    luid: WinLuid,
+    attributes: u32,
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinTokenPrivileges1 {
+    privilege_count: u32,
+    privileges: [WinLuidAndAttributes; 1],
+}
+
+#[cfg(target_os = "windows")]
+#[repr(C)]
+struct WinWtsProcessInfoW {
+    session_id: u32,
+    process_id: u32,
+    p_process_name: *mut u16,
+    p_user_sid: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn LookupPrivilegeValueW(
+        lp_system_name: *const u16,
+        lp_name: *const u16,
+        lp_luid: *mut WinLuid,
+    ) -> i32;
+    fn AdjustTokenPrivileges(
+        token_handle: *mut std::ffi::c_void,
+        disable_all_privileges: i32,
+        new_state: *const WinTokenPrivileges1,
+        buffer_length: u32,
+        previous_state: *mut std::ffi::c_void,
+        return_length: *mut u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "wtsapi32")]
+unsafe extern "system" {
+    fn WTSEnumerateProcessesW(
+        h_server: *mut std::ffi::c_void,
+        reserved: u32,
+        version: u32,
+        pp_process_info: *mut *mut WinWtsProcessInfoW,
+        p_count: *mut u32,
+    ) -> i32;
+    fn WTSFreeMemory(p_memory: *mut std::ffi::c_void);
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetExitCodeProcess(h_process: *mut std::ffi::c_void, lp_exit_code: *mut u32) -> i32;
+    fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn enable_token_privileges(tok: windows::Win32::Foundation::HANDLE) {
+    const SE_PRIVILEGE_ENABLED: u32 = 0x0000_0002;
+    for priv_name in [
+        "SeDebugPrivilege",
+        "SeTcbPrivilege",
+        "SeAssignPrimaryTokenPrivilege",
+        "SeIncreaseQuotaPrivilege",
+    ] {
+        let wide: Vec<u16> = priv_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut luid = WinLuid::default();
+        unsafe {
+            if LookupPrivilegeValueW(std::ptr::null(), wide.as_ptr(), &mut luid) != 0 {
+                let tp = WinTokenPrivileges1 {
+                    privilege_count: 1,
+                    privileges: [WinLuidAndAttributes {
+                        luid,
+                        attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                let _ = AdjustTokenPrivileges(
+                    tok.0,
+                    0,
+                    &tp,
+                    std::mem::size_of::<WinTokenPrivileges1>() as u32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn find_session_winlogon_pid(console_sid: u32) -> Option<u32> {
+    unsafe {
+        let mut p_info: *mut WinWtsProcessInfoW = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        if WTSEnumerateProcessesW(std::ptr::null_mut(), 0, 1, &mut p_info, &mut count) == 0
+            || p_info.is_null()
+        {
+            return None;
+        }
+        let mut found_pid = None;
+        let entries = std::slice::from_raw_parts(p_info, count as usize);
+        for entry in entries {
+            if entry.session_id != console_sid || entry.p_process_name.is_null() {
+                continue;
+            }
+            let mut len = 0usize;
+            while *entry.p_process_name.add(len) != 0 && len < 260 {
+                len += 1;
+            }
+            let name =
+                String::from_utf16_lossy(std::slice::from_raw_parts(entry.p_process_name, len));
+            if name.eq_ignore_ascii_case("winlogon.exe") && entry.process_id > 0 {
+                found_pid = Some(entry.process_id);
+                break;
+            }
+        }
+        WTSFreeMemory(p_info.cast());
+        found_pid
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn duplicate_interactive_session_system_token(
     console_sid: u32,
-    cli_args: &str,
 ) -> Option<windows::Win32::Foundation::HANDLE> {
-    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::Security::{
         DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary,
-        TokenSessionId, TOKEN_ALL_ACCESS,
+        TokenSessionId, TokenUIAccess, TOKEN_ALL_ACCESS, TOKEN_ADJUST_PRIVILEGES, TOKEN_DUPLICATE,
+        TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{
-        CreateProcessAsUserW, GetCurrentProcess, OpenProcessToken, CREATE_NO_WINDOW,
-        PROCESS_INFORMATION, STARTUPINFOW,
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_INFORMATION,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    unsafe {
+        let mut self_tok = HANDLE::default();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut self_tok,
+        )
+        .is_ok()
+        {
+            enable_token_privileges(self_tok);
+            let _ = CloseHandle(self_tok);
+        }
+
+        // Prefer duplicating the interactive session's `winlogon.exe` primary token so the spawned
+        // worker inherits the exact console-session WindowStation / Desktop security context.
+        let mut primary_tok = HANDLE::default();
+        if let Some(wl_pid) = find_session_winlogon_pid(console_sid) {
+            let proc_res = OpenProcess(PROCESS_QUERY_INFORMATION, false, wl_pid)
+                .or_else(|_| OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, wl_pid));
+            if let Ok(wl_proc) = proc_res {
+                let mut wl_tok = HANDLE::default();
+                let opened = OpenProcessToken(
+                    wl_proc,
+                    TOKEN_DUPLICATE | TOKEN_QUERY,
+                    &mut wl_tok,
+                )
+                .is_ok();
+                let _ = CloseHandle(wl_proc);
+                if opened {
+                    let mut cand = HANDLE::default();
+                    if DuplicateTokenEx(
+                        wl_tok,
+                        TOKEN_ALL_ACCESS,
+                        None,
+                        SecurityImpersonation,
+                        TokenPrimary,
+                        &mut cand,
+                    )
+                    .is_ok()
+                    {
+                        primary_tok = cand;
+                    }
+                    let _ = CloseHandle(wl_tok);
+                }
+            }
+        }
+
+        // Fallback: duplicate the current `SYSTEM` token and assign `TokenSessionId = console_sid`.
+        if primary_tok.is_invalid() || primary_tok.0.is_null() {
+            let mut cur_tok = HANDLE::default();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut cur_tok).is_err() {
+                return None;
+            }
+            let mut cand = HANDLE::default();
+            let dup_ok = DuplicateTokenEx(
+                cur_tok,
+                TOKEN_ALL_ACCESS,
+                None,
+                SecurityImpersonation,
+                TokenPrimary,
+                &mut cand,
+            )
+            .is_ok();
+            let _ = CloseHandle(cur_tok);
+            if !dup_ok {
+                return None;
+            }
+            let sid_bytes = console_sid;
+            if SetTokenInformation(
+                cand,
+                TokenSessionId,
+                (&sid_bytes as *const u32) as *const std::ffi::c_void,
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_err()
+            {
+                let _ = CloseHandle(cand);
+                return None;
+            }
+            primary_tok = cand;
+        }
+
+        let ui_access: u32 = 1;
+        let _ = SetTokenInformation(
+            primary_tok,
+            TokenUIAccess,
+            (&ui_access as *const u32) as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        enable_token_privileges(primary_tok);
+        Some(primary_tok)
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn sanitize_desktop_arg(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-' | '.'))
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        "Winlogon".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_console_system_worker_on_desktop(
+    console_sid: u32,
+    desktop_short_name: &str,
+    cli_args: &str,
+) -> Option<(windows::Win32::Foundation::HANDLE, u32)> {
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        CreateProcessAsUserW, CREATE_NO_WINDOW, PROCESS_INFORMATION, STARTUPINFOW,
     };
 
     let exe_raw = std::env::current_exe().ok()?;
@@ -798,43 +1161,14 @@ fn spawn_console_system_worker(
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let mut desktop_w: Vec<u16> = "winsta0\\default"
+    let clean_desk = sanitize_desktop_arg(desktop_short_name);
+    let mut desktop_w: Vec<u16> = format!("winsta0\\{clean_desk}")
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
 
     unsafe {
-        let mut cur_tok = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut cur_tok).is_err() {
-            return None;
-        }
-        let mut dup_tok = HANDLE::default();
-        let dup_ok = DuplicateTokenEx(
-            cur_tok,
-            TOKEN_ALL_ACCESS,
-            None,
-            SecurityImpersonation,
-            TokenPrimary,
-            &mut dup_tok,
-        )
-        .is_ok();
-        let _ = CloseHandle(cur_tok);
-        if !dup_ok {
-            return None;
-        }
-        let sid_bytes = console_sid;
-        if SetTokenInformation(
-            dup_tok,
-            TokenSessionId,
-            (&sid_bytes as *const u32) as *const std::ffi::c_void,
-            std::mem::size_of::<u32>() as u32,
-        )
-        .is_err()
-        {
-            let _ = CloseHandle(dup_tok);
-            return None;
-        }
-
+        let dup_tok = duplicate_interactive_session_system_token(console_sid)?;
         let si = STARTUPINFOW {
             cb: std::mem::size_of::<STARTUPINFOW>() as u32,
             lpDesktop: PWSTR(desktop_w.as_mut_ptr()),
@@ -860,8 +1194,16 @@ fn spawn_console_system_worker(
             return None;
         }
         let _ = CloseHandle(pi.hThread);
-        Some(pi.hProcess)
+        Some((pi.hProcess, pi.dwProcessId))
     }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_console_system_worker(
+    console_sid: u32,
+    cli_args: &str,
+) -> Option<windows::Win32::Foundation::HANDLE> {
+    spawn_console_system_worker_on_desktop(console_sid, "default", cli_args).map(|(h, _)| h)
 }
 
 #[cfg(target_os = "windows")]
@@ -1061,21 +1403,30 @@ struct UacBridgeEndpoint {
     port: u16,
     token_hex: String,
     pid: u32,
+    #[serde(default)]
+    supervisor_pid: u32,
+    #[serde(default)]
+    desktop: String,
 }
 
 #[cfg(target_os = "windows")]
 fn is_pid_alive_win32(pid: u32) -> bool {
-    use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, WAIT_TIMEOUT};
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
-    };
+    use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED};
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    const STILL_ACTIVE_CODE: u32 = 259;
+
     if pid == 0 {
         return false;
     }
     unsafe {
         match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
             Ok(h) => {
-                let alive = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+                // CRITICAL: `PROCESS_QUERY_LIMITED_INFORMATION` permits `GetExitCodeProcess`
+                // (`STILL_ACTIVE == 259`), whereas `WaitForSingleObject` requires `SYNCHRONIZE`
+                // and would fail unconditionally with `WAIT_FAILED` on a `SYSTEM` worker handle!
+                let mut exit_code: u32 = 0;
+                let alive = GetExitCodeProcess(h.0, &mut exit_code) != 0
+                    && exit_code == STILL_ACTIVE_CODE;
                 let _ = CloseHandle(h);
                 alive
             }
@@ -1086,26 +1437,43 @@ fn is_pid_alive_win32(pid: u32) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn load_uac_bridge_endpoint() -> Option<(u16, [u8; 32], u32)> {
+fn read_uac_bridge_endpoint_record() -> Option<UacBridgeEndpoint> {
     let raw = fs::read_to_string(uac_bridge_endpoint_path()).ok()?;
     let ep: UacBridgeEndpoint = serde_json::from_str(&raw).ok()?;
     if ep.port == 0 || !is_pid_alive_win32(ep.pid) {
         return None;
     }
+    Some(ep)
+}
+
+#[cfg(target_os = "windows")]
+fn load_uac_bridge_endpoint() -> Option<(u16, [u8; 32], u32)> {
+    let ep = read_uac_bridge_endpoint_record()?;
     let tok_vec = kuku_proto::hex_decode_vec(&ep.token_hex).ok()?;
     let tok: [u8; 32] = tok_vec.try_into().ok()?;
     Some((ep.port, tok, ep.pid))
 }
 
 #[cfg(target_os = "windows")]
-pub fn uac_helper_pid_if_known() -> Option<u32> {
-    load_uac_bridge_endpoint().map(|(_, _, pid)| pid)
+pub fn uac_protected_pids() -> Vec<u32> {
+    let mut out = Vec::with_capacity(2);
+    if let Some(ep) = read_uac_bridge_endpoint_record() {
+        if ep.pid > 0 {
+            out.push(ep.pid);
+        }
+        if ep.supervisor_pid > 0 && ep.supervisor_pid != ep.pid {
+            out.push(ep.supervisor_pid);
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "windows")]
 #[derive(serde::Serialize, serde::Deserialize)]
 struct UacCaptureReqPayload {
     monitor: crate::desktop_host::DesktopMonitorInfo,
+    #[serde(default)]
+    want_cursor: bool,
     force_full: bool,
 }
 
@@ -1125,6 +1493,7 @@ enum UacInputJob {
 #[cfg(target_os = "windows")]
 struct UacCaptureDispatch {
     monitor: crate::desktop_host::DesktopMonitorInfo,
+    want_cursor: bool,
     force_full: bool,
     reply: std::sync::mpsc::SyncSender<crate::desktop_host::UacHelperCaptureOutcome>,
 }
@@ -1147,6 +1516,7 @@ impl UacDesktopCaptureManager {
     fn capture(
         &mut self,
         monitor: crate::desktop_host::DesktopMonitorInfo,
+        want_cursor: bool,
         force_full: bool,
     ) -> crate::desktop_host::UacHelperCaptureOutcome {
         let cur_desk_opt = crate::desktop_host::query_active_input_desktop_name();
@@ -1161,16 +1531,12 @@ impl UacDesktopCaptureManager {
             let (bind_tx, bind_rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
             std::thread::spawn(move || {
                 // Bind brand-new OS thread (0 HWNDs, 0 hooks) BEFORE any GDI/DXGI call!
-                let Some(actual_desk) =
-                    crate::desktop_host::bind_fresh_thread_to_active_input_desktop()
-                else {
-                    let _ = bind_tx.send(None);
-                    return;
-                };
+                let actual_desk = crate::desktop_host::bind_fresh_thread_to_active_input_desktop()
+                    .unwrap_or_else(|| "Winlogon".to_owned());
                 let _ = bind_tx.send(Some(actual_desk));
                 let mut state = crate::desktop_host::UacBoundCaptureState::new();
                 while let Ok(req) = rx.recv() {
-                    let out = state.capture(&req.monitor, req.force_full);
+                    let out = state.capture(&req.monitor, req.want_cursor, req.force_full);
                     let _ = req.reply.send(out);
                 }
             });
@@ -1190,6 +1556,7 @@ impl UacDesktopCaptureManager {
         if tx
             .send(UacCaptureDispatch {
                 monitor,
+                want_cursor,
                 force_full,
                 reply: rtx,
             })
@@ -1199,7 +1566,7 @@ impl UacDesktopCaptureManager {
             self.bound_desktop.clear();
             return crate::desktop_host::UacHelperCaptureOutcome::Unavailable;
         }
-        match rrx.recv_timeout(std::time::Duration::from_millis(650)) {
+        match rrx.recv_timeout(std::time::Duration::from_millis(750)) {
             Ok(out) => out,
             Err(_) => {
                 self.tx = None;
@@ -1237,12 +1604,8 @@ impl UacDesktopInputManager {
             let (tx, rx) = std::sync::mpsc::sync_channel::<UacInputJob>(32);
             let (bind_tx, bind_rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
             std::thread::spawn(move || {
-                let Some(actual_desk) =
-                    crate::desktop_host::bind_fresh_thread_to_active_input_desktop()
-                else {
-                    let _ = bind_tx.send(None);
-                    return;
-                };
+                let actual_desk = crate::desktop_host::bind_fresh_thread_to_active_input_desktop()
+                    .unwrap_or_else(|| "Winlogon".to_owned());
                 let _ = bind_tx.send(Some(actual_desk));
                 let mut input_state = crate::desktop_host::DesktopInputState::default();
                 while let Ok(job) = rx.recv() {
@@ -1269,7 +1632,7 @@ impl UacDesktopInputManager {
                 crate::desktop_host::release_all_modifiers();
             });
             if let Ok(Some(bound_name)) =
-                bind_rx.recv_timeout(std::time::Duration::from_millis(60))
+                bind_rx.recv_timeout(std::time::Duration::from_millis(80))
             {
                 self.bound_desktop = bound_name;
                 self.tx = Some(tx);
@@ -1299,7 +1662,7 @@ impl UacDesktopInputManager {
             self.bound_desktop.clear();
             return false;
         }
-        match rrx.recv_timeout(std::time::Duration::from_millis(120)) {
+        match rrx.recv_timeout(std::time::Duration::from_millis(150)) {
             Ok(ok) => ok,
             Err(_) => {
                 self.tx = None;
@@ -1322,7 +1685,7 @@ impl UacDesktopInputManager {
             self.bound_desktop.clear();
             return Err("uac_input_worker_disconnected".into());
         }
-        match rrx.recv_timeout(std::time::Duration::from_millis(200)) {
+        match rrx.recv_timeout(std::time::Duration::from_millis(250)) {
             Ok(res) => res,
             Err(_) => {
                 self.tx = None;
@@ -1333,17 +1696,135 @@ impl UacDesktopInputManager {
     }
 }
 
+/// Interactive console-session supervisor (`--uac-helper`): keeps a dedicated child worker process
+/// (`--uac-desktop-worker <desktop> <supervisor_pid>`) pre-warmed and bound at process creation
+/// (`STARTUPINFOW.lpDesktop = "winsta0\\Winlogon"`) with `winlogon.exe`'s `SYSTEM` token, and
+/// recycles the worker cleanly after each Secure Desktop session returns to `Default`.
 #[cfg(target_os = "windows")]
 pub fn run_windows_uac_helper() {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_TIMEOUT};
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    use windows::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+
+    crate::desktop_host::mark_system_desktop_worker_mode();
+    crate::desktop_host::init_worker_dpi_and_timer();
+    let _ = fs::create_dir_all(WINDOWS_SYSTEM_HOST_DATA_DIR);
+    lock_down_system_host_dir_acl();
+
+    let self_pid = std::process::id();
+    let mut own_sid: u32 = 0;
+    let resolved_sid = unsafe {
+        if ProcessIdToSessionId(self_pid, &mut own_sid) != 0 && own_sid != 0 {
+            own_sid
+        } else {
+            WTSGetActiveConsoleSessionId()
+        }
+    };
+    if resolved_sid == 0 || resolved_sid == 0xFFFF_FFFF {
+        return;
+    }
+
+    let mut active_worker: Option<(HANDLE, u32, String)> = None;
+    let mut worker_used_on_secure_desk = false;
+    let mut default_return_ticks: u32 = 0;
+
+    loop {
+        if let Some((h, _pid, _)) = active_worker.as_ref() {
+            let alive = unsafe { WaitForSingleObject(*h, 0) == WAIT_TIMEOUT };
+            if !alive {
+                unsafe {
+                    let _ = CloseHandle(*h);
+                }
+                active_worker = None;
+                worker_used_on_secure_desk = false;
+                default_return_ticks = 0;
+            }
+        }
+
+        let cur_desk = crate::desktop_host::query_active_input_desktop_name();
+        let is_secure = cur_desk
+            .as_deref()
+            .is_some_and(|d| !d.is_empty() && !d.eq_ignore_ascii_case("Default"));
+        let desired_desk = if is_secure {
+            sanitize_desktop_arg(cur_desk.as_deref().unwrap_or("Winlogon"))
+        } else {
+            "Winlogon".to_owned()
+        };
+
+        if is_secure {
+            worker_used_on_secure_desk = true;
+            default_return_ticks = 0;
+            let mismatch = active_worker
+                .as_ref()
+                .is_some_and(|(_, _, d)| !d.eq_ignore_ascii_case(&desired_desk));
+            if mismatch
+                && let Some((h, _, _)) = active_worker.take()
+            {
+                unsafe {
+                    let _ = TerminateProcess(h, 0);
+                    let _ = CloseHandle(h);
+                }
+            }
+        } else if worker_used_on_secure_desk {
+            default_return_ticks = default_return_ticks.saturating_add(1);
+            // Recycle the used Secure-Desktop worker ~240ms after returning to `Default` so all
+            // D3D11/DXGI/DWM/GDI handles from the completed prompt are released and a fresh
+            // `winsta0\Winlogon` worker is pre-warmed for the next prompt.
+            if default_return_ticks >= 4 {
+                if let Some((h, _, _)) = active_worker.take() {
+                    unsafe {
+                        let _ = TerminateProcess(h, 0);
+                        let _ = CloseHandle(h);
+                    }
+                }
+                worker_used_on_secure_desk = false;
+                default_return_ticks = 0;
+            }
+        }
+
+        if active_worker.is_none() {
+            let cli = format!("--uac-desktop-worker {desired_desk} {self_pid}");
+            if let Some((h, child_pid)) =
+                spawn_console_system_worker_on_desktop(resolved_sid, &desired_desk, &cli)
+            {
+                active_worker = Some((h, child_pid, desired_desk));
+            }
+        }
+
+        std::thread::sleep(std::time::Duration::from_millis(60));
+    }
+}
+
+/// Dedicated Secure-Desktop worker (`--uac-desktop-worker <desktop_name> <supervisor_pid>`):
+/// spawned directly onto `winsta0\Winlogon` via `STARTUPINFOW.lpDesktop` with `winlogon.exe`'s
+/// `SYSTEM` primary token (`TokenUIAccess = 1`), serving single-hop authenticated loopback capture
+/// and `SendInput` requests from the user-session KuKu Remote host.
+#[cfg(target_os = "windows")]
+pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
     use rand::RngCore;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     crate::desktop_host::mark_system_desktop_worker_mode();
-    crate::desktop_host::init_process_dpi_awareness();
+    crate::desktop_host::init_worker_dpi_and_timer();
     let _ = fs::create_dir_all(WINDOWS_SYSTEM_HOST_DATA_DIR);
-    lock_down_system_host_dir_acl();
+
+    if supervisor_pid > 0 {
+        let _ = std::thread::Builder::new()
+            .name("kuku-uac-parent-watch".into())
+            .spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if !is_pid_alive_win32(supervisor_pid) {
+                        std::process::exit(0);
+                    }
+                }
+            });
+    }
 
     let Ok(listener) = TcpListener::bind("127.0.0.1:0") else {
         return;
@@ -1358,6 +1839,8 @@ pub fn run_windows_uac_helper() {
         port: local_addr.port(),
         token_hex: kuku_proto::hex_encode(&secret),
         pid: std::process::id(),
+        supervisor_pid,
+        desktop: sanitize_desktop_arg(desktop_name),
     };
     let ep_path = uac_bridge_endpoint_path();
     let tmp_path = ep_path.with_extension("json.tmp");
@@ -1430,7 +1913,7 @@ pub fn run_windows_uac_helper() {
                         };
                         let outcome = cap_ref
                             .lock()
-                            .map(|mut mgr| mgr.capture(req.monitor, req.force_full))
+                            .map(|mut mgr| mgr.capture(req.monitor, req.want_cursor, req.force_full))
                             .unwrap_or(crate::desktop_host::UacHelperCaptureOutcome::Unavailable);
                         match outcome {
                             crate::desktop_host::UacHelperCaptureOutcome::Unchanged => {
@@ -1537,14 +2020,11 @@ fn uac_monotonic_ms() -> u64 {
     EPOCH.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64
 }
 
-/// Fast non-blocking check returning whether the elevated `--uac-helper` loopback bridge is
-/// currently reachable (`0` disk I/O when already connected or within the 200ms negative-cache TTL).
+/// Fast non-blocking check returning whether the Secure-Desktop loopback worker is currently
+/// reachable (`0` disk I/O when already connected or within the 200ms negative-cache TTL).
 #[cfg(target_os = "windows")]
 pub fn is_uac_bridge_available_fast() -> bool {
     use std::sync::atomic::Ordering;
-    if !crate::desktop_host::is_process_elevated() {
-        return false;
-    }
     if let Some(lk) = UAC_CAPTURE_CLIENT_CONN.get()
         && let Ok(g) = lk.lock()
         && g.is_some()
@@ -1575,11 +2055,9 @@ where
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
     use std::sync::atomic::Ordering;
 
-    if !crate::desktop_host::is_process_elevated() {
-        return None;
-    }
     let lock = slot_cell.get_or_init(|| std::sync::Mutex::new(None));
     let mut guard = lock.lock().ok()?;
+    let mut had_stale_cached_conn = false;
 
     // Fast path: reuse live authenticated loopback socket with 0 disk I/O!
     if let Some(slot) = guard.as_mut() {
@@ -1587,16 +2065,20 @@ where
             Ok(val) => return Some(val),
             Err(_) => {
                 *guard = None;
+                had_stale_cached_conn = true;
             }
         }
     }
 
     // Bounded negative-cache backoff (80ms) so VBlank & Input threads NEVER stall when
-    // `--uac-helper` is absent or restarting.
+    // `--uac-desktop-worker` is absent, while bypassing backoff when rolling over from a
+    // freshly recycled worker socket.
     let now_ms = uac_monotonic_ms().max(1);
-    let last_fail = UAC_LAST_CONNECT_FAIL_MS.load(Ordering::Relaxed);
-    if last_fail > 0 && now_ms.saturating_sub(last_fail) < 80 {
-        return None;
+    if !had_stale_cached_conn {
+        let last_fail = UAC_LAST_CONNECT_FAIL_MS.load(Ordering::Relaxed);
+        if last_fail > 0 && now_ms.saturating_sub(last_fail) < 80 {
+            return None;
+        }
     }
 
     let Some((port, token, _)) = load_uac_bridge_endpoint() else {
@@ -1638,15 +2120,14 @@ where
 #[cfg(target_os = "windows")]
 pub fn uac_bridge_capture_monitor(
     monitor: &crate::desktop_host::DesktopMonitorInfo,
+    want_cursor: bool,
     force_full: bool,
 ) -> Option<crate::desktop_host::UacHelperCaptureOutcome> {
     use std::io::{Read, Write};
 
-    if !crate::desktop_host::is_process_elevated() {
-        return None;
-    }
     let payload = serde_json::to_vec(&UacCaptureReqPayload {
         monitor: monitor.clone(),
+        want_cursor,
         force_full,
     })
     .ok()?;
@@ -1654,7 +2135,7 @@ pub fn uac_bridge_capture_monitor(
     req_hdr[0] = UAC_OP_CAPTURE;
     req_hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
 
-    with_uac_bridge_stream(&UAC_CAPTURE_CLIENT_CONN, 750, |stream| {
+    with_uac_bridge_stream(&UAC_CAPTURE_CLIENT_CONN, 850, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(&payload)?;
         let mut tag = [0u8; 1];
@@ -1691,9 +2172,6 @@ pub fn uac_bridge_dispatch_input(
 ) -> bool {
     use std::io::{Read, Write};
 
-    if !crate::desktop_host::is_process_elevated() {
-        return false;
-    }
     let Ok(mon_bytes) = serde_json::to_vec(monitor) else {
         return false;
     };
@@ -1704,7 +2182,7 @@ pub fn uac_bridge_dispatch_input(
     req_hdr[1..5].copy_from_slice(&(total_len as u32).to_le_bytes());
     let mlen_le = (mon_bytes.len() as u32).to_le_bytes();
 
-    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, 100, |stream| {
+    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, 160, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(&mlen_le)?;
         stream.write_all(&mon_bytes)?;
@@ -1720,15 +2198,12 @@ pub fn uac_bridge_dispatch_input(
 pub fn uac_bridge_send_key_combo(combo: &str) -> Option<Result<String, String>> {
     use std::io::{Read, Write};
 
-    if !crate::desktop_host::is_process_elevated() {
-        return None;
-    }
     let cb = combo.as_bytes();
     let mut req_hdr = [0u8; 5];
     req_hdr[0] = UAC_OP_COMBO;
     req_hdr[1..5].copy_from_slice(&(cb.len() as u32).to_le_bytes());
 
-    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, 200, |stream| {
+    with_uac_bridge_stream(&UAC_INPUT_CLIENT_CONN, 260, |stream| {
         stream.write_all(&req_hdr)?;
         stream.write_all(cb)?;
         let mut rhdr = [0u8; 5];
@@ -1751,4 +2226,18 @@ pub fn uac_bridge_send_key_combo(combo: &str) -> Option<Result<String, String>> 
             Ok(Err(s))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_desktop_arg_preserves_winlogon_and_strips_separators() {
+        assert_eq!(sanitize_desktop_arg("Winlogon"), "Winlogon");
+        assert_eq!(sanitize_desktop_arg("default"), "default");
+        assert_eq!(sanitize_desktop_arg("  Custom_Desk-1.0  "), "Custom_Desk-1.0");
+        assert_eq!(sanitize_desktop_arg("winsta0\\Winlogon\" --bad"), "winsta0Winlogon--bad");
+        assert_eq!(sanitize_desktop_arg("   "), "Winlogon");
+    }
 }
