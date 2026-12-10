@@ -140,6 +140,9 @@ export class CrispFrameRenderer {
     this.pixelated = pixelated;
     if (this.ctx2d) {
       this.ctx2d.imageSmoothingEnabled = !pixelated;
+      if (!pixelated) {
+        this.ctx2d.imageSmoothingQuality = "high";
+      }
     }
     this.syncWebGLFilter(pixelated);
     if (prev !== pixelated && this.texW > 0 && this.texH > 0) {
@@ -336,7 +339,11 @@ export class CrispFrameRenderer {
         this.canvas.getContext("2d"));
     if (!ctx) return false;
     this.ctx2d = ctx;
-    ctx.imageSmoothingEnabled = !this.resolveIsPixelated();
+    const isPix = this.resolveIsPixelated();
+    ctx.imageSmoothingEnabled = !isPix;
+    if (!isPix) {
+      ctx.imageSmoothingQuality = "high";
+    }
     try {
       ctx.drawImage(srcCanvas, 0, 0, w, h);
       return true;
@@ -664,6 +671,9 @@ export class CrispFrameRenderer {
     if (ctx && byteLen > 0 && byteOffset + byteLen <= buf.byteLength) {
       this.ctx2d = ctx;
       ctx.imageSmoothingEnabled = !isPix;
+      if (!isPix) {
+        ctx.imageSmoothingQuality = "high";
+      }
       if (
         !this.reusableImageData ||
         this.reusableImageData.width !== targetW ||
@@ -752,7 +762,7 @@ export class CrispFrameRenderer {
       if (this.ctx2d) {
         this.ctx2d.imageSmoothingEnabled = !isPix;
         if (!isPix) {
-          this.ctx2d.imageSmoothingQuality = "medium";
+          this.ctx2d.imageSmoothingQuality = "high";
         }
         this.ctx2d.drawImage(frame as unknown as CanvasImageSource, 0, 0, w, h);
       }

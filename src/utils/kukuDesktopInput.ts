@@ -24,6 +24,76 @@ export const DEFAULT_VIEWPORT: ViewportTransform = {
   panY: 0,
 };
 
+export interface LayoutBoxZoomStyle {
+  position: "relative" | "absolute";
+  width: string;
+  height: string;
+  left: string;
+  top: string;
+  transform?: string;
+}
+
+/**
+ * Computes layout-box CSS resizing + pure `translate3d` pan (zero CSS `scale()`) so mobile WebKit
+ * (`WKWebView` on iOS) composites zoomed `<canvas>` elements at full zoomed physical resolution
+ * instead of rasterizing at the small unzoomed `fitW x fitH` layout box.
+ */
+export function computeLayoutBoxZoomStyle(vp: ViewportTransform): LayoutBoxZoomStyle {
+  const hasZoom = vp.zoom > 1.005;
+  const hasPan = Math.abs(vp.panX) > 0.005 || Math.abs(vp.panY) > 0.005;
+  if (!hasZoom && !hasPan) {
+    return {
+      position: "relative",
+      width: "100%",
+      height: "100%",
+      left: "0",
+      top: "0",
+      transform: undefined,
+    };
+  }
+  const zoom = Math.max(1, vp.zoom);
+  return {
+    position: "absolute",
+    width: `${zoom * 100}%`,
+    height: `${zoom * 100}%`,
+    left: `${-(zoom - 1) * 50}%`,
+    top: `${-(zoom - 1) * 50}%`,
+    transform: hasPan ? `translate3d(${vp.panX * 100}%, ${vp.panY * 100}%, 0)` : undefined,
+  };
+}
+
+/**
+ * Imperatively applies {@link computeLayoutBoxZoomStyle} to a stage transform wrapper element
+ * during high-frequency mobile pinch/pan gestures without triggering React re-renders.
+ */
+export function applyLayoutBoxZoomToElement(
+  el: HTMLElement | null | undefined,
+  vp: ViewportTransform
+): void {
+  if (!el) return;
+  const css = computeLayoutBoxZoomStyle(vp);
+  el.style.position = css.position;
+  el.style.width = css.width;
+  el.style.height = css.height;
+  el.style.left = css.left;
+  el.style.top = css.top;
+  el.style.transform = css.transform ?? "";
+}
+
+/**
+ * Determines whether mobile desktop-stage rendering should switch to nearest-neighbor (`pixelated`)
+ * sampling based on effective physical device pixels per remote pixel and pinch zoom level.
+ */
+export function isMobileCrispPixelated(mobilePhysScale: number, zoom: number): boolean {
+  if (!Number.isFinite(mobilePhysScale) || mobilePhysScale <= 0) return false;
+  if (mobilePhysScale >= 1.95) return true;
+  if (zoom >= 1.25) {
+    const nearestInt = Math.round(mobilePhysScale);
+    return nearestInt >= 1 && Math.abs(mobilePhysScale - nearestInt) <= 0.04;
+  }
+  return false;
+}
+
 export function clampViewport(
   v: ViewportTransform,
   boxWidth = 0,

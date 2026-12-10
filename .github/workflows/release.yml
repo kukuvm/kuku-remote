@@ -29,6 +29,7 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      is_partial: ${{ steps.meta.outputs.is_partial }}
       want_ui: ${{ steps.meta.outputs.want_ui }}
       want_web_remote: ${{ steps.meta.outputs.want_web_remote }}
       want_macos: ${{ steps.meta.outputs.want_macos }}
@@ -58,12 +59,12 @@ jobs:
           set -euo pipefail
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             RAW_TAG="${{ inputs.release_tag }}"
-            RAW_PLATS="${{ inputs.platforms }}"
+            RAW_PLATS="$(printf '%s' "${{ inputs.platforms }}" | tr '[:upper:]' '[:lower:]')"
           else
             RAW_TAG="${GITHUB_REF_NAME}"
             TAG_ANNOT="$(git tag -l --format='%(contents:subject)' "$RAW_TAG" 2>/dev/null || true)"
-            if [[ "$TAG_ANNOT" =~ \[only:([a-z0-9_,-]+)\] ]]; then
-              RAW_PLATS="${BASH_REMATCH[1]}"
+            if [[ "$TAG_ANNOT" =~ \[only:([a-zA-Z0-9_,-]+)\] ]]; then
+              RAW_PLATS="$(printf '%s' "${BASH_REMATCH[1]}" | tr '[:upper:]' '[:lower:]')"
             else
               RAW_PLATS="all"
             fi
@@ -84,6 +85,7 @@ jobs:
               return "true" if ("all" in t or any(n in t for n in names)) else "false"
           print(f"tag={tag}")
           print(f"version={ver}")
+          print(f"is_partial={'false' if 'all' in t else 'true'}")
           print(f"want_ui={has('ui', 'macos', 'core', 'core-macos', 'windows', 'core-windows', 'linux', 'core-linux', 'android', 'android-full')}")
           print(f"want_web_remote={has('web-remote')}")
           print(f"want_macos={has('macos')}")
@@ -664,7 +666,16 @@ jobs:
         needs.build-windows-x64.result == 'success' ||
         needs.build-linux-x64.result == 'success' ||
         needs.build-linux-arm64-agent.result == 'success' ||
-        needs.build-android-flavors.result == 'success'
+        needs.build-android-flavors.result == 'success' ||
+        (
+          (needs.gate-and-ui.outputs.want_ui == 'true' || needs.gate-and-ui.outputs.want_web_remote == 'true') &&
+          needs.build-macos-arm64.result == 'skipped' &&
+          needs.build-ios-arm64.result == 'skipped' &&
+          needs.build-windows-x64.result == 'skipped' &&
+          needs.build-linux-x64.result == 'skipped' &&
+          needs.build-linux-arm64-agent.result == 'skipped' &&
+          needs.build-android-flavors.result == 'skipped'
+        )
       )
     runs-on: ubuntu-24.04
     permissions:
@@ -731,16 +742,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.gate-and-ui.outputs.tag }}
           REL_TITLE: "KuKu Remote ${{ needs.gate-and-ui.outputs.tag }}"
+          IS_PARTIAL: ${{ needs.gate-and-ui.outputs.is_partial }}
         run: |
           set -euo pipefail
+          LATEST_FLAG=()
+          if [[ "${IS_PARTIAL:-false}" == "true" ]]; then
+            LATEST_FLAG+=(--latest=false)
+          fi
           for attempt in 1 2 3; do
             if gh release view "$TAG" >/dev/null 2>&1; then
-              if gh release edit "$TAG" --title "$REL_TITLE" --notes-file release-body.md && \
+              if gh release edit "$TAG" --title "$REL_TITLE" --notes-file release-body.md "${LATEST_FLAG[@]+"${LATEST_FLAG[@]}"}" && \
                  gh release upload "$TAG" release-files/* --clobber; then
                 exit 0
               fi
             else
-              if gh release create "$TAG" release-files/* --title "$REL_TITLE" --notes-file release-body.md --generate-notes; then
+              if gh release create "$TAG" release-files/* --title "$REL_TITLE" --notes-file release-body.md --generate-notes "${LATEST_FLAG[@]+"${LATEST_FLAG[@]}"}"; then
                 exit 0
               fi
             fi

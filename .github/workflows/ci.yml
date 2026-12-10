@@ -14,8 +14,78 @@ env:
   KUKU_COMMUNITY_BUILD: "1"
 
 jobs:
-  frontend-and-linux:
-    name: Frontend i18n + Linux & Android 3-Flavor Clippy (-D warnings)
+  gate:
+    name: CI Scope Gate
+    runs-on: ubuntu-24.04
+    outputs:
+      targets: ${{ steps.parse.outputs.targets }}
+      run_frontend: ${{ steps.parse.outputs.run_frontend }}
+      run_linux_android: ${{ steps.parse.outputs.run_linux_android }}
+      run_macos: ${{ steps.parse.outputs.run_macos }}
+      run_windows: ${{ steps.parse.outputs.run_windows }}
+    steps:
+      - name: Parse [only:<targets>] from commit message
+        id: parse
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          HEAD_COMMIT_MSG: ${{ github.event.head_commit.message }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import os, re
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          msg = os.environ.get("HEAD_COMMIT_MSG", "")
+          raw = "all"
+          if event_name == "push":
+              m = re.search(r"\[only:([a-zA-Z0-9_,-]+)\]", msg)
+              if m:
+                  raw = m.group(1)
+
+          ordered = list(dict.fromkeys(x.strip().lower() for x in raw.split(",") if x.strip()))
+          if not ordered or "all" in ordered:
+              tokens = {"all"}
+              targets = "all"
+          else:
+              tokens = set(ordered)
+              targets = ",".join(ordered)
+
+          def has(*names):
+              return "true" if ("all" in tokens or any(n in tokens for n in names)) else "false"
+
+          print(f"targets={targets}")
+          print("run_frontend=true")
+          print(f"run_linux_android={has('linux', 'core', 'core-linux', 'android', 'android-full', 'ui', 'web-remote')}")
+          print(f"run_macos={has('macos', 'core', 'core-macos')}")
+          print(f"run_windows={has('windows', 'core', 'core-windows')}")
+          PY
+
+  frontend-gate:
+    name: Frontend i18n + Vite Build Gate (Tauri + Web)
+    needs: gate
+    if: needs.gate.outputs.run_frontend == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Frontend i18n & Vite (Tauri + Web) build gate
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run i18n:check
+          pnpm run build
+          pnpm run build:web
+
+  linux-and-android:
+    name: Linux & Android 3-Flavor Clippy (-D warnings)
+    needs: gate
+    if: needs.gate.outputs.run_linux_android == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -85,6 +155,8 @@ jobs:
 
   macos-check:
     name: macOS Apple Silicon Clippy (-D warnings)
+    needs: gate
+    if: needs.gate.outputs.run_macos == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -112,6 +184,8 @@ jobs:
 
   windows-check:
     name: Windows x64 MSVC Clippy (-D warnings)
+    needs: gate
+    if: needs.gate.outputs.run_windows == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4

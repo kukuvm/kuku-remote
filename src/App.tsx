@@ -32,6 +32,7 @@ import {
   keyboardEventModifiersMask,
 } from "./utils/hidKeyMap";
 import {
+  applyLayoutBoxZoomToElement,
   autoPanForCursor,
   clampViewport,
   clientToRemoteNorm,
@@ -376,6 +377,8 @@ export default function App() {
   const [desktopTouchMode, setDesktopTouchMode] = useState<DesktopTouchMode>("trackpad");
   const [viewport, setViewport] = useState<ViewportTransform>(DEFAULT_VIEWPORT);
   const viewportRef = useRef<ViewportTransform>(DEFAULT_VIEWPORT);
+  const committedViewportRef = useRef<ViewportTransform>(DEFAULT_VIEWPORT);
+  committedViewportRef.current = viewport;
   const [virtualCursor, setVirtualCursor] = useState<{
     x: number;
     y: number;
@@ -3855,7 +3858,7 @@ export default function App() {
       viewportRef.current = DEFAULT_VIEWPORT;
       setViewport(DEFAULT_VIEWPORT);
       if (stageTransformDomRef.current) {
-        stageTransformDomRef.current.style.transform = "";
+        applyLayoutBoxZoomToElement(stageTransformDomRef.current, DEFAULT_VIEWPORT);
       }
       if (virtualCursorDomRef.current) {
         virtualCursorDomRef.current.style.transform = "scale(1)";
@@ -4891,23 +4894,19 @@ export default function App() {
           const prev = viewportRef.current;
           const clamped = clampViewport(next, effBoxW, effBoxH, effWrapW, effWrapH);
           viewportRef.current = clamped;
-          if (stageTransformDomRef.current) {
-            const hasXform =
-              clamped.zoom > 1.005 ||
-              Math.abs(clamped.panX) > 0.005 ||
-              Math.abs(clamped.panY) > 0.005;
-            stageTransformDomRef.current.style.transform = hasXform
-              ? `scale(${clamped.zoom}) translate3d(${clamped.panX * 100}%, ${clamped.panY * 100}%, 0)`
-              : "";
+          if (stageTransformDomRef.current && !stageMetricsRef.current) {
+            applyLayoutBoxZoomToElement(stageTransformDomRef.current, clamped);
           }
           if (virtualCursorDomRef.current) {
-            virtualCursorDomRef.current.style.transform = `scale(${1 / Math.max(1, clamped.zoom)})`;
+            virtualCursorDomRef.current.style.transform = "scale(1)";
           }
           if (
             commitReactState ||
             !stageTransformDomRef.current ||
-            (prev.zoom > 1.02) !== (clamped.zoom > 1.02)
+            (prev.zoom > 1.02) !== (clamped.zoom > 1.02) ||
+            Math.abs(committedViewportRef.current.zoom - clamped.zoom) >= 0.05
           ) {
+            committedViewportRef.current = clamped;
             setViewport(clamped);
           }
         };
@@ -6192,11 +6191,12 @@ export default function App() {
   const handleResetViewport = useCallback(() => {
     viewportRef.current = DEFAULT_VIEWPORT;
     if (stageTransformDomRef.current) {
-      stageTransformDomRef.current.style.transform = "";
+      applyLayoutBoxZoomToElement(stageTransformDomRef.current, DEFAULT_VIEWPORT);
     }
     if (virtualCursorDomRef.current) {
       virtualCursorDomRef.current.style.transform = "scale(1)";
     }
+    committedViewportRef.current = DEFAULT_VIEWPORT;
     setViewport(DEFAULT_VIEWPORT);
     stageViewportStateRef.current = DEFAULT_STAGE_VIEWPORT_STATE;
     setStageViewportState(DEFAULT_STAGE_VIEWPORT_STATE);

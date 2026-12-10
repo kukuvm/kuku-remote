@@ -833,6 +833,10 @@ select {
   touch-action: none;
 }
 
+canvas[data-crisp-webkit="1"] {
+  image-rendering: -webkit-optimize-contrast;
+}
+
 /* KuKu-Remote Immersive Full-Screen Mobile Stage (zero rounded corners, full-bleed pinch zoom,
    translucent floating mouse buttons/scroll strip, and sleek 4-item bottom bar) */
 .kr-kuku-bottom-bar,

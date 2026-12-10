@@ -298,7 +298,31 @@ if [[ "$TARGET_VERSION" == "latest" ]]; then
   VER_PATH="latest"
   BOOT_JSON="$(fetch_url_text "${CONTROL_URL}/v1/site/bootstrap?channel=stable")"
   if [[ -n "$BOOT_JSON" ]]; then
-    RESOLVED_VER="$(printf '%s' "$BOOT_JSON" | grep -oE '"version"[[:space:]]*:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -n 1 || true)"
+    if command -v python3 >/dev/null 2>&1; then
+      RESOLVED_VER="$(printf '%s' "$BOOT_JSON" | python3 -c '
+import json, sys
+try:
+    data = json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+rels = data.get("remoteReleases") or data.get("remote_releases") or []
+by_plat = {}
+for item in rels:
+    if not isinstance(item, dict):
+        continue
+    plat = str(item.get("platform") or "").strip().lower()
+    ver = str(item.get("version") or "").strip()
+    if plat in ("linux-x64", "linux-deb", "linux-agent") and ver:
+        by_plat.setdefault(plat, ver)
+for preferred in ("linux-x64", "linux-deb", "linux-agent"):
+    if preferred in by_plat:
+        print(by_plat[preferred])
+        break
+' 2>/dev/null || true)"
+    fi
+    if [[ -z "$RESOLVED_VER" ]]; then
+      RESOLVED_VER="$(printf '%s' "$BOOT_JSON" | tr -d '\r\n' | tr '{' '\n' | grep -E '"platform"[[:space:]]*:[[:space:]]*"linux-(x64|deb|agent)"' | grep -oE '"version"[[:space:]]*:[[:space:]]*"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+"' | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' | sort -t. -k1,1n -k2,2n -k3,3n -k4,4n | tail -n 1 || true)"
+    fi
   fi
 else
   VER_PATH="v${TARGET_VERSION}"

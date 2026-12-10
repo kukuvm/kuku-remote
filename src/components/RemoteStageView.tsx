@@ -7,7 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
-import { capturePointerSafe, remoteApi } from "../api/remote";
+import { capturePointerSafe, isIosClient, remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
@@ -18,7 +18,13 @@ import type {
   RemoteTargetSummary,
   StreamQualityPreset,
 } from "../types/remote";
-import type { DesktopTouchMode, ViewportTransform } from "../utils/kukuDesktopInput";
+import {
+  computeLayoutBoxZoomStyle,
+  DEFAULT_VIEWPORT,
+  isMobileCrispPixelated,
+  type DesktopTouchMode,
+  type ViewportTransform,
+} from "../utils/kukuDesktopInput";
 import {
   clampStagePanOffset,
   computeStageViewportMetrics,
@@ -1117,7 +1123,49 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onChangeStagePanOffset,
   ]);
 
-  const isPixelatedNow = Boolean(desktopStageMetrics?.isPixelated);
+  const useDesktopViewportEngine = Boolean(desktopStageMetrics);
+  const activeFitBox = (() => {
+    if (fitWindowResolution && !cssRotated90) {
+      return null;
+    }
+    if (displayFrameSize.width > 0 && displayFrameSize.height > 0) {
+      const fitScale = Math.min(
+        displayFrameSize.width / activeFrameW,
+        displayFrameSize.height / activeFrameH
+      );
+      const fitW = Math.max(
+        1,
+        Math.min(displayFrameSize.width, Math.round(activeFrameW * fitScale))
+      );
+      const fitH = Math.max(
+        1,
+        Math.min(
+          displayFrameSize.height,
+          Math.round((fitW * activeFrameH) / Math.max(1, activeFrameW))
+        )
+      );
+      return { width: fitW, height: fitH };
+    }
+    return null;
+  })();
+
+  const effFitW =
+    activeFitBox?.width ??
+    (fitWindowResolution && !cssRotated90 && displayFrameSize.width > 0
+      ? displayFrameSize.width
+      : (() => {
+          if (typeof window === "undefined") return 390;
+          const fbW = Math.max(1, cssRotated90 ? window.innerHeight : window.innerWidth);
+          const fbH = Math.max(1, cssRotated90 ? window.innerWidth : window.innerHeight);
+          const fitScale = Math.min(fbW / activeFrameW, fbH / activeFrameH);
+          return Math.max(1, Math.round(activeFrameW * fitScale));
+        })());
+
+  const liveVp = viewportLiveRef?.current ?? viewport;
+  const mobilePhysScale = (effFitW * liveVp.zoom * liveDpr) / activeFrameW;
+  const isPixelatedNow = useDesktopViewportEngine
+    ? Boolean(desktopStageMetrics?.isPixelated)
+    : isDesktopTarget && isMobileCrispPixelated(mobilePhysScale, liveVp.zoom);
   useEffect(() => {
     onPixelatedChange?.(isPixelatedNow);
   }, [isPixelatedNow, onPixelatedChange]);
@@ -2003,19 +2051,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               position: "relative" as const,
                             };
                           }
-                          if (displayFrameSize.width > 0 && displayFrameSize.height > 0) {
-                            const fitScale = Math.min(
-                              displayFrameSize.width / frameW,
-                              displayFrameSize.height / frameH
-                            );
-                            const fitW = Math.max(1, Math.floor(frameW * fitScale));
-                            const fitH = Math.max(1, Math.floor(frameH * fitScale));
+                          if (activeFitBox) {
                             return {
-                              width: `${fitW}px`,
-                              height: `${fitH}px`,
+                              width: `${activeFitBox.width}px`,
+                              height: `${activeFitBox.height}px`,
                               maxWidth: "100%",
                               maxHeight: "100%",
                               flexShrink: 0,
+                              overflow: isDesktopTarget ? ("visible" as const) : undefined,
                               background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
                               position: "relative" as const,
                             };
@@ -2026,6 +2069,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             maxWidth: "100%",
                             maxHeight: "100%",
                             flexShrink: 0,
+                            overflow: isDesktopTarget ? ("visible" as const) : undefined,
                             background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
                             position: "relative" as const,
                           };
@@ -2033,7 +2077,6 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   }
                 >
                   {(() => {
-                    const liveVp = viewportLiveRef?.current ?? viewport;
                     const liveVc = virtualCursorLiveRef?.current ?? virtualCursor;
                     const virtualCursorCssShape =
                       remoteCursorCss && remoteCursorCss !== "none" ? remoteCursorCss : "default";
@@ -2046,25 +2089,15 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       : remoteCursorCss && remoteCursorCss !== "none"
                       ? remoteCursorCss
                       : "default";
-                    const useDesktopViewportEngine = Boolean(desktopStageMetrics);
-                    const isPix = Boolean(desktopStageMetrics?.isPixelated);
+                    const isPix = isPixelatedNow;
+                    const isCrispWebkit = isIosClient() && !isPix;
+                    const stageZoomCss = computeLayoutBoxZoomStyle(
+                      !useDesktopViewportEngine && isDesktopTarget ? liveVp : DEFAULT_VIEWPORT
+                    );
                     return (
                       <div
                         ref={stageTransformDomRef}
-                        style={{
-                          width: "100%",
-                          height: "100%",
-                          position: "relative",
-                          transformOrigin: "center center",
-                          transform:
-                            !useDesktopViewportEngine &&
-                            isDesktopTarget &&
-                            (liveVp.zoom > 1.005 ||
-                              Math.abs(liveVp.panX) > 0.005 ||
-                              Math.abs(liveVp.panY) > 0.005)
-                              ? `scale(${liveVp.zoom}) translate3d(${liveVp.panX * 100}%, ${liveVp.panY * 100}%, 0)`
-                              : undefined,
-                        }}
+                        style={stageZoomCss}
                       >
                         <canvas
                           key={canvasKey}
@@ -2075,6 +2108,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               : "0"
                           }
                           data-pixelated={isPix ? "1" : "0"}
+                          data-crisp-webkit={isCrispWebkit ? "1" : "0"}
                           style={{
                             width: "100%",
                             height: "100%",
@@ -2083,7 +2117,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               useDesktopViewportEngine || (fitWindowResolution && !cssRotated90)
                                 ? "fill"
                                 : "contain",
-                            imageRendering: isPix ? "pixelated" : "auto",
+                            imageRendering: isPix
+                              ? "pixelated"
+                              : isCrispWebkit
+                              ? undefined
+                              : "auto",
                             background: "transparent",
                             touchAction: "none",
                             cursor: isDesktopTarget ? desktopCanvasCursor : "default",
@@ -2104,7 +2142,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 top: `${liveVc.y * 100}%`,
                                 pointerEvents: "none",
                                 zIndex: 6,
-                                transform: `scale(${1 / Math.max(1, liveVp.zoom)})`,
+                                transform: "scale(1)",
                                 transformOrigin: "0 0",
                               }}
                             >

@@ -1,27 +1,21 @@
-# KuKu Remote `v0.1.8.0072` (2026-12-11)
+# KuKu Remote `v0.1.8.0073` (2026-12-11)
 
-**Seamless In-Session Host Update Handoff, Zero-Blackout Frame Hold & CI Gate Alignment**  
-*远控会话内无感升级交接（末帧防黑屏 / <1.5s 免密恢复 / 全端 OTA 优化与 CI 校准）*
+**Fix Blurry iOS Rendering Across All Qualities & Scoped iOS Release**  
+*彻底修复 iOS 全画质模糊并完成 iOS 单端定向发版*
 
 ### 🐛 Bug Fixes
-- **`ui`**: Fixed canvas blackout during transient reconnects and host restarts by preserving last rendered pixels across CrispFrameRenderer.dispose, replacing the blocking reconnect backdrop with a non-blocking Handoff Hold status pill during the 15s update window, tightening backoff (80ms -> 150ms -> 250ms), adding in-session host OTA controls to desktop/mobile bars, and guarding active sessions against disruptive ui_hot auto-reloads.
-- **`ota`**: Resolved OTA updater edge cases (deferred background UI version bump, 5xx proxy no_proxy fallback, Windows parallel handle drain, stale staging sweeps, fail-closed security gates), implemented Windows request_h264_keyframe() and safer hooks.nsh/taskkill handling, and fixed a strict clippy::needless_bool lint in kuku-remote client tests alongside CI workflow/pipeline transient EOF hardening.
+- **`ios`**: Fixed severe blurriness across Original and all quality presets on iOS WKWebView: replaced CSS transform: scale(zoom) on the mobile stage container with true CSS layout-box resizing (zoom * 100% dimensions + pure translate3d panning without scale()), preventing Apple CoreAnimation from pre-rasterizing the unzoomed canvas before stretching it while preserving exact touch coordinate mapping and virtual cursor scale.
+- **`ui`**: Enabled crisp mobile canvas sampling across iOS and Android: applied Safari -webkit-optimize-contrast rendering when unzoomed or at fractional zoom, switched to pixelated on high/integer physical magnification (>=1.95x), and upgraded 2D Canvas imageSmoothingQuality from medium to high.
 
 ### ✨ Improvements & Architecture
-- **`protocol`**: Extended KRP v1 with check_remote_self_update / trigger_remote_self_update RPCs, RemoteSelfUpdateStatus telemetry, and HostUpdatingHandoff pre-exit lease broadcast; hosts seal single-use 15s-TTL handoff tokens into handoff_resume.json for zero-prompt KRP_HELLO_FLAG_HANDOFF_RESUME reconnects restoring monitor, quality, and cursor state.
-- **`net`**: Cut host restart handoff downtime across Windows/macOS/Linux by removing the redundant 650ms sleep and duplicate krp_port:0 -> 17582 Cloud Signal reconnect, binding port 17582 and /v1/signal before WebView initialization with non-blocking initial signal registration, and draining/closing old sockets before spawning --ota-relaunch --handoff.
+- **`release`**: Implemented scoped single-platform OSS release governance (docs/17): propagated [only:<targets>] into main commits and tags, gated ci.yml so single-platform releases run fast targeted validation instead of full cross-OS builds or competing for macOS runners, passed --latest=false on partial GitHub Releases, preserved remote/latest symlinks cleanly, and published iOS sideload guide and AltStore metadata.
 
 ### 📋 中文更新说明
-- **[优化 · `protocol`]** KRP 协议新增远控主机检查与触发自更新 RPC（check_remote_self_update / trigger_remote_self_update）、RemoteSelfUpdateStatus 状态推送与 HostUpdatingHandoff 预重启交接事件；升级前签发 15 秒一次性 handoff_token 并以 AEAD 加密落盘 handoff_resume.json，控制器携带 KRP_HELLO_FLAG_HANDOFF_RESUME 重连即可免密直通并恢复显示器、画质与光标设置。
-- **[修复 · `ui`]** 修复控制端断网重连或主机重启瞬间因 CrispFrameRenderer.dispose 清零画布尺寸导致的黑屏闪断，保留末帧画面与音频状态，并在 15 秒更新窗口内以顶部非阻塞提示栏替代全屏重连遮罩，同时将首阶段重连退避收紧至 80ms -> 150ms -> 250ms；桌面与移动端控制中心新增会话内检查/触发被控端更新入口及 ui_hot 防误刷新保护。
-- **[优化 · `net`]** 缩短被控端 --ota-relaunch --handoff 热切重启离线时间：移除冗余 650ms 固定休眠与 krp_port:0 -> 17582 云信令二次重连，启动阶段早于 WebView2/WKWebView 初始化优先绑定 17582 与 /v1/signal 并旁路初始 STUN 阻塞，退出前先广播交接事件并关闭旧监听套接字。
-- **[修复 · `ota`]** 修复多项 OTA 更新边界问题：后台静默预拉取不再提前覆写运行中 UI 版本号；代理返回 5xx 时自动回退直连；并行分片中止时等待文件句柄关闭避免 Windows 删除占用；清理 updates 残留文件；Tier 2 安全/签名/哈希校验失败严禁降级 Tier 3；Windows 补充真实 request_h264_keyframe()、移除单实例清理中的 taskkill /T 误杀风险并优化 hooks.nsh；同时修复新版 Rust Clippy (-D warnings) 在客户端单测中的 needless_bool 告警并增强流水线网络容错。
+- **[修复 · `ios`]** 彻底修复 iOS 在原画及其他所有画质下画面模糊不清的问题：将移动端舞台缩放由 CSS transform: scale(zoom) 改为真实布局盒宽高缩放（width/height: zoom*100% + 纯 translate3d 平移、零 scale()），避免 Apple WebKit CoreAnimation 对小尺寸布局画布先光栅化再拉伸 4 倍；同时同步修正虚拟光标缩放比例并保持触控坐标映射 1:1 等价。
+- **[修复 · `ui`]** 为 iOS 与移动端画布启用清晰采样管线：非像素模式启用 Safari -webkit-optimize-contrast 对比度优化渲染，高倍放大（>=1.95x）或整数物理倍率启用 pixelated，并将 2D Canvas 采样质量由 medium 提升至 high（同步降低安卓高倍放大轻微柔化）。
+- **[优化 · `release`]** 完善单端定向发版工程规范与 GitHub Actions 流水线（docs/17）：main 提交信息与 Tag 同步携带 [only:<targets>] 标记，ci.yml 按目标裁剪仅执行轻量前端门禁而不跑全量跨端重编、不抢占 macOS Runner，release.yml 部分发版传入 --latest=false 保护多端 latest 指针，promote-gh-release-to-cloud.sh 保护 Linux remote/latest 软链并同步更新 iOS 自签指引与 AltStore 源。
 
 ### 📦 Official Build Artifacts & Verification
 
-- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
-- **macOS Apple Silicon**: `KuKu-Remote-0.1.8.0072-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
-- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
-- **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`
 - **Verification**: Every binary and Split OTA archive is accompanied by `.sha256`, `SHA256SUMS.txt`, and GitHub Build Provenance Attestation.
