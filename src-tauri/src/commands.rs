@@ -6637,17 +6637,40 @@ async fn download_and_install_app_update_inner(
         }
         #[cfg(target_os = "windows")]
         {
-            // Prefer silent NSIS `/S` upgrade for `.exe` installers so the user doesn't click through wizards
-            if safe_name.to_ascii_lowercase().ends_with(".exe")
-                && std::process::Command::new(&saved).arg("/S").spawn().is_ok()
+            let lower_name = saved.to_string_lossy().to_ascii_lowercase();
+            // Elevate NSIS `/S` via `runas` when running un-elevated (perMachine installers fail
+            // direct `CreateProcess` with ERROR_ELEVATION_REQUIRED=740); `hooks.nsh` relaunches the
+            // user-session GUI via `explorer.exe` automatically right after silent installation.
+            if lower_name.ends_with(".exe")
+                && crate::ota_updater::launch_windows_installer_elevated_or_direct(&saved, "/S")
             {
                 crate::desktop_tray::mark_quitting();
                 kuku_proto::mark_clean_process_exit(&data_dir);
+                crate::desktop_host::release_single_instance_mutex();
                 app.exit(0);
                 return (
                     Ok(format!("installer_silent:{}", saved.to_string_lossy())),
                     None,
                 );
+            }
+            if lower_name.ends_with(".msi") {
+                let msi_quoted = saved.to_string_lossy().replace('"', "");
+                let chain = format!(
+                    "/C msiexec.exe /i \"{msi_quoted}\" /passive /norestart && start \"\" \"%ProgramFiles%\\KuKu Remote\\kuku-remote-app.exe\" --ota-relaunch"
+                );
+                if crate::ota_updater::launch_windows_installer_elevated_or_direct(
+                    std::path::Path::new("cmd.exe"),
+                    &chain,
+                ) {
+                    crate::desktop_tray::mark_quitting();
+                    kuku_proto::mark_clean_process_exit(&data_dir);
+                    crate::desktop_host::release_single_instance_mutex();
+                    app.exit(0);
+                    return (
+                        Ok(format!("installer_silent:{}", saved.to_string_lossy())),
+                        None,
+                    );
+                }
             }
             let res = std::process::Command::new("cmd")
                 .args(["/C", "start", "", &saved.to_string_lossy()])

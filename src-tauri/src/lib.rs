@@ -1822,6 +1822,21 @@ pub fn run() {
             win_service::ensure_windows_uac_service_installed_and_running(None);
             return;
         }
+        if let Some(pos) = raw_args.iter().position(|a| a == "--apply-windows-core-ota") {
+            if let (Some(staged_s), Some(target_s), Some(ver_s)) = (
+                raw_args.get(pos + 1),
+                raw_args.get(pos + 2),
+                raw_args.get(pos + 3),
+            ) {
+                let code = ota_updater::run_elevated_windows_core_ota_helper(
+                    Path::new(staged_s),
+                    Path::new(target_s),
+                    ver_s,
+                );
+                std::process::exit(code);
+            }
+            std::process::exit(2);
+        }
         if let Some(pos) = raw_args.iter().position(|a| a == "--install-windows-prelogin") {
             if let Some(dir) = raw_args.get(pos + 1) {
                 let _ = win_service::apply_windows_prelogin_install_elevated(Path::new(dir));

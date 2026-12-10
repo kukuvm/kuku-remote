@@ -29,6 +29,11 @@
   ; Register & start KuKuRemoteService (LocalSystem) so UAC Secure Desktop (WinSta0\Winlogon)
   ; capture and click/keyboard control work immediately after install with zero extra prompts.
   nsExec::ExecToLog '"$INSTDIR\kuku-remote-app.exe" --ensure-windows-service'
+  ; Auto-relaunch in the active desktop user's non-elevated session after silent `/S` upgrades so
+  ; the user never has to manually click the icon or bypass UAC prompts to get back into KuKu Remote.
+  IfSilent 0 kuku_skip_silent_relaunch
+    Exec '"$WINDIR\explorer.exe" "$INSTDIR\kuku-remote-app.exe"'
+  kuku_skip_silent_relaunch:
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

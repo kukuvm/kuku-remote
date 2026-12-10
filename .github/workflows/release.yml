@@ -666,12 +666,19 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            .github/RELEASE_NOTES.md
+            CHANGELOG.md
+          sparse-checkout-cone-mode: false
+
       - uses: actions/download-artifact@v4
         with:
           pattern: release-*
           path: artifacts
 
-      - name: Stage release files & compute SHA256SUMS.txt
+      - name: Stage release files, compute SHA256SUMS.txt & assemble release notes
         run: |
           set -euo pipefail
           mkdir -p release-files
@@ -690,6 +697,23 @@ jobs:
           ls -lh release-files/
           cat release-files/SHA256SUMS.txt
 
+          {
+            if [[ -s .github/RELEASE_NOTES.md ]]; then
+              cat .github/RELEASE_NOTES.md
+              echo ""
+            else
+              echo "# KuKu Remote ${{ needs.gate-and-ui.outputs.tag }}"
+              echo ""
+            fi
+            echo "<details>"
+            echo "<summary>SHA-256 Checksums (SHA256SUMS.txt)</summary>"
+            echo ""
+            echo '```text'
+            cat release-files/SHA256SUMS.txt
+            echo '```'
+            echo "</details>"
+          } > release-body.md
+
       - name: Generate cryptographic GitHub Build Provenance Attestation
         if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@v2
@@ -701,5 +725,6 @@ jobs:
         with:
           tag_name: ${{ needs.gate-and-ui.outputs.tag }}
           name: "KuKu Remote ${{ needs.gate-and-ui.outputs.tag }}"
+          body_path: release-body.md
           generate_release_notes: true
           files: release-files/*

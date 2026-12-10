@@ -1936,54 +1936,149 @@ async fn download_and_apply_desktop_core_patch_unboxed(
 }
 
 #[cfg(target_os = "windows")]
-fn apply_windows_core_patch_in_place(
-    app: &tauri::AppHandle,
-    data_dir: &Path,
-    saved_gz_path: &Path,
+pub fn launch_windows_installer_elevated_or_direct(
+    installer_path: &Path,
+    params: &str,
+) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if crate::desktop_host::is_process_elevated() {
+        let mut cmd = std::process::Command::new(installer_path);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        for tok in params.split_whitespace() {
+            cmd.arg(tok);
+        }
+        return cmd.spawn().is_ok();
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = installer_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let args: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            if params.is_empty() {
+                std::ptr::null()
+            } else {
+                args.as_ptr()
+            },
+            std::ptr::null(),
+            0,
+        ) > 32
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn run_elevated_windows_helper_and_wait(exe_path: &Path, params: &str) -> Result<(), String> {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ShellExecuteInfoW {
+        cbSize: u32,
+        fMask: u32,
+        hwnd: *mut std::ffi::c_void,
+        lpVerb: *const u16,
+        lpFile: *const u16,
+        lpParameters: *const u16,
+        lpDirectory: *const u16,
+        nShow: i32,
+        hInstApp: *mut std::ffi::c_void,
+        lpIDList: *mut std::ffi::c_void,
+        lpClass: *const u16,
+        hkeyClass: *mut std::ffi::c_void,
+        dwHotKey: u32,
+        hIcon: *mut std::ffi::c_void,
+        hProcess: *mut std::ffi::c_void,
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+    }
+
+    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+    const SEE_MASK_NOASYNC: u32 = 0x0000_0100;
+
+    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+    let file: Vec<u16> = exe_path
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let args: Vec<u16> = params.encode_utf16().chain(std::iter::once(0)).collect();
+
+    let mut sei = ShellExecuteInfoW {
+        cbSize: std::mem::size_of::<ShellExecuteInfoW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        hwnd: std::ptr::null_mut(),
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: args.as_ptr(),
+        lpDirectory: std::ptr::null(),
+        nShow: 0,
+        hInstApp: std::ptr::null_mut(),
+        lpIDList: std::ptr::null_mut(),
+        lpClass: std::ptr::null(),
+        hkeyClass: std::ptr::null_mut(),
+        dwHotKey: 0,
+        hIcon: std::ptr::null_mut(),
+        hProcess: std::ptr::null_mut(),
+    };
+
+    let launched = unsafe { ShellExecuteExW(&mut sei) };
+    if launched == 0 || sei.hProcess.is_null() {
+        return Err("需要管理员权限以完成程序替换（UAC 授权被取消或失败）".into());
+    }
+    let proc_handle = HANDLE(sei.hProcess);
+    let wait_rc = unsafe { WaitForSingleObject(proc_handle, 25_000) };
+    let mut exit_code: u32 = 1;
+    unsafe {
+        if wait_rc == WAIT_OBJECT_0 {
+            let _ = GetExitCodeProcess(proc_handle, &mut exit_code);
+        }
+        let _ = CloseHandle(proc_handle);
+    }
+    if wait_rc != WAIT_OBJECT_0 || exit_code != 0 {
+        return Err(format!("提权应用核心补丁失败 (exit={exit_code})"));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn swap_windows_core_exe_with_service_refresh(
+    staged_source_exe: &Path,
+    target_exe: &Path,
     new_version: &str,
-) -> Result<(), String> {
-    use std::io::{Read as _, Write as _};
-
-    let cur_exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
-    let exe_dir = cur_exe
-        .parent()
-        .ok_or_else(|| "无法解析安装目录".to_owned())?;
-
-    let staging_exe = exe_dir.join("kuku-remote-app.staging.exe");
+) -> Result<(), std::io::Error> {
+    let exe_dir = target_exe.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing exe parent dir")
+    })?;
+    let dir_staging = exe_dir.join("kuku-remote-app.staging.exe");
     let old_exe = exe_dir.join("kuku-remote-app.old.exe");
-    {
-        let gz_file =
-            fs::File::open(saved_gz_path).map_err(|e| format!("读取核心补丁失败: {e}"))?;
-        let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::with_capacity(
-            256 * 1024,
-            gz_file,
-        ))
-        .take(128 * 1024 * 1024);
-        let out_file = fs::File::create(&staging_exe)
-            .map_err(|e| format!("创建更新暂存文件失败（请确认管理员权限）: {e}"))?;
-        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
-        let written = std::io::copy(&mut gz, &mut writer).map_err(|e| {
-            let _ = fs::remove_file(&staging_exe);
-            format!("解压 Windows 核心补丁失败: {e}")
-        })?;
-        writer.flush().map_err(|e| {
-            let _ = fs::remove_file(&staging_exe);
-            format!("刷新 Windows 核心补丁文件失败: {e}")
-        })?;
-        if written < 512 * 1024 {
-            let _ = fs::remove_file(&staging_exe);
-            return Err("Windows 核心补丁体积异常过小".into());
-        }
-    }
-    let mut magic = [0u8; 2];
-    {
-        let mut verify_f = fs::File::open(&staging_exe)
-            .map_err(|e| format!("校验 Windows 暂存文件失败: {e}"))?;
-        if verify_f.read_exact(&mut magic).is_err() || &magic != b"MZ" {
-            let _ = fs::remove_file(&staging_exe);
-            return Err("Windows 核心补丁可执行文件头校验失败".into());
-        }
-    }
+
+    // Copy into target_dir so the new binary cleanly inherits Program Files NTFS ACLs!
+    fs::copy(staged_source_exe, &dir_staging)?;
 
     let svc_status = crate::win_service::get_windows_prelogin_status();
     if svc_status.service_running {
@@ -1991,18 +2086,18 @@ fn apply_windows_core_patch_in_place(
     }
 
     let _ = fs::remove_file(&old_exe);
-    fs::rename(&cur_exe, &old_exe).map_err(|e| {
-        let _ = fs::remove_file(&staging_exe);
-        format!("重命名旧版程序失败: {e}")
-    })?;
-    if let Err(e) = fs::rename(&staging_exe, &cur_exe) {
-        let _ = fs::rename(&old_exe, &cur_exe);
-        return Err(format!("替换新版核心程序失败: {e}"));
+    if let Err(e) = fs::rename(target_exe, &old_exe) {
+        let _ = fs::remove_file(&dir_staging);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&dir_staging, target_exe) {
+        let _ = fs::rename(&old_exe, target_exe);
+        return Err(e);
     }
 
     if svc_status.service_installed {
         let clean_exe =
-            crate::autostart::normalize_windows_exe_path(&cur_exe.to_string_lossy());
+            crate::autostart::normalize_windows_exe_path(&target_exe.to_string_lossy());
         let stamp_path = PathBuf::from(crate::win_service::WINDOWS_SYSTEM_HOST_DATA_DIR)
             .join("service_stamp.json");
         let stamp = serde_json::json!({
@@ -2014,7 +2109,103 @@ fn apply_windows_core_patch_in_place(
         }
         let _ = crate::win_service::start_and_wait_windows_service_running(3_500);
     }
+    Ok(())
+}
 
+/// Entry point for elevated `--apply-windows-core-ota <staged_exe> <target_exe> <version>`.
+#[cfg(target_os = "windows")]
+pub fn run_elevated_windows_core_ota_helper(
+    staged_exe: &Path,
+    target_exe: &Path,
+    new_version: &str,
+) -> i32 {
+    use std::io::Read as _;
+    let mut magic = [0u8; 2];
+    let ok_mz = fs::File::open(staged_exe)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok()
+        && &magic == b"MZ";
+    if !ok_mz {
+        return 2;
+    }
+    match swap_windows_core_exe_with_service_refresh(staged_exe, target_exe, new_version) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_core_patch_in_place(
+    app: &tauri::AppHandle,
+    data_dir: &Path,
+    saved_gz_path: &Path,
+    new_version: &str,
+) -> Result<(), String> {
+    use std::io::{ErrorKind, Read as _, Write as _};
+
+    let cur_exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序路径: {e}"))?;
+    let user_staged_exe = data_dir
+        .join("updates")
+        .join(format!("kuku-remote-app-core-{new_version}.staging.exe"));
+    if let Some(parent) = user_staged_exe.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    {
+        let gz_file =
+            fs::File::open(saved_gz_path).map_err(|e| format!("读取核心补丁失败: {e}"))?;
+        let mut gz = flate2::read::GzDecoder::new(std::io::BufReader::with_capacity(
+            256 * 1024,
+            gz_file,
+        ))
+        .take(128 * 1024 * 1024);
+        let out_file = fs::File::create(&user_staged_exe)
+            .map_err(|e| format!("创建更新暂存文件失败: {e}"))?;
+        let mut writer = std::io::BufWriter::with_capacity(256 * 1024, out_file);
+        let written = std::io::copy(&mut gz, &mut writer).map_err(|e| {
+            let _ = fs::remove_file(&user_staged_exe);
+            format!("解压 Windows 核心补丁失败: {e}")
+        })?;
+        writer.flush().map_err(|e| {
+            let _ = fs::remove_file(&user_staged_exe);
+            format!("刷新 Windows 核心补丁文件失败: {e}")
+        })?;
+        if written < 512 * 1024 {
+            let _ = fs::remove_file(&user_staged_exe);
+            return Err("Windows 核心补丁体积异常过小".into());
+        }
+    }
+    let mut magic = [0u8; 2];
+    {
+        let mut verify_f = fs::File::open(&user_staged_exe)
+            .map_err(|e| format!("校验 Windows 暂存文件失败: {e}"))?;
+        if verify_f.read_exact(&mut magic).is_err() || &magic != b"MZ" {
+            let _ = fs::remove_file(&user_staged_exe);
+            return Err("Windows 核心补丁可执行文件头校验失败".into());
+        }
+    }
+
+    match swap_windows_core_exe_with_service_refresh(&user_staged_exe, &cur_exe, new_version) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            let params = format!(
+                "--apply-windows-core-ota \"{}\" \"{}\" \"{}\"",
+                user_staged_exe.display(),
+                cur_exe.display(),
+                new_version
+            );
+            if let Err(uac_err) = run_elevated_windows_helper_and_wait(&user_staged_exe, &params) {
+                let _ = fs::remove_file(&user_staged_exe);
+                return Err(uac_err);
+            }
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&user_staged_exe);
+            return Err(format!("替换新版核心程序失败: {err}"));
+        }
+    }
+
+    let _ = fs::remove_file(&user_staged_exe);
     let _ = fs::remove_file(saved_gz_path);
     emit_app_update_progress(
         Some(app),
@@ -2027,12 +2218,15 @@ fn apply_windows_core_patch_in_place(
     );
     crate::desktop_tray::mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
+    crate::desktop_host::release_single_instance_mutex();
     {
         use tauri::Manager;
         for (_, win) in app.webview_windows() {
             let _ = win.destroy();
         }
     }
+    // Relaunch directly from the current user-session process so the new version opens immediately
+    // with the user's normal desktop token (zero extra icon clicks or elevated-session quirks).
     let _ = std::process::Command::new(&cur_exe)
         .arg("--ota-relaunch")
         .spawn();
@@ -2151,9 +2345,11 @@ fn apply_macos_core_patch_in_place(
     );
     crate::desktop_tray::mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
+    crate::desktop_host::release_single_instance_mutex();
     let _ = std::process::Command::new("/usr/bin/open")
         .args(["-n"])
         .arg(&app_bundle)
+        .args(["--args", "--ota-relaunch"])
         .spawn();
     app.exit(0);
     Ok(())
@@ -2237,7 +2433,10 @@ fn apply_linux_core_patch_in_place(
     );
     crate::desktop_tray::mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
-    let _ = std::process::Command::new(&target_bin).spawn();
+    crate::desktop_host::release_single_instance_mutex();
+    let _ = std::process::Command::new(&target_bin)
+        .arg("--ota-relaunch")
+        .spawn();
     app.exit(0);
     Ok(())
 }

@@ -927,7 +927,18 @@ pub fn try_acquire_single_instance_or_signal_existing(
     else {
         return true;
     };
-    let locked = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 };
+    let is_relaunch = std::env::args().any(|a| a == "--ota-relaunch" || a == "--relaunch-elevated");
+    let attempts = if is_relaunch { 20 } else { 1 };
+    let mut locked = false;
+    for i in 0..attempts {
+        if i > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 } {
+            locked = true;
+            break;
+        }
+    }
     if !locked {
         if !is_autostart && !is_loginwindow {
             let _ = std::fs::write(data_dir.join("wake.signal"), b"wake");
