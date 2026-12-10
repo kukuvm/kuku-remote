@@ -383,6 +383,8 @@ pub struct OhosAgentHostBackend {
     keyframe_requests_count: AtomicU64,
     standby_rgba: Arc<Vec<u8>>,
     frame_notify: Arc<Notify>,
+    identity_epoch: AtomicU64,
+    identity_notify: Arc<Notify>,
     clipboard: RwLock<String>,
     input_injector: RwLock<Option<OhosInputInjectFn>>,
     keyframe_requester: RwLock<Option<OhosRequestKeyframeFn>>,
@@ -498,6 +500,8 @@ impl OhosAgentHostBackend {
             keyframe_requests_count: AtomicU64::new(0),
             standby_rgba: Arc::new(standby),
             frame_notify: Arc::new(Notify::new()),
+            identity_epoch: AtomicU64::new(0),
+            identity_notify: Arc::new(Notify::new()),
             clipboard: RwLock::new(String::new()),
             input_injector: RwLock::new(None),
             keyframe_requester: RwLock::new(None),
@@ -591,8 +595,19 @@ impl OhosAgentHostBackend {
     }
 
     pub fn set_host_name(&self, name: String) {
-        if let Ok(mut g) = self.host_name.write() {
-            *g = name;
+        let changed = if let Ok(mut g) = self.host_name.write() {
+            if *g == name {
+                false
+            } else {
+                *g = name;
+                true
+            }
+        } else {
+            false
+        };
+        if changed {
+            self.identity_epoch.fetch_add(1, Ordering::SeqCst);
+            self.identity_notify.notify_waiters();
         }
         self.topology_epoch.fetch_add(1, Ordering::SeqCst);
     }
@@ -1611,6 +1626,14 @@ impl RemoteHostBackend for OhosAgentHostBackend {
 
     fn targets_topology_epoch(&self) -> u64 {
         self.topology_epoch.load(Ordering::SeqCst)
+    }
+
+    fn host_identity_epoch(&self) -> u64 {
+        self.identity_epoch.load(Ordering::SeqCst)
+    }
+
+    fn host_identity_notify(&self) -> Option<&Notify> {
+        Some(&self.identity_notify)
     }
 
     fn start_target(&self, _target_id: &str) -> Result<(), String> {

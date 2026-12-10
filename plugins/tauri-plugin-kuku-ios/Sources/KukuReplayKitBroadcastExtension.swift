@@ -177,13 +177,29 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
 
     // MARK: - Shared App Group Ring Setup & Teardown
 
+    private static func resolveAppGroupContainerUrl() -> URL? {
+        var candidates: [String] = []
+        if let alt = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] {
+            candidates.append(contentsOf: alt)
+        }
+        if let custom = Bundle.main.object(forInfoDictionaryKey: "KukuAppGroupIdentifier") as? String,
+           !custom.isEmpty {
+            candidates.append(custom)
+        }
+        candidates.append(KUKU_RP_APP_GROUP_ID)
+        for groupId in candidates {
+            if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId) {
+                return url
+            }
+        }
+        return nil
+    }
+
     private func setupSharedMemoryLocked() {
         if mappedPtr != nil {
             return
         }
-        guard let groupUrl = FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: KukuIosShortcutSync.appGroupId
-        ) else {
+        guard let groupUrl = Self.resolveAppGroupContainerUrl() else {
             return
         }
         let cachesDir = groupUrl.appendingPathComponent("Library/Caches", isDirectory: true)
@@ -813,13 +829,17 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
                 value: kVTProfileLevel_HEVC_Main_AutoLevel
             )
         } else {
-            // Use Constrained Baseline (`profile_idc = 66`) so Android/Windows WebCodecs hardware
-            // decoders output decoded frames in <2.5ms with zero DPB reorder queue hold!
-            if VTSessionSetProperty(
-                session,
-                key: kVTCompressionPropertyKey_ProfileLevel,
-                value: kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel
-            ) != noErr {
+            // Use Constrained Baseline (`profile_idc = 66`) on iOS 15+ (where VideoToolbox added
+            // the symbol) with automatic Baseline fallback on iOS 14.x.
+            var appliedProfile = false
+            if #available(iOS 15.0, *) {
+                appliedProfile = VTSessionSetProperty(
+                    session,
+                    key: kVTCompressionPropertyKey_ProfileLevel,
+                    value: kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel
+                ) == noErr
+            }
+            if !appliedProfile {
                 if VTSessionSetProperty(
                     session,
                     key: kVTCompressionPropertyKey_ProfileLevel,

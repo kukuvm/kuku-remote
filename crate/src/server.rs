@@ -555,6 +555,16 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn targets_topology_epoch(&self) -> u64 {
         0
     }
+    /// Monotonic epoch bumped whenever host identity metadata (e.g. `host_name`) changes at
+    /// runtime so active connected sessions immediately receive `HostIdentityUpdated`.
+    fn host_identity_epoch(&self) -> u64 {
+        0
+    }
+    /// Optional notifier woken when `host_identity_epoch` changes so idle connected sessions
+    /// wake instantaneously to emit `HostIdentityUpdated`.
+    fn host_identity_notify(&self) -> Option<&tokio::sync::Notify> {
+        None
+    }
     /// Optional most-recent GPU/GDI frame capture duration in `0.1 ms` units for asynchronous
     /// VBlank capture rings where `latest_rgba_frame` only clones an `Arc<Vec<u8>>`.
     fn last_capture_tenths_ms(&self, _target_id: &str) -> Option<u16> {
@@ -3356,6 +3366,7 @@ async fn serve_krp_ws_stream(
     let mut encode_task: Option<tokio::task::JoinHandle<EncodeJobResult>> = None;
     let initial_kick_epoch = backend.session_kick_epoch();
     let mut last_topology_epoch = backend.targets_topology_epoch();
+    let mut last_identity_epoch = backend.host_identity_epoch();
     let mut terminal_access_verified = false;
     let mut terminal_verify_attempts: u8 = 0;
     let mut cached_term_lock_state: Option<(Instant, (bool, bool))> = None;
@@ -4016,6 +4027,20 @@ async fn serve_krp_ws_stream(
         }
 
         if authenticated {
+            let cur_id_epoch = backend.host_identity_epoch();
+            if cur_id_epoch != last_identity_epoch {
+                last_identity_epoch = cur_id_epoch;
+                let (cur_host_id, cur_host_name, _) = backend.host_identity();
+                if let Ok(json) = serialize_rpc_reply(
+                    &KrpRpcMessage::HostIdentityUpdated {
+                        host_id: cur_host_id,
+                        host_name: cur_host_name,
+                    },
+                    None,
+                ) {
+                    send_ctrl!(ServerCtrlOutbound::Text(json));
+                }
+            }
             let cur_topo_epoch = backend.targets_topology_epoch();
             if cur_topo_epoch != last_topology_epoch {
                 last_topology_epoch = cur_topo_epoch;
@@ -4815,6 +4840,12 @@ async fn serve_krp_ws_stream(
                 let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
                 break;
             }
+            _ = async {
+                match backend.host_identity_notify() {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending().await,
+                }
+            }, if authenticated => {}
             _ = async {
                 match backend.frame_notify() {
                     Some(n) => n.notified().await,
@@ -5957,9 +5988,9 @@ async fn handle_rpc_text(
             backend.set_h264_fps(&target_id, *target_stream_fps);
             let (qp_min, qp_max) = qos.h264_qp_bounds();
             backend.set_h264_quality_bounds(&target_id, qos.target_ratio(), qp_min, qp_max);
+            backend.set_preferred_stream_hevc(&target_id, *client_accepts_hevc);
+            backend.set_preferred_stream_h264(&target_id, *client_accepts_h264);
             if *client_accepts_h264 || *client_accepts_hevc {
-                backend.set_preferred_stream_hevc(&target_id, *client_accepts_hevc);
-                backend.set_preferred_stream_h264(&target_id, true);
                 backend.request_h264_keyframe(&target_id);
             }
             backend.wake_capture(&target_id, *target_stream_fps);

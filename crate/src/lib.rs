@@ -1154,7 +1154,7 @@ mod tests {
             fn list_known_devices(&self) -> Vec<Value> {
                 vec![json!({
                     "host_id": self.client.host_id,
-                    "host_name": self.client.host_name,
+                    "host_name": self.client.current_host_name(),
                     "platform": self.client.host_platform,
                     "connected": self.client.is_connected(),
                     "targets": self.client.cached_targets(),
@@ -2637,6 +2637,151 @@ mod tests {
             .await;
 
         clear_host_auth_brute_force_lockout(&unique_hid);
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn krp_live_host_rename_pushes_host_identity_updated_without_disconnect() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct RenameableHostBackend {
+            host_id: String,
+            host_name: std::sync::RwLock<String>,
+            staging: PathBuf,
+            host_key: HostIdentityKeypair,
+            identity_epoch: AtomicU64,
+            identity_notify: tokio::sync::Notify,
+        }
+        impl RemoteHostBackend for RenameableHostBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                let name = self
+                    .host_name
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                (self.host_id.clone(), name, "macos".into())
+            }
+            fn host_identity_keypair(&self) -> Option<&HostIdentityKeypair> {
+                Some(&self.host_key)
+            }
+            fn bound_account_user_id(&self) -> Option<String> {
+                Some("owner-rename-1".into())
+            }
+            fn requires_pin(&self) -> bool {
+                false
+            }
+            fn verify_pin(&self, _: Option<&str>) -> bool {
+                true
+            }
+            fn requires_verification_for(&self, _: Option<&str>, _: bool, _: bool) -> bool {
+                false
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: self.host_identity().1,
+                    status: "online".into(),
+                    resolution: (1280, 720),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn host_identity_epoch(&self) -> u64 {
+                self.identity_epoch.load(Ordering::SeqCst)
+            }
+            fn host_identity_notify(&self) -> Option<&tokio::sync::Notify> {
+                Some(&self.identity_notify)
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(&self, _: &str) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let scratch = std::env::temp_dir().join(format!("kuku-rename-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let host_key = HostIdentityKeypair::generate_ephemeral();
+        let backend = Arc::new(RenameableHostBackend {
+            host_id: "host-rename-1".into(),
+            host_name: std::sync::RwLock::new("Studio-Alpha".into()),
+            staging: scratch.join("staging"),
+            host_key,
+            identity_epoch: AtomicU64::new(0),
+            identity_notify: tokio::sync::Notify::new(),
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let port = spawn_krp_host_server("127.0.0.1:0", backend.clone(), shutdown_rx).unwrap();
+
+        let cli = KrpRemoteClient::connect_with_account(
+            &format!("127.0.0.1:{port}"),
+            "Controller",
+            "macos",
+            None,
+            None,
+            Some("owner-rename-1".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cli.current_host_name(), "Studio-Alpha");
+        assert_eq!(cli.host_info_revision(), 0);
+
+        if let Ok(mut g) = backend.host_name.write() {
+            *g = "Studio-Beta".into();
+        }
+        backend.identity_epoch.fetch_add(1, Ordering::SeqCst);
+        backend.identity_notify.notify_waiters();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while cli.host_info_revision() == 0 && std::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(cli.host_info_revision() >= 1, "expected live HostIdentityUpdated push");
+        assert_eq!(cli.current_host_name(), "Studio-Beta");
+        assert!(cli.is_connected());
+
+        // Subsequent RPC must still succeed cleanly with updated target name
+        let refreshed = cli.refresh_targets().await.unwrap();
+        assert_eq!(refreshed[0].name, "Studio-Beta");
+
+        cli.disconnect();
+        let _ = shutdown_tx.send(true);
         let _ = std::fs::remove_dir_all(&scratch);
     }
 }

@@ -289,7 +289,7 @@ impl McpBackendHost for TauriMcpBackendHost {
                     seen.insert(cli.host_id.clone());
                     out.push(json!({
                         "host_id": cli.host_id,
-                        "host_name": cli.host_name,
+                        "host_name": cli.current_host_name(),
                         "platform": cli.host_platform,
                         "online": true,
                         "connected": true,

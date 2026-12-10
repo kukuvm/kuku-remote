@@ -123,7 +123,9 @@ jobs:
           pnpm run i18n:check
           pnpm run build
           mkdir -p out
-          COPYFILE_DISABLE=1 tar -cf - -C dist . | gzip -n -6 > "out/ui-bundle-${{ steps.meta.outputs.version }}.tar.gz"
+          if [[ "${{ steps.meta.outputs.want_ui }}" == "true" ]]; then
+            COPYFILE_DISABLE=1 tar -cf - -C dist . | gzip -n -6 > "out/ui-bundle-${{ steps.meta.outputs.version }}.tar.gz"
+          fi
           if [[ "${{ steps.meta.outputs.want_web_remote }}" == "true" ]]; then
             pnpm run build:web
             COPYFILE_DISABLE=1 tar -cf - -C dist-web . | gzip -n -6 > "out/web-remote-dist-${{ steps.meta.outputs.version }}.tar.gz"
@@ -266,12 +268,14 @@ jobs:
           path: dist
 
       - name: Build KuKu Remote iOS ARM64 (.ipa)
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "14.0"
         run: |
           set -euo pipefail
           VER="${{ needs.gate-and-ui.outputs.version }}"
           echo "$VER" > VERSION
           mkdir -p out
-          IPHONEOS_DEPLOYMENT_TARGET=15.0 cargo build --release --target aarch64-apple-ios --lib -p kuku-remote-app --features tauri/custom-protocol
+          cargo build --release --target aarch64-apple-ios --lib -p kuku-remote-app --features tauri/custom-protocol
           bash scripts/package-ios-ipa.sh out/KuKu-Remote-ios-arm64-unsigned.ipa
 
       - uses: actions/upload-artifact@v4
@@ -594,7 +598,10 @@ jobs:
             sleep 20
           done
 
-          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n 1)"
+          RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name "*arm64*release*.apk" | head -n 1)"
+          if [[ -z "$RAW_APK" ]]; then
+            RAW_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name "*release*.apk" | head -n 1)"
+          fi
           if [[ -z "$RAW_APK" ]]; then
             echo "ERROR: Release APK for '$FLAVOR' was not produced by Gradle!" >&2
             exit 1

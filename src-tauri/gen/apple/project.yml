@@ -2,7 +2,7 @@ name: kuku-remote-app
 options:
   bundleIdPrefix: com.kukuvm.remote
   deploymentTarget:
-    iOS: 15.0
+    iOS: 14.0
 fileGroups: [../../src]
 configs:
   debug: debug
@@ -60,6 +60,9 @@ targets:
         CFBundleVersion: "0.1.0"
         ITSAppUsesNonExemptEncryption: false
         UIApplicationSupportsIndirectInputEvents: true
+        KukuAppGroupIdentifier: group.com.kukuvm.remote
+        UIBackgroundModes:
+          - audio
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         NSLocalNetworkUsageDescription: "KuKu Remote discovers and connects directly to your Mac, Windows, and Android devices on your local Wi-Fi network."

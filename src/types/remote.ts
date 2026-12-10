@@ -151,6 +151,8 @@ export interface PublicOAuthProviderBrief {
   provider_code: string;
   display_name: string;
   icon_url: string;
+  owner_scope?: string | null;
+  shared?: boolean;
 }
 
 export interface AppSsoChallengeView {

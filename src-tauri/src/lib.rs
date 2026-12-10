@@ -394,6 +394,7 @@ pub struct RemoteAppState {
     pub last_net_reset_nic_hash: std::sync::atomic::AtomicU64,
     pub frame_ws_port: std::sync::atomic::AtomicU16,
     pub frame_ws_tickets: frame_ws::FrameWsTicketStore,
+    pub ios_pip_gen: Arc<std::sync::atomic::AtomicU64>,
     pub mcp_http_port: std::sync::atomic::AtomicU16,
     pub mcp_engine: Mutex<Option<Arc<kuku_remote::McpAdapterEngine>>>,
     pub bookmarks: RwLock<Vec<SavedHostBookmark>>,
@@ -557,7 +558,7 @@ impl RemoteAppState {
             };
             let lease = AuthorizedSessionLease {
                 host_id: hid.to_owned(),
-                host_name: client.host_name.clone(),
+                host_name: client.current_host_name(),
                 host_platform: client.host_platform.clone(),
                 direct_addr: clean_direct.or_else(|| prev.as_ref().and_then(|p| p.direct_addr.clone())),
                 mesh_node: mesh_node.or_else(|| prev.as_ref().and_then(|p| p.mesh_node.clone())),
@@ -846,6 +847,7 @@ impl RemoteAppState {
             ),
             frame_ws_port: std::sync::atomic::AtomicU16::new(0),
             frame_ws_tickets: frame_ws::FrameWsTicketStore::new(),
+            ios_pip_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             mcp_http_port: std::sync::atomic::AtomicU16::new(0),
             mcp_engine: Mutex::new(None),
             bookmarks: RwLock::new(bookmarks),
@@ -2400,6 +2402,9 @@ pub fn run() {
             let watcher_app = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut tick: u32 = 0;
+                let mut last_cloud_nodes_rev: u64 = 0;
+                let mut client_name_revs: std::collections::HashMap<String, u64> =
+                    std::collections::HashMap::new();
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     tick = tick.wrapping_add(1);
@@ -2407,6 +2412,17 @@ pub fn run() {
                         commands::evict_kicked_remote_hosts(&st, &watcher_app);
                         if let Some(updated_acc) = commands::sync_account_from_cloud_handle(&st) {
                             let _ = watcher_app.emit("account-profile-updated", &updated_acc);
+                        }
+                        let (nodes_opt, hosts_changed) = commands::sync_remote_host_identities_tick(
+                            &st,
+                            &mut last_cloud_nodes_rev,
+                            &mut client_name_revs,
+                        );
+                        if let Some(updated_nodes) = nodes_opt {
+                            let _ = watcher_app.emit("cloud-nodes-updated", &updated_nodes);
+                        }
+                        if hosts_changed {
+                            let _ = watcher_app.emit("connected-hosts-updated", ());
                         }
                         let wake_file = st.data_dir.join("wake.signal");
                         if wake_file.exists() {

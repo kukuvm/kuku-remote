@@ -964,6 +964,7 @@ pub fn permission_status() -> DesktopPermissionStatus {
         input_control_granted: unsafe { kuku_macos_is_accessibility_trusted() != 0 },
         is_elevated: true,
         firewall_ready: true,
+        virtual_display_ready: true,
     }
 }
 

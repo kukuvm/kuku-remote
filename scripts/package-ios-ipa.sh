@@ -39,13 +39,17 @@ trap 'rm -rf "$STAGE_DIR"' EXIT
 APP_DIR="$STAGE_DIR/Payload/KuKu Remote.app"
 mkdir -p "$APP_DIR"
 
-echo "==> Linking iOS ARM64 executable against $SDK_PATH..."
+MIN_IOS_VERSION="${IPHONEOS_DEPLOYMENT_TARGET:-14.0}"
+
+echo "==> Linking iOS ARM64 executable against $SDK_PATH (minos=$MIN_IOS_VERSION)..."
 xcrun --sdk iphoneos clang++ \
   -arch arm64 \
   -isysroot "$SDK_PATH" \
-  -mios-version-min=15.0 \
+  "-mios-version-min=$MIN_IOS_VERSION" \
   -O2 \
-  -ObjC \
+  -Wl,-no_fixup_chains \
+  -Wl,-dead_strip \
+  -Wl,-ObjC \
   -I "$APPLE_GEN/Sources/kuku-remote-app" \
   -L "$SWIFT_TOOLCHAIN_LIB" \
   -L "$SDK_PATH/usr/lib/swift" \
@@ -71,6 +75,7 @@ xcrun --sdk iphoneos clang++ \
   -framework CoreVideo \
   -framework LocalAuthentication \
   -framework ReplayKit \
+  -weak_framework AVKit \
   -framework UserNotifications \
   -liconv \
   -lz \
@@ -119,7 +124,7 @@ plist_set CFBundleDisplayName string "$IOS_DISPLAY_NAME"
 plist_set CFBundleShortVersionString string "$SHORT_VER"
 plist_set CFBundleVersion string "$BUILD_CODE"
 plist_set KukuDisplayVersion string "$APP_VER"
-plist_set MinimumOSVersion string "15.0"
+plist_set MinimumOSVersion string "$MIN_IOS_VERSION"
 plist_set DTPlatformName string "iphoneos"
 plist_set UIFileSharingEnabled bool true
 plist_set LSSupportsOpeningDocumentsInPlace bool true
@@ -129,6 +134,93 @@ plist_set UIUserInterfaceStyle string "Dark"
 plist_set NSCameraUsageDescription string "KuKu Remote uses the camera to scan QR login and device pairing codes."
 plist_set NSFaceIDUsageDescription string "KuKu Remote uses Face ID to unlock your security lock."
 plist_set NSPhotoLibraryUsageDescription string "KuKu Remote reads QR images when you choose a QR screenshot from Photos to sign in or pair devices."
+plist_set KukuAppGroupIdentifier string "group.com.kukuvm.remote"
+/usr/libexec/PlistBuddy -c "Delete :UIBackgroundModes" "$APP_DIR/Info.plist" 2>/dev/null || true
+/usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$APP_DIR/Info.plist"
+/usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$APP_DIR/Info.plist"
+
+# Build & embed ReplayKit Broadcast Upload Extension (`PlugIns/KukuReplayKitBroadcast.appex`) so iOS
+# captures the ENTIRE system screen (Home Screen + all third-party apps) instead of in-app only.
+IOS_PLUGIN_DIR="$REMOTE_DIR/plugins/tauri-plugin-kuku-ios"
+EXT_SRC="$IOS_PLUGIN_DIR/Sources/KukuReplayKitBroadcastExtension.swift"
+RING_HDR="$IOS_PLUGIN_DIR/CSources/include/kuku_ios_ring.h"
+if [ -f "$EXT_SRC" ] && [ -f "$RING_HDR" ]; then
+  echo "==> Building KukuReplayKitBroadcast.appex (minos=$MIN_IOS_VERSION)..."
+  EXT_NAME="KukuReplayKitBroadcast"
+  EXT_DIR="$APP_DIR/PlugIns/${EXT_NAME}.appex"
+  EXT_MOD_DIR="$STAGE_DIR/ext-module"
+  mkdir -p "$EXT_DIR" "$EXT_MOD_DIR"
+  cat > "$EXT_MOD_DIR/module.modulemap" <<EOF
+module CKukuIosRing {
+  header "$RING_HDR"
+  export *
+}
+EOF
+  xcrun --sdk iphoneos swiftc \
+    -target "arm64-apple-ios${MIN_IOS_VERSION}" \
+    -sdk "$SDK_PATH" \
+    -O \
+    -application-extension \
+    -emit-executable \
+    -Xcc "-fmodule-map-file=$EXT_MOD_DIR/module.modulemap" \
+    -I "$IOS_PLUGIN_DIR/CSources/include" \
+    -Xlinker -e -Xlinker _NSExtensionMain \
+    -Xlinker -no_fixup_chains \
+    -Xlinker -dead_strip \
+    -framework Foundation \
+    -framework ReplayKit \
+    -framework VideoToolbox \
+    -framework CoreMedia \
+    -framework CoreVideo \
+    -framework ImageIO \
+    "$EXT_SRC" \
+    -o "$EXT_DIR/$EXT_NAME"
+
+  EXT_PLIST="$EXT_DIR/Info.plist"
+  cat > "$EXT_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>zh-CN</string>
+  <key>CFBundleDisplayName</key>
+  <string>KuKu 远程屏幕共享</string>
+  <key>CFBundleExecutable</key>
+  <string>${EXT_NAME}</string>
+  <key>CFBundleIdentifier</key>
+  <string>${IOS_BUNDLE_ID}.broadcast</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>${EXT_NAME}</string>
+  <key>CFBundlePackageType</key>
+  <string>XPC!</string>
+  <key>CFBundleShortVersionString</key>
+  <string>${SHORT_VER}</string>
+  <key>CFBundleVersion</key>
+  <string>${BUILD_CODE}</string>
+  <key>DTPlatformName</key>
+  <string>iphoneos</string>
+  <key>KukuAppGroupIdentifier</key>
+  <string>group.com.kukuvm.remote</string>
+  <key>MinimumOSVersion</key>
+  <string>${MIN_IOS_VERSION}</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key>
+    <string>com.apple.broadcast-services-upload</string>
+    <key>NSExtensionPrincipalClass</key>
+    <string>KukuReplayKitBroadcastHandler</string>
+    <key>RPBroadcastProcessMode</key>
+    <string>RPBroadcastProcessModeSampleBuffer</string>
+  </dict>
+</dict>
+</plist>
+EOF
+  plutil -lint "$EXT_PLIST"
+  plutil -convert binary1 "$EXT_PLIST"
+fi
 
 # Compile LaunchScreen.storyboard -> LaunchScreen.storyboardc when ibtool is initialized;
 # otherwise switch to Apple's official iOS 14+ UILaunchScreen dict (eliminates UIKit missing-NIB crash!).
@@ -143,7 +235,7 @@ if [ -f "$APPLE_GEN/LaunchScreen.storyboard" ]; then
   fi
 fi
 if [ "$LAUNCH_COMPILED" -eq 0 ]; then
-  echo "    (ibtool unavailable — using native iOS 15+ UILaunchScreen + Dark appearance in Info.plist)"
+  echo "    (ibtool unavailable — using native iOS 14+ UILaunchScreen + Dark appearance in Info.plist)"
   rm -rf "$APP_DIR/LaunchScreen.storyboardc"
   /usr/libexec/PlistBuddy -c "Delete :UILaunchStoryboardName" "$APP_DIR/Info.plist" 2>/dev/null || true
   /usr/libexec/PlistBuddy -c "Delete :UILaunchScreen" "$APP_DIR/Info.plist" 2>/dev/null || true
@@ -168,7 +260,7 @@ if [ -d "$APPLE_GEN/Assets.xcassets" ]; then
     --output-format human-readable-text \
     --notices --warnings \
     --platform iphoneos \
-    --minimum-deployment-target 15.0 \
+    --minimum-deployment-target "$MIN_IOS_VERSION" \
     --target-device iphone \
     --target-device ipad \
     --app-icon AppIcon \

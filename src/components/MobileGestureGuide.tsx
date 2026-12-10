@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { capturePointerSafe } from "../api/remote";
 
 interface MobileGestureGuideProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -211,7 +212,7 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
         className={`kr-kuku-edge-pill ${rightClickModeHeld ? "pressed" : ""}`}
         onPointerDown={(e) => {
           e.stopPropagation();
-          e.currentTarget.setPointerCapture?.(e.pointerId);
+          capturePointerSafe(e.currentTarget, e.pointerId);
           navigator.vibrate?.(8);
           onRightClickModeHold(true);
         }}
@@ -229,7 +230,7 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
         className={`kr-kuku-edge-pill ${shiftHeld ? "pressed" : ""}`}
         onPointerDown={(e) => {
           e.stopPropagation();
-          e.currentTarget.setPointerCapture?.(e.pointerId);
+          capturePointerSafe(e.currentTarget, e.pointerId);
           setShiftHeld(true);
           onModifierHold(0x02, true);
         }}
@@ -251,7 +252,7 @@ export function LandscapeEdgeTriggers(props: LandscapeEdgeTriggersProps) {
         className={`kr-kuku-edge-pill ${cmdHeld ? "pressed" : ""}`}
         onPointerDown={(e) => {
           e.stopPropagation();
-          e.currentTarget.setPointerCapture?.(e.pointerId);
+          capturePointerSafe(e.currentTarget, e.pointerId);
           setCmdHeld(true);
           onModifierHold(isMacTarget ? 0x08 : 0x01, true);
         }}

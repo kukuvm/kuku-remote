@@ -439,6 +439,16 @@ function handleDecryptedRpcMessage(sess: WorkerHostSession, rawJson: string): vo
 
   if (ev === "targets_snapshot" && Array.isArray(data.targets)) {
     sess.targets = data.targets as RemoteTargetSummary[];
+  } else if (ev === "host_identity_updated" && typeof data.host_name === "string") {
+    const trimmed = data.host_name.trim();
+    if (trimmed && trimmed !== sess.hostName) {
+      sess.hostName = trimmed;
+      postWorkerEvent("connected-hosts-updated", {
+        host_id: sess.hostId,
+        host_name: trimmed,
+      });
+    }
+    return;
   } else if (ev === "clipboard_data" && typeof data.text === "string") {
     sess.clipboardSeq += 1;
     sess.clipboardText = data.text;

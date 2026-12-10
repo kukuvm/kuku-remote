@@ -99,6 +99,36 @@ pub struct PersistedCloudSession {
 static ACTIVE_CLOUD_LEASE: OnceLock<RwLock<Option<DeviceMeshLease>>> = OnceLock::new();
 static TRUSTED_CLOUD_AUTHORITY_PUBKEY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 static CLOUD_AUTHORITY_CACHE_DIR: OnceLock<RwLock<Option<std::path::PathBuf>>> = OnceLock::new();
+static GLOBAL_NETWORK_WAKE_TX: OnceLock<watch::Sender<u64>> = OnceLock::new();
+
+fn global_network_wake_sender() -> &'static watch::Sender<u64> {
+    GLOBAL_NETWORK_WAKE_TX.get_or_init(|| watch::channel(0u64).0)
+}
+
+/// Flushes DNS/HTTP caches and wakes all live `/v1/signal` connections to rebind cleanly
+/// (e.g., after Windows Modern Standby wake or NIC/VPN topology changes).
+pub fn trigger_signal_reconnect_on_network_change() {
+    static LAST_FLUSH_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let prev = LAST_FLUSH_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) >= 250
+        && LAST_FLUSH_MS
+            .compare_exchange(
+                prev,
+                now_ms,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            )
+            .is_ok()
+    {
+        crate::ws::flush_dns_cache();
+        reset_network_transports();
+    }
+    global_network_wake_sender().send_modify(|v| *v = v.wrapping_add(1));
+}
 
 tokio::task_local! {
     static SCOPED_EXPECTED_HOST_ID: String;
@@ -4880,17 +4910,19 @@ async fn smart_connect_mesh_node_internal_unboxed(
                 let (Some(c), Some(tok)) = (cloud_p, tok_p.filter(|s| !s.trim().is_empty())) else {
                     return Vec::new();
                 };
-                // Bind an ephemeral reusable local TCP port so host's PunchHoleOffer simultaneous-open
-                // probes target a real port (>0) rather than ':0'.
-                let ctrl_punch_port = tokio::net::TcpSocket::new_v4()
+                // Bind and keep a listening local TCP socket alive across the punch window so our NAT
+                // keeps the pinhole open instead of sending TCP RST if host probes arrive first.
+                let (ctrl_punch_port, _ctrl_punch_listener) = tokio::net::TcpSocket::new_v4()
                     .and_then(|s| {
                         let _ = s.set_reuseaddr(true);
                         #[cfg(unix)]
                         let _ = s.set_reuseport(true);
                         s.bind("0.0.0.0:0".parse().unwrap())?;
-                        Ok(s.local_addr()?.port())
+                        let port = s.local_addr()?.port();
+                        let listener = s.listen(8)?;
+                        Ok((port, Some(listener)))
                     })
-                    .unwrap_or(0);
+                    .unwrap_or((0, None));
                 let mut controller_addrs: Vec<String> = Vec::new();
                 // Bind a persistent reusable controller UDP socket so STUN discovery, outbound NAT
                 // hole-punching, and `WsStream::Udp` (`udp://`) share the EXACT same 4-tuple!
@@ -4901,12 +4933,28 @@ async fn smart_connect_mesh_node_internal_unboxed(
                         Some(socket2::Protocol::UDP),
                     )
                     .ok()?;
+                    let sref = socket2::SockRef::from(&s2);
+                    crate::discovery::disable_windows_udp_connreset_raw(&sref);
                     let _ = s2.set_reuse_address(true);
                     #[cfg(unix)]
                     let _ = s2.set_reuse_port(true);
                     let _ = s2.set_tos_v4(0x88);
-                    let bind_any: std::net::SocketAddr = ([0, 0, 0, 0], 0).into();
-                    s2.bind(&bind_any.into()).ok()?;
+                    let mut bound_phys = false;
+                    if let Some((local_v4, if_idx)) =
+                        crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+                    {
+                        crate::discovery::bind_ipv4_socket_to_interface(&sref, if_idx);
+                        let phys_bind_sa: std::net::SocketAddr = (local_v4, 0).into();
+                        if s2.bind(&phys_bind_sa.into()).is_ok() {
+                            bound_phys = true;
+                        } else {
+                            crate::discovery::bind_ipv4_socket_to_interface(&sref, None);
+                        }
+                    }
+                    if !bound_phys {
+                        let bind_any: std::net::SocketAddr = ([0, 0, 0, 0], 0).into();
+                        s2.bind(&bind_any.into()).ok()?;
+                    }
                     let std_u: std::net::UdpSocket = s2.into();
                     crate::udp_fast::tune_udp_socket_buffers(&std_u);
                     std_u.set_nonblocking(true).ok()?;
@@ -4971,20 +5019,16 @@ async fn smart_connect_mesh_node_internal_unboxed(
                     _ => Vec::new(),
                 };
                 if let Some(psock) = ctrl_punch_udp {
-                    let mut stashed = false;
                     let probe_pkt = crate::udp_stream::build_hole_punch_probe(rand::random());
                     for cand in &extra {
                         if let Some(body) = cand.strip_prefix("udp://")
                             && let Ok(host_udp_sa) = body.parse::<std::net::SocketAddr>()
                                 && host_udp_sa.is_ipv4() && host_udp_sa.port() > 0 {
                                     let _ = psock.send_to(&probe_pkt, host_udp_sa).await;
-                                    if !stashed {
-                                        stashed = true;
-                                        crate::udp_stream::stash_punched_client_socket(
-                                            host_udp_sa,
-                                            Arc::clone(&psock),
-                                        );
-                                    }
+                                    crate::udp_stream::stash_punched_client_socket(
+                                        host_udp_sa,
+                                        Arc::clone(&psock),
+                                    );
                                 }
                     }
                 }
@@ -5333,19 +5377,87 @@ async fn collect_host_signal_addrs(
 /// Live runtime handle returned by [`spawn_cloud_mesh_agent`].
 pub struct CloudMeshHandle {
     pub nodes: Arc<RwLock<Vec<MeshNodeSummary>>>,
+    pub nodes_rev: Arc<std::sync::atomic::AtomicU64>,
     pub policy: Arc<RwLock<EntitlementPolicy>>,
     pub profile: Arc<RwLock<Option<(String, String)>>>,
     pub profile_rev: Arc<std::sync::atomic::AtomicU64>,
     pub connected: Arc<std::sync::atomic::AtomicBool>,
     pub last_error: Arc<RwLock<Option<String>>>,
     pub auth_expired: Arc<std::sync::atomic::AtomicBool>,
+    session_cloud_url: String,
+    session_access_token: String,
+    registration_state: Arc<RwLock<MeshDeviceRegistration>>,
     shutdown_tx: watch::Sender<bool>,
     reconnect_tx: watch::Sender<u64>,
+    reregister_tx: watch::Sender<u64>,
 }
 
 impl CloudMeshHandle {
     pub fn snapshot_nodes(&self) -> Vec<MeshNodeSummary> {
         self.nodes.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn nodes_revision(&self) -> u64 {
+        self.nodes_rev.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn latest_nodes(&self) -> (u64, Vec<MeshNodeSummary>) {
+        let rev = self.nodes_rev.load(std::sync::atomic::Ordering::SeqCst);
+        let list = self.nodes.read().map(|g| g.clone()).unwrap_or_default();
+        (rev, list)
+    }
+
+    pub fn matches_session(&self, cloud_url: &str, access_token: &str) -> bool {
+        self.session_cloud_url.trim().trim_end_matches('/')
+            == cloud_url.trim().trim_end_matches('/')
+            && self.session_access_token == access_token
+    }
+
+    pub fn matches_registration_endpoint(&self, krp_port: u16) -> bool {
+        self.registration_state
+            .read()
+            .map(|r| r.krp_port == krp_port)
+            .unwrap_or(false)
+    }
+
+    /// Updates cached device registration fields (such as custom host `display_name`) and
+    /// immediately triggers an in-place `SignalEnvelope::RegisterDevice` frame on the live
+    /// `/v1/signal` socket without tearing down the WebSocket or losing resolved `wan_addrs`.
+    pub fn push_live_registration(
+        &self,
+        display_name: &str,
+        requires_pin: Option<bool>,
+        targets: Option<Vec<kuku_proto::RemoteTargetSummary>>,
+    ) -> MeshDeviceRegistration {
+        let snapshot = if let Ok(mut g) = self.registration_state.write() {
+            let trimmed = display_name.trim();
+            if !trimmed.is_empty() {
+                g.display_name = trimmed.to_owned();
+            }
+            if let Some(pin) = requires_pin {
+                g.requires_pin = pin;
+            }
+            if let Some(t) = targets {
+                g.targets = t;
+            }
+            g.clone()
+        } else {
+            MeshDeviceRegistration {
+                device_id: String::new(),
+                display_name: display_name.trim().to_owned(),
+                os_platform: String::new(),
+                node_kind: RemoteNodeKind::WindowsDesktop,
+                apk_flavor: None,
+                public_key_hex: String::new(),
+                krp_port: 0,
+                lan_addrs: Vec::new(),
+                wan_addrs: Vec::new(),
+                requires_pin: requires_pin.unwrap_or(false),
+                targets: targets.unwrap_or_default(),
+            }
+        };
+        self.reregister_tx.send_modify(|v| *v = v.wrapping_add(1));
+        snapshot
     }
 
     pub fn current_policy(&self) -> EntitlementPolicy {
@@ -5396,29 +5508,41 @@ pub fn spawn_cloud_mesh_agent(
     host_backend: Option<Arc<dyn RemoteHostBackend>>,
 ) -> CloudMeshHandle {
     let nodes = Arc::new(RwLock::new(Vec::new()));
+    let nodes_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let policy = Arc::new(RwLock::new(initial_policy));
     let profile = Arc::new(RwLock::new(None));
     let profile_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_error = Arc::new(RwLock::new(None));
     let auth_expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let session_cloud_url = cloud_base_url.clone();
+    let session_access_token = access_token.clone();
+    let initial_wan_addrs = registration.wan_addrs.clone();
+    let registration_state = Arc::new(RwLock::new(registration));
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let (reconnect_tx, mut reconnect_rx) = watch::channel(0u64);
+    let (reregister_tx, mut reregister_rx) = watch::channel(0u64);
 
     let nodes_task = Arc::clone(&nodes);
+    let nodes_rev_task = Arc::clone(&nodes_rev);
     let policy_task = Arc::clone(&policy);
     let profile_task = Arc::clone(&profile);
     let profile_rev_task = Arc::clone(&profile_rev);
     let connected_task = Arc::clone(&connected);
     let last_error_task = Arc::clone(&last_error);
     let auth_expired_task = Arc::clone(&auth_expired);
+    let registration_task = Arc::clone(&registration_state);
 
     crate::spawn_detached("KuKu Cloud-signal", async move {
+        let mut net_wake_rx = global_network_wake_sender().subscribe();
         let mut origin_idx: usize = 0;
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
+            let _ = net_wake_rx.borrow_and_update();
+            let mut active_nic_fp =
+                crate::discovery::compute_local_nic_fingerprint(&crate::discovery::detect_local_lan_ips(0));
             let (primary_base, fallback_bases) = resolve_effective_cloud_base_url(&cloud_base_url);
             let mut origins = vec![primary_base];
             for fb in fallback_bases {
@@ -5449,7 +5573,23 @@ pub fn spawn_cloud_mesh_agent(
                         });
                     }
                     let (mut reader, mut writer) = tokio::io::split(stream);
-                let mut reg_now = registration.clone();
+                let _ = reregister_rx.borrow_and_update();
+                let mut reg_now = registration_task
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_else(|_| MeshDeviceRegistration {
+                        device_id: String::new(),
+                        display_name: String::new(),
+                        os_platform: String::new(),
+                        node_kind: RemoteNodeKind::WindowsDesktop,
+                        apk_flavor: None,
+                        public_key_hex: String::new(),
+                        krp_port: 0,
+                        lan_addrs: Vec::new(),
+                        wan_addrs: initial_wan_addrs.clone(),
+                        requires_pin: false,
+                        targets: Vec::new(),
+                    });
                 if let Some(ref b) = host_backend {
                     reg_now.targets = b.list_targets();
                     reg_now.requires_pin = b.requires_pin();
@@ -5458,11 +5598,18 @@ pub fn spawn_cloud_mesh_agent(
                     let (lan_list, wan_list) = collect_host_signal_addrs(
                         &active_base_url,
                         reg_now.krp_port,
-                        &registration.wan_addrs,
+                        &initial_wan_addrs,
                     )
                     .await;
                     reg_now.lan_addrs = lan_list;
                     reg_now.wan_addrs = wan_list;
+                }
+                if let Ok(mut rg) = registration_task.write() {
+                    rg.lan_addrs = reg_now.lan_addrs.clone();
+                    rg.wan_addrs = reg_now.wan_addrs.clone();
+                    rg.requires_pin = reg_now.requires_pin;
+                    rg.targets = reg_now.targets.clone();
+                    reg_now.display_name = rg.display_name.clone();
                 }
                 let reg_msg = SignalEnvelope::RegisterDevice {
                     access_token: access_token.clone(),
@@ -5490,11 +5637,29 @@ pub fn spawn_cloud_mesh_agent(
                     std::collections::VecDeque::with_capacity(8);
                 let mut punch_offer_window: std::collections::VecDeque<Instant> =
                     std::collections::VecDeque::with_capacity(8);
-                let relay_dial_slots = Arc::new(tokio::sync::Semaphore::new(8));
+                let relay_dial_slots = Arc::new(tokio::sync::Semaphore::new(32));
                 let broker_key = (
                     active_base_url.trim().trim_end_matches('/').to_owned(),
                     access_token.clone(),
                 );
+                struct SignalBrokerGuard {
+                    key: (String, String),
+                    tx: mpsc::UnboundedSender<SignalBrokerCmd>,
+                }
+                impl Drop for SignalBrokerGuard {
+                    fn drop(&mut self) {
+                        if let Some(map) = ACTIVE_SIGNAL_BROKERS.get()
+                            && let Ok(mut bg) = map.write()
+                            && bg.get(&self.key).is_some_and(|cur| cur.same_channel(&self.tx))
+                        {
+                            bg.remove(&self.key);
+                        }
+                    }
+                }
+                let _broker_guard = SignalBrokerGuard {
+                    key: broker_key.clone(),
+                    tx: broker_tx.clone(),
+                };
 
                 loop {
                     let mut peer_closed = false;
@@ -5573,11 +5738,13 @@ pub fn spawn_cloud_mesh_agent(
                                             if let Ok(mut ng) = nodes_task.write() {
                                                 *ng = n;
                                             }
+                                            nodes_rev_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                         }
                                         SignalEnvelope::DirectorySnapshot { nodes: n } => {
                                             if let Ok(mut ng) = nodes_task.write() {
                                                 *ng = n;
                                             }
+                                            nodes_rev_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                         }
                                         SignalEnvelope::PolicyUpdated { policy: p } => {
                                             if let Ok(mut pg) = policy_task.write() {
@@ -5628,6 +5795,10 @@ pub fn spawn_cloud_mesh_agent(
                                             ..
                                         } => {
                                             if target_device_id == reg_now.device_id {
+                                                connected_task.store(
+                                                    false,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                );
                                                 auth_expired_task.store(
                                                     true,
                                                     std::sync::atomic::Ordering::SeqCst,
@@ -5771,6 +5942,17 @@ pub fn spawn_cloud_mesh_agent(
                                                     relay_ws_url = %relay_ws_url,
                                                     is_self_hosted,
                                                     "blocked untrusted or SSRF RelayOpen target from signaling channel"
+                                                );
+                                            } else if !rate_ok || !host_tok_ok {
+                                                tracing::warn!(
+                                                    rate_ok,
+                                                    host_tok_ok,
+                                                    "dropped RelayOpen from signaling channel due to rate limit or invalid host token"
+                                                );
+                                            } else if host_backend.is_some() {
+                                                tracing::warn!(
+                                                    session_id = %session_id,
+                                                    "dropped RelayOpen: active relay session slots exhausted"
                                                 );
                                             }
                                         }
@@ -5918,8 +6100,23 @@ pub fn spawn_cloud_mesh_agent(
                                 return;
                             }
                         }
+                        _ = net_wake_rx.changed() => {
+                            let _ = net_wake_rx.borrow_and_update();
+                            connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                            crate::ws::flush_dns_cache();
+                            reset_network_transports();
+                            let _ = tokio::time::timeout(
+                                Duration::from_millis(80),
+                                write_ws_frame(&mut writer, 0x8, &[], true),
+                            )
+                            .await;
+                            fast_rebind = true;
+                            break;
+                        }
                         _ = reconnect_rx.changed() => {
                             connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                            crate::ws::flush_dns_cache();
+                            reset_network_transports();
                             let _ = tokio::time::timeout(
                                 Duration::from_millis(120),
                                 write_ws_frame(&mut writer, 0x8, &[], true),
@@ -5927,6 +6124,30 @@ pub fn spawn_cloud_mesh_agent(
                             .await;
                             fast_rebind = true;
                             break;
+                        }
+                        _ = reregister_rx.changed() => {
+                            let _ = reregister_rx.borrow_and_update();
+                            if let Ok(latest) = registration_task.read() {
+                                reg_now.display_name = latest.display_name.clone();
+                                reg_now.requires_pin = latest.requires_pin;
+                                reg_now.targets = latest.targets.clone();
+                            }
+                            if let Some(ref b) = host_backend {
+                                reg_now.targets = b.list_targets();
+                                reg_now.requires_pin = b.requires_pin();
+                            }
+                            let reg_msg = SignalEnvelope::RegisterDevice {
+                                access_token: access_token.clone(),
+                                registration: reg_now.clone(),
+                            };
+                            if let Ok(json) = serde_json::to_string(&reg_msg)
+                                && write_ws_frame(&mut writer, 0x1, json.as_bytes(), true)
+                                    .await
+                                    .is_err()
+                            {
+                                connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                                break;
+                            }
                         }
                         cmd_opt = broker_rx.recv() => {
                             if let Some(cmd) = cmd_opt {
@@ -5985,13 +6206,32 @@ pub fn spawn_cloud_mesh_agent(
                             }
                         }
                         _ = hb_interval.tick() => {
-                            if last_server_rx.elapsed() > Duration::from_secs(65) {
+                            if last_server_rx.elapsed() > Duration::from_secs(35) {
                                 connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                                crate::ws::flush_dns_cache();
+                                reset_network_transports();
                                 let _ = tokio::time::timeout(
                                     Duration::from_millis(120),
                                     write_ws_frame(&mut writer, 0x8, &[], true),
                                 )
                                 .await;
+                                fast_rebind = true;
+                                break;
+                            }
+                            let cur_nic_fp = crate::discovery::compute_local_nic_fingerprint(
+                                &crate::discovery::detect_local_lan_ips(0),
+                            );
+                            if cur_nic_fp != active_nic_fp && cur_nic_fp != 0 {
+                                active_nic_fp = cur_nic_fp;
+                                connected_task.store(false, std::sync::atomic::Ordering::SeqCst);
+                                crate::ws::flush_dns_cache();
+                                reset_network_transports();
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(80),
+                                    write_ws_frame(&mut writer, 0x8, &[], true),
+                                )
+                                .await;
+                                fast_rebind = true;
                                 break;
                             }
                             let _ = write_ws_frame(&mut writer, 0x9, &[], true).await;
@@ -6004,7 +6244,7 @@ pub fn spawn_cloud_mesh_agent(
                                 collect_host_signal_addrs(
                                     &active_base_url,
                                     reg_now.krp_port,
-                                    &registration.wan_addrs,
+                                    &initial_wan_addrs,
                                 )
                                 .await
                             } else {
@@ -6049,6 +6289,7 @@ pub fn spawn_cloud_mesh_agent(
                             break;
                         }
                     }
+                    _ = net_wake_rx.changed() => {}
                     _ = reconnect_rx.changed() => {}
                     _ = tokio::time::sleep(Duration::from_millis(1200)) => {}
                 }
@@ -6058,14 +6299,19 @@ pub fn spawn_cloud_mesh_agent(
 
     CloudMeshHandle {
         nodes,
+        nodes_rev,
         policy,
         profile,
         profile_rev,
         connected,
         last_error,
         auth_expired,
+        session_cloud_url,
+        session_access_token,
+        registration_state,
         shutdown_tx,
         reconnect_tx,
+        reregister_tx,
     }
 }
 
@@ -7050,5 +7296,149 @@ mod tests {
             "spawn_controller_relay_receipt_reporter must consume initial t=0ms tick and wait 15s"
         );
         crate::ws::remove_relay_byte_meter(&sid_ok, "controller");
+    }
+
+    #[tokio::test]
+    async fn cloud_mesh_handle_push_live_registration_and_directory_snapshot_rev() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accept_ref = Arc::clone(&accept_count);
+        let saw_second_reg = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let second_ref = Arc::clone(&saw_second_reg);
+
+        tokio::spawn(async move {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            accept_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Ok((_path, mut stream)) = crate::ws::accept_ws_upgrade(tcp).await else {
+                return;
+            };
+            let mut buf = Vec::with_capacity(4096);
+            let mut frag = None;
+            let mut tmp = [0u8; 4096];
+            loop {
+                while let Ok(Some(frame)) = crate::ws::try_pop_ws_frame_stateful(&mut buf, &mut frag) {
+                    if let crate::ws::WsFrame::Text(txt) = frame
+                        && let Ok(env) = serde_json::from_str::<SignalEnvelope>(&txt)
+                    {
+                        match env {
+                            SignalEnvelope::RegisterDevice { registration, .. } => {
+                                let node = MeshNodeSummary {
+                                    device_id: registration.device_id.clone(),
+                                    user_id: "u-test".into(),
+                                    display_name: registration.display_name.clone(),
+                                    os_platform: "macos".into(),
+                                    node_kind: RemoteNodeKind::MacOsDesktop,
+                                    apk_flavor: None,
+                                    public_key_hex: None,
+                                    online: true,
+                                    krp_port: registration.krp_port,
+                                    lan_addrs: registration.lan_addrs.clone(),
+                                    wan_addrs: registration.wan_addrs.clone(),
+                                    requires_pin: registration.requires_pin,
+                                    targets: vec![],
+                                    last_seen_ms: 1,
+                                };
+                                if registration.display_name == "Host-After-Live" {
+                                    assert_eq!(
+                                        registration.wan_addrs,
+                                        vec!["198.51.100.7:17580".to_owned()],
+                                        "live rename must preserve existing wan_addrs"
+                                    );
+                                    second_ref.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    let snap = SignalEnvelope::DirectorySnapshot {
+                                        nodes: vec![node],
+                                    };
+                                    let _ = crate::ws::write_ws_frame(
+                                        &mut stream,
+                                        0x1,
+                                        serde_json::to_string(&snap).unwrap().as_bytes(),
+                                        false,
+                                    )
+                                    .await;
+                                } else {
+                                    let reply = SignalEnvelope::Registered {
+                                        device_id: registration.device_id,
+                                        policy: EntitlementPolicy::pioneer_free(),
+                                        nodes: vec![node],
+                                        network_profile: None,
+                                        relay_nodes: vec![],
+                                        display_name: "Owner".into(),
+                                        avatar: String::new(),
+                                    };
+                                    let _ = crate::ws::write_ws_frame(
+                                        &mut stream,
+                                        0x1,
+                                        serde_json::to_string(&reply).unwrap().as_bytes(),
+                                        false,
+                                    )
+                                    .await;
+                                }
+                            }
+                            SignalEnvelope::Heartbeat { .. } => {}
+                            _ => {}
+                        }
+                    }
+                }
+                match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+        });
+
+        let reg = MeshDeviceRegistration {
+            device_id: "dev-rename-test".into(),
+            display_name: "Host-Before".into(),
+            os_platform: "macos".into(),
+            node_kind: RemoteNodeKind::MacOsDesktop,
+            apk_flavor: None,
+            public_key_hex: String::new(),
+            krp_port: 0,
+            lan_addrs: vec![],
+            wan_addrs: vec!["198.51.100.7:17580".into()],
+            requires_pin: false,
+            targets: vec![],
+        };
+        let handle = spawn_cloud_mesh_agent(
+            format!("http://127.0.0.1:{port}"),
+            "tok-test".into(),
+            reg,
+            EntitlementPolicy::pioneer_free(),
+            None,
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while handle.nodes_revision() == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let (rev1, nodes1) = handle.latest_nodes();
+        assert!(rev1 >= 1);
+        assert_eq!(nodes1[0].display_name, "Host-Before");
+        assert!(handle.matches_session(&format!("http://127.0.0.1:{port}/"), "tok-test"));
+        assert!(handle.matches_registration_endpoint(0));
+
+        let snap_reg = handle.push_live_registration("Host-After-Live", None, None);
+        assert_eq!(snap_reg.display_name, "Host-After-Live");
+        assert_eq!(snap_reg.wan_addrs, vec!["198.51.100.7:17580".to_owned()]);
+
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while handle.nodes_revision() <= rev1 && Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let (rev2, nodes2) = handle.latest_nodes();
+        assert!(rev2 > rev1, "DirectorySnapshot must advance nodes_revision");
+        assert_eq!(nodes2[0].display_name, "Host-After-Live");
+        assert!(saw_second_reg.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(
+            accept_count.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "in-place rename must reuse the active signal WebSocket without reconnect"
+        );
+        handle.shutdown();
     }
 }

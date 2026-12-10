@@ -2049,6 +2049,7 @@ pub fn permission_status() -> DesktopPermissionStatus {
             input_control_granted: input_ok,
             is_elevated: elevated,
             firewall_ready: true,
+            virtual_display_ready: gui,
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -2060,6 +2061,7 @@ pub fn permission_status() -> DesktopPermissionStatus {
             input_control_granted: false,
             is_elevated: false,
             firewall_ready: false,
+            virtual_display_ready: false,
         }
     }
 }
@@ -2597,21 +2599,36 @@ fn capture_wayland_grim_ppm(mon: &DesktopMonitorInfo) -> Option<(u32, u32, Vec<u
     }
     const MAX_PPM: usize = 64 * 1024 * 1024;
     let timeout = Duration::from_millis(650);
-    if let Some(conn) = extract_connector_from_monitor_name(&mon.name)
-        && let Some(ppm) =
-            run_command_stdout_bounded("grim", &["-o", conn, "-t", "ppm", "-"], timeout, MAX_PPM)
-        && let Ok(frame) = parse_ppm_p6_to_rgba(&ppm)
-    {
-        return Some(frame);
+    let want_cursor = super::is_cursor_capture_enabled();
+    if let Some(conn) = extract_connector_from_monitor_name(&mon.name) {
+        let args: &[&str] = if want_cursor {
+            &["-c", "-o", conn, "-t", "ppm", "-"]
+        } else {
+            &["-o", conn, "-t", "ppm", "-"]
+        };
+        if let Some(ppm) = run_command_stdout_bounded("grim", args, timeout, MAX_PPM)
+            && let Ok(frame) = parse_ppm_p6_to_rgba(&ppm)
+        {
+            return Some(frame);
+        }
     }
     let geom = format!("{},{} {}x{}", mon.origin_x, mon.origin_y, mon.width, mon.height);
-    if let Some(ppm) =
-        run_command_stdout_bounded("grim", &["-g", &geom, "-t", "ppm", "-"], timeout, MAX_PPM)
+    let geom_args: &[&str] = if want_cursor {
+        &["-c", "-g", &geom, "-t", "ppm", "-"]
+    } else {
+        &["-g", &geom, "-t", "ppm", "-"]
+    };
+    if let Some(ppm) = run_command_stdout_bounded("grim", geom_args, timeout, MAX_PPM)
         && let Ok(frame) = parse_ppm_p6_to_rgba(&ppm)
     {
         return Some(frame);
     }
-    let ppm = run_command_stdout_bounded("grim", &["-t", "ppm", "-"], timeout, MAX_PPM)?;
+    let full_args: &[&str] = if want_cursor {
+        &["-c", "-t", "ppm", "-"]
+    } else {
+        &["-t", "ppm", "-"]
+    };
+    let ppm = run_command_stdout_bounded("grim", full_args, timeout, MAX_PPM)?;
     parse_ppm_p6_to_rgba(&ppm).ok()
 }
 

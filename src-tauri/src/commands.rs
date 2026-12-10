@@ -128,6 +128,100 @@ pub(crate) fn sync_account_from_cloud_handle(state: &RemoteAppState) -> Option<A
     Some(updated)
 }
 
+/// Synchronizes live cloud node directory updates (`DirectorySnapshot` / `Registered`) and
+/// live KRP `HostIdentityUpdated` changes into connected `KrpRemoteClient`s, cached
+/// `AuthorizedSessionLease`s, and persisted `SavedHostBookmark`s.
+/// Returns `(updated_cloud_nodes_opt, any_connected_host_name_changed)`.
+pub(crate) fn sync_remote_host_identities_tick(
+    state: &RemoteAppState,
+    last_nodes_rev: &mut u64,
+    client_name_revs: &mut std::collections::HashMap<String, u64>,
+) -> (Option<Vec<MeshNodeSummary>>, bool) {
+    let cloud_nodes_update = {
+        let ch = state.cloud_handle.lock().ok();
+        ch.and_then(|guard| {
+            guard.as_ref().and_then(|handle| {
+                let (cur_rev, nodes) = handle.latest_nodes();
+                if cur_rev != *last_nodes_rev {
+                    *last_nodes_rev = cur_rev;
+                    Some(nodes)
+                } else {
+                    None
+                }
+            })
+        })
+    };
+
+    let mut hosts_changed = false;
+    let mut name_updates: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut node_by_id: std::collections::HashMap<String, MeshNodeSummary> =
+        std::collections::HashMap::new();
+
+    if let Some(ref nodes) = cloud_nodes_update {
+        for n in nodes {
+            let trimmed = n.display_name.trim();
+            if !trimmed.is_empty() {
+                name_updates.insert(n.device_id.clone(), trimmed.to_owned());
+            }
+            node_by_id.insert(n.device_id.clone(), n.clone());
+        }
+    }
+
+    if let Ok(map) = state.clients.lock() {
+        let mut live_ids = std::collections::HashSet::with_capacity(map.len());
+        for c in map.values() {
+            if !c.is_connected() {
+                continue;
+            }
+            live_ids.insert(c.host_id.clone());
+            if let Some(next_name) = name_updates.get(&c.host_id)
+                && c.update_host_name(next_name)
+            {
+                hosts_changed = true;
+            }
+            let cur_rev = c.host_info_revision();
+            let prev_rev = client_name_revs.get(&c.host_id).copied().unwrap_or(0);
+            if cur_rev != prev_rev {
+                client_name_revs.insert(c.host_id.clone(), cur_rev);
+                if prev_rev > 0 || cur_rev > 0 {
+                    hosts_changed = true;
+                    name_updates.insert(c.host_id.clone(), c.current_host_name());
+                }
+            }
+        }
+        client_name_revs.retain(|id, _| live_ids.contains(id));
+    }
+
+    if !name_updates.is_empty() {
+        if let Ok(mut leases) = state.authorized_leases.write() {
+            for lease in leases.values_mut() {
+                if let Some(next_name) = name_updates.get(&lease.host_id) {
+                    lease.host_name = next_name.clone();
+                }
+                if let Some(fresh_node) = node_by_id.get(&lease.host_id) {
+                    lease.mesh_node = Some(fresh_node.clone());
+                }
+            }
+        }
+        if let Ok(mut bms) = state.bookmarks.write() {
+            let mut bm_dirty = false;
+            for bm in bms.iter_mut() {
+                if let Some(next_name) = name_updates.get(&bm.host_id)
+                    && bm.host_name != *next_name
+                {
+                    bm.host_name = next_name.clone();
+                    bm_dirty = true;
+                }
+            }
+            if bm_dirty {
+                save_bookmarks(&state.data_dir, &bms);
+            }
+        }
+    }
+
+    (cloud_nodes_update, hosts_changed)
+}
+
 #[tauri::command]
 pub fn get_account_session(state: State<'_, RemoteAppState>) -> AccountSessionView {
     let _ = sync_account_from_cloud_handle(&state);
@@ -658,6 +752,7 @@ pub async fn start_control_app_sso_login(
     app: AppHandle,
     provider_hint: Option<String>,
     cloud_url: Option<String>,
+    auth_scope: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<crate::app_sso::AppSsoChallengeView, String> {
     Box::pin(crate::app_sso::start_app_sso_flow(
@@ -665,6 +760,7 @@ pub async fn start_control_app_sso_login(
         &state,
         provider_hint,
         cloud_url,
+        auth_scope,
     ))
     .await
 }
@@ -1683,7 +1779,7 @@ async fn connect_private_cloud_peer_id_inner(
     {
         return Ok(ConnectedHostView {
             host_id: c.host_id.clone(),
-            host_name: c.host_name.clone(),
+            host_name: c.current_host_name(),
             host_platform: c.host_platform.clone(),
             addr: c.addr.clone(),
             connected: true,
@@ -1757,7 +1853,7 @@ async fn connect_private_cloud_peer_id_inner(
             }
             let view = ConnectedHostView {
                 host_id: client.host_id.clone(),
-                host_name: client.host_name.clone(),
+                host_name: client.current_host_name(),
                 host_platform: client.host_platform.clone(),
                 addr: client.addr.clone(),
                 connected: client.is_connected(),
@@ -1802,7 +1898,7 @@ async fn connect_private_cloud_peer_id_inner(
                 .await?;
                 let view = ConnectedHostView {
                     host_id: client.host_id.clone(),
-                    host_name: client.host_name.clone(),
+                    host_name: client.current_host_name(),
                     host_platform: client.host_platform.clone(),
                     addr: client.addr.clone(),
                     connected: client.is_connected(),
@@ -1857,7 +1953,7 @@ async fn connect_private_cloud_peer_id_inner(
             .await?;
             let view = ConnectedHostView {
                 host_id: client.host_id.clone(),
-                host_name: client.host_name.clone(),
+                host_name: client.current_host_name(),
                 host_platform: client.host_platform.clone(),
                 addr: client.addr.clone(),
                 connected: client.is_connected(),
@@ -1923,7 +2019,7 @@ async fn connect_private_cloud_peer_id_inner(
         .await?;
         let view = ConnectedHostView {
             host_id: client.host_id.clone(),
-            host_name: client.host_name.clone(),
+            host_name: client.current_host_name(),
             host_platform: client.host_platform.clone(),
             addr: client.addr.clone(),
             connected: client.is_connected(),
@@ -2021,7 +2117,7 @@ async fn connect_private_cloud_peer_id_inner(
 
     let view = ConnectedHostView {
         host_id: client.host_id.clone(),
-        host_name: client.host_name.clone(),
+        host_name: client.current_host_name(),
         host_platform: client.host_platform.clone(),
         addr: client.addr.clone(),
         connected: client.is_connected(),
@@ -2096,7 +2192,7 @@ async fn smart_connect_mesh_node_inner(
         if !force_reconnect.unwrap_or(false) || replaced_while_waiting {
             return Ok(ConnectedHostView {
                 host_id: existing.host_id.clone(),
-                host_name: existing.host_name.clone(),
+                host_name: existing.current_host_name(),
                 host_platform: existing.host_platform.clone(),
                 addr: existing.addr.clone(),
                 connected: true,
@@ -2180,7 +2276,7 @@ async fn smart_connect_mesh_node_inner(
 
     let view = ConnectedHostView {
         host_id: client.host_id.clone(),
-        host_name: client.host_name.clone(),
+        host_name: client.current_host_name(),
         host_platform: client.host_platform.clone(),
         addr: client.addr.clone(),
         connected: client.is_connected(),
@@ -2352,7 +2448,7 @@ async fn connect_remote_host_inner(
         && let Some(existing) = map.values().find(|c| c.is_connected() && c.addr == clean_addr) {
             return Ok(ConnectedHostView {
                 host_id: existing.host_id.clone(),
-                host_name: existing.host_name.clone(),
+                host_name: existing.current_host_name(),
                 host_platform: existing.host_platform.clone(),
                 addr: clean_addr,
                 connected: true,
@@ -2446,7 +2542,7 @@ async fn connect_remote_host_inner(
 
     let view = ConnectedHostView {
         host_id: client.host_id.clone(),
-        host_name: client.host_name.clone(),
+        host_name: client.current_host_name(),
         host_platform: client.host_platform.clone(),
         addr: clean_addr.clone(),
         connected: client.is_connected(),
@@ -2660,7 +2756,7 @@ pub fn list_connected_hosts(
         .values()
         .map(|c| ConnectedHostView {
             host_id: c.host_id.clone(),
-            host_name: c.host_name.clone(),
+            host_name: c.current_host_name(),
             host_platform: c.host_platform.clone(),
             addr: c.addr.clone(),
             connected: true,
@@ -2851,7 +2947,7 @@ async fn reconnect_host_via_relay_inner(
         }
         let view = ConnectedHostView {
             host_id: client.host_id.clone(),
-            host_name: client.host_name.clone(),
+            host_name: client.current_host_name(),
             host_platform: client.host_platform.clone(),
             addr: client.addr.clone(),
             connected: client.is_connected(),
@@ -3144,7 +3240,7 @@ async fn try_silent_upgrade_connection_inner(
                     lan_client.clone_stream_state_from(&existing).await;
                     let view = ConnectedHostView {
                         host_id: lan_client.host_id.clone(),
-                        host_name: lan_client.host_name.clone(),
+                        host_name: lan_client.current_host_name(),
                         host_platform: lan_client.host_platform.clone(),
                         addr: lan_client.addr.clone(),
                         connected: lan_client.is_connected(),
@@ -3280,7 +3376,7 @@ async fn try_silent_upgrade_connection_inner(
     let probe_node = fresh_node_opt.unwrap_or_else(|| MeshNodeSummary {
         device_id: clean_hid.to_owned(),
         user_id: effective_uid.clone().unwrap_or_default(),
-        display_name: existing.host_name.clone(),
+        display_name: existing.current_host_name(),
         os_platform: existing.host_platform.clone(),
         node_kind: RemoteNodeKind::WindowsDesktop,
         apk_flavor: None,
@@ -3322,7 +3418,7 @@ async fn try_silent_upgrade_connection_inner(
 
     let view = ConnectedHostView {
         host_id: direct_client.host_id.clone(),
-        host_name: direct_client.host_name.clone(),
+        host_name: direct_client.current_host_name(),
         host_platform: direct_client.host_platform.clone(),
         addr: direct_client.addr.clone(),
         connected: direct_client.is_connected(),
@@ -4060,7 +4156,7 @@ async fn ensure_remote_app_ready_inner(
 
     Ok(ConnectedHostView {
         host_id: client.host_id.clone(),
-        host_name: client.host_name.clone(),
+        host_name: client.current_host_name(),
         host_platform: client.host_platform.clone(),
         addr: client.addr.clone(),
         connected: client.is_connected(),
@@ -4901,9 +4997,34 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
     )))]
     let (krp_port, lan_addrs, targets, host_backend): HostRegistrationTuple = (0, Vec::new(), Vec::new(), None);
 
+    let resolved_name = crate::resolve_local_device_name(&state.data_dir);
+    let requires_pin = {
+        #[cfg(feature = "role-agent")]
+        {
+            state.agent_backend.requires_pin()
+        }
+        #[cfg(not(feature = "role-agent"))]
+        {
+            false
+        }
+    };
+
+    if let Ok(ch) = state.cloud_handle.lock()
+        && let Some(ref existing_handle) = *ch
+        && existing_handle.matches_session(&url, &tok)
+        && existing_handle.matches_registration_endpoint(krp_port)
+    {
+        let _ = existing_handle.push_live_registration(
+            &resolved_name,
+            Some(requires_pin),
+            Some(targets),
+        );
+        return;
+    }
+
     let reg = MeshDeviceRegistration {
         device_id: state.device_id.clone(),
-        display_name: crate::detect_local_device_name(),
+        display_name: resolved_name,
         os_platform: current_os_label().to_owned(),
         node_kind: current_node_kind(),
         apk_flavor: Some(active_apk_flavor()),
@@ -4911,16 +5032,7 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
         krp_port,
         lan_addrs,
         wan_addrs: Vec::new(),
-        requires_pin: {
-            #[cfg(feature = "role-agent")]
-            {
-                state.agent_backend.requires_pin()
-            }
-            #[cfg(not(feature = "role-agent"))]
-            {
-                false
-            }
-        },
+        requires_pin,
         targets,
     };
     let handle = spawn_cloud_mesh_agent(url, tok, reg, lease.policy, host_backend);
@@ -5215,13 +5327,33 @@ pub async fn set_local_device_name(
     {
         state
             .agent_backend
-            .set_host_name(resolved, custom_clean.is_some());
+            .set_host_name(resolved.clone(), custom_clean.is_some());
     }
-    #[cfg(not(feature = "role-agent"))]
-    let _ = resolved;
 
     reconfigure_private_cloud_standby(&state);
     sync_cloud_mesh_registration_inner(&state);
+
+    let cloud_commit = {
+        let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
+        match (acc.signed_in, acc.cloud_url, acc.access_token) {
+            (true, Some(url), Some(tok)) if !tok.trim().is_empty() => {
+                let reg_snapshot = state.cloud_handle.lock().ok().and_then(|ch| {
+                    ch.as_ref()
+                        .map(|h| h.push_live_registration(&resolved, None, None))
+                });
+                reg_snapshot.map(|reg| (url, tok, reg))
+            }
+            _ => None,
+        }
+    };
+    if let Some((url, tok, reg)) = cloud_commit {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(1800),
+            CloudClient::new(&url).register_device(&tok, &reg),
+        )
+        .await;
+    }
+
     #[cfg(not(mobile))]
     crate::desktop_tray::refresh_desktop_tray_and_guard(&app);
     #[cfg(mobile)]
@@ -5817,15 +5949,106 @@ pub struct AndroidPipResult {
     pub supported: bool,
 }
 
+#[cfg(target_os = "ios")]
+static IOS_PIP_APP_HANDLE: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "ios")]
+unsafe extern "C" {
+    fn kuku_ios_pip_register_callback(cb: extern "C" fn(i32));
+    fn kuku_ios_pip_is_active() -> i32;
+    fn kuku_ios_pip_set_auto_state(eligible: i32, width: u32, height: u32) -> i32;
+    fn kuku_ios_pip_enter_now(width: u32, height: u32) -> i32;
+    fn kuku_ios_pip_push_packet(pkt: *const u8, len: usize);
+}
+
+#[cfg(target_os = "ios")]
+extern "C" fn on_ios_pip_state_changed(active: i32) {
+    if let Some(app) = IOS_PIP_APP_HANDLE.get() {
+        let flag = active != 0;
+        let _ = app.emit("kuku-system-pip", serde_json::json!({ "active": flag }));
+    }
+}
+
+#[cfg(target_os = "ios")]
+fn extract_pkt_seq(pkt: &[u8]) -> Option<u32> {
+    if pkt.len() >= 20 && u32::from_le_bytes([pkt[0], pkt[1], pkt[2], pkt[3]]) == 0x3436_3248 {
+        return Some(u32::from_le_bytes([pkt[12], pkt[13], pkt[14], pkt[15]]));
+    }
+    if pkt.len() >= 12 {
+        return Some(u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]));
+    }
+    None
+}
+
 #[tauri::command]
 pub fn set_android_auto_pip_state(
     app: AppHandle,
+    state: State<'_, RemoteAppState>,
     eligible: bool,
     width: u32,
     height: u32,
+    host_id: Option<String>,
 ) -> bool {
+    #[cfg(target_os = "ios")]
+    {
+        use std::sync::atomic::Ordering;
+        let _ = IOS_PIP_APP_HANDLE.set(app.clone());
+        unsafe { kuku_ios_pip_register_callback(on_ios_pip_state_changed) };
+        let pip_gen = state.ios_pip_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let ok = unsafe {
+            kuku_ios_pip_set_auto_state(i32::from(eligible), width.max(16), height.max(9)) != 0
+        };
+        if eligible
+            && let Some(hid) = host_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(client) = get_client(&state, hid)
+        {
+            let gen_ref = Arc::clone(&state.ios_pip_gen);
+            let mut rx = client.frames.subscribe_seq();
+            tauri::async_runtime::spawn(async move {
+                let mut last_seq = 0u32;
+                let mut last_push = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(std::time::Instant::now);
+                loop {
+                    if gen_ref.load(Ordering::Acquire) != pip_gen || !client.is_connected() {
+                        break;
+                    }
+                    let pip_active = unsafe { kuku_ios_pip_is_active() != 0 };
+                    let pkt = client.frames.encode_live_packet(last_seq);
+                    if !pkt.is_empty()
+                        && let Some(seq) = extract_pkt_seq(&pkt)
+                    {
+                        last_seq = seq;
+                        if pip_active || last_push.elapsed() >= std::time::Duration::from_millis(250) {
+                            unsafe { kuku_ios_pip_push_packet(pkt.as_ptr(), pkt.len()) };
+                            last_push = std::time::Instant::now();
+                        }
+                        if pip_active {
+                            let _ = client.send_video_ack(kuku_proto::VideoFrameAck {
+                                acked_seq: seq,
+                                flags: 0,
+                                render_delay_ms: 4,
+                                rx_kbps_div8: 0,
+                                jitter_ms: 0,
+                            });
+                        }
+                    }
+                    tokio::select! {
+                        res = rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(if pip_active { 16 } else { 250 })) => {}
+                    }
+                }
+            });
+        }
+        ok
+    }
     #[cfg(target_os = "android")]
     {
+        let _ = (state, host_id);
         use tauri::Manager;
         let payload = serde_json::json!({
             "eligible": eligible,
@@ -5844,9 +6067,9 @@ pub fn set_android_auto_pip_state(
             }
         false
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let _ = (app, eligible, width, height);
+        let _ = (app, state, eligible, width, height, host_id);
         false
     }
 }
@@ -5857,6 +6080,17 @@ pub fn enter_android_pip_mode(
     width: u32,
     height: u32,
 ) -> AndroidPipResult {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = IOS_PIP_APP_HANDLE.set(app);
+        unsafe { kuku_ios_pip_register_callback(on_ios_pip_state_changed) };
+        let flags = unsafe { kuku_ios_pip_enter_now(width.max(16), height.max(9)) };
+        AndroidPipResult {
+            entered: (flags & 2) != 0,
+            permission_required: false,
+            supported: (flags & 1) != 0,
+        }
+    }
     #[cfg(target_os = "android")]
     {
         use tauri::Manager;
@@ -5889,7 +6123,7 @@ pub fn enter_android_pip_mode(
             supported: false,
         }
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         let _ = (app, width, height);
         AndroidPipResult {
@@ -7578,6 +7812,7 @@ mod tests {
             last_net_reset_nic_hash: std::sync::atomic::AtomicU64::new(0),
             frame_ws_port: std::sync::atomic::AtomicU16::new(0),
             frame_ws_tickets: crate::frame_ws::FrameWsTicketStore::new(),
+            ios_pip_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             mcp_http_port: std::sync::atomic::AtomicU16::new(0),
             mcp_engine: Mutex::new(None),
             bookmarks: RwLock::new(Vec::new()),

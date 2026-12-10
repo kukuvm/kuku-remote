@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { remoteApi } from "../api/remote";
+import { capturePointerSafe, remoteApi } from "../api/remote";
 import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
@@ -206,7 +206,7 @@ function InteractiveRangeSlider({
           e.stopPropagation();
           e.preventDefault();
           draggingRef.current = true;
-          e.currentTarget.setPointerCapture?.(e.pointerId);
+          capturePointerSafe(e.currentTarget, e.pointerId);
           const next = computeFromClient(e.clientX, e.clientY);
           setDraft(next);
           lastEmitAtRef.current = Date.now();

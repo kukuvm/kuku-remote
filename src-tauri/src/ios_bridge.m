@@ -1,4 +1,5 @@
 #import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreImage/CoreImage.h>
@@ -9,6 +10,7 @@
 #import <ReplayKit/ReplayKit.h>
 #import <UIKit/UIKit.h>
 #include <fcntl.h>
+#include <objc/message.h>
 #include <os/lock.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -34,7 +36,8 @@
  *   `UIImpactFeedbackGenerator`s, and `LAContext` FaceID/TouchID authentication.
  */
 
-#define KUKU_IOS_INAPP_MAX_LONG_EDGE 1920u
+#define KUKU_IOS_INAPP_MAX_LONG_EDGE 1280u
+#define KUKU_LIVE_H264_PACKET_MAGIC 0x34363248u
 
 static os_unfair_lock gIosCaptureLock = OS_UNFAIR_LOCK_INIT;
 static uint8_t *gIosRgbaBuf = NULL;
@@ -103,6 +106,61 @@ static void kuku_post_darwin_notification(CFStringRef name) {
 
 // MARK: - Shared App Group Ring Mapping (`group.com.kukuvm.remote`)
 
+static NSURL *kuku_ios_resolve_app_group_url(void) {
+    NSBundle *mainBundle = [NSBundle mainBundle];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    id altGroups = [mainBundle objectForInfoDictionaryKey:@"ALTAppGroups"];
+    if ([altGroups isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)altGroups) {
+            if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) {
+                [candidates addObject:(NSString *)item];
+            }
+        }
+    }
+    id customGroup = [mainBundle objectForInfoDictionaryKey:@"KukuAppGroupIdentifier"];
+    if ([customGroup isKindOfClass:[NSString class]] && ((NSString *)customGroup).length > 0) {
+        [candidates addObject:(NSString *)customGroup];
+    }
+    [candidates addObject:@KUKU_RP_APP_GROUP_ID];
+    for (NSString *groupId in candidates) {
+        NSURL *url = [fm containerURLForSecurityApplicationGroupIdentifier:groupId];
+        if (url) {
+            return url;
+        }
+    }
+    return nil;
+}
+
+static NSString *kuku_ios_find_broadcast_extension_bundle_id(void) {
+    NSURL *plugInsUrl = [[NSBundle mainBundle] builtInPlugInsURL];
+    if (!plugInsUrl) {
+        return nil;
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSURL *> *items = [fm contentsOfDirectoryAtURL:plugInsUrl
+                                includingPropertiesForKeys:nil
+                                                   options:NSDirectoryEnumerationSkipsHiddenFiles
+                                                     error:nil];
+    for (NSURL *url in items) {
+        if (![url.pathExtension.lowercaseString isEqualToString:@"appex"]) {
+            continue;
+        }
+        NSBundle *extBundle = [NSBundle bundleWithURL:url];
+        NSDictionary *extDict = [extBundle objectForInfoDictionaryKey:@"NSExtension"];
+        if (![extDict isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSString *pointId = extDict[@"NSExtensionPointIdentifier"];
+        if ([pointId isKindOfClass:[NSString class]] &&
+            [pointId isEqualToString:@"com.apple.broadcast-services-upload"] &&
+            extBundle.bundleIdentifier.length > 0) {
+            return extBundle.bundleIdentifier;
+        }
+    }
+    return nil;
+}
+
 static KukuRpSharedRegion *kuku_ios_shared_ring(void) {
     os_unfair_lock_lock(&gIosRingMapLock);
     if (gSharedRingPtr != NULL) {
@@ -123,8 +181,7 @@ static KukuRpSharedRegion *kuku_ios_shared_ring(void) {
     size_t region_len = sizeof(KukuRpSharedRegion);
 
     @autoreleasepool {
-        NSURL *groupUrl = [[NSFileManager defaultManager]
-            containerURLForSecurityApplicationGroupIdentifier:@KUKU_RP_APP_GROUP_ID];
+        NSURL *groupUrl = kuku_ios_resolve_app_group_url();
         if (groupUrl) {
             NSURL *cachesDir = [groupUrl URLByAppendingPathComponent:@"Library/Caches" isDirectory:YES];
             [[NSFileManager defaultManager] createDirectoryAtURL:cachesDir
@@ -330,17 +387,48 @@ void kuku_ios_set_video_stream_hints(uint32_t bitrate_bps, uint32_t max_fps, int
 
 static RPSystemBroadcastPickerView *sActiveBroadcastPicker = nil;
 
+static UIWindow *kuku_ios_find_key_window_on_main(void) {
+    UIApplication *app = [UIApplication sharedApplication];
+    for (UIScene *scene in app.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        for (UIWindow *win in ws.windows) {
+            if (win.isKeyWindow) return win;
+        }
+        if (ws.windows.firstObject) {
+            return ws.windows.firstObject;
+        }
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return app.keyWindow ?: app.windows.firstObject;
+#pragma clang diagnostic pop
+}
+
 void kuku_ios_present_broadcast_picker(const char *extension_bundle_id_utf8) {
     NSString *extId = nil;
     if (extension_bundle_id_utf8 && extension_bundle_id_utf8[0] != '\0') {
         extId = [NSString stringWithUTF8String:extension_bundle_id_utf8];
     }
+    if (!extId || extId.length == 0) {
+        extId = kuku_ios_find_broadcast_extension_bundle_id();
+    }
     kuku_run_on_main_async(^{
+        if (sActiveBroadcastPicker && sActiveBroadcastPicker.superview) {
+            [sActiveBroadcastPicker removeFromSuperview];
+        }
         RPSystemBroadcastPickerView *picker =
             [[RPSystemBroadcastPickerView alloc] initWithFrame:CGRectMake(0, 0, 44, 44)];
         picker.showsMicrophoneButton = NO;
+        picker.alpha = 0.01f;
+        picker.userInteractionEnabled = NO;
         if (extId && extId.length > 0) {
             picker.preferredExtension = extId;
+        }
+        UIWindow *win = kuku_ios_find_key_window_on_main();
+        UIView *hostView = win.rootViewController.view ?: win;
+        if (hostView) {
+            [hostView addSubview:picker];
         }
         // Retain `picker` across the async XPC presentation so ARC never deallocates the internal
         // broadcast picker controller before SpringBoard presents the ReplayKit sheet!
@@ -669,6 +757,27 @@ int kuku_ios_start_screen_capture(void) {
         return 1;
     }
 
+    // Prefer system-wide ReplayKit Broadcast Upload Extension (`PlugIns/*.appex`) whenever bundled
+    // and App Group shared memory is accessible, so remote controllers see the ENTIRE iOS screen
+    // (Home Screen + all third-party apps) rather than KuKu Remote in-app views only.
+    NSString *extBundleId = kuku_ios_find_broadcast_extension_bundle_id();
+    KukuRpSharedRegion *reg = kuku_ios_shared_ring();
+    if (extBundleId && reg) {
+        kuku_ios_present_broadcast_picker([extBundleId UTF8String]);
+        uint64_t deadlineMs = kuku_rp_monotonic_ms() + 25000ULL;
+        while (kuku_rp_monotonic_ms() < deadlineMs) {
+            if (kuku_rp_is_extension_alive(reg, kuku_rp_monotonic_ms())) {
+                return 1;
+            }
+            if ([NSThread isMainThread]) {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
+            } else {
+                usleep(100000);
+            }
+        }
+        return kuku_rp_is_extension_alive(reg, kuku_rp_monotonic_ms()) ? 1 : 0;
+    }
+
     __block int started = 0;
     __block int finished = 0;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -809,14 +918,30 @@ void kuku_ios_free_str(char *ptr) {
 
 static void kuku_ios_register_lifecycle_observers_on_main(void);
 
+static int gPipDesiredEligible = 0;
+
+static void kuku_ios_apply_audio_session_for_pip_locked(BOOL exclusiveForPip) {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSError *err = nil;
+    AVAudioSessionCategoryOptions opts =
+        exclusiveForPip ? (AVAudioSessionCategoryOptions)0 : AVAudioSessionCategoryOptionMixWithOthers;
+    if (exclusiveForPip) {
+        [session setCategory:AVAudioSessionCategoryPlayback
+                        mode:AVAudioSessionModeMoviePlayback
+                     options:opts
+                       error:&err];
+    } else {
+        [session setCategory:AVAudioSessionCategoryPlayback
+                 withOptions:opts
+                       error:&err];
+    }
+    [session setActive:YES error:&err];
+}
+
 void kuku_ios_configure_audio_session(void) {
     @autoreleasepool {
-        AVAudioSession *session = [AVAudioSession sharedInstance];
-        NSError *err = nil;
-        [session setCategory:AVAudioSessionCategoryPlayback
-                 withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                       error:&err];
-        [session setActive:YES error:&err];
+        BOOL wantExclusive = __atomic_load_n(&gPipDesiredEligible, __ATOMIC_ACQUIRE) != 0;
+        kuku_ios_apply_audio_session_for_pip_locked(wantExclusive);
     }
     kuku_run_on_main_async(^{
         kuku_ios_register_lifecycle_observers_on_main();
@@ -1008,9 +1133,8 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                     usingBlock:^(__unused NSNotification *note) {
                         int wantAwake = __atomic_load_n(&gDesiredKeepScreenAwake, __ATOMIC_ACQUIRE);
                         [UIApplication sharedApplication].idleTimerDisabled = (wantAwake != 0) ? YES : NO;
-                        AVAudioSession *session = [AVAudioSession sharedInstance];
-                        NSError *audioErr = nil;
-                        [session setActive:YES error:&audioErr];
+                        BOOL wantExclusive = __atomic_load_n(&gPipDesiredEligible, __ATOMIC_ACQUIRE) != 0;
+                        kuku_ios_apply_audio_session_for_pip_locked(wantExclusive);
                         if (sHapticLight) [sHapticLight prepare];
                         if (sHapticMedium) [sHapticMedium prepare];
                         if (sHapticRigid) [sHapticRigid prepare];
@@ -1223,4 +1347,622 @@ int kuku_ios_ensure_camera_permission(void) {
         return granted;
     }
     return 0;
+}
+
+// MARK: - Native Background Picture-in-Picture (`AVSampleBufferDisplayLayer` + `AVPictureInPictureController`)
+
+typedef void (*kuku_ios_pip_cb_t)(int active);
+
+static kuku_ios_pip_cb_t gPipStateCb = NULL;
+static uint32_t gPipIsActive = 0;
+
+static void kuku_ios_notify_pip_active(BOOL active) {
+    uint32_t nextVal = active ? 1u : 0u;
+    uint32_t prev = __atomic_exchange_n(&gPipIsActive, nextVal, __ATOMIC_ACQ_REL);
+    kuku_ios_pip_cb_t cb = gPipStateCb;
+    if (cb && prev != nextVal) {
+        cb(active ? 1 : 0);
+    }
+}
+
+@interface KukuIosPipHostView : UIView
+@end
+
+@implementation KukuIosPipHostView
++ (Class)layerClass {
+    return [AVSampleBufferDisplayLayer class];
+}
+- (AVSampleBufferDisplayLayer *)sampleLayer {
+    return (AVSampleBufferDisplayLayer *)self.layer;
+}
+@end
+
+@interface KukuIosPipManager : NSObject <AVPictureInPictureControllerDelegate>
+@property (nonatomic, strong) KukuIosPipHostView *hostView;
+@property (nonatomic, strong) AVPictureInPictureController *pipController;
+@property (nonatomic, assign) BOOL eligible;
+@property (nonatomic, assign) uint32_t targetW;
+@property (nonatomic, assign) uint32_t targetH;
+@end
+
+@implementation KukuIosPipManager {
+    os_unfair_lock _codecLock;
+    CMVideoFormatDescriptionRef _videoDesc;
+    BOOL _descIsHevc;
+    uint8_t *_vps;
+    size_t _vpsLen;
+    uint8_t *_sps;
+    size_t _spsLen;
+    uint8_t *_pps;
+    size_t _ppsLen;
+    uint64_t _ptsCounter;
+    BOOL _hasEnqueuedAnyFrame;
+}
+
++ (instancetype)shared {
+    static KukuIosPipManager *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[KukuIosPipManager alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _codecLock = OS_UNFAIR_LOCK_INIT;
+        _targetW = 16u;
+        _targetH = 9u;
+    }
+    return self;
+}
+
+- (void)dealloc {
+    os_unfair_lock_lock(&_codecLock);
+    if (_videoDesc) {
+        CFRelease(_videoDesc);
+        _videoDesc = NULL;
+    }
+    if (_vps) { free(_vps); _vps = NULL; }
+    if (_sps) { free(_sps); _sps = NULL; }
+    if (_pps) { free(_pps); _pps = NULL; }
+    os_unfair_lock_unlock(&_codecLock);
+}
+
+- (void)attachHostViewOnMainIfNeeded {
+    UIWindow *win = kuku_ios_find_key_window_on_main();
+    UIView *parent = win.rootViewController.view ?: win;
+    if (!parent) {
+        return;
+    }
+    if (!self.hostView) {
+        KukuIosPipHostView *hv = [[KukuIosPipHostView alloc] initWithFrame:CGRectMake(0, 0, 2, 2)];
+        hv.alpha = 0.01f;
+        hv.userInteractionEnabled = NO;
+        hv.clipsToBounds = YES;
+        hv.sampleLayer.videoGravity = AVLayerVideoGravityResizeAspect;
+        self.hostView = hv;
+    }
+    if (self.hostView.superview != parent) {
+        [self.hostView removeFromSuperview];
+        [parent insertSubview:self.hostView atIndex:0];
+    }
+}
+
+- (void)ensurePipControllerOnMain {
+    if (![AVPictureInPictureController isPictureInPictureSupported]) {
+        return;
+    }
+    [self attachHostViewOnMainIfNeeded];
+    if (!self.hostView) {
+        return;
+    }
+    if (!self.pipController) {
+        if (@available(iOS 15.0, *)) {
+            Class csCls = NSClassFromString(@"AVPictureInPictureControllerContentSource");
+            if (csCls) {
+                SEL initSel = NSSelectorFromString(@"initWithSampleBufferDisplayLayer:playbackDelegate:");
+                id csAlloc = [csCls alloc];
+                if (csAlloc && [csAlloc respondsToSelector:initSel]) {
+                    id contentSource = ((id (*)(id, SEL, id, id))objc_msgSend)(
+                        csAlloc,
+                        initSel,
+                        self.hostView.sampleLayer,
+                        self
+                    );
+                    if (contentSource) {
+                        SEL pipInitSel = NSSelectorFromString(@"initWithContentSource:");
+                        id pipAlloc = [AVPictureInPictureController alloc];
+                        if (pipAlloc && [pipAlloc respondsToSelector:pipInitSel]) {
+                            self.pipController = ((id (*)(id, SEL, id))objc_msgSend)(
+                                pipAlloc,
+                                pipInitSel,
+                                contentSource
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if (self.pipController) {
+            self.pipController.delegate = self;
+            if (@available(iOS 14.0, *)) {
+                self.pipController.requiresLinearPlayback = YES;
+            }
+        }
+    }
+    if (self.pipController) {
+        if (@available(iOS 14.2, *)) {
+            self.pipController.canStartPictureInPictureAutomaticallyFromInline = self.eligible ? YES : NO;
+        }
+    }
+}
+
+- (void)enqueueSampleBufferOnLayer:(CMSampleBufferRef)sb {
+    if (!sb) return;
+    AVSampleBufferDisplayLayer *layer = self.hostView.sampleLayer;
+    if (!layer) return;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (layer.status == AVQueuedSampleBufferRenderingStatusFailed) {
+        [layer flush];
+    }
+    CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sb, YES);
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        CFMutableDictionaryRef dict =
+            (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+        if (dict) {
+            CFDictionarySetValue(dict, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+        }
+    }
+    [layer enqueueSampleBuffer:sb];
+#pragma clang diagnostic pop
+    _hasEnqueuedAnyFrame = YES;
+}
+
+- (void)enqueuePrimingBlackFrameOnMainWithWidth:(uint32_t)w height:(uint32_t)h {
+    uint32_t pw = (w >= 16u && h >= 9u) ? 64u : 32u;
+    uint32_t ph = (w >= 16u && h >= 9u)
+        ? (uint32_t)(((double)pw * (double)h / (double)w) + 0.5)
+        : 32u;
+    pw = (pw & ~1u);
+    ph = (ph & ~1u);
+    if (pw < 16u) pw = 16u;
+    if (ph < 16u) ph = 16u;
+    if (ph > 256u) ph = 256u;
+
+    CVPixelBufferRef pb = NULL;
+    NSDictionary *attrs = @{
+        (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
+        (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES,
+    };
+    CVReturn cr = CVPixelBufferCreate(
+        kCFAllocatorDefault,
+        (size_t)pw,
+        (size_t)ph,
+        kCVPixelFormatType_32BGRA,
+        (__bridge CFDictionaryRef)attrs,
+        &pb
+    );
+    if (cr != kCVReturnSuccess || !pb) return;
+    if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+        size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+        uint8_t *base = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
+        if (base) {
+            for (size_t y = 0; y < (size_t)ph; y++) {
+                uint32_t *row = (uint32_t *)(base + y * bpr);
+                for (size_t x = 0; x < (size_t)pw; x++) {
+                    row[x] = 0xFF000000u;
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+    }
+    CMVideoFormatDescriptionRef desc = NULL;
+    if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &desc) == noErr && desc) {
+        CMSampleTimingInfo timing = kCMTimingInfoInvalid;
+        uint64_t pts = __atomic_add_fetch(&_ptsCounter, 1ULL, __ATOMIC_RELAXED);
+        timing.presentationTimeStamp = CMTimeMake((int64_t)pts * 1500LL, 90000);
+        timing.duration = CMTimeMake(3000, 90000);
+        CMSampleBufferRef sb = NULL;
+        if (CMSampleBufferCreateReadyWithImageBuffer(
+                kCFAllocatorDefault, pb, desc, &timing, &sb) == noErr && sb) {
+            [self enqueueSampleBufferOnLayer:sb];
+            CFRelease(sb);
+        }
+        CFRelease(desc);
+    }
+    CVPixelBufferRelease(pb);
+}
+
+// `AVPictureInPictureSampleBufferPlaybackDelegate` selector implementations (iOS 15.0+)
+- (void)pictureInPictureController:(__unused AVPictureInPictureController *)pictureInPictureController
+                        setPlaying:(__unused BOOL)playing {
+}
+
+- (CMTimeRange)pictureInPictureControllerTimeRangeForPlayback:
+    (__unused AVPictureInPictureController *)pictureInPictureController {
+    return CMTimeRangeMake(kCMTimeZero, CMTimeMake(86400, 1));
+}
+
+- (BOOL)pictureInPictureControllerIsPlaybackPaused:
+    (__unused AVPictureInPictureController *)pictureInPictureController {
+    return NO;
+}
+
+- (void)pictureInPictureController:(__unused AVPictureInPictureController *)pictureInPictureController
+         didTransitionToRenderSize:(__unused CMVideoDimensions)newRenderSize {
+}
+
+- (void)pictureInPictureController:(__unused AVPictureInPictureController *)pictureInPictureController
+                    skipByInterval:(__unused CMTime)skipInterval
+                 completionHandler:(void (^)(void))completionHandler {
+    if (completionHandler) completionHandler();
+}
+
+// `AVPictureInPictureControllerDelegate`
+- (void)pictureInPictureControllerWillStartPictureInPicture:
+    (__unused AVPictureInPictureController *)pictureInPictureController {
+    kuku_ios_notify_pip_active(YES);
+}
+
+- (void)pictureInPictureControllerDidStartPictureInPicture:
+    (__unused AVPictureInPictureController *)pictureInPictureController {
+    kuku_ios_notify_pip_active(YES);
+}
+
+- (void)pictureInPictureController:(__unused AVPictureInPictureController *)pictureInPictureController
+failedToStartPictureInPictureWithError:(__unused NSError *)error {
+    kuku_ios_notify_pip_active(NO);
+}
+
+- (void)pictureInPictureControllerDidStopPictureInPicture:
+    (__unused AVPictureInPictureController *)pictureInPictureController {
+    kuku_ios_notify_pip_active(NO);
+}
+
+- (void)pictureInPictureController:(__unused AVPictureInPictureController *)pictureInPictureController
+restoreUserInterfaceForPictureInPictureStopWithCompletionHandler:
+    (void (^)(BOOL restored))completionHandler {
+    kuku_ios_notify_pip_active(NO);
+    if (completionHandler) {
+        completionHandler(YES);
+    }
+}
+
+static BOOL kuku_pip_bytes_equal(const uint8_t *a, size_t alen, const uint8_t *b, size_t blen) {
+    if (!a || !b || alen != blen) return NO;
+    return memcmp(a, b, alen) == 0 ? YES : NO;
+}
+
+static void kuku_pip_replace_buf(uint8_t **dst, size_t *dst_len, const uint8_t *src, size_t len) {
+    if (*dst) {
+        free(*dst);
+        *dst = NULL;
+    }
+    *dst_len = 0;
+    if (src && len > 0) {
+        uint8_t *copy = (uint8_t *)malloc(len);
+        if (copy) {
+            memcpy(copy, src, len);
+            *dst = copy;
+            *dst_len = len;
+        }
+    }
+}
+
+- (void)pushAnnexB:(const uint8_t *)annexB length:(size_t)len isHevc:(BOOL)isHevc {
+    if (!annexB || len < 4u) return;
+
+    const uint8_t *nalPtrs[64];
+    size_t nalLens[64];
+    size_t nalCount = 0;
+    size_t i = 0;
+    size_t curStart = SIZE_MAX;
+
+    while (i + 2u < len) {
+        size_t scLen = 0;
+        if (annexB[i] == 0u && annexB[i + 1u] == 0u) {
+            if (annexB[i + 2u] == 1u) {
+                scLen = 3u;
+            } else if (i + 3u < len && annexB[i + 2u] == 0u && annexB[i + 3u] == 1u) {
+                scLen = 4u;
+            }
+        }
+        if (scLen > 0) {
+            if (curStart != SIZE_MAX && nalCount < 64u) {
+                size_t end = i;
+                while (end > curStart && annexB[end - 1u] == 0u) end--;
+                if (end > curStart) {
+                    nalPtrs[nalCount] = annexB + curStart;
+                    nalLens[nalCount] = end - curStart;
+                    nalCount++;
+                }
+            }
+            curStart = i + scLen;
+            i += scLen;
+            continue;
+        }
+        i++;
+    }
+    if (curStart != SIZE_MAX && nalCount < 64u) {
+        size_t end = len;
+        while (end > curStart && annexB[end - 1u] == 0u) end--;
+        if (end > curStart) {
+            nalPtrs[nalCount] = annexB + curStart;
+            nalLens[nalCount] = end - curStart;
+            nalCount++;
+        }
+    }
+    if (nalCount == 0) return;
+
+    const uint8_t *vpsPtr = NULL; size_t vpsLen = 0;
+    const uint8_t *spsPtr = NULL; size_t spsLen = 0;
+    const uint8_t *ppsPtr = NULL; size_t ppsLen = 0;
+    size_t vclTotalBytes = 0;
+    size_t vclIndices[64];
+    size_t vclCount = 0;
+
+    for (size_t k = 0; k < nalCount; k++) {
+        const uint8_t *np = nalPtrs[k];
+        size_t nl = nalLens[k];
+        if (nl == 0) continue;
+        if (isHevc) {
+            uint8_t ntype = (np[0] >> 1) & 0x3Fu;
+            if (ntype == 32u) { vpsPtr = np; vpsLen = nl; continue; }
+            if (ntype == 33u) { spsPtr = np; spsLen = nl; continue; }
+            if (ntype == 34u) { ppsPtr = np; ppsLen = nl; continue; }
+            if (ntype <= 31u || ntype == 39u || ntype == 40u) {
+                vclIndices[vclCount++] = k;
+                vclTotalBytes += 4u + nl;
+            }
+        } else {
+            uint8_t ntype = np[0] & 0x1Fu;
+            if (ntype == 7u) { spsPtr = np; spsLen = nl; continue; }
+            if (ntype == 8u) { ppsPtr = np; ppsLen = nl; continue; }
+            if (ntype >= 1u && ntype <= 6u) {
+                vclIndices[vclCount++] = k;
+                vclTotalBytes += 4u + nl;
+            }
+        }
+    }
+    if (vclCount == 0 || vclTotalBytes == 0) return;
+
+    os_unfair_lock_lock(&_codecLock);
+    BOOL paramsChanged = (_descIsHevc != isHevc) || (_videoDesc == NULL);
+    if (isHevc && vpsPtr) {
+        if (!kuku_pip_bytes_equal(_vps, _vpsLen, vpsPtr, vpsLen)) {
+            kuku_pip_replace_buf(&_vps, &_vpsLen, vpsPtr, vpsLen);
+            paramsChanged = YES;
+        }
+    }
+    if (spsPtr && !kuku_pip_bytes_equal(_sps, _spsLen, spsPtr, spsLen)) {
+        kuku_pip_replace_buf(&_sps, &_spsLen, spsPtr, spsLen);
+        paramsChanged = YES;
+    }
+    if (ppsPtr && !kuku_pip_bytes_equal(_pps, _ppsLen, ppsPtr, ppsLen)) {
+        kuku_pip_replace_buf(&_pps, &_ppsLen, ppsPtr, ppsLen);
+        paramsChanged = YES;
+    }
+    if (paramsChanged) {
+        CMVideoFormatDescriptionRef nextDesc = NULL;
+        if (isHevc) {
+            if (_vps && _sps && _pps) {
+                const uint8_t *ptrs[3] = { _vps, _sps, _pps };
+                size_t lens[3] = { _vpsLen, _spsLen, _ppsLen };
+                if (@available(iOS 11.0, *)) {
+                    (void)CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                        kCFAllocatorDefault, 3, ptrs, lens, 4, NULL, &nextDesc);
+                }
+            }
+        } else if (_sps && _pps) {
+            const uint8_t *ptrs[2] = { _sps, _pps };
+            size_t lens[2] = { _spsLen, _ppsLen };
+            (void)CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                kCFAllocatorDefault, 2, ptrs, lens, 4, &nextDesc);
+        }
+        if (nextDesc) {
+            if (_videoDesc) CFRelease(_videoDesc);
+            _videoDesc = nextDesc;
+            _descIsHevc = isHevc;
+        }
+    }
+    CMVideoFormatDescriptionRef desc = _videoDesc ? (CMVideoFormatDescriptionRef)CFRetain(_videoDesc) : NULL;
+    os_unfair_lock_unlock(&_codecLock);
+    if (!desc) return;
+
+    uint8_t *avccMem = (uint8_t *)malloc(vclTotalBytes);
+    if (!avccMem) {
+        CFRelease(desc);
+        return;
+    }
+    size_t writeOff = 0;
+    for (size_t idx = 0; idx < vclCount; idx++) {
+        size_t k = vclIndices[idx];
+        const uint8_t *np = nalPtrs[k];
+        size_t nl = nalLens[k];
+        uint32_t beLen = CFSwapInt32HostToBig((uint32_t)nl);
+        memcpy(avccMem + writeOff, &beLen, 4u);
+        memcpy(avccMem + writeOff + 4u, np, nl);
+        writeOff += 4u + nl;
+    }
+
+    CMBlockBufferRef blockBuf = NULL;
+    OSStatus bs = CMBlockBufferCreateWithMemoryBlock(
+        kCFAllocatorDefault,
+        avccMem,
+        vclTotalBytes,
+        kCFAllocatorMalloc,
+        NULL,
+        0,
+        vclTotalBytes,
+        0,
+        &blockBuf
+    );
+    if (bs != kCMBlockBufferNoErr || !blockBuf) {
+        free(avccMem);
+        CFRelease(desc);
+        return;
+    }
+
+    uint64_t pts = __atomic_add_fetch(&_ptsCounter, 1ULL, __ATOMIC_RELAXED);
+    CMSampleTimingInfo timing = kCMTimingInfoInvalid;
+    timing.presentationTimeStamp = CMTimeMake((int64_t)pts * 1500LL, 90000);
+    timing.duration = CMTimeMake(1500, 90000);
+    size_t sampleSize = vclTotalBytes;
+    CMSampleBufferRef sb = NULL;
+    OSStatus ss = CMSampleBufferCreateReady(
+        kCFAllocatorDefault,
+        blockBuf,
+        desc,
+        1,
+        1,
+        &timing,
+        1,
+        &sampleSize,
+        &sb
+    );
+    CFRelease(blockBuf);
+    CFRelease(desc);
+    if (ss == noErr && sb) {
+        kuku_run_on_main_async(^{
+            [self enqueueSampleBufferOnLayer:sb];
+            CFRelease(sb);
+        });
+    } else if (sb) {
+        CFRelease(sb);
+    }
+}
+
+- (void)pushRgba:(const uint8_t *)rgba width:(uint32_t)w height:(uint32_t)h {
+    if (!rgba || w < 2u || h < 2u) return;
+    CVPixelBufferRef pb = NULL;
+    NSDictionary *attrs = @{
+        (id)kCVPixelBufferCGImageCompatibilityKey: @YES,
+        (id)kCVPixelBufferCGBitmapContextCompatibilityKey: @YES,
+    };
+    if (CVPixelBufferCreate(
+            kCFAllocatorDefault, (size_t)w, (size_t)h,
+            kCVPixelFormatType_32BGRA, (__bridge CFDictionaryRef)attrs, &pb) != kCVReturnSuccess || !pb) {
+        return;
+    }
+    if (CVPixelBufferLockBaseAddress(pb, 0) == kCVReturnSuccess) {
+        size_t dstStride = CVPixelBufferGetBytesPerRow(pb);
+        uint8_t *dstBase = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
+        if (dstBase) {
+            for (uint32_t y = 0; y < h; y++) {
+                const uint32_t *srcRow = (const uint32_t *)(rgba + (size_t)y * (size_t)w * 4u);
+                uint32_t *dstRow = (uint32_t *)(dstBase + (size_t)y * dstStride);
+                for (uint32_t x = 0; x < w; x++) {
+                    uint32_t px = srcRow[x];
+                    // RGBA little-endian bytes [R,G,B,A] -> BGRA bytes [B,G,R,A]
+                    uint32_t r = px & 0x000000FFu;
+                    uint32_t g = px & 0x0000FF00u;
+                    uint32_t b = (px >> 16) & 0x000000FFu;
+                    dstRow[x] = b | g | (r << 16) | 0xFF000000u;
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pb, 0);
+    }
+    CMVideoFormatDescriptionRef desc = NULL;
+    if (CMVideoFormatDescriptionCreateForImageBuffer(kCFAllocatorDefault, pb, &desc) == noErr && desc) {
+        uint64_t pts = __atomic_add_fetch(&_ptsCounter, 1ULL, __ATOMIC_RELAXED);
+        CMSampleTimingInfo timing = kCMTimingInfoInvalid;
+        timing.presentationTimeStamp = CMTimeMake((int64_t)pts * 1500LL, 90000);
+        timing.duration = CMTimeMake(3000, 90000);
+        CMSampleBufferRef sb = NULL;
+        if (CMSampleBufferCreateReadyWithImageBuffer(
+                kCFAllocatorDefault, pb, desc, &timing, &sb) == noErr && sb) {
+            kuku_run_on_main_async(^{
+                [self enqueueSampleBufferOnLayer:sb];
+                CFRelease(sb);
+            });
+        }
+        CFRelease(desc);
+    }
+    CVPixelBufferRelease(pb);
+}
+
+@end
+
+void kuku_ios_pip_register_callback(kuku_ios_pip_cb_t cb) {
+    gPipStateCb = cb;
+}
+
+int kuku_ios_pip_is_active(void) {
+    return __atomic_load_n(&gPipIsActive, __ATOMIC_ACQUIRE) != 0u ? 1 : 0;
+}
+
+int kuku_ios_pip_set_auto_state(int eligible, uint32_t width, uint32_t height) {
+    if (@available(iOS 15.0, *)) {
+        int want = eligible != 0 ? 1 : 0;
+        __atomic_store_n(&gPipDesiredEligible, want, __ATOMIC_RELEASE);
+        kuku_run_on_main_async(^{
+            kuku_ios_register_lifecycle_observers_on_main();
+            kuku_ios_apply_audio_session_for_pip_locked(want != 0);
+            KukuIosPipManager *mgr = [KukuIosPipManager shared];
+            mgr.eligible = want != 0;
+            mgr.targetW = width >= 16u ? width : 16u;
+            mgr.targetH = height >= 9u ? height : 9u;
+            [mgr ensurePipControllerOnMain];
+            if (want != 0) {
+                [mgr enqueuePrimingBlackFrameOnMainWithWidth:mgr.targetW height:mgr.targetH];
+            } else if (mgr.pipController && mgr.pipController.isPictureInPictureActive) {
+                [mgr.pipController stopPictureInPicture];
+            }
+        });
+        return want;
+    }
+    __atomic_store_n(&gPipDesiredEligible, 0, __ATOMIC_RELEASE);
+    return 0;
+}
+
+int kuku_ios_pip_enter_now(uint32_t width, uint32_t height) {
+    __block int resultFlags = 0;
+    (void)kuku_run_on_main_bounded(1500, ^{
+        if (![AVPictureInPictureController isPictureInPictureSupported]) {
+            return;
+        }
+        if (@available(iOS 15.0, *)) {
+            KukuIosPipManager *mgr = [KukuIosPipManager shared];
+            mgr.eligible = YES;
+            mgr.targetW = width >= 16u ? width : 16u;
+            mgr.targetH = height >= 9u ? height : 9u;
+            __atomic_store_n(&gPipDesiredEligible, 1, __ATOMIC_RELEASE);
+            kuku_ios_apply_audio_session_for_pip_locked(YES);
+            [mgr ensurePipControllerOnMain];
+            if (mgr.pipController) {
+                resultFlags |= 1; // supported
+                [mgr enqueuePrimingBlackFrameOnMainWithWidth:mgr.targetW height:mgr.targetH];
+                if (!mgr.pipController.isPictureInPictureActive) {
+                    [mgr.pipController startPictureInPicture];
+                }
+                resultFlags |= 2; // started/requested
+            }
+        }
+    });
+    return resultFlags;
+}
+
+void kuku_ios_pip_push_packet(const uint8_t *pkt, size_t len) {
+    if (!pkt || len < 12u) return;
+    uint32_t w0 = 0;
+    memcpy(&w0, pkt, 4u);
+    KukuIosPipManager *mgr = [KukuIosPipManager shared];
+    if (w0 == KUKU_LIVE_H264_PACKET_MAGIC) {
+        if (len <= 20u) return;
+        uint32_t flags = 0;
+        memcpy(&flags, pkt + 16u, 4u);
+        BOOL isHevc = (flags & 2u) != 0u;
+        [mgr pushAnnexB:pkt + 20u length:len - 20u isHevc:isHevc];
+        return;
+    }
+    uint32_t h = 0;
+    memcpy(&h, pkt + 4u, 4u);
+    size_t rgbaNeeded = (size_t)w0 * (size_t)h * 4u;
+    if (w0 >= 2u && h >= 2u && len >= 12u + rgbaNeeded) {
+        [mgr pushRgba:pkt + 12u width:w0 height:h];
+    }
 }

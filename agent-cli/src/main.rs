@@ -14,7 +14,7 @@
 //!   surviving network drops and device switches until natural exit or host reboot.
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -24,7 +24,7 @@ use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, Salt
 use argon2::Argon2;
 use kuku_proto::{
     CloudDeviceEnrollRedeemRequest, CloudLoginRequest, CloudQrCreateRequest,
-    DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_KRP_PORT, DEFAULT_OFFICIAL_CLOUD_URL, EntitlementPolicy,
+    DEFAULT_DISCOVERY_UDP_PORT, DEFAULT_KRP_PORT, DEFAULT_OFFICIAL_CLOUD_URL,
     KnownUserPaths, KrpInputPacket, LanDiscoveryBeacon, McpTargetCapabilities,
     MeshDeviceRegistration, ParsedKeyAction, RemoteAppEntry, RemoteFileEntry, RemoteNodeKind,
     RemoteSystemTelemetry, RemoteTargetSummary, TargetCapabilities, account_hint_for_user,
@@ -3400,6 +3400,119 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
     let mut ticker = tokio::time::interval(Duration::from_millis(800));
     let mut signal_backoff_attempt: u32 = 0;
     let mut next_signal_retry_at = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut revoked_access_token: Option<String> = None;
+
+    #[allow(clippy::too_many_arguments)]
+    async fn step_daemon_cloud_tick(
+        data_dir: &Path,
+        kick_file: &Path,
+        device_id: &str,
+        fallback_host_name: &str,
+        bound_port: u16,
+        backend: &Arc<HeadlessServerBackend>,
+        backend_dyn: &Arc<dyn RemoteHostBackend>,
+        active_cloud_sess: &mut Option<PersistedCloudSession>,
+        cloud_handle: &mut Option<kuku_remote::CloudMeshHandle>,
+        signal_backoff_attempt: &mut u32,
+        next_signal_retry_at: &mut tokio::time::Instant,
+        revoked_access_token: &mut Option<String>,
+    ) {
+        if kick_file.exists() {
+            let _ = fs::remove_file(kick_file);
+            backend.kick_all_controllers("cli_kick_signal");
+        }
+        let live_host_name = backend
+            .cfg
+            .read()
+            .map(|c| c.host_name.clone())
+            .unwrap_or_else(|_| fallback_host_name.to_owned());
+        if let Some(handle) = cloud_handle.as_ref() {
+            if handle.is_online() {
+                *signal_backoff_attempt = 0;
+                *revoked_access_token = None;
+                *next_signal_retry_at = tokio::time::Instant::now() + Duration::from_secs(5);
+            } else if tokio::time::Instant::now() >= *next_signal_retry_at {
+                let seed = now_epoch_ms()
+                    ^ u64::from(std::process::id())
+                    ^ u64::from(*signal_backoff_attempt);
+                let delay_ms = compute_signal_backoff_ms(*signal_backoff_attempt, seed);
+                *signal_backoff_attempt = signal_backoff_attempt.saturating_add(1);
+                *next_signal_retry_at =
+                    tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+
+                if handle.is_auth_expired() {
+                    let mut rotated_cs: Option<PersistedCloudSession> = None;
+                    if let Some(cs) = active_cloud_sess.as_ref() {
+                        if !cs.refresh_token.trim().is_empty()
+                            && let Ok(refreshed) = CloudClient::new(&cs.cloud_base_url)
+                                .refresh_session(&cs.refresh_token, device_id)
+                                .await
+                        {
+                            rotated_cs = Some(PersistedCloudSession {
+                                cloud_base_url: cs.cloud_base_url.clone(),
+                                access_token: refreshed.access_token,
+                                refresh_token: refreshed.refresh_token,
+                                lease: refreshed.lease,
+                            });
+                        } else if let Some(disk_cs) = load_cloud_session(data_dir)
+                            && disk_cs.access_token != cs.access_token
+                        {
+                            rotated_cs = Some(disk_cs);
+                        }
+                    }
+                    if let Some(updated_cs) = rotated_cs {
+                        let _ = save_cloud_session(data_dir, &updated_cs);
+                        backend.set_bound_user_id(Some(updated_cs.lease.user_id.clone()));
+                        handle.shutdown();
+                        let new_h = spawn_server_cloud_mesh(
+                            &updated_cs,
+                            device_id,
+                            &live_host_name,
+                            bound_port,
+                            backend,
+                            backend_dyn,
+                        );
+                        *active_cloud_sess = Some(updated_cs);
+                        *cloud_handle = Some(new_h);
+                        *signal_backoff_attempt = 0;
+                        *revoked_access_token = None;
+                        append_audit_event(data_dir, "cloud_session_refreshed", "system", None);
+                    } else {
+                        // Signal task has permanently exited on auth expiry/RemoteAccountSignOut;
+                        // shut down the dead handle instead of spinning `reconnect_now()`.
+                        *revoked_access_token = active_cloud_sess
+                            .as_ref()
+                            .map(|cs| cs.access_token.clone());
+                        handle.shutdown();
+                        *cloud_handle = None;
+                        *active_cloud_sess = None;
+                        append_audit_event(data_dir, "cloud_session_revoked", "system", None);
+                    }
+                } else {
+                    kuku_remote::reset_network_transports();
+                    handle.reconnect_now();
+                }
+            }
+        } else if let Some(cs) = load_cloud_session(data_dir)
+            && revoked_access_token
+                .as_deref()
+                .is_none_or(|rev| rev != cs.access_token)
+        {
+            backend.set_bound_user_id(Some(cs.lease.user_id.clone()));
+            let h = spawn_server_cloud_mesh(
+                &cs,
+                device_id,
+                &live_host_name,
+                bound_port,
+                backend,
+                backend_dyn,
+            );
+            *active_cloud_sess = Some(cs);
+            *cloud_handle = Some(h);
+            *signal_backoff_attempt = 0;
+            *revoked_access_token = None;
+        }
+    }
 
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -3455,79 +3568,21 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                     }
                 }
                 _ = ticker.tick() => {
-                    if kick_file.exists() {
-                        let _ = fs::remove_file(&kick_file);
-                        backend.kick_all_controllers("cli_kick_signal");
-                    }
-                    if let Some(ref handle) = cloud_handle {
-                        if handle.is_online() {
-                            signal_backoff_attempt = 0;
-                            next_signal_retry_at =
-                                tokio::time::Instant::now() + Duration::from_secs(5);
-                        } else if tokio::time::Instant::now() >= next_signal_retry_at {
-                            let seed = now_epoch_ms()
-                                ^ u64::from(std::process::id())
-                                ^ u64::from(signal_backoff_attempt);
-                            let delay_ms =
-                                compute_signal_backoff_ms(signal_backoff_attempt, seed);
-                            signal_backoff_attempt = signal_backoff_attempt.saturating_add(1);
-                            next_signal_retry_at =
-                                tokio::time::Instant::now() + Duration::from_millis(delay_ms);
-
-                            let mut rotated_handle: Option<kuku_remote::CloudMeshHandle> = None;
-                            if handle.is_auth_expired()
-                                && let Some(ref cs) = active_cloud_sess
-                                && !cs.refresh_token.trim().is_empty()
-                                && let Ok(refreshed) = CloudClient::new(&cs.cloud_base_url)
-                                    .refresh_session(&cs.refresh_token, &device_id)
-                                    .await
-                            {
-                                let updated_cs = PersistedCloudSession {
-                                    cloud_base_url: cs.cloud_base_url.clone(),
-                                    access_token: refreshed.access_token,
-                                    refresh_token: refreshed.refresh_token,
-                                    lease: refreshed.lease,
-                                };
-                                let _ = save_cloud_session(data_dir, &updated_cs);
-                                handle.shutdown();
-                                rotated_handle = Some(spawn_server_cloud_mesh(
-                                    &updated_cs,
-                                    &device_id,
-                                    &host_name,
-                                    bound_port,
-                                    &backend,
-                                    &backend_dyn,
-                                ));
-                                active_cloud_sess = Some(updated_cs);
-                                signal_backoff_attempt = 0;
-                                append_audit_event(
-                                    data_dir,
-                                    "cloud_session_refreshed",
-                                    "system",
-                                    None,
-                                );
-                            }
-                            if let Some(new_h) = rotated_handle {
-                                cloud_handle = Some(new_h);
-                            } else {
-                                kuku_remote::reset_network_transports();
-                                handle.reconnect_now();
-                            }
-                        }
-                    } else if let Some(cs) = load_cloud_session(data_dir) {
-                        backend.set_bound_user_id(Some(cs.lease.user_id.clone()));
-                        let h = spawn_server_cloud_mesh(
-                            &cs,
-                            &device_id,
-                            &host_name,
-                            bound_port,
-                            &backend,
-                            &backend_dyn,
-                        );
-                        active_cloud_sess = Some(cs);
-                        cloud_handle = Some(h);
-                        signal_backoff_attempt = 0;
-                    }
+                    step_daemon_cloud_tick(
+                        data_dir,
+                        &kick_file,
+                        &device_id,
+                        &host_name,
+                        bound_port,
+                        &backend,
+                        &backend_dyn,
+                        &mut active_cloud_sess,
+                        &mut cloud_handle,
+                        &mut signal_backoff_attempt,
+                        &mut next_signal_retry_at,
+                        &mut revoked_access_token,
+                    )
+                    .await;
                 }
             }
         }
@@ -3538,76 +3593,21 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
                     break "sigint";
                 }
                 _ = ticker.tick() => {
-                    if kick_file.exists() {
-                        let _ = fs::remove_file(&kick_file);
-                        backend.kick_all_controllers("cli_kick_signal");
-                    }
-                    if let Some(ref handle) = cloud_handle {
-                        if handle.is_online() {
-                            signal_backoff_attempt = 0;
-                        } else if tokio::time::Instant::now() >= next_signal_retry_at {
-                            let delay_ms = compute_signal_backoff_ms(
-                                signal_backoff_attempt,
-                                now_epoch_ms(),
-                            );
-                            signal_backoff_attempt = signal_backoff_attempt.saturating_add(1);
-                            next_signal_retry_at =
-                                tokio::time::Instant::now() + Duration::from_millis(delay_ms);
-
-                            let mut rotated_handle: Option<kuku_remote::CloudMeshHandle> = None;
-                            if handle.is_auth_expired()
-                                && let Some(ref cs) = active_cloud_sess
-                                && !cs.refresh_token.trim().is_empty()
-                                && let Ok(refreshed) = CloudClient::new(&cs.cloud_base_url)
-                                    .refresh_session(&cs.refresh_token, &device_id)
-                                    .await
-                            {
-                                let updated_cs = PersistedCloudSession {
-                                    cloud_base_url: cs.cloud_base_url.clone(),
-                                    access_token: refreshed.access_token,
-                                    refresh_token: refreshed.refresh_token,
-                                    lease: refreshed.lease,
-                                };
-                                let _ = save_cloud_session(data_dir, &updated_cs);
-                                handle.shutdown();
-                                rotated_handle = Some(spawn_server_cloud_mesh(
-                                    &updated_cs,
-                                    &device_id,
-                                    &host_name,
-                                    bound_port,
-                                    &backend,
-                                    &backend_dyn,
-                                ));
-                                active_cloud_sess = Some(updated_cs);
-                                signal_backoff_attempt = 0;
-                                append_audit_event(
-                                    data_dir,
-                                    "cloud_session_refreshed",
-                                    "system",
-                                    None,
-                                );
-                            }
-                            if let Some(new_h) = rotated_handle {
-                                cloud_handle = Some(new_h);
-                            } else {
-                                kuku_remote::reset_network_transports();
-                                handle.reconnect_now();
-                            }
-                        }
-                    } else if let Some(cs) = load_cloud_session(data_dir) {
-                        backend.set_bound_user_id(Some(cs.lease.user_id.clone()));
-                        let h = spawn_server_cloud_mesh(
-                            &cs,
-                            &device_id,
-                            &host_name,
-                            bound_port,
-                            &backend,
-                            &backend_dyn,
-                        );
-                        active_cloud_sess = Some(cs);
-                        cloud_handle = Some(h);
-                        signal_backoff_attempt = 0;
-                    }
+                    step_daemon_cloud_tick(
+                        data_dir,
+                        &kick_file,
+                        &device_id,
+                        &host_name,
+                        bound_port,
+                        &backend,
+                        &backend_dyn,
+                        &mut active_cloud_sess,
+                        &mut cloud_handle,
+                        &mut signal_backoff_attempt,
+                        &mut next_signal_retry_at,
+                        &mut revoked_access_token,
+                    )
+                    .await;
                 }
             }
         }
@@ -3623,8 +3623,6 @@ async fn run_daemon(rest: &[String], data_dir: &Path) -> Result<(), String> {
     }
     let _ = fs::remove_file(&pid_file);
     tokio::time::sleep(Duration::from_millis(60)).await;
-    let _ = EntitlementPolicy::default();
-    let _ = std::io::BufReader::new(std::io::stdin()).bytes();
     append_audit_event(data_dir, "daemon_stopped", "system", Some(stop_reason));
     Ok(())
 }

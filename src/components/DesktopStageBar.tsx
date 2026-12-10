@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { copyTextSafe, remoteApi } from "../api/remote";
+import { capturePointerSafe, copyTextSafe, remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
@@ -2366,7 +2366,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
             className={`kr-pro-floating-ball${floatingBallExpanded ? " open" : ""}`}
             onPointerDown={(e) => {
               e.stopPropagation();
-              e.currentTarget.setPointerCapture?.(e.pointerId);
+              capturePointerSafe(e.currentTarget, e.pointerId);
               fbDragRef.current = {
                 active: true,
                 moved: false,

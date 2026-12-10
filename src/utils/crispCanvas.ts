@@ -23,7 +23,9 @@ export class CrispFrameRenderer {
   private webglVideoFrameUnsupported = false;
   private isWindows: boolean;
   private isAndroid: boolean;
+  private isIos: boolean;
   private preferDirect2dVideo: boolean;
+  private reusableImageData: ImageData | null = null;
   private lastRgbaSnapshot: { data: Uint8Array; w: number; h: number } | null = null;
   private program: WebGLProgram | null = null;
   private texture: WebGLTexture | null = null;
@@ -35,6 +37,7 @@ export class CrispFrameRenderer {
   private cssW = 0;
   private cssH = 0;
   private resizeObserver: ResizeObserver | null = null;
+  private resizeRaf = 0;
   private glFailed = false;
   private webglTainted = false;
   private onContextLostBound: ((e: Event) => void) | null = null;
@@ -47,21 +50,28 @@ export class CrispFrameRenderer {
       typeof navigator !== "undefined" && /\bWindows\b/i.test(navigator.userAgent);
     this.isAndroid =
       typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent);
+    this.isIos =
+      typeof navigator !== "undefined" &&
+      (/\b(?:iPhone|iPad|iPod)\b/i.test(navigator.userAgent) ||
+        (/Macintosh/i.test(navigator.platform || navigator.userAgent) &&
+          (navigator.maxTouchPoints ?? 0) > 1));
     this.onContextRestoredBound = () => {
       this.gl = null;
       this.glFailed = false;
       this.currentFilterNearest = false;
       this.initWebGL();
     };
-    // CRITICAL WINDOWS & ANDROID STABILITY + 60FPS RULE:
+    // CRITICAL WINDOWS, ANDROID & iOS STABILITY + 60FPS RULE:
     // - On Windows WebView2 (ANGLE over D3D11), uploading hardware `D3D11VideoDecoder` `VideoFrame`s
     //   into WebGL or holding `VideoFrame` across frames exhausts D3D11 keyed-mutex slices in ~3s.
     // - On Android WebView (`ImageReaderGLOwner`), `AImageReader` only has `maxImages = 3` hardware
     //   output buffers, and WebGL1 `texSubImage2D` forces an extra YUV->RGBA FBO copy + high-DPR
-    //   5-tap fragment shader pass. Drawing directly to Skia-accelerated 2D Canvas (`alpha: false`)
-    //   at native video resolution and calling `frame.close()` immediately frees the `AImage` slot
-    //   in <0.5ms for locked 60 FPS!
-    this.preferDirect2dVideo = forceDirect2d || this.isWindows || this.isAndroid;
+    //   5-tap fragment shader pass.
+    // - On iOS WKWebView, Retina `dpr = 3` scales WebGL backing buffers up to 2880px + runs a 5-tap
+    //   sharpen shader + IOSurface-to-WebGL1 texture readback on every frame. Direct 2D Canvas
+    //   (`alpha: false`) composites hardware `VideoFrame`s via CoreGraphics/Metal in <0.5ms!
+    this.preferDirect2dVideo =
+      forceDirect2d || this.isWindows || this.isAndroid || this.isIos;
     const initRect = canvas.getBoundingClientRect();
     this.cssW = initRect.width;
     this.cssH = initRect.height;
@@ -71,8 +81,13 @@ export class CrispFrameRenderer {
         if (entry) {
           this.cssW = entry.contentRect.width;
           this.cssH = entry.contentRect.height;
-          if (this.texW > 0 && this.texH > 0) {
-            this.redrawResidentWebGLTexture(true);
+          if (this.texW > 0 && this.texH > 0 && !this.resizeRaf) {
+            this.resizeRaf = window.requestAnimationFrame(() => {
+              this.resizeRaf = 0;
+              if (this.texW > 0 && this.texH > 0) {
+                this.redrawResidentWebGLTexture(true);
+              }
+            });
           }
         }
       });
@@ -516,12 +531,14 @@ export class CrispFrameRenderer {
   ) {
     this.releaseHeldVideoFrame();
     const byteLen = w * h * 4;
-    if (byteLen > 0 && byteOffset + byteLen <= buf.byteLength) {
+    if ((!this.preferDirect2dVideo || this.minimapCanvas) && byteLen > 0 && byteOffset + byteLen <= buf.byteLength) {
       const copy = new Uint8Array(byteLen);
       copy.set(new Uint8Array(buf, byteOffset, byteLen));
       this.lastRgbaSnapshot = { data: copy, w, h };
     }
-    this.blitMinimapFromRgba(buf, byteOffset, w, h);
+    if (this.minimapCanvas) {
+      this.blitMinimapFromRgba(buf, byteOffset, w, h);
+    }
 
     const isPix = this.resolveIsPixelated();
     if (
@@ -622,16 +639,56 @@ export class CrispFrameRenderer {
       return;
     }
 
-    if (this.canvas.width !== w || this.canvas.height !== h) {
-      this.canvas.width = w;
-      this.canvas.height = h;
+    // Clamp 2D backing canvas dimensions for Safari/WKWebView limits (4096 max edge, 16.7M px area).
+    const maxEdge = 4096;
+    const maxArea = 16_777_216;
+    let targetW = w;
+    let targetH = h;
+    if (this.isIos && (w > maxEdge || h > maxEdge || w * h > maxArea)) {
+      const scale = Math.min(maxEdge / w, maxEdge / h, Math.sqrt(maxArea / (w * h)));
+      targetW = Math.max(1, Math.floor(w * scale));
+      targetH = Math.max(1, Math.floor(h * scale));
     }
-    const ctx = this.canvas.getContext("2d");
-    if (ctx) {
+
+    if (this.canvas.width !== targetW || this.canvas.height !== targetH) {
+      this.canvas.width = targetW;
+      this.canvas.height = targetH;
+      this.reusableImageData = null;
+    }
+    const ctx =
+      this.ctx2d ??
+      ((this.canvas.getContext("2d", {
+        alpha: false,
+      } as CanvasRenderingContext2DSettings) as CanvasRenderingContext2D | null) ??
+        this.canvas.getContext("2d"));
+    if (ctx && byteLen > 0 && byteOffset + byteLen <= buf.byteLength) {
       this.ctx2d = ctx;
       ctx.imageSmoothingEnabled = !isPix;
-      const rgba = new Uint8ClampedArray(buf, byteOffset, w * h * 4);
-      ctx.putImageData(new ImageData(rgba, w, h), 0, 0);
+      if (
+        !this.reusableImageData ||
+        this.reusableImageData.width !== targetW ||
+        this.reusableImageData.height !== targetH
+      ) {
+        this.reusableImageData = ctx.createImageData(targetW, targetH);
+      }
+      const src = new Uint8Array(buf, byteOffset, byteLen);
+      const dst = this.reusableImageData.data;
+      if (targetW === w && targetH === h) {
+        dst.set(src);
+      } else {
+        const src32 = new Uint32Array(buf, byteOffset, Math.floor(byteLen / 4));
+        const dst32 = new Uint32Array(dst.buffer, dst.byteOffset, targetW * targetH);
+        for (let dy = 0; dy < targetH; dy++) {
+          const sy = Math.min(h - 1, Math.floor((dy * h) / targetH));
+          const rowOff = sy * w;
+          const outOff = dy * targetW;
+          for (let dx = 0; dx < targetW; dx++) {
+            const sx = Math.min(w - 1, Math.floor((dx * w) / targetW));
+            dst32[outOff + dx] = src32[rowOff + sx] ?? 0;
+          }
+        }
+      }
+      ctx.putImageData(this.reusableImageData, 0, 0);
     }
   }
 
@@ -818,6 +875,10 @@ export class CrispFrameRenderer {
     this.releaseHeldVideoFrame();
     this.minimapCanvas = null;
     this.minimapCtx = null;
+    if (this.resizeRaf) {
+      window.cancelAnimationFrame(this.resizeRaf);
+      this.resizeRaf = 0;
+    }
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;

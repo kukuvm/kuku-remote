@@ -379,6 +379,12 @@ unsafe extern "system" {
         wparam: usize,
         lparam: isize,
     ) -> i32;
+    fn RegisterPowerSettingNotification(
+        h_recipient: *mut c_void,
+        power_setting_guid: *const windows::core::GUID,
+        flags: u32,
+    ) -> *mut c_void;
+    fn UnregisterPowerSettingNotification(handle: *mut c_void) -> i32;
 }
 
 type WinEventProc = unsafe extern "system" fn(
@@ -2276,10 +2282,7 @@ extern "system" fn monitor_enum_cb(
             .position(|&c| c == 0)
             .unwrap_or(info.sz_device.len());
         let dev_str = String::from_utf16_lossy(&info.sz_device[..end_dev]);
-        let is_virtual = WIN_ATTACHED_VIRTUAL_OUTPUTS
-            .get()
-            .and_then(|lk| lk.lock().ok())
-            .is_some_and(|set| set.contains(&dev_str));
+        let is_virtual = is_win_output_virtual(&dev_str);
         list.push((
             DesktopMonitorInfo {
                 id: String::new(),
@@ -2358,6 +2361,35 @@ static WIN_MONITOR_CACHE: std::sync::OnceLock<std::sync::Mutex<WinMonitorCacheEn
 
 static WIN_TOPOLOGY_WATCHER_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static WIN_DISPLAY_POWER_OFF: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WIN_DISPLAY_POWER_OFF_AT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_HAS_REMOTE_CONTROLLER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WIN_EMPTY_MONITORS_SINCE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+type WinLastLiveMonitor = (u32, u32, u32, Option<String>);
+static WIN_LAST_LIVE_PHYSICAL_MONITOR: std::sync::OnceLock<std::sync::Mutex<WinLastLiveMonitor>> =
+    std::sync::OnceLock::new();
+static WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static WIN_AUTO_VIRTUAL_DISPLAY_STATE: std::sync::OnceLock<
+    std::sync::Mutex<(Option<String>, Option<String>)>,
+> = std::sync::OnceLock::new();
+static WIN_AUTO_VIRTUAL_DISPLAY_LAST_ATTEMPT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static WIN_AUTO_VD_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+static WIN_VDD_MISSING_WARNED_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+const GUID_CONSOLE_DISPLAY_STATE: windows::core::GUID =
+    windows::core::GUID::from_u128(0x6FE69556_704A_47A0_8F24_C28D936FDA47);
+const AUTO_VIRTUAL_DISPLAY_MARKER: &str = "auto_virtual_display.json";
+
+pub fn is_screen_off_virtual_takeover_active() -> bool {
+    WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire)
+}
 
 fn on_win_display_topology_changed() {
     if let Some(mc) = WIN_MONITOR_CACHE.get()
@@ -2380,15 +2412,72 @@ extern "system" fn topology_watch_wnd_proc(
     const WM_SETTINGCHANGE: u32 = 0x001A;
     const WM_DISPLAYCHANGE: u32 = 0x007E;
     const WM_DEVICECHANGE: u32 = 0x0219;
+    const WM_POWERBROADCAST: u32 = 0x0218;
     const WM_DPICHANGED: u32 = 0x02E0;
     const SPI_SETWORKAREA: usize = 0x002F;
     const DBT_DEVNODES_CHANGED: usize = 0x0007;
+    const PBT_APMRESUMESUSPEND: usize = 0x0007;
+    const PBT_APMRESUMEAUTOMATIC: usize = 0x0012;
+    const PBT_POWERSETTINGCHANGE: usize = 0x8013;
 
-    if msg == WM_DISPLAYCHANGE
+    if msg == WM_POWERBROADCAST {
+        if wparam == PBT_APMRESUMESUSPEND || wparam == PBT_APMRESUMEAUTOMATIC {
+            WIN_DISPLAY_POWER_OFF.store(false, Ordering::Release);
+            WIN_EMPTY_MONITORS_SINCE_MS.store(0, Ordering::Release);
+            WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
+            std::thread::Builder::new()
+                .name("kuku-win-netwake".into())
+                .spawn(|| {
+                    kuku_remote::cloud::trigger_signal_reconnect_on_network_change();
+                })
+                .ok();
+            on_win_display_topology_changed();
+        } else if wparam == PBT_POWERSETTINGCHANGE && lparam != 0 {
+            let p = lparam as *const u8;
+            unsafe {
+                let setting_guid = std::ptr::read_unaligned(p.cast::<windows::core::GUID>());
+                let data_len = u32::from_le_bytes(std::ptr::read_unaligned(
+                    p.add(16).cast::<[u8; 4]>(),
+                ));
+                if setting_guid == GUID_CONSOLE_DISPLAY_STATE && data_len >= 4 {
+                    let state = u32::from_le_bytes(std::ptr::read_unaligned(
+                        p.add(20).cast::<[u8; 4]>(),
+                    ));
+                    if state == 0 {
+                        WIN_DISPLAY_POWER_OFF.store(true, Ordering::Release);
+                        WIN_DISPLAY_POWER_OFF_AT_MS
+                            .store(win_monotonic_ms().max(1), Ordering::Release);
+                        on_win_display_topology_changed();
+                        if WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire) {
+                            spawn_screen_off_virtual_display_takeover_debounced();
+                        }
+                    } else {
+                        WIN_DISPLAY_POWER_OFF.store(false, Ordering::Release);
+                        WIN_EMPTY_MONITORS_SINCE_MS.store(0, Ordering::Release);
+                        WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
+                        if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+                            std::thread::Builder::new()
+                                .name("kuku-win-vdrestore".into())
+                                .spawn(|| {
+                                    restore_auto_virtual_display_if_active();
+                                    on_win_display_topology_changed();
+                                })
+                                .ok();
+                        } else {
+                            on_win_display_topology_changed();
+                        }
+                    }
+                }
+            }
+        }
+    } else if msg == WM_DISPLAYCHANGE
         || msg == WM_DPICHANGED
         || (msg == WM_DEVICECHANGE && wparam == DBT_DEVNODES_CHANGED)
         || (msg == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA)
     {
+        if msg == WM_DEVICECHANGE && wparam == DBT_DEVNODES_CHANGED {
+            WIN_VDD_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Release);
+        }
         on_win_display_topology_changed();
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -2470,6 +2559,11 @@ fn ensure_win_display_topology_watcher() {
                     WIN_TOPOLOGY_WATCHER_STARTED.store(false, Ordering::Release);
                     return;
                 }
+                let pwr_notify = RegisterPowerSettingNotification(
+                    hwnd,
+                    &GUID_CONSOLE_DISPLAY_STATE,
+                    0, // DEVICE_NOTIFY_WINDOW_HANDLE
+                );
                 let desk_hook = SetWinEventHook(
                     EVENT_SYSTEM_DESKTOPSWITCH,
                     EVENT_SYSTEM_DESKTOPSWITCH,
@@ -2483,6 +2577,9 @@ fn ensure_win_display_topology_watcher() {
                 while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     let _ = TranslateMessage(&msg);
                     let _ = DispatchMessageW(&msg);
+                }
+                if !pwr_notify.is_null() {
+                    let _ = UnregisterPowerSettingNotification(pwr_notify);
                 }
                 if !desk_hook.is_null() {
                     let _ = UnhookWinEvent(desk_hook);
@@ -2521,22 +2618,58 @@ pub fn list_monitors() -> Vec<DesktopMonitorInfo> {
         }
     }
     let mut list = enumerate_sorted_monitors_win32();
-    if list.is_empty() {
-        if let Some(real_mons) = prev_real {
+    let now_ms = win_monotonic_ms().max(1);
+    if !list.is_empty() {
+        WIN_EMPTY_MONITORS_SINCE_MS.store(0, Ordering::Release);
+        if let Some(phys) = list.iter().find(|m| !m.is_virtual && m.native_id != 0) {
+            let dev_opt = resolve_win_monitor_device(phys).map(|(_, k)| k);
+            let slot = WIN_LAST_LIVE_PHYSICAL_MONITOR
+                .get_or_init(|| std::sync::Mutex::new((1920, 1080, 60, None)));
+            if let Ok(mut g) = slot.lock() {
+                *g = (
+                    phys.width.clamp(800, 3840),
+                    phys.height.clamp(600, 2160),
+                    phys.refresh_rate.clamp(30, 144),
+                    dev_opt,
+                );
+            }
+        }
+    } else {
+        let empty_since = WIN_EMPTY_MONITORS_SINCE_MS.load(Ordering::Acquire);
+        if empty_since == 0 {
+            WIN_EMPTY_MONITORS_SINCE_MS.store(now_ms, Ordering::Release);
+        }
+        let elapsed_empty = if empty_since == 0 {
+            0
+        } else {
+            now_ms.saturating_sub(empty_since)
+        };
+        let power_off = WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire);
+        if !power_off
+            && elapsed_empty < 350
+            && let Some(real_mons) = prev_real
+        {
             return real_mons;
         }
-        list.push(DesktopMonitorInfo {
-            id: "display-0".into(),
-            name: "Display 1 (Primary)".into(),
-            width: 1920,
-            height: 1080,
-            origin_x: 0,
-            origin_y: 0,
-            refresh_rate: 60,
-            is_primary: true,
-            is_virtual: false,
-            native_id: 0,
-        });
+        if (power_off || elapsed_empty >= 350 || prev_real.is_none())
+            && ensure_auto_virtual_display_for_screen_off("empty_monitors")
+        {
+            list = enumerate_sorted_monitors_win32();
+        }
+        if list.is_empty() {
+            list.push(DesktopMonitorInfo {
+                id: "display-0".into(),
+                name: "Display 1 (Primary)".into(),
+                width: 1920,
+                height: 1080,
+                origin_x: 0,
+                origin_y: 0,
+                refresh_rate: 60,
+                is_primary: true,
+                is_virtual: false,
+                native_id: 0,
+            });
+        }
     }
     let new_sig = super::hash_monitor_topology(&list);
     if prev_sig != 0 && new_sig != prev_sig {
@@ -2575,13 +2708,153 @@ static WIN_ATTACHED_VIRTUAL_OUTPUTS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashSet<String>>,
 > = std::sync::OnceLock::new();
 
-pub fn create_virtual_display(
-    width: u32,
-    height: u32,
-    refresh_rate: u32,
-    _hi_dpi: bool,
-    _name: Option<&str>,
-) -> Result<String, String> {
+fn is_win_output_virtual(dev_name: &str) -> bool {
+    if WIN_ATTACHED_VIRTUAL_OUTPUTS
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .is_some_and(|set| set.contains(dev_name))
+    {
+        return true;
+    }
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    unsafe {
+        for dev_idx in 0..32u32 {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() {
+                break;
+            }
+            let end = dd.DeviceName.iter().position(|&c| c == 0).unwrap_or(dd.DeviceName.len());
+            let name = String::from_utf16_lossy(&dd.DeviceName[..end]);
+            if name.eq_ignore_ascii_case(dev_name) {
+                let s_end = dd
+                    .DeviceString
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(dd.DeviceString.len());
+                let desc = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
+                return !desc.contains("basic display")
+                    && !desc.contains("basic render")
+                    && is_indirect_or_virtual_adapter_name(&desc);
+            }
+        }
+    }
+    false
+}
+
+fn find_windows_idd_installer() -> Option<std::path::PathBuf> {
+    let mut helpers = Vec::new();
+    if let Some(custom) = std::env::var_os("KUKU_IDD_INSTALLER") {
+        helpers.push(std::path::PathBuf::from(custom));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        helpers.push(dir.join("vdd").join("deviceinstaller64.exe"));
+        helpers.push(dir.join("VirtualDisplayDriver").join("deviceinstaller64.exe"));
+    }
+    helpers.push(std::path::PathBuf::from(
+        r"C:\ProgramData\KuKuRemote\vdd\deviceinstaller64.exe",
+    ));
+    helpers.push(std::path::PathBuf::from(
+        r"C:\Program Files\VirtualDisplayDriver\deviceinstaller64.exe",
+    ));
+    helpers.push(std::path::PathBuf::from(
+        r"C:\VirtualDisplayDriver\deviceinstaller64.exe",
+    ));
+    helpers.push(std::path::PathBuf::from(
+        r"C:\IddSampleDriver\deviceinstaller64.exe",
+    ));
+    helpers.into_iter().find(|p| p.is_file())
+}
+
+fn find_windows_idd_inf() -> Option<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.join("vdd"));
+        dirs.push(dir.join("VirtualDisplayDriver"));
+    }
+    dirs.push(std::path::PathBuf::from(r"C:\ProgramData\KuKuRemote\vdd"));
+    dirs.push(std::path::PathBuf::from(
+        r"C:\Program Files\VirtualDisplayDriver",
+    ));
+    dirs.push(std::path::PathBuf::from(r"C:\VirtualDisplayDriver"));
+    for d in dirs {
+        for inf in ["MttVDD.inf", "vdd.inf", "IddSampleDriver.inf"] {
+            let p = d.join(inf);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn run_windows_idd_toggle(enable: bool) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Some(helper) = find_windows_idd_installer() {
+        return std::process::Command::new(helper)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["enableidd", if enable { "1" } else { "0" }])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    }
+    if enable
+        && is_process_elevated_win32()
+        && let Some(inf) = find_windows_idd_inf()
+    {
+        return std::process::Command::new("pnputil")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/add-driver", &inf.to_string_lossy(), "/install"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+    }
+    false
+}
+
+fn has_windows_virtual_display_driver() -> bool {
+    if find_windows_idd_installer().is_some() || find_windows_idd_inf().is_some() {
+        return true;
+    }
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    unsafe {
+        for dev_idx in 0..32u32 {
+            let mut dd = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
+            if !EnumDisplayDevicesW(windows::core::PCWSTR::null(), dev_idx, &mut dd, 0).as_bool() {
+                break;
+            }
+            let s_end = dd
+                .DeviceString
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dd.DeviceString.len());
+            let desc = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
+            if !desc.contains("basic display")
+                && !desc.contains("basic render")
+                && is_indirect_or_virtual_adapter_name(&desc)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn try_attach_idle_windows_output(
+    target_w: u32,
+    target_h: u32,
+    target_hz: u32,
+    pos_x: i32,
+    prefer_virtual_only: bool,
+) -> Option<String> {
     use windows::Win32::Graphics::Gdi::{
         DEVMODEW, DEVMODE_FIELD_FLAGS, DISPLAY_DEVICEW, EnumDisplayDevicesW,
     };
@@ -2594,35 +2867,6 @@ pub fn create_virtual_display(
     const DM_PELSHEIGHT: u32 = 0x0010_0000;
     const DM_BITSPERPEL: u32 = 0x0004_0000;
     const DM_DISPLAYFREQUENCY: u32 = 0x0040_0000;
-
-    // If an Indirect Display Driver (IDD) CLI helper is installed, request 1 extra IDD head first
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut helpers = vec![
-            std::path::PathBuf::from(r"C:\Program Files\VirtualDisplayDriver\deviceinstaller64.exe"),
-            std::path::PathBuf::from(r"C:\VirtualDisplayDriver\deviceinstaller64.exe"),
-        ];
-        if let Some(custom) = std::env::var_os("KUKU_IDD_INSTALLER") {
-            helpers.insert(0, std::path::PathBuf::from(custom));
-        }
-        for helper in helpers {
-            if helper.is_file() {
-                let _ = std::process::Command::new(helper)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args(["enableidd", "1"])
-                    .output();
-                break;
-            }
-        }
-    }
-
-    let target_w = width.clamp(800, 3840);
-    let target_h = height.clamp(600, 2160);
-    let target_hz = refresh_rate.clamp(30, 144);
-    let right_edge = unsafe {
-        (GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN)).max(1920)
-    };
 
     unsafe {
         for dev_idx in 0..32u32 {
@@ -2647,6 +2891,21 @@ pub fn create_virtual_display(
             if dev_name.is_empty() {
                 continue;
             }
+            let s_end = dd
+                .DeviceString
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(dd.DeviceString.len());
+            let dev_str = String::from_utf16_lossy(&dd.DeviceString[..s_end]).to_ascii_lowercase();
+            let looks_virtual = !dev_str.contains("basic display")
+                && !dev_str.contains("basic render")
+                && is_indirect_or_virtual_adapter_name(&dev_str);
+            if prefer_virtual_only && !looks_virtual {
+                continue;
+            }
+            if !prefer_virtual_only && (dev_str.contains("basic render") || dev_str.contains("basic display")) {
+                continue;
+            }
 
             let mut dm = DEVMODEW {
                 dmSize: size_of::<DEVMODEW>() as u16,
@@ -2663,7 +2922,7 @@ pub fn create_virtual_display(
                 ),
                 ..Default::default()
             };
-            dm.Anonymous1.Anonymous2.dmPosition.x = right_edge;
+            dm.Anonymous1.Anonymous2.dmPosition.x = pos_x;
             dm.Anonymous1.Anonymous2.dmPosition.y = 0;
 
             let staged = ChangeDisplaySettingsExW(
@@ -2682,23 +2941,371 @@ pub fn create_virtual_display(
                     ptr::null_mut(),
                 );
                 if applied == 0 {
-                    let set = WIN_ATTACHED_VIRTUAL_OUTPUTS
-                        .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
-                    if let Ok(mut g) = set.lock() {
-                        g.insert(dev_name);
-                    }
-                    reset_win_capture_caches();
-                    let mons = list_monitors();
-                    let new_id = mons
-                        .iter()
-                        .rev()
-                        .find(|m| m.is_virtual)
-                        .or_else(|| mons.last())
-                        .map(|m| m.id.clone())
-                        .unwrap_or_else(|| "display-1".into());
-                    return Ok(new_id);
+                    return Some(dev_name);
                 }
             }
+        }
+    }
+    None
+}
+
+fn set_windows_primary_display_device(dev_name: &str) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        DEVMODEW, DEVMODE_FIELD_FLAGS, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW,
+    };
+    const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
+    const CDS_SET_PRIMARY: u32 = 0x0000_0010;
+    const CDS_NORESET: u32 = 0x1000_0000;
+    const DM_POSITION: u32 = 0x0000_0020;
+
+    let dev_w = wide_z(dev_name);
+    unsafe {
+        let mut dm = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if !EnumDisplaySettingsW(
+            windows::core::PCWSTR(dev_w.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm,
+        )
+        .as_bool()
+        {
+            return false;
+        }
+        dm.Anonymous1.Anonymous2.dmPosition.x = 0;
+        dm.Anonymous1.Anonymous2.dmPosition.y = 0;
+        dm.dmFields |= DEVMODE_FIELD_FLAGS(DM_POSITION);
+        let staged = ChangeDisplaySettingsExW(
+            dev_w.as_ptr(),
+            &dm,
+            ptr::null_mut(),
+            CDS_SET_PRIMARY | CDS_UPDATEREGISTRY | CDS_NORESET,
+            ptr::null_mut(),
+        );
+        if staged != 0 {
+            return false;
+        }
+        ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null_mut()) == 0
+    }
+}
+
+fn write_auto_virtual_display_marker(virt_dev: &str, prev_primary: Option<&str>) {
+    let Some(dir) = WIN_USER_DATA_DIR.get() else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "virtual_device": virt_dev,
+        "prev_primary": prev_primary,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join(AUTO_VIRTUAL_DISPLAY_MARKER), bytes);
+    }
+}
+
+static WIN_SCREEN_OFF_BLACK_STREAK: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+static WIN_VDD_UNAVAILABLE_UNTIL_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn record_win_frame_for_screen_off_detector(is_virtual: bool, rgba: &[u8]) {
+    if is_virtual || !WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire) {
+        WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
+        return;
+    }
+    let off_at = WIN_DISPLAY_POWER_OFF_AT_MS.load(Ordering::Acquire);
+    if off_at > 0 && win_monotonic_ms().saturating_sub(off_at) < 900 {
+        return;
+    }
+    if !is_sampled_rgba_all_black(rgba) {
+        WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
+        return;
+    }
+    let streak = WIN_SCREEN_OFF_BLACK_STREAK
+        .fetch_add(1, Ordering::AcqRel)
+        .saturating_add(1);
+    if streak >= 2 {
+        spawn_screen_off_virtual_display_takeover_debounced();
+    }
+}
+
+fn ensure_auto_virtual_display_for_screen_off(reason: &str) -> bool {
+    if cfg!(test) {
+        return false;
+    }
+    if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+        return true;
+    }
+    let now_ms = win_monotonic_ms().max(1);
+    let last_attempt = WIN_AUTO_VIRTUAL_DISPLAY_LAST_ATTEMPT_MS.load(Ordering::Acquire);
+    let backoff_until = WIN_VDD_UNAVAILABLE_UNTIL_MS.load(Ordering::Acquire);
+    if (last_attempt > 0 && now_ms.saturating_sub(last_attempt) < 4_000) || now_ms < backoff_until {
+        return false;
+    }
+    let op_lock = WIN_AUTO_VD_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let Ok(_guard) = op_lock.lock() else {
+        return false;
+    };
+    if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+        return true;
+    }
+    WIN_AUTO_VIRTUAL_DISPLAY_LAST_ATTEMPT_MS.store(now_ms, Ordering::Release);
+
+    let (w, h, hz, prev_primary_dev) = WIN_LAST_LIVE_PHYSICAL_MONITOR
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .map(|g| (g.0, g.1, g.2, g.3.clone()))
+        .unwrap_or((1920, 1080, 60, None));
+
+    match create_virtual_display(w, h, hz, false, Some("KuKu-VirtualDisplay")) {
+        Ok(created_id) => {
+            WIN_VDD_UNAVAILABLE_UNTIL_MS.store(0, Ordering::Release);
+            let mons = enumerate_sorted_monitors_win32();
+            let virt_dev_opt = mons
+                .iter()
+                .find(|m| m.id == created_id || m.is_virtual)
+                .and_then(|m| resolve_win_monitor_device(m).map(|(_, k)| k))
+                .or_else(|| {
+                    WIN_ATTACHED_VIRTUAL_OUTPUTS
+                        .get()
+                        .and_then(|lk| lk.lock().ok())
+                        .and_then(|s| s.iter().next().cloned())
+                });
+            if let Some(ref virt_dev) = virt_dev_opt {
+                if WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire) {
+                    let _ = set_windows_primary_display_device(virt_dev);
+                }
+                let st_lock = WIN_AUTO_VIRTUAL_DISPLAY_STATE
+                    .get_or_init(|| std::sync::Mutex::new((None, None)));
+                if let Ok(mut sg) = st_lock.lock() {
+                    *sg = (Some(virt_dev.clone()), prev_primary_dev.clone());
+                }
+                write_auto_virtual_display_marker(virt_dev, prev_primary_dev.as_deref());
+            }
+            WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.store(true, Ordering::Release);
+            reset_win_capture_caches();
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "video.virtual_display",
+                &format!(
+                    "Windows screen-off virtual display takeover active ({reason}): {created_id} ({w}x{h}@{hz}Hz)"
+                ),
+            );
+            true
+        }
+        Err(err) => {
+            WIN_VDD_UNAVAILABLE_UNTIL_MS.store(now_ms.saturating_add(30_000), Ordering::Release);
+            let prev_warn = WIN_VDD_MISSING_WARNED_MS.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(prev_warn) >= 30_000
+                && WIN_VDD_MISSING_WARNED_MS
+                    .compare_exchange(prev_warn, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                kuku_proto::record_diag(
+                    kuku_proto::DiagLevel::Warn,
+                    "video.virtual_display",
+                    &format!("screen-off virtual display takeover unavailable ({reason}): {err}"),
+                );
+            }
+            false
+        }
+    }
+}
+
+pub fn restore_auto_virtual_display_if_active() {
+    if cfg!(test) || !WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let op_lock = WIN_AUTO_VD_LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    let Ok(_guard) = op_lock.lock() else {
+        return;
+    };
+    if !WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let (virt_dev_opt, prev_primary_opt) = WIN_AUTO_VIRTUAL_DISPLAY_STATE
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .map(|g| (g.0.clone(), g.1.clone()))
+        .unwrap_or((None, None));
+
+    // Wait briefly on display wake for the physical monitor to finish hotplugging/reattaching so we
+    // never leave Windows with 0 active displays when detaching the temporary virtual head.
+    let mut restored_primary = false;
+    let mut has_live_physical = false;
+    for attempt in 0..4u8 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        let mons = enumerate_sorted_monitors_win32();
+        has_live_physical = mons.iter().any(|m| !m.is_virtual);
+        if has_live_physical {
+            if let Some(ref prev_primary) = prev_primary_opt {
+                restored_primary = set_windows_primary_display_device(prev_primary);
+                if restored_primary {
+                    break;
+                }
+            }
+            if let Some(phys_mon) = mons.iter().find(|m| !m.is_virtual)
+                && let Some((_, phys_dev)) = resolve_win_monitor_device(phys_mon)
+                && set_windows_primary_display_device(&phys_dev)
+            {
+                restored_primary = true;
+                break;
+            }
+        }
+    }
+
+    if !has_live_physical
+        && prev_primary_opt.is_some()
+        && WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire)
+    {
+        return;
+    }
+
+    if let Some(st_lock) = WIN_AUTO_VIRTUAL_DISPLAY_STATE.get()
+        && let Ok(mut g) = st_lock.lock()
+    {
+        g.0 = None;
+        g.1 = None;
+    }
+    WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.store(false, Ordering::Release);
+    WIN_SCREEN_OFF_BLACK_STREAK.store(0, Ordering::Release);
+    let _ = restored_primary;
+    if let Some(virt_dev) = virt_dev_opt {
+        let _ = detach_windows_virtual_output_by_name(&virt_dev);
+    }
+    if let Some(dir) = WIN_USER_DATA_DIR.get() {
+        let _ = std::fs::remove_file(dir.join(AUTO_VIRTUAL_DISPLAY_MARKER));
+    }
+    reset_win_capture_caches();
+    kuku_proto::record_diag(
+        kuku_proto::DiagLevel::Info,
+        "video.virtual_display",
+        "restored physical display and detached temporary screen-off virtual display",
+    );
+}
+
+fn spawn_screen_off_virtual_display_takeover_debounced() {
+    static PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire)
+        || !WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let now_ms = win_monotonic_ms().max(1);
+    let last_attempt = WIN_AUTO_VIRTUAL_DISPLAY_LAST_ATTEMPT_MS.load(Ordering::Acquire);
+    let backoff_until = WIN_VDD_UNAVAILABLE_UNTIL_MS.load(Ordering::Acquire);
+    if (last_attempt > 0 && now_ms.saturating_sub(last_attempt) < 4_000) || now_ms < backoff_until {
+        return;
+    }
+    if PENDING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("kuku-win-vdtakeover".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(380));
+            PENDING.store(false, Ordering::Release);
+            if WIN_HAS_REMOTE_CONTROLLER.load(Ordering::Acquire)
+                && (WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire)
+                    || enumerate_sorted_monitors_win32().is_empty())
+            {
+                let _ = ensure_auto_virtual_display_for_screen_off("console_display_off");
+            }
+        });
+}
+
+fn detach_windows_virtual_output_by_name(dev_name: &str) -> Result<(), String> {
+    const CDS_UPDATEREGISTRY: u32 = 0x0000_0001;
+    const CDS_NORESET: u32 = 0x1000_0000;
+    const DM_POSITION: u32 = 0x0000_0020;
+    const DM_PELSWIDTH: u32 = 0x0008_0000;
+    const DM_PELSHEIGHT: u32 = 0x0010_0000;
+
+    if let Some(lk) = WIN_ATTACHED_VIRTUAL_OUTPUTS.get()
+        && let Ok(mut g) = lk.lock()
+    {
+        g.remove(dev_name);
+    }
+    unsafe {
+        let dev_w = wide_z(dev_name);
+        let dm = windows::Win32::Graphics::Gdi::DEVMODEW {
+            dmSize: size_of::<windows::Win32::Graphics::Gdi::DEVMODEW>() as u16,
+            dmPelsWidth: 0,
+            dmPelsHeight: 0,
+            dmFields: windows::Win32::Graphics::Gdi::DEVMODE_FIELD_FLAGS(
+                DM_POSITION | DM_PELSWIDTH | DM_PELSHEIGHT,
+            ),
+            ..Default::default()
+        };
+        let _ = ChangeDisplaySettingsExW(
+            dev_w.as_ptr(),
+            &dm,
+            ptr::null_mut(),
+            CDS_UPDATEREGISTRY | CDS_NORESET,
+            ptr::null_mut(),
+        );
+        let _ = ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null_mut());
+    }
+    let any_remaining = WIN_ATTACHED_VIRTUAL_OUTPUTS
+        .get()
+        .and_then(|lk| lk.lock().ok())
+        .is_some_and(|g| !g.is_empty());
+    if !any_remaining {
+        let _ = run_windows_idd_toggle(false);
+    }
+    reset_win_capture_caches();
+    Ok(())
+}
+
+pub fn create_virtual_display(
+    width: u32,
+    height: u32,
+    refresh_rate: u32,
+    _hi_dpi: bool,
+    _name: Option<&str>,
+) -> Result<String, String> {
+    let _ = run_windows_idd_toggle(true);
+
+    let target_w = width.clamp(800, 3840);
+    let target_h = height.clamp(600, 2160);
+    let target_hz = refresh_rate.clamp(30, 144);
+    let has_attached = !enumerate_sorted_monitors_win32().is_empty();
+    let pos_x = if has_attached {
+        unsafe {
+            (GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN)).max(1920)
+        }
+    } else {
+        0
+    };
+
+    for attempt in 0..5u8 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+        if let Some(dev_name) =
+            try_attach_idle_windows_output(target_w, target_h, target_hz, pos_x, true)
+        {
+            let set = WIN_ATTACHED_VIRTUAL_OUTPUTS
+                .get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+            if let Ok(mut g) = set.lock() {
+                g.insert(dev_name);
+            }
+            reset_win_capture_caches();
+            let mons = enumerate_sorted_monitors_win32();
+            let new_id = mons
+                .iter()
+                .rev()
+                .find(|m| m.is_virtual)
+                .or_else(|| mons.last())
+                .map(|m| m.id.clone())
+                .unwrap_or_else(|| "display-1".into());
+            return Ok(new_id);
         }
     }
     Err("VIRTUAL_DISPLAY_IDD_MISSING: no idle Windows virtual display output found (install Virtual-Display-Driver / IDD on the host)".into())
@@ -2720,7 +3327,7 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
             .map(|mut g| g.drain().collect())
             .unwrap_or_default()
     } else {
-        let mons = list_monitors();
+        let mons = enumerate_sorted_monitors_win32();
         let mon = mons
             .iter()
             .find(|m| m.id == target_id && m.is_virtual)
@@ -2761,26 +3368,7 @@ pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
         }
         let _ = ChangeDisplaySettingsExW(ptr::null(), ptr::null(), ptr::null_mut(), 0, ptr::null_mut());
     }
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut helpers = vec![
-            std::path::PathBuf::from(r"C:\Program Files\VirtualDisplayDriver\deviceinstaller64.exe"),
-            std::path::PathBuf::from(r"C:\VirtualDisplayDriver\deviceinstaller64.exe"),
-        ];
-        if let Some(custom) = std::env::var_os("KUKU_IDD_INSTALLER") {
-            helpers.insert(0, std::path::PathBuf::from(custom));
-        }
-        for helper in helpers {
-            if helper.is_file() {
-                let _ = std::process::Command::new(helper)
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .args(["enableidd", "0"])
-                    .output();
-                break;
-            }
-        }
-    }
+    let _ = run_windows_idd_toggle(false);
     reset_win_capture_caches();
     Ok(())
 }
@@ -3167,6 +3755,22 @@ fn sync_display_override_crash_marker(
 }
 
 fn recover_crashed_display_overrides_from_marker(data_dir: &std::path::Path) {
+    let vd_marker = data_dir.join(AUTO_VIRTUAL_DISPLAY_MARKER);
+    if let Ok(vd_raw) = std::fs::read_to_string(&vd_marker) {
+        let _ = std::fs::remove_file(&vd_marker);
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&vd_raw) {
+            if let Some(prev_primary) = v.get("prev_primary").and_then(|x| x.as_str())
+                && !prev_primary.trim().is_empty()
+            {
+                let _ = set_windows_primary_display_device(prev_primary);
+            }
+            if let Some(virt_dev) = v.get("virtual_device").and_then(|x| x.as_str())
+                && !virt_dev.trim().is_empty()
+            {
+                let _ = detach_windows_virtual_output_by_name(virt_dev);
+            }
+        }
+    }
     let marker_path = data_dir.join(ACTIVE_DISPLAY_OVERRIDE_MARKER);
     let Ok(raw) = std::fs::read_to_string(&marker_path) else {
         return;
@@ -3437,6 +4041,7 @@ pub fn set_monitor_display_resolution(
 }
 
 pub fn restore_all_display_resolutions() {
+    restore_auto_virtual_display_if_active();
     let _ = remove_virtual_display("all");
     let Some(lock) = WIN_SAVED_MODES.get() else {
         if let Some(dir) = WIN_USER_DATA_DIR.get() {
@@ -3651,6 +4256,12 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
     } else {
         ES_CONTINUOUS
     };
+    WIN_HAS_REMOTE_CONTROLLER.store(active_controllers > 0, Ordering::Release);
+    if active_controllers == 0 && WIN_AUTO_VIRTUAL_DISPLAY_ACTIVE.load(Ordering::Acquire) {
+        std::thread::spawn(|| {
+            restore_auto_virtual_display_if_active();
+        });
+    }
     let prev = WIN_POWER_MASK.swap(desired, std::sync::atomic::Ordering::AcqRel);
     if cfg!(test) {
         return;
@@ -3666,6 +4277,55 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
         let _ = std::thread::Builder::new()
             .name("kuku-win-power".into())
             .spawn(move || {
+                #[repr(C)]
+                struct ReasonContextRaw {
+                    version: u32,
+                    flags: u32,
+                    simple_reason_string: *const u16,
+                }
+                type PowerCreateReqFn = unsafe extern "system" fn(*const ReasonContextRaw) -> *mut c_void;
+                type PowerReqOpFn = unsafe extern "system" fn(*mut c_void, i32) -> i32;
+                const POWER_REQUEST_CONTEXT_VERSION: u32 = 0;
+                const POWER_REQUEST_CONTEXT_SIMPLE_STRING: u32 = 0x0000_0001;
+                const POWER_REQUEST_DISPLAY_REQUIRED: i32 = 0;
+                const POWER_REQUEST_SYSTEM_REQUIRED: i32 = 1;
+
+                let (pwr_req, set_req_fn, clear_req_fn): (
+                    *mut c_void,
+                    Option<PowerReqOpFn>,
+                    Option<PowerReqOpFn>,
+                ) = unsafe {
+                    let k32 = wide_z("kernel32.dll");
+                    let hk32 = GetModuleHandleW(k32.as_ptr());
+                    if !hk32.is_null() {
+                        let p_create = GetProcAddress(hk32, c"PowerCreateRequest".as_ptr());
+                        let p_set = GetProcAddress(hk32, c"PowerSetRequest".as_ptr());
+                        let p_clear = GetProcAddress(hk32, c"PowerClearRequest".as_ptr());
+                        if !p_create.is_null() && !p_set.is_null() && !p_clear.is_null() {
+                            let create_fn: PowerCreateReqFn = std::mem::transmute(p_create);
+                            let set_fn: PowerReqOpFn = std::mem::transmute(p_set);
+                            let clear_fn: PowerReqOpFn = std::mem::transmute(p_clear);
+                            let reason = wide_z("KuKu Remote active remote control session");
+                            let ctx = ReasonContextRaw {
+                                version: POWER_REQUEST_CONTEXT_VERSION,
+                                flags: POWER_REQUEST_CONTEXT_SIMPLE_STRING,
+                                simple_reason_string: reason.as_ptr(),
+                            };
+                            let h = create_fn(&ctx);
+                            if !h.is_null() && h as isize != -1 {
+                                (h, Some(set_fn), Some(clear_fn))
+                            } else {
+                                (ptr::null_mut(), None, None)
+                            }
+                        } else {
+                            (ptr::null_mut(), None, None)
+                        }
+                    } else {
+                        (ptr::null_mut(), None, None)
+                    }
+                };
+                let mut req_sys_held = false;
+                let mut req_disp_held = false;
                 let mut applied: u32 = 0;
                 loop {
                     let next_mask = {
@@ -3693,6 +4353,24 @@ pub fn sync_host_power_keepawake(listening: bool, active_controllers: usize) {
                     applied = next_mask;
                     unsafe {
                         let _ = SetThreadExecutionState(applied);
+                        if !pwr_req.is_null()
+                            && let (Some(set_fn), Some(clear_fn)) = (set_req_fn, clear_req_fn)
+                        {
+                            let want_sys = (applied & ES_SYSTEM_REQUIRED) != 0;
+                            let want_disp = (applied & ES_DISPLAY_REQUIRED) != 0;
+                            if want_sys && !req_sys_held {
+                                req_sys_held = set_fn(pwr_req, POWER_REQUEST_SYSTEM_REQUIRED) != 0;
+                            } else if !want_sys && req_sys_held {
+                                let _ = clear_fn(pwr_req, POWER_REQUEST_SYSTEM_REQUIRED);
+                                req_sys_held = false;
+                            }
+                            if want_disp && !req_disp_held {
+                                req_disp_held = set_fn(pwr_req, POWER_REQUEST_DISPLAY_REQUIRED) != 0;
+                            } else if !want_disp && req_disp_held {
+                                let _ = clear_fn(pwr_req, POWER_REQUEST_DISPLAY_REQUIRED);
+                                req_disp_held = false;
+                            }
+                        }
                     }
                 }
             });
@@ -4611,13 +5289,72 @@ fn probe_input_desktop_win32() -> bool {
     }
 }
 
+fn firewall_rule_matches_exe(rule_str: &str, name_tag: &str, exe_lower: Option<&str>) -> bool {
+    let expected_name = name_tag
+        .strip_prefix("Name=")
+        .unwrap_or(name_tag)
+        .trim_matches('\0')
+        .trim();
+    let expected_proto = if expected_name.ends_with("-TCP") {
+        Some("6")
+    } else if expected_name.ends_with("-UDP") {
+        Some("17")
+    } else {
+        None
+    };
+
+    let mut has_name = false;
+    let mut has_allow = false;
+    let mut has_active = false;
+    let mut has_dir_in = false;
+    let mut has_proto = expected_proto.is_none();
+    let mut rule_app_lower: Option<String> = None;
+
+    for raw_part in rule_str.trim_end_matches('\0').split('|') {
+        let part = raw_part.trim();
+        let Some((k, v)) = part.split_once('=') else {
+            continue;
+        };
+        let kl = k.trim();
+        let vt = v.trim();
+        if kl.eq_ignore_ascii_case("name") {
+            has_name = vt.eq_ignore_ascii_case(expected_name);
+        } else if kl.eq_ignore_ascii_case("action") {
+            has_allow = vt.eq_ignore_ascii_case("allow");
+        } else if kl.eq_ignore_ascii_case("active") {
+            has_active = vt.eq_ignore_ascii_case("true");
+        } else if kl.eq_ignore_ascii_case("dir") {
+            has_dir_in = vt.eq_ignore_ascii_case("in");
+        } else if kl.eq_ignore_ascii_case("protocol")
+            && let Some(exp) = expected_proto
+        {
+            has_proto = vt.eq_ignore_ascii_case(exp);
+        } else if kl.eq_ignore_ascii_case("app") {
+            let trimmed = vt.trim_end_matches('\0').trim();
+            if !trimmed.is_empty() {
+                rule_app_lower = Some(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+
+    if !has_name || !has_allow || !has_active || !has_dir_in || !has_proto {
+        return false;
+    }
+    match (exe_lower, rule_app_lower.as_deref()) {
+        (Some(target_exe), Some(rule_app)) => rule_app == target_exe,
+        _ => true,
+    }
+}
+
 fn query_firewall_rule_in_registry() -> bool {
     const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
     const KEY_QUERY_VALUE: u32 = 0x0001;
     const ERROR_SUCCESS: i32 = 0;
+    const ERROR_MORE_DATA: i32 = 234;
     const ERROR_NO_MORE_ITEMS: i32 = 259;
     const REG_SZ: u32 = 1;
 
+    let exe_lower = current_windows_exe_clean().map(|s| s.to_ascii_lowercase());
     let subkey = wide_z(
         r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules",
     );
@@ -4635,12 +5372,13 @@ fn query_firewall_rule_in_registry() -> bool {
         }
         let mut name_buf = vec![0u16; 260];
         let mut data_buf = vec![0u16; 2048];
-        let mut found = false;
+        let mut found_tcp = false;
+        let mut found_udp = false;
         for idx in 0..16_384u32 {
             let mut name_len = name_buf.len() as u32;
             let mut reg_type: u32 = 0;
             let mut cb_data = (data_buf.len() * 2) as u32;
-            let st = RegEnumValueW(
+            let mut st = RegEnumValueW(
                 hkey,
                 idx,
                 name_buf.as_mut_ptr(),
@@ -4650,23 +5388,45 @@ fn query_firewall_rule_in_registry() -> bool {
                 data_buf.as_mut_ptr() as *mut u8,
                 &mut cb_data,
             );
+            if st == ERROR_MORE_DATA && cb_data > 0 && cb_data <= 65_536 {
+                let needed_u16 = (cb_data as usize).div_ceil(2) + 2;
+                data_buf.resize(needed_u16, 0);
+                name_len = name_buf.len() as u32;
+                cb_data = (data_buf.len() * 2) as u32;
+                st = RegEnumValueW(
+                    hkey,
+                    idx,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    ptr::null_mut(),
+                    &mut reg_type,
+                    data_buf.as_mut_ptr() as *mut u8,
+                    &mut cb_data,
+                );
+            }
             if st == ERROR_NO_MORE_ITEMS {
                 break;
             }
             if st == ERROR_SUCCESS && reg_type == REG_SZ && cb_data > 4 {
                 let u16_len = (cb_data as usize / 2).min(data_buf.len());
-                let s = String::from_utf16_lossy(&data_buf[..u16_len]);
-                if s.contains("Name=KuKuRemote-In-TCP")
-                    && s.contains("Action=Allow")
-                    && s.contains("Active=TRUE")
-                {
-                    found = true;
+                let raw_s = String::from_utf16_lossy(&data_buf[..u16_len]);
+                let s = raw_s.trim_end_matches('\0');
+                if firewall_rule_matches_exe(s, "Name=KuKuRemote-In-TCP", exe_lower.as_deref()) {
+                    found_tcp = true;
+                } else if firewall_rule_matches_exe(
+                    s,
+                    "Name=KuKuRemote-In-UDP",
+                    exe_lower.as_deref(),
+                ) {
+                    found_udp = true;
+                }
+                if found_tcp && found_udp {
                     break;
                 }
             }
         }
         let _ = RegCloseKey(hkey);
-        found
+        found_tcp && found_udp
     }
 }
 
@@ -4732,6 +5492,15 @@ fn apply_firewall_rules_elevated_direct(exe: &str) {
     let _ = check_firewall_ready(true);
 }
 
+pub fn ensure_windows_firewall_rules_if_elevated() {
+    if !is_process_elevated_win32() || check_firewall_ready(false) {
+        return;
+    }
+    if let Some(exe) = current_windows_exe_clean() {
+        apply_firewall_rules_elevated_direct(&exe);
+    }
+}
+
 fn shell_execute_w(
     verb: Option<&str>,
     file: &str,
@@ -4761,9 +5530,15 @@ pub fn permission_status() -> DesktopPermissionStatus {
         && !WIN_FIREWALL_AUTO_APPLIED.swap(true, std::sync::atomic::Ordering::Relaxed)
         && let Some(exe) = current_windows_exe_clean()
     {
-        std::thread::spawn(move || {
-            apply_firewall_rules_elevated_direct(&exe);
-        });
+        std::thread::Builder::new()
+            .name("kuku-win-fw-apply".into())
+            .spawn(move || {
+                apply_firewall_rules_elevated_direct(&exe);
+                if !check_firewall_ready(false) {
+                    WIN_FIREWALL_AUTO_APPLIED.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            })
+            .ok();
     }
     let secure_with_svc = elevated
         && !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed)
@@ -4784,6 +5559,7 @@ pub fn permission_status() -> DesktopPermissionStatus {
         },
         is_elevated: elevated,
         firewall_ready: fw_ready,
+        virtual_display_ready: has_windows_virtual_display_driver(),
     }
 }
 
@@ -4835,8 +5611,39 @@ pub fn request_permission(kind: &str) -> bool {
             };
             shell_execute_w(Some("runas"), &exe, Some("--relaunch-elevated"), 1) > 32
         }
+        "vdd" | "virtual_display" => {
+            if has_windows_virtual_display_driver() && run_windows_idd_toggle(true) {
+                return true;
+            }
+            if let Some(inf) = find_windows_idd_inf() {
+                if is_process_elevated_win32() {
+                    return run_windows_idd_toggle(true);
+                }
+                let cmd = format!("/c pnputil /add-driver \"{}\" /install", inf.to_string_lossy());
+                return shell_execute_w(Some("runas"), "cmd.exe", Some(&cmd), 0) > 32;
+            }
+            let _ = shell_execute_w(Some("open"), "ms-settings:display", None, 1);
+            has_windows_virtual_display_driver()
+        }
         _ => false,
     }
+}
+
+fn is_sampled_rgba_all_black(rgba: &[u8]) -> bool {
+    let px_count = rgba.len() / 4;
+    if px_count == 0 {
+        return true;
+    }
+    let step = (px_count / 64).max(1);
+    let mut i = 0usize;
+    while i < px_count {
+        let off = i * 4;
+        if rgba[off] != 0 || rgba[off + 1] != 0 || rgba[off + 2] != 0 {
+            return false;
+        }
+        i += step;
+    }
+    true
 }
 
 const WIN_CAPTURE_IDLE_TIMEOUT_MS: u64 = 3_000;
@@ -5341,6 +6148,7 @@ impl WinThreadLocalCaptureEngine {
                         if let Some((out_w, out_h, rgba, tenths)) =
                             self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, false)
                         {
+                            record_win_frame_for_screen_off_detector(monitor.is_virtual, &rgba);
                             self.dxgi.duplicator = None;
                             self.dxgi.last_init_fail = None;
                             if self.dxgi.loss_monitor_id == monitor.id {
@@ -5453,6 +6261,7 @@ impl WinThreadLocalCaptureEngine {
         if let Some((out_w, out_h, rgba, tenths)) =
             self.capture_gdi_rgba_seed_or_diff(monitor, want_cursor, force_seed)
         {
+            record_win_frame_for_screen_off_detector(monitor.is_virtual, &rgba);
             WinStepResult::Frame {
                 width: out_w,
                 height: out_h,
@@ -5460,6 +6269,18 @@ impl WinThreadLocalCaptureEngine {
                 capture_tenths_ms: tenths,
             }
         } else {
+            if !monitor.is_virtual
+                && WIN_DISPLAY_POWER_OFF.load(Ordering::Acquire)
+                && force_seed
+                && self.dxgi.last_init_fail.is_some()
+            {
+                let streak = WIN_SCREEN_OFF_BLACK_STREAK
+                    .fetch_add(1, Ordering::AcqRel)
+                    .saturating_add(1);
+                if streak >= 2 {
+                    spawn_screen_off_virtual_display_takeover_debounced();
+                }
+            }
             WinStepResult::Unchanged {
                 blocked_in_dxgi: false,
             }
@@ -8216,5 +9037,46 @@ mod win_unit_tests {
                 .unwrap_err()
                 .starts_with("INVALID_ARGUMENT:")
         );
+    }
+
+    #[test]
+    fn windows_firewall_rule_matcher_and_black_frame_detector_behave_accurately() {
+        let exe = r"c:\program files\kuku remote\kuku-remote-app.exe";
+        let good_tcp = "v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|App=C:\\Program Files\\KuKu Remote\\kuku-remote-app.exe|Name=KuKuRemote-In-TCP|\0";
+        let wrong_dir = r"v2.31|Action=Allow|Active=TRUE|Dir=Out|Protocol=6|App=C:\Program Files\KuKu Remote\kuku-remote-app.exe|Name=KuKuRemote-In-TCP|";
+        let bak_name = r"v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|App=C:\Program Files\KuKu Remote\kuku-remote-app.exe|Name=KuKuRemote-In-TCP.bak|";
+        let wrong_proto = r"v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|App=C:\Program Files\KuKu Remote\kuku-remote-app.exe|Name=KuKuRemote-In-UDP|";
+        let stale_udp = r"v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=17|App=C:\Users\me\AppData\Local\KuKu Remote\kuku-remote-app.exe|Name=KuKuRemote-In-UDP|";
+        assert!(firewall_rule_matches_exe(
+            good_tcp,
+            "Name=KuKuRemote-In-TCP",
+            Some(exe)
+        ));
+        assert!(!firewall_rule_matches_exe(
+            wrong_dir,
+            "Name=KuKuRemote-In-TCP",
+            Some(exe)
+        ));
+        assert!(!firewall_rule_matches_exe(
+            bak_name,
+            "Name=KuKuRemote-In-TCP",
+            Some(exe)
+        ));
+        assert!(!firewall_rule_matches_exe(
+            wrong_proto,
+            "Name=KuKuRemote-In-UDP",
+            Some(exe)
+        ));
+        assert!(!firewall_rule_matches_exe(
+            stale_udp,
+            "Name=KuKuRemote-In-UDP",
+            Some(exe)
+        ));
+
+        let black = vec![0u8; 64 * 64 * 4];
+        assert!(is_sampled_rgba_all_black(&black));
+        let mut lit = black;
+        lit[0] = 12;
+        assert!(!is_sampled_rgba_all_black(&lit));
     }
 }

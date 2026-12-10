@@ -2169,7 +2169,7 @@ impl McpAdapterEngine {
                     json!({
                         "ok": true,
                         "host_id": client.host_id,
-                        "host_name": client.host_name,
+                        "host_name": client.current_host_name(),
                         "host_platform": client.host_platform,
                         "transport_kind": client.transport_kind,
                         "rtt_ms": client.handshake_rtt_ms,
@@ -2259,7 +2259,7 @@ impl McpAdapterEngine {
                     json!({
                         "ok": true,
                         "host_id": client.host_id,
-                        "host_name": client.host_name,
+                        "host_name": client.current_host_name(),
                         "target_id": target.id,
                         "resolution": target.resolution,
                         "refresh_rate": target.refresh_rate,
@@ -8173,7 +8173,7 @@ mod tests {
             fn list_known_devices(&self) -> Vec<Value> {
                 self.list_connected_clients()
                     .into_iter()
-                    .map(|c| json!({ "host_id": c.host_id, "host_name": c.host_name, "connected": true }))
+                    .map(|c| json!({ "host_id": c.host_id, "host_name": c.current_host_name(), "connected": true }))
                     .collect()
             }
             fn get_connected_client(&self, host_id: &str) -> Option<Arc<KrpRemoteClient>> {

@@ -1159,7 +1159,6 @@ mod macos_vt {
         static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
         static kVTProfileLevel_H264_Main_AutoLevel: CFStringRef;
         static kVTProfileLevel_H264_Baseline_AutoLevel: CFStringRef;
-        static kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel: CFStringRef;
         static kVTEncodeFrameOptionKey_ForceKeyFrame: CFStringRef;
 
         fn VTCompressionSessionCreate(
@@ -1579,11 +1578,25 @@ mod macos_vt {
                     // decode every P-frame in <2.5ms with 0-frame DPB reorder buffering (macOS/iOS
                     // peers negotiate HEVC Main separately).
                     let _ = kVTProfileLevel_H264_High_AutoLevel;
-                    if VTSessionSetProperty(
-                        self.session as VTSessionRef,
-                        kVTCompressionPropertyKey_ProfileLevel,
-                        kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel,
-                    ) != 0
+                    // VideoToolbox added `kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel` in
+                    // iOS 15.0 / macOS 12; resolve dynamically via `dlsym` so iOS 14.x does not abort
+                    // during `dyld` launch binding.
+                    let constrained_sym = libc::dlsym(
+                        libc::RTLD_DEFAULT,
+                        c"kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel".as_ptr(),
+                    );
+                    let constrained_level = if constrained_sym.is_null() {
+                        ptr::null()
+                    } else {
+                        *(constrained_sym as *const CFStringRef)
+                    };
+                    let constrained_ok = !constrained_level.is_null()
+                        && VTSessionSetProperty(
+                            self.session as VTSessionRef,
+                            kVTCompressionPropertyKey_ProfileLevel,
+                            constrained_level,
+                        ) == 0;
+                    if !constrained_ok
                         && VTSessionSetProperty(
                             self.session as VTSessionRef,
                             kVTCompressionPropertyKey_ProfileLevel,

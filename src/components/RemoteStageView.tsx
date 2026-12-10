@@ -7,7 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
-import { remoteApi } from "../api/remote";
+import { capturePointerSafe, remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   BuiltinKeymapSummary,
@@ -660,14 +660,25 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     };
   }, []);
 
-  // Measure `displayFrameSize` of `stageWrapRef` for 1:1 physical-pixel & overflow calculations
+  // Mobile KuKu states
+  const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
+  const [keyboardObstaclePx, setKeyboardObstaclePx] = useState(0);
+
+  // Measure `displayFrameSize` of `stageWrapRef` inner content-box across both desktop & mobile
+  // so WebKit (including iOS 14–15 without CSS container queries) always computes exact
+  // aspect-locked pixel dimensions without `<canvas>` blowing up to intrinsic backing size.
   useLayoutEffect(() => {
-    if (isMobile || typeof window === "undefined") return;
+    if (typeof window === "undefined") return;
     const el = stageWrapRef?.current;
     if (!el) return;
     const measure = () => {
-      const w = el.clientWidth;
-      const h = el.clientHeight;
+      const cs = window.getComputedStyle(el);
+      const padL = parseFloat(cs.paddingLeft || "0") || 0;
+      const padR = parseFloat(cs.paddingRight || "0") || 0;
+      const padT = parseFloat(cs.paddingTop || "0") || 0;
+      const padB = parseFloat(cs.paddingBottom || "0") || 0;
+      const w = Math.max(0, Math.floor(el.clientWidth - padL - padR));
+      const h = Math.max(0, Math.floor(el.clientHeight - padT - padB));
       if (w > 0 && h > 0) {
         setDisplayFrameSize((prev) =>
           prev.width === w && prev.height === h ? prev : { width: w, height: h }
@@ -676,20 +687,36 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     };
     measure();
     let ro: ResizeObserver | null = null;
+    let measureRaf = 0;
     if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(measure);
+      ro = new ResizeObserver(() => {
+        if (measureRaf) return;
+        measureRaf = window.requestAnimationFrame(() => {
+          measureRaf = 0;
+          measure();
+        });
+      });
       ro.observe(el);
     }
     window.addEventListener("resize", measure, { passive: true });
+    window.visualViewport?.addEventListener("resize", measure, { passive: true });
     return () => {
+      if (measureRaf) window.cancelAnimationFrame(measureRaf);
       ro?.disconnect();
       window.removeEventListener("resize", measure);
+      window.visualViewport?.removeEventListener("resize", measure);
     };
-  }, [isMobile, stageWrapRef, activeHost?.host_id, activeTarget?.id, isFullscreen]);
-
-  // Mobile KuKu states
-  const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
-  const [keyboardObstaclePx, setKeyboardObstaclePx] = useState(0);
+  }, [
+    isMobile,
+    stageWrapRef,
+    activeHost?.host_id,
+    activeTarget?.id,
+    isFullscreen,
+    cssRotated90,
+    keyboardInsetPx,
+    mobileKeyboardOpen,
+    keyboardObstaclePx,
+  ]);
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   const [floatingMouseVisible, setFloatingMouseVisible] = useState(true);
   const [micEnabled, setMicEnabled] = useState(false);
@@ -1349,7 +1376,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   }
                   if (handPanActive && desktopStageMetrics) {
                     e.preventDefault();
-                    e.currentTarget.setPointerCapture?.(e.pointerId);
+                    capturePointerSafe(e.currentTarget, e.pointerId);
                     handDragRef.current = {
                       active: true,
                       pointerId: e.pointerId,
@@ -1949,19 +1976,45 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
                           };
                         })()
-                      : {
-                          width:
-                            fitWindowResolution && !cssRotated90
-                              ? "100%"
-                              : `min(100cqw, calc(100cqh * ${frameW} / ${frameH}))`,
-                          height:
-                            fitWindowResolution && !cssRotated90
-                              ? "100%"
-                              : `min(100cqh, calc(100cqw * ${frameH} / ${frameW}))`,
-                          flexShrink: 0,
-                          background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
-                          position: "relative",
-                        }
+                      : (() => {
+                          if (fitWindowResolution && !cssRotated90) {
+                            return {
+                              width: "100%",
+                              height: "100%",
+                              maxWidth: "100%",
+                              maxHeight: "100%",
+                              flexShrink: 0,
+                              background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
+                              position: "relative" as const,
+                            };
+                          }
+                          if (displayFrameSize.width > 0 && displayFrameSize.height > 0) {
+                            const fitScale = Math.min(
+                              displayFrameSize.width / frameW,
+                              displayFrameSize.height / frameH
+                            );
+                            const fitW = Math.max(1, Math.floor(frameW * fitScale));
+                            const fitH = Math.max(1, Math.floor(frameH * fitScale));
+                            return {
+                              width: `${fitW}px`,
+                              height: `${fitH}px`,
+                              maxWidth: "100%",
+                              maxHeight: "100%",
+                              flexShrink: 0,
+                              background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
+                              position: "relative" as const,
+                            };
+                          }
+                          return {
+                            width: "100%",
+                            height: "100%",
+                            maxWidth: "100%",
+                            maxHeight: "100%",
+                            flexShrink: 0,
+                            background: hasFirstFrame && !isStopped ? "#000" : "var(--bg-surface)",
+                            position: "relative" as const,
+                          };
+                        })()
                   }
                 >
                   {(() => {
@@ -2462,7 +2515,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       e: ReactPointerEvent<HTMLButtonElement>
                     ) => {
                       e.stopPropagation();
-                      e.currentTarget.setPointerCapture?.(e.pointerId);
+                      capturePointerSafe(e.currentTarget, e.pointerId);
                       const pt = curPos[which];
                       mouseBtnGestureRef.current = {
                         which,
@@ -2580,7 +2633,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             style={{ width: 42, height: 42, background: "rgba(24, 26, 34, 0.36)" }}
                             onPointerDown={(e) => {
                               e.stopPropagation();
-                              e.currentTarget.setPointerCapture?.(e.pointerId);
+                              capturePointerSafe(e.currentTarget, e.pointerId);
                               setMidBtnHeld(true);
                               onFloatingMouseButton?.(0x04, true);
                             }}
@@ -2606,7 +2659,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             style={{ background: "rgba(22, 24, 32, 0.36)" }}
                             onPointerDown={(e) => {
                               e.stopPropagation();
-                              e.currentTarget.setPointerCapture?.(e.pointerId);
+                              capturePointerSafe(e.currentTarget, e.pointerId);
                               const coord = cssRotated90 ? -e.clientX : e.clientY;
                               wheelDragRef.current = {
                                 active: true,

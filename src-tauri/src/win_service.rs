@@ -449,6 +449,7 @@ pub fn ensure_windows_uac_service_installed_and_running(user_data_dir: Option<&P
     if !crate::desktop_host::is_process_elevated() {
         return;
     }
+    crate::desktop_host::ensure_windows_firewall_rules_if_elevated();
     let Ok(exe_raw) = std::env::current_exe() else {
         return;
     };
@@ -1603,7 +1604,9 @@ impl UacDesktopInputManager {
             self.bound_desktop.clear();
             let (tx, rx) = std::sync::mpsc::sync_channel::<UacInputJob>(32);
             let (bind_tx, bind_rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
-            std::thread::spawn(move || {
+            let _ = std::thread::Builder::new()
+                .name("kuku-win-uac-input".into())
+                .spawn(move || {
                 let actual_desk = crate::desktop_host::bind_fresh_thread_to_active_input_desktop()
                     .unwrap_or_else(|| "Winlogon".to_owned());
                 let _ = bind_tx.send(Some(actual_desk));
@@ -1764,6 +1767,7 @@ pub fn run_windows_uac_helper() {
                     let _ = TerminateProcess(h, 0);
                     let _ = CloseHandle(h);
                 }
+                let _ = fs::remove_file(uac_bridge_endpoint_path());
             }
         } else if worker_used_on_secure_desk {
             default_return_ticks = default_return_ticks.saturating_add(1);
@@ -1776,6 +1780,7 @@ pub fn run_windows_uac_helper() {
                         let _ = TerminateProcess(h, 0);
                         let _ = CloseHandle(h);
                     }
+                    let _ = fs::remove_file(uac_bridge_endpoint_path());
                 }
                 worker_used_on_secure_desk = false;
                 default_return_ticks = 0;

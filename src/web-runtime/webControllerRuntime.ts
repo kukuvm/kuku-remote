@@ -452,6 +452,7 @@ function ensureSignalSocketConnected(): void {
 
       if (t === "directory_snapshot" && Array.isArray(p.nodes)) {
         cachedMeshNodes = p.nodes as MeshNodeSummary[];
+        emitWebHostEvent("cloud-nodes-updated", cachedMeshNodes);
       } else if (t === "policy_updated" && p.policy) {
         const cur = loadWebAuthSession();
         if (cur) {
@@ -1248,7 +1249,15 @@ export async function webInvoke<T>(
     }
 
     case "start_control_app_sso_login": {
+      const authScope =
+        typeof args.authScope === "string" && args.authScope.trim()
+          ? args.authScope.trim()
+          : null;
       const base = normalizeCloudOrigin(args.cloudUrl as string | null | undefined);
+      const ssoApiBase =
+        authScope === "kukuvm" && base === DEFAULT_CONTROL_REMOTE_URL
+          ? "https://control.kukuvm.com"
+          : base;
       const dev = getOrCreateWebDeviceIdentity();
       const pubkeyHex = await getControllerPubkeyHex();
       const codeVerifier = randomHex(32);
@@ -1265,10 +1274,11 @@ export async function webInvoke<T>(
         control_origin: string;
         expires_at_ms: number;
         oauth_providers?: PublicOAuthProviderBrief[];
-      }>(`${base}/v1/auth/app-sso/start`, {
+      }>(`${ssoApiBase}/v1/auth/app-sso/start`, {
         method: "POST",
         body: JSON.stringify({
           product: "kuku-remote",
+          auth_scope: authScope,
           code_challenge_sha256: codeChallenge,
           device_id: dev.device_id,
           device_name: dev.device_name,
@@ -1284,7 +1294,7 @@ export async function webInvoke<T>(
         ticket_id: res.ticket_id,
         verification_code: res.verification_code,
         authorize_url: res.authorize_url,
-        control_origin: res.control_origin || base,
+        control_origin: res.control_origin || ssoApiBase,
         expires_at_ms: res.expires_at_ms,
         code_verifier: codeVerifier,
         oauth_providers: res.oauth_providers ?? [],

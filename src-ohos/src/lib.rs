@@ -668,7 +668,7 @@ fn save_ui_preferences(
 fn to_connected_host_view(cli: &Arc<KrpRemoteClient>) -> ConnectedHostView {
     ConnectedHostView {
         host_id: cli.host_id.clone(),
-        host_name: cli.host_name.clone(),
+        host_name: cli.current_host_name(),
         host_platform: cli.host_platform.clone(),
         addr: cli.addr.clone(),
         connected: cli.is_connected(),
@@ -4612,9 +4612,21 @@ impl OhosRemoteRuntime {
                     .map(|m| m.device_name.clone())
                     .unwrap_or_else(|_| "HarmonyOS Device".to_owned());
                 let resolved = persist_device_name(&self.current_files_dir(), raw_name, &hw_name);
-                self.agent_backend.set_host_name(resolved);
+                self.agent_backend.set_host_name(resolved.clone());
                 self.reconfigure_private_cloud_standby();
-                self.respawn_cloud_mesh_if_signed_in();
+                let pushed_in_place = self
+                    .cloud_handle
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref().map(|h| {
+                            h.push_live_registration(&resolved, None, None);
+                        })
+                    })
+                    .is_some();
+                if !pushed_in_place {
+                    self.respawn_cloud_mesh_if_signed_in();
+                }
                 Ok(self.agent_backend.status_view())
             }
             "stop_all_agent_sessions" => {

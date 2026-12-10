@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { remoteApi } from "../api/remote";
+import { capturePointerSafe, remoteApi } from "../api/remote";
 
 export interface AppLockConfig {
   enabled: boolean;
@@ -136,7 +136,7 @@ function NineDotGesturePad({ onComplete, errorFlash, surface = "dark" }: Gesture
         border: isCard ? "1px solid var(--border-subtle, rgba(148, 163, 184, 0.28))" : undefined,
       }}
       onPointerDown={(e) => {
-        e.currentTarget.setPointerCapture?.(e.pointerId);
+        capturePointerSafe(e.currentTarget, e.pointerId);
         drawingRef.current = true;
         const hit = hitTestDot(e.clientX, e.clientY);
         setSelected(hit !== null ? [hit] : []);

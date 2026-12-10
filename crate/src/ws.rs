@@ -656,6 +656,7 @@ async fn resolve_real_ipv4_via_physical_dns(
     for ns in [
         SocketAddr::from(([223, 5, 5, 5], 53)),
         SocketAddr::from(([119, 29, 29, 29], 53)),
+        SocketAddr::from(([114, 114, 114, 114], 53)),
     ] {
         let _ = sock.send_to(&q, ns).await;
     }
@@ -732,6 +733,15 @@ async fn resolve_real_ipv4_via_physical_dns(
 
 #[allow(clippy::type_complexity)]
 static DNS_CACHE: OnceLock<RwLock<HashMap<String, (Vec<SocketAddr>, Instant)>>> = OnceLock::new();
+
+/// Clears cached DNS resolutions so reconnects after Windows sleep/wake or NIC switches resolve fresh routes.
+pub fn flush_dns_cache() {
+    if let Some(cache) = DNS_CACHE.get()
+        && let Ok(mut g) = cache.write()
+    {
+        g.clear();
+    }
+}
 
 fn promote_winning_addr(tcp_addr: &str, winner: SocketAddr) {
     let cache = DNS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
@@ -948,32 +958,52 @@ where
 /// 2. **Automatic Virtual-NIC Fallback**: if the physical NIC fails or does not complete within
 ///    `120ms` (e.g. VLAN isolation or peer reachable only over a virtual overlay / VPN adapter),
 ///    concurrently races the virtual NIC / OS routing table so whichever NIC achieves P2P wins!
+static LAST_TUN_BYPASS_LOG_MS: AtomicU64 = AtomicU64::new(0);
+
+fn should_log_tun_bypass_warn() -> bool {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let now_ms = START.get_or_init(Instant::now).elapsed().as_millis() as u64;
+    let prev = LAST_TUN_BYPASS_LOG_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) < 3_000 {
+        return false;
+    }
+    LAST_TUN_BYPASS_LOG_MS
+        .compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+}
+
 async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpStream> {
     let tcp = match sock_addr.ip() {
         std::net::IpAddr::V4(v4) => {
-            let phys_cand = crate::discovery::find_local_physical_lan_bind_v4(v4).or_else(|| {
-                if is_public_unicast_ipv4(v4) {
-                    crate::discovery::find_primary_physical_egress_v4_if_tun_active()
+            let (phys_cand, headstart_ms) =
+                if let Some(lan_phys) = crate::discovery::find_local_physical_lan_bind_v4(v4) {
+                    (Some(lan_phys), 120u64)
+                } else if is_public_unicast_ipv4(v4) {
+                    (
+                        crate::discovery::find_primary_physical_egress_v4_if_tun_active(),
+                        65u64,
+                    )
                 } else {
-                    None
-                }
-            });
+                    (None, 120u64)
+                };
             if let Some(phys_bind) = phys_cand {
                 if let Some(phys_sock) = build_tuned_v4_socket(Some(phys_bind)) {
                     let phys_fut = phys_sock.connect(sock_addr);
                     tokio::pin!(phys_fut);
-                    let headstart = tokio::time::sleep(Duration::from_millis(120));
+                    let headstart = tokio::time::sleep(Duration::from_millis(headstart_ms));
                     tokio::pin!(headstart);
                     tokio::select! {
                         biased;
                         res = &mut phys_fut => match res {
                             Ok(stream) => stream,
                             Err(phys_err) => {
-                                kuku_proto::record_diag(
-                                    kuku_proto::DiagLevel::Warn,
-                                    "net.tun_bypass",
-                                    &format!("phys_sock connect to {sock_addr} via {:?} failed ({phys_err}); falling back to OS/VPN", phys_bind),
-                                );
+                                if should_log_tun_bypass_warn() {
+                                    kuku_proto::record_diag(
+                                        kuku_proto::DiagLevel::Warn,
+                                        "net.tun_bypass",
+                                        &format!("phys_sock connect to {sock_addr} via {:?} failed ({phys_err}); falling back to OS/VPN", phys_bind),
+                                    );
+                                }
                                 connect_v4_fallback_virtual_or_os(sock_addr, v4).await?
                             }
                         },
@@ -987,11 +1017,13 @@ async fn connect_single_tuned_tcp_addr(sock_addr: SocketAddr) -> io::Result<TcpS
                                 },
                                 r2 = &mut fb_fut => match r2 {
                                     Ok(stream) => {
-                                        kuku_proto::record_diag(
-                                            kuku_proto::DiagLevel::Warn,
-                                            "net.tun_bypass",
-                                            &format!("phys_sock to {sock_addr} exceeded 120ms headstart; OS/VPN fallback won"),
-                                        );
+                                        if should_log_tun_bypass_warn() {
+                                            kuku_proto::record_diag(
+                                                kuku_proto::DiagLevel::Warn,
+                                                "net.tun_bypass",
+                                                &format!("phys_sock to {sock_addr} exceeded {headstart_ms}ms headstart; OS/VPN fallback won"),
+                                            );
+                                        }
                                         stream
                                     }
                                     Err(_) => phys_fut.await?,
@@ -1139,7 +1171,7 @@ async fn fast_tcp_connect_opts(
                             host_part,
                             port_num,
                             phys_bind,
-                            Duration::from_millis(90),
+                            Duration::from_millis(220),
                         )
                         .await;
                         if !real_v4s.is_empty() {

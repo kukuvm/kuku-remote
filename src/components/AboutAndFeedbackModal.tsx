@@ -390,7 +390,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
           </button>
         </div>
 
-        <div className="kr-scroll" style={{ flex: 1, overflowY: "auto", display: "flex", flexDirection: "column", gap: 12 }}>
+        <div className="kr-modal-scroll kr-scroll">
           {tab === "about" && (
             <>
               <AppUpdateCard

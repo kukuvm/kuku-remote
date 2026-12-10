@@ -28,7 +28,6 @@ use tokio::sync::watch;
 
 use crate::{
     AccountSessionView, RemoteAppState, active_apk_flavor, current_os_label,
-    detect_local_device_name,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +74,7 @@ fn sso_slot() -> &'static Mutex<Option<ActiveAppSsoFlow>> {
 fn resolve_mesh_and_control_urls(
     state: &RemoteAppState,
     explicit_cloud_url: Option<&str>,
+    auth_scope_override: Option<&str>,
 ) -> (String, String) {
     let configured = explicit_cloud_url
         .map(|s| s.trim().trim_end_matches('/').to_owned())
@@ -91,8 +91,12 @@ fn resolve_mesh_and_control_urls(
     let mesh_url = configured
         .clone()
         .unwrap_or_else(|| DEFAULT_OFFICIAL_CLOUD_URL.to_owned());
+    let target_scope = auth_scope_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("kuku-remote");
     let control_origin =
-        resolve_control_center_origin_for_product("kuku-remote", configured.as_deref());
+        resolve_control_center_origin_for_product(target_scope, configured.as_deref());
     (mesh_url, control_origin)
 }
 
@@ -151,7 +155,8 @@ pub async fn list_oauth_providers(
     state: &RemoteAppState,
     cloud_url: Option<String>,
 ) -> Result<Vec<PublicOAuthProviderBrief>, String> {
-    let (_mesh_url, control_origin) = resolve_mesh_and_control_urls(state, cloud_url.as_deref());
+    let (_mesh_url, control_origin) =
+        resolve_mesh_and_control_urls(state, cloud_url.as_deref(), None);
     CloudClient::new(&control_origin)
         .fetch_public_oauth_providers("kuku-remote")
         .await
@@ -162,13 +167,17 @@ pub async fn start_app_sso_flow(
     state: &RemoteAppState,
     provider_hint: Option<String>,
     cloud_url: Option<String>,
+    auth_scope: Option<String>,
 ) -> Result<AppSsoChallengeView, String> {
     if let Ok(mut guard) = sso_slot().lock() {
         let _ = guard.take();
     }
 
+    let clean_auth_scope = auth_scope
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
     let (mesh_cloud_url, control_origin) =
-        resolve_mesh_and_control_urls(state, cloud_url.as_deref());
+        resolve_mesh_and_control_urls(state, cloud_url.as_deref(), clean_auth_scope.as_deref());
 
     let mut verifier_bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut verifier_bytes);
@@ -189,9 +198,10 @@ pub async fn start_app_sso_flow(
 
     let req = CloudAppSsoStartRequest {
         product: "kuku-remote".to_owned(),
+        auth_scope: clean_auth_scope,
         code_challenge_sha256,
         device_id: state.device_id.clone(),
-        device_name: detect_local_device_name(),
+        device_name: crate::resolve_local_device_name(&state.data_dir),
         os_platform: current_os_label().to_owned(),
         node_kind: crate::commands::current_node_kind(),
         apk_flavor: Some(active_apk_flavor()),

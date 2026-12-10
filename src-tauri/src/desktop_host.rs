@@ -433,6 +433,8 @@ pub struct DesktopPermissionStatus {
     pub is_elevated: bool,
     #[serde(default)]
     pub firewall_ready: bool,
+    #[serde(default)]
+    pub virtual_display_ready: bool,
 }
 
 /// Fast 4-lane ILP 64-bit word hash over a raw BGRA/RGBA frame buffer for zero-waste static-screen detection.
@@ -828,10 +830,11 @@ pub use platform::sync_controller_app_nap_keepawake;
 #[cfg(target_os = "windows")]
 pub use platform::{
     UacBoundCaptureState, UacHelperCaptureOutcome, bind_fresh_thread_to_active_input_desktop,
-    capture_monitor_rgba_now, dispatch_input_on_bound_desktop, init_worker_dpi_and_timer,
-    is_process_elevated, last_capture_tenths_ms_for, latest_capture_seq_for,
+    capture_monitor_rgba_now, dispatch_input_on_bound_desktop,
+    ensure_windows_firewall_rules_if_elevated, init_worker_dpi_and_timer, is_process_elevated,
+    is_screen_off_virtual_takeover_active, last_capture_tenths_ms_for, latest_capture_seq_for,
     latest_captured_rgba_arc, mark_system_desktop_worker_mode, query_active_input_desktop_name,
-    recycle_rgba_arc, register_frame_notify,
+    recycle_rgba_arc, register_frame_notify, restore_auto_virtual_display_if_active,
 };
 
 #[cfg(test)]

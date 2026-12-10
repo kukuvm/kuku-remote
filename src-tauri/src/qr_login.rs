@@ -18,7 +18,6 @@ use tokio::sync::watch;
 
 use crate::{
     AccountSessionView, RemoteAppState, active_apk_flavor, current_os_label,
-    detect_local_device_name,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,7 +207,7 @@ pub async fn start_desktop_qr_challenge(
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let now = now_epoch_ms();
     let expires_at_ms = now + 180_000;
-    let device_name = detect_local_device_name();
+    let device_name = crate::resolve_local_device_name(&state.data_dir);
     let os_label = current_os_label().to_owned();
     let node_kind = crate::commands::current_node_kind();
 

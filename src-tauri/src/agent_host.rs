@@ -197,6 +197,20 @@ unsafe extern "C" {
     fn kuku_ios_latest_capture_seq() -> u32;
     fn kuku_ios_start_screen_capture() -> i32;
     fn kuku_ios_stop_screen_capture();
+    fn kuku_ios_request_keyframe();
+    fn kuku_ios_set_video_stream_hints(bitrate_bps: u32, max_fps: u32, prefer_hevc: i32);
+    fn kuku_ios_latest_video_seq() -> u32;
+    fn kuku_ios_take_video_frame(
+        after_seq: u32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_seq: *mut u32,
+        out_rotation_deg: *mut u16,
+        out_is_keyframe: *mut u8,
+        out_is_hevc: *mut u8,
+        out_ptr: *mut *mut u8,
+        out_len: *mut usize,
+    ) -> i32;
     fn kuku_ios_take_rgba_frame(
         after_seq: u32,
         out_w: *mut u32,
@@ -289,6 +303,8 @@ pub struct LocalAgentHostBackend {
     h264_queue: Mutex<VecDeque<QueuedH264Unit>>,
     latest_idr_unit: Mutex<Option<QueuedH264Unit>>,
     frame_notify: Arc<tokio::sync::Notify>,
+    identity_epoch: AtomicU64,
+    identity_notify: Arc<tokio::sync::Notify>,
     audio_encoder: Mutex<kuku_proto::ImaAdpcmStereoEncoder>,
     audio_ring: Mutex<VecDeque<(u32, Arc<Vec<u8>>)>>,
     last_audio_push_ms: AtomicU64,
@@ -493,6 +509,8 @@ impl LocalAgentHostBackend {
             h264_queue: Mutex::new(VecDeque::with_capacity(64)),
             latest_idr_unit: Mutex::new(None),
             frame_notify: Arc::new(tokio::sync::Notify::new()),
+            identity_epoch: AtomicU64::new(0),
+            identity_notify: Arc::new(tokio::sync::Notify::new()),
             audio_encoder: Mutex::new(kuku_proto::ImaAdpcmStereoEncoder::new(24_000)),
             audio_ring: Mutex::new(VecDeque::with_capacity(32)),
             last_audio_push_ms: AtomicU64::new(0),
@@ -632,6 +650,18 @@ impl LocalAgentHostBackend {
 
     fn resolve_desktop_monitor(&self, target_id: &str) -> Option<DesktopMonitorInfo> {
         let monitors = desktop_host::list_monitors();
+        #[cfg(target_os = "windows")]
+        if desktop_host::is_screen_off_virtual_takeover_active()
+            && let Some(virt) = monitors.iter().find(|m| m.is_virtual)
+        {
+            let target_is_missing_or_physical = monitors
+                .iter()
+                .find(|m| m.id == target_id)
+                .is_none_or(|m| !m.is_virtual);
+            if target_is_missing_or_physical {
+                return Some(virt.clone());
+            }
+        }
         monitors
             .iter()
             .find(|m| m.id == target_id)
@@ -868,9 +898,17 @@ impl LocalAgentHostBackend {
     }
 
     pub fn set_host_name(&self, next_name: String, is_custom: bool) {
-        if let Ok(mut g) = self.host_name.write() {
-            *g = next_name;
-        }
+        let trimmed = next_name.trim().to_owned();
+        let changed = if let Ok(mut g) = self.host_name.write() {
+            if *g == trimmed {
+                false
+            } else {
+                *g = trimmed;
+                true
+            }
+        } else {
+            false
+        };
         let pin = self.security_pin.read().ok().and_then(|g| g.clone());
         let custom_opt = if is_custom {
             Some(self.current_host_name())
@@ -878,6 +916,10 @@ impl LocalAgentHostBackend {
             None
         };
         self.persist_security_settings_with_name(pin, custom_opt);
+        if changed {
+            self.identity_epoch.fetch_add(1, Ordering::SeqCst);
+            self.identity_notify.notify_waiters();
+        }
         self.notify_guard_ui_changed();
     }
 
@@ -2570,6 +2612,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 self.release_all_held_desktop_inputs_with_force(true);
                 desktop_host::set_cursor_capture_enabled(false);
                 desktop_host::set_privacy_blackout(false);
+                #[cfg(target_os = "windows")]
+                desktop_host::restore_auto_virtual_display_if_active();
                 desktop_host::restore_all_display_resolutions();
                 desktop_host::stop_capture();
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -3274,6 +3318,11 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 return None;
             }
         }
+        #[cfg(target_os = "ios")]
+        if self.os_platform == "ios" {
+            let seq = unsafe { kuku_ios_latest_capture_seq() };
+            return if seq > 0 { Some(seq) } else { None };
+        }
         Some(self.last_frame_seq.load(Ordering::SeqCst))
     }
 
@@ -3428,6 +3477,44 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
             return None;
         }
+        #[cfg(target_os = "ios")]
+        if self.os_platform == "ios" {
+            let mut w = 0u32;
+            let mut h = 0u32;
+            let mut seq = 0u32;
+            let mut rot = 0u16;
+            let mut is_key = 0u8;
+            let mut is_hevc = 0u8;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut len: usize = 0;
+            let got = unsafe {
+                kuku_ios_take_video_frame(
+                    after_seq,
+                    &mut w,
+                    &mut h,
+                    &mut seq,
+                    &mut rot,
+                    &mut is_key,
+                    &mut is_hevc,
+                    &mut ptr,
+                    &mut len,
+                )
+            };
+            if got != 0 && !ptr.is_null() && len > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+                unsafe { kuku_ios_free_buf(ptr) };
+                if let Ok(mut dims) = self.video_dimensions.write() {
+                    *dims = (w, h);
+                }
+                let codec = if is_hevc != 0 {
+                    kuku_proto::VideoFrameCodec::HevcAnnexB
+                } else {
+                    kuku_proto::VideoFrameCodec::H264AnnexB
+                };
+                return Some((codec, w, h, seq, rot, is_key != 0, Arc::new(slice)));
+            }
+            return None;
+        }
         let _ = target_id;
         // Non-destructive ring lookup so ≥2 simultaneous controllers never steal P-frames from each other,
         // backed by `latest_idr_unit` so a reconnecting controller (`after_seq == 0`) ALWAYS receives a
@@ -3493,6 +3580,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         {
             self.is_desktop_host()
         }
+        #[cfg(target_os = "ios")]
+        {
+            self.os_platform == "ios"
+                && self.prefer_h264.load(Ordering::Relaxed)
+                && unsafe { kuku_ios_latest_video_seq() > 0 }
+        }
         #[cfg(target_os = "android")]
         {
             (self.android_capturing.load(Ordering::Relaxed)
@@ -3500,7 +3593,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 || self.h264_queue.lock().ok().is_some_and(|q| !q.is_empty())
                 || self.latest_idr_unit.lock().ok().is_some_and(|u| u.is_some())
         }
-        #[cfg(not(any(target_os = "macos", target_os = "android")))]
+        #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
         {
             false
         }
@@ -3511,6 +3604,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         #[cfg(target_os = "macos")]
         if self.is_desktop_host() {
             desktop_host::request_h264_keyframe();
+        }
+        #[cfg(target_os = "ios")]
+        if self.os_platform == "ios" {
+            unsafe { kuku_ios_request_keyframe() };
         }
         #[cfg(target_os = "android")]
         {
@@ -3533,6 +3630,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.is_desktop_host() {
             desktop_host::set_h264_bitrate(bitrate_bps);
         }
+        #[cfg(target_os = "ios")]
+        if self.os_platform == "ios" {
+            let fps = self.target_capture_fps.load(Ordering::Relaxed).clamp(15, 120);
+            let hevc = i32::from(self.prefer_hevc.load(Ordering::Relaxed));
+            unsafe { kuku_ios_set_video_stream_hints(bitrate_bps, fps, hevc) };
+        }
         #[cfg(target_os = "android")]
         {
             if android_jni_bridge::try_update_bitrate_jni(bitrate_bps.min(i32::MAX as u32) as i32) {
@@ -3547,7 +3650,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     );
                 }
         }
-        #[cfg(not(any(target_os = "android", target_os = "macos")))]
+        #[cfg(not(any(target_os = "android", target_os = "macos", target_os = "ios")))]
         let _ = bitrate_bps;
     }
 
@@ -3557,6 +3660,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.is_desktop_host() {
             desktop_host::set_capture_fps(fps.clamp(12, 144));
+        }
+        #[cfg(target_os = "ios")]
+        if self.os_platform == "ios" {
+            let clamped = fps.clamp(15, 120);
+            let hevc = i32::from(self.prefer_hevc.load(Ordering::Relaxed));
+            unsafe { kuku_ios_set_video_stream_hints(6_000_000, clamped, hevc) };
         }
         #[cfg(target_os = "android")]
         {
@@ -3576,6 +3685,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         #[cfg(not(any(
             target_os = "android",
             target_os = "macos",
+            target_os = "ios",
             target_os = "windows",
             target_os = "linux"
         )))]
@@ -3652,6 +3762,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         } else {
             0
         }
+    }
+
+    fn host_identity_epoch(&self) -> u64 {
+        self.identity_epoch.load(Ordering::SeqCst)
+    }
+
+    fn host_identity_notify(&self) -> Option<&tokio::sync::Notify> {
+        Some(&self.identity_notify)
     }
 
     fn last_capture_tenths_ms(&self, target_id: &str) -> Option<u16> {

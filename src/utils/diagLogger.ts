@@ -54,9 +54,19 @@ export function installGlobalFrontendDiagHooks(): void {
   globalHooksInstalled = true;
 
   window.addEventListener("error", (ev) => {
-    const msg = ev.message || (ev.error instanceof Error ? ev.error.message : "window error");
+    const rawMsg = ev.message || (ev.error instanceof Error ? ev.error.message : "window error");
+    if (
+      rawMsg === "ResizeObserver loop completed with undelivered notifications." ||
+      rawMsg === "ResizeObserver loop limit exceeded"
+    ) {
+      return;
+    }
     const loc = ev.filename ? `${ev.filename.split("/").pop()}:${ev.lineno}:${ev.colno}` : "";
-    logDiag("error", "webview.error", loc ? `${msg} (${loc})` : msg);
+    const stackLine =
+      !ev.filename && ev.error instanceof Error && ev.error.stack
+        ? ` | ${ev.error.stack.split("\n")[0]?.slice(0, 120) ?? ""}`
+        : "";
+    logDiag("error", "webview.error", loc ? `${rawMsg} (${loc})` : `${rawMsg}${stackLine}`);
   });
 
   window.addEventListener("unhandledrejection", (ev) => {

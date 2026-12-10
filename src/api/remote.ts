@@ -1673,12 +1673,17 @@ export const remoteApi = {
     );
   },
 
-  startControlAppSsoLogin(providerHint?: string | null, cloudUrl?: string | null) {
+  startControlAppSsoLogin(
+    providerHint?: string | null,
+    cloudUrl?: string | null,
+    authScope?: string | null
+  ) {
     return invoke<import("../types/remote").AppSsoChallengeView>(
       "start_control_app_sso_login",
       {
         providerHint: providerHint ?? null,
         cloudUrl: cloudUrl ?? null,
+        authScope: authScope ?? null,
       }
     );
   },
@@ -1822,11 +1827,17 @@ export const remoteApi = {
     return invoke<import("../types/remote").ClientAnnouncementItem[]>("fetch_official_announcements");
   },
 
-  setAndroidAutoPipState(eligible: boolean, width: number, height: number): Promise<boolean> {
+  setAndroidAutoPipState(
+    eligible: boolean,
+    width: number,
+    height: number,
+    hostId?: string | null
+  ): Promise<boolean> {
     return invoke<boolean>("set_android_auto_pip_state", {
       eligible,
       width: Math.max(16, Math.round(width || 16)),
       height: Math.max(9, Math.round(height || 9)),
+      hostId: hostId ?? null,
     });
   },
 
@@ -2009,4 +2020,18 @@ export function triggerHapticSafe(kind: "light" | "medium" | "rigid" = "light"):
   }
   const ms = kind === "rigid" ? 12 : kind === "medium" ? 9 : 6;
   navigator.vibrate?.(ms);
+}
+
+/**
+ * Safely calls `Element.setPointerCapture`, ignoring WebKit/Safari 14 `NotFoundError` /
+ * `InvalidStateError` exceptions so pointer dispatch is never aborted mid-gesture.
+ */
+export function capturePointerSafe(el: Element | null | undefined, pointerId: number): void {
+  if (!el || typeof el.setPointerCapture !== "function") return;
+  try {
+    el.setPointerCapture(pointerId);
+  } catch {
+    // WebKit (notably iOS 14 WKWebView) throws NotFoundError/InvalidStateError on synthetic
+    // or non-active pointers; ignore so gesture handling continues normally.
+  }
 }

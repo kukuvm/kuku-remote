@@ -64,14 +64,14 @@ export function ControlCenterSsoSection({
     };
   }, [challenge, onSuccess]);
 
-  const handleStart = (providerHint?: string) => {
-    const tag = providerHint || "__control__";
+  const handleStart = (providerHint?: string, authScope?: string) => {
+    const tag = authScope ? `${authScope}:${providerHint || "__control__"}` : (providerHint || "__control__");
     setStartingCode(tag);
     void remoteApi
-      .startControlAppSsoLogin(providerHint ?? null, cloudUrl)
+      .startControlAppSsoLogin(providerHint ?? null, cloudUrl, authScope ?? null)
       .then((res) => {
         setChallenge(res);
-        if (res.oauth_providers && res.oauth_providers.length > 0) {
+        if (res.oauth_providers && res.oauth_providers.length > 0 && !authScope) {
           setProviders(res.oauth_providers);
         }
       })
@@ -167,6 +167,18 @@ export function ControlCenterSsoSection({
         {startingCode === "__control__"
           ? t("app.ssoOpeningBrowser")
           : t("app.ssoControlCenterBtn")}
+      </button>
+
+      <button
+        type="button"
+        className="kr-btn"
+        style={{ width: "100%", justifyContent: "center", fontWeight: 600, minHeight: 33, fontSize: 12 }}
+        disabled={startingCode !== null}
+        onClick={() => handleStart(undefined, "kukuvm")}
+      >
+        {startingCode === "kukuvm:__control__"
+          ? t("app.ssoOpeningBrowser")
+          : t("app.ssoVmControlCenterBtn")}
       </button>
 
       {providers.length > 0 && (

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { triggerHapticSafe } from "../api/remote";
+import { capturePointerSafe, triggerHapticSafe } from "../api/remote";
 
 interface MobileKeyboardDockProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -515,11 +515,19 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
     };
     syncObstacle();
     let ro: ResizeObserver | null = null;
+    let obstacleRaf = 0;
     if (typeof ResizeObserver !== "undefined" && dockRootRef.current) {
-      ro = new ResizeObserver(syncObstacle);
+      ro = new ResizeObserver(() => {
+        if (obstacleRaf) return;
+        obstacleRaf = window.requestAnimationFrame(() => {
+          obstacleRaf = 0;
+          syncObstacle();
+        });
+      });
       ro.observe(dockRootRef.current);
     }
     return () => {
+      if (obstacleRaf) window.cancelAnimationFrame(obstacleRaf);
       ro?.disconnect();
     };
   }, [open, tab, effectiveKeyboardInsetPx, pcPage, imeFnExpanded, isWideTabletDeck, cssRotated90, onObstaclePxChange]);
@@ -639,7 +647,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       return;
     }
 
-    e.currentTarget.setPointerCapture?.(e.pointerId);
+    capturePointerSafe(e.currentTarget, e.pointerId);
     if ((heldModMaskRef.current & bit) === 0) {
       chordConsumedWhileModHeldRef.current = false;
       const nextHeld = heldModMaskRef.current | bit;
@@ -698,7 +706,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       if (key.repeatable) {
         activeRepeatPointerIdRef.current = e.pointerId;
         repeatOriginRectRef.current = e.currentTarget.getBoundingClientRect();
-        e.currentTarget.setPointerCapture?.(e.pointerId);
+        capturePointerSafe(e.currentTarget, e.pointerId);
         startAutoRepeat(key.usage);
       }
     },

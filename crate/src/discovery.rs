@@ -226,11 +226,17 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
     };
     disable_windows_udp_connreset_tokio(&sock);
     let _ = sock.set_broadcast(true);
+    let phys_sock = bind_physical_lan_probe_udp(None);
 
     for target_port in [port, port.saturating_add(1)] {
         let _ = sock
             .send_to(DISCOVERY_PROBE_MAGIC, ("127.0.0.1", target_port))
             .await;
+        if let Some(ref ps) = phys_sock {
+            let _ = ps
+                .send_to(DISCOVERY_PROBE_MAGIC, ("255.255.255.255", target_port))
+                .await;
+        }
         let _ = sock
             .send_to(DISCOVERY_PROBE_MAGIC, ("255.255.255.255", target_port))
             .await;
@@ -239,6 +245,9 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
                 && let Ok(std::net::IpAddr::V4(v4)) = ip_part.parse::<std::net::IpAddr>() {
                     let o = v4.octets();
                     let bcast = format!("{}.{}.{}.255:{target_port}", o[0], o[1], o[2]);
+                    if let Some(ref ps) = phys_sock {
+                        let _ = ps.send_to(DISCOVERY_PROBE_MAGIC, &bcast).await;
+                    }
                     let _ = sock.send_to(DISCOVERY_PROBE_MAGIC, &bcast).await;
                 }
         }
@@ -247,6 +256,7 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
     let mut by_host_id: HashMap<String, DiscoveredPeer> = HashMap::new();
     let mut deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(80, 3_000));
     let mut buf = [0u8; 2048];
+    let mut buf_phys = [0u8; 2048];
     let mut tightened_after_hit = false;
 
     loop {
@@ -255,9 +265,21 @@ pub async fn scan_lan_peers(discovery_port: u16, timeout_ms: u64) -> Vec<Discove
             break;
         }
         let rem = deadline - now;
-        match tokio::time::timeout(rem, sock.recv_from(&mut buf)).await {
-            Ok(Ok((n, src_addr))) => {
-                if let Ok(beacon) = serde_json::from_slice::<LanDiscoveryBeacon>(&buf[..n]) {
+        let recv_res = tokio::time::timeout(rem, async {
+            tokio::select! {
+                r1 = sock.recv_from(&mut buf) => r1.map(|(n, a)| (buf[..n].to_vec(), a)),
+                r2 = async {
+                    match phys_sock.as_ref() {
+                        Some(ps) => ps.recv_from(&mut buf_phys).await,
+                        None => std::future::pending().await,
+                    }
+                } => r2.map(|(n, a)| (buf_phys[..n].to_vec(), a)),
+            }
+        })
+        .await;
+        match recv_res {
+            Ok(Ok((payload, src_addr))) => {
+                if let Ok(beacon) = serde_json::from_slice::<LanDiscoveryBeacon>(&payload) {
                     let connect_addr = SocketAddr::new(src_addr.ip(), beacon.krp_port).to_string();
                     // Prefer non-loopback LAN address when both loopback and LAN reply for the same host_id.
                     let replace = by_host_id
@@ -404,6 +426,82 @@ fn is_virtual_unix_iface_name(name: &str) -> bool {
     .any(|pfx| lower.starts_with(pfx))
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn prefix_len_to_ipv4_mask(prefix_len: u8) -> std::net::Ipv4Addr {
+    if prefix_len == 0 {
+        std::net::Ipv4Addr::new(0, 0, 0, 0)
+    } else if prefix_len >= 32 {
+        std::net::Ipv4Addr::new(255, 255, 255, 255)
+    } else {
+        std::net::Ipv4Addr::from((!0u32) << (32 - prefix_len))
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn classify_windows_adapter_names(is_hw_type: bool, desc_lower: &str, friendly_lower: &str) -> (bool, bool) {
+    let combined_has = |pat: &str| desc_lower.contains(pat) || friendly_lower.contains(pat);
+    let is_tun_proxy = [
+        "wintun",
+        "clash",
+        "mihomo",
+        "sing-tun",
+        "singbox",
+        "sing-box",
+        "nekobox",
+        "flclash",
+        "verge",
+        "meta",
+        "v2ray",
+        "xray",
+        "hysteria",
+        "shadowsocks",
+        "outline",
+        "trusttun",
+        "netfilter",
+        "uu ",
+        "uubooster",
+        "leigod",
+        "xunyou",
+        "qiyou",
+    ]
+    .iter()
+    .any(|k| combined_has(k));
+    let is_virtual = !is_hw_type
+        || is_tun_proxy
+        || [
+            "tap-",
+            "wireguard",
+            "tailscale",
+            "zerotier",
+            "radmin",
+            "hamachi",
+            "hyper-v",
+            "vethernet",
+            "wsl",
+            "vmware",
+            "virtualbox",
+            "vbox",
+            "npcap",
+            "loopback",
+            "sangfor",
+            "astrill",
+            "openvpn",
+            "anyconnect",
+            "fortissl",
+            "bluetooth",
+            "ndiswan",
+            "teredo",
+            "6to4",
+            "isatap",
+            "vpn",
+            "tunnel",
+            "virtual",
+        ]
+        .iter()
+        .any(|k| combined_has(k));
+    (is_virtual, is_tun_proxy)
+}
+
 #[cfg(target_os = "windows")]
 #[derive(Debug, Clone)]
 struct WinIpv4AdapterEntry {
@@ -411,139 +509,140 @@ struct WinIpv4AdapterEntry {
     ip: std::net::Ipv4Addr,
     mask: std::net::Ipv4Addr,
     has_gateway: bool,
+    ipv4_metric: u32,
     is_virtual: bool,
     is_tun_proxy: bool,
 }
 
 #[cfg(target_os = "windows")]
-fn c_char_array_to_string(buf: &[i8]) -> String {
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let bytes: Vec<u8> = buf[..len].iter().map(|&c| c as u8).collect();
-    String::from_utf8_lossy(&bytes).trim().to_owned()
+unsafe fn pwstr_to_string_lossy(p: windows::core::PWSTR) -> String {
+    if p.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *p.0.add(len) != 0 && len < 512 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(p.0, len))
+            .trim()
+            .to_owned()
+    }
 }
 
 #[cfg(target_os = "windows")]
-fn collect_windows_ipv4_adapters() -> Vec<WinIpv4AdapterEntry> {
+fn collect_windows_adapters() -> (Vec<WinIpv4AdapterEntry>, Vec<(u32, std::net::Ipv6Addr, bool)>) {
     use windows::Win32::Foundation::ERROR_BUFFER_OVERFLOW;
     use windows::Win32::NetworkManagement::IpHelper::{
-        GetAdaptersInfo, IF_TYPE_IEEE80211, IF_TYPE_IEEE8023AD_LAG, IP_ADAPTER_INFO,
-        IP_ADDR_STRING, MIB_IF_TYPE_ETHERNET,
+        GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, GetAdaptersAddresses, IF_TYPE_IEEE80211, IF_TYPE_IEEE8023AD_LAG,
+        IP_ADAPTER_ADDRESSES_LH, MIB_IF_TYPE_ETHERNET,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{
+        AF_INET, AF_INET6, AF_UNSPEC, IpDadStatePreferred, SOCKADDR_IN, SOCKADDR_IN6,
     };
 
-    let mut out = Vec::new();
-    let mut buf_len: u32 = 16 * 1024;
-    // Allocate 8-byte aligned `u64` backing storage and use `read_unaligned` so `IP_ADAPTER_INFO`
-    // and embedded `IP_ADDR_STRING` nodes NEVER create misaligned references under Rust 2024 / LTO!
+    let mut v4_out = Vec::new();
+    let mut v6_out = Vec::new();
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS
+        | GAA_FLAG_SKIP_ANYCAST
+        | GAA_FLAG_SKIP_MULTICAST
+        | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut buf_len: u32 = 32 * 1024;
     let mut aligned: Vec<u64> = vec![0u64; (buf_len as usize).div_ceil(8)];
     unsafe {
-        let mut rc = GetAdaptersInfo(
-            Some(aligned.as_mut_ptr().cast::<IP_ADAPTER_INFO>()),
+        let mut rc = GetAdaptersAddresses(
+            AF_UNSPEC.0 as u32,
+            flags,
+            None,
+            Some(aligned.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
             &mut buf_len,
         );
-        if rc == ERROR_BUFFER_OVERFLOW.0 && buf_len > 0 && buf_len <= 2 * 1024 * 1024 {
+        if rc == ERROR_BUFFER_OVERFLOW.0 && buf_len > 0 && buf_len <= 4 * 1024 * 1024 {
             aligned.resize((buf_len as usize).div_ceil(8), 0);
-            rc = GetAdaptersInfo(
-                Some(aligned.as_mut_ptr().cast::<IP_ADAPTER_INFO>()),
+            rc = GetAdaptersAddresses(
+                AF_UNSPEC.0 as u32,
+                flags,
+                None,
+                Some(aligned.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
                 &mut buf_len,
             );
         }
         if rc != 0 {
-            return out;
+            return (v4_out, v6_out);
         }
-        let base_addr = aligned.as_ptr() as usize;
-        let end_addr = base_addr.saturating_add(aligned.len() * std::mem::size_of::<u64>());
-        let mut cur: *const IP_ADAPTER_INFO = aligned.as_ptr().cast::<IP_ADAPTER_INFO>();
-        let mut adapter_guard = 0usize;
-        while !cur.is_null() && adapter_guard < 128 {
-            let cur_addr = cur as usize;
-            if cur_addr < base_addr
-                || cur_addr.saturating_add(std::mem::size_of::<IP_ADAPTER_INFO>()) > end_addr
-            {
-                break;
-            }
-            adapter_guard += 1;
-            let ad = std::ptr::read_unaligned(cur);
-            let desc = c_char_array_to_string(&ad.Description).to_ascii_lowercase();
-            let gw_str = c_char_array_to_string(&ad.GatewayList.IpAddress.String);
-            let has_gateway = !gw_str.is_empty() && gw_str != "0.0.0.0";
-            let is_hw_type = matches!(
-                ad.Type,
-                MIB_IF_TYPE_ETHERNET | IF_TYPE_IEEE80211 | IF_TYPE_IEEE8023AD_LAG
-            );
-            let is_tun_proxy = [
-                "wintun", "clash", "mihomo", "sing-tun", "singbox", "nekobox", "meta", "v2ray",
-            ]
-            .iter()
-            .any(|k| desc.contains(k));
-            let is_virtual = !is_hw_type
-                || is_tun_proxy
-                || [
-                    "tap-",
-                    "wireguard",
-                    "tailscale",
-                    "zerotier",
-                    "radmin",
-                    "hyper-v",
-                    "vethernet",
-                    "vmware",
-                    "virtualbox",
-                    "npcap",
-                    "loopback",
-                    "sangfor",
-                    "astrill",
-                    "openvpn",
-                    "anyconnect",
-                    "fortissl",
-                    "vpn",
-                    "virtual",
-                ]
-                .iter()
-                .any(|k| desc.contains(k));
+        let mut cur: *const IP_ADAPTER_ADDRESSES_LH =
+            aligned.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        let mut ad_guard = 0usize;
+        while !cur.is_null() && ad_guard < 128 {
+            ad_guard += 1;
+            let ad = &*cur;
+            if ad.OperStatus == IfOperStatusUp {
+                let desc = pwstr_to_string_lossy(ad.Description).to_ascii_lowercase();
+                let friendly = pwstr_to_string_lossy(ad.FriendlyName).to_ascii_lowercase();
+                let has_gateway = !ad.FirstGatewayAddress.is_null();
+                let is_hw_type = matches!(
+                    ad.IfType,
+                    MIB_IF_TYPE_ETHERNET | IF_TYPE_IEEE80211 | IF_TYPE_IEEE8023AD_LAG
+                );
+                let (is_virtual, is_tun_proxy) =
+                    classify_windows_adapter_names(is_hw_type, &desc, &friendly);
+                let if_index = ad.Anonymous1.Anonymous.IfIndex;
 
-            let mut ip_node_opt: Option<IP_ADDR_STRING> = Some(ad.IpAddressList);
-            let mut ip_guard = 0usize;
-            while let Some(node) = ip_node_opt {
-                if ip_guard >= 64 {
-                    break;
-                }
-                ip_guard += 1;
-                let ip_s = c_char_array_to_string(&node.IpAddress.String);
-                let mask_s = c_char_array_to_string(&node.IpMask.String);
-                if let Ok(ip) = ip_s.parse::<std::net::Ipv4Addr>()
-                    && !ip.is_unspecified()
-                    && !ip.is_loopback()
-                {
-                    let mask = mask_s
-                        .parse::<std::net::Ipv4Addr>()
-                        .ok()
-                        .filter(|m| !m.is_unspecified())
-                        .unwrap_or_else(|| std::net::Ipv4Addr::new(255, 255, 255, 0));
-                    let o = ip.octets();
-                    let fake_tun = o[0] == 198 && (o[1] == 18 || o[1] == 19);
-                    out.push(WinIpv4AdapterEntry {
-                        if_index: ad.Index,
-                        ip,
-                        mask,
-                        has_gateway,
-                        is_virtual: is_virtual || fake_tun || is_cgnat_or_sdwan_ipv4(ip),
-                        is_tun_proxy: is_tun_proxy || fake_tun,
-                    });
-                }
-                let next_ptr = node.Next.cast_const();
-                let next_addr = next_ptr as usize;
-                if !next_ptr.is_null()
-                    && next_addr >= base_addr
-                    && next_addr.saturating_add(std::mem::size_of::<IP_ADDR_STRING>()) <= end_addr
-                {
-                    ip_node_opt = Some(std::ptr::read_unaligned(next_ptr));
-                } else {
-                    ip_node_opt = None;
+                let mut uni = ad.FirstUnicastAddress.cast_const();
+                let mut uni_guard = 0usize;
+                while !uni.is_null() && uni_guard < 64 {
+                    uni_guard += 1;
+                    let u = &*uni;
+                    let sa_ptr = u.Address.lpSockaddr;
+                    if !sa_ptr.is_null() {
+                        let fam = (*sa_ptr).sa_family;
+                        if fam == AF_INET && u.Address.iSockaddrLength >= size_of::<SOCKADDR_IN>() as i32 {
+                            let sin = &*(sa_ptr as *const SOCKADDR_IN);
+                            let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.S_un.S_addr));
+                            if !ip.is_unspecified() && !ip.is_loopback() {
+                                let o = ip.octets();
+                                let fake_tun = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+                                let mask = prefix_len_to_ipv4_mask(u.OnLinkPrefixLength);
+                                v4_out.push(WinIpv4AdapterEntry {
+                                    if_index,
+                                    ip,
+                                    mask,
+                                    has_gateway,
+                                    ipv4_metric: ad.Ipv4Metric,
+                                    is_virtual: is_virtual || fake_tun || is_cgnat_or_sdwan_ipv4(ip),
+                                    is_tun_proxy: is_tun_proxy || fake_tun,
+                                });
+                            }
+                        } else if fam == AF_INET6
+                            && u.Address.iSockaddrLength >= size_of::<SOCKADDR_IN6>() as i32
+                            && u.DadState == IpDadStatePreferred
+                        {
+                            let sin6 = &*(sa_ptr as *const SOCKADDR_IN6);
+                            let v6 = std::net::Ipv6Addr::from(sin6.sin6_addr.u.Byte);
+                            let scope = sin6.Anonymous.sin6_scope_id;
+                            if scope == 0 && is_usable_direct_ipv6(v6) && !is_tun_proxy {
+                                let is_overlay_v6 =
+                                    v6.segments()[0] == 0xfd7a && v6.segments()[1] == 0x115c;
+                                if !is_virtual || is_overlay_v6 {
+                                    v6_out.push((ad.Ipv6Metric, v6, !is_virtual));
+                                }
+                            }
+                        }
+                    }
+                    uni = u.Next.cast_const();
                 }
             }
             cur = ad.Next.cast_const();
         }
     }
-    out
+    (v4_out, v6_out)
+}
+
+#[cfg(target_os = "windows")]
+fn collect_windows_ipv4_adapters() -> Vec<WinIpv4AdapterEntry> {
+    collect_windows_adapters().0
 }
 
 #[cfg(unix)]
@@ -755,7 +854,7 @@ pub fn find_primary_physical_egress_v4_if_tun_active() -> Option<(std::net::Ipv4
         adapters
             .into_iter()
             .filter(|a| !a.is_virtual && is_usable_lan_ipv4(a.ip) && !is_cgnat_or_sdwan_ipv4(a.ip))
-            .min_by_key(|a| if a.has_gateway { 0u8 } else { 1u8 })
+            .min_by_key(|a| (if a.has_gateway { 0u8 } else { 1u8 }, a.ipv4_metric))
             .map(|a| (a.ip, (a.if_index > 0).then_some(a.if_index)))
     }
     #[cfg(all(not(unix), not(target_os = "windows")))]
@@ -803,16 +902,22 @@ pub fn find_local_physical_lan_bind_v4(
     #[cfg(target_os = "windows")]
     {
         let peer_u32 = u32::from_be_bytes(peer_v4.octets());
+        let mut best: Option<WinIpv4AdapterEntry> = None;
         for ad in collect_windows_ipv4_adapters() {
             if !ad.is_virtual && is_usable_lan_ipv4(ad.ip) {
                 let local_u32 = u32::from_be_bytes(ad.ip.octets());
                 let mask_u32 = u32::from_be_bytes(ad.mask.octets());
                 if mask_u32 != 0 && (local_u32 & mask_u32) == (peer_u32 & mask_u32) {
-                    return Some((ad.ip, (ad.if_index > 0).then_some(ad.if_index)));
+                    let take = best.as_ref().is_none_or(|b| {
+                        (!ad.has_gateway, ad.ipv4_metric) < (!b.has_gateway, b.ipv4_metric)
+                    });
+                    if take {
+                        best = Some(ad);
+                    }
                 }
             }
         }
-        None
+        best.map(|ad| (ad.ip, (ad.if_index > 0).then_some(ad.if_index)))
     }
     #[cfg(all(not(unix), not(target_os = "windows")))]
     {
@@ -1051,16 +1156,23 @@ pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
     #[cfg(not(unix))]
     let mut addrs = {
         use std::net::ToSocketAddrs;
-        let mut win_candidates: Vec<(u8, String)> = Vec::new();
+        let mut win_candidates: Vec<(u8, u32, String)> = Vec::new();
         #[cfg(target_os = "windows")]
-        for ad in collect_windows_ipv4_adapters() {
-            if is_usable_lan_ipv4(ad.ip) && !ad.is_tun_proxy {
-                let prio = match (!ad.is_virtual, ad.has_gateway) {
-                    (true, true) => 0u8,
-                    (true, false) => 1u8,
-                    (false, _) => 2u8,
-                };
-                win_candidates.push((prio, format!("{}:{krp_port}", ad.ip)));
+        {
+            let (v4_adapters, v6_adapters) = collect_windows_adapters();
+            for ad in v4_adapters {
+                if is_usable_lan_ipv4(ad.ip) && !ad.is_tun_proxy {
+                    let prio = match (!ad.is_virtual, ad.has_gateway) {
+                        (true, true) => 0u8,
+                        (true, false) => 1u8,
+                        (false, _) => 2u8,
+                    };
+                    win_candidates.push((prio, ad.ipv4_metric, format!("{}:{krp_port}", ad.ip)));
+                }
+            }
+            for (metric, v6, is_phys) in v6_adapters {
+                let prio = if is_phys { 2u8 } else { 3u8 };
+                win_candidates.push((prio, metric, format!("[{v6}]:{krp_port}")));
             }
         }
         if let Ok(host) = std::env::var("COMPUTERNAME") {
@@ -1082,19 +1194,19 @@ pub fn detect_local_lan_ips(krp_port: u16) -> Vec<String> {
                                 (_, true) => 4,
                                 _ => 3,
                             };
-                            win_candidates.push((prio, format!("{v4}:{krp_port}")));
+                            win_candidates.push((prio, 500, format!("{v4}:{krp_port}")));
                         }
                         std::net::IpAddr::V6(v6) if is_usable_direct_ipv6(v6) => {
-                            win_candidates.push((2, format!("[{v6}]:{krp_port}")));
+                            win_candidates.push((2, 500, format!("[{v6}]:{krp_port}")));
                         }
                         _ => {}
                     }
                 }
             }
         }
-        win_candidates.sort_by_key(|(p, _)| *p);
+        win_candidates.sort_by_key(|(p, m, _)| (*p, *m));
         let mut list = Vec::new();
-        for (_, a) in win_candidates {
+        for (_, _, a) in win_candidates {
             if !list.contains(&a) {
                 list.push(a);
             }
@@ -1155,5 +1267,30 @@ mod tests {
         assert!(!is_usable_direct_ipv6("2001:db8::1".parse::<Ipv6Addr>().unwrap()));
         assert!(!is_usable_direct_ipv6("fc00::1".parse::<Ipv6Addr>().unwrap()));
         assert!(!is_usable_direct_ipv6("fdfe:dcba:9876::1".parse::<Ipv6Addr>().unwrap()));
+    }
+
+    #[test]
+    fn windows_prefix_mask_and_adapter_classifier_handle_tuns_and_boosters() {
+        assert_eq!(prefix_len_to_ipv4_mask(24), Ipv4Addr::new(255, 255, 255, 0));
+        assert_eq!(prefix_len_to_ipv4_mask(16), Ipv4Addr::new(255, 255, 0, 0));
+        assert_eq!(prefix_len_to_ipv4_mask(32), Ipv4Addr::new(255, 255, 255, 255));
+        assert_eq!(prefix_len_to_ipv4_mask(0), Ipv4Addr::new(0, 0, 0, 0));
+
+        assert_eq!(
+            classify_windows_adapter_names(true, "intel(r) wi-fi 6e ax211", "wi-fi"),
+            (false, false)
+        );
+        assert_eq!(
+            classify_windows_adapter_names(false, "wintun userspace tunnel", "clash"),
+            (true, true)
+        );
+        assert_eq!(
+            classify_windows_adapter_names(true, "netease uubooster virtual adapter", "uu"),
+            (true, true)
+        );
+        assert_eq!(
+            classify_windows_adapter_names(true, "hyper-v virtual ethernet adapter", "vethernet (wsl)"),
+            (true, false)
+        );
     }
 }

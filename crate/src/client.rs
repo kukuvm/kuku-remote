@@ -1503,6 +1503,8 @@ pub struct KrpRemoteClient {
     udp_fast_tx: Option<Arc<UdpFastEndpoint>>,
     pub host_id: String,
     pub host_name: String,
+    live_host_name: RwLock<String>,
+    host_info_rev: AtomicU64,
     pub host_platform: String,
     pub host_identity_pubkey_hex: Option<String>,
     pub trusted_device_enrolled: bool,
@@ -1548,6 +1550,35 @@ pub struct KrpRemoteClient {
 }
 
 impl KrpRemoteClient {
+    pub fn current_host_name(&self) -> String {
+        self.live_host_name
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.host_name.clone())
+    }
+
+    pub fn host_info_revision(&self) -> u64 {
+        self.host_info_rev.load(Ordering::SeqCst)
+    }
+
+    pub fn update_host_name(&self, next_name: &str) -> bool {
+        let trimmed = next_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Ok(mut g) = self.live_host_name.write() {
+            if *g == trimmed {
+                return false;
+            }
+            *g = trimmed.to_owned();
+            self.host_info_rev.fetch_add(1, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+
     pub async fn connect(
         addr: &str,
         client_name: &str,
@@ -2358,6 +2389,8 @@ impl KrpRemoteClient {
             viewer_sends_acks: Arc::clone(&viewer_sends_acks),
             udp_fast_tx: udp_fast_tx.clone(),
             host_id,
+            live_host_name: RwLock::new(host_name.clone()),
+            host_info_rev: AtomicU64::new(0),
             host_name,
             host_platform,
             host_identity_pubkey_hex: welcome_host_pubkey,
@@ -3086,6 +3119,15 @@ impl KrpRemoteClient {
                                     && let Ok(mut g) = client_reader.targets.write() {
                                         *g = targets.clone();
                                     }
+                                if let KrpRpcMessage::HostIdentityUpdated {
+                                    ref host_id,
+                                    ref host_name,
+                                } = msg
+                                    && (host_id.trim().is_empty()
+                                        || host_id == &client_reader.host_id)
+                                {
+                                    client_reader.update_host_name(host_name);
+                                }
                                 if let KrpRpcMessage::TerminalsSnapshot { ref sessions, .. } = msg {
                                     if let Ok(mut g) = client_reader.terminals.write() {
                                         *g = sessions.clone();
@@ -3124,7 +3166,8 @@ impl KrpRemoteClient {
                                 if resp_id.is_none() {
                                     if matches!(
                                         msg,
-                                        KrpRpcMessage::TerminalsSnapshot { .. }
+                                        KrpRpcMessage::HostIdentityUpdated { .. }
+                                            | KrpRpcMessage::TerminalsSnapshot { .. }
                                             | KrpRpcMessage::TerminalExited { .. }
                                             | KrpRpcMessage::LoopbackTunnelData { .. }
                                             | KrpRpcMessage::LoopbackTunnelClosed { .. }
@@ -3150,7 +3193,11 @@ impl KrpRemoteClient {
                                     && let Ok(mut q) = client_reader.rpc_waiters.lock() {
                                         let matched = if let Some(id) = resp_id {
                                             q.remove(&id)
-                                        } else if !matches!(msg, KrpRpcMessage::TargetsSnapshot { .. })
+                                        } else if !matches!(
+                                            msg,
+                                            KrpRpcMessage::TargetsSnapshot { .. }
+                                                | KrpRpcMessage::HostIdentityUpdated { .. }
+                                        )
                                             && q.len() == 1
                                         {
                                             q.keys().next().copied().and_then(|k| q.remove(&k))

@@ -514,7 +514,7 @@ export function AvatarPickerModal({
           display: "flex",
           flexDirection: "column",
           gap: 14,
-          maxHeight: "90dvh",
+          maxHeight: typeof CSS !== "undefined" && CSS.supports?.("height", "100dvh") ? "90dvh" : "90vh",
           overflowY: "auto",
         }}
         onClick={(e) => e.stopPropagation()}

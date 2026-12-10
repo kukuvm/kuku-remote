@@ -155,6 +155,13 @@ fn compile_macos_capture() {
 
 fn compile_ios_bridge() {
     println!("cargo:rerun-if-changed=src/ios_bridge.m");
+    println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
+    let min_ios = env::var("IPHONEOS_DEPLOYMENT_TARGET")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "14.0".to_owned());
+    let min_ios_flag = format!("-miphoneos-version-min={min_ios}");
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
     let obj = out_dir.join("ios_bridge.o");
     let lib = out_dir.join("libkuku_ios_bridge.a");
@@ -174,7 +181,7 @@ fn compile_ios_bridge() {
             "-O2",
             "-arch",
             "arm64",
-            "-miphoneos-version-min=15.0",
+            &min_ios_flag,
             "-isysroot",
             &sdk_path,
             "-c",
@@ -197,6 +204,7 @@ fn compile_ios_bridge() {
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=kuku_ios_bridge");
     println!("cargo:rustc-link-lib=framework=ReplayKit");
+    println!("cargo:rustc-link-arg=-Wl,-weak_framework,AVKit");
     println!("cargo:rustc-link-lib=framework=LocalAuthentication");
     println!("cargo:rustc-link-lib=framework=AVFoundation");
     println!("cargo:rustc-link-lib=framework=UIKit");

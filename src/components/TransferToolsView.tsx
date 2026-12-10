@@ -1181,16 +1181,7 @@ export function TransferToolsView(props: TransferToolsViewProps) {
       : "/";
 
   return (
-    <div
-      className="kr-scroll"
-      style={{
-        flex: 1,
-        padding: "14px 18px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 12,
-      }}
-    >
+    <div className="kr-transfer-scroll kr-scroll">
       {/* Hidden pickers */}
       <input
         ref={quickUploadInputRef}

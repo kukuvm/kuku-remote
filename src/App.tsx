@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  capturePointerSafe,
   copyTextSafe,
   getCurrentWindowLabel,
   isIosClient,
@@ -571,6 +572,7 @@ export default function App() {
   const rebindCanvasBridgeRef = useRef<(() => void) | null>(null);
   const isAndroidMobile =
     typeof navigator !== "undefined" && /\bAndroid\b/i.test(navigator.userAgent);
+  const isIosMobile = isIosClient();
   const [relativeMouseLocked, setRelativeMouseLocked] = useState(false);
   const [remoteCursorCss, setRemoteCursorCss] = useState("default");
   const [autoClipboard, setAutoClipboard] = useState(false);
@@ -987,8 +989,16 @@ export default function App() {
 
     recomputeInset();
     let ro: ResizeObserver | null = null;
+    let insetRaf = 0;
+    const scheduleRecomputeInset = () => {
+      if (insetRaf) return;
+      insetRaf = window.requestAnimationFrame(() => {
+        insetRaf = 0;
+        recomputeInset();
+      });
+    };
     if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(recomputeInset);
+      ro = new ResizeObserver(scheduleRecomputeInset);
       const rootEl = document.getElementById("root");
       if (rootEl) ro.observe(rootEl);
       ro.observe(document.documentElement);
@@ -998,6 +1008,7 @@ export default function App() {
     vv?.addEventListener("resize", recomputeInset);
     vv?.addEventListener("scroll", recomputeInset);
     return () => {
+      if (insetRaf) window.cancelAnimationFrame(insetRaf);
       ro?.disconnect();
       window.removeEventListener("kuku-ime-inset", onNativeIme);
       window.removeEventListener("resize", recomputeInset);
@@ -1207,6 +1218,8 @@ export default function App() {
     let unlistenNavSection: (() => void) | undefined;
     let unlistenSignOut: (() => void) | undefined;
     let unlistenProfileUpdated: (() => void) | undefined;
+    let unlistenCloudNodes: (() => void) | undefined;
+    let unlistenConnectedHosts: (() => void) | undefined;
     void listen("incoming-control-approval", () => {
       if (isStandaloneSessionRef.current) return;
       void remoteApi.getAgentHostStatus().then(setAgentHostStatus).catch(() => {});
@@ -1282,6 +1295,58 @@ export default function App() {
     }).then((fn) => {
       unlistenProfileUpdated = fn;
     });
+    void listen<MeshNodeSummary[]>("cloud-nodes-updated", (ev) => {
+      if (!Array.isArray(ev.payload)) return;
+      const nextNodes = ev.payload;
+      setCloudNodes(nextNodes);
+      const nameMap = new Map<string, string>();
+      for (const n of nextNodes) {
+        const trimmed = n.display_name?.trim();
+        if (trimmed) nameMap.set(n.device_id, trimmed);
+      }
+      if (nameMap.size > 0) {
+        setHosts((prev) =>
+          prev.map((h) => {
+            const nextName = nameMap.get(h.host_id);
+            return nextName && nextName !== h.host_name ? { ...h, host_name: nextName } : h;
+          })
+        );
+        setBookmarks((prev) =>
+          prev.map((b) => {
+            const nextName = nameMap.get(b.host_id);
+            return nextName && nextName !== b.host_name ? { ...b, host_name: nextName } : b;
+          })
+        );
+        setRetainedStage((prev) => {
+          if (!prev) return prev;
+          const nextName = nameMap.get(prev.host.host_id);
+          if (!nextName || nextName === prev.host.host_name) return prev;
+          return { ...prev, host: { ...prev.host, host_name: nextName } };
+        });
+      }
+    }).then((fn) => {
+      unlistenCloudNodes = fn;
+    });
+    void listen("connected-hosts-updated", () => {
+      void remoteApi
+        .listConnectedHosts()
+        .then((list) => {
+          const filtered = list.filter(
+            (h) => h.connected && (!selfDeviceIdRef.current || h.host_id !== selfDeviceIdRef.current)
+          );
+          setHosts(filtered);
+          setRetainedStage((prev) => {
+            if (!prev) return prev;
+            const fresh = filtered.find((h) => h.host_id === prev.host.host_id);
+            if (!fresh || fresh.host_name === prev.host.host_name) return prev;
+            return { ...prev, host: { ...prev.host, host_name: fresh.host_name } };
+          });
+        })
+        .catch(() => {});
+      void remoteApi.listSavedBookmarks().then(setBookmarks).catch(() => {});
+    }).then((fn) => {
+      unlistenConnectedHosts = fn;
+    });
     return () => {
       unlistenApproval?.();
       unlistenGuard?.();
@@ -1289,6 +1354,8 @@ export default function App() {
       unlistenNavSection?.();
       unlistenSignOut?.();
       unlistenProfileUpdated?.();
+      unlistenCloudNodes?.();
+      unlistenConnectedHosts?.();
     };
   }, [showToast, t]);
 
@@ -1393,6 +1460,12 @@ export default function App() {
         (h) => h.connected && (!selfDeviceIdRef.current || h.host_id !== selfDeviceIdRef.current)
       );
       setHosts(list);
+      setRetainedStage((prev) => {
+        if (!prev) return prev;
+        const fresh = list.find((h) => h.host_id === prev.host.host_id);
+        if (!fresh || fresh.host_name === prev.host.host_name) return prev;
+        return { ...prev, host: { ...prev.host, host_name: fresh.host_name } };
+      });
 
       const liveIds = new Set(list.map((h) => h.host_id));
       let queuedAny = false;
@@ -1529,6 +1602,23 @@ export default function App() {
     window.addEventListener("focus", onFocus);
     return () => window.removeEventListener("focus", onFocus);
   }, [refreshHosts]);
+
+  useEffect(() => {
+    if (
+      typeof window === "undefined" ||
+      isStandaloneSession ||
+      windowView.kind !== "main" ||
+      !privateCloud?.enabled ||
+      account?.signed_in
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      if (document.hidden) return;
+      void remoteApi.listPrivateCloudPeers().then(setCloudNodes).catch(() => {});
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, [privateCloud?.enabled, account?.signed_in, isStandaloneSession, windowView.kind]);
 
   const handleScanLan = useCallback(async () => {
     setScanning(true);
@@ -3273,31 +3363,55 @@ export default function App() {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    const onSysPip = (ev: Event) => {
-      const active = Boolean((ev as CustomEvent<{ active?: boolean }>).detail?.active);
+    let disposed = false;
+    let unlistenHostPip: (() => void) | null = null;
+    const applySysPip = (active: boolean) => {
       inSystemPipRef.current = active;
       setInSystemPip(active);
+      document.documentElement.dataset.systemPip = active ? "1" : "0";
       if (active) {
         setWindowDocVisible(true);
       }
     };
+    const onSysPip = (ev: Event) => {
+      applySysPip(Boolean((ev as CustomEvent<{ active?: boolean }>).detail?.active));
+    };
     window.addEventListener("kuku-system-pip", onSysPip);
-    return () => window.removeEventListener("kuku-system-pip", onSysPip);
+    void listen<{ active?: boolean }>("kuku-system-pip", (ev) => {
+      applySysPip(Boolean(ev.payload?.active));
+    })
+      .then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          unlistenHostPip = unlisten;
+        }
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlistenHostPip?.();
+      window.removeEventListener("kuku-system-pip", onSysPip);
+    };
   }, []);
 
   useEffect(() => {
-    if (!isAndroidMobile) return;
+    if (!isAndroidMobile && !isIosMobile) return;
     const eligible =
       windowView.kind === "main" &&
       activeSection === "stage" &&
       Boolean(activeHost?.connected && activeTarget);
     const w = streamStats.w || activeTarget?.resolution[0] || 16;
     const h = streamStats.h || activeTarget?.resolution[1] || 9;
-    void remoteApi.setAndroidAutoPipState(eligible, w, h).catch(() => {});
+    void remoteApi
+      .setAndroidAutoPipState(eligible, w, h, eligible ? activeHost?.host_id ?? null : null)
+      .catch(() => {});
   }, [
     isAndroidMobile,
+    isIosMobile,
     windowView.kind,
     activeSection,
+    activeHost?.host_id,
     activeHost?.connected,
     activeTarget,
     streamStats.w,
@@ -3438,6 +3552,7 @@ export default function App() {
     let drawScheduledAt = 0;
     let lastWakeKeyframeReqAt = 0;
     let lastVideoPacketAt = 0;
+    let lastRgbaFallbackReqAt = 0;
     let midSessionStallStreak = 0;
     let lastMidSessionResubAt = 0;
     let pollingBusy = false;
@@ -3596,7 +3711,15 @@ export default function App() {
 
       const glRenderer = getRenderer();
       if (glRenderer) {
-        glRenderer.render(buf, 12, w, h, true);
+        try {
+          glRenderer.render(buf, 12, w, h, true);
+        } catch (err) {
+          logDiag(
+            "warn",
+            "video.render",
+            `RGBA render failed (${w}x${h}): ${err instanceof Error ? err.message : String(err)}`
+          );
+        }
       }
       recordFrameDelivered(w, h);
     };
@@ -3844,20 +3967,19 @@ export default function App() {
         }
         return;
       }
-      if (buf.byteLength > 20) {
-        lastVideoPacketAt = nowPerf;
-      }
       if (!subscribeDispatched || buf.byteLength < 12) return;
       const dv = new DataView(buf);
       if (buf.byteLength > 20 && dv.getUint32(0, true) === LIVE_H264_PACKET_MAGIC) {
-        const h264Seq = dv.getUint32(12, true);
-        if (h264Seq > lastSeqRef.current || (h264Seq <= 4 && lastSeqRef.current > 16)) {
-          lastSeqRef.current = h264Seq;
-        }
         const support = h264CodecRef.current;
         if (support && !h264RuntimeFailedRef.current) {
+          lastVideoPacketAt = nowPerf;
+          const h264Seq = dv.getUint32(12, true);
+          if (h264Seq > lastSeqRef.current || (h264Seq <= 4 && lastSeqRef.current > 16)) {
+            lastSeqRef.current = h264Seq;
+          }
           ensureH264Decoder(support).decodePacket(buf);
         } else if (codecProbePending && !h264RuntimeFailedRef.current) {
+          lastVideoPacketAt = nowPerf;
           // Buffer early H.264 packets while `probeWebCodecsH264()` is still resolving so fast
           // loopback WS startup never prematurely downgrades the session to 10fps RGB565!
           const flags = dv.getUint32(16, true);
@@ -3869,11 +3991,18 @@ export default function App() {
           }
         } else {
           h264RuntimeFailedRef.current = true;
-          void remoteApi
-            .subscribeRemoteStream(activeHostId, activeTargetId, targetStreamFps, false)
-            .catch(() => {});
+          hevcRuntimeFailedRef.current = true;
+          if (nowPerf - lastRgbaFallbackReqAt >= 1200) {
+            lastRgbaFallbackReqAt = nowPerf;
+            void remoteApi
+              .subscribeRemoteStream(activeHostId, activeTargetId, targetStreamFps, false, false)
+              .catch(() => {});
+          }
         }
         return;
+      }
+      if (buf.byteLength > 20) {
+        lastVideoPacketAt = nowPerf;
       }
       pendingBuf = buf;
       if (drawScheduled && nowPerf - drawScheduledAt >= 90) {
@@ -4270,8 +4399,16 @@ export default function App() {
       rebindCanvasBridgeRef.current?.();
     });
     let ro: ResizeObserver | null = null;
+    let invalidateRaf = 0;
+    const scheduleInvalidate = () => {
+      if (invalidateRaf) return;
+      invalidateRaf = window.requestAnimationFrame(() => {
+        invalidateRaf = 0;
+        invalidate();
+      });
+    };
     if (typeof ResizeObserver !== "undefined") {
-      ro = new ResizeObserver(invalidate);
+      ro = new ResizeObserver(scheduleInvalidate);
       if (canvasRef.current) ro.observe(canvasRef.current);
       if (stageBoxRef.current) ro.observe(stageBoxRef.current);
       if (stageWrapRef.current) ro.observe(stageWrapRef.current);
@@ -4280,6 +4417,7 @@ export default function App() {
     window.addEventListener("scroll", invalidate, { passive: true, capture: true });
     return () => {
       cancelAnimationFrame(rafRebind);
+      if (invalidateRaf) cancelAnimationFrame(invalidateRaf);
       ro?.disconnect();
       window.removeEventListener("resize", invalidate);
       window.removeEventListener("scroll", invalidate, true);
@@ -4424,7 +4562,7 @@ export default function App() {
           };
 
           if (phase === "down") {
-            e.currentTarget.setPointerCapture?.(e.pointerId);
+            capturePointerSafe(e.currentTarget, e.pointerId);
             g.pointers.set(e.pointerId, {
               x: e.clientX,
               y: e.clientY,
@@ -4953,7 +5091,7 @@ export default function App() {
         };
 
         if (phase === "down") {
-          e.currentTarget.setPointerCapture?.(e.pointerId);
+          capturePointerSafe(e.currentTarget, e.pointerId);
           flushPendingMouseMove();
           const buttons = mouseButtonMask(e, true);
           void remoteApi.sendRemotePointer(activeHost.host_id, false, buttons, px, py);
@@ -5016,7 +5154,7 @@ export default function App() {
 
       const map = activePointersRef.current;
       if (phase === "down") {
-        e.currentTarget.setPointerCapture?.(e.pointerId);
+        capturePointerSafe(e.currentTarget, e.pointerId);
         let slot = 0;
         const used = new Set(Array.from(map.values()).map((p) => p.slot));
         while (used.has(slot) && slot < 10) slot++;
@@ -6613,9 +6751,9 @@ export default function App() {
       }}
       onEnterMiniWindow={() => {
         setCssRotated90(false);
-        if (isAndroidMobile) {
-          const w = streamDimsRef.current.w || activeTarget?.resolution[0] || 16;
-          const h = streamDimsRef.current.h || activeTarget?.resolution[1] || 9;
+        if (isAndroidMobile || isIosMobile) {
+          const w = streamStats.w || activeTarget?.resolution[0] || 16;
+          const h = streamStats.h || activeTarget?.resolution[1] || 9;
           void remoteApi
             .enterAndroidPipMode(w, h)
             .then((res) => {

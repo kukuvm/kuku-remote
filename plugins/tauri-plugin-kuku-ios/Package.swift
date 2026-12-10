@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "KukuIosPlugin",
-    platforms: [.iOS(.v17)],
+    platforms: [.iOS(.v14)],
     products: [
         .library(
             name: "KukuIosPlugin",

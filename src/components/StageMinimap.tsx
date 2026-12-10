@@ -1,4 +1,5 @@
 import { useRef, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { capturePointerSafe } from "../api/remote";
 import {
   computeMinimapViewportRect,
   minimapNormToPanOffset,
@@ -53,7 +54,7 @@ export function StageMinimap({
     e.preventDefault();
     if ((e.target as HTMLElement | null)?.closest("button")) return;
     dragActiveRef.current = true;
-    e.currentTarget.setPointerCapture?.(e.pointerId);
+    capturePointerSafe(e.currentTarget, e.pointerId);
     jumpToClientPoint(e.clientX, e.clientY);
   };
 
