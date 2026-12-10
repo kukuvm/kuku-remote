@@ -2319,6 +2319,19 @@ export async function webInvoke<T>(
         update_mode: "none",
       } satisfies AppUpdateCheckView as unknown as T;
 
+    case "check_remote_host_update":
+      return {
+        host_id: String(args.hostId ?? ""),
+        current_version: WEB_APP_VERSION,
+        latest_version: null,
+        update_mode: "none",
+        stage: "unsupported",
+        percent: 0,
+        file_size_bytes: 0,
+        changelog: null,
+        detail: "Unsupported in Web Controller mode",
+      } as unknown as T;
+
     case "get_dynamic_network_profile":
     case "sync_dynamic_network_profile": {
       const base = normalizeCloudOrigin();

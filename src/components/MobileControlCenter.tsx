@@ -6,11 +6,21 @@ import type {
   KeymapProfile,
   PipelineDiagnostics,
   RemoteDisplayModesView,
+  RemoteHostUpdateStatus,
   RemoteTargetSummary,
   StreamQualityPreset,
 } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import { localizeRemoteError } from "../utils/errorLocalizer";
+import {
+  formatRemoteHostOtaBytes,
+  getRemoteHostOtaStageLabel,
+  getRemoteHostOtaTierLabel,
+  hasRemoteHostOtaUpdate,
+  isRemoteHostOtaActive,
+  isRemoteHostOtaDone,
+  isRemoteHostOtaError,
+} from "../utils/remoteHostOta";
 
 export type ControlCenterPage =
   | "main"
@@ -19,7 +29,8 @@ export type ControlCenterPage =
   | "peripherals"
   | "more"
   | "network"
-  | "shortcuts";
+  | "shortcuts"
+  | "host_ota";
 
 interface MobileControlCenterProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -107,6 +118,8 @@ interface MobileControlCenterProps {
   onOpenGestureGuide: () => void;
   onExitKeepBackground: () => void;
   onDisconnectSession: () => void;
+  remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
+  onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
 }
 
 function ToggleSwitch({ checked, onChange }: { checked: boolean; onChange: () => void }) {
@@ -370,9 +383,13 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onOpenGestureGuide,
     onExitKeepBackground,
     onDisconnectSession,
+    remoteHostUpdateStatus = null,
+    onUpdateRemoteHostUpdateStatus,
   } = props;
 
   const [page, setPage] = useState<ControlCenterPage>("main");
+  const [checkingHostOta, setCheckingHostOta] = useState(false);
+  const [triggeringHostOta, setTriggeringHostOta] = useState(false);
   const [qualityTab, setQualityTab] = useState<"preset" | "custom">(
     customBitrateMbps != null ? "custom" : "preset"
   );
@@ -775,6 +792,36 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <span>›</span>
                 </span>
               </button>
+
+              {activeHost.supports_remote_ota && (
+                <button type="button" className="kr-kuku-nav-row" onClick={() => setPage("host_ota")}>
+                  <span className="kr-kuku-nav-left">
+                    <span>↻</span>
+                    <span>{t("stage.hostOtaMenuBtn")}</span>
+                  </span>
+                  <span className="kr-kuku-nav-right">
+                    <span
+                      style={{
+                        color: hasRemoteHostOtaUpdate(remoteHostUpdateStatus)
+                          ? "#34d399"
+                          : "rgba(212, 212, 216, 0.72)",
+                      }}
+                    >
+                      {hasRemoteHostOtaUpdate(remoteHostUpdateStatus) &&
+                      remoteHostUpdateStatus?.latest_version
+                        ? `v${remoteHostUpdateStatus.latest_version.replace(/^v/i, "")}`
+                        : (remoteHostUpdateStatus?.current_version || activeHost.host_app_version)
+                        ? `v${(
+                            remoteHostUpdateStatus?.current_version ||
+                            activeHost.host_app_version ||
+                            ""
+                          ).replace(/^v/i, "")}`
+                        : ""}
+                    </span>
+                    <span>›</span>
+                  </span>
+                </button>
+              )}
             </div>
 
             <div className="kr-kuku-card-group">
@@ -1571,6 +1618,196 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
             </div>
           </>
         )}
+
+        {page === "host_ota" && activeHost.supports_remote_ota && (() => {
+          const hostSt = remoteHostUpdateStatus;
+          const hostCurVer = hostSt?.current_version || activeHost.host_app_version || "";
+          const otaActive = isRemoteHostOtaActive(hostSt) || triggeringHostOta;
+          const otaDone = isRemoteHostOtaDone(hostSt);
+          const otaError = isRemoteHostOtaError(hostSt);
+          const hasUpdate = hasRemoteHostOtaUpdate(hostSt);
+          const pct = hostSt ? Math.min(100, Math.max(0, Math.round(hostSt.percent || 0))) : 0;
+          const tierBg =
+            hostSt?.update_mode === "ui_hot"
+              ? "rgba(34, 197, 94, 0.18)"
+              : hostSt?.update_mode === "core_silent"
+              ? "rgba(99, 102, 241, 0.24)"
+              : "rgba(245, 158, 11, 0.18)";
+          const tierColor =
+            hostSt?.update_mode === "ui_hot"
+              ? "#4ade80"
+              : hostSt?.update_mode === "core_silent"
+              ? "#a5b4fc"
+              : "#fbbf24";
+
+          return (
+            <>
+              {renderBackHeader(t("stage.hostOtaMenuBtn"))}
+              <div className="kr-kuku-card-group">
+                <div className="kr-kuku-row-item" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <span style={{ fontSize: 13.5 }}>{t("stage.hostOtaCurrentVerLabel")}</span>
+                  <strong style={{ fontVariantNumeric: "tabular-nums", color: "#fff" }}>
+                    {hostCurVer ? `v${hostCurVer.replace(/^v/i, "")}` : "—"}
+                  </strong>
+                </div>
+
+                {hasUpdate && hostSt?.latest_version && (
+                  <div className="kr-kuku-row-item" style={{ flexWrap: "wrap", gap: 8 }}>
+                    <span style={{ fontSize: 13.5 }}>{t("stage.hostOtaTargetVerLabel")}</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <strong style={{ color: "#34d399", fontVariantNumeric: "tabular-nums" }}>
+                        v{hostSt.latest_version.replace(/^v/i, "")}
+                      </strong>
+                      {hostSt.file_size_bytes > 0 && (
+                        <span style={{ fontSize: 11.5, color: "rgba(212,212,216,0.72)" }}>
+                          {formatRemoteHostOtaBytes(hostSt.file_size_bytes)}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {hostSt && hostSt.update_mode !== "none" && (
+                  <div className="kr-kuku-row-item" style={{ flexWrap: "wrap", gap: 8 }}>
+                    <span style={{ fontSize: 13.5 }}>{t("stage.hostOtaModeLabel")}</span>
+                    <span
+                      style={{
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        padding: "3px 9px",
+                        borderRadius: 999,
+                        background: tierBg,
+                        color: tierColor,
+                      }}
+                    >
+                      {getRemoteHostOtaTierLabel(hostSt.update_mode, t)}
+                    </span>
+                  </div>
+                )}
+
+                {hostSt && (otaActive || otaDone || otaError) && (
+                  <div
+                    className="kr-kuku-row-item"
+                    style={{ flexDirection: "column", alignItems: "stretch", gap: 8 }}
+                  >
+                    <div
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        fontSize: 12.5,
+                        color: otaError ? "#fca5a5" : otaDone ? "#4ade80" : "#e4e4e7",
+                      }}
+                    >
+                      <span style={{ minWidth: 0, wordBreak: "break-word" }}>
+                        {getRemoteHostOtaStageLabel(hostSt, t)}
+                      </span>
+                      <strong style={{ fontVariantNumeric: "tabular-nums", flexShrink: 0 }}>
+                        {pct}%
+                      </strong>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={pct}
+                      style={{
+                        width: "100%",
+                        height: 6,
+                        borderRadius: 999,
+                        background: "rgba(255, 255, 255, 0.14)",
+                        overflow: "hidden",
+                      }}
+                    >
+                      <div
+                        style={{
+                          width: `${Math.max(otaActive ? 6 : 0, pct)}%`,
+                          height: "100%",
+                          borderRadius: 999,
+                          background: otaError
+                            ? "#ef4444"
+                            : otaDone
+                            ? "#22c55e"
+                            : "linear-gradient(90deg, #6366f1 0%, #22d3ee 100%)",
+                          transition: "width 0.16s ease",
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {hostSt?.changelog && hasUpdate && (
+                  <div
+                    className="kr-kuku-row-item"
+                    style={{
+                      flexDirection: "column",
+                      alignItems: "stretch",
+                      gap: 4,
+                      fontSize: 12,
+                      color: "rgba(212,212,216,0.85)",
+                      lineHeight: 1.5,
+                    }}
+                  >
+                    {hostSt.changelog}
+                  </div>
+                )}
+              </div>
+
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
+                <button
+                  type="button"
+                  className="kr-btn"
+                  style={{ flex: "1 1 120px", minHeight: 40 }}
+                  disabled={checkingHostOta || otaActive}
+                  onClick={() => {
+                    setCheckingHostOta(true);
+                    void remoteApi
+                      .checkRemoteHostUpdate(activeHost.host_id)
+                      .then((st) => {
+                        onUpdateRemoteHostUpdateStatus?.(st);
+                        if (!hasRemoteHostOtaUpdate(st)) {
+                          onShowToast?.(
+                            t("stage.hostOtaLatestToast", {
+                              version: st.current_version.replace(/^v/i, ""),
+                            })
+                          );
+                        }
+                      })
+                      .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                      .finally(() => setCheckingHostOta(false));
+                  }}
+                >
+                  {checkingHostOta ? t("stage.hostOtaChecking") : t("stage.hostOtaCheckBtn")}
+                </button>
+                {hasUpdate && (
+                  <button
+                    type="button"
+                    className="kr-btn primary"
+                    style={{ flex: "1 1 140px", minHeight: 40 }}
+                    disabled={otaActive}
+                    onClick={() => {
+                      setTriggeringHostOta(true);
+                      void remoteApi
+                        .triggerRemoteHostUpdate(
+                          activeHost.host_id,
+                          hostSt?.latest_version ?? null,
+                          true
+                        )
+                        .then((st) => {
+                          onUpdateRemoteHostUpdateStatus?.(st);
+                        })
+                        .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                        .finally(() => setTriggeringHostOta(false));
+                    }}
+                  >
+                    {otaActive ? t("stage.hostOtaUpdatingBtn") : t("stage.hostOtaUpdateNowBtn")}
+                  </button>
+                )}
+              </div>
+            </>
+          );
+        })()}
 
         {page === "shortcuts" && (
           <>

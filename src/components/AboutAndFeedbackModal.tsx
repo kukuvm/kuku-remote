@@ -88,6 +88,7 @@ interface AboutAndFeedbackModalProps {
   flavorInfo: BuildFlavorInfo | null;
   accountEmail?: string | null;
   onShowToast: (msg: string) => void;
+  hasActiveRemoteSession?: boolean;
 }
 
 export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
@@ -101,6 +102,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
     flavorInfo,
     accountEmail,
     onShowToast,
+    hasActiveRemoteSession = false,
   } = props;
 
   const [tab, setTab] = useState<"about" | "feedback" | "history">(initialTab);
@@ -398,6 +400,7 @@ export function AboutAndFeedbackModal(props: AboutAndFeedbackModalProps) {
                 language={language}
                 t={t}
                 onShowToast={onShowToast}
+                hasActiveRemoteSession={hasActiveRemoteSession}
               />
 
               <div

@@ -411,6 +411,29 @@ export interface RemoteTargetSummary {
   battery_percent?: number | null;
 }
 
+export type RemoteHostUpdateMode = "none" | "ui_hot" | "core_silent" | "full_installer";
+
+export interface RemoteHostUpdateStatus {
+  host_id: string;
+  current_version: string;
+  latest_version?: string | null;
+  update_mode: RemoteHostUpdateMode;
+  stage: string;
+  percent: number;
+  file_size_bytes: number;
+  changelog?: string | null;
+  detail: string;
+}
+
+export interface RemoteHostUpdatingHandoffEvent {
+  host_id: string;
+  new_version: string;
+  estimated_handoff_ms: number;
+  handoff_token: string;
+  preferred_endpoints: string[];
+  monitor_id: string;
+}
+
 export interface ConnectedHostView {
   host_id: string;
   host_name: string;
@@ -421,6 +444,8 @@ export interface ConnectedHostView {
   rtt_ms: number;
   policy: EntitlementPolicy;
   targets: RemoteTargetSummary[];
+  host_app_version?: string | null;
+  supports_remote_ota?: boolean;
 }
 
 export interface DiscoveredPeer {

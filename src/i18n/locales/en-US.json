@@ -443,7 +443,25 @@
     "hudFpsTooltip": "Live frame rate {fps} FPS (target {target} FPS)",
     "hudRttTooltip": "Live round-trip latency {rtt} ms",
     "hudResTooltip": "Current stream resolution {w}×{h} (preset: {preset})",
-    "proControlCenterTooltip": "Open stream, FPS, input, and shortcut Control Center"
+    "proControlCenterTooltip": "Open stream, FPS, input, and shortcut Control Center",
+    "hostHandoffHoldPill": "Host updating seamlessly (v{version}) · restoring...",
+    "hostUiHotRunningPill": "Host UI hot-updating in background (v{version})...",
+    "hostUiHotDonePill": "Host UI hot-update applied (v{version})",
+    "hostOtaMenuBtn": "Check / Update Host",
+    "hostOtaCurrentVerLabel": "Host Current Version",
+    "hostOtaTargetVerLabel": "Available Version",
+    "hostOtaModeLabel": "Update Tier",
+    "hostOtaTierUiHot": "UI Hot-Update · 0ms seamless",
+    "hostOtaTierCoreSilent": "Core Hot-Swap · ≤1.5s",
+    "hostOtaTierFull": "Full Installer Upgrade",
+    "hostOtaTierNone": "Up to date",
+    "hostOtaChecking": "Checking host update...",
+    "hostOtaStageHandoff": "Swapping to new host seamlessly...",
+    "hostOtaUpToDate": "Host is up to date",
+    "hostOtaCheckBtn": "Check Update",
+    "hostOtaUpdateNowBtn": "Update Host Now",
+    "hostOtaUpdatingBtn": "Updating...",
+    "hostOtaLatestToast": "Host is already up to date (v{version})"
   },
   "drawer": {
     "targetDeviceLabel": "Target Device / VM",
@@ -1143,7 +1161,12 @@
     "updStageDone": "Update ready, finalizing...",
     "updStageError": "Update download or verification failed",
     "updBrowserDownloadBtn": "Download in Browser",
-    "updReleaseNotesHeading": "What's New in This Release"
+    "updReleaseNotesHeading": "What's New in This Release",
+    "updUiHotReadyTitle": "Hot-update ready (v{version})",
+    "updUiHotReadyDesc": "Active remote session detected · reload now or later",
+    "updUiHotReadyToast": "Hot-update v{version} is ready to reload when convenient",
+    "updReloadLaterBtn": "Later",
+    "updReloadNowBtn": "Reload Now"
   },
   "terminal": {
     "toolRemoteTerminal": "Remote Terminal",

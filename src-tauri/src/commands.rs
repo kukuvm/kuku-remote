@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -36,6 +37,132 @@ type HostRegistrationTuple = (
     Vec<RemoteTargetSummary>,
     Option<Arc<dyn kuku_remote::RemoteHostBackend>>,
 );
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RemoteHostUpdateStatusDto {
+    pub host_id: String,
+    pub current_version: String,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    pub update_mode: String,
+    pub stage: String,
+    #[serde(default)]
+    pub percent: u8,
+    #[serde(default)]
+    pub file_size_bytes: u64,
+    #[serde(default)]
+    pub changelog: Option<String>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+fn build_connected_host_view(
+    client: &KrpRemoteClient,
+    addr: String,
+    connected: bool,
+    transport_kind: TransportPathKind,
+    policy: EntitlementPolicy,
+) -> ConnectedHostView {
+    ConnectedHostView {
+        host_id: client.host_id.clone(),
+        host_name: client.current_host_name(),
+        host_platform: client.host_platform.clone(),
+        addr,
+        connected,
+        transport_kind,
+        rtt_ms: client.handshake_rtt_ms,
+        policy,
+        targets: client.cached_targets(),
+        host_app_version: client.host_app_version(),
+        supports_remote_ota: client.supports_remote_ota(),
+    }
+}
+
+fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteClient>) {
+    let mut rx = client.subscribe_control_events();
+    let hid = client.host_id.clone();
+    let app_handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        use tauri::Manager as _;
+        loop {
+            match rx.recv().await {
+                Ok(kuku_proto::KrpRpcMessage::HostUpdatingHandoff {
+                    new_version,
+                    estimated_handoff_ms,
+                    handoff_token,
+                    preferred_endpoints,
+                    monitor_id,
+                }) => {
+                    if let Some(st) = app_handle.try_state::<RemoteAppState>() {
+                        let current_cli = st.clients.lock().ok().and_then(|m| m.get(&hid).cloned());
+                        st.record_handoff_grace(
+                            &hid,
+                            handoff_token.clone(),
+                            preferred_endpoints.clone(),
+                            monitor_id.clone(),
+                            current_cli,
+                            15_000,
+                        );
+                    }
+                    let _ = app_handle.emit(
+                        "remote-host-updating-handoff",
+                        serde_json::json!({
+                            "host_id": hid,
+                            "new_version": new_version,
+                            "estimated_handoff_ms": estimated_handoff_ms,
+                            "handoff_token": handoff_token,
+                            "preferred_endpoints": preferred_endpoints,
+                            "monitor_id": monitor_id,
+                        }),
+                    );
+                }
+                Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                    current_version,
+                    latest_version,
+                    update_mode,
+                    stage,
+                    percent,
+                    file_size_bytes,
+                    changelog,
+                    detail,
+                }) => {
+                    let _ = app_handle.emit(
+                        "remote-host-update-status",
+                        serde_json::json!({
+                            "host_id": hid,
+                            "current_version": current_version,
+                            "latest_version": latest_version,
+                            "update_mode": update_mode,
+                            "stage": stage,
+                            "percent": percent,
+                            "file_size_bytes": file_size_bytes,
+                            "changelog": changelog,
+                            "detail": detail,
+                        }),
+                    );
+                }
+                Ok(_) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
+}
+
+fn install_connected_client(
+    state: &RemoteAppState,
+    app: &AppHandle,
+    client: &Arc<KrpRemoteClient>,
+) {
+    state.clear_handoff_grace(&client.host_id);
+    if let Ok(mut map) = state.clients.lock()
+        && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(client))
+        && !Arc::ptr_eq(&prev, client)
+    {
+        prev.disconnect();
+    }
+    spawn_client_control_event_forwarder(app, client);
+}
 
 #[tauri::command]
 pub fn get_build_flavor_info(state: State<'_, RemoteAppState>) -> BuildFlavorInfo {
@@ -497,6 +624,7 @@ async fn sign_in_pioneer_account_inner(
     if let Ok(mut g) = state.account.write() {
         *g = session.clone();
     }
+    apply_effective_cloud_base_url(&state);
     persist_account_respecting_trust_mode(&state.data_dir, &session);
     if kuku_remote::trusted_cloud_authority_pubkey().is_none()
         && let Some(ref url) = session.cloud_url
@@ -660,6 +788,7 @@ pub(crate) fn activate_logged_in_session(
     if let Ok(mut g) = state.account.write() {
         *g = session.clone();
     }
+    apply_effective_cloud_base_url(state);
     persist_account_respecting_trust_mode(&state.data_dir, &session);
     session
 }
@@ -693,6 +822,7 @@ pub(crate) fn force_sign_out_state(state: &RemoteAppState, reason: &str) -> Acco
         eng.reset_all_sessions();
     }
     state.clear_authorized_session_leases();
+    state.clear_all_handoff_grace();
     let _ = std::fs::remove_file(state.data_dir.join("mesh_peers_cache.json"));
     clear_cloud_session(&state.data_dir);
     let fresh = AccountSessionView::default();
@@ -1296,12 +1426,14 @@ pub async fn connect_cloud_relay_node(
     security_pin: Option<String>,
     preferred_official_node_id: Option<String>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     Box::pin(connect_cloud_relay_node_inner(
         target_device_id,
         security_pin,
         preferred_official_node_id,
         state,
+        app,
     ))
     .await
 }
@@ -1311,6 +1443,7 @@ async fn connect_cloud_relay_node_inner(
     security_pin: Option<String>,
     preferred_official_node_id: Option<String>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     if target_device_id.trim() == state.device_id {
         return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
@@ -1366,26 +1499,19 @@ async fn connect_cloud_relay_node_inner(
         }
     };
 
-    let view = ConnectedHostView {
-        host_id: client.host_id.clone(),
-        host_name: client.host_name.clone(),
-        host_platform: client.host_platform.clone(),
-        addr: format!("relay://{}", target_device_id),
-        connected: client.is_connected(),
-        transport_kind: client.transport_kind,
-        rtt_ms: client.handshake_rtt_ms,
-        policy: ticket.policy,
-        targets: client.cached_targets(),
-    };
+    let view = build_connected_host_view(
+        &client,
+        format!("relay://{}", target_device_id),
+        client.is_connected(),
+        client.transport_kind,
+        ticket.policy,
+    );
     state.record_authorized_session_lease(&client, None, None, None, clean_pin.as_deref());
     if let Some(ref mut p) = clean_pin {
         kuku_remote::zeroize_string(p);
     }
     state.clear_silent_upgrade_backoff(&client.host_id);
-    if let Ok(mut map) = state.clients.lock()
-        && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
-            prev.disconnect();
-        }
+    install_connected_client(&state, &app, &client);
     Ok(view)
 }
 
@@ -1483,6 +1609,7 @@ pub async fn connect_self_hosted_room_node(
     access_token: Option<String>,
     security_pin: Option<String>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     Box::pin(connect_self_hosted_room_node_inner(
         ws_url,
@@ -1490,6 +1617,7 @@ pub async fn connect_self_hosted_room_node(
         access_token,
         security_pin,
         state,
+        app,
     ))
     .await
 }
@@ -1500,6 +1628,7 @@ async fn connect_self_hosted_room_node_inner(
     access_token: Option<String>,
     security_pin: Option<String>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     ensure_active_cloud_lease_synced(&state);
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
@@ -1532,17 +1661,13 @@ async fn connect_self_hosted_room_node_inner(
         return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
 
-    let view = ConnectedHostView {
-        host_id: client.host_id.clone(),
-        host_name: client.host_name.clone(),
-        host_platform: client.host_platform.clone(),
-        addr: client.addr.clone(),
-        connected: client.is_connected(),
-        transport_kind: TransportPathKind::SelfHostedRelay,
-        rtt_ms: client.handshake_rtt_ms,
-        policy: client.cached_policy(),
-        targets: client.cached_targets(),
-    };
+    let view = build_connected_host_view(
+        &client,
+        client.addr.clone(),
+        client.is_connected(),
+        TransportPathKind::SelfHostedRelay,
+        client.cached_policy(),
+    );
     state.record_authorized_session_lease(
         &client,
         None,
@@ -1554,10 +1679,7 @@ async fn connect_self_hosted_room_node_inner(
         kuku_remote::zeroize_string(p);
     }
     state.clear_silent_upgrade_backoff(&client.host_id);
-    if let Ok(mut map) = state.clients.lock()
-        && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
-            prev.disconnect();
-        }
+    install_connected_client(&state, &app, &client);
     Ok(view)
 }
 
@@ -1729,11 +1851,13 @@ pub async fn connect_private_cloud_peer_id(
     peer_id: String,
     security_pin: Option<String>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     Box::pin(connect_private_cloud_peer_id_inner(
         peer_id,
         security_pin,
         state,
+        app,
     ))
     .await
 }
@@ -1742,6 +1866,7 @@ async fn connect_private_cloud_peer_id_inner(
     peer_id: String,
     security_pin: Option<String>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     let raw_trimmed = peer_id.trim();
     let clean_code = kuku_proto::normalize_peer_code(raw_trimmed);
@@ -1777,17 +1902,13 @@ async fn connect_private_cloud_peer_id_inner(
                     || c.host_id == clean_code)
         })
     {
-        return Ok(ConnectedHostView {
-            host_id: c.host_id.clone(),
-            host_name: c.current_host_name(),
-            host_platform: c.host_platform.clone(),
-            addr: c.addr.clone(),
-            connected: true,
-            transport_kind: c.transport_kind,
-            rtt_ms: c.handshake_rtt_ms,
-            policy: c.cached_policy(),
-            targets: c.cached_targets(),
-        });
+        return Ok(build_connected_host_view(
+            c,
+            c.addr.clone(),
+            true,
+            c.transport_kind,
+            c.cached_policy(),
+        ));
     }
 
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
@@ -1851,17 +1972,13 @@ async fn connect_private_cloud_peer_id_inner(
                 }
                 return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
             }
-            let view = ConnectedHostView {
-                host_id: client.host_id.clone(),
-                host_name: client.current_host_name(),
-                host_platform: client.host_platform.clone(),
-                addr: client.addr.clone(),
-                connected: client.is_connected(),
+            let view = build_connected_host_view(
+                &client,
+                client.addr.clone(),
+                client.is_connected(),
                 transport_kind,
-                rtt_ms: client.handshake_rtt_ms,
-                policy: client.cached_policy(),
-                targets: client.cached_targets(),
-            };
+                client.cached_policy(),
+            );
             state.record_authorized_session_lease(
                 &client,
                 None,
@@ -1873,11 +1990,7 @@ async fn connect_private_cloud_peer_id_inner(
                 kuku_remote::zeroize_string(p);
             }
             state.clear_silent_upgrade_backoff(&client.host_id);
-            if let Ok(mut map) = state.clients.lock()
-                && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client))
-            {
-                prev.disconnect();
-            }
+            install_connected_client(&state, &app, &client);
             return Ok(view);
         } else if sh_cfg_opt.is_none() {
             // Try pure LAN discovery by 9-digit peer code before reporting not found!
@@ -1896,17 +2009,13 @@ async fn connect_private_cloud_peer_id_inner(
                     self_uid_opt,
                 )
                 .await?;
-                let view = ConnectedHostView {
-                    host_id: client.host_id.clone(),
-                    host_name: client.current_host_name(),
-                    host_platform: client.host_platform.clone(),
-                    addr: client.addr.clone(),
-                    connected: client.is_connected(),
-                    transport_kind: TransportPathKind::DirectP2p,
-                    rtt_ms: client.handshake_rtt_ms,
-                    policy: client.cached_policy(),
-                    targets: client.cached_targets(),
-                };
+                let view = build_connected_host_view(
+                    &client,
+                    client.addr.clone(),
+                    client.is_connected(),
+                    TransportPathKind::DirectP2p,
+                    client.cached_policy(),
+                );
                 state.record_authorized_session_lease(
                     &client,
                     Some(p.addr),
@@ -1918,11 +2027,7 @@ async fn connect_private_cloud_peer_id_inner(
                     kuku_remote::zeroize_string(p_str);
                 }
                 state.clear_silent_upgrade_backoff(&client.host_id);
-                if let Ok(mut map) = state.clients.lock()
-                    && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client))
-                {
-                    prev.disconnect();
-                }
+                install_connected_client(&state, &app, &client);
                 return Ok(view);
             }
             if let Some(ref mut p_str) = pin_opt {
@@ -1951,17 +2056,13 @@ async fn connect_private_cloud_peer_id_inner(
                 None,
             )
             .await?;
-            let view = ConnectedHostView {
-                host_id: client.host_id.clone(),
-                host_name: client.current_host_name(),
-                host_platform: client.host_platform.clone(),
-                addr: client.addr.clone(),
-                connected: client.is_connected(),
-                transport_kind: TransportPathKind::DirectP2p,
-                rtt_ms: client.handshake_rtt_ms,
-                policy: client.cached_policy(),
-                targets: client.cached_targets(),
-            };
+            let view = build_connected_host_view(
+                &client,
+                client.addr.clone(),
+                client.is_connected(),
+                TransportPathKind::DirectP2p,
+                client.cached_policy(),
+            );
             state.record_authorized_session_lease(
                 &client,
                 Some(p.addr),
@@ -1973,11 +2074,7 @@ async fn connect_private_cloud_peer_id_inner(
                 kuku_remote::zeroize_string(p_str);
             }
             state.clear_silent_upgrade_backoff(&client.host_id);
-            if let Ok(mut map) = state.clients.lock()
-                && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client))
-            {
-                prev.disconnect();
-            }
+            install_connected_client(&state, &app, &client);
             return Ok(view);
         }
         if let Some(ref mut p_str) = pin_opt {
@@ -2017,17 +2114,13 @@ async fn connect_private_cloud_peer_id_inner(
             None,
         )
         .await?;
-        let view = ConnectedHostView {
-            host_id: client.host_id.clone(),
-            host_name: client.current_host_name(),
-            host_platform: client.host_platform.clone(),
-            addr: client.addr.clone(),
-            connected: client.is_connected(),
+        let view = build_connected_host_view(
+            &client,
+            client.addr.clone(),
+            client.is_connected(),
             transport_kind,
-            rtt_ms: client.handshake_rtt_ms,
-            policy: client.cached_policy(),
-            targets: client.cached_targets(),
-        };
+            client.cached_policy(),
+        );
         state.record_authorized_session_lease(
             &client,
             None,
@@ -2039,10 +2132,7 @@ async fn connect_private_cloud_peer_id_inner(
             kuku_remote::zeroize_string(p_str);
         }
         state.clear_silent_upgrade_backoff(&client.host_id);
-        if let Ok(mut map) = state.clients.lock()
-            && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
-                prev.disconnect();
-            }
+        install_connected_client(&state, &app, &client);
         return Ok(view);
     }
 
@@ -2115,17 +2205,13 @@ async fn connect_private_cloud_peer_id_inner(
         return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
 
-    let view = ConnectedHostView {
-        host_id: client.host_id.clone(),
-        host_name: client.current_host_name(),
-        host_platform: client.host_platform.clone(),
-        addr: client.addr.clone(),
-        connected: client.is_connected(),
+    let view = build_connected_host_view(
+        &client,
+        client.addr.clone(),
+        client.is_connected(),
         transport_kind,
-        rtt_ms: client.handshake_rtt_ms,
-        policy: client.cached_policy(),
-        targets: client.cached_targets(),
-    };
+        client.cached_policy(),
+    );
     state.record_authorized_session_lease(
         &client,
         None,
@@ -2137,10 +2223,7 @@ async fn connect_private_cloud_peer_id_inner(
         kuku_remote::zeroize_string(p_str);
     }
     state.clear_silent_upgrade_backoff(&client.host_id);
-    if let Ok(mut map) = state.clients.lock()
-        && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
-            prev.disconnect();
-        }
+    install_connected_client(&state, &app, &client);
     Ok(view)
 }
 
@@ -2152,6 +2235,7 @@ pub async fn smart_connect_mesh_node(
     preferred_official_node_id: Option<String>,
     force_reconnect: Option<bool>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     // Heap-box on entry so Android's 1 MiB JVM WebView IPC thread (`Ipc.kt` -> `tokio::spawn`)
     // never constructs or copies a large connection state machine on stack (`SIGSEGV` guard).
@@ -2162,6 +2246,7 @@ pub async fn smart_connect_mesh_node(
         preferred_official_node_id,
         force_reconnect,
         state,
+        app,
     ))
     .await
 }
@@ -2173,6 +2258,7 @@ async fn smart_connect_mesh_node_inner(
     preferred_official_node_id: Option<String>,
     force_reconnect: Option<bool>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     if node.device_id.trim() == state.device_id {
         return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
@@ -2190,17 +2276,13 @@ async fn smart_connect_mesh_node_inner(
     {
         let replaced_while_waiting = Some(Arc::as_ptr(existing) as usize) != prev_client_ptr;
         if !force_reconnect.unwrap_or(false) || replaced_while_waiting {
-            return Ok(ConnectedHostView {
-                host_id: existing.host_id.clone(),
-                host_name: existing.current_host_name(),
-                host_platform: existing.host_platform.clone(),
-                addr: existing.addr.clone(),
-                connected: true,
-                transport_kind: existing.transport_kind,
-                rtt_ms: existing.handshake_rtt_ms,
-                policy: existing.cached_policy(),
-                targets: existing.cached_targets(),
-            });
+            return Ok(build_connected_host_view(
+                existing,
+                existing.addr.clone(),
+                true,
+                existing.transport_kind,
+                existing.cached_policy(),
+            ));
         }
     }
     if force_reconnect.unwrap_or(false)
@@ -2274,26 +2356,19 @@ async fn smart_connect_mesh_node_inner(
         }
     };
 
-    let view = ConnectedHostView {
-        host_id: client.host_id.clone(),
-        host_name: client.current_host_name(),
-        host_platform: client.host_platform.clone(),
-        addr: client.addr.clone(),
-        connected: client.is_connected(),
+    let view = build_connected_host_view(
+        &client,
+        client.addr.clone(),
+        client.is_connected(),
         transport_kind,
-        rtt_ms: client.handshake_rtt_ms,
-        policy: client.cached_policy(),
-        targets: client.cached_targets(),
-    };
+        client.cached_policy(),
+    );
     state.record_authorized_session_lease(&client, None, Some(node), None, clean_pin.as_deref());
     if let Some(ref mut p) = clean_pin {
         kuku_remote::zeroize_string(p);
     }
     state.clear_silent_upgrade_backoff(&client.host_id);
-    if let Ok(mut map) = state.clients.lock()
-        && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
-            prev.disconnect();
-        }
+    install_connected_client(&state, &app, &client);
     Ok(view)
 }
 
@@ -2433,8 +2508,9 @@ pub async fn connect_remote_host(
     security_pin: Option<String>,
     remember: bool,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    Box::pin(connect_remote_host_inner(addr, security_pin, remember, state)).await
+    Box::pin(connect_remote_host_inner(addr, security_pin, remember, state, app)).await
 }
 
 async fn connect_remote_host_inner(
@@ -2442,21 +2518,18 @@ async fn connect_remote_host_inner(
     security_pin: Option<String>,
     remember: bool,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     let clean_addr = format_host_port(&addr, kuku_proto::DEFAULT_KRP_PORT);
     if let Ok(map) = state.clients.lock()
         && let Some(existing) = map.values().find(|c| c.is_connected() && c.addr == clean_addr) {
-            return Ok(ConnectedHostView {
-                host_id: existing.host_id.clone(),
-                host_name: existing.current_host_name(),
-                host_platform: existing.host_platform.clone(),
-                addr: clean_addr,
-                connected: true,
-                transport_kind: existing.transport_kind,
-                rtt_ms: existing.handshake_rtt_ms,
-                policy: existing.cached_policy(),
-                targets: existing.cached_targets(),
-            });
+            return Ok(build_connected_host_view(
+                existing,
+                clean_addr,
+                true,
+                existing.transport_kind,
+                existing.cached_policy(),
+            ));
         }
     ensure_active_cloud_lease_synced(&state);
     let (token_opt, acc_uid_opt) = state
@@ -2540,17 +2613,13 @@ async fn connect_remote_host_inner(
             return Err(err);
         }
 
-    let view = ConnectedHostView {
-        host_id: client.host_id.clone(),
-        host_name: client.current_host_name(),
-        host_platform: client.host_platform.clone(),
-        addr: clean_addr.clone(),
-        connected: client.is_connected(),
-        transport_kind: client.transport_kind,
-        rtt_ms: client.handshake_rtt_ms,
-        policy: client.cached_policy(),
-        targets: client.cached_targets(),
-    };
+    let view = build_connected_host_view(
+        &client,
+        clean_addr.clone(),
+        client.is_connected(),
+        client.transport_kind,
+        client.cached_policy(),
+    );
 
     state.record_authorized_session_lease(
         &client,
@@ -2560,10 +2629,7 @@ async fn connect_remote_host_inner(
         clean_pin.as_deref(),
     );
     state.clear_silent_upgrade_backoff(&client.host_id);
-    if let Ok(mut map) = state.clients.lock()
-        && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
-            prev.disconnect();
-        }
+    install_connected_client(&state, &app, &client);
 
     // Persist bookmark ONLY after handshake & identity verification succeed (`docs/11` §8.4).
     // Never retain transient 5-minute dynamic tokens once `Ed25519` controller pairing is enrolled!
@@ -2602,6 +2668,7 @@ pub fn disconnect_remote_host(
 ) {
     state.clear_all_streams_for_host(&host_id);
     state.clear_silent_upgrade_backoff(&host_id);
+    state.clear_handoff_grace(&host_id);
     state.remove_authorized_session_lease(&host_id);
     if let Ok(guard) = state.mcp_engine.lock()
         && let Some(ref eng) = *guard
@@ -2695,9 +2762,15 @@ pub fn remove_saved_bookmark(
 pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle) {
     let mut kicked: Vec<(String, String)> = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
+    let mut handoff_dropped: Vec<Arc<KrpRemoteClient>> = Vec::new();
     if let Ok(mut map) = state.clients.lock() {
         map.retain(|_, c| {
-            if c.was_kicked_by_host() {
+            let in_handoff =
+                c.is_handoff_in_progress() || state.is_host_in_handoff_grace(&c.host_id);
+            if in_handoff && (!c.is_connected() || c.was_kicked_by_host()) {
+                handoff_dropped.push(Arc::clone(c));
+                false
+            } else if c.was_kicked_by_host() {
                 let reason = c
                     .kicked_by_host_reason()
                     .unwrap_or_else(|| "被控端用户已主动断开本次远程连接".to_owned());
@@ -2710,6 +2783,10 @@ pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle)
                 true
             }
         });
+    }
+    for dead_cli in handoff_dropped {
+        let hid = dead_cli.host_id.clone();
+        state.attach_prev_client_to_handoff_grace(&hid, dead_cli);
     }
     for hid in dropped {
         state.clear_silent_upgrade_backoff(&hid);
@@ -2754,16 +2831,14 @@ pub fn list_connected_hosts(
     }
     let mut views: Vec<ConnectedHostView> = map
         .values()
-        .map(|c| ConnectedHostView {
-            host_id: c.host_id.clone(),
-            host_name: c.current_host_name(),
-            host_platform: c.host_platform.clone(),
-            addr: c.addr.clone(),
-            connected: true,
-            transport_kind: c.transport_kind,
-            rtt_ms: c.handshake_rtt_ms,
-            policy: c.cached_policy(),
-            targets: c.cached_targets(),
+        .map(|c| {
+            build_connected_host_view(
+                c,
+                c.addr.clone(),
+                true,
+                c.transport_kind,
+                c.cached_policy(),
+            )
         })
         .collect();
     views.sort_by(|a, b| a.host_name.cmp(&b.host_name));
@@ -2878,14 +2953,16 @@ pub async fn reconnect_host_via_relay(
     host_id: String,
     security_pin: Option<String>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    Box::pin(reconnect_host_via_relay_inner(host_id, security_pin, state)).await
+    Box::pin(reconnect_host_via_relay_inner(host_id, security_pin, state, app)).await
 }
 
 async fn reconnect_host_via_relay_inner(
     host_id: String,
     security_pin: Option<String>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     let pin_opt = security_pin
         .filter(|s| !s.trim().is_empty())
@@ -2945,23 +3022,16 @@ async fn reconnect_host_via_relay_inner(
         if let Some(ref prev_cli) = existing_for_clone {
             client.clone_stream_state_from(prev_cli).await;
         }
-        let view = ConnectedHostView {
-            host_id: client.host_id.clone(),
-            host_name: client.current_host_name(),
-            host_platform: client.host_platform.clone(),
-            addr: client.addr.clone(),
-            connected: client.is_connected(),
-            transport_kind: TransportPathKind::SelfHostedRelay,
-            rtt_ms: client.handshake_rtt_ms,
-            policy: client.cached_policy(),
-            targets: client.cached_targets(),
-        };
+        let view = build_connected_host_view(
+            &client,
+            client.addr.clone(),
+            client.is_connected(),
+            TransportPathKind::SelfHostedRelay,
+            client.cached_policy(),
+        );
         state.record_authorized_session_lease(&client, None, None, Some(peer_code), None);
         state.clear_silent_upgrade_backoff(&client.host_id);
-        if let Ok(mut map) = state.clients.lock()
-            && let Some(prev) = map.insert(client.host_id.clone(), Arc::clone(&client)) {
-                prev.disconnect();
-            }
+        install_connected_client(&state, &app, &client);
         return Ok(view);
     }
 
@@ -3127,6 +3197,7 @@ pub async fn try_silent_upgrade_connection(
     force_safe_relay: Option<bool>,
     nic_changed: Option<bool>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<Option<ConnectedHostView>, String> {
     Box::pin(try_silent_upgrade_connection_inner(
         host_id,
@@ -3134,6 +3205,7 @@ pub async fn try_silent_upgrade_connection(
         force_safe_relay,
         nic_changed,
         state,
+        app,
     ))
     .await
 }
@@ -3144,6 +3216,7 @@ async fn try_silent_upgrade_connection_inner(
     force_safe_relay: Option<bool>,
     nic_changed: Option<bool>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<Option<ConnectedHostView>, String> {
     if force_safe_relay.unwrap_or(false) {
         return Ok(None);
@@ -3238,17 +3311,13 @@ async fn try_silent_upgrade_connection_inner(
             {
                 if lan_client.host_id == clean_hid {
                     lan_client.clone_stream_state_from(&existing).await;
-                    let view = ConnectedHostView {
-                        host_id: lan_client.host_id.clone(),
-                        host_name: lan_client.current_host_name(),
-                        host_platform: lan_client.host_platform.clone(),
-                        addr: lan_client.addr.clone(),
-                        connected: lan_client.is_connected(),
-                        transport_kind: TransportPathKind::DirectP2p,
-                        rtt_ms: lan_client.handshake_rtt_ms,
-                        policy: lan_client.cached_policy(),
-                        targets: lan_client.cached_targets(),
-                    };
+                    let view = build_connected_host_view(
+                        &lan_client,
+                        lan_client.addr.clone(),
+                        lan_client.is_connected(),
+                        TransportPathKind::DirectP2p,
+                        lan_client.cached_policy(),
+                    );
                     let mut swapped = false;
                     if let Ok(mut map) = state.clients.lock()
                         && map
@@ -3259,6 +3328,8 @@ async fn try_silent_upgrade_connection_inner(
                         swapped = true;
                     }
                     if swapped {
+                        state.clear_handoff_grace(clean_hid);
+                        spawn_client_control_event_forwarder(&app, &lan_client);
                         state.record_authorized_session_lease(
                             &lan_client,
                             Some(lan_client.addr.clone()),
@@ -3416,17 +3487,13 @@ async fn try_silent_upgrade_connection_inner(
     // Pre-subscribe stream & warm first IDR keyframe BEFORE cutting over so the viewer experiences 0ms drop!
     direct_client.clone_stream_state_from(&existing).await;
 
-    let view = ConnectedHostView {
-        host_id: direct_client.host_id.clone(),
-        host_name: direct_client.current_host_name(),
-        host_platform: direct_client.host_platform.clone(),
-        addr: direct_client.addr.clone(),
-        connected: direct_client.is_connected(),
-        transport_kind: TransportPathKind::DirectP2p,
-        rtt_ms: direct_client.handshake_rtt_ms,
-        policy: direct_client.cached_policy(),
-        targets: direct_client.cached_targets(),
-    };
+    let view = build_connected_host_view(
+        &direct_client,
+        direct_client.addr.clone(),
+        direct_client.is_connected(),
+        TransportPathKind::DirectP2p,
+        direct_client.cached_policy(),
+    );
 
     let mut swapped = false;
     if let Ok(mut map) = state.clients.lock()
@@ -3438,6 +3505,8 @@ async fn try_silent_upgrade_connection_inner(
             swapped = true;
         }
     if swapped {
+        state.clear_handoff_grace(clean_hid);
+        spawn_client_control_event_forwarder(&app, &direct_client);
         state.record_authorized_session_lease(
             &direct_client,
             Some(direct_client.addr.clone()),
@@ -3452,6 +3521,530 @@ async fn try_silent_upgrade_connection_inner(
         direct_client.disconnect();
         Ok(None)
     }
+}
+
+fn rpc_msg_to_remote_update_dto(
+    host_id: &str,
+    msg: kuku_proto::KrpRpcMessage,
+) -> Result<RemoteHostUpdateStatusDto, String> {
+    match msg {
+        kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+            current_version,
+            latest_version,
+            update_mode,
+            stage,
+            percent,
+            file_size_bytes,
+            changelog,
+            detail,
+        } => Ok(RemoteHostUpdateStatusDto {
+            host_id: host_id.to_owned(),
+            current_version,
+            latest_version,
+            update_mode,
+            stage,
+            percent,
+            file_size_bytes,
+            changelog,
+            detail,
+        }),
+        kuku_proto::KrpRpcMessage::HostUpdatingHandoff { new_version, .. } => {
+            Ok(RemoteHostUpdateStatusDto {
+                host_id: host_id.to_owned(),
+                current_version: String::new(),
+                latest_version: Some(new_version),
+                update_mode: "core_silent".to_owned(),
+                stage: "handoff_ready".to_owned(),
+                percent: 100,
+                file_size_bytes: 0,
+                changelog: None,
+                detail: "Host restarting for update".to_owned(),
+            })
+        }
+        kuku_proto::KrpRpcMessage::ActionOk { action: _, detail } => Ok(RemoteHostUpdateStatusDto {
+            host_id: host_id.to_owned(),
+            current_version: String::new(),
+            latest_version: None,
+            update_mode: "none".to_owned(),
+            stage: "applied".to_owned(),
+            percent: 100,
+            file_size_bytes: 0,
+            changelog: None,
+            detail,
+        }),
+        kuku_proto::KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+        other => Err(format!("unexpected remote OTA response: {other:?}")),
+    }
+}
+
+#[tauri::command]
+pub async fn check_remote_host_update(
+    host_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<RemoteHostUpdateStatusDto, String> {
+    Box::pin(check_remote_host_update_inner(host_id, state)).await
+}
+
+async fn check_remote_host_update_inner(
+    host_id: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<RemoteHostUpdateStatusDto, String> {
+    let clean_hid = host_id.trim();
+    if clean_hid.is_empty() {
+        return Err("host_id is required".into());
+    }
+    let client = get_client(&state, clean_hid)?;
+    let msg = client.check_remote_self_update().await?;
+    rpc_msg_to_remote_update_dto(clean_hid, msg)
+}
+
+#[tauri::command]
+pub async fn trigger_remote_host_update(
+    host_id: String,
+    target_version: Option<String>,
+    allow_restart: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<RemoteHostUpdateStatusDto, String> {
+    Box::pin(trigger_remote_host_update_inner(
+        host_id,
+        target_version,
+        allow_restart,
+        state,
+    ))
+    .await
+}
+
+async fn trigger_remote_host_update_inner(
+    host_id: String,
+    target_version: Option<String>,
+    allow_restart: Option<bool>,
+    state: State<'_, RemoteAppState>,
+) -> Result<RemoteHostUpdateStatusDto, String> {
+    let clean_hid = host_id.trim();
+    if clean_hid.is_empty() {
+        return Err("host_id is required".into());
+    }
+    let client = get_client(&state, clean_hid)?;
+    let msg = client
+        .trigger_remote_self_update(target_version, allow_restart.unwrap_or(true))
+        .await?;
+    rpc_msg_to_remote_update_dto(clean_hid, msg)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn handoff_reconnect_host(
+    host_id: String,
+    preferred_endpoints: Vec<String>,
+    handoff_token: String,
+    host_name: Option<String>,
+    platform: Option<String>,
+    pin: Option<String>,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<ConnectedHostView, String> {
+    Box::pin(handoff_reconnect_host_inner(
+        host_id,
+        preferred_endpoints,
+        handoff_token,
+        host_name,
+        platform,
+        pin,
+        state,
+        app,
+    ))
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handoff_reconnect_host_inner(
+    host_id: String,
+    preferred_endpoints: Vec<String>,
+    handoff_token: String,
+    host_name: Option<String>,
+    platform: Option<String>,
+    pin: Option<String>,
+    state: State<'_, RemoteAppState>,
+    app: AppHandle,
+) -> Result<ConnectedHostView, String> {
+    let clean_hid = host_id.trim().to_owned();
+    if clean_hid.is_empty() {
+        return Err("host_id is required".into());
+    }
+    if clean_hid == state.device_id {
+        return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+
+    let conn_lock = state.connect_lock_for(&clean_hid);
+    let _conn_guard = conn_lock.lock().await;
+
+    let existing_opt = state
+        .clients
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&clean_hid).cloned());
+    if let Some(ref existing) = existing_opt
+        && existing.is_connected()
+        && !existing.is_handoff_in_progress()
+        && !state.is_host_in_handoff_grace(&clean_hid)
+    {
+        return Ok(build_connected_host_view(
+            existing,
+            existing.addr.clone(),
+            true,
+            existing.transport_kind,
+            existing.cached_policy(),
+        ));
+    }
+
+    let grace_opt = state.lookup_handoff_grace(&clean_hid);
+    let prev_for_clone = existing_opt.or_else(|| grace_opt.as_ref().and_then(|g| g.prev_client.clone()));
+    let effective_handoff_token = {
+        let trimmed = handoff_token.trim();
+        if !trimmed.is_empty() {
+            trimmed.to_owned()
+        } else {
+            grace_opt
+                .as_ref()
+                .map(|g| g.handoff_token.trim().to_owned())
+                .unwrap_or_default()
+        }
+    };
+
+    ensure_active_cloud_lease_synced(&state);
+    let lease_opt = state.lookup_authorized_session_lease(&clean_hid);
+    let mut pin_opt = pin
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| lease_opt.as_ref().and_then(|l| state.unseal_lease_pin(l)))
+        .or_else(|| {
+            state.bookmarks.read().ok().and_then(|bms| {
+                bms.iter()
+                    .find(|b| b.host_id == clean_hid)
+                    .and_then(|b| b.security_pin.clone())
+            })
+        });
+
+    let (cloud_url_opt, token_opt, acc_uid_opt, account_lease_opt) = state
+        .account
+        .read()
+        .map(|a| {
+            (
+                a.cloud_url.clone(),
+                a.access_token.clone(),
+                a.lease.as_ref().map(|l| l.user_id.clone()),
+                a.lease.clone(),
+            )
+        })
+        .unwrap_or((None, None, None, None));
+
+    let sh_list = load_self_hosted_relays(&state.data_dir);
+    let standby_sh = state
+        .standby_sh_config
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .or_else(|| load_standby_self_hosted(&state.data_dir))
+        .map(|cfg| SelfHostedRelayNode {
+            id: "private-cloud".to_owned(),
+            name: "Private Cloud".to_owned(),
+            ws_url: cfg.ws_url,
+            access_token: cfg.access_token,
+            server_pubkey_hex: None,
+        });
+    let chosen_sh = standby_sh.or_else(|| sh_list.into_iter().next());
+    let effective_uid = acc_uid_opt.or_else(|| {
+        chosen_sh
+            .as_ref()
+            .filter(|_| cloud_url_opt.is_none())
+            .map(|sh| kuku_proto::private_node_scope_id(sh.access_token.as_deref()))
+    });
+
+    let mut direct_candidates: Vec<String> = Vec::new();
+    let mut seen_eps: HashSet<String> = HashSet::new();
+    let mut push_direct_ep = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("relay://")
+            || trimmed.starts_with("ws://")
+            || trimmed.starts_with("wss://")
+        {
+            return;
+        }
+        let formatted = format_host_port(trimmed, kuku_proto::DEFAULT_KRP_PORT);
+        if seen_eps.insert(formatted.clone()) {
+            direct_candidates.push(formatted);
+        }
+    };
+    for ep in &preferred_endpoints {
+        push_direct_ep(ep);
+    }
+    if let Some(ref grace) = grace_opt {
+        for ep in &grace.preferred_endpoints {
+            push_direct_ep(ep);
+        }
+    }
+    if let Some(ref prev) = prev_for_clone {
+        push_direct_ep(&prev.addr);
+    }
+    if let Some(ref lease) = lease_opt {
+        if let Some(ref addr) = lease.direct_addr {
+            push_direct_ep(addr);
+        }
+        if let Some(ref mn) = lease.mesh_node {
+            for ep in mn.lan_addrs.iter().chain(mn.wan_addrs.iter()) {
+                push_direct_ep(ep);
+            }
+        }
+    }
+    if let Ok(bms) = state.bookmarks.read()
+        && let Some(bm) = bms.iter().find(|b| b.host_id == clean_hid)
+    {
+        push_direct_ep(&bm.addr);
+    }
+
+    let local_client_name = crate::resolve_local_device_name(&state.data_dir);
+    let mut direct_winner: Option<Arc<KrpRemoteClient>> = None;
+    let mut last_direct_err: Option<String> = None;
+
+    if !direct_candidates.is_empty() {
+        let mut set = tokio::task::JoinSet::new();
+        for ep in &direct_candidates {
+            let ep_c = ep.clone();
+            let hid_c = clean_hid.clone();
+            let self_id_c = state.device_id.clone();
+            let cname_c = local_client_name.clone();
+            let pin_c = pin_opt.clone();
+            let tok_c = token_opt.clone();
+            let uid_c = effective_uid.clone();
+            let lease_c = account_lease_opt.clone();
+            let htok_c = (!effective_handoff_token.is_empty()).then(|| effective_handoff_token.clone());
+            set.spawn(async move {
+                KrpRemoteClient::connect_probe_with_handoff(
+                    &ep_c,
+                    Some(&hid_c),
+                    &self_id_c,
+                    &cname_c,
+                    pin_c.as_deref(),
+                    tok_c.as_deref(),
+                    uid_c.as_deref(),
+                    lease_c.as_ref(),
+                    false,
+                    htok_c.as_deref(),
+                    2,
+                )
+                .await
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Ok(cli)) => {
+                    if cli.host_id == clean_hid {
+                        direct_winner = Some(cli);
+                        set.abort_all();
+                        break;
+                    }
+                    cli.disconnect();
+                }
+                Ok(Err(err)) => {
+                    last_direct_err = Some(err.to_string());
+                }
+                Err(join_err) => {
+                    last_direct_err = Some(join_err.to_string());
+                }
+            }
+        }
+    }
+
+    let mut resolved_node_opt: Option<MeshNodeSummary> = None;
+    let client = if let Some(cli) = direct_winner {
+        cli
+    } else {
+        let cloud_client = cloud_url_opt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(CloudClient::new);
+        let mut fresh_node: Option<MeshNodeSummary> = None;
+        if let (Some(cc), Some(tok)) = (
+            cloud_client.as_ref(),
+            token_opt.as_deref().filter(|s| !s.trim().is_empty()),
+        ) && let Ok(Ok(nodes)) =
+            tokio::time::timeout(std::time::Duration::from_millis(2_000), cc.list_nodes(tok)).await
+        {
+            fresh_node = nodes.into_iter().find(|n| n.device_id == clean_hid);
+        }
+        if fresh_node.is_none()
+            && let Some(ref sh) = chosen_sh
+            && let Ok(Ok(peers)) = tokio::time::timeout(
+                std::time::Duration::from_millis(1_500),
+                list_private_node_peers(&sh.ws_url, sh.access_token.as_deref()),
+            )
+            .await
+        {
+            fresh_node = peers.into_iter().find(|n| n.device_id == clean_hid);
+        }
+
+        if cloud_client.is_some() || chosen_sh.is_some() {
+            let probe_node = fresh_node
+                .or_else(|| lease_opt.as_ref().and_then(|l| l.mesh_node.clone()))
+                .unwrap_or_else(|| MeshNodeSummary {
+                    device_id: clean_hid.clone(),
+                    user_id: effective_uid.clone().unwrap_or_default(),
+                    display_name: host_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| lease_opt.as_ref().map(|l| l.host_name.clone()))
+                        .unwrap_or_else(|| clean_hid.clone()),
+                    os_platform: platform
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| lease_opt.as_ref().map(|l| l.host_platform.clone()))
+                        .unwrap_or_else(|| "windows".to_owned()),
+                    node_kind: RemoteNodeKind::WindowsDesktop,
+                    apk_flavor: None,
+                    public_key_hex: lease_opt
+                        .as_ref()
+                        .and_then(|l| l.host_identity_pubkey_hex.clone()),
+                    online: true,
+                    krp_port: kuku_proto::DEFAULT_KRP_PORT,
+                    lan_addrs: direct_candidates.clone(),
+                    wan_addrs: Vec::new(),
+                    requires_pin: pin_opt.is_some(),
+                    targets: prev_for_clone
+                        .as_ref()
+                        .map(|c| c.cached_targets())
+                        .unwrap_or_default(),
+                    last_seen_ms: 0,
+                });
+            resolved_node_opt = Some(probe_node.clone());
+            match core_smart_connect(
+                cloud_client.as_ref(),
+                token_opt.as_deref(),
+                effective_uid.as_deref(),
+                &state.device_id,
+                &local_client_name,
+                current_os_label(),
+                &probe_node,
+                pin_opt.clone(),
+                chosen_sh.as_ref(),
+                None,
+            )
+            .await
+            {
+                Ok((cli, _)) => cli,
+                Err(mesh_err) => {
+                    if let Some(ref mut p) = pin_opt {
+                        kuku_remote::zeroize_string(p);
+                    }
+                    return Err(last_direct_err
+                        .map(|d| format!("{d}; mesh fallback: {mesh_err}"))
+                        .unwrap_or(mesh_err));
+                }
+            }
+        } else if let Some(lan_addr) =
+            kuku_remote::discovery::probe_lan_peer_instant(&clean_hid, &[], 500).await
+        {
+            let htok_opt =
+                (!effective_handoff_token.is_empty()).then_some(effective_handoff_token.as_str());
+            match KrpRemoteClient::connect_probe_with_handoff(
+                &lan_addr,
+                Some(&clean_hid),
+                &state.device_id,
+                &local_client_name,
+                pin_opt.as_deref(),
+                token_opt.as_deref(),
+                effective_uid.as_deref(),
+                account_lease_opt.as_ref(),
+                false,
+                htok_opt,
+                2,
+            )
+            .await
+            {
+                Ok(cli) => cli,
+                Err(err) => {
+                    if let Some(ref mut p) = pin_opt {
+                        kuku_remote::zeroize_string(p);
+                    }
+                    return Err(err.to_string());
+                }
+            }
+        } else {
+            if let Some(ref mut p) = pin_opt {
+                kuku_remote::zeroize_string(p);
+            }
+            return Err(last_direct_err
+                .unwrap_or_else(|| "handoff reconnect failed: host unreachable".into()));
+        }
+    };
+
+    if client.host_id != clean_hid {
+        client.disconnect();
+        if let Some(ref mut p) = pin_opt {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err(format!(
+            "handoff reconnect mismatch: expected '{clean_hid}', got '{}'",
+            client.host_id
+        ));
+    }
+
+    let expected_pk = state
+        .bookmarks
+        .read()
+        .ok()
+        .and_then(|bms| {
+            bms.iter()
+                .find(|b| b.host_id == clean_hid)
+                .and_then(|b| b.host_identity_pubkey_hex.clone())
+        })
+        .or_else(|| {
+            lease_opt
+                .as_ref()
+                .and_then(|l| l.host_identity_pubkey_hex.clone())
+        });
+    if let Some(ref expected) = expected_pk
+        && let Err(err) = client.verify_pinned_host_identity(expected)
+    {
+        client.disconnect();
+        if let Some(ref mut p) = pin_opt {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err(err);
+    }
+
+    if let Some(ref prev) = prev_for_clone {
+        client.clone_stream_state_from(prev).await;
+    }
+
+    let direct_addr_opt = (!client.addr.starts_with("relay://")
+        && !client.addr.starts_with("ws://")
+        && !client.addr.starts_with("wss://"))
+    .then(|| client.addr.clone());
+    state.record_authorized_session_lease(
+        &client,
+        direct_addr_opt,
+        resolved_node_opt,
+        None,
+        pin_opt.as_deref(),
+    );
+    if let Some(ref mut p) = pin_opt {
+        kuku_remote::zeroize_string(p);
+    }
+    state.clear_silent_upgrade_backoff(&clean_hid);
+    install_connected_client(&state, &app, &client);
+
+    Ok(build_connected_host_view(
+        &client,
+        client.addr.clone(),
+        client.is_connected(),
+        client.transport_kind,
+        client.cached_policy(),
+    ))
 }
 
 #[tauri::command]
@@ -4040,13 +4633,15 @@ pub async fn launch_remote_app(
 pub async fn ensure_remote_app_ready(
     launch: RemoteAppLaunchUri,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    Box::pin(ensure_remote_app_ready_inner(launch, state)).await
+    Box::pin(ensure_remote_app_ready_inner(launch, state, app)).await
 }
 
 async fn ensure_remote_app_ready_inner(
     launch: RemoteAppLaunchUri,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     let existing = get_client(&state, &launch.host).ok();
     let client = match existing {
@@ -4139,9 +4734,7 @@ async fn ensure_remote_app_ready_inner(
             };
 
             state.record_authorized_session_lease(&connected, None, None, None, None);
-            if let Ok(mut map) = state.clients.lock() {
-                map.insert(connected.host_id.clone(), Arc::clone(&connected));
-            }
+            install_connected_client(&state, &app, &connected);
             connected
         }
     };
@@ -4154,17 +4747,13 @@ async fn ensure_remote_app_ready_inner(
         )
         .await?;
 
-    Ok(ConnectedHostView {
-        host_id: client.host_id.clone(),
-        host_name: client.current_host_name(),
-        host_platform: client.host_platform.clone(),
-        addr: client.addr.clone(),
-        connected: client.is_connected(),
-        transport_kind: client.transport_kind,
-        rtt_ms: client.handshake_rtt_ms,
-        policy: client.cached_policy(),
-        targets: client.cached_targets(),
-    })
+    Ok(build_connected_host_view(
+        &client,
+        client.addr.clone(),
+        client.is_connected(),
+        client.transport_kind,
+        client.cached_policy(),
+    ))
 }
 
 #[tauri::command]
@@ -4955,7 +5544,16 @@ pub fn list_security_audit_logs(
     }
 }
 
+pub(crate) fn apply_effective_cloud_base_url(state: &RemoteAppState) {
+    let base = official_update_cloud_base_url(state);
+    #[cfg(feature = "role-agent")]
+    state.agent_backend.set_cloud_base_url(&base);
+    #[cfg(not(feature = "role-agent"))]
+    let _ = base;
+}
+
 pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
+    apply_effective_cloud_base_url(state);
     let acc = state.account.read().map(|g| g.clone()).unwrap_or_default();
     let (Some(url), Some(tok), Some(lease)) = (acc.cloud_url, acc.access_token, acc.lease) else {
         return;
@@ -4964,6 +5562,8 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
     state
         .agent_backend
         .set_bound_user_id(Some(lease.user_id.clone()));
+    #[cfg(not(feature = "role-agent"))]
+    let _ = lease;
 
     #[cfg(all(
         feature = "role-agent",
@@ -5035,8 +5635,17 @@ pub(crate) fn sync_cloud_mesh_registration_inner(state: &RemoteAppState) {
         requires_pin,
         targets,
     };
-    let handle = spawn_cloud_mesh_agent(url, tok, reg, lease.policy, host_backend);
-    if let Ok(mut ch) = state.cloud_handle.lock() {
+    let fast_initial_register = state
+        .startup_handoff_armed
+        .load(std::sync::atomic::Ordering::SeqCst);
+    if let Ok(handle) = kuku_remote::cloud::spawn_cloud_mesh_agent_with_options(
+        url,
+        tok,
+        reg,
+        host_backend,
+        fast_initial_register,
+    ) && let Ok(mut ch) = state.cloud_handle.lock()
+    {
         if let Some(prev) = ch.take() {
             prev.shutdown();
         }
@@ -5059,25 +5668,24 @@ pub(crate) fn try_auto_restore_agent_hosting(state: &RemoteAppState) {
         )
     ))]
     {
-        if !state.agent_backend.should_auto_restore_hosting() {
-            return;
+        let handoff_armed = state
+            .startup_handoff_armed
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let should_restore = handoff_armed || state.agent_backend.should_auto_restore_hosting();
+        if should_restore
+            && (state.agent_backend.is_shield_paused() || state.agent_backend.krp_port() == 0)
+        {
+            let _ = resume_agent_hosting_inner(state);
         }
-        if !state.agent_backend.is_shield_paused() && state.agent_backend.krp_port() > 0 {
-            return;
-        }
-        let _ = resume_agent_hosting_inner(state);
     }
-    #[cfg(not(all(
-        feature = "role-agent",
-        any(
-            target_os = "android",
-            target_os = "ios",
-            target_os = "macos",
-            target_os = "windows",
-            target_os = "linux"
-        )
-    )))]
-    let _ = state;
+    let needs_cloud_sync = state
+        .cloud_handle
+        .lock()
+        .ok()
+        .is_some_and(|ch| ch.is_none());
+    if needs_cloud_sync {
+        sync_cloud_mesh_registration_inner(state);
+    }
 }
 
 /// Starts KRP LAN listener + Private Cloud / Official Cloud mesh registration unconditionally
@@ -6449,6 +7057,11 @@ async fn download_and_install_app_update_outer(
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn is_non_recoverable_ota_security_error(err: &str) -> bool {
+    crate::ota_updater::is_non_recoverable_ota_security_error(err)
+}
+
 async fn download_and_install_app_update_inner(
     app: AppHandle,
     base: String,
@@ -6520,9 +7133,13 @@ async fn download_and_install_app_update_inner(
         {
             Ok(applied) => return (Ok(applied), None),
             Err(core_err) => {
+                // Never bypass cryptographic/signature/downgrade/checksum rejections via Tier 3 fallback.
+                if is_non_recoverable_ota_security_error(&core_err) {
+                    return (Err(core_err), updated_cache);
+                }
                 // Gracefully fall back to full installer if local dir is read-only (e.g. Linux /usr/bin .deb)
                 if let Ok(full_fallback) = CloudClient::new(&base)
-                    .check_latest_release("kuku-remote", slot, &effective_ver)
+                    .check_latest_release("kuku-remote", slot, &native_ver)
                     .await
                     && full_fallback.has_update
                     && !full_fallback.download_url.trim().is_empty()
@@ -6579,6 +7196,25 @@ async fn download_and_install_app_update_inner(
                 .unwrap_or("kuku-remote-update.apk")
                 .to_owned()
         };
+        let expected_sha = info.sha256.trim();
+        let dl_lower = info.download_url.trim().to_ascii_lowercase();
+        let is_loopback =
+            dl_lower.starts_with("http://127.0.0.1") || dl_lower.starts_with("http://localhost");
+        if !is_loopback
+            && (expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            let msg = "更新元数据缺少有效的 64 位 SHA-256 校验值，已拒绝下载未校验安装包".to_owned();
+            crate::ota_updater::emit_app_update_progress(
+                Some(&app),
+                "error",
+                &info.latest_version,
+                0,
+                0,
+                0,
+                &msg,
+            );
+            return (Err(msg), updated_cache);
+        }
         let dest = data_dir.join("updates").join(&safe_name);
         let ver_for_prog = info.latest_version.clone();
         let app_for_prog = app.clone();
@@ -6641,22 +7277,44 @@ async fn download_and_install_app_update_inner(
             // Elevate NSIS `/S` via `runas` when running un-elevated (perMachine installers fail
             // direct `CreateProcess` with ERROR_ELEVATION_REQUIRED=740); `hooks.nsh` relaunches the
             // user-session GUI via `explorer.exe` automatically right after silent installation.
-            if lower_name.ends_with(".exe")
-                && crate::ota_updater::launch_windows_installer_elevated_or_direct(&saved, "/S")
-            {
-                crate::desktop_tray::mark_quitting();
-                kuku_proto::mark_clean_process_exit(&data_dir);
-                crate::desktop_host::release_single_instance_mutex();
-                app.exit(0);
-                return (
-                    Ok(format!("installer_silent:{}", saved.to_string_lossy())),
-                    None,
+            if lower_name.ends_with(".exe") {
+                crate::ota_updater::prepare_pre_installer_handoff(&app, &info.latest_version, 4500)
+                    .await;
+                if crate::ota_updater::launch_windows_installer_elevated_or_direct(&saved, "/S") {
+                    crate::desktop_tray::mark_quitting();
+                    kuku_proto::mark_clean_process_exit(&data_dir);
+                    crate::desktop_host::release_single_instance_mutex();
+                    app.exit(0);
+                    return (
+                        Ok(format!("installer_silent:{}", saved.to_string_lossy())),
+                        None,
+                    );
+                }
+                let msg = "已取消管理员授权或无法启动静默安装程序，请允许 UAC 权限后重试".to_owned();
+                crate::ota_updater::emit_app_update_progress(
+                    Some(&app),
+                    "error",
+                    &info.latest_version,
+                    0,
+                    0,
+                    0,
+                    &msg,
                 );
+                return (Err(msg), updated_cache);
             }
             if lower_name.ends_with(".msi") {
+                crate::ota_updater::prepare_pre_installer_handoff(&app, &info.latest_version, 4500)
+                    .await;
+                let cur_exe_str = std::env::current_exe()
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('"', ""))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        r"%ProgramFiles%\KuKu Remote\kuku-remote-app.exe".to_owned()
+                    });
                 let msi_quoted = saved.to_string_lossy().replace('"', "");
                 let chain = format!(
-                    "/C msiexec.exe /i \"{msi_quoted}\" /passive /norestart && start \"\" \"%ProgramFiles%\\KuKu Remote\\kuku-remote-app.exe\" --ota-relaunch"
+                    "/C msiexec.exe /i \"{msi_quoted}\" /passive /norestart && \"%WINDIR%\\explorer.exe\" \"{cur_exe_str}\" --ota-relaunch --handoff"
                 );
                 if crate::ota_updater::launch_windows_installer_elevated_or_direct(
                     std::path::Path::new("cmd.exe"),
@@ -6671,6 +7329,17 @@ async fn download_and_install_app_update_inner(
                         None,
                     );
                 }
+                let msg = "已取消管理员授权或无法启动 MSI 静默安装程序，请允许 UAC 权限后重试".to_owned();
+                crate::ota_updater::emit_app_update_progress(
+                    Some(&app),
+                    "error",
+                    &info.latest_version,
+                    0,
+                    0,
+                    0,
+                    &msg,
+                );
+                return (Err(msg), updated_cache);
             }
             let res = std::process::Command::new("cmd")
                 .args(["/C", "start", "", &saved.to_string_lossy()])
@@ -7500,31 +8169,35 @@ mod ipc_stack_budget_tests {
         let checks: &[(&str, usize)] = &[
             (
                 "smart_connect_mesh_node",
-                ret_sz_6::<_, _, _, _, _, St, _>(smart_connect_mesh_node),
+                ret_sz_7::<_, _, _, _, _, St, AppHandle, _>(smart_connect_mesh_node),
             ),
             (
                 "connect_remote_host",
-                ret_sz_4::<_, _, _, St, _>(connect_remote_host),
+                ret_sz_5::<_, _, _, St, AppHandle, _>(connect_remote_host),
             ),
             (
                 "connect_cloud_relay_node",
-                ret_sz_4::<_, _, _, St, _>(connect_cloud_relay_node),
+                ret_sz_5::<_, _, _, St, AppHandle, _>(connect_cloud_relay_node),
             ),
             (
                 "connect_self_hosted_room_node",
-                ret_sz_5::<_, _, _, _, St, _>(connect_self_hosted_room_node),
+                ret_sz_6::<_, _, _, _, St, AppHandle, _>(connect_self_hosted_room_node),
             ),
             (
                 "connect_private_cloud_peer_id",
-                ret_sz_3::<_, _, St, _>(connect_private_cloud_peer_id),
+                ret_sz_4::<_, _, St, AppHandle, _>(connect_private_cloud_peer_id),
             ),
             (
                 "reconnect_host_via_relay",
-                ret_sz_3::<_, _, St, _>(reconnect_host_via_relay),
+                ret_sz_4::<_, _, St, AppHandle, _>(reconnect_host_via_relay),
+            ),
+            (
+                "handoff_reconnect_host",
+                ret_sz_8::<_, _, _, _, _, _, St, AppHandle, _>(handoff_reconnect_host),
             ),
             (
                 "try_silent_upgrade_connection",
-                ret_sz_5::<_, _, _, _, St, _>(try_silent_upgrade_connection),
+                ret_sz_6::<_, _, _, _, St, AppHandle, _>(try_silent_upgrade_connection),
             ),
             ("scan_lan_hosts", ret_sz_2::<_, St, _>(scan_lan_hosts)),
             (
@@ -7561,7 +8234,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "ensure_remote_app_ready",
-                ret_sz_2::<_, St, _>(ensure_remote_app_ready),
+                ret_sz_3::<_, St, AppHandle, _>(ensure_remote_app_ready),
             ),
             (
                 "install_local_package_to_remote",
@@ -7579,6 +8252,14 @@ mod ipc_stack_budget_tests {
             (
                 "download_and_install_app_update",
                 ret_sz_2::<_, St, _>(download_and_install_app_update),
+            ),
+            (
+                "check_remote_host_update",
+                ret_sz_2::<_, St, _>(check_remote_host_update),
+            ),
+            (
+                "trigger_remote_host_update",
+                ret_sz_4::<_, _, _, St, _>(trigger_remote_host_update),
             ),
             (
                 "open_remote_terminal",
@@ -7841,6 +8522,8 @@ mod tests {
             bookmarks: RwLock::new(Vec::new()),
             authorized_leases: RwLock::new(HashMap::new()),
             pending_auth_sealed_pins: Mutex::new(HashMap::new()),
+            handoff_grace: Mutex::new(HashMap::new()),
+            startup_handoff_armed: std::sync::atomic::AtomicBool::new(false),
             account: RwLock::new(temp_session),
             cloud_handle: Mutex::new(None),
             qr_challenge: Arc::new(Mutex::new(None)),
@@ -7877,5 +8560,70 @@ mod tests {
         assert!(kuku_remote::active_cloud_lease().is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn non_recoverable_ota_security_error_blocks_crypto_downgrade_and_checksum_fallback() {
+        assert!(is_non_recoverable_ota_security_error(
+            "invalid client OTA Ed25519 signature"
+        ));
+        assert!(is_non_recoverable_ota_security_error(
+            "OTA_DOWNGRADE_BLOCKED: 拒绝安装旧版或同版本核心补丁"
+        ));
+        assert!(is_non_recoverable_ota_security_error(
+            "更新包 SHA-256 完整性校验未通过"
+        ));
+        assert!(is_non_recoverable_ota_security_error(
+            "新版 KuKu Remote.app 代码签名校验未通过 (codesign)"
+        ));
+        assert!(!is_non_recoverable_ota_security_error(
+            "当前安装目录无写入权限（如通过 root .deb 安装）"
+        ));
+    }
+
+    #[test]
+    fn rpc_msg_to_remote_update_dto_maps_status_handoff_action_and_errors() {
+        let status = rpc_msg_to_remote_update_dto(
+            "host-1",
+            kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                current_version: "0.1.8.0070".into(),
+                latest_version: Some("0.1.8.0071".into()),
+                update_mode: "core_silent".into(),
+                stage: "downloading".into(),
+                percent: 42,
+                file_size_bytes: 12_345,
+                changelog: Some("Fix".into()),
+                detail: "downloading".into(),
+            },
+        )
+        .expect("map status");
+        assert_eq!(status.host_id, "host-1");
+        assert_eq!(status.latest_version.as_deref(), Some("0.1.8.0071"));
+        assert_eq!(status.percent, 42);
+
+        let handoff = rpc_msg_to_remote_update_dto(
+            "host-1",
+            kuku_proto::KrpRpcMessage::HostUpdatingHandoff {
+                new_version: "0.1.8.0071".into(),
+                estimated_handoff_ms: 1500,
+                handoff_token: "tok".into(),
+                preferred_endpoints: vec![],
+                monitor_id: String::new(),
+            },
+        )
+        .expect("map handoff");
+        assert_eq!(handoff.stage, "handoff_ready");
+        assert_eq!(handoff.latest_version.as_deref(), Some("0.1.8.0071"));
+
+        let err = rpc_msg_to_remote_update_dto(
+            "host-1",
+            kuku_proto::KrpRpcMessage::Error {
+                code: "OTA_ERR".into(),
+                message: "boom".into(),
+            },
+        )
+        .expect_err("map error");
+        assert_eq!(err, "OTA_ERR: boom");
     }
 }

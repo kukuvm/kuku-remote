@@ -443,7 +443,25 @@
     "hudFpsTooltip": "实时渲染帧率 {fps} FPS（目标上限 {target} FPS）",
     "hudRttTooltip": "实时网络往返时延 {rtt} ms",
     "hudResTooltip": "当前画面分辨率 {w}×{h}（画质档位：{preset}）",
-    "proControlCenterTooltip": "打开画面、帧率、键鼠与系统快捷控制中心"
+    "proControlCenterTooltip": "打开画面、帧率、键鼠与系统快捷控制中心",
+    "hostHandoffHoldPill": "被控端正在无感升级 (v{version}) · 即将恢复...",
+    "hostUiHotRunningPill": "被控端界面正在后台热更新 (v{version})...",
+    "hostUiHotDonePill": "被控端界面热更新已生效 (v{version})",
+    "hostOtaMenuBtn": "检查/更新被控端",
+    "hostOtaCurrentVerLabel": "被控端当前版本",
+    "hostOtaTargetVerLabel": "可升级版本",
+    "hostOtaModeLabel": "升级通道",
+    "hostOtaTierUiHot": "UI 热更新 · 0ms 不断流",
+    "hostOtaTierCoreSilent": "核心热切 · ≤1.5s",
+    "hostOtaTierFull": "完整安装包升级",
+    "hostOtaTierNone": "已是最新",
+    "hostOtaChecking": "正在检查被控端更新...",
+    "hostOtaStageHandoff": "正在无感热切至新版本...",
+    "hostOtaUpToDate": "被控端已是最新版本",
+    "hostOtaCheckBtn": "检查更新",
+    "hostOtaUpdateNowBtn": "立即更新被控端",
+    "hostOtaUpdatingBtn": "正在升级...",
+    "hostOtaLatestToast": "被控端已是最新版本 (v{version})"
   },
   "drawer": {
     "targetDeviceLabel": "目标设备 / 虚拟机",
@@ -1143,7 +1161,12 @@
     "updStageDone": "更新准备就绪，即将完成切换...",
     "updStageError": "更新包下载或校验失败",
     "updBrowserDownloadBtn": "浏览器直接下载",
-    "updReleaseNotesHeading": "本次版本更新内容"
+    "updReleaseNotesHeading": "本次版本更新内容",
+    "updUiHotReadyTitle": "热更新已就绪 (v{version})",
+    "updUiHotReadyDesc": "检测到当前正在远控，可稍后或立即重载界面",
+    "updUiHotReadyToast": "热更新 v{version} 已就绪，可在远控结束后重载生效",
+    "updReloadLaterBtn": "稍后重载",
+    "updReloadNowBtn": "立即重载"
   },
   "terminal": {
     "toolRemoteTerminal": "远程终端",

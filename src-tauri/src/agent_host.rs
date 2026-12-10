@@ -1,9 +1,9 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use kuku_proto::{
     CursorShapeSync, DEFAULT_DISCOVERY_UDP_PORT, KnownUserPaths, KrpInputPacket,
@@ -233,6 +233,75 @@ struct QueuedH264Unit {
     annex_b: Arc<Vec<u8>>,
 }
 
+const HANDOFF_LEASE_TTL_MS: u64 = 15_000;
+const HANDOFF_RESUME_FILE: &str = "handoff_resume.json";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SessionHandoffMeta {
+    session_id: String,
+    client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    controller_pubkey_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_user_id: Option<String>,
+    #[serde(default)]
+    monitor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream_quality: Option<kuku_proto::StreamQualityPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor_capture: Option<bool>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct ArmedHandoffLease {
+    handoff_token: String,
+    session_id: String,
+    client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    controller_pubkey_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_user_id: Option<String>,
+    #[serde(default)]
+    monitor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stream_quality: Option<kuku_proto::StreamQualityPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor_capture: Option<bool>,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct HandoffResumePayload {
+    new_version: String,
+    issued_at_ms: u64,
+    expires_at_ms: u64,
+    leases: Vec<ArmedHandoffLease>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SealedHandoffResumeFile {
+    version: u32,
+    sealed_payload: String,
+}
+
+fn constant_time_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Cross-platform `RemoteHostBackend` for `apps/kuku-remote` (`flavor-agent` & `flavor-full`).
 ///
 /// Hosts a physical Android phone (for Android-to-Android direct mutual control and Apple
@@ -318,6 +387,13 @@ pub struct LocalAgentHostBackend {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     desktop_active_display: RwLock<Option<String>>,
     app_handle: RwLock<Option<tauri::AppHandle>>,
+    self_weak: RwLock<Option<Weak<LocalAgentHostBackend>>>,
+    cloud_base_url: RwLock<String>,
+    session_handoff_meta: RwLock<HashMap<String, SessionHandoffMeta>>,
+    handoff_epoch: AtomicU64,
+    handoff_notify: Arc<tokio::sync::Notify>,
+    pending_handoffs: RwLock<HashMap<String, kuku_proto::KrpRpcMessage>>,
+    armed_handoff_tokens: Mutex<Vec<ArmedHandoffLease>>,
     #[cfg(target_os = "android")]
     active_touch_slots: Mutex<std::collections::HashMap<u32, i32>>,
     #[cfg(target_os = "android")]
@@ -523,6 +599,13 @@ impl LocalAgentHostBackend {
             desktop_last_poll_ms: AtomicU64::new(0),
             desktop_active_display: RwLock::new(None),
             app_handle: RwLock::new(None),
+            self_weak: RwLock::new(None),
+            cloud_base_url: RwLock::new(kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned()),
+            session_handoff_meta: RwLock::new(HashMap::new()),
+            handoff_epoch: AtomicU64::new(0),
+            handoff_notify: Arc::new(tokio::sync::Notify::new()),
+            pending_handoffs: RwLock::new(HashMap::new()),
+            armed_handoff_tokens: Mutex::new(Vec::new()),
             #[cfg(target_os = "android")]
             active_touch_slots: Mutex::new(std::collections::HashMap::new()),
             #[cfg(target_os = "android")]
@@ -670,6 +753,9 @@ impl LocalAgentHostBackend {
     }
 
     pub fn attach_app_handle(self: &Arc<Self>, app: tauri::AppHandle) {
+        if let Ok(mut w) = self.self_weak.write() {
+            *w = Some(Arc::downgrade(self));
+        }
         if let Ok(mut g) = self.app_handle.write() {
             *g = Some(app.clone());
         }
@@ -1563,6 +1649,9 @@ impl LocalAgentHostBackend {
     /// Reuses the existing bound port when already listening so reconnects/settings refreshes
     /// never tear down `17582` and accidentally fall back to a random ephemeral port.
     pub fn start_lan_listener(self: &Arc<Self>, preferred_port: u16) -> u16 {
+        if let Ok(mut w) = self.self_weak.write() {
+            *w = Some(Arc::downgrade(self));
+        }
         if preferred_port > 0 && !self.shield_paused.load(Ordering::SeqCst) {
             let existing_port = self.krp_port.load(Ordering::SeqCst);
             let has_active_listener = self
@@ -1669,6 +1758,15 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        if let Ok(mut meta) = self.session_handoff_meta.write() {
+            meta.clear();
+        }
+        if let Ok(mut pend) = self.pending_handoffs.write() {
+            pend.clear();
+        }
+        if let Ok(mut armed) = self.armed_handoff_tokens.lock() {
+            armed.clear();
+        }
         if let Ok(mut pending) = self.pending_approvals.lock() {
             pending.clear();
         }
@@ -1712,6 +1810,16 @@ impl LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.clear();
         }
+        if let Ok(mut meta) = self.session_handoff_meta.write() {
+            meta.clear();
+        }
+        if let Ok(mut pend) = self.pending_handoffs.write() {
+            pend.clear();
+        }
+        if let Ok(mut armed) = self.armed_handoff_tokens.lock() {
+            armed.clear();
+        }
+        let _ = fs::remove_file(self.host_data_dir.join(HANDOFF_RESUME_FILE));
         if let Ok(mut pending) = self.pending_approvals.lock() {
             pending.clear();
         }
@@ -2034,6 +2142,235 @@ impl LocalAgentHostBackend {
             host_identity_pubkey_hex: self.host_identity_key.as_ref().map(|k| k.pubkey_hex()),
             trusted_controller_count: self.trusted_controllers.list_active(now_ms).len(),
         }
+    }
+
+    /// Sets the active KuKu Cloud base URL used by in-session remote OTA checks/triggers.
+    pub fn set_cloud_base_url(&self, url: &str) {
+        let trimmed = url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.cloud_base_url.write() {
+            *g = trimmed.to_owned();
+        }
+    }
+
+    fn current_cloud_base_url(&self) -> String {
+        self.cloud_base_url
+            .read()
+            .ok()
+            .map(|g| g.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned())
+    }
+
+    /// Returns `true` when at least one remote controller session is currently active.
+    pub fn has_active_controller_sessions(&self) -> bool {
+        self.active_controllers
+            .read()
+            .map(|list| !list.is_empty())
+            .unwrap_or(false)
+            || self
+                .session_handoff_meta
+                .read()
+                .map(|m| !m.is_empty())
+                .unwrap_or(false)
+    }
+
+    /// Returns `true` when an unconsumed `handoff_resume.json` exists in `data_dir`.
+    pub fn has_pending_startup_handoff_file(data_dir: &Path) -> bool {
+        data_dir.join(HANDOFF_RESUME_FILE).is_file()
+    }
+
+    /// Snapshots active controller sessions, mints single-use 15s handoff tokens, seals
+    /// `<data_dir>/handoff_resume.json` (`0600`), populates `pending_handoffs`, advances
+    /// `handoff_epoch`, and wakes `handoff_notify` (`docs/18`).
+    pub fn prepare_and_broadcast_handoff(
+        &self,
+        new_version: &str,
+        estimated_handoff_ms: u32,
+        preferred_endpoints: Vec<String>,
+    ) -> Result<usize, String> {
+        use rand::RngCore;
+
+        let mut snapshot: Vec<SessionHandoffMeta> = self
+            .session_handoff_meta
+            .read()
+            .map(|m| m.values().cloned().collect())
+            .unwrap_or_default();
+        if let Ok(active_list) = self.active_controllers.read() {
+            for ac in active_list.iter() {
+                if !snapshot.iter().any(|s| s.session_id == ac.session_id) {
+                    snapshot.push(SessionHandoffMeta {
+                        session_id: ac.session_id.clone(),
+                        client_id: ac.session_id.clone(),
+                        controller_pubkey_hex: None,
+                        account_user_id: None,
+                        monitor_id: String::new(),
+                        stream_quality: None,
+                        max_fps: None,
+                        cursor_capture: if self.is_desktop_host() {
+                            Some(desktop_host::is_cursor_capture_enabled())
+                        } else {
+                            None
+                        },
+                    });
+                }
+            }
+        }
+        if snapshot.is_empty() {
+            return Ok(0);
+        }
+
+        let issued_at_ms = now_epoch_ms();
+        let expires_at_ms = issued_at_ms.saturating_add(HANDOFF_LEASE_TTL_MS);
+        let clean_ver = new_version.trim().trim_start_matches(['v', 'V']).to_owned();
+
+        let mut leases = Vec::with_capacity(snapshot.len());
+        let mut pending_map = HashMap::with_capacity(snapshot.len());
+        let mut rng = rand::rng();
+
+        for meta in snapshot {
+            let mut token_bytes = [0u8; 32];
+            rng.fill_bytes(&mut token_bytes);
+            let handoff_token = kuku_proto::hex_encode(&token_bytes);
+            let lease = ArmedHandoffLease {
+                handoff_token: handoff_token.clone(),
+                session_id: meta.session_id.clone(),
+                client_id: meta.client_id.clone(),
+                controller_pubkey_hex: meta.controller_pubkey_hex.clone(),
+                account_user_id: meta.account_user_id.clone(),
+                monitor_id: meta.monitor_id.clone(),
+                stream_quality: meta.stream_quality,
+                max_fps: meta.max_fps,
+                cursor_capture: meta.cursor_capture,
+                issued_at_ms,
+                expires_at_ms,
+            };
+            let msg = kuku_proto::KrpRpcMessage::HostUpdatingHandoff {
+                new_version: clean_ver.clone(),
+                estimated_handoff_ms,
+                handoff_token,
+                preferred_endpoints: preferred_endpoints.clone(),
+                monitor_id: meta.monitor_id.clone(),
+            };
+            pending_map.insert(meta.session_id, msg);
+            leases.push(lease);
+        }
+
+        let payload = HandoffResumePayload {
+            new_version: clean_ver,
+            issued_at_ms,
+            expires_at_ms,
+            leases: leases.clone(),
+        };
+        let payload_json = serde_json::to_string(&payload)
+            .map_err(|e| format!("failed to serialize handoff payload: {e}"))?;
+        let sealed_payload = crate::pin_vault::seal_pin(&self.host_data_dir, &payload_json)?;
+        let wrapper = SealedHandoffResumeFile {
+            version: 1,
+            sealed_payload,
+        };
+        let wrapper_json = serde_json::to_string_pretty(&wrapper)
+            .map_err(|e| format!("failed to serialize handoff wrapper: {e}"))?;
+        let resume_path = self.host_data_dir.join(HANDOFF_RESUME_FILE);
+        crate::pin_vault::atomic_write_string(&resume_path, &wrapper_json)?;
+
+        if let Ok(mut armed) = self.armed_handoff_tokens.lock() {
+            armed.retain(|l| l.expires_at_ms >= issued_at_ms);
+            armed.extend(leases);
+        }
+        let notified = pending_map.len();
+        if let Ok(mut pend) = self.pending_handoffs.write() {
+            *pend = pending_map;
+        }
+        self.handoff_epoch.fetch_add(1, Ordering::SeqCst);
+        self.handoff_notify.notify_waiters();
+        self.on_security_event(
+            "handoff_prepared",
+            "host",
+            Some(&format!("sessions={notified} ttl_ms={HANDOFF_LEASE_TTL_MS}")),
+        );
+        Ok(notified)
+    }
+
+    /// Reads and unseals `<data_dir>/handoff_resume.json`, deletes it immediately (`single-use`),
+    /// validates the 15s TTL, arms valid leases in memory, and restores `cursor_capture` preference.
+    pub fn load_and_arm_startup_handoff(&self) -> bool {
+        let resume_path = self.host_data_dir.join(HANDOFF_RESUME_FILE);
+        let Ok(raw) = fs::read_to_string(&resume_path) else {
+            return false;
+        };
+        // Delete immediately before parsing/verifying so the handoff file is strictly single-use.
+        let _ = fs::remove_file(&resume_path);
+
+        let Ok(wrapper) = serde_json::from_str::<SealedHandoffResumeFile>(&raw) else {
+            self.on_security_event("handoff_startup_rejected", "host", Some("invalid_json"));
+            return false;
+        };
+        if wrapper.version != 1 {
+            self.on_security_event("handoff_startup_rejected", "host", Some("unsupported_version"));
+            return false;
+        }
+        let Ok((plain_json, was_cleartext)) =
+            crate::pin_vault::open_pin(&self.host_data_dir, &wrapper.sealed_payload)
+        else {
+            self.on_security_event("handoff_startup_rejected", "host", Some("unseal_failed"));
+            return false;
+        };
+        if was_cleartext {
+            self.on_security_event("handoff_startup_rejected", "host", Some("unsealed_cleartext"));
+            return false;
+        }
+        let Ok(payload) = serde_json::from_str::<HandoffResumePayload>(&plain_json) else {
+            self.on_security_event("handoff_startup_rejected", "host", Some("corrupt_payload"));
+            return false;
+        };
+
+        let now_ms = now_epoch_ms();
+        let valid: Vec<ArmedHandoffLease> = payload
+            .leases
+            .into_iter()
+            .filter(|l| {
+                !l.handoff_token.trim().is_empty()
+                    && now_ms <= l.expires_at_ms
+                    && l.expires_at_ms.saturating_sub(l.issued_at_ms) <= HANDOFF_LEASE_TTL_MS + 5_000
+            })
+            .collect();
+        if valid.is_empty() {
+            self.on_security_event("handoff_startup_expired", "host", Some("all_leases_expired"));
+            return false;
+        }
+
+        if let Some(cursor_cap) = valid.iter().rev().find_map(|l| l.cursor_capture)
+            && self.is_desktop_host()
+        {
+            desktop_host::set_cursor_capture_enabled(cursor_cap);
+        }
+        if let Some(fps) = valid
+            .iter()
+            .rev()
+            .find_map(|l| l.max_fps)
+            .filter(|&f| f > 0)
+        {
+            let clamped = fps.clamp(12, 144);
+            self.target_capture_fps.store(clamped, Ordering::Relaxed);
+            if self.is_desktop_host() {
+                desktop_host::set_capture_fps(clamped);
+            }
+        }
+
+        let armed_count = valid.len();
+        if let Ok(mut armed) = self.armed_handoff_tokens.lock() {
+            armed.retain(|l| now_ms <= l.expires_at_ms);
+            armed.extend(valid);
+        }
+        self.on_security_event(
+            "handoff_startup_armed",
+            "host",
+            Some(&format!("leases={armed_count}")),
+        );
+        true
     }
 
     pub fn lan_addrs_if_listening(&self) -> Vec<String> {
@@ -2599,6 +2936,12 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if let Ok(mut list) = self.active_controllers.write() {
             list.retain(|s| s.session_id != session_id);
             became_empty = list.is_empty();
+        }
+        if let Ok(mut meta) = self.session_handoff_meta.write() {
+            meta.remove(session_id);
+        }
+        if let Ok(mut pend) = self.pending_handoffs.write() {
+            pend.remove(session_id);
         }
         if became_empty {
             self.blackout_enabled.store(false, Ordering::SeqCst);
@@ -3601,7 +3944,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn request_h264_keyframe(&self, _target_id: &str) {
         self.h264_keyframe_requests.fetch_add(1, Ordering::Relaxed);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         if self.is_desktop_host() {
             desktop_host::request_h264_keyframe();
         }
@@ -3973,6 +4316,225 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         if self.is_desktop_host() {
             desktop_host::wake_capture(moving_fps.clamp(15, 144));
         }
+    }
+
+    fn host_app_version(&self) -> Option<String> {
+        Some(kuku_proto::app_display_version())
+    }
+
+    fn supports_remote_ota(&self) -> bool {
+        #[cfg(target_os = "ios")]
+        {
+            false
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            crate::ota_updater::is_split_ota_allowed() && !crate::ota_updater::is_community_build()
+        }
+    }
+
+    fn update_controller_session_state(
+        &self,
+        session_id: &str,
+        client_id: Option<&str>,
+        controller_pubkey_hex: Option<&str>,
+        account_user_id: Option<&str>,
+        monitor_id: Option<&str>,
+        stream_quality: Option<kuku_proto::StreamQualityPreset>,
+        max_fps: Option<u32>,
+        cursor_capture: Option<bool>,
+    ) {
+        let Ok(mut map) = self.session_handoff_meta.write() else {
+            return;
+        };
+        let entry = map
+            .entry(session_id.to_owned())
+            .or_insert_with(|| SessionHandoffMeta {
+                session_id: session_id.to_owned(),
+                client_id: client_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(session_id)
+                    .to_owned(),
+                controller_pubkey_hex: None,
+                account_user_id: None,
+                monitor_id: String::new(),
+                stream_quality: None,
+                max_fps: None,
+                cursor_capture: if self.is_desktop_host() {
+                    Some(desktop_host::is_cursor_capture_enabled())
+                } else {
+                    None
+                },
+            });
+        if let Some(cid) = client_id.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.client_id = cid.to_owned();
+        }
+        if let Some(pk) = controller_pubkey_hex.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.controller_pubkey_hex = Some(pk.to_ascii_lowercase());
+        }
+        if let Some(uid) = account_user_id.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.account_user_id = Some(uid.to_owned());
+        }
+        if let Some(mid) = monitor_id.map(str::trim).filter(|s| !s.is_empty()) {
+            entry.monitor_id = mid.to_owned();
+        }
+        if let Some(q) = stream_quality {
+            entry.stream_quality = Some(q);
+        }
+        if let Some(fps) = max_fps.filter(|&f| f > 0) {
+            entry.max_fps = Some(fps);
+        }
+        if let Some(cc) = cursor_capture {
+            entry.cursor_capture = Some(cc);
+        }
+    }
+
+    fn handoff_epoch(&self) -> u64 {
+        self.handoff_epoch.load(Ordering::SeqCst)
+    }
+
+    fn handoff_notify(&self) -> Option<&tokio::sync::Notify> {
+        Some(&self.handoff_notify)
+    }
+
+    fn pending_handoff_for_session(&self, session_id: &str) -> Option<kuku_proto::KrpRpcMessage> {
+        self.pending_handoffs
+            .read()
+            .ok()
+            .and_then(|map| map.get(session_id).cloned())
+    }
+
+    fn verify_and_consume_handoff_token(
+        &self,
+        token: &str,
+        controller_pubkey_hex: Option<&str>,
+        client_id: &str,
+    ) -> bool {
+        let clean_tok = token.trim();
+        let clean_cid = client_id.trim();
+        if clean_tok.is_empty() {
+            self.on_security_event("handoff_token_rejected", clean_cid, Some("empty_token"));
+            return false;
+        }
+        let now_ms = now_epoch_ms();
+        let matched_lease = {
+            let Ok(mut armed) = self.armed_handoff_tokens.lock() else {
+                return false;
+            };
+            armed.retain(|l| now_ms <= l.expires_at_ms);
+            let pos = armed
+                .iter()
+                .position(|l| constant_time_str_eq(&l.handoff_token, clean_tok));
+            pos.map(|idx| armed.remove(idx))
+        };
+        let Some(lease) = matched_lease else {
+            self.on_security_event(
+                "handoff_token_rejected",
+                clean_cid,
+                Some("unknown_or_expired_token"),
+            );
+            return false;
+        };
+
+        let pubkey_ok = match lease.controller_pubkey_hex.as_deref() {
+            Some(expected_pk) if !expected_pk.trim().is_empty() => controller_pubkey_hex
+                .map(str::trim)
+                .is_some_and(|actual| {
+                    constant_time_str_eq(
+                        &actual.to_ascii_lowercase(),
+                        &expected_pk.trim().to_ascii_lowercase(),
+                    )
+                }),
+            _ => true,
+        };
+        let client_ok = if lease.client_id.trim().is_empty() {
+            true
+        } else {
+            !clean_cid.is_empty() && constant_time_str_eq(clean_cid, lease.client_id.trim())
+        };
+        let has_binding = lease
+            .controller_pubkey_hex
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || !lease.client_id.trim().is_empty();
+
+        if !has_binding || !pubkey_ok || !client_ok {
+            self.on_security_event(
+                "handoff_token_rejected",
+                clean_cid,
+                Some("controller_identity_mismatch"),
+            );
+            return false;
+        }
+
+        self.on_security_event(
+            "handoff_token_consumed",
+            clean_cid,
+            Some(&lease.session_id),
+        );
+        true
+    }
+
+    fn enqueue_check_remote_self_update(
+        &self,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<kuku_proto::KrpRpcMessage, (String, String)>>>
+    {
+        if !self.supports_remote_ota() {
+            return None;
+        }
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let data_dir = self.host_data_dir.clone();
+        let cloud_base_url = self.current_cloud_base_url();
+        tokio::spawn(async move {
+            let res =
+                crate::ota_updater::remote_check_host_self_update(&data_dir, &cloud_base_url)
+                    .await;
+            let _ = tx.send(res);
+        });
+        Some(rx)
+    }
+
+    fn enqueue_trigger_remote_self_update(
+        &self,
+        _session_id: &str,
+        target_version: Option<&str>,
+        allow_restart: bool,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<kuku_proto::KrpRpcMessage, (String, String)>>>
+    {
+        if !self.supports_remote_ota() {
+            return None;
+        }
+        let app_opt = self.app_handle.read().ok().and_then(|g| g.clone());
+        let agent_backend = self
+            .self_weak
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|w| w.upgrade()))
+            .or_else(|| {
+                use tauri::Manager;
+                app_opt
+                    .as_ref()
+                    .and_then(|a| a.try_state::<crate::RemoteAppState>())
+                    .map(|st| Arc::clone(&st.agent_backend))
+            })?;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let data_dir = self.host_data_dir.clone();
+        let cloud_base_url = self.current_cloud_base_url();
+        let target_ver = target_version.map(str::to_owned);
+        tokio::spawn(async move {
+            let res = crate::ota_updater::remote_trigger_host_self_update(
+                app_opt,
+                agent_backend,
+                data_dir,
+                cloud_base_url,
+                target_ver,
+                allow_restart,
+            )
+            .await;
+            let _ = tx.send(res);
+        });
+        Some(rx)
     }
 
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String> {
@@ -7706,5 +8268,109 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn handoff_sealing_ttl_and_single_use_verification() {
+        let data_dir =
+            std::env::temp_dir().join(format!("kuku-handoff-test-{}", uuid::Uuid::new_v4()));
+        let staging_dir = data_dir.join("staging");
+        fs::create_dir_all(&staging_dir).unwrap();
+
+        let backend = LocalAgentHostBackend::new(
+            "host-handoff-1".into(),
+            "Test Host".into(),
+            "macos".into(),
+            staging_dir.clone(),
+            None,
+        );
+        backend.set_cloud_base_url("https://api.kukuvm.com");
+        assert!(!backend.has_active_controller_sessions());
+
+        backend.on_controller_connected("sess-1", "Phone", "ios", "127.0.0.1", false);
+        backend.update_controller_session_state(
+            "sess-1",
+            Some("ctrl-client-1"),
+            Some("aabbccdd"),
+            Some("uid-1"),
+            Some("display-0"),
+            Some(kuku_proto::StreamQualityPreset::Ultra),
+            Some(90),
+            Some(true),
+        );
+        assert!(backend.has_active_controller_sessions());
+
+        let initial_ep = backend.handoff_epoch();
+        let count = backend
+            .prepare_and_broadcast_handoff(
+                "0.1.8.0072",
+                1200,
+                vec!["127.0.0.1:17582".into()],
+            )
+            .expect("prepare handoff");
+        assert_eq!(count, 1);
+        assert_eq!(backend.handoff_epoch(), initial_ep + 1);
+        assert!(LocalAgentHostBackend::has_pending_startup_handoff_file(&data_dir));
+
+        let raw_file = fs::read_to_string(data_dir.join(HANDOFF_RESUME_FILE)).unwrap();
+        assert!(
+            raw_file.contains("enc:v1:"),
+            "handoff_resume.json must be AEAD-sealed at rest"
+        );
+        assert!(
+            !raw_file.contains("ctrl-client-1"),
+            "handoff_resume.json must not leak plaintext controller metadata"
+        );
+
+        let token = match backend.pending_handoff_for_session("sess-1") {
+            Some(kuku_proto::KrpRpcMessage::HostUpdatingHandoff {
+                new_version,
+                handoff_token,
+                monitor_id,
+                ..
+            }) => {
+                assert_eq!(new_version, "0.1.8.0072");
+                assert_eq!(monitor_id, "display-0");
+                assert_eq!(handoff_token.len(), 64);
+                handoff_token
+            }
+            other => panic!("expected HostUpdatingHandoff, got {other:?}"),
+        };
+
+        // Simulate fresh relaunched process loading & arming the sealed file (single-use file delete!)
+        let restarted = LocalAgentHostBackend::new(
+            "host-handoff-1".into(),
+            "Test Host".into(),
+            "macos".into(),
+            staging_dir,
+            None,
+        );
+        assert!(restarted.load_and_arm_startup_handoff());
+        assert!(
+            !LocalAgentHostBackend::has_pending_startup_handoff_file(&data_dir),
+            "handoff_resume.json must be deleted immediately on startup load"
+        );
+        assert!(desktop_host::is_cursor_capture_enabled());
+
+        // Wrong pubkey or client_id consumes/rejects
+        assert!(!restarted.verify_and_consume_handoff_token(
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            Some("aabbccdd"),
+            "ctrl-client-1"
+        ));
+        // Exact match succeeds once, then replay fails
+        assert!(restarted.verify_and_consume_handoff_token(
+            &token,
+            Some("AABBCCDD"),
+            "ctrl-client-1"
+        ));
+        assert!(
+            !restarted.verify_and_consume_handoff_token(&token, Some("aabbccdd"), "ctrl-client-1"),
+            "handoff token must be strictly single-use"
+        );
+
+        // Reset shared cursor capture state so parallel desktop_host tests stay deterministic.
+        desktop_host::set_cursor_capture_enabled(false);
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

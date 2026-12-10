@@ -14,6 +14,7 @@ import type {
   ConnectedHostView,
   KeymapProfile,
   PipelineDiagnostics,
+  RemoteHostUpdateStatus,
   RemoteTargetSummary,
   StreamQualityPreset,
 } from "../types/remote";
@@ -178,6 +179,10 @@ interface RemoteStageViewProps {
   stageHudToast?: string | null;
   toolbarForceRevealed?: boolean;
   forceExitFullscreenNonce?: number;
+  handoffHold?: { newVersion: string; reconnected: boolean } | null;
+  hostUiHotPill?: { hostId: string; version: string; done: boolean } | null;
+  remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
+  onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
 }
 
 const GUIDE_SEEN_KEY = "kuku-remote-guide-v2-seen";
@@ -581,6 +586,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     stageHudToast = null,
     toolbarForceRevealed = false,
     forceExitFullscreenNonce = 0,
+    handoffHold = null,
+    hostUiHotPill = null,
+    remoteHostUpdateStatus = null,
+    onUpdateRemoteHostUpdateStatus,
   } = props;
 
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -1299,6 +1308,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           fitWindowResolution={fitWindowResolution}
           onChangeFitWindowResolution={handleChangeFitWindowResolution}
           onDisconnectSession={onDisconnectSession}
+          remoteHostUpdateStatus={remoteHostUpdateStatus}
+          onUpdateRemoteHostUpdateStatus={onUpdateRemoteHostUpdateStatus}
         />
       )}
 
@@ -1308,10 +1319,14 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           const frameH = Math.max(1, streamStats.h || activeTarget.resolution[1] || 1080);
           const isStopped = activeTarget.status === "stopped" || activeTarget.status === "failed";
           const isStarting = activeTarget.status === "starting";
+          const isHandoffHolding = Boolean(handoffHold);
           const isAutoReconnecting = Boolean(
-            reconnectStatus && (reconnectStatus.active || reconnectStatus.exhausted)
+            !isHandoffHolding &&
+              reconnectStatus &&
+              (reconnectStatus.active || reconnectStatus.exhausted)
           );
-          const showPreFrameCard = (isStopped || !hasFirstFrame) && !isAutoReconnecting;
+          const showPreFrameCard =
+            (isStopped || !hasFirstFrame) && !isAutoReconnecting && !isHandoffHolding;
           const effectiveObstaclePx = mobileKeyboardOpen
             ? Math.max(keyboardObstaclePx, keyboardInsetPx)
             : keyboardInsetPx;
@@ -2072,7 +2087,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                             background: "transparent",
                             touchAction: "none",
                             cursor: isDesktopTarget ? desktopCanvasCursor : "default",
-                            opacity: hasFirstFrame && !isStopped ? 1 : 0,
+                            opacity: hasFirstFrame && !isStopped ? (isHandoffHolding ? 0.96 : 1) : 0,
+                            transition: "opacity 0.18s ease",
                           }}
                         />
                         {isDesktopTarget &&
@@ -2178,7 +2194,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                         </button>
                       )}
 
-                      {!isStopped && streamStale && (
+                      {!isStopped && streamStale && !isHandoffHolding && (
                         <button
                           type="button"
                           className="kr-btn primary kr-kuku-floating-ctl"
@@ -2193,7 +2209,107 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     </div>
                   )}
 
-                  {!showPreFrameCard && streamStale && !isAutoReconnecting && (
+                  {isHandoffHolding && handoffHold && (
+                    <div
+                      className="kr-kuku-floating-ctl"
+                      style={{
+                        position: "absolute",
+                        top: isMobile ? 64 : 14,
+                        left: "50%",
+                        transform: "translateX(-50%)",
+                        padding: "6px 14px",
+                        borderRadius: 999,
+                        background: "rgba(13, 18, 28, 0.86)",
+                        backdropFilter: "blur(12px)",
+                        WebkitBackdropFilter: "blur(12px)",
+                        border: "1px solid rgba(99, 102, 241, 0.45)",
+                        boxShadow: "0 8px 24px rgba(0, 0, 0, 0.42)",
+                        color: "#e0e7ff",
+                        fontSize: 12,
+                        fontWeight: 600,
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        zIndex: 24,
+                        pointerEvents: "none",
+                        maxWidth: "calc(100% - 28px)",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <circle
+                          cx="12"
+                          cy="12"
+                          r="9"
+                          stroke="rgba(165, 180, 252, 0.25)"
+                          strokeWidth="2.6"
+                        />
+                        <path
+                          d="M21 12a9 9 0 0 0-9-9"
+                          stroke="#818cf8"
+                          strokeWidth="2.6"
+                          strokeLinecap="round"
+                        >
+                          <animateTransform
+                            attributeName="transform"
+                            type="rotate"
+                            from="0 12 12"
+                            to="360 12 12"
+                            dur="0.8s"
+                            repeatCount="indefinite"
+                          />
+                        </path>
+                      </svg>
+                      <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>
+                        {t("stage.hostHandoffHoldPill", {
+                          version: handoffHold.newVersion.replace(/^v/i, ""),
+                        })}
+                      </span>
+                    </div>
+                  )}
+
+                  {!isHandoffHolding && hostUiHotPill && (
+                    <div
+                      className="kr-kuku-floating-ctl"
+                      style={{
+                        position: "absolute",
+                        top: isMobile ? 64 : 14,
+                        left: "50%",
+                        transform: "translateX(-50%)",
+                        padding: "5px 13px",
+                        borderRadius: 999,
+                        background: hostUiHotPill.done
+                          ? "rgba(16, 42, 28, 0.88)"
+                          : "rgba(13, 18, 28, 0.84)",
+                        backdropFilter: "blur(12px)",
+                        WebkitBackdropFilter: "blur(12px)",
+                        border: hostUiHotPill.done
+                          ? "1px solid rgba(74, 222, 128, 0.45)"
+                          : "1px solid rgba(56, 189, 248, 0.42)",
+                        color: hostUiHotPill.done ? "#86efac" : "#bae6fd",
+                        fontSize: 11.5,
+                        fontWeight: 600,
+                        zIndex: 23,
+                        pointerEvents: "none",
+                        maxWidth: "calc(100% - 28px)",
+                        whiteSpace: "nowrap",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                      }}
+                    >
+                      {hostUiHotPill.done
+                        ? t("stage.hostUiHotDonePill", {
+                            version: hostUiHotPill.version.replace(/^v/i, ""),
+                          })
+                        : t("stage.hostUiHotRunningPill", {
+                            version: hostUiHotPill.version.replace(/^v/i, ""),
+                          })}
+                    </div>
+                  )}
+
+                  {!showPreFrameCard && streamStale && !isAutoReconnecting && !isHandoffHolding && (
                     <div
                       className="kr-kuku-floating-ctl"
                       style={{
@@ -3170,6 +3286,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onOpenGestureGuide={() => setGestureGuideOpen(true)}
                     onExitKeepBackground={onBackToDevices}
                     onDisconnectSession={() => onDisconnectSession?.()}
+                    remoteHostUpdateStatus={remoteHostUpdateStatus}
+                    onUpdateRemoteHostUpdateStatus={onUpdateRemoteHostUpdateStatus}
                   />
 
                   {/* 3-Step Interactive Control Guide */}

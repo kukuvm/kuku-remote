@@ -1,26 +1,28 @@
-# KuKu Remote `v0.1.8.0070` (2026-12-11)
+# KuKu Remote `v0.1.8.0071` (2026-12-11)
 
-**Seamless Post-Update Auto-Relaunch Across Desktop OSes & Structured OSS Release Pipeline**  
-*全桌面端更新后无感自动重启（免手动授权/点图标）与规范化开源发版流水线*
+**Seamless In-Session Host Update Handoff, Zero-Blackout Frame Hold & Fast Host Restart**  
+*远控会话内无感升级交接（末帧防黑屏 / <1.5s 免密恢复 / 快速重启与全端 OTA 修复）*
 
 ### 🐛 Bug Fixes
-- **`windows`**: Fixed Windows failing to relaunch after updates and requiring manual icon/Admin launch: Core Silent OTA now stages to the user-writable updates directory with an automatic --apply-windows-core-ota UAC helper when Program Files requires elevation, then releases the single-instance mutex and relaunches from the existing user-session process via --ota-relaunch; full NSIS /S and MSI upgrades now elevate cleanly via ShellExecuteW runas and auto-launch de-elevated via explorer.exe in hooks.nsh.
-- **`macos`**: Fixed macOS Core Silent OTA single-instance flock race during open -n relaunch by releasing the instance lock beforehand, passing --ota-relaunch, and adding bounded flock acquisition retries.
-- **`linux`**: Fixed Linux Core Silent OTA relaunch to release the flock single-instance lock before spawning the updated binary with --ota-relaunch and bounded lock retries.
+- **`ui`**: Fixed instant canvas blackout during transient reconnects and host restarts caused by CrispFrameRenderer.dispose zeroing canvas dimensions, replacing the blocking reconnect backdrop with non-blocking Handoff Hold pills during the 15s update window, tightening backoff (80ms -> 150ms -> 250ms), adding in-session host OTA controls to desktop/mobile toolbars, and guarding active remote sessions against unexpected ui_hot auto-reloads.
+- **`ota`**: Resolved multiple OTA updater edge cases: deferred premature active UI version bumps during silent background prefetch, enabled direct no-proxy fallback on 5xx proxy failures, drained aborted parallel Range worker file handles before Windows temp cleanup, expanded stale staging sweeps, enforced fail-closed security rejection without Tier 3 downgrade, and required valid SHA-256 + explicit UAC errors on Tier 3 installers.
+- **`windows`**: Implemented real request_h264_keyframe() on Windows via WIN_FORCE_KEYFRAME_EPOCH + immediate force_seed wakeup for instant first frames after reconnect, removed dangerous /T tree-kill flags in single-instance cleanup, improved NSIS service stop polling and --ota-relaunch --handoff relaunch flags in hooks.nsh, and added retry logic for Wave 2 GitHub Release asset uploads.
 
 ### ✨ Improvements & Architecture
-- **`release`**: Introduced Single-Source-of-Truth OSS release governance (docs/17) and automated 4-stage pipeline: structured release manifests feed detailed bug-fix commit messages, CHANGELOG.md, GitHub Releases bodies, and Cloud changelogs while hard-blocking history rewrites on public repos and chaining GitHub Actions release builds directly into CDN mirroring and air-gapped Split OTA signing.
+- **`protocol`**: Extended KRP v1 with check_remote_self_update / trigger_remote_self_update RPCs, RemoteSelfUpdateStatus telemetry, and HostUpdatingHandoff pre-exit lease broadcast; hosts seal single-use 15s-TTL handoff tokens into handoff_resume.json so returning controllers bypass PIN/manual approval via KRP_HELLO_FLAG_HANDOFF_RESUME while restoring monitor, quality, and cursor state.
+- **`net`**: Cut host restart handoff latency across Windows/macOS/Linux by removing the redundant 650ms boot sleep and duplicate krp_port:0 -> 17582 Cloud Signal reconnect churn, binding KRP port 17582 and /v1/signal before heavy WebView initialization with non-blocking fast initial signal registration, and draining/closing old host sockets before spawning --ota-relaunch --handoff.
 
 ### 📋 中文更新说明
-- **[修复 · `windows`]** 修复 Windows 更新完成后未自动启动且需手动双击图标并授予管理员权限的问题：Tier 2 Core Silent OTA 新增用户可写区解包 + 单次 UAC 提权替换辅助流程（--apply-windows-core-ota），替换与服务刷新完成后由原用户态进程释放互斥锁并直接以 --ota-relaunch 自动拉起新版窗口；Tier 3 安装包改用 runas 静默执行 NSIS /S（解决 CreateProcess 740 提权失败），并在 hooks.nsh 安装后通过 explorer.exe 以普通桌面权限自动重启客户端。
-- **[修复 · `macos`]** 修复 macOS Core Silent OTA 原子替换 KuKu Remote.app 后未释放单实例 flock 文件锁即调用 open -n 启动新实例导致的冷启竞态退出问题，补充 --ota-relaunch 与最多 2 秒退避重试。
-- **[修复 · `linux`]** 修复 Linux Core Silent OTA 替换 AppImage / 二进制前未释放 flock 锁并传入 --ota-relaunch 的问题，确保就地升级后稳定自启。
-- **[优化 · `release`]** 建立单数据源开源发版规范与 4 阶段自动化流水线（docs/17）：结构化 release manifest 统一生成详细 Bug 修复 Commit、CHANGELOG.md、GitHub Releases 说明与云端更新日志，硬性禁止对已公开主干历史执行 --force / 历史重写，并一键串联 GitHub Actions 编译监听、CDN 校验镜像与离线 Ed25519 Split OTA 签发。
+- **[优化 · `protocol`]** KRP 协议新增远控主机检查与触发自更新 RPC（check_remote_self_update / trigger_remote_self_update）、RemoteSelfUpdateStatus 状态推送与 HostUpdatingHandoff 预重启交接事件；升级前由被控端签发 15 秒一次性 handoff_token 并以 AEAD 加密落盘 handoff_resume.json，控制器重连携带 KRP_HELLO_FLAG_HANDOFF_RESUME 即可免密直通并自动恢复显示器、画质与光标设置。
+- **[修复 · `ui`]** 修复控制端在临时断网重连或主机重启瞬间因 CrispFrameRenderer.dispose 清零 canvas.width/height=0 导致的画面黑屏闪断，以及弹出全屏阻塞重连遮罩问题；现保留末帧画面与音频状态，并在 HostUpdatingHandoff 15 秒窗口期内以顶部非阻塞轻量提示栏替代遮罩弹窗；同步在桌面工具栏与移动端控制中心新增远程检查/触发被控端升级入口及 UI 热更新会话内防误刷新保护。
+- **[优化 · `net`]** 大幅压缩被控端 --ota-relaunch --handoff 热切重启离线时间：移除冲突消除后多余的 650ms 固定休眠与冗余 krp_port:0 -> 17582 云信令二次重连震荡，启动阶段优先绑定 KRP 17582 端口与 /v1/signal（早于 WebView2/WKWebView 初始化）并旁路初始 STUN 阻塞（先秒级注册再后台异步补齐 WAN 地址），替换更新前先广播交接事件并主动关闭旧监听套接字防止端口抢占偏移。
+- **[修复 · `ota`]** 修复多项 OTA 更新隐患：后台预拉取 UI OTA 不再提前覆写版本号导致界面漏提示重载；HTTP 代理返回 5xx 时自动回退直连下载；并行分片中止时等待阻塞文件句柄完全关闭避免 Windows 删除冲突；清理 updates 目录残留阶段产物；Tier 2 安全/签名/降级/哈希校验失败严禁降级回退 Tier 3，Tier 3 强制校验 64 位 SHA-256 与 UAC 拒绝报错。
+- **[修复 · `windows`]** 实现 Windows 截屏采集链路真实 request_h264_keyframe()（触发 WIN_FORCE_KEYFRAME_EPOCH 与 force_seed 首帧唤醒）消除重连后首帧等待；移除单实例互斥锁清理中的 taskkill /T 防止父进程误杀更新子进程；优化 hooks.nsh 静默等待 KuKuRemoteService 停止并传递 --ota-relaunch --handoff；增强 GitHub Release Wave 2 产物上传瞬断重试。
 
 ### 📦 Official Build Artifacts & Verification
 
 - **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
-- **macOS Apple Silicon**: `KuKu-Remote-0.1.8.0070-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **macOS Apple Silicon**: `KuKu-Remote-0.1.8.0071-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
 - **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
 - **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`

@@ -927,12 +927,13 @@ pub fn try_acquire_single_instance_or_signal_existing(
     else {
         return true;
     };
-    let is_relaunch = std::env::args().any(|a| a == "--ota-relaunch" || a == "--relaunch-elevated");
-    let attempts = if is_relaunch { 20 } else { 1 };
+    let is_relaunch = std::env::args()
+        .any(|a| a == "--ota-relaunch" || a == "--relaunch-elevated" || a == "--handoff");
+    let attempts = if is_relaunch { 40 } else { 1 };
     let mut locked = false;
     for i in 0..attempts {
         if i > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
         if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 } {
             locked = true;

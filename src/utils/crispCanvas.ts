@@ -871,7 +871,18 @@ export class CrispFrameRenderer {
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  public dispose() {
+  public dispose(preserveCanvasPixels = false) {
+    if (
+      preserveCanvasPixels &&
+      this.gl &&
+      !this.gl.isContextLost() &&
+      this.program &&
+      this.texture &&
+      this.texW > 0 &&
+      this.texH > 0
+    ) {
+      this.redrawResidentWebGLTexture(true);
+    }
     this.releaseHeldVideoFrame();
     this.minimapCanvas = null;
     this.minimapCtx = null;
@@ -897,7 +908,9 @@ export class CrispFrameRenderer {
     this.program = null;
     this.texture = null;
     this.vbo = null;
-    this.canvas.width = 0;
-    this.canvas.height = 0;
+    if (!preserveCanvasPixels) {
+      this.canvas.width = 0;
+      this.canvas.height = 0;
+    }
   }
 }

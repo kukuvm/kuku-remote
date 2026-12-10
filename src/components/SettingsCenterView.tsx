@@ -3472,6 +3472,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                 currentVersion={flavorInfo?.app_version ?? "0.1.8.0015"}
                 language={language}
                 t={t}
+                hasActiveRemoteSession={Boolean(hosts?.some((h) => h.connected))}
               />
 
               <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>

@@ -20,8 +20,8 @@ use kuku_apk::sha256_file_hex;
 use kuku_core::TouchSlotCommand;
 use kuku_proto::{
     APK_UPLOAD_CHUNK_BYTES, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES,
-    DEFAULT_TUNNEL_WINDOW_BYTES, EntitlementPolicy, InputAckPacket, KrpInputPacket, KrpRpcMessage,
-    KrpRpcRequest, MAX_TUNNEL_DATA_CHUNK, NavActionCode, OP_AUDIO_FRAME, OP_CURSOR_SHAPE_SYNC,
+    DEFAULT_TUNNEL_WINDOW_BYTES, EntitlementPolicy, InputAckPacket, KrpError, KrpInputPacket,
+    KrpRpcMessage, KrpRpcRequest, MAX_TUNNEL_DATA_CHUNK, NavActionCode, OP_AUDIO_FRAME, OP_CURSOR_SHAPE_SYNC,
     OP_INPUT_ACK, OP_INPUT_POINTER_MOUSE, OP_QOS_TELEMETRY, OP_TERM_DATA, OP_TUNNEL_ACK,
     OP_TUNNEL_CLOSE, OP_TUNNEL_DATA, OP_VIDEO_FRAME, QosPipelineTelemetry, RemoteAppEntry,
     RemoteFileEntry, RemoteFilesListing, RemoteSystemTelemetry, RemoteTargetSummary,
@@ -260,6 +260,21 @@ fn format_handshake_rpc_error(code: &str, message: &str) -> String {
         m.to_owned()
     } else {
         format!("{c}: {m}")
+    }
+}
+
+fn map_connect_error_to_krp_error(err: String) -> KrpError {
+    if err.contains("pin_or_token_required")
+        || err.contains("invalid_pin_or_token")
+        || err.contains("unauthorized")
+        || err.contains("manual_rejected")
+        || err.contains("rate_limited")
+        || err.contains("remote_control_disabled")
+        || err.contains("invalid_controller_signature")
+    {
+        KrpError::Unauthorized(err)
+    } else {
+        KrpError::Protocol(err)
     }
 }
 
@@ -1508,6 +1523,8 @@ pub struct KrpRemoteClient {
     pub host_platform: String,
     pub host_identity_pubkey_hex: Option<String>,
     pub trusted_device_enrolled: bool,
+    pub host_app_version: Option<String>,
+    pub supports_remote_ota: bool,
     pub policy: RwLock<EntitlementPolicy>,
     pub targets: RwLock<Vec<RemoteTargetSummary>>,
     pub terminals: RwLock<Vec<RemoteTerminalSummary>>,
@@ -1528,6 +1545,8 @@ pub struct KrpRemoteClient {
     connected: Arc<AtomicBool>,
     kicked_by_host: AtomicBool,
     kicked_reason: RwLock<Option<String>>,
+    handoff_in_progress: AtomicBool,
+    control_events_tx: tokio::sync::broadcast::Sender<KrpRpcMessage>,
     dead_tx: watch::Sender<bool>,
     pending_ack_flags: AtomicU8,
     fec_recovered_count: AtomicU64,
@@ -1758,6 +1777,109 @@ impl KrpRemoteClient {
         .await
     }
 
+    /// Connects directly or via relay with optional `HostUpdatingHandoff` single-use `handoff_token`
+    /// resume (`v0.1.8.0071+`, `docs/18`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_probe_with_handoff(
+        endpoint: &str,
+        host_id_hint: Option<&str>,
+        client_id: &str,
+        client_name: &str,
+        security_pin: Option<&str>,
+        account_token: Option<&str>,
+        account_user_id: Option<&str>,
+        account_lease: Option<&kuku_proto::DeviceMeshLease>,
+        allow_pin_prompt_on_mismatch: bool,
+        handoff_token: Option<&str>,
+        timeout_secs: u64,
+    ) -> Result<Arc<Self>, KrpError> {
+        let ep = endpoint.trim().to_owned();
+        let hint = host_id_hint
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let cid = client_id.to_owned();
+        let cname = client_name.to_owned();
+        let pin = security_pin.map(str::to_owned);
+        let tok = account_token.map(str::to_owned);
+        let uid = account_user_id.map(str::to_owned);
+        let lease_owned = account_lease.cloned();
+        let handoff_owned = handoff_token.map(str::to_owned);
+        let wait_secs = timeout_secs.max(1);
+
+        Box::pin(async move {
+            let via_relay = ep.contains("/v1/relay/");
+            let transport_kind = if via_relay {
+                TransportPathKind::OfficialRelay
+            } else {
+                TransportPathKind::DirectP2p
+            };
+            let client_platform = if cfg!(target_os = "ios") {
+                "ios"
+            } else if cfg!(target_os = "android") {
+                "android"
+            } else {
+                std::env::consts::OS
+            };
+
+            let inner = async {
+                let stage = Self::connect_probe_with_options_unboxed(
+                    &ep,
+                    via_relay,
+                    transport_kind,
+                    Some(&cid),
+                    &cname,
+                    client_platform,
+                    pin,
+                    tok,
+                    uid,
+                    lease_owned,
+                    allow_pin_prompt_on_mismatch,
+                    handoff_owned.as_deref(),
+                )
+                .await?;
+
+                let client = match stage {
+                    KrpProbeStage::Ready(c) => c,
+                    KrpProbeStage::AuthPending(p) => {
+                        if !allow_pin_prompt_on_mismatch {
+                            drop(p);
+                            return Err(
+                                "pin_or_token_required: handoff resume requires PIN verification"
+                                    .to_owned(),
+                            );
+                        }
+                        Box::pin(p.await_welcome()).await?
+                    }
+                };
+                if let Some(ref exp_hid) = hint
+                    && client.host_id != *exp_hid
+                {
+                    client.disconnect();
+                    return Err(format!(
+                        "HOST_IDENTITY_MISMATCH: expected {exp_hid}, got {}",
+                        client.host_id
+                    ));
+                }
+                Ok::<Arc<Self>, String>(client)
+            };
+
+            let scoped = Box::pin(crate::cloud::with_expected_target_host_id(
+                hint.clone().unwrap_or_default(),
+                inner,
+            ));
+
+            match tokio::time::timeout(Duration::from_secs(wait_secs), scoped).await {
+                Ok(Ok(client)) => Ok(client),
+                Ok(Err(err)) => Err(map_connect_error_to_krp_error(err)),
+                Err(_) => Err(KrpError::Protocol(format!(
+                    "KRP handoff connect timed out after {wait_secs}s"
+                ))),
+            }
+        })
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn connect_internal(
         endpoint: &str,
@@ -1799,6 +1921,38 @@ impl KrpRemoteClient {
         security_pin: Option<String>,
         account_token: Option<String>,
         account_user_id: Option<String>,
+    ) -> Result<KrpProbeStage, String> {
+        Self::connect_probe_with_options_unboxed(
+            endpoint,
+            via_relay,
+            transport_kind,
+            None,
+            client_name,
+            client_platform,
+            security_pin,
+            account_token,
+            account_user_id,
+            None,
+            true,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_probe_with_options_unboxed(
+        endpoint: &str,
+        via_relay: bool,
+        transport_kind: TransportPathKind,
+        client_id_override: Option<&str>,
+        client_name: &str,
+        client_platform: &str,
+        security_pin: Option<String>,
+        account_token: Option<String>,
+        account_user_id: Option<String>,
+        account_lease_override: Option<kuku_proto::DeviceMeshLease>,
+        interactive_auth: bool,
+        handoff_token: Option<&str>,
     ) -> Result<KrpProbeStage, String> {
         let attempt_id = current_connect_attempt_id().unwrap_or_else(|| {
             format!("att_{}", &uuid::Uuid::new_v4().simple().to_string()[..16])
@@ -1925,14 +2079,19 @@ impl KrpRemoteClient {
             let bound = crate::e2ee::compute_pin_channel_binding(&tid_val, &raw_t);
             format!("{raw_t}:{bound}")
         });
-        let client_id = uuid::Uuid::new_v4().to_string();
+        let client_id = client_id_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let ctrl_kp = crate::e2ee::active_controller_identity();
         let controller_pubkey_hex = Some(ctrl_kp.pubkey_hex());
         let controller_transcript_sig_hex = Some(ctrl_kp.sign_transcript(&tid_val, &client_id));
 
         // Always attach `active_cloud_lease()` when valid at `now_epoch_ms()` — even on Self-Hosted
         // room or private Peer ID paths — upgrading `account_user_id` to `Some(lease.user_id)`!
-        let valid_lease = crate::cloud::active_cloud_lease()
+        let valid_lease = account_lease_override
+            .or_else(crate::cloud::active_cloud_lease)
             .filter(|l| l.is_valid_at(crate::cloud::now_epoch_ms()));
         let effective_account_uid = match (&valid_lease, account_user_id) {
             (Some(l), None) => Some(l.user_id.clone()),
@@ -1944,6 +2103,16 @@ impl KrpRemoteClient {
         let account_lease = valid_lease
             .filter(|l| effective_account_uid.as_deref() == Some(l.user_id.as_str()))
             .map(Box::new);
+        let clean_handoff_token = handoff_token
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let hello_flags = kuku_proto::KRP_HELLO_FLAG_SUPPORTS_HANDOFF
+            | if clean_handoff_token.is_some() {
+                kuku_proto::KRP_HELLO_FLAG_HANDOFF_RESUME
+            } else {
+                0
+            };
 
         let hello = KrpRpcRequest::Hello {
             client_id,
@@ -1959,7 +2128,9 @@ impl KrpRemoteClient {
             controller_transcript_sig_hex,
             trust_this_device: Some(true),
             account_lease,
-            interactive_auth: true,
+            interactive_auth,
+            hello_flags,
+            handoff_token: clean_handoff_token,
         };
         let hello_json = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
         if let Some(ref mut cipher) = e2ee_tx {
@@ -2137,6 +2308,8 @@ impl KrpRemoteClient {
             welcome_host_pubkey,
             welcome_host_sig,
             welcome_trusted_enrolled,
+            welcome_host_app_version,
+            welcome_supports_remote_ota,
         ) = match welcome_msg {
             KrpRpcMessage::Welcome {
                 host_id,
@@ -2151,6 +2324,8 @@ impl KrpRemoteClient {
                 host_identity_pubkey_hex,
                 host_transcript_sig_hex,
                 trusted_device_enrolled,
+                host_app_version,
+                supports_remote_ota,
                 ..
             } => (
                 host_id,
@@ -2165,6 +2340,8 @@ impl KrpRemoteClient {
                 host_identity_pubkey_hex,
                 host_transcript_sig_hex,
                 trusted_device_enrolled,
+                host_app_version,
+                supports_remote_ota,
             ),
             KrpRpcMessage::Error { message, .. } => return Err(message),
             other => return Err(format!("unexpected handshake message: {other:?}")),
@@ -2378,6 +2555,7 @@ impl KrpRemoteClient {
         frames.set_striped_tcp_mode(multi_lane_relay);
 
         let (term_notify_tx, _) = watch::channel(0u64);
+        let (control_events_tx, _) = tokio::sync::broadcast::channel(32);
         let client = Arc::new(Self {
             addr: endpoint.to_owned(),
             via_relay,
@@ -2395,6 +2573,8 @@ impl KrpRemoteClient {
             host_platform,
             host_identity_pubkey_hex: welcome_host_pubkey,
             trusted_device_enrolled: welcome_trusted_enrolled,
+            host_app_version: welcome_host_app_version,
+            supports_remote_ota: welcome_supports_remote_ota,
             policy: RwLock::new(policy),
             targets: RwLock::new(targets),
             terminals: RwLock::new(Vec::new()),
@@ -2414,6 +2594,8 @@ impl KrpRemoteClient {
             connected: Arc::clone(&connected),
             kicked_by_host: AtomicBool::new(false),
             kicked_reason: RwLock::new(None),
+            handoff_in_progress: AtomicBool::new(false),
+            control_events_tx,
             dead_tx: dead_tx.clone(),
             pending_ack_flags: AtomicU8::new(0),
             fec_recovered_count: AtomicU64::new(0),
@@ -3163,6 +3345,21 @@ impl KrpRemoteClient {
                                                     entry.extend_from_slice(&bytes);
                                                 }
                                             }
+                                if matches!(msg, KrpRpcMessage::HostUpdatingHandoff { .. }) {
+                                    client_reader
+                                        .handoff_in_progress
+                                        .store(true, Ordering::SeqCst);
+                                    let _ = client_reader.control_events_tx.send(msg.clone());
+                                    if resp_id.is_none() {
+                                        continue;
+                                    }
+                                }
+                                if matches!(msg, KrpRpcMessage::RemoteSelfUpdateStatus { .. }) {
+                                    let _ = client_reader.control_events_tx.send(msg.clone());
+                                    if resp_id.is_none() {
+                                        continue;
+                                    }
+                                }
                                 if resp_id.is_none() {
                                     if matches!(
                                         msg,
@@ -3197,6 +3394,8 @@ impl KrpRemoteClient {
                                             msg,
                                             KrpRpcMessage::TargetsSnapshot { .. }
                                                 | KrpRpcMessage::HostIdentityUpdated { .. }
+                                                | KrpRpcMessage::HostUpdatingHandoff { .. }
+                                                | KrpRpcMessage::RemoteSelfUpdateStatus { .. }
                                         )
                                             && q.len() == 1
                                         {
@@ -3654,6 +3853,55 @@ impl KrpRemoteClient {
 
     pub fn kicked_by_host_reason(&self) -> Option<String> {
         self.kicked_reason.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn host_app_version(&self) -> Option<String> {
+        self.host_app_version.clone()
+    }
+
+    pub fn supports_remote_ota(&self) -> bool {
+        self.supports_remote_ota
+    }
+
+    pub fn subscribe_control_events(&self) -> tokio::sync::broadcast::Receiver<KrpRpcMessage> {
+        self.control_events_tx.subscribe()
+    }
+
+    pub fn is_handoff_in_progress(&self) -> bool {
+        self.handoff_in_progress.load(Ordering::SeqCst)
+    }
+
+    pub async fn check_remote_self_update(&self) -> Result<KrpRpcMessage, String> {
+        match self.call_rpc(KrpRpcRequest::CheckRemoteSelfUpdate, 20).await? {
+            msg @ KrpRpcMessage::RemoteSelfUpdateStatus { .. } => Ok(msg),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected remote self-update reply: {other:?}")),
+        }
+    }
+
+    pub async fn trigger_remote_self_update(
+        &self,
+        target_version: Option<String>,
+        allow_restart: bool,
+    ) -> Result<KrpRpcMessage, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::TriggerRemoteSelfUpdate {
+                    target_version,
+                    allow_restart,
+                },
+                60,
+            )
+            .await?
+        {
+            msg @ KrpRpcMessage::RemoteSelfUpdateStatus { .. }
+            | msg @ KrpRpcMessage::HostUpdatingHandoff { .. }
+            | msg @ KrpRpcMessage::ActionOk { .. } => Ok(msg),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!(
+                "unexpected remote self-update trigger reply: {other:?}"
+            )),
+        }
     }
 
     /// Queries supported OS display modes `(current, original, modes)` for `target_id`.
@@ -6873,5 +7121,204 @@ mod tests {
                 "INVALID_ARGUMENT: local port forward bind_ip must be a loopback address (127.0.0.1 or ::1)"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn connect_probe_with_handoff_validates_token_and_forwards_control_events() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct HandoffClientTestHost {
+            host_id: String,
+            staging: std::path::PathBuf,
+            token_consumed: AtomicBool,
+        }
+
+        impl crate::server::RemoteHostBackend for HandoffClientTestHost {
+            fn host_identity(&self) -> (String, String, String) {
+                (self.host_id.clone(), "ClientHandoffHost".into(), "macos".into())
+            }
+            fn host_app_version(&self) -> Option<String> {
+                Some("0.1.8.0071".into())
+            }
+            fn supports_remote_ota(&self) -> bool {
+                true
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("112233")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(
+                    tid, proof, "112233",
+                ))
+            }
+            fn verify_and_consume_handoff_token(
+                &self,
+                token: &str,
+                controller_pubkey_hex: Option<&str>,
+                client_id: &str,
+            ) -> bool {
+                if token == "valid_handoff_once"
+                    && client_id == "ctrl-client-test"
+                    && controller_pubkey_hex.is_some()
+                    && !self.token_consumed.swap(true, Ordering::SeqCst)
+                {
+                    return true;
+                }
+                false
+            }
+            fn enqueue_check_remote_self_update(
+                &self,
+            ) -> Option<tokio::sync::oneshot::Receiver<Result<KrpRpcMessage, (String, String)>>> {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = tx.send(Ok(KrpRpcMessage::RemoteSelfUpdateStatus {
+                    current_version: "0.1.8.0071".into(),
+                    latest_version: Some("0.1.8.0072".into()),
+                    update_mode: "ui_hot".into(),
+                    stage: "available".into(),
+                    percent: 0,
+                    file_size_bytes: 512_000,
+                    changelog: None,
+                    detail: String::new(),
+                }));
+                Some(rx)
+            }
+            fn staging_dir(&self) -> std::path::PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Ok("c".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(
+                &self,
+                _: &str,
+                _: &str,
+                _: bool,
+                _: Option<&str>,
+            ) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let stage_dir = std::env::temp_dir().join(format!(
+            "kuku_cli_hoff_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&stage_dir);
+        let host_id = format!("host-cli-hoff-{}", uuid::Uuid::new_v4().simple());
+        let backend: Arc<dyn crate::server::RemoteHostBackend> = Arc::new(HandoffClientTestHost {
+            host_id: host_id.clone(),
+            staging: stage_dir.clone(),
+            token_consumed: AtomicBool::new(false),
+        });
+        let (shut_tx, shut_rx) = watch::channel(false);
+        let krp_port =
+            crate::server::spawn_krp_host_server("127.0.0.1:0", backend, shut_rx).unwrap();
+        let endpoint = format!("127.0.0.1:{krp_port}");
+
+        // Invalid token with allow_pin_prompt_on_mismatch=false must fail as KrpError::Unauthorized
+        let bad_err = match KrpRemoteClient::connect_probe_with_handoff(
+            &endpoint,
+            Some(&host_id),
+            "ctrl-client-test",
+            "CliHandoff",
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("wrong_tok"),
+            5,
+        )
+        .await
+        {
+            Ok(_) => panic!("wrong handoff token without PIN must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(bad_err, KrpError::Unauthorized(_)),
+            "expected KrpError::Unauthorized, got {bad_err:?}"
+        );
+
+        // Valid single-use token bypasses PIN completely
+        let cli = KrpRemoteClient::connect_probe_with_handoff(
+            &endpoint,
+            Some(&host_id),
+            "ctrl-client-test",
+            "CliHandoff",
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some("valid_handoff_once"),
+            5,
+        )
+        .await
+        .expect("valid handoff token must bypass PIN");
+        assert_eq!(cli.host_app_version().as_deref(), Some("0.1.8.0071"));
+        assert!(cli.supports_remote_ota());
+
+        let mut ev_rx = cli.subscribe_control_events();
+        let res = cli
+            .check_remote_self_update()
+            .await
+            .expect("check_remote_self_update");
+        assert!(matches!(
+            res,
+            KrpRpcMessage::RemoteSelfUpdateStatus {
+                ref update_mode,
+                ..
+            } if update_mode == "ui_hot"
+        ));
+        let forwarded = tokio::time::timeout(Duration::from_secs(2), ev_rx.recv())
+            .await
+            .expect("RemoteSelfUpdateStatus forwarded to control_events_tx")
+            .expect("broadcast recv ok");
+        assert!(matches!(
+            forwarded,
+            KrpRpcMessage::RemoteSelfUpdateStatus {
+                ref update_mode,
+                ..
+            } if update_mode == "ui_hot"
+        ));
+
+        cli.disconnect();
+        let _ = shut_tx.send(true);
+        let _ = fs::remove_dir_all(&stage_dir);
     }
 }

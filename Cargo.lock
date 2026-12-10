@@ -2069,7 +2069,7 @@ dependencies = [
 [[package]]
 name = "kuku-proto"
 version = "0.1.8"
-source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#8ffe71a10b1342da718f5135b9ef8f6bb2e19602"
+source = "git+https://github.com/kukuvm/kuku-proto.git?branch=main#59520ff5c1a0b258e48fbef73a9d2b1e673df87e"
 dependencies = [
  "chrono",
  "ed25519-dalek",

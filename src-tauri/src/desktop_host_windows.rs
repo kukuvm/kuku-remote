@@ -641,6 +641,8 @@ static WIN_TARGET_CAPTURE_FPS: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(60);
 static WIN_CURSOR_CONFIG_EPOCH: std::sync::atomic::AtomicU32 =
     std::sync::atomic::AtomicU32::new(1);
+static WIN_FORCE_KEYFRAME_EPOCH: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(1);
 static WIN_CAPTURE_RESET_EPOCH: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 static WIN_TOPOLOGY_EPOCH: std::sync::atomic::AtomicU64 =
@@ -4461,9 +4463,11 @@ pub fn try_acquire_single_instance_or_signal_existing(
                         .join("crash_guard")
                         .join(format!("active_{old_pid}.json")),
                 );
+                // Never pass /T when terminating an older/leftover PID: during `--ota-relaunch`,
+                // `old_pid` may be this child's parent/ancestor and `/T` would kill `self`.
                 let _ = std::process::Command::new("taskkill")
                     .creation_flags(CREATE_NO_WINDOW)
-                    .args(["/F", "/T", "/PID", &old_pid.to_string()])
+                    .args(["/F", "/PID", &old_pid.to_string()])
                     .output();
                 std::thread::sleep(std::time::Duration::from_millis(250));
             } else {
@@ -4482,7 +4486,6 @@ pub fn try_acquire_single_instance_or_signal_existing(
                 let protected_pids = crate::win_service::uac_protected_pids();
                 let mut tk_args = vec![
                     "/F".to_owned(),
-                    "/T".to_owned(),
                     "/FI".to_owned(),
                     format!("PID ne {}", std::process::id()),
                     "/FI".to_owned(),
@@ -5730,6 +5733,7 @@ struct WinThreadLocalCaptureEngine {
     gdi: WinGdiCaptureCache,
     observed_reset_epoch: u64,
     observed_cursor_epoch: u32,
+    observed_keyframe_epoch: u32,
     was_secure_desktop: bool,
     uac_frame_delivered: bool,
     post_desktop_switch_until: Option<std::time::Instant>,
@@ -6320,6 +6324,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
         gdi: WinGdiCaptureCache::empty(),
         observed_reset_epoch: WIN_CAPTURE_RESET_EPOCH.load(Ordering::Acquire),
         observed_cursor_epoch: WIN_CURSOR_CONFIG_EPOCH.load(Ordering::Acquire),
+        observed_keyframe_epoch: WIN_FORCE_KEYFRAME_EPOCH.load(Ordering::Acquire),
         was_secure_desktop: false,
         uac_frame_delivered: false,
         post_desktop_switch_until: None,
@@ -6405,11 +6410,21 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
                 .lock()
                 .map(|g| g.is_some())
                 .unwrap_or(false);
+        let cur_kf_ep = WIN_FORCE_KEYFRAME_EPOCH.load(Ordering::Acquire);
+        let kf_requested = cur_kf_ep != eng.observed_keyframe_epoch;
+        if kf_requested {
+            eng.observed_keyframe_epoch = cur_kf_ep;
+            if let Some(ref mut wgc) = eng.wgc.capturer {
+                wgc.has_hash = false;
+            }
+            eng.gdi.has_hash = false;
+        }
+        let effective_has_live = has_live_frame && !kf_requested;
 
         // 3. When QoS target_fps < monitor refresh rate (and a live frame is already seeded),
         //    sleep until 1.5ms before due time (interruptible in 0µs by `wake_capture`), then
         //    snap cleanly to hardware VBlank!
-        if has_live_frame && last_emit_us > 0 && target_fps + 5 < mon_hz {
+        if effective_has_live && last_emit_us > 0 && target_fps + 5 < mon_hz {
             let min_gap_us = (1_000_000u64 / u64::from(target_fps)).saturating_sub(1_500);
             let elapsed_us = win_monotonic_us().saturating_sub(last_emit_us);
             if elapsed_us < min_gap_us {
@@ -6437,7 +6452,7 @@ fn run_win_monitor_vblank_loop(slot: std::sync::Arc<WinMonitorVblankSlot>) {
         };
 
         let t_step = std::time::Instant::now();
-        match eng.capture_step(&mon, vblank_wait_ms, &slot.wake_pair, has_live_frame) {
+        match eng.capture_step(&mon, vblank_wait_ms, &slot.wake_pair, effective_has_live) {
             WinStepResult::Frame {
                 width,
                 height,
@@ -6637,7 +6652,23 @@ pub fn set_max_height(max_h: u32) {
 pub fn set_capture_fps(fps: u32) {
     WIN_TARGET_CAPTURE_FPS.store(fps.clamp(15, 144), Ordering::Relaxed);
 }
-pub fn request_h264_keyframe() {}
+pub fn request_h264_keyframe() {
+    WIN_FORCE_KEYFRAME_EPOCH.fetch_add(1, Ordering::AcqRel);
+    let now_ms = win_monotonic_ms().max(1);
+    if let Some(map_lk) = WIN_VBLANK_SLOTS.get()
+        && let Ok(map) = map_lk.lock()
+    {
+        for slot in map.values() {
+            if slot.last_poll_ms.load(Ordering::Acquire) != 0 {
+                slot.last_poll_ms.store(now_ms, Ordering::Release);
+            }
+            if let Ok(mut ready) = slot.wake_pair.0.lock() {
+                *ready = true;
+                slot.wake_pair.1.notify_all();
+            }
+        }
+    }
+}
 pub fn wake_capture(wake_fps: u32) {
     WIN_TARGET_CAPTURE_FPS.store(wake_fps.clamp(15, 144), Ordering::Relaxed);
     let now_ms = win_monotonic_ms().max(1);

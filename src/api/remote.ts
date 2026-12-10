@@ -27,6 +27,7 @@ import type {
   RemoteAppEntry,
   RemoteAppLaunchUri,
   RemoteFilesListing,
+  RemoteHostUpdateStatus,
   RemoteInstallOutcome,
   RemoteSessionLiveMeta,
   RemoteShortcutRequest,
@@ -687,6 +688,40 @@ export const remoteApi = {
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
       forceSafeRelay,
       nicChanged,
+    });
+  },
+
+  checkRemoteHostUpdate(hostId: string): Promise<RemoteHostUpdateStatus> {
+    return invoke<RemoteHostUpdateStatus>("check_remote_host_update", { hostId });
+  },
+
+  triggerRemoteHostUpdate(
+    hostId: string,
+    targetVersion?: string | null,
+    allowRestart?: boolean
+  ): Promise<RemoteHostUpdateStatus> {
+    return invoke<RemoteHostUpdateStatus>("trigger_remote_host_update", {
+      hostId,
+      targetVersion: targetVersion ?? null,
+      allowRestart: allowRestart ?? true,
+    });
+  },
+
+  handoffReconnectHost(params: {
+    hostId: string;
+    preferredEndpoints: string[];
+    handoffToken: string;
+    hostName?: string | null;
+    platform?: string | null;
+    pin?: string | null;
+  }): Promise<ConnectedHostView> {
+    return invoke<ConnectedHostView>("handoff_reconnect_host", {
+      hostId: params.hostId,
+      preferredEndpoints: params.preferredEndpoints,
+      handoffToken: params.handoffToken,
+      hostName: params.hostName ?? null,
+      platform: params.platform ?? null,
+      pin: params.pin ?? null,
     });
   },
 

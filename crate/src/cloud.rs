@@ -5460,6 +5460,12 @@ impl CloudMeshHandle {
         snapshot
     }
 
+    /// Triggers an immediate in-place `SignalEnvelope::RegisterDevice` frame on the live
+    /// `/v1/signal` WebSocket using the current cached registration state.
+    pub fn trigger_reregister(&self) {
+        self.reregister_tx.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
     pub fn current_policy(&self) -> EntitlementPolicy {
         self.policy.read().map(|g| g.clone()).unwrap_or_default()
     }
@@ -5507,6 +5513,56 @@ pub fn spawn_cloud_mesh_agent(
     initial_policy: EntitlementPolicy,
     host_backend: Option<Arc<dyn RemoteHostBackend>>,
 ) -> CloudMeshHandle {
+    spawn_cloud_mesh_agent_inner(
+        cloud_base_url,
+        access_token,
+        registration,
+        initial_policy,
+        host_backend,
+        false,
+    )
+}
+
+/// Connects a host or controller to `KuKu Cloud` `/v1/signal` with optional `--handoff` fast-path
+/// registration (`fast_initial_register == true` skips blocking STUN before the initial
+/// `RegisterDevice` frame, then runs STUN in the background and invokes `trigger_reregister`).
+pub fn spawn_cloud_mesh_agent_with_options(
+    cloud_base_url: impl Into<String>,
+    access_token: impl Into<String>,
+    registration: MeshDeviceRegistration,
+    host_backend: Option<Arc<dyn RemoteHostBackend>>,
+    fast_initial_register: bool,
+) -> Result<CloudMeshHandle, String> {
+    let base = cloud_base_url.into();
+    let tok = access_token.into();
+    if base.trim().is_empty() {
+        return Err("cloud_base_url must not be empty".into());
+    }
+    if tok.trim().is_empty() {
+        return Err("access_token must not be empty".into());
+    }
+    let initial_policy = host_backend
+        .as_ref()
+        .map(|b| b.entitlement_policy())
+        .unwrap_or_default();
+    Ok(spawn_cloud_mesh_agent_inner(
+        base,
+        tok,
+        registration,
+        initial_policy,
+        host_backend,
+        fast_initial_register,
+    ))
+}
+
+fn spawn_cloud_mesh_agent_inner(
+    cloud_base_url: String,
+    access_token: String,
+    registration: MeshDeviceRegistration,
+    initial_policy: EntitlementPolicy,
+    host_backend: Option<Arc<dyn RemoteHostBackend>>,
+    fast_initial_register: bool,
+) -> CloudMeshHandle {
     let nodes = Arc::new(RwLock::new(Vec::new()));
     let nodes_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let policy = Arc::new(RwLock::new(initial_policy));
@@ -5532,10 +5588,13 @@ pub fn spawn_cloud_mesh_agent(
     let last_error_task = Arc::clone(&last_error);
     let auth_expired_task = Arc::clone(&auth_expired);
     let registration_task = Arc::clone(&registration_state);
+    let reregister_tx_bg = reregister_tx.clone();
+    let shutdown_rx_bg = shutdown_tx.subscribe();
 
     crate::spawn_detached("KuKu Cloud-signal", async move {
         let mut net_wake_rx = global_network_wake_sender().subscribe();
         let mut origin_idx: usize = 0;
+        let mut fast_initial_pending = fast_initial_register;
         loop {
             if *shutdown_rx.borrow() {
                 break;
@@ -5595,14 +5654,50 @@ pub fn spawn_cloud_mesh_agent(
                     reg_now.requires_pin = b.requires_pin();
                 }
                 if reg_now.krp_port > 0 {
-                    let (lan_list, wan_list) = collect_host_signal_addrs(
-                        &active_base_url,
-                        reg_now.krp_port,
-                        &initial_wan_addrs,
-                    )
-                    .await;
-                    reg_now.lan_addrs = lan_list;
-                    reg_now.wan_addrs = wan_list;
+                    if fast_initial_pending {
+                        fast_initial_pending = false;
+                        let lan_list = crate::discovery::detect_local_lan_ips(reg_now.krp_port);
+                        let mut wan_list = initial_wan_addrs.clone();
+                        for a in &lan_list {
+                            if a.starts_with('[') && !wan_list.contains(a) {
+                                wan_list.push(a.clone());
+                            }
+                        }
+                        reg_now.lan_addrs = lan_list;
+                        reg_now.wan_addrs = wan_list;
+
+                        let stun_base_url = active_base_url.clone();
+                        let stun_port = reg_now.krp_port;
+                        let stun_seed_wan = initial_wan_addrs.clone();
+                        let stun_reg_state = Arc::clone(&registration_task);
+                        let stun_reregister_tx = reregister_tx_bg.clone();
+                        let stun_shutdown_rx = shutdown_rx_bg.clone();
+                        tokio::spawn(async move {
+                            let (lan_full, wan_full) = collect_host_signal_addrs(
+                                &stun_base_url,
+                                stun_port,
+                                &stun_seed_wan,
+                            )
+                            .await;
+                            if *stun_shutdown_rx.borrow() {
+                                return;
+                            }
+                            if let Ok(mut rg) = stun_reg_state.write() {
+                                rg.lan_addrs = lan_full;
+                                rg.wan_addrs = wan_full;
+                            }
+                            stun_reregister_tx.send_modify(|v| *v = v.wrapping_add(1));
+                        });
+                    } else {
+                        let (lan_list, wan_list) = collect_host_signal_addrs(
+                            &active_base_url,
+                            reg_now.krp_port,
+                            &initial_wan_addrs,
+                        )
+                        .await;
+                        reg_now.lan_addrs = lan_list;
+                        reg_now.wan_addrs = wan_list;
+                    }
                 }
                 if let Ok(mut rg) = registration_task.write() {
                     rg.lan_addrs = reg_now.lan_addrs.clone();
@@ -6131,6 +6226,8 @@ pub fn spawn_cloud_mesh_agent(
                                 reg_now.display_name = latest.display_name.clone();
                                 reg_now.requires_pin = latest.requires_pin;
                                 reg_now.targets = latest.targets.clone();
+                                reg_now.lan_addrs = latest.lan_addrs.clone();
+                                reg_now.wan_addrs = latest.wan_addrs.clone();
                             }
                             if let Some(ref b) = host_backend {
                                 reg_now.targets = b.list_targets();
@@ -7438,6 +7535,152 @@ mod tests {
             accept_count.load(std::sync::atomic::Ordering::SeqCst),
             1,
             "in-place rename must reuse the active signal WebSocket without reconnect"
+        );
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn fast_initial_register_registers_immediately_and_supports_trigger_reregister() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let reg_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let reg_count_srv = Arc::clone(&reg_count);
+
+        tokio::spawn(async move {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 2048];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
+            let req_text = String::from_utf8_lossy(&req_buf);
+            let sec_key = req_text
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if k.trim().eq_ignore_ascii_case("sec-websocket-key") {
+                        Some(v.trim().to_owned())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap();
+            let accept_hdr = crate::ws::compute_ws_accept_key(&sec_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept_hdr}\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let mut rx_buf = Vec::new();
+            let mut rx_frag = None;
+            let mut buf = [0u8; 4096];
+            loop {
+                while let Ok(Some(frame)) = crate::ws::try_pop_ws_frame_stateful(&mut rx_buf, &mut rx_frag) {
+                    match frame {
+                        crate::ws::WsFrame::Text(txt) => {
+                            if let Ok(SignalEnvelope::RegisterDevice { registration, .. }) =
+                                serde_json::from_str::<SignalEnvelope>(&txt)
+                            {
+                                let count = reg_count_srv
+                                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                                    + 1;
+                                let snap = SignalEnvelope::DirectorySnapshot {
+                                    nodes: vec![MeshNodeSummary {
+                                        device_id: registration.device_id,
+                                        user_id: "u-test".into(),
+                                        display_name: registration.display_name,
+                                        os_platform: registration.os_platform,
+                                        node_kind: registration.node_kind,
+                                        apk_flavor: registration.apk_flavor,
+                                        public_key_hex: Some(registration.public_key_hex),
+                                        krp_port: registration.krp_port,
+                                        lan_addrs: registration.lan_addrs,
+                                        wan_addrs: registration.wan_addrs,
+                                        requires_pin: registration.requires_pin,
+                                        online: true,
+                                        last_seen_ms: now_epoch_ms(),
+                                        targets: registration.targets,
+                                    }],
+                                };
+                                let json = serde_json::to_string(&snap).unwrap();
+                                let _ = crate::ws::write_ws_frame(
+                                    &mut writer,
+                                    0x1,
+                                    json.as_bytes(),
+                                    false,
+                                )
+                                .await;
+                                if count >= 2 {
+                                    return;
+                                }
+                            }
+                        }
+                        crate::ws::WsFrame::Ping(p) => {
+                            let _ = crate::ws::write_ws_frame(&mut writer, 0xA, &p, false).await;
+                        }
+                        crate::ws::WsFrame::Close => return,
+                        _ => {}
+                    }
+                }
+                let n = reader.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                rx_buf.extend_from_slice(&buf[..n]);
+            }
+        });
+
+        let reg = MeshDeviceRegistration {
+            device_id: "dev-fast-handoff".into(),
+            display_name: "FastHandoffHost".into(),
+            os_platform: "macos".into(),
+            node_kind: RemoteNodeKind::MacOsDesktop,
+            apk_flavor: None,
+            public_key_hex: String::new(),
+            krp_port: 17582,
+            lan_addrs: vec![],
+            wan_addrs: vec![],
+            requires_pin: false,
+            targets: vec![],
+        };
+        let t0 = Instant::now();
+        let handle = spawn_cloud_mesh_agent_with_options(
+            format!("http://127.0.0.1:{port}"),
+            "tok-fast",
+            reg,
+            None,
+            true,
+        )
+        .expect("spawn_cloud_mesh_agent_with_options");
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while handle.nodes_revision() == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            handle.nodes_revision() >= 1,
+            "fast_initial_register must publish initial DirectorySnapshot promptly (elapsed {:?})",
+            t0.elapsed()
+        );
+        let rev1 = handle.nodes_revision();
+        handle.trigger_reregister();
+
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while handle.nodes_revision() <= rev1 && Instant::now() < deadline2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            reg_count.load(std::sync::atomic::Ordering::SeqCst) >= 2,
+            "trigger_reregister / background STUN must push second RegisterDevice"
         );
         handle.shutdown();
     }

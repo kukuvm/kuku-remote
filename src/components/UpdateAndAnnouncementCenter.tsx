@@ -415,21 +415,89 @@ export function useOfficialAnnouncementsState(enabled = true) {
   };
 }
 
+async function checkSessionActiveForUiHot(hasActiveRemoteSession?: boolean): Promise<boolean> {
+  if (hasActiveRemoteSession) return true;
+  try {
+    const hosts = await remoteApi.listConnectedHosts();
+    return hosts.some((h) => h.connected);
+  } catch {
+    return false;
+  }
+}
+
+function UiHotReadyReloadBanner({
+  version,
+  t,
+  onLater,
+  onReloadNow,
+}: {
+  version: string;
+  t: (key: string, params?: Record<string, string | number>) => string;
+  onLater: () => void;
+  onReloadNow: () => void;
+}) {
+  return (
+    <div
+      style={{
+        padding: "10px 12px",
+        borderRadius: 9,
+        background: "rgba(34, 197, 94, 0.12)",
+        border: "1px solid rgba(34, 197, 94, 0.38)",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: 10,
+        flexWrap: "wrap",
+      }}
+    >
+      <div style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+        <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--online-text)" }}>
+          {t("proHome.updUiHotReadyTitle", { version })}
+        </span>
+        <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+          {t("proHome.updUiHotReadyDesc")}
+        </span>
+      </div>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <button
+          type="button"
+          className="kr-btn"
+          style={{ height: 28, minHeight: 28, fontSize: 11.5, padding: "0 10px" }}
+          onClick={onLater}
+        >
+          {t("proHome.updReloadLaterBtn")}
+        </button>
+        <button
+          type="button"
+          className="kr-btn primary"
+          style={{ height: 28, minHeight: 28, fontSize: 11.5, padding: "0 10px" }}
+          onClick={onReloadNow}
+        >
+          {t("proHome.updReloadNowBtn")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 export function StartupUpdateAndAnnouncementPopups({
   enabled,
   language,
   t,
   onShowToast,
+  hasActiveRemoteSession = false,
 }: {
   enabled: boolean;
   language: string;
   t: (key: string, params?: Record<string, string | number>) => string;
   onShowToast: (msg: string) => void;
+  hasActiveRemoteSession?: boolean;
 }) {
   const isZh = language.toLowerCase().startsWith("zh");
   const [updatePrompt, setUpdatePrompt] = useState<AppUpdateCheckView | null>(null);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string | null>(null);
+  const [pendingUiHotVersion, setPendingUiHotVersion] = useState<string | null>(null);
   const [progress, setProgress] = useAppUpdateProgress(updatePrompt?.latest_version);
   const resolvedChangelog = useResolvedTargetChangelog(updatePrompt);
 
@@ -466,7 +534,31 @@ export function StartupUpdateAndAnnouncementPopups({
     };
   }, [enabled]);
 
-  if (!enabled) return null;
+  if (!enabled && !pendingUiHotVersion) return null;
+
+  if (pendingUiHotVersion) {
+    return (
+      <div
+        className="kr-card"
+        style={{
+          position: "fixed",
+          right: 16,
+          bottom: 16,
+          width: "min(380px, calc(100vw - 32px))",
+          zIndex: 119,
+          padding: 10,
+          boxShadow: "0 14px 36px rgba(0, 0, 0, 0.42)",
+        }}
+      >
+        <UiHotReadyReloadBanner
+          version={pendingUiHotVersion}
+          t={t}
+          onLater={() => setPendingUiHotVersion(null)}
+          onReloadNow={() => window.location.reload()}
+        />
+      </div>
+    );
+  }
 
   const showUpdateModal =
     updatePrompt && updatePrompt.has_update && dismissedUpdateVer !== updatePrompt.latest_version;
@@ -583,9 +675,16 @@ export function StartupUpdateAndAnnouncementPopups({
                   .then((res) => {
                     if (res.startsWith("ui_hot_applied:")) {
                       const ver = res.slice("ui_hot_applied:".length);
-                      onShowToast(t("proHome.updUiHotAppliedToast", { version: ver }));
                       setDismissedUpdateVer(updatePrompt.latest_version);
-                      window.setTimeout(() => window.location.reload(), 350);
+                      void checkSessionActiveForUiHot(hasActiveRemoteSession).then((sessionActive) => {
+                        if (sessionActive) {
+                          setPendingUiHotVersion(ver);
+                          onShowToast(t("proHome.updUiHotReadyToast", { version: ver }));
+                        } else {
+                          onShowToast(t("proHome.updUiHotAppliedToast", { version: ver }));
+                          window.setTimeout(() => window.location.reload(), 350);
+                        }
+                      });
                       return;
                     }
                     if (res.startsWith("core_restarting:")) {
@@ -794,16 +893,19 @@ export function AppUpdateCard({
   language = "zh-CN",
   t,
   onShowToast,
+  hasActiveRemoteSession = false,
 }: {
   currentVersion: string;
   language?: string;
   t: (key: string, params?: Record<string, string | number>) => string;
   onShowToast?: (msg: string) => void;
+  hasActiveRemoteSession?: boolean;
 }) {
   const isZh = language.toLowerCase().startsWith("zh");
   const [checking, setChecking] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [updateInfo, setUpdateInfo] = useState<AppUpdateCheckView | null>(null);
+  const [pendingUiHotVersion, setPendingUiHotVersion] = useState<string | null>(null);
   const [progress, setProgress] = useAppUpdateProgress(updateInfo?.latest_version);
   const resolvedChangelog = useResolvedTargetChangelog(updateInfo);
 
@@ -848,7 +950,15 @@ export function AppUpdateCard({
           >
             {checking ? t("proHome.updCheckingBtn") : t("proHome.updCheckBtn")}
           </button>
-          {updateInfo?.has_update && (
+          {pendingUiHotVersion && (
+        <UiHotReadyReloadBanner
+          version={pendingUiHotVersion}
+          t={t}
+          onLater={() => setPendingUiHotVersion(null)}
+          onReloadNow={() => window.location.reload()}
+        />
+      )}
+      {updateInfo?.has_update && (
             <button
               type="button"
               className="kr-btn primary"
@@ -878,8 +988,15 @@ export function AppUpdateCard({
                   .then((res) => {
                     if (res.startsWith("ui_hot_applied:")) {
                       const ver = res.slice("ui_hot_applied:".length);
-                      onShowToast?.(t("proHome.updUiHotAppliedToast", { version: ver }));
-                      window.setTimeout(() => window.location.reload(), 350);
+                      void checkSessionActiveForUiHot(hasActiveRemoteSession).then((sessionActive) => {
+                        if (sessionActive) {
+                          setPendingUiHotVersion(ver);
+                          onShowToast?.(t("proHome.updUiHotReadyToast", { version: ver }));
+                        } else {
+                          onShowToast?.(t("proHome.updUiHotAppliedToast", { version: ver }));
+                          window.setTimeout(() => window.location.reload(), 350);
+                        }
+                      });
                       return;
                     }
                     if (res.startsWith("core_restarting:")) {
@@ -911,6 +1028,14 @@ export function AppUpdateCard({
           )}
         </div>
       </div>
+      {pendingUiHotVersion && (
+        <UiHotReadyReloadBanner
+          version={pendingUiHotVersion}
+          t={t}
+          onLater={() => setPendingUiHotVersion(null)}
+          onReloadNow={() => window.location.reload()}
+        />
+      )}
       {updateInfo?.has_update && (
         <>
           <div style={{ fontSize: 12, color: "var(--online-text)" }}>

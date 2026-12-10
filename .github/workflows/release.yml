@@ -657,8 +657,14 @@ jobs:
       - build-linux-arm64-agent
       - build-android-flavors
     if: >-
-      !failure() && !cancelled() && (
-        needs.gate-and-ui.result == 'success'
+      always() &&
+      needs.gate-and-ui.result == 'success' && (
+        needs.build-macos-arm64.result == 'success' ||
+        needs.build-ios-arm64.result == 'success' ||
+        needs.build-windows-x64.result == 'success' ||
+        needs.build-linux-x64.result == 'success' ||
+        needs.build-linux-arm64-agent.result == 'success' ||
+        needs.build-android-flavors.result == 'success'
       )
     runs-on: ubuntu-24.04
     permissions:
@@ -720,11 +726,25 @@ jobs:
         with:
           subject-path: "release-files/*"
 
-      - name: Publish to GitHub Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ needs.gate-and-ui.outputs.tag }}
-          name: "KuKu Remote ${{ needs.gate-and-ui.outputs.tag }}"
-          body_path: release-body.md
-          generate_release_notes: true
-          files: release-files/*
+      - name: Publish to GitHub Releases (with retry for transient HTTP/2 resets)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate-and-ui.outputs.tag }}
+          REL_TITLE: "KuKu Remote ${{ needs.gate-and-ui.outputs.tag }}"
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              if gh release edit "$TAG" --title "$REL_TITLE" --notes-file release-body.md && \
+                 gh release upload "$TAG" release-files/* --clobber; then
+                exit 0
+              fi
+            else
+              if gh release create "$TAG" release-files/* --title "$REL_TITLE" --notes-file release-body.md --generate-notes; then
+                exit 0
+              fi
+            fi
+            echo "WARN: GitHub Release upload attempt $attempt failed; retrying in 8s..." >&2
+            sleep 8
+          done
+          exit 1

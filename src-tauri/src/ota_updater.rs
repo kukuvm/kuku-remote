@@ -217,7 +217,13 @@ pub fn sweep_stale_ota_artifacts_in_dirs(exe_dir: Option<&Path>, data_dir: Optio
                     continue;
                 };
                 let lower = name.to_ascii_lowercase();
-                if (lower.contains(".part.") || lower.ends_with(".staging")) && path.is_file() {
+                if (lower.contains(".part.")
+                    || lower.ends_with(".staging")
+                    || lower.ends_with(".staging.exe")
+                    || (lower.starts_with("core-patch-") && lower.ends_with(".pkg"))
+                    || (lower.starts_with("ui-bundle-") && lower.ends_with(".tar.gz")))
+                    && path.is_file()
+                {
                     let _ = std::fs::remove_file(&path);
                 }
             }
@@ -1156,12 +1162,15 @@ async fn download_ota_parallel_ranges(
         let prog_cb = std::sync::Arc::clone(&on_progress);
 
         workers.spawn(async move {
-            let mut resp = cli
-                .get(&target_url)
-                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-                .send()
-                .await
-                .map_err(|e| format!("并发分片 #{idx} 请求失败: {e}"))?;
+            let mut resp = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                cli.get(&target_url)
+                    .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                    .send(),
+            )
+            .await
+            .map_err(|_| format!("并发分片 #{idx} 请求超时"))?
+            .map_err(|e| format!("并发分片 #{idx} 请求失败: {e}"))?;
             if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
                 return Err(format!(
                     "并发分片 #{idx} 未返回 206 Partial Content (实际 {})",
@@ -1243,10 +1252,26 @@ async fn download_ota_parallel_ranges(
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 workers.abort_all();
+                while workers.join_next().await.is_some() {}
+                for _ in 0..100 {
+                    if std::sync::Arc::strong_count(&shared_file) <= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                drop(shared_file);
                 return Err(err);
             }
             Err(join_err) => {
                 workers.abort_all();
+                while workers.join_next().await.is_some() {}
+                for _ in 0..100 {
+                    if std::sync::Arc::strong_count(&shared_file) <= 1 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                drop(shared_file);
                 return Err(format!("并发下载工作协程异常: {join_err}"));
             }
         }
@@ -1444,7 +1469,8 @@ async fn download_verified_ota_artifact_unboxed(
     on_progress(0, 0, 0);
     let primary_client = build_ota_http_client(false)?;
 
-    // Probe 1-byte Range (`bytes=0-0`); if system proxy hangs/fails, transparently retry `no_proxy()`.
+    // Probe 1-byte Range (`bytes=0-0`); if system proxy hangs, fails, or returns 5xx (`500/502/503`),
+    // transparently retry `no_proxy()` (`direct`).
     let (dl_client, probe_resp_opt) = match tokio::time::timeout(
         std::time::Duration::from_millis(4_500),
         primary_client
@@ -1454,7 +1480,7 @@ async fn download_verified_ota_artifact_unboxed(
     )
     .await
     {
-        Ok(Ok(r)) => (primary_client, Some(r)),
+        Ok(Ok(r)) if !r.status().is_server_error() => (primary_client, Some(r)),
         _ => {
             let direct = build_ota_http_client(true)?;
             match tokio::time::timeout(
@@ -1540,15 +1566,22 @@ async fn download_verified_ota_artifact_unboxed(
 
     let single_resp = match reusable_full_200 {
         Some(r) => r,
-        None => match dl_client.get(&resolved_url).send().await {
-            Ok(r) if r.status().is_success() => r,
+        None => match tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            dl_client.get(&resolved_url).send(),
+        )
+        .await
+        {
+            Ok(Ok(r)) if r.status().is_success() => r,
             _ => {
                 let direct = build_ota_http_client(true)?;
-                let r2 = direct
-                    .get(clean_url)
-                    .send()
-                    .await
-                    .map_err(|e| format!("下载更新包失败: {e}"))?;
+                let r2 = tokio::time::timeout(
+                    std::time::Duration::from_secs(25),
+                    direct.get(clean_url).send(),
+                )
+                .await
+                .map_err(|_| "下载更新包请求超时".to_owned())?
+                .map_err(|e| format!("下载更新包失败: {e}"))?;
                 if !r2.status().is_success() {
                     return Err(format!("下载更新包返回 HTTP {}", r2.status()));
                 }
@@ -1797,7 +1830,11 @@ async fn download_and_stage_ui_bundle_unboxed(
         return Err(err);
     }
 
-    kuku_proto::set_active_ota_ui_version(Some(clean_ver.clone()));
+    // Only reflect the staged hot UI version in `app_display_version()` for interactive updates
+    // ready for immediate reload, NOT during silent background prefetch (`app == None`).
+    if app.is_some() {
+        kuku_proto::set_active_ota_ui_version(Some(clean_ver.clone()));
+    }
     emit_app_update_progress(
         app,
         "done",
@@ -2071,43 +2108,55 @@ fn swap_windows_core_exe_with_service_refresh(
     target_exe: &Path,
     new_version: &str,
 ) -> Result<(), std::io::Error> {
-    let exe_dir = target_exe.parent().ok_or_else(|| {
+    let clean_target_str =
+        crate::autostart::normalize_windows_exe_path(&target_exe.to_string_lossy());
+    let clean_target_exe = PathBuf::from(&clean_target_str);
+    let clean_staged_str =
+        crate::autostart::normalize_windows_exe_path(&staged_source_exe.to_string_lossy());
+    let clean_staged_exe = PathBuf::from(&clean_staged_str);
+
+    let exe_dir = clean_target_exe.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing exe parent dir")
     })?;
     let dir_staging = exe_dir.join("kuku-remote-app.staging.exe");
     let old_exe = exe_dir.join("kuku-remote-app.old.exe");
 
     // Copy into target_dir so the new binary cleanly inherits Program Files NTFS ACLs!
-    fs::copy(staged_source_exe, &dir_staging)?;
+    fs::copy(&clean_staged_exe, &dir_staging)?;
 
     let svc_status = crate::win_service::get_windows_prelogin_status();
     if svc_status.service_running {
-        let _ = crate::win_service::stop_and_wait_windows_service_stopped(5_000);
+        let _ = crate::win_service::stop_and_wait_windows_service_stopped(2_500);
     }
 
     let _ = fs::remove_file(&old_exe);
-    if let Err(e) = fs::rename(target_exe, &old_exe) {
+    if let Err(e) = fs::rename(&clean_target_exe, &old_exe) {
         let _ = fs::remove_file(&dir_staging);
+        if svc_status.service_running {
+            let _ = crate::win_service::start_and_wait_windows_service_running(0);
+        }
         return Err(e);
     }
-    if let Err(e) = fs::rename(&dir_staging, target_exe) {
-        let _ = fs::rename(&old_exe, target_exe);
+    if let Err(e) = fs::rename(&dir_staging, &clean_target_exe) {
+        let _ = fs::rename(&old_exe, &clean_target_exe);
+        if svc_status.service_running {
+            let _ = crate::win_service::start_and_wait_windows_service_running(0);
+        }
         return Err(e);
     }
 
     if svc_status.service_installed {
-        let clean_exe =
-            crate::autostart::normalize_windows_exe_path(&target_exe.to_string_lossy());
         let stamp_path = PathBuf::from(crate::win_service::WINDOWS_SYSTEM_HOST_DATA_DIR)
             .join("service_stamp.json");
         let stamp = serde_json::json!({
             "version": new_version,
-            "exe": clean_exe,
+            "exe": clean_target_str,
         });
         if let Ok(bytes) = serde_json::to_vec(&stamp) {
             let _ = fs::write(&stamp_path, bytes);
         }
-        let _ = crate::win_service::start_and_wait_windows_service_running(3_500);
+        // Trigger StartServiceW without blocking the offline relaunch critical path for 3.5s.
+        let _ = crate::win_service::start_and_wait_windows_service_running(0);
     }
     Ok(())
 }
@@ -2132,6 +2181,95 @@ pub fn run_elevated_windows_core_ota_helper(
         Ok(()) => 0,
         Err(_) => 1,
     }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn trigger_handoff_broadcast(
+    app: &tauri::AppHandle,
+    new_version: &str,
+    estimated_ms: u32,
+) -> bool {
+    #[cfg(feature = "role-agent")]
+    {
+        use tauri::Manager;
+        let Some(st) = app.try_state::<crate::RemoteAppState>() else {
+            return false;
+        };
+        if !st.agent_backend.has_active_controller_sessions() {
+            return false;
+        }
+        let mut preferred_endpoints = st.agent_backend.lan_addrs_if_listening();
+        if preferred_endpoints.is_empty() {
+            let bound_port = st.agent_backend.krp_port();
+            let port = if bound_port > 0 {
+                bound_port
+            } else {
+                kuku_proto::DEFAULT_KRP_PORT
+            };
+            preferred_endpoints = kuku_remote::detect_local_lan_ips(port);
+        }
+        let clean_ver = new_version.trim().trim_start_matches(['v', 'V']);
+        matches!(
+            st.agent_backend.prepare_and_broadcast_handoff(
+                clean_ver,
+                estimated_ms,
+                preferred_endpoints,
+            ),
+            Ok(notified) if notified > 0
+        )
+    }
+    #[cfg(not(feature = "role-agent"))]
+    {
+        let _ = (app, new_version, estimated_ms);
+        false
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn stop_host_network_handles(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    let Some(st) = app.try_state::<crate::RemoteAppState>() else {
+        return;
+    };
+    #[cfg(feature = "role-agent")]
+    st.agent_backend.stop_lan_listener();
+    if let Ok(mut ch) = st.cloud_handle.lock()
+        && let Some(prev) = ch.take()
+    {
+        prev.shutdown();
+    }
+    if let Ok(mut sh) = st.standby_sh_shutdown.lock()
+        && let Some(prev) = sh.take()
+    {
+        let _ = prev.send(true);
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn prepare_core_patch_handoff_before_spawn(
+    app: &tauri::AppHandle,
+    new_version: &str,
+    estimated_ms: u32,
+) -> bool {
+    let handoff_broadcast = trigger_handoff_broadcast(app, new_version, estimated_ms);
+    if handoff_broadcast {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+    }
+    stop_host_network_handles(app);
+    handoff_broadcast
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) async fn prepare_pre_installer_handoff(
+    app: &tauri::AppHandle,
+    new_version: &str,
+    estimated_ms: u32,
+) {
+    let handoff_broadcast = trigger_handoff_broadcast(app, new_version, estimated_ms);
+    if handoff_broadcast {
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    }
+    stop_host_network_handles(app);
 }
 
 #[cfg(target_os = "windows")]
@@ -2216,6 +2354,7 @@ fn apply_windows_core_patch_in_place(
         0,
         "更新完成，正在自动重启...",
     );
+    let handoff_active = prepare_core_patch_handoff_before_spawn(app, new_version, 1200);
     crate::desktop_tray::mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
     crate::desktop_host::release_single_instance_mutex();
@@ -2227,9 +2366,12 @@ fn apply_windows_core_patch_in_place(
     }
     // Relaunch directly from the current user-session process so the new version opens immediately
     // with the user's normal desktop token (zero extra icon clicks or elevated-session quirks).
-    let _ = std::process::Command::new(&cur_exe)
-        .arg("--ota-relaunch")
-        .spawn();
+    let mut cmd = std::process::Command::new(&cur_exe);
+    cmd.arg("--ota-relaunch");
+    if handoff_active {
+        cmd.arg("--handoff");
+    }
+    let _ = cmd.spawn();
     app.exit(0);
     Ok(())
 }
@@ -2343,14 +2485,18 @@ fn apply_macos_core_patch_in_place(
         0,
         "更新完成，正在自动重启...",
     );
+    let handoff_active = prepare_core_patch_handoff_before_spawn(app, new_version, 1200);
     crate::desktop_tray::mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
     crate::desktop_host::release_single_instance_mutex();
-    let _ = std::process::Command::new("/usr/bin/open")
-        .args(["-n"])
+    let mut cmd = std::process::Command::new("/usr/bin/open");
+    cmd.args(["-n"])
         .arg(&app_bundle)
-        .args(["--args", "--ota-relaunch"])
-        .spawn();
+        .args(["--args", "--ota-relaunch"]);
+    if handoff_active {
+        cmd.arg("--handoff");
+    }
+    let _ = cmd.spawn();
     app.exit(0);
     Ok(())
 }
@@ -2431,12 +2577,16 @@ fn apply_linux_core_patch_in_place(
         0,
         "更新完成，正在自动重启...",
     );
+    let handoff_active = prepare_core_patch_handoff_before_spawn(app, new_version, 1200);
     crate::desktop_tray::mark_quitting();
     kuku_proto::mark_clean_process_exit(data_dir);
     crate::desktop_host::release_single_instance_mutex();
-    let _ = std::process::Command::new(&target_bin)
-        .arg("--ota-relaunch")
-        .spawn();
+    let mut cmd = std::process::Command::new(&target_bin);
+    cmd.arg("--ota-relaunch");
+    if handoff_active {
+        cmd.arg("--handoff");
+    }
+    let _ = cmd.spawn();
     app.exit(0);
     Ok(())
 }
@@ -2494,6 +2644,529 @@ pub fn spawn_background_ui_ota_prefetch(
                 .await;
             }
         });
+    }
+}
+
+#[cfg(feature = "role-agent")]
+fn resolve_official_update_cloud_base_url(raw: &str) -> String {
+    let clean = raw.trim().trim_end_matches('/').to_ascii_lowercase();
+    if matches!(
+        clean.as_str(),
+        "https://api.kukuvm.com"
+            | "https://cloud.kukuvm.com"
+            | "https://control-remote.kukuvm.com"
+    ) {
+        return raw.trim().trim_end_matches('/').to_owned();
+    }
+    if cfg!(any(test, debug_assertions))
+        && (clean.starts_with("http://127.0.0.1") || clean.starts_with("http://localhost"))
+    {
+        return raw.trim().trim_end_matches('/').to_owned();
+    }
+    kuku_proto::DEFAULT_OFFICIAL_CLOUD_URL.to_owned()
+}
+
+#[cfg(feature = "role-agent")]
+fn format_remote_update_changelog(
+    entry: Option<&kuku_proto::PublicChangelogEntry>,
+) -> Option<String> {
+    let c = entry?;
+    let title = if !c.title_zh.trim().is_empty() {
+        c.title_zh.trim()
+    } else {
+        c.title_en.trim()
+    };
+    let items = if !c.items_zh.is_empty() {
+        &c.items_zh
+    } else {
+        &c.items_en
+    };
+    let mut out = String::new();
+    if !title.is_empty() {
+        out.push_str(title);
+    }
+    for item in items.iter().take(6) {
+        let line = item.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("• ");
+        out.push_str(line);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+/// Security/authenticity OTA errors MUST fail closed and never silently downgrade to Tier 3.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn is_non_recoverable_ota_security_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    err.contains("OTA_DOWNGRADE_BLOCKED")
+        || lower.contains("invalid client ota ed25519 signature")
+        || lower.contains("ed25519")
+        || lower.contains("sha-256")
+        || lower.contains("sha256")
+        || lower.contains("codesign")
+        || err.contains("代码签名")
+        || err.contains("签名 Identifier")
+}
+
+/// Checks whether a newer OTA or installer release is available for this controlled host (`docs/18`).
+#[cfg(feature = "role-agent")]
+pub(crate) async fn remote_check_host_self_update(
+    data_dir: &Path,
+    cloud_base_url: &str,
+) -> Result<kuku_proto::KrpRpcMessage, (String, String)> {
+    if !is_split_ota_allowed() || is_community_build() {
+        let _ = (data_dir, cloud_base_url);
+        return Err((
+            "remote_ota_unsupported".into(),
+            "当前设备或构建不支持远程检查主机更新".into(),
+        ));
+    }
+    let official_base = resolve_official_update_cloud_base_url(cloud_base_url);
+    let slot = crate::commands::current_update_platform_slot();
+    let native_ver = kuku_proto::native_build_version();
+    let effective_ver = kuku_proto::app_display_version();
+    let view = kuku_remote::CloudClient::new(&official_base)
+        .check_smart_app_update(
+            "kuku-remote",
+            slot,
+            &native_ver,
+            &effective_ver,
+            kuku_proto::KUKU_REMOTE_IPC_ABI,
+            is_split_ota_allowed(),
+        )
+        .await
+        .map_err(|e| ("ota_check_failed".to_owned(), e))?;
+    if !view.has_update {
+        return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+            current_version: effective_ver,
+            latest_version: Some(view.latest_version).filter(|s| !s.is_empty()),
+            update_mode: "none".into(),
+            stage: "idle".into(),
+            percent: 100,
+            file_size_bytes: 0,
+            changelog: None,
+            detail: "当前已是最新版本".into(),
+        });
+    }
+    let update_mode = if view.update_mode.trim().is_empty() {
+        "full_installer".to_owned()
+    } else {
+        view.update_mode.clone()
+    };
+    let file_size_bytes = match update_mode.as_str() {
+        "ui_hot" => view
+            .ota_ui_bundle
+            .as_ref()
+            .map(|b| b.file_size_bytes)
+            .unwrap_or(view.file_size_bytes),
+        "core_silent" => view
+            .ota_core_patch
+            .as_ref()
+            .map(|p| p.file_size_bytes)
+            .unwrap_or(view.file_size_bytes),
+        _ => view.file_size_bytes,
+    };
+    let clean_latest = view
+        .latest_version
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_owned();
+    let already_staged_ui =
+        update_mode == "ui_hot" && data_dir.join("hot_ui").join(format!("v{clean_latest}")).is_dir();
+    let changelog = format_remote_update_changelog(view.target_changelog.as_ref());
+    Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+        current_version: effective_ver,
+        latest_version: Some(clean_latest),
+        update_mode,
+        stage: "available".into(),
+        percent: if already_staged_ui { 100 } else { 0 },
+        file_size_bytes,
+        changelog,
+        detail: if already_staged_ui {
+            "新版前端热更新包已就绪".into()
+        } else {
+            String::new()
+        },
+    })
+}
+
+/// Triggers an in-session remote host self-update (`ui_hot` 0ms / `core_silent` <=1.5s handoff /
+/// Tier 3 installer handoff) from a connected controller (`docs/18`).
+#[cfg(feature = "role-agent")]
+pub(crate) async fn remote_trigger_host_self_update(
+    app: Option<tauri::AppHandle>,
+    agent_backend: std::sync::Arc<crate::agent_host::LocalAgentHostBackend>,
+    data_dir: std::path::PathBuf,
+    cloud_base_url: String,
+    target_version: Option<String>,
+    allow_restart: bool,
+) -> Result<kuku_proto::KrpRpcMessage, (String, String)> {
+    if !is_split_ota_allowed() || is_community_build() {
+        let _ = (
+            app,
+            agent_backend,
+            data_dir,
+            cloud_base_url,
+            target_version,
+            allow_restart,
+        );
+        return Err((
+            "remote_ota_unsupported".into(),
+            "当前设备或构建不支持远程触发主机自更新".into(),
+        ));
+    }
+    if agent_backend.is_shield_paused() {
+        return Err((
+            "agent_shield_paused".into(),
+            "被控端当前处于隐私暂停状态，拒绝远程自更新".into(),
+        ));
+    }
+
+    #[cfg(target_os = "ios")]
+    {
+        let _ = (
+            app,
+            data_dir,
+            cloud_base_url,
+            target_version,
+            allow_restart,
+        );
+        Err((
+            "remote_ota_unsupported".into(),
+            "iOS 客户端需通过 App Store / TestFlight 更新".into(),
+        ))
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let official_base = resolve_official_update_cloud_base_url(&cloud_base_url);
+        let slot = crate::commands::current_update_platform_slot();
+        let native_ver = kuku_proto::native_build_version();
+        let effective_ver = kuku_proto::app_display_version();
+        let info = kuku_remote::CloudClient::new(&official_base)
+            .check_smart_app_update(
+                "kuku-remote",
+                slot,
+                &native_ver,
+                &effective_ver,
+                kuku_proto::KUKU_REMOTE_IPC_ABI,
+                is_split_ota_allowed(),
+            )
+            .await
+            .map_err(|e| ("ota_check_failed".to_owned(), e))?;
+
+        if !info.has_update {
+            return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                current_version: effective_ver,
+                latest_version: Some(info.latest_version).filter(|s| !s.is_empty()),
+                update_mode: "none".into(),
+                stage: "idle".into(),
+                percent: 100,
+                file_size_bytes: 0,
+                changelog: None,
+                detail: "当前已是最新版本".into(),
+            });
+        }
+
+        let clean_latest = info
+            .latest_version
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .to_owned();
+        if let Some(req_ver) = target_version
+            .as_deref()
+            .map(|s| s.trim().trim_start_matches(['v', 'V']))
+            .filter(|s| !s.is_empty())
+            && req_ver != clean_latest
+        {
+            return Err((
+                "ota_version_mismatch".into(),
+                format!("目标版本已变更为 {clean_latest}（请求 {req_ver}）"),
+            ));
+        }
+
+        let changelog = format_remote_update_changelog(info.target_changelog.as_ref());
+
+        // 1. Tier 1: Zero-disconnect `UI OTA`
+        if info.update_mode == "ui_hot"
+            && let Some(ref bundle) = info.ota_ui_bundle
+        {
+            let applied_ver = download_and_stage_ui_bundle(
+                app.as_ref(),
+                &data_dir,
+                &official_base,
+                bundle,
+                &info.authority_pubkey_hex,
+            )
+            .await
+            .map_err(|e| ("ota_apply_failed".to_owned(), e))?;
+            return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                current_version: effective_ver,
+                latest_version: Some(applied_ver),
+                update_mode: "ui_hot".into(),
+                stage: "applied".into(),
+                percent: 100,
+                file_size_bytes: bundle.file_size_bytes,
+                changelog,
+                detail: "前端界面热更新已完成（远程控制会话零中断）".into(),
+            });
+        }
+
+        // 2. Tier 2: Desktop `Core Silent OTA` with <=1.5s seamless session handoff
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        let info = if info.update_mode == "core_silent"
+            && let Some(ref patch) = info.ota_core_patch
+        {
+            if !allow_restart {
+                return Err((
+                    "restart_not_allowed".into(),
+                    "核心补丁需要平滑重启被控端进程，当前请求未允许重启".into(),
+                ));
+            }
+            let Some(ref app_handle) = app else {
+                return Err((
+                    "headless_restart_unsupported".into(),
+                    "无界面宿主模式暂不支持触发重启类自更新".into(),
+                ));
+            };
+            match download_and_apply_desktop_core_patch(
+                app_handle,
+                &data_dir,
+                &official_base,
+                patch,
+                &info.authority_pubkey_hex,
+            )
+            .await
+            {
+                Ok(_) => {
+                    return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                        current_version: effective_ver,
+                        latest_version: Some(clean_latest),
+                        update_mode: "core_silent".into(),
+                        stage: "handoff_ready".into(),
+                        percent: 100,
+                        file_size_bytes: patch.file_size_bytes,
+                        changelog,
+                        detail: "核心补丁已就绪，正在执行无感会话交接重启".into(),
+                    });
+                }
+                Err(core_err) => {
+                    if is_non_recoverable_ota_security_error(&core_err) {
+                        return Err(("ota_security_rejected".to_owned(), core_err));
+                    }
+                    if let Ok(full_fallback) = kuku_remote::CloudClient::new(&official_base)
+                        .check_latest_release("kuku-remote", slot, &native_ver)
+                        .await
+                        && full_fallback.has_update
+                        && !full_fallback.download_url.trim().is_empty()
+                    {
+                        full_fallback
+                    } else {
+                        return Err(("ota_apply_failed".to_owned(), core_err));
+                    }
+                }
+            }
+        } else {
+            info
+        };
+
+        // 3. Tier 3: Full Baseline Installer
+        if info.download_url.trim().is_empty() {
+            return Err((
+                "ota_download_unavailable".into(),
+                "暂无当前平台的更新包下载地址".into(),
+            ));
+        }
+        let allow_loop =
+            official_base.contains("127.0.0.1") || official_base.contains("localhost");
+        let sha_clean = info.sha256.trim();
+        if !allow_loop && (sha_clean.len() != 64 || !sha_clean.chars().all(|c| c.is_ascii_hexdigit())) {
+            return Err((
+                "ota_security_rejected".into(),
+                "安装包缺少有效 SHA-256 校验摘要，出于安全原因拒绝远程安装".into(),
+            ));
+        }
+
+        let safe_name = if info.file_name.trim().is_empty() {
+            #[cfg(target_os = "android")]
+            {
+                format!("kuku-remote-update-{clean_latest}.apk")
+            }
+            #[cfg(not(target_os = "android"))]
+            {
+                format!("kuku-remote-update-{clean_latest}")
+            }
+        } else {
+            Path::new(info.file_name.trim())
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("kuku-remote-update.bin")
+                .to_owned()
+        };
+        let dest = data_dir.join("updates").join(&safe_name);
+        let ver_for_prog = clean_latest.clone();
+        let app_for_prog = app.clone();
+        let saved = download_verified_ota_artifact_with_progress(
+            &info.download_url,
+            &info.sha256,
+            &dest,
+            move |dl, tot, bps| {
+                emit_app_update_progress(
+                    app_for_prog.as_ref(),
+                    "downloading",
+                    &ver_for_prog,
+                    dl,
+                    tot,
+                    bps,
+                    "正在高速下载完整更新安装包...",
+                );
+            },
+        )
+        .await
+        .map_err(|e| ("ota_download_failed".to_owned(), e))?;
+
+        #[cfg(target_os = "windows")]
+        {
+            if !allow_restart {
+                return Err((
+                    "restart_not_allowed".into(),
+                    "完整安装包升级需要重启被控端进程，当前请求未允许重启".into(),
+                ));
+            }
+            let Some(ref app_handle) = app else {
+                return Err((
+                    "headless_restart_unsupported".into(),
+                    "无界面宿主模式暂不支持静默安装重启".into(),
+                ));
+            };
+            let lower_name = saved.to_string_lossy().to_ascii_lowercase();
+            if lower_name.ends_with(".exe") {
+                prepare_pre_installer_handoff(app_handle, &clean_latest, 4_500).await;
+                if launch_windows_installer_elevated_or_direct(&saved, "/S") {
+                    crate::desktop_tray::mark_quitting();
+                    kuku_proto::mark_clean_process_exit(&data_dir);
+                    crate::desktop_host::release_single_instance_mutex();
+                    app_handle.exit(0);
+                    return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                        current_version: effective_ver,
+                        latest_version: Some(clean_latest),
+                        update_mode: "full_installer".into(),
+                        stage: "handoff_ready".into(),
+                        percent: 100,
+                        file_size_bytes: info.file_size_bytes,
+                        changelog,
+                        detail: "已启动静默安装程序，等待更新后自动重连".into(),
+                    });
+                }
+            } else if lower_name.ends_with(".msi") {
+                let msi_quoted = saved.to_string_lossy().replace('"', "");
+                let relaunch_exe = std::env::current_exe()
+                    .ok()
+                    .map(|p| crate::autostart::normalize_windows_exe_path(&p.to_string_lossy()))
+                    .unwrap_or_else(|| r"%ProgramFiles%\KuKu Remote\kuku-remote-app.exe".to_owned());
+                let relaunch_quoted = relaunch_exe.replace('"', "");
+                let chain = format!(
+                    "/C msiexec.exe /i \"{msi_quoted}\" /passive /norestart && \"%WINDIR%\\explorer.exe\" \"{relaunch_quoted}\" --ota-relaunch --handoff"
+                );
+                prepare_pre_installer_handoff(app_handle, &clean_latest, 5_000).await;
+                if launch_windows_installer_elevated_or_direct(Path::new("cmd.exe"), &chain) {
+                    crate::desktop_tray::mark_quitting();
+                    kuku_proto::mark_clean_process_exit(&data_dir);
+                    crate::desktop_host::release_single_instance_mutex();
+                    app_handle.exit(0);
+                    return Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                        current_version: effective_ver,
+                        latest_version: Some(clean_latest),
+                        update_mode: "full_installer".into(),
+                        stage: "handoff_ready".into(),
+                        percent: 100,
+                        file_size_bytes: info.file_size_bytes,
+                        changelog,
+                        detail: "已启动 MSI 静默安装程序，等待更新后自动重连".into(),
+                    });
+                }
+            }
+            Err((
+                "ota_installer_launch_failed".into(),
+                "无法拉起 Windows 安装程序（用户取消 UAC 或文件不可执行）".into(),
+            ))
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            let _ = allow_restart;
+            if app.is_some() {
+                let _ = std::process::Command::new("/usr/bin/open")
+                    .arg(&saved)
+                    .spawn();
+            }
+            Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                current_version: effective_ver,
+                latest_version: Some(clean_latest),
+                update_mode: "full_installer".into(),
+                stage: "available".into(),
+                percent: 100,
+                file_size_bytes: info.file_size_bytes,
+                changelog,
+                detail: "macOS 完整安装包已下载完成，请在被控端窗口确认替换安装".into(),
+            })
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let _ = allow_restart;
+            #[cfg(unix)]
+            if safe_name.to_ascii_lowercase().ends_with(".appimage") {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&saved) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(0o755);
+                    let _ = fs::set_permissions(&saved, perms);
+                }
+            }
+            if app.is_some() {
+                let _ = std::process::Command::new("xdg-open").arg(&saved).spawn();
+            }
+            Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                current_version: effective_ver,
+                latest_version: Some(clean_latest),
+                update_mode: "full_installer".into(),
+                stage: "available".into(),
+                percent: 100,
+                file_size_bytes: info.file_size_bytes,
+                changelog,
+                detail: "Linux 完整安装包已下载完成，请在被控端确认安装".into(),
+            })
+        }
+
+        #[cfg(target_os = "android")]
+        {
+            let _ = allow_restart;
+            use tauri::Manager;
+            if let Some(ref app_handle) = app
+                && let Some(handle) = app_handle.try_state::<crate::KukuAndroidAgentHandle>()
+            {
+                let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
+                    "installApk",
+                    serde_json::json!({ "apkPath": saved.to_string_lossy() }),
+                );
+            }
+            Ok(kuku_proto::KrpRpcMessage::RemoteSelfUpdateStatus {
+                current_version: effective_ver,
+                latest_version: Some(clean_latest),
+                update_mode: "full_installer".into(),
+                stage: "applying".into(),
+                percent: 100,
+                file_size_bytes: info.file_size_bytes,
+                changelog,
+                detail: "Android 安装包已校验并拉起系统安装界面".into(),
+            })
+        }
     }
 }
 
@@ -2596,9 +3269,15 @@ mod tests {
         let tmp_state = data_dir.join("hot_ui/state.json.tmp");
         let live_state = data_dir.join("hot_ui/state.json");
         let part_pkg = data_dir.join("updates/core-patch.pkg.part.deadbeef");
+        let stale_win_stage = data_dir.join("updates/kuku-remote-app-core-0.1.8.0070.staging.exe");
+        let stale_core_pkg = data_dir.join("updates/core-patch-win-x64-0.1.8.0070.pkg");
+        let stale_ui_tgz = data_dir.join("updates/ui-bundle-0.1.8.0070.tar.gz");
         std::fs::write(&tmp_state, b"{}").unwrap();
         std::fs::write(&live_state, b"{\"healthy_confirmed\":true}").unwrap();
         std::fs::write(&part_pkg, b"partial").unwrap();
+        std::fs::write(&stale_win_stage, b"MZ-stale").unwrap();
+        std::fs::write(&stale_core_pkg, b"pkg-stale").unwrap();
+        std::fs::write(&stale_ui_tgz, b"tgz-stale").unwrap();
 
         sweep_stale_ota_artifacts_in_dirs(Some(&exe_dir), Some(&data_dir));
 
@@ -2618,6 +3297,9 @@ mod tests {
         assert!(!tmp_state.exists(), "state.json.tmp must be swept");
         assert!(live_state.is_file(), "state.json must remain untouched");
         assert!(!part_pkg.exists(), ".part.* download temp file must be swept");
+        assert!(!stale_win_stage.exists(), "updates/*.staging.exe must be swept");
+        assert!(!stale_core_pkg.exists(), "updates/core-patch-*.pkg must be swept");
+        assert!(!stale_ui_tgz.exists(), "updates/ui-bundle-*.tar.gz must be swept");
 
         let _ = std::fs::remove_dir_all(&base);
     }

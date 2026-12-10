@@ -181,6 +181,19 @@ pub struct ConnectedHostView {
     pub rtt_ms: u32,
     pub policy: EntitlementPolicy,
     pub targets: Vec<RemoteTargetSummary>,
+    #[serde(default)]
+    pub host_app_version: Option<String>,
+    #[serde(default)]
+    pub supports_remote_ota: bool,
+}
+
+#[derive(Clone)]
+pub struct HostHandoffGraceEntry {
+    pub expires_at_ms: u64,
+    pub handoff_token: String,
+    pub preferred_endpoints: Vec<String>,
+    pub monitor_id: String,
+    pub prev_client: Option<Arc<KrpRemoteClient>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -400,6 +413,8 @@ pub struct RemoteAppState {
     pub bookmarks: RwLock<Vec<SavedHostBookmark>>,
     pub authorized_leases: RwLock<HashMap<String, AuthorizedSessionLease>>,
     pub pending_auth_sealed_pins: Mutex<HashMap<String, (String, u64)>>,
+    pub handoff_grace: Mutex<HashMap<String, HostHandoffGraceEntry>>,
+    pub startup_handoff_armed: std::sync::atomic::AtomicBool,
     pub account: RwLock<AccountSessionView>,
     pub cloud_handle: Mutex<Option<CloudMeshHandle>>,
     pub qr_challenge: Arc<Mutex<Option<qr_login::ActiveDesktopQrChallenge>>>,
@@ -465,6 +480,99 @@ impl RemoteAppState {
         }
         if let Ok(mut g) = self.silent_upgrade_backoff.lock() {
             g.remove(trimmed);
+        }
+    }
+
+    pub fn record_handoff_grace(
+        &self,
+        host_id: &str,
+        handoff_token: String,
+        preferred_endpoints: Vec<String>,
+        monitor_id: String,
+        prev_client: Option<Arc<KrpRemoteClient>>,
+        ttl_ms: u64,
+    ) {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now_ms = now_epoch_ms();
+        if let Ok(mut map) = self.handoff_grace.lock() {
+            map.retain(|_, e| e.expires_at_ms > now_ms);
+            let merged_prev = prev_client
+                .or_else(|| map.get(trimmed).and_then(|existing| existing.prev_client.clone()));
+            map.insert(
+                trimmed.to_owned(),
+                HostHandoffGraceEntry {
+                    expires_at_ms: now_ms.saturating_add(ttl_ms),
+                    handoff_token,
+                    preferred_endpoints,
+                    monitor_id,
+                    prev_client: merged_prev,
+                },
+            );
+        }
+    }
+
+    pub fn attach_prev_client_to_handoff_grace(
+        &self,
+        host_id: &str,
+        prev_client: Arc<KrpRemoteClient>,
+    ) {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now_ms = now_epoch_ms();
+        if let Ok(mut map) = self.handoff_grace.lock() {
+            map.retain(|_, e| e.expires_at_ms > now_ms);
+            if let Some(entry) = map.get_mut(trimmed) {
+                if entry.prev_client.is_none() {
+                    entry.prev_client = Some(prev_client);
+                }
+            } else {
+                map.insert(
+                    trimmed.to_owned(),
+                    HostHandoffGraceEntry {
+                        expires_at_ms: now_ms.saturating_add(15_000),
+                        handoff_token: String::new(),
+                        preferred_endpoints: Vec::new(),
+                        monitor_id: String::new(),
+                        prev_client: Some(prev_client),
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn lookup_handoff_grace(&self, host_id: &str) -> Option<HostHandoffGraceEntry> {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let now_ms = now_epoch_ms();
+        let mut map = self.handoff_grace.lock().ok()?;
+        map.retain(|_, e| e.expires_at_ms > now_ms);
+        map.get(trimmed).cloned()
+    }
+
+    pub fn is_host_in_handoff_grace(&self, host_id: &str) -> bool {
+        self.lookup_handoff_grace(host_id).is_some()
+    }
+
+    pub fn clear_handoff_grace(&self, host_id: &str) {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.handoff_grace.lock() {
+            map.remove(trimmed);
+        }
+    }
+
+    pub fn clear_all_handoff_grace(&self) {
+        if let Ok(mut map) = self.handoff_grace.lock() {
+            map.clear();
         }
     }
 
@@ -736,6 +844,25 @@ impl RemoteAppState {
             data_dir.join("staging"),
             account.lease.as_ref().map(|l| l.user_id.clone()),
         ));
+        #[cfg(feature = "role-agent")]
+        let startup_handoff_armed = agent_backend.load_and_arm_startup_handoff();
+        #[cfg(not(feature = "role-agent"))]
+        let startup_handoff_armed = false;
+
+        let defer_controller_cloud_mesh = {
+            #[cfg(all(feature = "role-agent", not(mobile)))]
+            {
+                startup_handoff_armed || agent_backend.should_auto_restore_hosting()
+            }
+            #[cfg(all(feature = "role-agent", mobile))]
+            {
+                startup_handoff_armed
+            }
+            #[cfg(not(feature = "role-agent"))]
+            {
+                false
+            }
+        };
 
         let ui_prefs_boot = load_ui_preferences(&data_dir);
         kuku_remote::set_prefer_official_relay_only(ui_prefs_boot.prefer_official_relay_only);
@@ -805,7 +932,7 @@ impl RemoteAppState {
                     },
                     targets: Vec::new(),
                 };
-                if publish_cloud_mesh {
+                if publish_cloud_mesh && !defer_controller_cloud_mesh {
                     cloud_handle = Some(spawn_cloud_mesh_agent(
                         persisted.cloud_base_url,
                         persisted.access_token,
@@ -853,6 +980,8 @@ impl RemoteAppState {
             bookmarks: RwLock::new(bookmarks),
             authorized_leases: RwLock::new(HashMap::new()),
             pending_auth_sealed_pins: Mutex::new(HashMap::new()),
+            handoff_grace: Mutex::new(HashMap::new()),
+            startup_handoff_armed: std::sync::atomic::AtomicBool::new(startup_handoff_armed),
             account: RwLock::new(account),
             cloud_handle: Mutex::new(cloud_handle),
             qr_challenge: Arc::new(Mutex::new(None)),
@@ -1734,61 +1863,64 @@ pub(crate) async fn ensure_main_window_async(
     }
 }
 
-fn parse_startup_cli() -> (
-    Vec<String>,
-    Option<RemoteAppLaunchUri>,
-    bool,
-    bool,
-    bool,
-    Option<PathBuf>,
-) {
+#[derive(Debug, Default)]
+struct StartupCliArgs {
+    pkgs: Vec<String>,
+    launch: Option<RemoteAppLaunchUri>,
+    autostart: bool,
+    relaunch_elevated: bool,
+    ota_relaunch: bool,
+    handoff: bool,
+    loginwindow_agent: bool,
+    crash_dialog_file: Option<PathBuf>,
+}
+
+fn parse_startup_cli() -> StartupCliArgs {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let mut pkgs = Vec::new();
-    let mut launch = None;
-    let mut autostart = false;
-    let mut relaunch_elevated = false;
-    let mut loginwindow_agent = false;
-    let mut crash_dialog_file = None;
+    parse_startup_cli_from(&args)
+}
+
+fn parse_startup_cli_from(args: &[String]) -> StartupCliArgs {
+    let mut parsed = StartupCliArgs::default();
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if a == "--autostart" || a == "--minimized" {
-            autostart = true;
+            parsed.autostart = true;
             i += 1;
         } else if a == "--loginwindow-agent" {
-            autostart = true;
-            loginwindow_agent = true;
+            parsed.autostart = true;
+            parsed.loginwindow_agent = true;
             i += 1;
-        } else if a == "--relaunch-elevated" || a == "--ota-relaunch" {
-            relaunch_elevated = true;
+        } else if a == "--relaunch-elevated" {
+            parsed.relaunch_elevated = true;
+            i += 1;
+        } else if a == "--ota-relaunch" {
+            parsed.ota_relaunch = true;
+            i += 1;
+        } else if a == "--handoff" {
+            parsed.handoff = true;
             i += 1;
         } else if a == "--crash-dialog" && i + 1 < args.len() {
-            crash_dialog_file = Some(PathBuf::from(&args[i + 1]));
+            parsed.crash_dialog_file = Some(PathBuf::from(&args[i + 1]));
             i += 2;
         } else if a == "--launch-uri" && i + 1 < args.len() {
-            launch = RemoteAppLaunchUri::parse(&args[i + 1]);
+            parsed.launch = RemoteAppLaunchUri::parse(&args[i + 1]);
             i += 2;
         } else if a.starts_with("kukuremote://") {
-            launch = RemoteAppLaunchUri::parse(a);
+            parsed.launch = RemoteAppLaunchUri::parse(a);
             i += 1;
         } else if (a.to_ascii_lowercase().ends_with(".apk")
             || a.to_ascii_lowercase().ends_with(".apks"))
             && Path::new(a).is_file()
         {
-            pkgs.push(a.clone());
+            parsed.pkgs.push(a.clone());
             i += 1;
         } else {
             i += 1;
         }
     }
-    (
-        pkgs,
-        launch,
-        autostart,
-        relaunch_elevated,
-        loginwindow_agent,
-        crash_dialog_file,
-    )
+    parsed
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1895,14 +2027,16 @@ pub fn run() {
         return;
     }
 
-    let (
-        cli_pkgs,
-        cli_launch,
-        cli_autostart,
-        cli_relaunch_elevated,
-        cli_loginwindow_agent,
-        cli_crash_dialog,
-    ) = parse_startup_cli();
+    let StartupCliArgs {
+        pkgs: cli_pkgs,
+        launch: cli_launch,
+        autostart: cli_autostart,
+        relaunch_elevated: cli_relaunch_elevated,
+        ota_relaunch: cli_ota_relaunch,
+        handoff: cli_handoff,
+        loginwindow_agent: cli_loginwindow_agent,
+        crash_dialog_file: cli_crash_dialog,
+    } = parse_startup_cli();
     let is_crash_dialog = cli_crash_dialog.is_some();
     if let Some(ref f) = cli_crash_dialog {
         let _ = EXPLICIT_CRASH_DIALOG_FILE.set(f.clone());
@@ -1918,12 +2052,28 @@ pub fn run() {
     }
 
     desktop_host::init_process_dpi_awareness();
-    if cli_relaunch_elevated {
+    #[cfg(any(not(mobile), feature = "role-agent"))]
+    let boot_data_dir = resolve_remote_data_dir();
+    let has_pending_handoff_file = {
+        #[cfg(feature = "role-agent")]
+        {
+            agent_host::LocalAgentHostBackend::has_pending_startup_handoff_file(&boot_data_dir)
+        }
+        #[cfg(not(feature = "role-agent"))]
+        {
+            false
+        }
+    };
+    let is_fast_handoff_boot = cli_handoff || has_pending_handoff_file;
+    if (cli_relaunch_elevated || cli_ota_relaunch) && !is_fast_handoff_boot {
         // Give the non-elevated instance time to release its KRP socket and WebView2 profile lock.
         std::thread::sleep(std::time::Duration::from_millis(650));
     }
     #[cfg(target_os = "windows")]
-    if !is_crash_dialog {
+    if !is_crash_dialog
+        && (!is_fast_handoff_boot
+            || Path::new(r"C:\Users\Public\KuKuRemote\prelogin_listening.flag").exists())
+    {
         win_service::notify_prelogin_agent_yield_on_windows();
     }
     #[cfg(not(mobile))]
@@ -1948,7 +2098,6 @@ pub fn run() {
                 }
             }
         }
-        let boot_data_dir = resolve_remote_data_dir();
         #[cfg(target_os = "windows")]
         {
             if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
@@ -2196,6 +2345,7 @@ pub fn run() {
             }
 
             let state = RemoteAppState::with_data_dir(data_dir);
+            commands::apply_effective_cloud_base_url(&state);
             if is_crash_dialog {
                 #[cfg(not(mobile))]
                 let (win_title, crash_url, crash_base_dir) = {
@@ -2366,6 +2516,15 @@ pub fn run() {
                 let _ = (cli_autostart, cli_loginwindow_agent);
             }
             app.manage(state);
+            // Bind KRP 17582 and `/v1/signal` BEFORE initializing MCP HTTP, tray, or heavy WebView2
+            // windows so `--handoff` restarts reach session readiness in <250ms.
+            if let Some(st) = app.try_state::<RemoteAppState>() {
+                if cli_loginwindow_agent {
+                    commands::force_start_loginwindow_hosting(&st);
+                } else {
+                    commands::try_auto_restore_agent_hosting(&st);
+                }
+            }
             #[cfg(not(mobile))]
             if !cli_loginwindow_agent
                 && let Some(st) = app.try_state::<RemoteAppState>() {
@@ -2381,13 +2540,6 @@ pub fn run() {
                         *g = Some(eng);
                     }
                 }
-            if let Some(st) = app.try_state::<RemoteAppState>() {
-                if cli_loginwindow_agent {
-                    commands::force_start_loginwindow_hosting(&st);
-                } else {
-                    commands::try_auto_restore_agent_hosting(&st);
-                }
-            }
             if !cli_loginwindow_agent {
                 desktop_tray::setup_desktop_tray(app.handle());
                 desktop_tray::refresh_desktop_tray_and_guard(app.handle());
@@ -2583,6 +2735,7 @@ pub fn run() {
             commands::subscribe_remote_stream,
             commands::unsubscribe_remote_stream,
             commands::reconnect_host_via_relay,
+            commands::handoff_reconnect_host,
             commands::try_silent_upgrade_connection,
             commands::request_remote_keyframe,
             commands::send_remote_video_ack,
@@ -2699,6 +2852,8 @@ pub fn run() {
             commands::enter_android_pip_mode,
             commands::check_app_update,
             commands::download_and_install_app_update,
+            commands::check_remote_host_update,
+            commands::trigger_remote_host_update,
             commands::get_hot_ui_boot_descriptor,
             commands::confirm_hot_ui_healthy,
             commands::report_hot_ui_boot_failure,
@@ -2883,6 +3038,36 @@ mod tests {
 
         st.remove_authorized_session_lease("host-win-01");
         assert!(st.lookup_authorized_session_lease("host-win-01").is_none());
+
+        st.record_handoff_grace(
+            "host-win-01",
+            "tok-handoff-1".to_owned(),
+            vec!["127.0.0.1:17582".to_owned()],
+            "display-0".to_owned(),
+            None,
+            15_000,
+        );
+        assert!(st.is_host_in_handoff_grace("host-win-01"));
+        let grace = st.lookup_handoff_grace("host-win-01").expect("handoff grace");
+        assert_eq!(grace.handoff_token, "tok-handoff-1");
+        assert_eq!(grace.preferred_endpoints, vec!["127.0.0.1:17582"]);
+        assert_eq!(grace.monitor_id, "display-0");
+        st.clear_handoff_grace("host-win-01");
+        assert!(!st.is_host_in_handoff_grace("host-win-01"));
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_startup_cli_distinguishes_ota_relaunch_handoff_and_relaunch_elevated() {
+        let ota = parse_startup_cli_from(&["--ota-relaunch".to_owned(), "--handoff".to_owned()]);
+        assert!(ota.ota_relaunch);
+        assert!(ota.handoff);
+        assert!(!ota.relaunch_elevated);
+
+        let elev = parse_startup_cli_from(&["--relaunch-elevated".to_owned()]);
+        assert!(elev.relaunch_elevated);
+        assert!(!elev.ota_relaunch);
+        assert!(!elev.handoff);
     }
 }

@@ -13,6 +13,11 @@ import {
 import { CrispFrameRenderer } from "./utils/crispCanvas";
 import { logDiag } from "./utils/diagLogger";
 import { localizeRemoteError, parseHostKeyChangedError } from "./utils/errorLocalizer";
+import {
+  isRemoteHostOtaActive,
+  isRemoteHostOtaDone,
+  isRemoteHostOtaError,
+} from "./utils/remoteHostOta";
 import { isRemoteAudioPacket, RemoteAudioStreamPlayer } from "./utils/remoteAudioPlayer";
 import {
   HardwareH264StreamDecoder,
@@ -140,6 +145,8 @@ import type {
   RemoteAppEntry,
   RemoteAppLaunchUri,
   RemoteAuthPendingEvent,
+  RemoteHostUpdateStatus,
+  RemoteHostUpdatingHandoffEvent,
   RemoteMcpControlState,
   RemoteNodeKind,
   RemoteTargetSummary,
@@ -691,6 +698,27 @@ export default function App() {
     exhausted: boolean;
   } | null>(null);
   const [stageReconnectTrigger, setStageReconnectTrigger] = useState(0);
+  const [handoffHoldState, setHandoffHoldState] = useState<{
+    hostId: string;
+    newVersion: string;
+    estimatedHandoffMs: number;
+    handoffToken: string;
+    preferredEndpoints: string[];
+    monitorId: string;
+    expiresAt: number;
+    reconnected: boolean;
+  } | null>(null);
+  const handoffHoldRef = useRef(handoffHoldState);
+  handoffHoldRef.current = handoffHoldState;
+  const [remoteHostUpdateStatusByHost, setRemoteHostUpdateStatusByHost] = useState<
+    Record<string, RemoteHostUpdateStatus>
+  >({});
+  const [hostUiHotPill, setHostUiHotPill] = useState<{
+    hostId: string;
+    version: string;
+    done: boolean;
+  } | null>(null);
+  const hostUiHotPillTimerRef = useRef<number>(0);
   const networkSwitchTimerRef = useRef<number>(0);
   const [pinPrompt, setPinPrompt] = useState<{
     label: string;
@@ -1481,6 +1509,13 @@ export default function App() {
         if (liveIds.has(hostId) || manualDisconnectIdsRef.current.has(hostId)) {
           continue;
         }
+        if (
+          handoffHoldRef.current &&
+          handoffHoldRef.current.hostId === hostId &&
+          Date.now() < handoffHoldRef.current.expiresAt
+        ) {
+          continue;
+        }
         knownConnectedRef.current.delete(hostId);
         if (
           !stageContextActiveRef.current &&
@@ -1528,6 +1563,13 @@ export default function App() {
     void listen<{ host_id?: string }>("remote-host-transport-dropped", (ev) => {
       const hid = ev.payload?.host_id;
       if (!hid) return;
+      if (
+        handoffHoldRef.current &&
+        handoffHoldRef.current.hostId === hid &&
+        Date.now() < handoffHoldRef.current.expiresAt
+      ) {
+        return;
+      }
       void refreshHosts();
     }).then((fn) => {
       unlistenDropped = fn;
@@ -1542,6 +1584,10 @@ export default function App() {
       setHosts((prev) => prev.filter((h) => h.host_id !== hid));
       setRetainedStage((prev) => (prev?.host.host_id === hid ? null : prev));
       setStageReconnectStatus(null);
+      if (handoffHoldRef.current?.hostId === hid) {
+        handoffHoldRef.current = null;
+        setHandoffHoldState(null);
+      }
       void refreshHosts();
       if (windowView.kind === "vm" && windowView.hostId === hid) {
         void remoteApi.closeCurrentRemoteWindow(hid, false).catch(() => {});
@@ -1559,6 +1605,10 @@ export default function App() {
       setHosts((prev) => prev.filter((h) => h.host_id !== hid));
       setRetainedStage((prev) => (prev?.host.host_id === hid ? null : prev));
       setStageReconnectStatus(null);
+      if (handoffHoldRef.current?.hostId === hid) {
+        handoffHoldRef.current = null;
+        setHandoffHoldState(null);
+      }
       void refreshHosts();
       if (windowView.kind === "vm" && windowView.hostId === hid) {
         void remoteApi.closeCurrentRemoteWindow(hid, false).catch(() => {});
@@ -2467,11 +2517,22 @@ export default function App() {
   }, [refreshHosts]);
 
   // 5-Attempt (`1/5` .. `5/5`) Stage Auto-Reconnect Loop across Wi-Fi / 5G / Relay / LAN switches (图 3)
+  const handoffHoldForActiveHost = Boolean(
+    handoffHoldState &&
+      activeHost &&
+      handoffHoldState.hostId === activeHost.host_id &&
+      Date.now() < handoffHoldState.expiresAt
+  );
   const needsStageAutoReconnect = Boolean(
     stageContextActive &&
       retainedStage &&
       (!liveActiveHost || !liveActiveHost.connected) &&
-      !manualDisconnectIdsRef.current.has(retainedStage.host.host_id)
+      !manualDisconnectIdsRef.current.has(retainedStage.host.host_id) &&
+      !(
+        handoffHoldState &&
+        handoffHoldState.hostId === retainedStage.host.host_id &&
+        Date.now() < handoffHoldState.expiresAt
+      )
   );
   const retainedHostIdForReconnect = retainedStage?.host.host_id ?? null;
 
@@ -2513,7 +2574,18 @@ export default function App() {
           }
 
           await new Promise((r) =>
-            window.setTimeout(r, attempt === 1 ? 200 : attempt <= 4 ? 450 : 850)
+            window.setTimeout(
+              r,
+              attempt === 1
+                ? 80
+                : attempt === 2
+                ? 150
+                : attempt === 3
+                ? 250
+                : attempt <= 5
+                ? 450
+                : 850
+            )
           );
           if (cancelled) return;
 
@@ -2621,8 +2693,10 @@ export default function App() {
           // continue to next retry attempt
         }
 
-        if (attempt < MAX_ATTEMPTS && !cancelled) {
-          await new Promise((r) => window.setTimeout(r, attempt <= 4 ? 500 : 1100));
+        if (attempt >= 3 && attempt < MAX_ATTEMPTS && !cancelled) {
+          await new Promise((r) =>
+            window.setTimeout(r, attempt === 3 ? 250 : attempt <= 5 ? 500 : 1100)
+          );
         }
       }
 
@@ -2679,10 +2753,283 @@ export default function App() {
   activeTargetIdRef.current = activeTargetId;
   const activeHostObjRef = useRef(activeHost);
   activeHostObjRef.current = activeHost;
+  const liveActiveHostRef = useRef(liveActiveHost);
+  liveActiveHostRef.current = liveActiveHost;
   const activeTargetObjRef = useRef(activeTarget);
   activeTargetObjRef.current = activeTarget;
   const tFuncRef = useRef(t);
   tFuncRef.current = t;
+  const activeH264DecoderRef = useRef<HardwareH264StreamDecoder | null>(null);
+  const preserveCanvasPixelsOnDisposeRef = useRef<boolean>(false);
+
+  const applyRemoteHostUpdateStatus = useCallback(
+    (status: RemoteHostUpdateStatus) => {
+      if (!status || !status.host_id) return;
+      setRemoteHostUpdateStatusByHost((prev) => ({
+        ...prev,
+        [status.host_id]: status,
+      }));
+      if (status.update_mode === "ui_hot" && status.host_id === activeHostIdRef.current) {
+        const ver = (status.latest_version || status.current_version || "").replace(/^v/i, "");
+        if (isRemoteHostOtaActive(status)) {
+          if (hostUiHotPillTimerRef.current) {
+            window.clearTimeout(hostUiHotPillTimerRef.current);
+            hostUiHotPillTimerRef.current = 0;
+          }
+          setHostUiHotPill({ hostId: status.host_id, version: ver, done: false });
+        } else if (isRemoteHostOtaDone(status)) {
+          if (hostUiHotPillTimerRef.current) {
+            window.clearTimeout(hostUiHotPillTimerRef.current);
+          }
+          setHostUiHotPill({ hostId: status.host_id, version: ver, done: true });
+          hostUiHotPillTimerRef.current = window.setTimeout(() => {
+            hostUiHotPillTimerRef.current = 0;
+            setHostUiHotPill((cur) => (cur?.hostId === status.host_id ? null : cur));
+          }, 3500);
+        } else if (isRemoteHostOtaError(status)) {
+          if (hostUiHotPillTimerRef.current) {
+            window.clearTimeout(hostUiHotPillTimerRef.current);
+            hostUiHotPillTimerRef.current = 0;
+          }
+          setHostUiHotPill((cur) => (cur?.hostId === status.host_id ? null : cur));
+        }
+      }
+    },
+    []
+  );
+
+  // Listen to Seamless In-Session Host Update events (`remote-host-updating-handoff` & `remote-host-update-status`)
+  useEffect(() => {
+    let cancelled = false;
+    let unlistenHandoff: (() => void) | undefined;
+    let unlistenStatus: (() => void) | undefined;
+
+    void listen<RemoteHostUpdatingHandoffEvent>("remote-host-updating-handoff", (ev) => {
+      if (cancelled || !ev.payload?.host_id) return;
+      const p = ev.payload;
+      const targetHid =
+        activeHostIdRef.current ?? retainedStageLatestRef.current?.host.host_id ?? null;
+      if (!targetHid || p.host_id !== targetHid) return;
+      if (manualDisconnectIdsRef.current.has(p.host_id)) return;
+
+      setStageReconnectStatus(null);
+      setPinPrompt(null);
+      setHostKeyChangedPrompt(null);
+      setStreamStale(false);
+      pendingReconnectRef.current.delete(p.host_id);
+      setHasPendingReconnect(pendingReconnectRef.current.size > 0);
+
+      const nextHold = {
+        hostId: p.host_id,
+        newVersion: p.new_version || "",
+        estimatedHandoffMs: p.estimated_handoff_ms || 1500,
+        handoffToken: p.handoff_token || "",
+        preferredEndpoints: Array.isArray(p.preferred_endpoints) ? p.preferred_endpoints : [],
+        monitorId: p.monitor_id || "",
+        expiresAt: Date.now() + 15_000,
+        reconnected: false,
+      };
+      handoffHoldRef.current = nextHold;
+      setHandoffHoldState(nextHold);
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenHandoff = fn;
+        }
+      })
+      .catch(() => {});
+
+    void listen<RemoteHostUpdateStatus>("remote-host-update-status", (ev) => {
+      if (cancelled || !ev.payload) return;
+      applyRemoteHostUpdateStatus(ev.payload);
+    })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlistenStatus = fn;
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+      unlistenHandoff?.();
+      unlistenStatus?.();
+      if (hostUiHotPillTimerRef.current) {
+        window.clearTimeout(hostUiHotPillTimerRef.current);
+        hostUiHotPillTimerRef.current = 0;
+      }
+    };
+  }, [applyRemoteHostUpdateStatus]);
+
+  // 15s Grace Window Expiration & Fallback to `stageReconnectStatus`
+  useEffect(() => {
+    if (!handoffHoldState) return;
+    const remainingMs = Math.max(0, handoffHoldState.expiresAt - Date.now());
+    const timer = window.setTimeout(() => {
+      handoffHoldRef.current = null;
+      setHandoffHoldState(null);
+      if (
+        stageContextActiveRef.current &&
+        retainedStageLatestRef.current &&
+        !liveActiveHostRef.current?.connected
+      ) {
+        setStageReconnectTrigger((n) => n + 1);
+      }
+    }, remainingMs);
+    return () => window.clearTimeout(timer);
+  }, [handoffHoldState]);
+
+  // Fast Exponential Backoff Reconnect Loop (`80ms -> 150ms -> 250ms -> 400ms`) during Handoff Hold
+  useEffect(() => {
+    if (!handoffHoldState || handoffHoldState.reconnected) return;
+    const handoff = handoffHoldState;
+    let cancelled = false;
+    const delays = [80, 150, 250, 400];
+
+    const runHandoffReconnect = async () => {
+      let attempt = 0;
+      while (
+        !cancelled &&
+        Date.now() < handoff.expiresAt &&
+        !manualDisconnectIdsRef.current.has(handoff.hostId)
+      ) {
+        const waitMs = delays[Math.min(attempt, delays.length - 1)];
+        attempt += 1;
+        await new Promise((r) => window.setTimeout(r, waitMs));
+        if (cancelled || Date.now() >= handoff.expiresAt) return;
+
+        const snap = retainedStageLatestRef.current;
+        const savedPin =
+          (snap?.host.addr ? savedAddrPinsRef.current.get(snap.host.addr) : null) ??
+          (pinInputLatestRef.current.trim() ? pinInputLatestRef.current.trim() : null);
+
+        try {
+          const reconnectedView = await remoteApi.handoffReconnectHost({
+            hostId: handoff.hostId,
+            preferredEndpoints: handoff.preferredEndpoints,
+            handoffToken: handoff.handoffToken,
+            hostName: snap?.host.host_name ?? null,
+            platform: snap?.host.host_platform ?? null,
+            pin: savedPin,
+          });
+          if (cancelled) return;
+          if (reconnectedView && reconnectedView.connected) {
+            setHandoffHoldState((prev) =>
+              prev && prev.hostId === handoff.hostId ? { ...prev, reconnected: true } : prev
+            );
+            if (handoffHoldRef.current?.hostId === handoff.hostId) {
+              handoffHoldRef.current = { ...handoffHoldRef.current, reconnected: true };
+            }
+            setHosts((prev) => {
+              const idx = prev.findIndex((h) => h.host_id === reconnectedView.host_id);
+              if (idx >= 0) {
+                const next = [...prev];
+                next[idx] = reconnectedView;
+                return next;
+              }
+              return [...prev, reconnectedView];
+            });
+            setSelectedHostId(reconnectedView.host_id);
+            const nextTarget =
+              (handoff.monitorId
+                ? reconnectedView.targets.find((tg) => tg.id === handoff.monitorId)
+                : undefined) ??
+              (snap?.target.id
+                ? reconnectedView.targets.find((tg) => tg.id === snap.target.id)
+                : undefined) ??
+              reconnectedView.targets[0];
+            if (nextTarget) {
+              setSelectedTargetId(nextTarget.id);
+            }
+            setStageReconnectStatus(null);
+            setStreamStale(false);
+            lastSeqRef.current = 0;
+            activeH264DecoderRef.current?.resetForResubscribe();
+
+            if (nextTarget) {
+              const qCfg = latestQualityConfigRef.current;
+              const reqFps = Math.max(
+                15,
+                qCfg.targetStreamFps || nextTarget.refresh_rate || 60
+              );
+              const isAndroidOrWin =
+                typeof navigator !== "undefined" &&
+                /(?:Android|Windows)/i.test(navigator.userAgent);
+              const preferH264 = Boolean(
+                h264CodecRef.current && !h264RuntimeFailedRef.current
+              );
+              const preferHevc = Boolean(
+                !isAndroidOrWin &&
+                  preferH264 &&
+                  h264CodecRef.current?.hevcCodec &&
+                  !hevcRuntimeFailedRef.current
+              );
+              subscribedHostInWindowRef.current = reconnectedView.host_id;
+              void remoteApi
+                .subscribeRemoteStream(
+                  reconnectedView.host_id,
+                  nextTarget.id,
+                  reqFps,
+                  preferH264,
+                  preferHevc
+                )
+                .then(() => {
+                  if (cancelled) return;
+                  const { wirePreset, maxHeightPx } = resolveStreamQualityWire(
+                    qCfg.qualityPreset
+                  );
+                  void remoteApi
+                    .setRemoteStreamQuality(
+                      reconnectedView.host_id,
+                      nextTarget.id,
+                      wirePreset,
+                      reqFps,
+                      maxHeightPx,
+                      qCfg.customBitrateMbps != null
+                        ? Math.round(qCfg.customBitrateMbps * 1000)
+                        : null,
+                      qCfg.userStreamFps == null
+                    )
+                    .catch(() => {});
+                  if (relativeMouseLockedRef.current) {
+                    void remoteApi
+                      .setRemoteCursorCapture(reconnectedView.host_id, nextTarget.id, true)
+                      .catch(() => {});
+                  }
+                  void remoteApi.requestRemoteKeyframe(reconnectedView.host_id).catch(() => {});
+                })
+                .catch(() => {});
+            }
+
+            setStreamReconnectNonce((n) => n + 1);
+            void refreshHosts();
+            return;
+          }
+        } catch (err) {
+          if (
+            /kicked_by_host_user|agent_shield_paused|manual_rejected|MANUAL_APPROVAL_REJECTED|HOST_UNCONFIGURED_SECURITY|remote_control_disabled/i.test(
+              String(err)
+            )
+          ) {
+            if (!cancelled) {
+              handoffHoldRef.current = null;
+              setHandoffHoldState(null);
+            }
+            return;
+          }
+        }
+      }
+    };
+
+    void runHandoffReconnect();
+    return () => {
+      cancelled = true;
+    };
+  }, [handoffHoldState?.hostId, handoffHoldState?.handoffToken, handoffHoldState?.reconnected, refreshHosts]);
 
   // L3 keyboard-to-multitouch real-time dispatcher when a KeymapProfile HUD is activated.
   useEffect(() => {
@@ -3482,6 +3829,17 @@ export default function App() {
   const prevStreamTargetKeyRef = useRef<string>("");
   const subscribedHostInWindowRef = useRef<string | null>(null);
 
+  const curRenderTargetKey =
+    activeHostId && activeTargetId ? `${activeHostId}::${activeTargetId}` : "";
+  const isStoppedRender =
+    activeTargetStatus === "stopped" || activeTargetStatus === "failed";
+  preserveCanvasPixelsOnDisposeRef.current = Boolean(
+    streamShouldRun &&
+      !isStoppedRender &&
+      curRenderTargetKey &&
+      curRenderTargetKey === prevStreamTargetKeyRef.current
+  );
+
   // Reset per-session frame state ONLY when switching to a different host/target,
   // NOT when `activeHostConnected` flickers during cellular <-> Wi-Fi auto-reconnect (keeps last frame & zoom intact!).
   useEffect(() => {
@@ -3649,6 +4007,12 @@ export default function App() {
         setHasFirstFrame(true);
       }
       setStreamStale((prev) => (prev ? false : prev));
+      if (handoffHoldRef.current && handoffHoldRef.current.hostId === activeHostId) {
+        handoffHoldRef.current = null;
+        setHandoffHoldState((prev) =>
+          prev && prev.hostId === activeHostId ? null : prev
+        );
+      }
     };
 
     const recordFrameDelivered = (w: number, h: number) => {
@@ -3836,6 +4200,7 @@ export default function App() {
               .catch(() => {});
           }
         );
+        activeH264DecoderRef.current = h264Decoder;
       }
       return h264Decoder;
     };
@@ -3898,6 +4263,11 @@ export default function App() {
               qCfg.userStreamFps == null
             )
             .catch(() => {});
+          if (relativeMouseLockedRef.current) {
+            void remoteApi
+              .setRemoteCursorCapture(activeHostId, activeTargetId, true)
+              .catch(() => {});
+          }
         })
         .catch(() => {});
     });
@@ -4152,7 +4522,15 @@ export default function App() {
       if (cancelled) return;
       const now = performance.now();
       if (!activeHostConnected) {
-        setStreamStale(true);
+        if (
+          !(
+            handoffHoldRef.current &&
+            handoffHoldRef.current.hostId === activeHostId &&
+            Date.now() < handoffHoldRef.current.expiresAt
+          )
+        ) {
+          setStreamStale(true);
+        }
         setStreamStats((prev) => (prev.fps === 0 ? prev : { ...prev, fps: 0 }));
         return;
       }
@@ -4324,6 +4702,9 @@ export default function App() {
         }
       }
       if (h264Decoder) {
+        if (activeH264DecoderRef.current === h264Decoder) {
+          activeH264DecoderRef.current = null;
+        }
         h264Decoder.dispose();
         h264Decoder = null;
       }
@@ -4368,12 +4749,15 @@ export default function App() {
         activeAudioPlayerRef.current = null;
       }
       audioPlayer.dispose();
+      if (activeH264DecoderRef.current === h264Decoder) {
+        activeH264DecoderRef.current = null;
+      }
       h264Decoder?.dispose();
       h264Decoder = null;
       if (activeRendererRef.current === renderer) {
         activeRendererRef.current = null;
       }
-      renderer?.dispose();
+      renderer?.dispose(preserveCanvasPixelsOnDisposeRef.current);
     };
   }, [
     streamShouldRun,
@@ -7002,6 +7386,23 @@ export default function App() {
       stageHudToast={stageHudToast}
       toolbarForceRevealed={toolbarForceRevealed}
       forceExitFullscreenNonce={forceExitFullscreenNonce}
+      handoffHold={
+        handoffHoldForActiveHost && handoffHoldState
+          ? {
+              newVersion: handoffHoldState.newVersion,
+              reconnected: handoffHoldState.reconnected,
+            }
+          : null
+      }
+      hostUiHotPill={
+        hostUiHotPill && activeHost && hostUiHotPill.hostId === activeHost.host_id
+          ? hostUiHotPill
+          : null
+      }
+      remoteHostUpdateStatus={
+        activeHost ? remoteHostUpdateStatusByHost[activeHost.host_id] ?? null : null
+      }
+      onUpdateRemoteHostUpdateStatus={applyRemoteHostUpdateStatus}
     />
   );
 
@@ -7965,6 +8366,7 @@ export default function App() {
         flavorInfo={flavorInfo}
         accountEmail={account?.email}
         onShowToast={showToast}
+        hasActiveRemoteSession={hosts.some((h) => h.connected)}
       />
 
       <AppLockSetupModal
@@ -8033,6 +8435,7 @@ export default function App() {
         language={language}
         t={t}
         onShowToast={showToast}
+        hasActiveRemoteSession={hosts.some((h) => h.connected)}
       />
 
       <AvatarPickerModal
