@@ -7160,14 +7160,10 @@ mod tests {
                 controller_pubkey_hex: Option<&str>,
                 client_id: &str,
             ) -> bool {
-                if token == "valid_handoff_once"
+                token == "valid_handoff_once"
                     && client_id == "ctrl-client-test"
                     && controller_pubkey_hex.is_some()
                     && !self.token_consumed.swap(true, Ordering::SeqCst)
-                {
-                    return true;
-                }
-                false
             }
             fn enqueue_check_remote_self_update(
                 &self,
