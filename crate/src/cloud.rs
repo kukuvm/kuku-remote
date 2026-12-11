@@ -2494,6 +2494,7 @@ impl CloudClient {
             exclude_node_ids: exclude_node_ids.to_vec(),
             official_only: prefer_official_relay_only(),
             require_wss: false,
+            force_http_tunnel: false,
         };
         for attempt in 0..3u8 {
             let resp = self

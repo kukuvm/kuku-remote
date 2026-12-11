@@ -29,6 +29,14 @@ import {
   type KukuWebWasmKernel,
   loadKukuWebWasm,
 } from "./wasmCryptoBridge";
+import {
+  createNativeWsWireSocket,
+  HttpTunnelWireSocket,
+  type HttpWireMode,
+  type KrpWireSocket,
+  parseHttpTunnelEndpoint,
+  WIRE_OPEN,
+} from "./httpTunnelSocket";
 
 const LIVE_H264_PACKET_MAGIC = 0x34363248; // "H264" LE
 const OP_CURSOR_SHAPE_SYNC = 0x08;
@@ -97,6 +105,7 @@ export interface WorkerConnectOptions {
   controllerSeed32: number[];
   reconnectTicket: string | null;
   mediaLaneCount?: number;
+  wireMode?: "auto" | "wss_only" | "https_stream" | "https_poll";
 }
 
 interface RpcWaiter {
@@ -128,8 +137,9 @@ interface WorkerHostSession {
   reconnectTicket: string | null;
   wasmSid: number;
   transcriptId: Uint8Array;
-  ws: WebSocket;
-  mediaSockets: WebSocket[];
+  ws: KrpWireSocket;
+  wireTransportMode: "wss" | HttpWireMode;
+  mediaSockets: KrpWireSocket[];
   framePorts: Set<MessagePort>;
   waiters: Set<RpcWaiter>;
   latestFramePacket: ArrayBuffer | null;
@@ -155,7 +165,7 @@ interface PendingAuthSession {
   hostName: string;
   wasmSid: number;
   transcriptId: Uint8Array;
-  ws: WebSocket;
+  ws: KrpWireSocket;
   submit: (pin: string, trustDevice: boolean) => void;
   cancel: () => void;
 }
@@ -195,10 +205,10 @@ function constantTimeEqBytes(a: Uint8Array, b: Uint8Array): boolean {
 
 function sendSealedJson(
   wasm: KukuWebWasmKernel,
-  sess: { wasmSid: number; ws: WebSocket; closed?: boolean },
+  sess: { wasmSid: number; ws: KrpWireSocket; closed?: boolean },
   rpcPayload: Record<string, unknown>
 ): void {
-  if (sess.closed || sess.ws.readyState !== WebSocket.OPEN) {
+  if (sess.closed || sess.ws.readyState !== WIRE_OPEN) {
     throw new Error("remote connection closed");
   }
   const plain = textEncoder.encode(JSON.stringify(rpcPayload));
@@ -211,8 +221,8 @@ function sendSealedBinary(
   sess: WorkerHostSession,
   rawPacket: Uint8Array
 ): void {
-  if (sess.closed || sess.ws.readyState !== WebSocket.OPEN) return;
-  // Drop stale mouse-move/ack bursts if WebSocket send buffer is congested (> 384 KiB)
+  if (sess.closed || sess.ws.readyState !== WIRE_OPEN) return;
+  // Drop stale mouse-move/ack bursts if wire send buffer is congested (> 384 KiB)
   const op = rawPacket[0];
   if (
     sess.ws.bufferedAmount > 393_216 &&
@@ -492,9 +502,12 @@ function spawnMediaLanes(wasm: KukuWebWasmKernel, sess: WorkerHostSession, count
     } catch {
       continue;
     }
-    let mws: WebSocket;
+    let mws: KrpWireSocket;
     try {
-      mws = new WebSocket(mediaUrl);
+      mws =
+        sess.wireTransportMode === "wss"
+          ? createNativeWsWireSocket(mediaUrl)
+          : new HttpTunnelWireSocket(mediaUrl, sess.wireTransportMode);
     } catch {
       continue;
     }
@@ -592,7 +605,7 @@ function toHostView(sess: WorkerHostSession): ConnectedHostView {
     host_name: sess.hostName,
     host_platform: sess.hostPlatform,
     addr: sess.addr,
-    connected: !sess.closed && sess.ws.readyState === WebSocket.OPEN,
+    connected: !sess.closed && sess.ws.readyState === WIRE_OPEN,
     transport_kind: sess.transportKind,
     rtt_ms: sess.rttMs,
     policy: sess.policy,
@@ -600,36 +613,58 @@ function toHostView(sess: WorkerHostSession): ConnectedHostView {
   };
 }
 
-async function connectKrpSession(opts: WorkerConnectOptions): Promise<{
+async function connectKrpSessionOverWire(
+  opts: WorkerConnectOptions,
+  wireTransportMode: "wss" | HttpWireMode,
+  fastWssProbeOnly: boolean
+): Promise<{
   view: ConnectedHostView;
   hostIdentityPubkeyHex: string | null;
   reconnectTicket: string | null;
+  activeTransportLabel: string;
 }> {
   const wasm = await loadKukuWebWasm();
   const ctrlSeed = new Uint8Array(opts.controllerSeed32);
   const { sid, clientInitFrame } = wasm.createE2eeSession();
 
   return new Promise((resolve, reject) => {
-    let ws: WebSocket;
+    let ws: KrpWireSocket;
     try {
-      ws = new WebSocket(opts.wsUrl);
+      ws =
+        wireTransportMode === "wss"
+          ? createNativeWsWireSocket(opts.wsUrl)
+          : new HttpTunnelWireSocket(opts.wsUrl, wireTransportMode);
     } catch (err) {
       wasm.destroySession(sid);
-      reject(err instanceof Error ? err : new Error(String(err)));
+      reject(
+        new Error(
+          fastWssProbeOnly
+            ? `WSS_UPGRADE_BLOCKED: ${err instanceof Error ? err.message : String(err)}`
+            : err instanceof Error
+              ? err.message
+              : String(err)
+        )
+      );
       return;
     }
     ws.binaryType = "arraybuffer";
 
     let stage: "e2ee" | "hello_wait" | "established" = "e2ee";
+    let wsOpened = false;
     let transcriptId: Uint8Array | null = null;
     let helloSentAt = 0;
     let settled = false;
     let establishedSession: WorkerHostSession | null = null;
+    let wssUpgradeProbeTimer: ReturnType<typeof setTimeout> | null = null;
 
     const failHandshake = (message: string) => {
       if (settled) return;
       settled = true;
       clearTimeout(hsTimer);
+      if (wssUpgradeProbeTimer !== null) {
+        clearTimeout(wssUpgradeProbeTimer);
+        wssUpgradeProbeTimer = null;
+      }
       pendingAuthByAttempt.delete(opts.attemptId);
       ws.onmessage = null;
       ws.onerror = null;
@@ -643,6 +678,15 @@ async function connectKrpSession(opts: WorkerConnectOptions): Promise<{
       reject(new Error(message));
     };
 
+    if (fastWssProbeOnly && wireTransportMode === "wss") {
+      wssUpgradeProbeTimer = setTimeout(() => {
+        wssUpgradeProbeTimer = null;
+        if (!wsOpened && stage === "e2ee") {
+          failHandshake("WSS_UPGRADE_BLOCKED: WebSocket upgrade timed out");
+        }
+      }, 2600);
+    }
+
     let hsTimer = setTimeout(() => {
       if (stage !== "established") {
         failHandshake("REMOTE_RPC_TIMED_OUT: waiting for remote host relay handshake timed out");
@@ -650,12 +694,21 @@ async function connectKrpSession(opts: WorkerConnectOptions): Promise<{
     }, 15_000);
 
     ws.onopen = () => {
+      wsOpened = true;
+      if (wssUpgradeProbeTimer !== null) {
+        clearTimeout(wssUpgradeProbeTimer);
+        wssUpgradeProbeTimer = null;
+      }
       ws.send(clientInitFrame);
     };
 
     ws.onerror = () => {
       if (stage !== "established") {
-        failHandshake("WebSocket WSS handshake failed");
+        failHandshake(
+          fastWssProbeOnly && !wsOpened
+            ? "WSS_UPGRADE_BLOCKED: WebSocket upgrade rejected by network or proxy"
+            : "WebSocket WSS handshake failed"
+        );
       } else if (establishedSession) {
         teardownSession(establishedSession.hostId, false);
       }
@@ -663,7 +716,11 @@ async function connectKrpSession(opts: WorkerConnectOptions): Promise<{
 
     ws.onclose = () => {
       if (stage !== "established") {
-        failHandshake("remote connection closed");
+        failHandshake(
+          fastWssProbeOnly && !wsOpened
+            ? "WSS_UPGRADE_BLOCKED: WebSocket closed before HTTP 101 upgrade"
+            : "remote connection closed"
+        );
       } else if (establishedSession) {
         teardownSession(establishedSession.hostId, false);
       }
@@ -886,6 +943,13 @@ async function connectKrpSession(opts: WorkerConnectOptions): Promise<{
               ? d.reconnect_ticket.trim()
               : null;
 
+          const effectiveSubMode: "wss" | HttpWireMode =
+            wireTransportMode === "wss"
+              ? "wss"
+              : ws.transportLabel === "https-long-poll"
+                ? "http_poll"
+                : wireTransportMode;
+
           const sess: WorkerHostSession = {
             hostId,
             hostName,
@@ -901,6 +965,7 @@ async function connectKrpSession(opts: WorkerConnectOptions): Promise<{
             wasmSid: sid,
             transcriptId: transcriptId!,
             ws,
+            wireTransportMode: effectiveSubMode,
             mediaSockets: [],
             framePorts: new Set(),
             waiters: new Set(),
@@ -931,6 +996,7 @@ async function connectKrpSession(opts: WorkerConnectOptions): Promise<{
             view: toHostView(sess),
             hostIdentityPubkeyHex,
             reconnectTicket,
+            activeTransportLabel: ws.transportLabel,
           });
           return;
         }
@@ -948,9 +1014,50 @@ async function connectKrpSession(opts: WorkerConnectOptions): Promise<{
   });
 }
 
+async function connectKrpSession(opts: WorkerConnectOptions): Promise<{
+  view: ConnectedHostView;
+  hostIdentityPubkeyHex: string | null;
+  reconnectTicket: string | null;
+  activeTransportLabel: string;
+}> {
+  const mode = opts.wireMode ?? "auto";
+  const supportsHttpTunnel = parseHttpTunnelEndpoint(opts.wsUrl) !== null;
+
+  if (mode === "https_stream") {
+    return connectKrpSessionOverWire(opts, "auto_http", false);
+  }
+  if (mode === "https_poll") {
+    return connectKrpSessionOverWire(opts, "http_poll", false);
+  }
+  if (mode === "wss_only" || !supportsHttpTunnel) {
+    return connectKrpSessionOverWire(opts, "wss", false);
+  }
+  if (typeof WebSocket === "undefined") {
+    postWorkerEvent("web-transport-fallback", {
+      mode: "https-h2-stream",
+      reason: "WebSocket API unavailable in browser environment",
+    });
+    return connectKrpSessionOverWire(opts, "auto_http", false);
+  }
+
+  try {
+    return await connectKrpSessionOverWire(opts, "wss", true);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.startsWith("WSS_UPGRADE_BLOCKED")) {
+      postWorkerEvent("web-transport-fallback", {
+        mode: "https-h2-stream",
+        reason: msg,
+      });
+      return connectKrpSessionOverWire(opts, "auto_http", false);
+    }
+    throw err;
+  }
+}
+
 function requireSession(hostId: string): WorkerHostSession {
   const sess = activeSessions.get(hostId);
-  if (!sess || sess.closed || sess.ws.readyState !== WebSocket.OPEN) {
+  if (!sess || sess.closed || sess.ws.readyState !== WIRE_OPEN) {
     throw new Error("remote connection closed");
   }
   return sess;
@@ -1051,7 +1158,7 @@ async function dispatchWorkerRpc(
     case "list_connected_hosts": {
       const out: ConnectedHostView[] = [];
       for (const sess of activeSessions.values()) {
-        if (!sess.closed && sess.ws.readyState === WebSocket.OPEN) {
+        if (!sess.closed && sess.ws.readyState === WIRE_OPEN) {
           out.push(toHostView(sess));
         }
       }
@@ -1134,7 +1241,7 @@ async function dispatchWorkerRpc(
 
     case "unsubscribe_stream": {
       const sess = activeSessions.get(String(params.hostId ?? ""));
-      if (sess && !sess.closed && sess.ws.readyState === WebSocket.OPEN) {
+      if (sess && !sess.closed && sess.ws.readyState === WIRE_OPEN) {
         sess.streamSubscribed = false;
         sendSealedJson(wasm, sess, { method: "unsubscribe_stream" });
       }

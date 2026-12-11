@@ -56,6 +56,9 @@ const reusableAckU8_8 = new Uint8Array(reusableAckBuf12, 0, 8);
 const reusablePtrBuf11 = new ArrayBuffer(11);
 const reusablePtrView11 = new DataView(reusablePtrBuf11);
 const reusablePtrU8_11 = new Uint8Array(reusablePtrBuf11);
+const reusableWheelBuf10 = new ArrayBuffer(10);
+const reusableWheelView10 = new DataView(reusableWheelBuf10);
+const reusableWheelU8_10 = new Uint8Array(reusableWheelBuf10);
 const textEncoder = new TextEncoder();
 
 function getOpenFrameSocket(hostId: string): WebSocket | null {
@@ -71,11 +74,24 @@ export interface HarmonyOsJsBridge {
   invoke(cmd: string, argsJson: string): Promise<string> | string;
   startWindowDragging?(): void;
   closeWindow?(): void;
+  vibrate?(kindOrMs?: string | number): void;
+  deviceType?: string;
+}
+
+/**
+ * Android `WebView` `@JavascriptInterface` zero-permission UI & gesture bridge
+ * (`KukuWindowInsetsBridge.kt`).
+ */
+export interface AndroidUiJsBridge {
+  performHaptic?(kind?: string): void;
+  setGestureExclusionRect?(leftDp: number, topDp: number, widthDp: number, heightDp: number): void;
+  clearGestureExclusionRect?(): void;
 }
 
 declare global {
   interface Window {
     __KUKU_OHOS__?: HarmonyOsJsBridge;
+    __KUKU_ANDROID_UI__?: AndroidUiJsBridge;
   }
 }
 
@@ -1233,13 +1249,11 @@ export const remoteApi = {
   ): Promise<void> {
     const ws = getOpenFrameSocket(hostId);
     if (ws) {
-      const buf = new ArrayBuffer(10);
-      const dv = new DataView(buf);
-      dv.setUint8(0, 0x07); // OP_INPUT_WHEEL_SCROLL
-      dv.setUint8(1, lineUnits ? 1 : 0);
-      dv.setFloat32(2, dx, true);
-      dv.setFloat32(6, dy, true);
-      ws.send(new Uint8Array(buf));
+      reusableWheelView10.setUint8(0, 0x07); // OP_INPUT_WHEEL_SCROLL
+      reusableWheelView10.setUint8(1, lineUnits ? 1 : 0);
+      reusableWheelView10.setFloat32(2, dx, true);
+      reusableWheelView10.setFloat32(6, dy, true);
+      ws.send(reusableWheelU8_10);
       return Promise.resolve();
     }
     return invoke<void>("send_remote_wheel", {
@@ -2291,12 +2305,66 @@ export function reportHotUiBootFailure(version: string, reason: string): Promise
 }
 
 export function triggerHapticSafe(kind: "light" | "medium" | "rigid" = "light"): void {
+  if (typeof window !== "undefined" && typeof window.__KUKU_OHOS__?.vibrate === "function") {
+    try {
+      window.__KUKU_OHOS__.vibrate(kind);
+    } catch {
+      // ignore ArkWeb proxy error
+    }
+    return;
+  }
+  if (
+    typeof window !== "undefined" &&
+    typeof window.__KUKU_ANDROID_UI__?.performHaptic === "function"
+  ) {
+    try {
+      window.__KUKU_ANDROID_UI__.performHaptic(kind);
+    } catch {
+      // ignore Android JS interface error
+    }
+    return;
+  }
   if (isIosClient()) {
     void remoteApi.triggerMobileHaptic(kind).catch(() => {});
     return;
   }
   const ms = kind === "rigid" ? 12 : kind === "medium" ? 9 : 6;
-  navigator.vibrate?.(ms);
+  try {
+    navigator.vibrate?.(ms);
+  } catch {
+    // ignore WebView user-activation / permission errors
+  }
+}
+
+/**
+ * Registers (or clears) the active Virtual Mouse bounding box (in CSS/dp coordinates)
+ * with Android 10+ `ViewCompat.setSystemGestureExclusionRects` so dragging near screen
+ * edges does not trigger the OS back-swipe gesture. Safe no-op on non-Android platforms.
+ */
+export function setMobileGestureExclusionRect(
+  rect: { left: number; top: number; width: number; height: number } | null
+): void {
+  if (typeof window === "undefined" || !window.__KUKU_ANDROID_UI__) return;
+  try {
+    if (
+      rect &&
+      rect.width > 0 &&
+      rect.height > 0 &&
+      Number.isFinite(rect.left) &&
+      Number.isFinite(rect.top)
+    ) {
+      window.__KUKU_ANDROID_UI__.setGestureExclusionRect?.(
+        Math.round(rect.left),
+        Math.round(rect.top),
+        Math.round(rect.width),
+        Math.round(rect.height)
+      );
+    } else {
+      window.__KUKU_ANDROID_UI__.clearGestureExclusionRect?.();
+    }
+  } catch {
+    // Never throw on any WebView implementation.
+  }
 }
 
 /**

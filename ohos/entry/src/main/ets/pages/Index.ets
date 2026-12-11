@@ -267,26 +267,35 @@ struct Index {
 
   private injectRuntimeGlobalsAndSafeArea(insets: SafeAreaInsetsVp, windowMode: string): void {
     const inBg = !OhosShellBridge.shared().isAppInForeground();
+    const safeTop = Number.isFinite(insets.top) && insets.top > 0 ? insets.top : 0;
+    const safeBottom = Number.isFinite(insets.bottom) && insets.bottom > 0 ? insets.bottom : 0;
+    const safeLeft = Number.isFinite(insets.left) && insets.left > 0 ? insets.left : 0;
+    const safeRight = Number.isFinite(insets.right) && insets.right > 0 ? insets.right : 0;
     const script =
       `(function(){` +
       `if(window.__KUKU_OHOS__){` +
       `window.__KUKU_OHOS__.deviceType=${JSON.stringify(this.deviceType)};` +
       `window.__KUKU_OHOS__.inBackground=${inBg};` +
       `}` +
+      `window.__KUKU_SAFE_INSETS__={top:${safeTop},bottom:${safeBottom},left:${safeLeft},right:${safeRight}};` +
       `var root=document.documentElement;` +
       `if(root){` +
       `root.dataset.ohosDeviceType=${JSON.stringify(this.deviceType)};` +
       `root.dataset.ohosWindowMode=${JSON.stringify(windowMode)};` +
       `root.dataset.ohosBackground=${JSON.stringify(inBg ? 'true' : 'false')};` +
-      `root.style.setProperty("--safe-top","${insets.top}px");` +
-      `root.style.setProperty("--safe-bottom","${insets.bottom}px");` +
-      `root.style.setProperty("--safe-left","${insets.left}px");` +
-      `root.style.setProperty("--safe-right","${insets.right}px");` +
+      `root.style.setProperty("--safe-top","${safeTop}px");` +
+      `root.style.setProperty("--safe-bottom","${safeBottom}px");` +
+      `root.style.setProperty("--safe-left","${safeLeft}px");` +
+      `root.style.setProperty("--safe-right","${safeRight}px");` +
+      `root.style.setProperty("--kuku-safe-top","${safeTop}px");` +
+      `root.style.setProperty("--kuku-safe-bottom","${safeBottom}px");` +
+      `root.style.setProperty("--kuku-safe-left","${safeLeft}px");` +
+      `root.style.setProperty("--kuku-safe-right","${safeRight}px");` +
       `}` +
       `window.dispatchEvent(new CustomEvent("kuku:ohos-event",{detail:{event:"ohos-window-metrics",payload:{` +
       `deviceType:${JSON.stringify(this.deviceType)},` +
       `windowMode:${JSON.stringify(windowMode)},` +
-      `safeTop:${insets.top},safeBottom:${insets.bottom},safeLeft:${insets.left},safeRight:${insets.right}` +
+      `safeTop:${safeTop},safeBottom:${safeBottom},safeLeft:${safeLeft},safeRight:${safeRight}` +
       `}}}));` +
       `})();`;
     void this.webController.runJavaScript(script).catch(() => {});
@@ -321,6 +330,7 @@ struct Index {
         .verticalScrollBarAccess(false)
         .focusable(true)
         .defaultFocus(true)
+        .onContextMenuShow(() => false)
         .backgroundColor(this.hwSurfaceActive ? '#00000000' : '#0B0F19')
         .javaScriptProxy({
           object: this.jsProxy,

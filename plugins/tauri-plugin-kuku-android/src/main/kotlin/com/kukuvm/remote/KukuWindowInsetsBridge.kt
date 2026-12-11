@@ -3,14 +3,18 @@ package com.kukuvm.remote
 import android.app.Activity
 import android.content.pm.ActivityInfo
 import android.graphics.Color
+import android.graphics.Rect
 import android.os.Build
+import android.view.HapticFeedbackConstants
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsAnimationCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import java.lang.ref.WeakReference
 import kotlin.math.roundToInt
 
 /**
@@ -19,18 +23,155 @@ import kotlin.math.roundToInt
  * & `--kuku-ime-bottom` on `<html>`, firing `'kuku-ime-inset'` events so floating
  * input docks track the soft keyboard instantaneously.
  *
- * Also coordinates native `Activity.requestedOrientation` and transient immersive
- * system bars across all Android flavors (`controller`, `agent`, `full`).
+ * Also coordinates native `Activity.requestedOrientation`, transient immersive
+ * system bars, zero-permission tactile haptics (`View.performHapticFeedback`), and
+ * API 29+ system edge-back gesture exclusion rects (`window.__KUKU_ANDROID_UI__`)
+ * across all Android flavors (`controller`, `agent`, `full`) and HarmonyOS 4.x.
  */
 object KukuWindowInsetsBridge {
+    private const val JS_INTERFACE_NAME = "__KUKU_ANDROID_UI__"
+    private const val GESTURE_EXCLUSION_MARGIN_DP = 14f
+    private const val MAX_GESTURE_EXCLUSION_VERTICAL_SPAN_DP = 180f
+
+    private data class ExclusionRectDp(
+        val leftDp: Int,
+        val topDp: Int,
+        val widthDp: Int,
+        val heightDp: Int,
+    )
+
     @Volatile
-    private var attachedWebView: WebView? = null
+    private var attachedWebViewRef: WeakReference<WebView>? = null
+
+    @Volatile
+    private var jsBridgeWebViewRef: WeakReference<WebView>? = null
+
+    @Volatile
+    private var latestExclusionRectDp: ExclusionRectDp? = null
+
+    private val attachedWebView: WebView?
+        get() = attachedWebViewRef?.get()
 
     @Volatile
     private var immersiveActive: Boolean = false
 
     @Volatile
     private var lightSystemBars: Boolean = false
+
+    internal class KukuAndroidUiJsBridge(
+        private val webViewRef: WeakReference<WebView>,
+    ) {
+        @JavascriptInterface
+        fun performHaptic(kind: String?) {
+            val wv = webViewRef.get() ?: return
+            wv.post {
+                runCatching {
+                    if (!wv.isAttachedToWindow) return@post
+                    val constant = when (kind?.trim()?.lowercase()) {
+                        "rigid", "heavy" -> HapticFeedbackConstants.LONG_PRESS
+                        "medium" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            HapticFeedbackConstants.CONTEXT_CLICK
+                        } else {
+                            HapticFeedbackConstants.KEYBOARD_TAP
+                        }
+                        else -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+                            HapticFeedbackConstants.CLOCK_TICK
+                        } else {
+                            HapticFeedbackConstants.KEYBOARD_TAP
+                        }
+                    }
+                    if (!wv.isHapticFeedbackEnabled) {
+                        wv.isHapticFeedbackEnabled = true
+                    }
+                    wv.performHapticFeedback(constant)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun setGestureExclusionRect(leftDp: Int, topDp: Int, widthDp: Int, heightDp: Int) {
+            val wv = webViewRef.get() ?: return
+            wv.post {
+                runCatching {
+                    updateGestureExclusionOnUiThread(wv, leftDp, topDp, widthDp, heightDp)
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun clearGestureExclusionRect() {
+            val wv = webViewRef.get() ?: return
+            wv.post {
+                runCatching {
+                    clearGestureExclusionOnUiThread(wv)
+                }
+            }
+        }
+    }
+
+    private fun updateGestureExclusionOnUiThread(
+        wv: WebView,
+        leftDp: Int,
+        topDp: Int,
+        widthDp: Int,
+        heightDp: Int,
+    ) {
+        if (widthDp <= 0 || heightDp <= 0) {
+            latestExclusionRectDp = null
+            ViewCompat.setSystemGestureExclusionRects(wv, emptyList())
+            return
+        }
+        val spec = ExclusionRectDp(
+            leftDp = leftDp,
+            topDp = topDp,
+            widthDp = widthDp,
+            heightDp = heightDp,
+        )
+        latestExclusionRectDp = spec
+        applyStoredGestureExclusionOnUiThread(wv, spec)
+    }
+
+    private fun clearGestureExclusionOnUiThread(wv: WebView) {
+        latestExclusionRectDp = null
+        ViewCompat.setSystemGestureExclusionRects(wv, emptyList())
+    }
+
+    private fun applyStoredGestureExclusionOnUiThread(wv: WebView, spec: ExclusionRectDp?) {
+        if (spec == null || spec.widthDp <= 0 || spec.heightDp <= 0) {
+            ViewCompat.setSystemGestureExclusionRects(wv, emptyList())
+            return
+        }
+        val viewW = wv.width
+        val viewH = wv.height
+        if (viewW <= 0 || viewH <= 0) {
+            return
+        }
+        val density = wv.resources.displayMetrics.density.coerceAtLeast(1f)
+        val marginPx = (GESTURE_EXCLUSION_MARGIN_DP * density).roundToInt()
+        val maxSpanPx = (MAX_GESTURE_EXCLUSION_VERTICAL_SPAN_DP * density).roundToInt().coerceAtLeast(1)
+
+        val rawLeft = (spec.leftDp * density).roundToInt() - marginPx
+        var rawTop = (spec.topDp * density).roundToInt() - marginPx
+        val rawRight = ((spec.leftDp + spec.widthDp) * density).roundToInt() + marginPx
+        var rawBottom = ((spec.topDp + spec.heightDp) * density).roundToInt() + marginPx
+
+        if (rawBottom - rawTop > maxSpanPx) {
+            val centerY = (rawTop + rawBottom) / 2
+            rawTop = centerY - (maxSpanPx / 2)
+            rawBottom = rawTop + maxSpanPx
+        }
+
+        val l = rawLeft.coerceIn(0, viewW)
+        val t = rawTop.coerceIn(0, viewH)
+        val r = rawRight.coerceIn(0, viewW)
+        val b = rawBottom.coerceIn(0, viewH)
+
+        if (r > l && b > t) {
+            ViewCompat.setSystemGestureExclusionRects(wv, listOf(Rect(l, t, r, b)))
+        } else {
+            ViewCompat.setSystemGestureExclusionRects(wv, emptyList())
+        }
+    }
 
     private fun pushInsetsToJs(webView: WebView, density: Float, insets: WindowInsetsCompat) {
         webView.post {
@@ -100,8 +241,19 @@ object KukuWindowInsetsBridge {
     }
 
     fun attach(activity: Activity, webView: WebView) {
-        attachedWebView = webView
+        attachedWebViewRef = WeakReference(webView)
         activity.runOnUiThread {
+            val isNewWebView = jsBridgeWebViewRef?.get() !== webView
+            if (isNewWebView) {
+                jsBridgeWebViewRef = WeakReference(webView)
+                latestExclusionRectDp = null
+                runCatching {
+                    webView.addJavascriptInterface(
+                        KukuAndroidUiJsBridge(WeakReference(webView)),
+                        JS_INTERFACE_NAME,
+                    )
+                }
+            }
             runCatching {
                 val window = activity.window
                 WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -129,18 +281,26 @@ object KukuWindowInsetsBridge {
                 pushInsetsToJs(webView, density, insets)
                 insets
             }
-            webView.addOnLayoutChangeListener { v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
-                if (left != oldLeft ||
-                    top != oldTop ||
-                    right - left != oldRight - oldLeft ||
-                    bottom - top != oldBottom - oldTop
-                ) {
-                    val curInsets = ViewCompat.getRootWindowInsets(v)
-                    if (curInsets != null) {
-                        val density = v.resources.displayMetrics.density.coerceAtLeast(1f)
-                        pushInsetsToJs(webView, density, curInsets)
+            if (isNewWebView) {
+                webView.addOnLayoutChangeListener { v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                    if (left != oldLeft ||
+                        top != oldTop ||
+                        right - left != oldRight - oldLeft ||
+                        bottom - top != oldBottom - oldTop
+                    ) {
+                        val curInsets = ViewCompat.getRootWindowInsets(v)
+                        if (curInsets != null) {
+                            val density = v.resources.displayMetrics.density.coerceAtLeast(1f)
+                            pushInsetsToJs(webView, density, curInsets)
+                        }
+                        runCatching {
+                            applyStoredGestureExclusionOnUiThread(webView, latestExclusionRectDp)
+                        }
                     }
                 }
+            }
+            runCatching {
+                applyStoredGestureExclusionOnUiThread(webView, latestExclusionRectDp)
             }
             ViewCompat.setWindowInsetsAnimationCallback(
                 webView,

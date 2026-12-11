@@ -21,7 +21,10 @@ const KEY_BOOKMARKS = `${WEB_KEY_PREFIX}bookmarks`;
 const KEY_PINNED_HOSTS = `${WEB_KEY_PREFIX}pinned_hosts`;
 const KEY_SELF_HOSTED_RELAYS = `${WEB_KEY_PREFIX}self_hosted_relays`;
 const KEY_PRIVATE_CLOUD = `${WEB_KEY_PREFIX}private_cloud`;
+const KEY_TRANSPORT_MODE = `${WEB_KEY_PREFIX}transport_mode`;
 const KEY_FALLBACK_VAULT_KEY = `${WEB_KEY_PREFIX}vault_fallback_k`;
+
+export type WebTransportMode = "auto" | "https_stream" | "https_poll";
 
 const IDB_DB_NAME = "kuku_web_keystore_v1";
 const IDB_STORE_NAME = "keys";
@@ -257,6 +260,25 @@ export function saveWebUiPreferences(partial: Partial<WebUiPreferences>): WebUiP
   };
   writeJson(safeGetStorage("local"), KEY_UI_PREFS, next);
   return next;
+}
+
+export function getWebTransportMode(): WebTransportMode {
+  const raw = safeGetStorage("local")?.getItem(KEY_TRANSPORT_MODE) ?? "";
+  if (raw === "https_stream" || raw === "https_poll") {
+    return raw;
+  }
+  return "auto";
+}
+
+export function setWebTransportMode(mode: WebTransportMode): WebTransportMode {
+  const clean: WebTransportMode =
+    mode === "https_stream" || mode === "https_poll" ? mode : "auto";
+  try {
+    safeGetStorage("local")?.setItem(KEY_TRANSPORT_MODE, clean);
+  } catch {
+    // ignore storage errors
+  }
+  return clean;
 }
 
 export function loadPinnedHostPubkeys(): Record<string, string> {
@@ -504,6 +526,7 @@ export interface ExportedWebSettingsBundle {
   schema: "kuku-web-remote-settings-v1";
   exported_at: string;
   ui_prefs: WebUiPreferences;
+  transport_mode?: WebTransportMode;
   self_hosted_relays: SelfHostedRelayNode[];
   bookmarks: Array<{ host_id: string; host_name: string; addr: string }>;
   pinned_hosts: Record<string, string>;
@@ -518,6 +541,7 @@ export function exportWebLocalSettingsJson(): string {
     schema: "kuku-web-remote-settings-v1",
     exported_at: new Date().toISOString(),
     ui_prefs: loadWebUiPreferences(),
+    transport_mode: getWebTransportMode(),
     self_hosted_relays: loadSelfHostedRelays().map((n) => ({
       id: n.id,
       name: n.name,
@@ -544,6 +568,9 @@ export function importWebLocalSettingsJson(rawJson: string): void {
   const ls = safeGetStorage("local");
   if (parsed.ui_prefs) {
     saveWebUiPreferences(parsed.ui_prefs);
+  }
+  if (parsed.transport_mode) {
+    setWebTransportMode(parsed.transport_mode);
   }
   if (Array.isArray(parsed.self_hosted_relays)) {
     saveSelfHostedRelays(parsed.self_hosted_relays);

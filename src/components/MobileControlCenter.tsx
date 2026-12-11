@@ -61,6 +61,8 @@ interface MobileControlCenterProps {
   onApplyStreamQuality: (preset: StreamQualityPreset, customMbps: number | null) => void;
   desktopTouchMode: DesktopTouchMode;
   onChangeDesktopTouchMode: (mode: DesktopTouchMode) => void;
+  touchVirtualMouseEnabled?: boolean;
+  onToggleTouchVirtualMouse?: () => void;
   floatingMouseVisible: boolean;
   onToggleFloatingMouse: () => void;
   pointerSpeed: number;
@@ -333,6 +335,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onApplyStreamQuality,
     desktopTouchMode,
     onChangeDesktopTouchMode,
+    touchVirtualMouseEnabled = true,
+    onToggleTouchVirtualMouse,
     floatingMouseVisible,
     onToggleFloatingMouse,
     pointerSpeed,
@@ -744,20 +748,36 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     className={`kr-kuku-seg-btn ${desktopTouchMode === "touch" ? "active" : ""}`}
                     onClick={() => onChangeDesktopTouchMode("touch")}
                   >
-                    {t("kuku.modeDirectTouch")}
+                    <span>{t("kuku.modeDirectTouch")}</span>
+                    {desktopTouchMode === "touch" && (
+                      <span className="kr-kuku-seg-indicator" aria-hidden="true" />
+                    )}
                   </button>
                   <button
                     type="button"
                     className={`kr-kuku-seg-btn ${desktopTouchMode === "trackpad" ? "active" : ""}`}
                     onClick={() => onChangeDesktopTouchMode("trackpad")}
                   >
-                    {t("kuku.modeMousePtr")}
+                    <span>{t("kuku.modeMousePtr")}</span>
+                    {desktopTouchMode === "trackpad" && (
+                      <span className="kr-kuku-seg-indicator" aria-hidden="true" />
+                    )}
                   </button>
                 </div>
-                <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
-                  <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.showMouseBtns")}</span>
-                  <ToggleSwitch checked={floatingMouseVisible} onChange={onToggleFloatingMouse} />
-                </div>
+                {desktopTouchMode === "touch" ? (
+                  <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.virtualMouse")}</span>
+                    <ToggleSwitch
+                      checked={touchVirtualMouseEnabled}
+                      onChange={() => onToggleTouchVirtualMouse?.()}
+                    />
+                  </div>
+                ) : (
+                  <div className="kr-kuku-row-item" style={{ padding: "4px 4px 2px" }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 500 }}>{t("kuku.showMouseBtns")}</span>
+                    <ToggleSwitch checked={floatingMouseVisible} onChange={onToggleFloatingMouse} />
+                  </div>
+                )}
               </div>
             )}
 

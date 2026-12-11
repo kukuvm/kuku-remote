@@ -58,6 +58,7 @@ import { loadKukuWebWasm } from "./wasmCryptoBridge";
 import {
   DEFAULT_CONTROL_REMOTE_URL,
   getOrCreateWebDeviceIdentity,
+  getWebTransportMode,
   loadPinnedHostPubkeys,
   loadPrivateCloudConfig,
   loadSelfHostedRelays,
@@ -164,6 +165,13 @@ function ensureTransportWorker(): Worker {
     };
     if (!data || typeof data !== "object") return;
     if (data.kind === "event" && typeof data.event === "string") {
+      if (data.event === "web-transport-fallback") {
+        const fb = (data.payload ?? {}) as { mode?: string; reason?: string };
+        pushWebDiag(
+          "WARN",
+          `Auto-switched Web Remote transport to ${fb.mode ?? "https"} (${fb.reason ?? "WSS blocked"})`
+        );
+      }
       emitWebHostEvent(data.event, data.payload);
       return;
     }
@@ -286,6 +294,8 @@ export function openWebVirtualFrameSocket(hostId: string): WebSocket {
 
 let signalWs: WebSocket | null = null;
 let signalOnline = false;
+let signalFailStreak = 0;
+let lastSuccessfulCloudHttpAtMs = 0;
 let signalReconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let signalAuthenticatedToken = "";
 let cachedMeshNodes: MeshNodeSummary[] = [];
@@ -339,6 +349,7 @@ async function cloudFetchJson<T>(
     }
     throw new Error(errText || `HTTP ${resp.status}`);
   }
+  lastSuccessfulCloudHttpAtMs = Date.now();
   return (await resp.json()) as T;
 }
 
@@ -370,7 +381,8 @@ function buildAccountSessionView(
     cloud_url: persisted.cloud_base_url,
     device_id: dev.device_id,
     policy: persisted.policy ?? PIONEER_FREE_POLICY,
-    cloud_online: signalOnline,
+    cloud_online:
+      signalOnline || Date.now() - lastSuccessfulCloudHttpAtMs < 45_000,
     cloud_error: cloudError,
     trust_mode: persisted.trust_mode ?? "trusted",
     temp_idle_timeout_mins: persisted.temp_idle_timeout_mins ?? 30,
@@ -399,8 +411,23 @@ function teardownSignalSocket(): void {
   }
 }
 
+export function syncWebSignalTransportMode(): void {
+  if (getWebTransportMode() !== "auto") {
+    teardownSignalSocket();
+  } else if (loadWebAuthSession()?.access_token) {
+    signalFailStreak = 0;
+    ensureSignalSocketConnected();
+  }
+}
+
 function ensureSignalSocketConnected(): void {
   if (typeof window === "undefined") return;
+  // In pure-HTTPS firewall-piercing modes (`https_stream` / `https_poll`) or environments without
+  // `WebSocket`, never open `/v1/signal` WSS so zero WebSocket connections are attempted.
+  if (getWebTransportMode() !== "auto" || typeof WebSocket === "undefined") {
+    teardownSignalSocket();
+    return;
+  }
   const sess = loadWebAuthSession();
   if (!sess || !sess.access_token) {
     teardownSignalSocket();
@@ -429,6 +456,7 @@ function ensureSignalSocketConnected(): void {
   ws.onopen = () => {
     if (signalWs !== ws) return;
     signalOnline = true;
+    signalFailStreak = 0;
     ws.send(
       JSON.stringify({
         type: "authenticate_session",
@@ -490,11 +518,24 @@ function ensureSignalSocketConnected(): void {
     if (signalWs !== ws) return;
     signalWs = null;
     signalOnline = false;
-    if (loadWebAuthSession()?.access_token && !signalReconnectTimer) {
+    signalFailStreak = Math.min(signalFailStreak + 1, 6);
+    if (
+      getWebTransportMode() === "auto" &&
+      loadWebAuthSession()?.access_token &&
+      !signalReconnectTimer
+    ) {
+      const backoffMs =
+        signalFailStreak <= 1
+          ? 3000
+          : signalFailStreak === 2
+            ? 8000
+            : signalFailStreak === 3
+              ? 20_000
+              : 60_000;
       signalReconnectTimer = setTimeout(() => {
         signalReconnectTimer = null;
         ensureSignalSocketConnected();
-      }, 3000);
+      }, backoffMs);
     }
   };
 
@@ -688,51 +729,106 @@ async function openRelayConnectedSession(
     }
   }
 
-  // Tier-2 Official / Built-in WSS Relay (`require_wss: true`)
-  const ticket = await cloudFetchJson<RelaySessionTicketDto>(
-    `${sess.cloud_base_url}/v1/mesh/relay/session`,
-    {
-      method: "POST",
-      body: JSON.stringify({
-        target_device_id: targetDeviceId,
-        controller_device_id: dev.device_id,
-        controller_device_name: dev.device_name,
-        controller_os: "web",
-        preferred_relay_node_id: preferredOfficialNodeId || undefined,
-        official_only: uiPrefs.prefer_official_relay_only,
-        require_wss:
-          typeof window !== "undefined" ? window.location.protocol === "https:" : true,
-      }),
-    },
-    sess.access_token
-  );
+  const userTransportMode = getWebTransportMode();
 
-  const sep = ticket.relay_ws_url.includes("?") ? "&" : "?";
-  const fullRelayUrl = `${ticket.relay_ws_url}${sep}role=controller&token=${encodeURIComponent(
-    ticket.controller_token
-  )}`;
-
-  const connected = await callWorker<{
+  const dialCloudRelayAttempt = async (
+    forceHttpTunnel: boolean,
+    wireMode: "auto" | "https_stream" | "https_poll"
+  ): Promise<{
     view: ConnectedHostView;
     hostIdentityPubkeyHex: string | null;
     reconnectTicket: string | null;
-  }>("connect", {
-    attemptId: crypto.randomUUID(),
-    wsUrl: fullRelayUrl,
-    viaRelay: true,
-    transportKind: "official_relay" satisfies TransportPathKind,
-    expectedHostId: targetDeviceId,
-    pinnedHostPubkeyHex: pinnedMap[targetDeviceId] ?? null,
-    clientName: dev.device_name,
-    clientPlatform: "web",
-    securityPin,
-    accountToken: null,
-    accountUserId: sess.user_id,
-    accountLease: sess.lease,
-    controllerSeed32: dev.controller_seed_32,
-    reconnectTicket: reconnectTicketsByHost.get(targetDeviceId) ?? null,
-    mediaLaneCount: 1,
-  });
+    activeTransportLabel?: string;
+  }> => {
+    const ticket = await cloudFetchJson<RelaySessionTicketDto>(
+      `${sess.cloud_base_url}/v1/mesh/relay/session`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          target_device_id: targetDeviceId,
+          controller_device_id: dev.device_id,
+          controller_device_name: dev.device_name,
+          controller_os: "web",
+          preferred_relay_node_id: forceHttpTunnel
+            ? undefined
+            : preferredOfficialNodeId || undefined,
+          official_only: uiPrefs.prefer_official_relay_only,
+          require_wss:
+            typeof window !== "undefined" ? window.location.protocol === "https:" : true,
+          force_http_tunnel: forceHttpTunnel,
+        }),
+      },
+      sess.access_token
+    );
+
+    const sep = ticket.relay_ws_url.includes("?") ? "&" : "?";
+    const fullRelayUrl = `${ticket.relay_ws_url}${sep}role=controller&token=${encodeURIComponent(
+      ticket.controller_token
+    )}`;
+
+    return callWorker<{
+      view: ConnectedHostView;
+      hostIdentityPubkeyHex: string | null;
+      reconnectTicket: string | null;
+      activeTransportLabel?: string;
+    }>("connect", {
+      attemptId: crypto.randomUUID(),
+      wsUrl: fullRelayUrl,
+      viaRelay: true,
+      transportKind: "official_relay" satisfies TransportPathKind,
+      expectedHostId: targetDeviceId,
+      pinnedHostPubkeyHex: pinnedMap[targetDeviceId] ?? null,
+      clientName: dev.device_name,
+      clientPlatform: "web",
+      securityPin,
+      accountToken: null,
+      accountUserId: sess.user_id,
+      accountLease: sess.lease,
+      controllerSeed32: dev.controller_seed_32,
+      reconnectTicket: reconnectTicketsByHost.get(targetDeviceId) ?? null,
+      mediaLaneCount: 1,
+      wireMode,
+    });
+  };
+
+  // Tier-2 Official / Built-in Relay (`WSS` primary -> automatic pure-`HTTPS` tunnel fallback)
+  let connected: {
+    view: ConnectedHostView;
+    hostIdentityPubkeyHex: string | null;
+    reconnectTicket: string | null;
+    activeTransportLabel?: string;
+  };
+  if (userTransportMode !== "auto") {
+    connected = await dialCloudRelayAttempt(true, userTransportMode);
+  } else {
+    try {
+      connected = await dialCloudRelayAttempt(false, "auto");
+    } catch (firstErr) {
+      const errMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+      const isAuthOrPolicyReject =
+        /PIN_OR_TOKEN_REQUIRED|INVALID_PIN|AUTH_RATE_LIMITED|HOST_IDENTITY_MISMATCH|HOST_KEY_CHANGED|auth_cancelled|target_hosting_disabled|target_offline_signaling/i.test(
+          errMsg
+        );
+      if (isAuthOrPolicyReject) {
+        throw firstErr;
+      }
+      // Second-level safety net: if an inspecting proxy accepted HTTP 101 `Upgrade: websocket`
+      // and then killed the binary WS stream mid-handshake (consuming session #1), allocate a
+      // fresh Built-in Cloud Relay session forced strictly over pure HTTPS!
+      pushWebDiag(
+        "WARN",
+        `Primary WSS relay handshake interrupted (${errMsg}); retrying over pure HTTPS tunnel`
+      );
+      connected = await dialCloudRelayAttempt(true, "https_stream");
+    }
+  }
+
+  if (connected.activeTransportLabel) {
+    pushWebDiag(
+      "INFO",
+      `Connected to ${connected.view.host_name} via ${connected.activeTransportLabel}`
+    );
+  }
 
   if (connected.hostIdentityPubkeyHex) {
     savePinnedHostPubkey(connected.view.host_id, connected.hostIdentityPubkeyHex);

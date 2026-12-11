@@ -4,11 +4,15 @@ import {
   exportWebLocalSettingsJson,
   getOrCreateWebDeviceIdentity,
   getWebEphemeralLoginMode,
+  getWebTransportMode,
   importWebLocalSettingsJson,
   resetPinnedHostIdentities,
   setWebEphemeralLoginMode,
+  setWebTransportMode,
+  type WebTransportMode,
   wipeAllWebLocalData,
 } from "../web-runtime/webLocalStorage";
+import { syncWebSignalTransportMode } from "../web-runtime/webControllerRuntime";
 
 export function WebLoginPersistenceToggle(props: {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -81,6 +85,9 @@ export function WebLocalStateCard(props: {
 }) {
   const { t, onAfterWipe } = props;
   const [ephemeral, setEphemeral] = useState<boolean>(() => getWebEphemeralLoginMode());
+  const [transportMode, setTransportModeState] = useState<WebTransportMode>(() =>
+    getWebTransportMode()
+  );
   const [statusMsg, setStatusMsg] = useState<string>("");
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -146,6 +153,52 @@ export function WebLocalStateCard(props: {
         >
           {ephemeral ? t("webLocal.switchToPersistent") : t("webLocal.switchToEphemeral")}
         </button>
+      </div>
+
+      <div
+        style={{
+          display: "flex",
+          flexDirection: "column",
+          gap: 8,
+          padding: "10px 12px",
+          borderRadius: 8,
+          background: "var(--bg-elevated)",
+          border: "1px solid var(--border-subtle)",
+        }}
+      >
+        <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+          <span style={{ fontSize: 12.5, fontWeight: 700 }}>{t("webLocal.transportTitle")}</span>
+          <span style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+            {t("webLocal.transportDesc")}
+          </span>
+        </div>
+        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+          {(
+            [
+              ["auto", t("webLocal.transportAuto")],
+              ["https_stream", t("webLocal.transportHttpsStream")],
+              ["https_poll", t("webLocal.transportHttpsPoll")],
+            ] as Array<[WebTransportMode, string]>
+          ).map(([modeKey, label]) => {
+            const active = transportMode === modeKey;
+            return (
+              <button
+                key={modeKey}
+                type="button"
+                className={`kr-btn ${active ? "primary" : ""}`}
+                style={{ fontSize: 12 }}
+                onClick={() => {
+                  const saved = setWebTransportMode(modeKey);
+                  setTransportModeState(saved);
+                  syncWebSignalTransportMode();
+                  setStatusMsg(t("webLocal.transportSwitchedToast", { mode: label }));
+                }}
+              >
+                {label}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
