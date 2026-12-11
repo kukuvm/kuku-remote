@@ -1490,6 +1490,8 @@ struct XFixesLib {
     query_extension: unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int,
     query_version: unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int,
     get_cursor_image: unsafe extern "C" fn(*mut c_void) -> *mut XFixesCursorImage,
+    hide_cursor: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
+    show_cursor: Option<unsafe extern "C" fn(*mut c_void, c_ulong)>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1510,6 +1512,8 @@ impl XFixesLib {
                 query_extension: sys_dl::load_sym(h, c"XFixesQueryExtension")?,
                 query_version: sys_dl::load_sym(h, c"XFixesQueryVersion")?,
                 get_cursor_image: sys_dl::load_sym(h, c"XFixesGetCursorImage")?,
+                hide_cursor: sys_dl::load_sym(h, c"XFixesHideCursor"),
+                show_cursor: sys_dl::load_sym(h, c"XFixesShowCursor"),
             })
         })
         .as_ref()
@@ -2061,7 +2065,7 @@ pub fn permission_status() -> DesktopPermissionStatus {
             input_control_granted: input_ok,
             is_elevated: elevated,
             firewall_ready: true,
-            virtual_display_ready: gui,
+            virtual_display_ready: is_virtual_display_ready(),
         }
     }
     #[cfg(not(target_os = "linux"))]
@@ -2975,6 +2979,148 @@ unsafe impl Send for X11CursorCache {}
 
 #[cfg(target_os = "linux")]
 static LINUX_CURSOR_STATE: OnceLock<Mutex<Option<X11CursorCache>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+struct XFixesCloakHandle {
+    dpy: *mut c_void,
+    root: c_ulong,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for XFixesCloakHandle {}
+
+#[cfg(target_os = "linux")]
+static LINUX_CURSOR_CLOAK_HANDLE: OnceLock<Mutex<Option<XFixesCloakHandle>>> = OnceLock::new();
+
+pub fn supports_host_cursor_cloak() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if is_wayland_session() || !has_x11_env() {
+            return false;
+        }
+        static XFIXES_CLOAK_OK: OnceLock<bool> = OnceLock::new();
+        *XFIXES_CLOAK_OK.get_or_init(|| {
+            let Some(x11) = X11Lib::get() else {
+                return false;
+            };
+            let Some(xf) = XFixesLib::get() else {
+                return false;
+            };
+            if xf.hide_cursor.is_none() || xf.show_cursor.is_none() {
+                return false;
+            }
+            let Some(dpy) = open_x11_display(x11) else {
+                return false;
+            };
+            let (ok, err) = x11.with_error_trap(|| unsafe {
+                let mut ev_b: c_int = 0;
+                let mut err_b: c_int = 0;
+                let mut maj: c_int = 0;
+                let mut min: c_int = 0;
+                (xf.query_extension)(dpy, &mut ev_b, &mut err_b) != 0
+                    && (xf.query_version)(dpy, &mut maj, &mut min) != 0
+                    && maj >= 4
+            });
+            unsafe {
+                let _ = (x11.close_display)(dpy);
+            }
+            ok && !err
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+pub fn startup_recover_host_cursor_cloak() {
+    // XFixesHideCursor is automatically undone by the X server when the owning X11 Display*
+    // connection closes on process exit/crash, so nothing lingers across restarts.
+}
+
+pub fn set_host_cursor_hidden(_target_id: &str, hidden: bool) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        if cfg!(test) {
+            return Ok(());
+        }
+        let store = LINUX_CURSOR_CLOAK_HANDLE.get_or_init(|| Mutex::new(None));
+        let mut guard = store.lock().unwrap_or_else(|e| e.into_inner());
+        if !hidden {
+            if let Some(handle) = guard.take()
+                && !handle.dpy.is_null()
+                && let Some(x11) = X11Lib::get()
+            {
+                if let Some(xf) = XFixesLib::get()
+                    && let Some(show_fn) = xf.show_cursor
+                {
+                    let _ = x11.with_error_trap(|| unsafe {
+                        show_fn(handle.dpy, handle.root);
+                        let _ = (x11.flush)(handle.dpy);
+                        let _ = (x11.sync)(handle.dpy, 0);
+                    });
+                }
+                unsafe {
+                    let _ = (x11.close_display)(handle.dpy);
+                }
+            }
+            return Ok(());
+        }
+
+        if is_wayland_session() || !has_x11_env() {
+            return Err("HOST_CURSOR_CLOAK_WAYLAND_UNSUPPORTED".into());
+        }
+        if guard.is_some() {
+            return Ok(());
+        }
+        let (Some(x11), Some(xf)) = (X11Lib::get(), XFixesLib::get()) else {
+            return Err("HOST_CURSOR_CLOAK_XFIXES_UNSUPPORTED: libX11 or libXfixes unavailable".into());
+        };
+        let Some(hide_fn) = xf.hide_cursor else {
+            return Err("HOST_CURSOR_CLOAK_XFIXES_UNSUPPORTED: XFixesHideCursor unavailable".into());
+        };
+        let Some(dpy) = open_x11_display(x11) else {
+            return Err("HOST_CURSOR_CLOAK_X11_CONNECT_FAILED".into());
+        };
+        let (ver_ok, ver_err) = x11.with_error_trap(|| unsafe {
+            let mut ev_b: c_int = 0;
+            let mut err_b: c_int = 0;
+            let mut maj: c_int = 0;
+            let mut min: c_int = 0;
+            (xf.query_extension)(dpy, &mut ev_b, &mut err_b) != 0
+                && (xf.query_version)(dpy, &mut maj, &mut min) != 0
+                && maj >= 4
+        });
+        if !ver_ok || ver_err {
+            unsafe {
+                let _ = (x11.close_display)(dpy);
+            }
+            return Err("HOST_CURSOR_CLOAK_XFIXES_UNSUPPORTED: XFixes >= 4.0 required".into());
+        }
+        let root = unsafe {
+            let scr = (x11.default_screen)(dpy);
+            (x11.root_window)(dpy, scr)
+        };
+        let (_, had_err) = x11.with_error_trap(|| unsafe {
+            hide_fn(dpy, root);
+            let _ = (x11.flush)(dpy);
+            let _ = (x11.sync)(dpy, 0);
+        });
+        if had_err {
+            unsafe {
+                let _ = (x11.close_display)(dpy);
+            }
+            return Err("HOST_CURSOR_CLOAK_XFIXES_ERROR".into());
+        }
+        *guard = Some(XFixesCloakHandle { dpy, root });
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = hidden;
+        Err("HOST_CURSOR_CLOAK_UNSUPPORTED".into())
+    }
+}
 
 pub fn current_cursor_shape() -> CursorShapeSync {
     #[cfg(target_os = "linux")]
@@ -5323,6 +5469,244 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_linux_clipboard_uris(raw: &str, is_gnome_copied_files: bool) -> (bool, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut is_cut = false;
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if is_gnome_copied_files && idx == 0 {
+            if trimmed.eq_ignore_ascii_case("cut") {
+                is_cut = true;
+                break;
+            }
+            if trimmed.eq_ignore_ascii_case("copy") {
+                continue;
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("file://") {
+            let path_part = if let Some(after_host) = rest.strip_prefix("localhost/") {
+                format!("/{after_host}")
+            } else if rest.starts_with('/') {
+                rest.to_owned()
+            } else {
+                continue;
+            };
+            let decoded = super::percent_decode_uri_path(&path_part);
+            if !decoded.is_empty() {
+                paths.push(decoded);
+            }
+            if paths.len() >= 64 {
+                break;
+            }
+        }
+    }
+    (is_cut, paths)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn encode_file_uri(local_path: &str) -> String {
+    let mut out = String::from("file://");
+    for &b in local_path.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+static LINUX_CLIPBOARD_SEQ_STATE: OnceLock<Mutex<(u64, String)>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn bump_or_read_linux_clip_seq(fingerprint: &str, force_bump: bool) -> u64 {
+    let store = LINUX_CLIPBOARD_SEQ_STATE.get_or_init(|| Mutex::new((0, String::new())));
+    let mut g = store.lock().unwrap_or_else(|e| e.into_inner());
+    if force_bump || g.1 != fingerprint {
+        g.0 = g.0.saturating_add(1).max(1);
+        g.1 = fingerprint.to_owned();
+    }
+    g.0
+}
+
+#[cfg_attr(test, allow(unreachable_code))]
+pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_get_bundle();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !has_gui_session() {
+            return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
+        }
+        let uri_candidates: &[(&str, &[&str], bool)] = if has_wayland_env() {
+            &[
+                ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
+                ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
+                ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
+                ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
+            ]
+        } else {
+            &[
+                ("xclip", &["-selection", "clipboard", "-o", "-t", "x-special/gnome-copied-files"], true),
+                ("xclip", &["-selection", "clipboard", "-o", "-t", "text/uri-list"], false),
+                ("wl-paste", &["--no-newline", "--type", "x-special/gnome-copied-files"], true),
+                ("wl-paste", &["--no-newline", "--type", "text/uri-list"], false),
+            ]
+        };
+        for &(bin, args, is_gnome) in uri_candidates {
+            if !command_exists(bin) {
+                continue;
+            }
+            if let Some(out) =
+                run_command_stdout_bounded(bin, args, Duration::from_millis(650), 256 * 1024)
+            {
+                let raw = String::from_utf8_lossy(&out);
+                let (is_cut, decoded_paths) = parse_linux_clipboard_uris(&raw, is_gnome);
+                if is_cut {
+                    break;
+                }
+                let files = super::build_clipboard_file_entries(&decoded_paths, 64);
+                if !files.is_empty() {
+                    let fp = format!(
+                        "files:{}",
+                        files
+                            .iter()
+                            .map(|f| f.local_path.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                    let seq = bump_or_read_linux_clip_seq(&fp, false);
+                    return Ok(super::LocalClipboardBundle {
+                        kind: "files".into(),
+                        text: String::new(),
+                        files,
+                        seq,
+                    });
+                }
+            }
+        }
+
+        let has_tool = command_exists("wl-paste") || command_exists("xclip") || command_exists("xsel");
+        match get_clipboard() {
+            Ok(text) if !text.is_empty() => {
+                let fp = format!("text:{:x}", super::fast_hash_frame_u64(text.as_bytes()));
+                let seq = bump_or_read_linux_clip_seq(&fp, false);
+                Ok(super::LocalClipboardBundle {
+                    kind: "text".into(),
+                    text,
+                    files: Vec::new(),
+                    seq,
+                })
+            }
+            Ok(_) => {
+                let seq = bump_or_read_linux_clip_seq("empty", false);
+                Ok(super::LocalClipboardBundle {
+                    kind: "empty".into(),
+                    text: String::new(),
+                    files: Vec::new(),
+                    seq,
+                })
+            }
+            Err(_) if has_tool => {
+                let seq = bump_or_read_linux_clip_seq("empty", false);
+                Ok(super::LocalClipboardBundle {
+                    kind: "empty".into(),
+                    text: String::new(),
+                    files: Vec::new(),
+                    seq,
+                })
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(super::LocalClipboardBundle {
+            kind: "empty".into(),
+            text: String::new(),
+            files: Vec::new(),
+            seq: 0,
+        })
+    }
+}
+
+#[cfg_attr(test, allow(unreachable_code))]
+pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_set_files(paths);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !has_gui_session() {
+            return Err("CAPABILITY_UNSUPPORTED: no active Linux X11 or Wayland display session".into());
+        }
+        let entries = super::build_clipboard_file_entries(paths, 64);
+        if entries.is_empty() {
+            return Err("NO_VALID_CLIPBOARD_FILES: no existing local paths to stage".into());
+        }
+        let uris: Vec<String> = entries
+            .iter()
+            .map(|e| encode_file_uri(&e.local_path))
+            .collect();
+        let gnome_payload = format!("copy\n{}", uris.join("\n"));
+        let uri_list_payload = format!("{}\r\n", uris.join("\r\n"));
+
+        let candidates: [(&str, &[&str], &str); 4] = if has_wayland_env() {
+            [
+                ("wl-copy", &["--type", "x-special/gnome-copied-files"], gnome_payload.as_str()),
+                ("wl-copy", &["--type", "text/uri-list"], uri_list_payload.as_str()),
+                ("xclip", &["-selection", "clipboard", "-i", "-t", "x-special/gnome-copied-files"], gnome_payload.as_str()),
+                ("xclip", &["-selection", "clipboard", "-i", "-t", "text/uri-list"], uri_list_payload.as_str()),
+            ]
+        } else {
+            [
+                ("xclip", &["-selection", "clipboard", "-i", "-t", "x-special/gnome-copied-files"], gnome_payload.as_str()),
+                ("xclip", &["-selection", "clipboard", "-i", "-t", "text/uri-list"], uri_list_payload.as_str()),
+                ("wl-copy", &["--type", "x-special/gnome-copied-files"], gnome_payload.as_str()),
+                ("wl-copy", &["--type", "text/uri-list"], uri_list_payload.as_str()),
+            ]
+        };
+
+        for (bin, args, payload) in candidates {
+            if !command_exists(bin) {
+                continue;
+            }
+            if run_command_stdin_detached_safe(
+                bin,
+                args,
+                payload.as_bytes(),
+                Duration::from_millis(800),
+            ) {
+                let fp = format!(
+                    "files:{}",
+                    entries
+                        .iter()
+                        .map(|f| f.local_path.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+                return Ok(bump_or_read_linux_clip_seq(&fp, true));
+            }
+        }
+        Err("CAPABILITY_UNSUPPORTED: install wl-clipboard (Wayland) or xclip (X11) to stage Linux file clipboard".into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = paths;
+        Err("CAPABILITY_UNSUPPORTED: file clipboard is unsupported on this platform".into())
+    }
+}
+
 // ============================================================================
 // 7. Display Modes, Virtual Display, Lock State & Privacy Blackout
 // ============================================================================
@@ -5552,6 +5936,7 @@ pub fn set_monitor_display_resolution(
 pub fn restore_all_display_resolutions() {
     #[cfg(target_os = "linux")]
     {
+        let _ = set_host_cursor_hidden("all", false);
         if let Some(lock) = LINUX_SAVED_MODES.get()
             && let Ok(mut g) = lock.lock()
         {
@@ -5569,6 +5954,78 @@ pub fn restore_all_display_resolutions() {
 
 #[cfg(target_os = "linux")]
 static LINUX_VIRTUAL_OUTPUTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+static LINUX_VDD_READY_CACHE: OnceLock<Mutex<(Instant, bool)>> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn invalidate_linux_vdd_ready_cache() {
+    if let Some(lk) = LINUX_VDD_READY_CACHE.get()
+        && let Ok(mut g) = lk.lock()
+    {
+        g.0 = Instant::now()
+            .checked_sub(Duration::from_secs(30))
+            .unwrap_or_else(Instant::now);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_xrandr_virtual_ready(txt: &str) -> bool {
+    for line in txt.lines() {
+        let trimmed = line.trim();
+        if (trimmed.contains(" disconnected") || trimmed.contains(" connected"))
+            && let Some(name) = trimmed.split_whitespace().next()
+            && is_virtual_connector_name(name)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_virtual_display_ready() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if is_wayland_session() || !has_x11_env() {
+            return false;
+        }
+        if LINUX_VIRTUAL_OUTPUTS
+            .get()
+            .and_then(|lk| lk.lock().ok())
+            .is_some_and(|g| !g.is_empty())
+        {
+            return true;
+        }
+        let cache = LINUX_VDD_READY_CACHE.get_or_init(|| {
+            let init = run_command_stdout_bounded(
+                "xrandr",
+                &["--query"],
+                Duration::from_millis(700),
+                256 * 1024,
+            )
+            .is_some_and(|out| parse_xrandr_virtual_ready(&String::from_utf8_lossy(&out)));
+            Mutex::new((Instant::now(), init))
+        });
+        if let Ok(mut g) = cache.lock() {
+            if g.0.elapsed() >= Duration::from_secs(5) {
+                g.0 = Instant::now();
+                g.1 = run_command_stdout_bounded(
+                    "xrandr",
+                    &["--query"],
+                    Duration::from_millis(700),
+                    256 * 1024,
+                )
+                .is_some_and(|out| parse_xrandr_virtual_ready(&String::from_utf8_lossy(&out)));
+            }
+            return g.1;
+        }
+        false
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
 
 pub fn create_virtual_display(
     width: u32,
@@ -5650,6 +6107,7 @@ pub fn create_virtual_display(
             g.push(vout.clone());
         }
         invalidate_monitor_cache();
+        invalidate_linux_vdd_ready_cache();
         let mons = list_monitors();
         let resolved_id = mons
             .iter()
@@ -5665,24 +6123,104 @@ pub fn create_virtual_display(
     }
 }
 
-pub fn remove_virtual_display(_target_id: &str) -> Result<(), String> {
+pub fn remove_virtual_display(target_id: &str) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
-        let outputs = LINUX_VIRTUAL_OUTPUTS
-            .get()
-            .and_then(|lk| lk.lock().ok())
-            .map(|mut g| std::mem::take(&mut *g))
-            .unwrap_or_default();
-        for name in outputs {
-            let _ = Command::new("xrandr")
-                .args(["--output", &name, "--off"])
-                .status();
+        let clean = target_id.trim();
+        let is_all = clean.is_empty() || clean.eq_ignore_ascii_case("all");
+        if is_all {
+            let mut outputs = LINUX_VIRTUAL_OUTPUTS
+                .get()
+                .and_then(|lk| lk.lock().ok())
+                .map(|mut g| std::mem::take(&mut *g))
+                .unwrap_or_default();
+            if outputs.is_empty()
+                && let Some(stdout) =
+                    run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)
+            {
+                let txt = String::from_utf8_lossy(&stdout);
+                for line in txt.lines() {
+                    if line.contains(" connected")
+                        && let Some(name) = line.split_whitespace().next()
+                        && is_virtual_connector_name(name)
+                        && !outputs.iter().any(|o| o == name)
+                    {
+                        outputs.push(name.to_owned());
+                    }
+                }
+            }
+            for name in outputs {
+                let _ = Command::new("xrandr")
+                    .args(["--output", &name, "--off"])
+                    .status();
+            }
+            invalidate_monitor_cache();
+            invalidate_linux_vdd_ready_cache();
+            return Ok(());
         }
+
+        let mons = list_monitors();
+        if let Some(m) = mons.iter().find(|m| m.id == clean)
+            && !m.is_virtual
+        {
+            return Err("VIRTUAL_DISPLAY_PHYSICAL_PROTECTED: physical displays cannot be removed".into());
+        }
+
+        let target_native = mons
+            .iter()
+            .find(|m| m.id == clean && m.is_virtual)
+            .map(|m| m.native_id);
+
+        let mut removed_output: Option<String> = None;
+        if let Some(lk) = LINUX_VIRTUAL_OUTPUTS.get()
+            && let Ok(mut g) = lk.lock()
+            && let Some(pos) = g.iter().position(|out_name| {
+                out_name.eq_ignore_ascii_case(clean)
+                    || target_native.is_some_and(|nid| fnv1a_str_id(out_name) == nid)
+                    || clean
+                        .rsplit([':', '/'])
+                        .next()
+                        .is_some_and(|suf| !suf.is_empty() && out_name.eq_ignore_ascii_case(suf))
+            })
+        {
+            removed_output = Some(g.remove(pos));
+        }
+
+        if removed_output.is_none()
+            && let Some(stdout) =
+                run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)
+        {
+            let txt = String::from_utf8_lossy(&stdout);
+            for line in txt.lines() {
+                if line.contains(" connected")
+                    && let Some(name) = line.split_whitespace().next()
+                    && is_virtual_connector_name(name)
+                    && (name.eq_ignore_ascii_case(clean)
+                        || target_native.is_some_and(|nid| fnv1a_str_id(name) == nid)
+                        || clean
+                            .rsplit([':', '/'])
+                            .next()
+                            .is_some_and(|suf| !suf.is_empty() && name.eq_ignore_ascii_case(suf)))
+                {
+                    removed_output = Some(name.to_owned());
+                    break;
+                }
+            }
+        }
+
+        let Some(out_name) = removed_output else {
+            return Err("VIRTUAL_DISPLAY_NOT_FOUND: no matching virtual display found".into());
+        };
+        let _ = Command::new("xrandr")
+            .args(["--output", &out_name, "--off"])
+            .status();
         invalidate_monitor_cache();
+        invalidate_linux_vdd_ready_cache();
         Ok(())
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = target_id;
         Ok(())
     }
 }
@@ -6117,6 +6655,29 @@ DP-2 disconnected (normal left inverted right x axis y axis)
             send_key_combo("bogus_nonexistent_chord")
                 .unwrap_err()
                 .starts_with("INVALID_ARGUMENT:")
+        );
+    }
+
+    #[test]
+    fn linux_clipboard_uri_parsing_and_encoding_handles_copy_cut_and_spaces() {
+        let (cut, cut_paths) =
+            parse_linux_clipboard_uris("cut\nfile:///home/user/secret.txt\n", true);
+        assert!(cut);
+        assert!(cut_paths.is_empty());
+
+        let (is_cut, paths) = parse_linux_clipboard_uris(
+            "copy\nfile:///home/user/My%20Doc%231.pdf\nfile://localhost/tmp/a%20b.png\n",
+            true,
+        );
+        assert!(!is_cut);
+        assert_eq!(
+            paths,
+            vec!["/home/user/My Doc#1.pdf", "/tmp/a b.png"]
+        );
+
+        assert_eq!(
+            encode_file_uri("/home/user/My Doc#1.pdf"),
+            "file:///home/user/My%20Doc%231.pdf"
         );
     }
 }

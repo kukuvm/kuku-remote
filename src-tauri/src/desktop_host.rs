@@ -749,9 +749,87 @@ pub fn is_windows_extended_vk(vk: u16, hid_usage: u16) -> bool {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocalClipboardFileEntry {
+    pub local_path: String,
+    pub name: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LocalClipboardBundle {
+    pub kind: String, // "files" | "text" | "empty"
+    pub text: String,
+    pub files: Vec<LocalClipboardFileEntry>,
+    pub seq: u64,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+pub(crate) fn build_clipboard_file_entries(
+    raw_paths: &[String],
+    max_entries: usize,
+) -> Vec<LocalClipboardFileEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for raw in raw_paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+            continue;
+        }
+        let path = std::path::Path::new(trimmed);
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        let size_bytes = if is_dir { 0 } else { meta.len() };
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_owned();
+        entries.push(LocalClipboardFileEntry {
+            local_path: trimmed.to_owned(),
+            name,
+            size_bytes,
+            is_dir,
+        });
+        if entries.len() >= max_entries {
+            break;
+        }
+    }
+    entries
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn percent_decode_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[cfg(test)]
 struct TestClipboardSlot {
     text: String,
+    files: Vec<LocalClipboardFileEntry>,
+    seq: u64,
     forced_err: Option<String>,
 }
 
@@ -762,6 +840,8 @@ fn test_clipboard_store() -> &'static std::sync::Mutex<TestClipboardSlot> {
     STORE.get_or_init(|| {
         std::sync::Mutex::new(TestClipboardSlot {
             text: String::new(),
+            files: Vec::new(),
+            seq: 0,
             forced_err: None,
         })
     })
@@ -787,7 +867,59 @@ pub(crate) fn test_clipboard_set(text: &str) -> Result<(), String> {
         return Err(err.clone());
     }
     g.text = text.to_owned();
+    g.files.clear();
+    g.seq = g.seq.saturating_add(1).max(1);
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn test_clipboard_get_bundle() -> Result<LocalClipboardBundle, String> {
+    let g = test_clipboard_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(ref err) = g.forced_err {
+        return Err(err.clone());
+    }
+    if !g.files.is_empty() {
+        Ok(LocalClipboardBundle {
+            kind: "files".into(),
+            text: String::new(),
+            files: g.files.clone(),
+            seq: g.seq,
+        })
+    } else if !g.text.is_empty() {
+        Ok(LocalClipboardBundle {
+            kind: "text".into(),
+            text: g.text.clone(),
+            files: Vec::new(),
+            seq: g.seq,
+        })
+    } else {
+        Ok(LocalClipboardBundle {
+            kind: "empty".into(),
+            text: String::new(),
+            files: Vec::new(),
+            seq: g.seq,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_clipboard_set_files(paths: &[String]) -> Result<u64, String> {
+    let mut g = test_clipboard_store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(ref err) = g.forced_err {
+        return Err(err.clone());
+    }
+    let entries = build_clipboard_file_entries(paths, 64);
+    if entries.is_empty() {
+        return Err("NO_VALID_CLIPBOARD_FILES: no existing local paths to stage".into());
+    }
+    g.files = entries;
+    g.text.clear();
+    g.seq = g.seq.saturating_add(1).max(1);
+    Ok(g.seq)
 }
 
 #[cfg(all(test, feature = "role-agent"))]
@@ -813,15 +945,17 @@ mod platform;
 
 pub use platform::{
     create_virtual_display, current_cursor_shape, dispatch_input, ensure_capture_started,
-    get_clipboard, init_process_dpi_awareness, inspect_ui_tree, latest_capture_seq,
-    latest_h264_seq, list_monitor_display_modes, list_monitors, monitor_topology_epoch,
-    permission_status, query_session_lock_state, release_all_modifiers,
-    release_single_instance_mutex, remove_virtual_display, request_h264_keyframe,
-    request_permission, restore_all_display_resolutions, send_key_combo, set_capture_fps,
-    set_clipboard, set_h264_bitrate, set_h264_mode, set_hevc_mode, set_max_height,
-    set_monitor_display_resolution, set_privacy_blackout, stop_capture, sync_host_power_keepawake,
-    take_captured_audio, take_captured_h264, take_captured_rgba, take_captured_video,
-    try_acquire_single_instance_or_signal_existing, wake_capture,
+    get_clipboard, init_process_dpi_awareness, inspect_ui_tree, is_virtual_display_ready,
+    latest_capture_seq, latest_h264_seq, list_monitor_display_modes, list_monitors,
+    monitor_topology_epoch, permission_status, query_session_lock_state,
+    read_local_clipboard_bundle, release_all_modifiers, release_single_instance_mutex,
+    remove_virtual_display, request_h264_keyframe, request_permission,
+    restore_all_display_resolutions, send_key_combo, set_capture_fps, set_clipboard,
+    set_h264_bitrate, set_h264_mode, set_hevc_mode, set_host_cursor_hidden, set_max_height,
+    set_monitor_display_resolution, set_privacy_blackout, startup_recover_host_cursor_cloak,
+    stop_capture, supports_host_cursor_cloak, sync_host_power_keepawake, take_captured_audio,
+    take_captured_h264, take_captured_rgba, take_captured_video,
+    try_acquire_single_instance_or_signal_existing, wake_capture, write_local_clipboard_files,
 };
 
 #[cfg(target_os = "macos")]
@@ -1053,5 +1187,38 @@ mod tests {
                 y_or_dy: 0,
             }
         );
+    }
+
+    #[test]
+    fn clipboard_bundle_entry_builder_and_uri_decoder_handle_files_dirs_and_percent_escapes() {
+        let tmp = std::env::temp_dir().join(format!("kuku_clip_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let file_a = tmp.join("hello world.txt");
+        let dir_b = tmp.join("sub dir");
+        std::fs::write(&file_a, b"abcde").unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        let missing = tmp.join("does_not_exist.bin");
+        let raw = vec![
+            file_a.to_string_lossy().into_owned(),
+            file_a.to_string_lossy().into_owned(),
+            dir_b.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+        ];
+        let entries = build_clipboard_file_entries(&raw, 64);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "hello world.txt");
+        assert_eq!(entries[0].size_bytes, 5);
+        assert!(!entries[0].is_dir);
+        assert_eq!(entries[1].name, "sub dir");
+        assert_eq!(entries[1].size_bytes, 0);
+        assert!(entries[1].is_dir);
+
+        assert_eq!(
+            percent_decode_uri_path("/tmp/hello%20world%25test%231.txt"),
+            "/tmp/hello world%test#1.txt"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

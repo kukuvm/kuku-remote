@@ -189,6 +189,36 @@ interface RemoteStageViewProps {
   hostUiHotPill?: { hostId: string; version: string; done: boolean } | null;
   remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
   onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
+  hostCursorHidden?: boolean;
+  onToggleHostCursorHidden?: () => void;
+  onTrackVirtualDisplay?: (hostId: string, targetId: string) => void;
+  onUntrackVirtualDisplay?: (hostId: string, targetId: string) => void;
+  stageDragOver?: boolean;
+  onStageHtml5Drop?: (files: File[]) => void;
+  onStageDragOverChange?: (over: boolean) => void;
+  stageTransferProgress?: {
+    active: boolean;
+    doneCount: number;
+    totalCount: number;
+    transferredBytes: number;
+    totalBytes: number;
+    activeFileName: string;
+    error?: string | null;
+  } | null;
+  onDismissTransferProgress?: () => void;
+  pendingApkDropPrompt?: {
+    files: Array<{ localPath: string; fileName: string; sizeBytes: number }>;
+    isWebFiles?: File[];
+  } | null;
+  onResolveApkDropPrompt?: (action: "install" | "share" | "cancel") => void;
+  pendingRemoteClipboardBanner?: {
+    files: Array<{ name: string; remotePath: string; sizeBytes: number; isDir: boolean }>;
+    totalBytes: number;
+    targetId?: string;
+  } | null;
+  onConfirmSyncRemoteClipboard?: () => void;
+  onDismissRemoteClipboardBanner?: () => void;
+  onPasteLocalBundleToRemote?: () => void;
 }
 
 const GUIDE_SEEN_KEY = "kuku-remote-guide-v2-seen";
@@ -211,8 +241,8 @@ const DEFAULT_MOUSE_BTN_LAYOUT: SavedMouseBtnLayout = {
     right: { xPct: 62, yPct: 79 },
   },
   landscape: {
-    left: { xPct: 70, yPct: 78 },
-    right: { xPct: 81, yPct: 78 },
+    left: { xPct: 64, yPct: 76 },
+    right: { xPct: 74, yPct: 76 },
   },
 };
 
@@ -222,18 +252,23 @@ function loadSavedMouseBtnLayout(): SavedMouseBtnLayout {
     const raw = window.localStorage.getItem(MOUSE_BTN_POS_KEY);
     if (!raw) return DEFAULT_MOUSE_BTN_LAYOUT;
     const p = JSON.parse(raw) as Partial<SavedMouseBtnLayout>;
-    const clampPt = (pt: Partial<MouseBtnCoord> | undefined, fb: MouseBtnCoord): MouseBtnCoord => ({
-      xPct: typeof pt?.xPct === "number" ? Math.min(92, Math.max(8, pt.xPct)) : fb.xPct,
-      yPct: typeof pt?.yPct === "number" ? Math.min(86, Math.max(10, pt.yPct)) : fb.yPct,
+    const clampPt = (
+      pt: Partial<MouseBtnCoord> | undefined,
+      fb: MouseBtnCoord,
+      maxX = 92,
+      maxY = 86
+    ): MouseBtnCoord => ({
+      xPct: typeof pt?.xPct === "number" ? Math.min(maxX, Math.max(8, pt.xPct)) : fb.xPct,
+      yPct: typeof pt?.yPct === "number" ? Math.min(maxY, Math.max(10, pt.yPct)) : fb.yPct,
     });
     return {
       portrait: {
-        left: clampPt(p.portrait?.left, DEFAULT_MOUSE_BTN_LAYOUT.portrait.left),
-        right: clampPt(p.portrait?.right, DEFAULT_MOUSE_BTN_LAYOUT.portrait.right),
+        left: clampPt(p.portrait?.left, DEFAULT_MOUSE_BTN_LAYOUT.portrait.left, 92, 86),
+        right: clampPt(p.portrait?.right, DEFAULT_MOUSE_BTN_LAYOUT.portrait.right, 92, 86),
       },
       landscape: {
-        left: clampPt(p.landscape?.left, DEFAULT_MOUSE_BTN_LAYOUT.landscape.left),
-        right: clampPt(p.landscape?.right, DEFAULT_MOUSE_BTN_LAYOUT.landscape.right),
+        left: clampPt(p.landscape?.left, DEFAULT_MOUSE_BTN_LAYOUT.landscape.left, 78, 84),
+        right: clampPt(p.landscape?.right, DEFAULT_MOUSE_BTN_LAYOUT.landscape.right, 78, 84),
       },
     };
   } catch {
@@ -596,7 +631,24 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     hostUiHotPill = null,
     remoteHostUpdateStatus = null,
     onUpdateRemoteHostUpdateStatus,
+    hostCursorHidden = false,
+    onToggleHostCursorHidden,
+    onTrackVirtualDisplay,
+    onUntrackVirtualDisplay,
+    stageDragOver = false,
+    onStageHtml5Drop,
+    onStageDragOverChange,
+    stageTransferProgress = null,
+    onDismissTransferProgress,
+    pendingApkDropPrompt = null,
+    onResolveApkDropPrompt,
+    pendingRemoteClipboardBanner = null,
+    onConfirmSyncRemoteClipboard,
+    onDismissRemoteClipboardBanner,
+    onPasteLocalBundleToRemote,
   } = props;
+
+  const html5DragDepthRef = useRef(0);
 
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [liveDpr, setLiveDpr] = useState<number>(() =>
@@ -738,6 +790,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   const [showMicInQuickBar, setShowMicInQuickBar] = useState(false);
   const [autoHideToolbar, setAutoHideToolbar] = useState(false);
   const [toolbarAutoHidden, setToolbarAutoHidden] = useState(false);
+  const [railCollapsed, setRailCollapsed] = useState(false);
   const [edgeShortcutsVisible, setEdgeShortcutsVisible] = useState(true);
   const [gestureGuideOpen, setGestureGuideOpen] = useState(false);
   const [signalPopupOpen, setSignalPopupOpen] = useState(false);
@@ -1252,6 +1305,43 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           e.preventDefault();
         }
       }}
+      onDragEnter={(e) => {
+        if (!activeHost?.connected || !onStageDragOverChange) return;
+        const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+        if (!hasFiles) return;
+        e.preventDefault();
+        html5DragDepthRef.current += 1;
+        onStageDragOverChange(true);
+      }}
+      onDragOver={(e) => {
+        if (!activeHost?.connected) return;
+        const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+        if (!hasFiles) return;
+        e.preventDefault();
+        if (e.dataTransfer) {
+          e.dataTransfer.dropEffect = "copy";
+        }
+        onStageDragOverChange?.(true);
+      }}
+      onDragLeave={(e) => {
+        if (!onStageDragOverChange) return;
+        const hasFiles = Array.from(e.dataTransfer?.types ?? []).includes("Files");
+        if (!hasFiles) return;
+        html5DragDepthRef.current = Math.max(0, html5DragDepthRef.current - 1);
+        if (html5DragDepthRef.current === 0) {
+          onStageDragOverChange(false);
+        }
+      }}
+      onDrop={(e) => {
+        html5DragDepthRef.current = 0;
+        onStageDragOverChange?.(false);
+        if (!activeHost?.connected || !onStageHtml5Drop) return;
+        const dropped = Array.from(e.dataTransfer?.files ?? []);
+        if (dropped.length === 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onStageHtml5Drop(dropped);
+      }}
     >
       {/* KuKu Pro Clean Integrated Desktop Tab Bar & Control Center */}
       {!isMobile && activeTarget != null && (
@@ -1355,6 +1445,10 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           onToggleLockHostOnExit={onToggleLockHostOnExit}
           fitWindowResolution={fitWindowResolution}
           onChangeFitWindowResolution={handleChangeFitWindowResolution}
+          hostCursorHidden={hostCursorHidden}
+          onToggleHostCursorHidden={onToggleHostCursorHidden}
+          onTrackVirtualDisplay={onTrackVirtualDisplay}
+          onUntrackVirtualDisplay={onUntrackVirtualDisplay}
           onDisconnectSession={onDisconnectSession}
           remoteHostUpdateStatus={remoteHostUpdateStatus}
           onUpdateRemoteHostUpdateStatus={onUpdateRemoteHostUpdateStatus}
@@ -1547,6 +1641,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   return (
                     <div className="kr-kuku-top-hud" style={{ alignItems: "flex-start" }}>
                       <div
+                        className="kr-kuku-top-hud-group"
                         style={{
                           display: "flex",
                           flexDirection: "column",
@@ -2088,6 +2183,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       ? "none"
                       : remoteCursorCss && remoteCursorCss !== "none"
                       ? remoteCursorCss
+                      : hostCursorHidden
+                      ? "default"
                       : "default";
                     const isPix = isPixelatedNow;
                     const isCrispWebkit = isIosClient() && !isPix;
@@ -2133,7 +2230,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                           hasFirstFrame &&
                           !isStopped &&
                           liveVc?.visible &&
-                          remoteCursorCss !== "none" && (
+                          (remoteCursorCss !== "none" || hostCursorHidden) && (
                             <div
                               ref={virtualCursorDomRef}
                               style={{
@@ -2627,6 +2724,163 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   </div>
                 )}
 
+                {/* Frosted Stage File Drop Zone Overlay */}
+                {stageDragOver && activeHost?.connected && (
+                  <div className="kr-stage-drop-overlay" aria-live="polite">
+                    <div className="kr-stage-drop-card">
+                      <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="#67e8f9" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                        <polyline points="17 8 12 3 7 8" />
+                        <line x1="12" y1="3" x2="12" y2="15" />
+                      </svg>
+                      <div className="kr-stage-drop-title">
+                        {t("stage.dropFilesTitle", { host: activeHost.host_name })}
+                      </div>
+                      <div className="kr-stage-drop-sub">
+                        {isDesktopTarget
+                          ? t("stage.dropFilesDesktopSub")
+                          : t("stage.dropFilesAndroidSub")}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Non-Blocking Stage Transfer Progress Pill */}
+                {stageTransferProgress && (
+                  <div
+                    className="kr-stage-transfer-pill kr-kuku-floating-ctl"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => {
+                      if (!stageTransferProgress.active) {
+                        onDismissTransferProgress?.();
+                      }
+                    }}
+                  >
+                    <div className="kr-stage-transfer-head">
+                      <span>
+                        {stageTransferProgress.error
+                          ? stageTransferProgress.error
+                          : stageTransferProgress.active
+                          ? t("stage.sendingFilesProgress", {
+                              done: stageTransferProgress.doneCount,
+                              total: stageTransferProgress.totalCount,
+                              pct:
+                                stageTransferProgress.totalBytes > 0
+                                  ? Math.min(
+                                      100,
+                                      Math.round(
+                                        (stageTransferProgress.transferredBytes /
+                                          stageTransferProgress.totalBytes) *
+                                          100
+                                      )
+                                    )
+                                  : Math.min(
+                                      100,
+                                      Math.round(
+                                        (stageTransferProgress.doneCount /
+                                          Math.max(1, stageTransferProgress.totalCount)) *
+                                          100
+                                      )
+                                    ),
+                            })
+                          : t("stage.sendingFilesDone", {
+                              total: stageTransferProgress.totalCount,
+                            })}
+                      </span>
+                      {!stageTransferProgress.active && (
+                        <button
+                          type="button"
+                          className="kr-stage-pill-close"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDismissTransferProgress?.();
+                          }}
+                          aria-label={t("common.close")}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                    {stageTransferProgress.active && stageTransferProgress.activeFileName && (
+                      <div className="kr-stage-transfer-sub">
+                        {stageTransferProgress.activeFileName}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Android Dropped APK 2-Action Prompt */}
+                {pendingApkDropPrompt && (
+                  <div
+                    className="kr-stage-apk-prompt kr-kuku-floating-ctl"
+                    onPointerDown={(e) => e.stopPropagation()}
+                  >
+                    <div className="kr-stage-apk-title">
+                      {t("stage.apkDropPromptTitle", {
+                        count: pendingApkDropPrompt.files.length,
+                        name: pendingApkDropPrompt.files[0]?.fileName ?? "app.apk",
+                      })}
+                    </div>
+                    <div className="kr-stage-apk-actions">
+                      <button
+                        type="button"
+                        className="kr-btn primary"
+                        onClick={() => onResolveApkDropPrompt?.("install")}
+                      >
+                        {t("stage.apkInstallBtn")}
+                      </button>
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        onClick={() => onResolveApkDropPrompt?.("share")}
+                      >
+                        {t("stage.apkSendShareBtn")}
+                      </button>
+                      <button
+                        type="button"
+                        className="kr-btn ghost"
+                        onClick={() => onResolveApkDropPrompt?.("cancel")}
+                      >
+                        {t("common.cancel")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Remote Clipboard Large / Manual File Banner */}
+                {pendingRemoteClipboardBanner && (
+                  <div
+                    className="kr-stage-clipboard-banner kr-kuku-floating-ctl"
+                    onPointerDown={(e) => e.stopPropagation()}
+                  >
+                    <span className="kr-stage-clipboard-text">
+                      {t("stage.remoteClipboardBanner", {
+                        count: pendingRemoteClipboardBanner.files.length,
+                        sizeMb: (
+                          pendingRemoteClipboardBanner.totalBytes /
+                          (1024 * 1024)
+                        ).toFixed(1),
+                      })}
+                    </span>
+                    <button
+                      type="button"
+                      className="kr-btn primary"
+                      style={{ height: 28, minHeight: 28, fontSize: 11.5, padding: "0 10px" }}
+                      onClick={() => onConfirmSyncRemoteClipboard?.()}
+                    >
+                      {t("stage.remoteClipboardCopyBtn")}
+                    </button>
+                    <button
+                      type="button"
+                      className="kr-stage-pill-close"
+                      aria-label={t("common.close")}
+                      onClick={() => onDismissRemoteClipboardBanner?.()}
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+
                 {/* Locked-Mouse Full-Viewport Hit Shield: prevents invisible OS-confined cursor from triggering floating overlays */}
                 {desktopLockedPointerActive && !isAutoReconnecting && (
                   <div
@@ -2719,8 +2973,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                       const spanH = Math.max(1, cssRotated90 ? rect.width : rect.height);
                       const effDx = cssRotated90 ? rawDy : rawDx;
                       const effDy = cssRotated90 ? -rawDx : rawDy;
-                      const maxYPct = isLandscapeStage ? 88 : 85;
-                      const maxXPct = isLandscapeStage ? 88 : 92;
+                      const maxYPct = isLandscapeStage ? 84 : 85;
+                      const maxXPct = isLandscapeStage ? 78 : 92;
                       const nextXPct = Math.min(
                         maxXPct,
                         Math.max(8, g.startXPct + (effDx / spanW) * 100)
@@ -3122,115 +3376,146 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     }}
                   />
 
-                  {/* KuKu-Remote Frosted-Glass 4-Slot Bar (Bottom in Portrait, Right Rail in Landscape) */}
+                  {/* KuKu-Remote Frosted-Glass Bar (Bottom in Portrait, Collapsible Right Rail in Landscape) */}
                   {!mobileKeyboardOpen && (
-                    <div
-                      className={`kr-kuku-bottom-bar kr-kuku-floating-ctl ${
-                        toolbarAutoHidden ? "auto-hidden" : ""
-                      }`}
-                    >
-                      {isDesktopTarget ? (
-                        <>
+                    <>
+                      <div
+                        data-btn-count={isDesktopTarget ? 4 : 5}
+                        className={`kr-kuku-bottom-bar kr-kuku-floating-ctl ${
+                          toolbarAutoHidden || (isLandscapeStage && railCollapsed) ? "auto-hidden" : ""
+                        }`}
+                      >
+                        {isLandscapeStage && (
                           <button
                             type="button"
-                            className="kr-kuku-bar-btn"
-                            onClick={() => onSendKeyCombo?.("mission_control")}
+                            className="kr-kuku-rail-toggle"
+                            aria-label={t("stage.collapseRailAria")}
+                            onClick={() => setRailCollapsed(true)}
                           >
-                            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                              <rect x="3" y="4" width="8" height="7" rx="1.5" />
-                              <rect x="13" y="4" width="8" height="7" rx="1.5" />
-                              <rect x="3" y="13" width="8" height="7" rx="1.5" />
-                              <rect x="13" y="13" width="8" height="7" rx="1.5" />
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                              <polyline points="9 18 15 12 9 6" />
                             </svg>
-                            <span>{t("stage.mobileShowWindows")}</span>
                           </button>
+                        )}
+                        {isDesktopTarget ? (
+                          <>
+                            <button
+                              type="button"
+                              className="kr-kuku-bar-btn"
+                              onClick={() => onSendKeyCombo?.("mission_control")}
+                            >
+                              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <rect x="3" y="4" width="8" height="7" rx="1.5" />
+                                <rect x="13" y="4" width="8" height="7" rx="1.5" />
+                                <rect x="3" y="13" width="8" height="7" rx="1.5" />
+                                <rect x="13" y="13" width="8" height="7" rx="1.5" />
+                              </svg>
+                              <span>{t("stage.mobileShowWindows")}</span>
+                            </button>
 
-                          <button
-                            type="button"
-                            className="kr-kuku-bar-btn"
-                            onClick={() => onSendKeyCombo?.("show_desktop")}
-                          >
-                            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                              <rect x="3" y="4" width="18" height="14" rx="2" />
-                              <line x1="8" y1="21" x2="16" y2="21" />
-                              <line x1="12" y1="18" x2="12" y2="21" />
-                            </svg>
-                            <span>{t("stage.mobileShowDesktop")}</span>
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className="kr-kuku-bar-btn"
-                            onClick={() => onSendNav("back")}
-                          >
-                            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                              <polyline points="15 18 9 12 15 6" />
-                            </svg>
-                            <span>{t("stage.navBack")}</span>
-                          </button>
+                            <button
+                              type="button"
+                              className="kr-kuku-bar-btn"
+                              onClick={() => onSendKeyCombo?.("show_desktop")}
+                            >
+                              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <rect x="3" y="4" width="18" height="14" rx="2" />
+                                <line x1="8" y1="21" x2="16" y2="21" />
+                                <line x1="12" y1="18" x2="12" y2="21" />
+                              </svg>
+                              <span>{t("stage.mobileShowDesktop")}</span>
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="kr-kuku-bar-btn"
+                              onClick={() => onSendNav("back")}
+                            >
+                              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <polyline points="15 18 9 12 15 6" />
+                              </svg>
+                              <span>{t("stage.navBack")}</span>
+                            </button>
 
-                          <button
-                            type="button"
-                            className="kr-kuku-bar-btn"
-                            onClick={() => onSendNav("home")}
-                          >
-                            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                              <circle cx="12" cy="12" r="8" />
-                            </svg>
-                            <span>{t("stage.navHome")}</span>
-                          </button>
+                            <button
+                              type="button"
+                              className="kr-kuku-bar-btn"
+                              onClick={() => onSendNav("home")}
+                            >
+                              <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <circle cx="12" cy="12" r="8" />
+                              </svg>
+                              <span>{t("stage.navHome")}</span>
+                            </button>
 
-                          <button
-                            type="button"
-                            className="kr-kuku-bar-btn"
-                            onClick={() => onSendNav("recents")}
-                          >
-                            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                              <rect x="5" y="5" width="14" height="14" rx="2.5" />
-                            </svg>
-                            <span>{t("stage.navRecents")}</span>
-                          </button>
-                        </>
+                            <button
+                              type="button"
+                              className="kr-kuku-bar-btn"
+                              onClick={() => onSendNav("recents")}
+                            >
+                              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                                <rect x="5" y="5" width="14" height="14" rx="2.5" />
+                              </svg>
+                              <span>{t("stage.navRecents")}</span>
+                            </button>
+                          </>
+                        )}
+
+                        <button
+                          type="button"
+                          className={`kr-kuku-bar-btn ${mobileKeyboardOpen ? "active" : ""}`}
+                          onClick={() => {
+                            setMobileActionsOpen(false);
+                            setMobileKeyboardOpen((v) => !v);
+                          }}
+                        >
+                          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                            <rect x="2" y="5" width="20" height="14" rx="2" />
+                            <line x1="6" y1="9" x2="6.01" y2="9" />
+                            <line x1="10" y1="9" x2="10.01" y2="9" />
+                            <line x1="14" y1="9" x2="14.01" y2="9" />
+                            <line x1="18" y1="9" x2="18.01" y2="9" />
+                            <line x1="8" y1="15" x2="16" y2="15" />
+                          </svg>
+                          <span>{t("stage.mobileKeyboard")}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          className={`kr-kuku-bar-btn ${mobileActionsOpen ? "active" : ""}`}
+                          onClick={() => {
+                            setMobileKeyboardOpen(false);
+                            setMobileActionsOpen(true);
+                          }}
+                        >
+                          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                            <rect x="3" y="5" width="18" height="5" rx="2.5" />
+                            <circle cx="8" cy="7.5" r="1" fill="currentColor" />
+                            <rect x="3" y="14" width="18" height="5" rx="2.5" />
+                            <circle cx="16" cy="16.5" r="1" fill="currentColor" />
+                          </svg>
+                          <span>{t("stage.mobileActions")}</span>
+                        </button>
+                      </div>
+
+                      {isLandscapeStage && (toolbarAutoHidden || railCollapsed) && (
+                        <button
+                          type="button"
+                          className="kr-kuku-rail-reveal-tab kr-kuku-floating-ctl"
+                          aria-label={t("stage.expandRailAria")}
+                          onClick={() => {
+                            setRailCollapsed(false);
+                            setToolbarAutoHidden(false);
+                          }}
+                        >
+                          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                            <polyline points="15 18 9 12 15 6" />
+                          </svg>
+                        </button>
                       )}
-
-                      <button
-                        type="button"
-                        className={`kr-kuku-bar-btn ${mobileKeyboardOpen ? "active" : ""}`}
-                        onClick={() => {
-                          setMobileActionsOpen(false);
-                          setMobileKeyboardOpen((v) => !v);
-                        }}
-                      >
-                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                          <rect x="2" y="5" width="20" height="14" rx="2" />
-                          <line x1="6" y1="9" x2="6.01" y2="9" />
-                          <line x1="10" y1="9" x2="10.01" y2="9" />
-                          <line x1="14" y1="9" x2="14.01" y2="9" />
-                          <line x1="18" y1="9" x2="18.01" y2="9" />
-                          <line x1="8" y1="15" x2="16" y2="15" />
-                        </svg>
-                        <span>{t("stage.mobileKeyboard")}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        className={`kr-kuku-bar-btn ${mobileActionsOpen ? "active" : ""}`}
-                        onClick={() => {
-                          setMobileKeyboardOpen(false);
-                          setMobileActionsOpen(true);
-                        }}
-                      >
-                        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                          <rect x="3" y="5" width="18" height="5" rx="2.5" />
-                          <circle cx="8" cy="7.5" r="1" fill="currentColor" />
-                          <rect x="3" y="14" width="18" height="5" rx="2.5" />
-                          <circle cx="16" cy="16.5" r="1" fill="currentColor" />
-                        </svg>
-                        <span>{t("stage.mobileActions")}</span>
-                      </button>
-                    </div>
+                    </>
                   )}
 
                   {/* Complete KuKu-Remote Frosted Control Center */}
@@ -3315,6 +3600,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onToggleAutoClipboard={onToggleAutoClipboard}
                     onPushClipboard={onPushClipboard}
                     onPullClipboard={onPullClipboard}
+                    onPasteLocalBundleToRemote={onPasteLocalBundleToRemote}
+                    hostCursorHidden={hostCursorHidden}
+                    onToggleHostCursorHidden={onToggleHostCursorHidden}
+                    onTrackVirtualDisplay={onTrackVirtualDisplay}
+                    onUntrackVirtualDisplay={onUntrackVirtualDisplay}
                     onSendKeyCombo={onSendKeyCombo}
                     onSendNav={onSendNav}
                     onResetViewport={onResetViewport}

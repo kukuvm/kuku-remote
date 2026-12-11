@@ -103,9 +103,14 @@ pub fn take_punched_client_socket(peer: SocketAddr) -> Option<Arc<UdpSocket>> {
     g.retain(|(_, _, ts)| ts.elapsed() < Duration::from_secs(12));
     let pos = g
         .iter()
-        .rposition(|(p, _, _)| *p == peer)
-        .or_else(|| g.iter().rposition(|(p, _, _)| p.ip() == peer.ip()))?;
-    Some(g.remove(pos).1)
+        .position(|(p, _, _)| *p == peer)
+        .or_else(|| g.iter().position(|(p, _, _)| p.ip() == peer.ip()))?;
+    let taken = g.remove(pos).1;
+    // Never hand the same underlying kernel UDP socket to two concurrent stream dialers
+    // (e.g. primary STUN port + stride prediction), preventing a secondary task from overwriting
+    // `UdpSocket::connect(peer_addr)` on the primary task's live socket.
+    g.retain(|(_, s, _)| !Arc::ptr_eq(s, &taken));
+    Some(taken)
 }
 
 /// Shared UDP socket demultiplexer for a `udp://` client session: routes `0x10..=0x14` stream

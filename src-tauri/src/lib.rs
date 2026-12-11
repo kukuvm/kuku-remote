@@ -2292,6 +2292,38 @@ pub fn run() {
                         st.clear_window_stream("main", None);
                     }
                 }
+                tauri::WindowEvent::DragDrop(drop_event) => {
+                    let payload = match drop_event {
+                        tauri::DragDropEvent::Enter { paths, position } => Some(serde_json::json!({
+                            "kind": "enter",
+                            "paths": paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<String>>(),
+                            "x": position.x,
+                            "y": position.y,
+                        })),
+                        tauri::DragDropEvent::Over { position } => Some(serde_json::json!({
+                            "kind": "over",
+                            "paths": Vec::<String>::new(),
+                            "x": position.x,
+                            "y": position.y,
+                        })),
+                        tauri::DragDropEvent::Drop { paths, position } => Some(serde_json::json!({
+                            "kind": "drop",
+                            "paths": paths.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<String>>(),
+                            "x": position.x,
+                            "y": position.y,
+                        })),
+                        tauri::DragDropEvent::Leave => Some(serde_json::json!({
+                            "kind": "leave",
+                            "paths": Vec::<String>::new(),
+                            "x": 0.0_f64,
+                            "y": 0.0_f64,
+                        })),
+                        _ => None,
+                    };
+                    if let Some(payload) = payload {
+                        let _ = window.emit_to(window.label(), "kuku://native-drag-drop", payload);
+                    }
+                }
                 _ => {}
             }
             #[cfg(mobile)]
@@ -2305,6 +2337,9 @@ pub fn run() {
                 .unwrap_or_else(|_| resolve_remote_data_dir());
             #[cfg(not(mobile))]
             let data_dir = resolve_remote_data_dir();
+
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            crate::desktop_host::startup_recover_host_cursor_cloak();
 
             #[cfg(target_os = "ios")]
             {
@@ -2780,6 +2815,7 @@ pub fn run() {
             commands::cancel_pending_connect_auth,
             commands::set_native_pointer_lock,
             commands::set_remote_cursor_capture,
+            commands::set_remote_host_cursor_hidden,
             commands::release_remote_modifiers,
             commands::set_remote_auto_clipboard,
             commands::poll_remote_live_meta,
@@ -2789,6 +2825,9 @@ pub fn run() {
             commands::send_remote_text,
             commands::get_remote_clipboard,
             commands::set_remote_clipboard,
+            commands::get_remote_clipboard_bundle,
+            commands::stage_remote_clipboard_files,
+            commands::sync_remote_clipboard_files_to_local,
             commands::capture_target_thumbnail,
             commands::list_remote_apps,
             commands::launch_remote_app,
@@ -2797,6 +2836,7 @@ pub fn run() {
             commands::inspect_local_package,
             commands::install_local_package_to_remote,
             commands::push_local_file_to_remote,
+            commands::expand_local_drop_paths,
             commands::list_local_files,
             commands::create_local_dir,
             commands::delete_local_file,
@@ -2844,12 +2884,16 @@ pub fn run() {
             commands::authenticate_mobile_biometric,
             commands::ensure_mobile_camera_permission,
             commands::read_local_clipboard_text,
+            commands::read_local_clipboard_bundle,
             commands::write_local_clipboard_text,
+            commands::write_local_clipboard_files,
             commands::set_mobile_keep_screen_awake,
             commands::trigger_mobile_haptic,
             commands::decode_qr_rgba_frame,
             commands::set_android_auto_pip_state,
             commands::enter_android_pip_mode,
+            commands::set_mobile_screen_orientation,
+            commands::set_mobile_immersive_system_bars,
             commands::check_app_update,
             commands::download_and_install_app_update,
             commands::check_remote_host_update,
@@ -2898,12 +2942,12 @@ pub fn run() {
             }
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        if let tauri::RunEvent::ExitRequested { api, code, .. } = &event
-            && code.is_none()
-            && !desktop_tray::is_quitting()
-            && !is_crash_dialog_mode()
-        {
-            api.prevent_exit();
+        if let tauri::RunEvent::ExitRequested { api, code, .. } = &event {
+            if code.is_none() && !desktop_tray::is_quitting() && !is_crash_dialog_mode() {
+                api.prevent_exit();
+            } else {
+                let _ = crate::desktop_host::set_host_cursor_hidden("all", false);
+            }
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         if let tauri::RunEvent::Exit = &event {
@@ -2913,6 +2957,7 @@ pub fn run() {
             }
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
+            let _ = crate::desktop_host::set_host_cursor_hidden("all", false);
         }
         #[cfg(not(any(target_os = "macos", target_os = "ios")))]
         let _ = (app_handle, event);

@@ -63,6 +63,15 @@ impl UdpPreflightReport {
     pub fn allows_wan_punch(&self) -> bool {
         self.state == UdpPreflightState::Available
     }
+
+    /// Whether UDP hole-punching is viable either over public WAN or via a private/local self-hosted relay.
+    pub fn allows_punch_with_intranet(&self, allow_intranet_or_local: bool) -> bool {
+        match self.state {
+            UdpPreflightState::Available => true,
+            UdpPreflightState::LoopbackOnly => allow_intranet_or_local,
+            UdpPreflightState::Blocked => false,
+        }
+    }
 }
 
 static PREFLIGHT_CACHE: OnceLock<RwLock<Option<(UdpPreflightReport, Instant)>>> = OnceLock::new();
@@ -372,6 +381,65 @@ static STUN_CACHE: OnceLock<RwLock<Option<StunCacheEntry>>> = OnceLock::new();
 static STUN_DNS_CACHE: OnceLock<RwLock<Option<StunDnsCacheValue>>> = OnceLock::new();
 static STUN_SINGLEFLIGHT: OnceLock<StunFlightSlot> = OnceLock::new();
 static STUN_FLIGHT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SELF_HOSTED_STUN_ENDPOINTS: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+
+/// Extracts `host:port` (supporting bracketed IPv6 `[::1]:17690`) from a `ws://` / `wss://`
+/// self-hosted relay URL when an explicit UDP/TCP port is present, so `kuku-relay`'s built-in
+/// RFC 5389 STUN responder can be queried directly over the same port without public port 3478.
+pub fn ws_url_to_stun_host_port(ws_url: &str) -> Option<String> {
+    let trimmed = ws_url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("wss://")
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?']).next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (v6_host, rest) = after_bracket.split_once("]:")?;
+        let port: u16 = rest.parse().ok().filter(|&p| p > 0)?;
+        Some(format!("[{v6_host}]:{port}"))
+    } else {
+        let (host, port_str) = authority.rsplit_once(':')?;
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port: u16 = port_str.parse().ok().filter(|&p| p > 0)?;
+        Some(format!("{host}:{port}"))
+    }
+}
+
+/// Registers configured self-hosted `kuku-relay` endpoints as auxiliary RFC 5389 STUN servers.
+pub fn register_self_hosted_stun_ws_urls<'a, I>(urls: I)
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let lock = SELF_HOSTED_STUN_ENDPOINTS.get_or_init(|| RwLock::new(Vec::new()));
+    let Ok(mut guard) = lock.write() else {
+        return;
+    };
+    for u in urls {
+        if let Some(hp) = ws_url_to_stun_host_port(u)
+            && !guard.contains(&hp)
+        {
+            if guard.len() >= 8 {
+                guard.remove(0);
+            }
+            guard.push(hp);
+        }
+    }
+}
+
+pub fn registered_self_hosted_stun_servers() -> Vec<String> {
+    SELF_HOSTED_STUN_ENDPOINTS
+        .get()
+        .and_then(|lk| lk.read().ok())
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 
 /// Non-blocking 0ms read of the last STUN-discovered routable public IPv4 address (if fresh).
 /// Used by `smart_connect` to distinguish true same-LAN from RFC1918 `/24` collisions across cities
@@ -390,7 +458,7 @@ pub fn cached_stun_public_ipv4() -> Option<Ipv4Addr> {
 }
 
 async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<SocketAddr> {
-    let key: Vec<String> = stun_servers.iter().take(4).cloned().collect();
+    let key: Vec<String> = stun_servers.iter().take(5).cloned().collect();
     if key.is_empty() {
         return Vec::new();
     }
@@ -404,8 +472,15 @@ async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<SocketAddr> {
         return addrs.clone();
     }
 
+    let mut resolved = Vec::with_capacity(key.len());
     let mut dns_set = tokio::task::JoinSet::new();
     for host in &key {
+        if let Ok(sa) = host.parse::<SocketAddr>() {
+            if sa.is_ipv4() && !resolved.iter().any(|a: &SocketAddr| a.ip() == sa.ip()) {
+                resolved.push(sa);
+            }
+            continue;
+        }
         let host_str = host.clone();
         dns_set.spawn(async move {
             tokio::time::timeout(
@@ -418,7 +493,6 @@ async fn resolve_stun_server_addrs(stun_servers: &[String]) -> Vec<SocketAddr> {
             .and_then(|mut it| it.find(|a| a.is_ipv4()))
         });
     }
-    let mut resolved = Vec::with_capacity(4);
     while let Some(res) = dns_set.join_next().await {
         if let Ok(Some(addr)) = res
             && !resolved.iter().any(|a: &SocketAddr| a.ip() == addr.ip())
@@ -546,31 +620,98 @@ pub async fn discover_stun_on_udp_socket(
     sock: &tokio::net::UdpSocket,
     timeout: Duration,
 ) -> Option<SocketAddr> {
+    discover_stun_on_udp_socket_with_extra(sock, None, timeout).await
+}
+
+/// Discovers the NAT-mapped `ip:port` on an EXISTING `tokio::net::UdpSocket`, querying an optional
+/// self-hosted `kuku-relay` built-in STUN endpoint (`extra_stun_server`) in parallel with global STUN
+/// servers so zero-login and intranet/port-3478-blocked networks still achieve 1-RTT UDP hole-punching.
+pub async fn discover_stun_on_udp_socket_with_extra(
+    sock: &tokio::net::UdpSocket,
+    extra_stun_server: Option<&str>,
+    timeout: Duration,
+) -> Option<SocketAddr> {
+    discover_stun_candidates_on_udp_socket_with_extra(sock, extra_stun_server, timeout)
+        .await
+        .into_iter()
+        .next()
+}
+
+/// Discovers NAT-mapped `SocketAddr` candidates (including sequential port-stride predictions when
+/// `>= 2` distinct STUN servers reply within a brief `18ms` grace window after the first reply) on
+/// an EXISTING `tokio::net::UdpSocket`.
+pub async fn discover_stun_candidates_on_udp_socket_with_extra(
+    sock: &tokio::net::UdpSocket,
+    extra_stun_server: Option<&str>,
+    timeout: Duration,
+) -> Vec<SocketAddr> {
     let prof = crate::net_profile::active_network_profile();
-    if !prof.enable_stun_discovery || !execute_udp_preflight().allows_wan_punch() {
-        return None;
+    if (!prof.enable_stun_discovery && extra_stun_server.is_none())
+        || !execute_udp_preflight().allows_punch_with_intranet(extra_stun_server.is_some())
+    {
+        return Vec::new();
     }
-    let stun_targets = resolve_stun_server_addrs(&prof.stun_servers).await;
+
+    let mut extra_resolved: Option<SocketAddr> = None;
+    if let Some(ext) = extra_stun_server.map(str::trim).filter(|s| !s.is_empty()) {
+        extra_resolved = match ext.parse::<SocketAddr>() {
+            Ok(sa) if sa.is_ipv4() => Some(sa),
+            _ => tokio::time::timeout(Duration::from_millis(65), tokio::net::lookup_host(ext))
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .and_then(|mut it| it.find(|a| a.is_ipv4())),
+        };
+    }
+
+    let allow_loopback = extra_resolved.is_some_and(|sa| sa.ip().is_loopback());
+    let stun_targets = if allow_loopback {
+        // Loopback self-hosted relay (local test / local tunnel): query only the local relay STUN port.
+        extra_resolved.into_iter().collect::<Vec<_>>()
+    } else {
+        let mut combined_hosts: Vec<String> = Vec::with_capacity(6);
+        for sh_ep in registered_self_hosted_stun_servers() {
+            if !combined_hosts.contains(&sh_ep) {
+                combined_hosts.push(sh_ep);
+            }
+        }
+        if prof.enable_stun_discovery {
+            for s in &prof.stun_servers {
+                if !combined_hosts.contains(s) {
+                    combined_hosts.push(s.clone());
+                }
+            }
+        }
+        let mut targets = resolve_stun_server_addrs(&combined_hosts).await;
+        if let Some(ext_sa) = extra_resolved
+            && !targets.iter().any(|a| a.ip() == ext_sa.ip() && a.port() == ext_sa.port())
+        {
+            targets.insert(0, ext_sa);
+        }
+        targets
+    };
     if stun_targets.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let txid: [u8; 12] = rand::random();
-    let req = build_stun_binding_request(&txid);
-    let mut sent_any = false;
-    for addr in stun_targets {
+    let mut txids: Vec<[u8; 12]> = Vec::with_capacity(stun_targets.len().min(4));
+    for addr in stun_targets.into_iter().take(4) {
+        let txid: [u8; 12] = rand::random();
+        let req = build_stun_binding_request(&txid);
         if sock.send_to(&req, addr).await.is_ok() {
-            sent_any = true;
+            txids.push(txid);
         }
     }
-    if !sent_any {
-        return None;
+    if txids.is_empty() {
+        return Vec::new();
     }
-    let deadline = tokio::time::Instant::now()
+    let hard_deadline = tokio::time::Instant::now()
         + timeout.clamp(Duration::from_millis(55), Duration::from_millis(350));
+    let mut current_deadline = hard_deadline;
+    let mut observed: Vec<(usize, SocketAddr)> = Vec::with_capacity(txids.len());
     let mut buf = [0u8; 256];
     loop {
         let step = tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => None,
+            _ = tokio::time::sleep_until(current_deadline) => None,
             r = sock.recv_from(&mut buf) => Some(r),
         };
         let (n, _) = match step {
@@ -584,10 +725,15 @@ pub async fn discover_stun_on_udp_socket(
             }
             Some(Err(_)) => break,
         };
-        if let Some(mapped) = parse_stun_binding_response(&buf[..n], &txid)
+        let matched = txids
+            .iter()
+            .enumerate()
+            .find_map(|(idx, txid)| parse_stun_binding_response(&buf[..n], txid).map(|m| (idx, m)));
+        if let Some((idx, mapped)) = matched
             && !mapped.ip().is_unspecified()
-            && !mapped.ip().is_loopback()
+            && (!mapped.ip().is_loopback() || allow_loopback)
             && mapped.port() > 0
+            && !observed.iter().any(|(i, _)| *i == idx)
         {
             if let IpAddr::V4(v4) = mapped.ip()
                 && crate::portmap::is_routable_wan_ipv4(v4)
@@ -598,10 +744,41 @@ pub async fn discover_stun_on_udp_socket(
                     recorded_at: Instant::now(),
                 });
             }
-            return Some(mapped);
+            observed.push((idx, mapped));
+            if txids.len() <= 1 || observed.len() >= 2 {
+                break;
+            }
+            // Wait at most 18ms for a 2nd independent STUN observation to detect 5G Symmetric stride
+            current_deadline =
+                hard_deadline.min(tokio::time::Instant::now() + Duration::from_millis(18));
         }
     }
-    None
+    if observed.is_empty() {
+        return Vec::new();
+    }
+    observed.sort_by_key(|(idx, _)| *idx);
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(4);
+    for (_, sa) in &observed {
+        if !out.contains(sa) {
+            out.push(*sa);
+        }
+    }
+    if observed.len() >= 2 && observed[0].1.ip() == observed[1].1.ip() {
+        let p0 = i32::from(observed[0].1.port());
+        let p1 = i32::from(observed[1].1.port());
+        let delta = p1 - p0;
+        if delta != 0 && delta.abs() <= 16 {
+            let ip = observed[1].1.ip();
+            let pred = p1 + delta;
+            if (1024..=65535).contains(&pred) {
+                let cand = SocketAddr::new(ip, pred as u16);
+                if !out.contains(&cand) {
+                    out.push(cand);
+                }
+            }
+        }
+    }
+    out
 }
 
 async fn run_stun_probe_once(

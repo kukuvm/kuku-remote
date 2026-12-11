@@ -461,7 +461,23 @@
     "hostOtaCheckBtn": "检查更新",
     "hostOtaUpdateNowBtn": "立即更新被控端",
     "hostOtaUpdatingBtn": "正在升级...",
-    "hostOtaLatestToast": "被控端已是最新版本 (v{version})"
+    "hostOtaLatestToast": "被控端已是最新版本 (v{version})",
+    "hideHostCursorBtn": "隐藏远程桌面鼠标",
+    "hideHostCursorDesc": "隐藏被控端物理屏幕上的真实鼠标指针，主控端仍保留本地/虚拟指针显示",
+    "pasteLocalBundleBtn": "粘贴本机文件 / 文本",
+    "dropFilesTitle": "释放文件或文件夹立即传输至 {host}",
+    "dropFilesDesktopSub": "自动保留目录结构直传至 @downloads/KukuShare",
+    "dropFilesAndroidSub": "直传至 /sdcard/Download/KukuShare（拖拽 APK 可快捷安装）",
+    "sendingFilesProgress": "正在发送 {done}/{total} 个文件 · {pct}%",
+    "sendingFilesDone": "已发送 {total} 个文件",
+    "apkDropPromptTitle": "检测到 {count} 个 APK 安装包 ({name})",
+    "apkInstallBtn": "直接安装 APK",
+    "apkSendShareBtn": "发送到 /sdcard/Download/KukuShare",
+    "remoteClipboardBanner": "远端已复制 {count} 个文件 ({sizeMb} MB)",
+    "remoteClipboardCopyBtn": "复制到本机剪贴板",
+    "remoteClipboardAutoCopied": "已从远端复制 {count} 个文件（可在本机直接粘贴）",
+    "collapseRailAria": "收起侧边快捷栏",
+    "expandRailAria": "展开侧边快捷栏"
   },
   "drawer": {
     "targetDeviceLabel": "目标设备 / 虚拟机",
@@ -1293,7 +1309,8 @@
     "btnSubmitting": "正在上报…"
   },
   "common": {
-    "cancel": "取消"
+    "cancel": "取消",
+    "close": "关闭"
   },
   "me": {
     "loginTitle": "登录 / 注册 KuKu 账号",
@@ -1496,5 +1513,29 @@
     "cliQrDesc": "在远端终端执行 sudo kuku login 可直接显示字符二维码与配对链接，扫码或粘贴即可免密绑定。",
     "cliQrActionBtn": "扫码 / 粘贴配对码",
     "legacyCoreFallbackHint": "重启客户端即可启用免扫码单次令牌；当前也可直接复制下方安装命令，安装后执行 sudo kuku login 扫码上线。"
+  },
+  "secondDisplay": {
+    "title": "无线副屏",
+    "shortBtn": "无线副屏",
+    "subtitle": "将当前设备作为被控电脑的高清无线扩展副屏与触控延伸屏幕。",
+    "noDesktopHint": "暂无可用的在线桌面电脑（Windows / macOS / Linux），请先在线连接一台电脑。",
+    "hostLabel": "选择目标电脑",
+    "driverNoticeTitle": "当前主机尚未检测到可用虚拟显示器驱动",
+    "driverNoticeWindows": "请在被控 Windows 电脑安装虚拟显示器驱动（如 MttVDD / Parsec VDD / IddSampleDriver）；macOS 开箱即用无需额外驱动。",
+    "driverNoticeGeneric": "未检测到就绪的虚拟显示输出驱动，仍可尝试创建或取消。",
+    "resolutionLabel": "副屏分辨率",
+    "presetMatchDevice": "匹配当前设备屏幕",
+    "refreshRateLabel": "刷新率",
+    "pointerModeLabel": "触控 / 光标模式",
+    "modeTouch": "触控直点",
+    "modeAbsolute": "触控板光标",
+    "hiDpiLabel": "开启 HiDPI 高清缩放",
+    "hideHostCursorLabel": "同时隐藏被控端实体鼠标指针",
+    "connectingBtn": "正在开启无线副屏...",
+    "enableConnectBtn": "开启并连接无线副屏",
+    "oneTapEnableBtn": "一键扩展无线副屏",
+    "oneTapDisableBtn": "关闭无线扩展副屏",
+    "defaultDisplayName": "KuKu 无线副屏",
+    "connectedToast": "已开启并连接 {name} 的无线副屏"
   }
 }

@@ -66,24 +66,26 @@ pub(crate) fn atomic_u64_update(
 
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};
 pub use client::{
-    AuthPendingNotice, ClientPipelineTelemetry, DecodedRemoteFrame, EncodedH264Frame,
-    KrpRemoteClient, LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore, LocalPortForwardInfo,
-    RemoteCapturedSnapshot,
-    cancel_pending_auth, current_connect_attempt_id, set_auth_pending_notifier,
-    submit_pending_auth, with_connect_attempt_id,
+    AuthPendingNotice, ClientPipelineTelemetry, ClipboardBundle, DecodedRemoteFrame,
+    EncodedH264Frame, KrpRemoteClient, LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore,
+    LocalPortForwardInfo, RemoteCapturedSnapshot, cancel_pending_auth,
+    current_connect_attempt_id, set_auth_pending_notifier, submit_pending_auth,
+    with_connect_attempt_id,
 };
 pub use cloud::{
     AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
     PersistedCloudSession, PrivateNodeAnnounceMeta, RelayRateLimiter, StandbySelfHostedConfig,
     active_cloud_lease, cached_private_node_peers, clear_cloud_session, clear_standby_self_hosted,
-    connect_self_hosted_room, http_base_to_ws_signal, init_cloud_authority_cache_dir,
+    connect_self_hosted_room, connect_self_hosted_room_relay_only, http_base_to_ws_signal,
+    init_cloud_authority_cache_dir,
     list_private_node_peers, load_cloud_session,
     load_self_hosted_relays, load_standby_self_hosted, measure_relay_rtt_ms, now_epoch_ms,
     open_https_url_in_browser, prefer_official_relay_only, probe_direct_p2p_only,
-    probe_private_node_connection, register_trusted_self_hosted_ws_urls,
-    reset_network_transports, save_cloud_session, save_self_hosted_relays,
-    save_standby_self_hosted, select_nearest_official_relay_node, set_active_cloud_lease,
-    set_prefer_official_relay_only, set_trusted_cloud_authority_pubkey, smart_connect_mesh_node, spawn_cloud_mesh_agent,
+    probe_direct_p2p_only_with_self_hosted, probe_private_node_connection,
+    register_trusted_self_hosted_ws_urls, reset_network_transports, save_cloud_session,
+    save_self_hosted_relays, save_standby_self_hosted, select_nearest_official_relay_node,
+    set_active_cloud_lease, set_prefer_official_relay_only, set_trusted_cloud_authority_pubkey,
+    smart_connect_mesh_node, smart_connect_self_hosted_peer, spawn_cloud_mesh_agent,
     spawn_private_node_standby_worker, spawn_standby_self_hosted_relay,
     trusted_cloud_authority_pubkey, warmup_nearest_official_relay_nodes,
 };

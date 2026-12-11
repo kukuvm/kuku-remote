@@ -4,7 +4,7 @@
 //! - When 0 remote clients subscribe to `target_id`, zero frames are compressed or cloned (`0%` overhead).
 //! - Chunked `.apk`/`.apks` uploads check `staging_dir/<sha256>.pkg` upfront for instant SHA-256 deduplication.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::IpAddr;
@@ -16,15 +16,15 @@ use flate2::Compression;
 use flate2::write::ZlibEncoder;
 use kuku_apk::sha256_file_hex;
 use kuku_proto::{
-    CursorShapeSync, DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect, EntitlementPolicy, InputAckPacket,
-    InputAckStatus, KRP_PROTOCOL_VERSION, KrpInputPacket, KrpRpcMessage, KrpRpcRequest,
-    MAX_TUNNEL_DATA_CHUNK, OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE, OP_TERM_SIGNAL,
-    OP_TUNNEL_ACK, OP_TUNNEL_CLOSE, OP_TUNNEL_DATA, OP_VIDEO_ACK, QOS_TELEMETRY_FLAG_DEGRADED,
-    QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE, QosPipelineTelemetry,
-    RemoteAppEntry, RemoteFileEntry, RemoteTargetSummary, StreamQualityPreset, TermAckPacket,
-    TermResizePacket, TermSignalPacket, TunnelAckPacket, TunnelClosePacket, VideoFrameAck,
-    VideoFrameCodec, VideoFrameHeader, decode_term_data, decode_tunnel_data, encode_term_data,
-    encode_tunnel_data,
+    ClipboardFileItem, CursorShapeSync, DEFAULT_TUNNEL_WINDOW_BYTES, DirtyRect, EntitlementPolicy,
+    InputAckPacket, InputAckStatus, KRP_PROTOCOL_VERSION, KrpInputPacket, KrpRpcMessage,
+    KrpRpcRequest, MAX_TUNNEL_DATA_CHUNK, OP_TERM_ACK, OP_TERM_DATA, OP_TERM_RESIZE,
+    OP_TERM_SIGNAL, OP_TUNNEL_ACK, OP_TUNNEL_CLOSE, OP_TUNNEL_DATA, OP_VIDEO_ACK,
+    QOS_TELEMETRY_FLAG_DEGRADED, QOS_TELEMETRY_FLAG_FEC_ACTIVE, QOS_TELEMETRY_FLAG_STILL_MODE,
+    QosPipelineTelemetry, RemoteAppEntry, RemoteFileEntry, RemoteTargetSummary,
+    StreamQualityPreset, TermAckPacket, TermResizePacket, TermSignalPacket, TunnelAckPacket,
+    TunnelClosePacket, VideoFrameAck, VideoFrameCodec, VideoFrameHeader, decode_term_data,
+    decode_tunnel_data, encode_term_data, encode_tunnel_data,
 };
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -505,6 +505,23 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn set_clipboard(&self, _target_id: &str, _text: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Queries unified clipboard bundle `(text, files, seq)` from the controlled host OS.
+    fn get_clipboard_bundle(
+        &self,
+        target_id: &str,
+    ) -> Option<(Option<String>, Vec<ClipboardFileItem>, u64)> {
+        self.get_clipboard(target_id)
+            .ok()
+            .map(|t| (Some(t), Vec::new(), 0))
+    }
+    /// Stages remote file paths into the controlled host OS file clipboard so `Ctrl+V`/`Cmd+V` pastes them.
+    fn stage_clipboard_files(
+        &self,
+        _target_id: &str,
+        _remote_paths: &[String],
+    ) -> Result<(), String> {
+        Err("FILE_CLIPBOARD_UNSUPPORTED".into())
+    }
     fn latest_frame_seq(&self, target_id: &str) -> Option<u32>;
     /// Returns `(width, height, seq, rotation_deg, shared_rgba)` only when a new frame is due.
     #[allow(clippy::type_complexity)]
@@ -665,6 +682,11 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     /// Toggles whether the host captures/renders the OS cursor inside the encoded video stream (`true`)
     /// or hides it from capture for zero-latency local cursor mode (`false`).
     fn set_cursor_capture(&self, _target_id: &str, _capture_cursor: bool) {}
+    /// Hides or shows the physical mouse cursor on the controlled desktop host monitor(s) without
+    /// disabling virtual cursor shape sync back to the remote controller.
+    fn set_host_cursor_hidden(&self, _target_id: &str, _hidden: bool) -> Result<(), String> {
+        Err("HIDE_CURSOR_UNSUPPORTED".into())
+    }
     /// Allows an authenticated mobile controller (`android` / `ios`) to remotely sign out a desktop host's account.
     fn sign_out_host_account(&self, _caller_platform: &str) -> Result<(), String> {
         Err("remote_signout_unsupported".into())
@@ -879,10 +901,45 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn dispatch_input(&self, target_id: &str, packet: KrpInputPacket) -> Result<(), String>;
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ClipboardFingerprint {
+    seq: u64,
+    text: String,
+    files: Vec<ClipboardFileItem>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ClipboardSyncState {
+    fingerprint: ClipboardFingerprint,
+    write_epoch: u64,
+}
+
+fn infer_clipboard_kind(text: &str, files: &[ClipboardFileItem]) -> String {
+    if !files.is_empty() && !text.is_empty() {
+        "mixed".to_owned()
+    } else if !files.is_empty() {
+        "files".to_owned()
+    } else if !text.is_empty() {
+        "text".to_owned()
+    } else {
+        "empty".to_owned()
+    }
+}
+
 struct ActiveControllerDisconnectGuard {
     backend: Arc<dyn RemoteHostBackend>,
+    hub: Arc<SharedStreamHub>,
     session_id: String,
     active: bool,
+}
+
+impl ActiveControllerDisconnectGuard {
+    fn mark_active(&mut self) {
+        if !self.active {
+            self.active = true;
+            self.hub.add_active_session(&self.session_id);
+        }
+    }
 }
 
 impl Drop for ActiveControllerDisconnectGuard {
@@ -892,6 +949,9 @@ impl Drop for ActiveControllerDisconnectGuard {
         }
         if self.active {
             self.backend.on_controller_disconnected(&self.session_id);
+            if self.hub.remove_active_session(&self.session_id) {
+                let _ = self.backend.set_host_cursor_hidden("all", false);
+            }
         }
     }
 }
@@ -2166,6 +2226,7 @@ struct SharedStreamHub {
     backend_key: usize,
     backend_weak: std::sync::Weak<dyn RemoteHostBackend>,
     targets: Mutex<HashMap<String, TargetSharedStreamState>>,
+    active_sessions: Mutex<HashSet<String>>,
     next_out_seq: std::sync::atomic::AtomicU32,
     frame_notify: tokio::sync::Notify,
     worker_notify: tokio::sync::Notify,
@@ -2187,12 +2248,30 @@ impl SharedStreamHub {
             backend_key: key,
             backend_weak: Arc::downgrade(backend),
             targets: Mutex::new(HashMap::new()),
+            active_sessions: Mutex::new(HashSet::new()),
             next_out_seq: std::sync::atomic::AtomicU32::new(0),
             frame_notify: tokio::sync::Notify::new(),
             worker_notify: tokio::sync::Notify::new(),
         });
         map.insert(key, Arc::clone(&hub));
         hub
+    }
+
+    fn add_active_session(&self, session_id: &str) {
+        if let Ok(mut guard) = self.active_sessions.lock() {
+            guard.insert(session_id.to_owned());
+        }
+    }
+
+    /// Removes `session_id` from active authenticated sessions and returns `true`
+    /// when the last active controller has disconnected.
+    fn remove_active_session(&self, session_id: &str) -> bool {
+        if let Ok(mut guard) = self.active_sessions.lock() {
+            guard.remove(session_id);
+            guard.is_empty()
+        } else {
+            false
+        }
     }
 
     fn alloc_next_out_seq(&self) -> u32 {
@@ -3087,12 +3166,13 @@ async fn serve_krp_ws_stream(
         "krps_{}",
         NEXT_KRP_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
+    let stream_hub = SharedStreamHub::for_backend(&backend);
     let mut session_disconnect_guard = ActiveControllerDisconnectGuard {
         backend: Arc::clone(&backend),
+        hub: Arc::clone(&stream_hub),
         session_id: session_id.clone(),
         active: false,
     };
-    let stream_hub = SharedStreamHub::for_backend(&backend);
     let _stream_sub_guard = StreamSubscriptionGuard {
         hub: Arc::clone(&stream_hub),
         session_id: session_id.clone(),
@@ -3148,7 +3228,7 @@ async fn serve_krp_ws_stream(
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut last_sent_audio_seq: u32 = 0;
     let mut auto_clipboard_enabled = false;
-    let last_pushed_clipboard = Arc::new(Mutex::new(String::new()));
+    let last_pushed_clipboard = Arc::new(Mutex::new(ClipboardSyncState::default()));
     let mut last_clipboard_poll = Instant::now();
     let mut uploads: HashMap<String, InFlightUpload> = HashMap::new();
     let mut downloads: HashMap<String, InFlightDownload> = HashMap::new();
@@ -4167,14 +4247,25 @@ async fn serve_krp_ws_stream(
                     let tid_clone = tid.clone();
                     let clip_cache = Arc::clone(&last_pushed_clipboard);
                     let tx = async_rpc_tx.clone();
+                    let epoch_before = clip_cache.lock().map(|g| g.write_epoch).unwrap_or(0);
                     tokio::spawn(async move {
-                        if let Ok(Ok(text)) = tokio::task::spawn_blocking(move || b.get_clipboard(&tid_clone)).await
-                            && !text.is_empty() && text.len() <= 256 * 1024 {
+                        if let Ok(Some((text_opt, files, seq))) =
+                            tokio::task::spawn_blocking(move || b.get_clipboard_bundle(&tid_clone))
+                                .await
+                        {
+                            let text = text_opt.unwrap_or_default();
+                            if (!text.is_empty() || !files.is_empty()) && text.len() <= 256 * 1024 {
+                                let next_fp = ClipboardFingerprint {
+                                    seq,
+                                    text: text.clone(),
+                                    files: files.clone(),
+                                };
                                 let should_push = clip_cache
                                     .lock()
                                     .map(|mut g| {
-                                        if *g != text {
-                                            *g = text.clone();
+                                        if g.write_epoch == epoch_before && g.fingerprint != next_fp
+                                        {
+                                            g.fingerprint = next_fp;
                                             true
                                         } else {
                                             false
@@ -4182,15 +4273,20 @@ async fn serve_krp_ws_stream(
                                     })
                                     .unwrap_or(false);
                                 if should_push {
+                                    let kind = Some(infer_clipboard_kind(&text, &files));
                                     let _ = tx.send((
                                         None,
                                         vec![KrpRpcMessage::ClipboardData {
                                             target_id: String::new(),
                                             text,
+                                            files,
+                                            kind,
+                                            seq,
                                         }],
                                     ));
                                 }
                             }
+                        }
                     });
                 }
                 let now = tokio::time::Instant::now();
@@ -4684,6 +4780,9 @@ async fn serve_krp_ws_stream(
                                 &KrpRpcMessage::ClipboardData {
                                     target_id: term_id,
                                     text,
+                                    files: Vec::new(),
+                                    kind: Some("text".into()),
+                                    seq: 0,
                                 },
                                 None,
                             ) {
@@ -5091,7 +5190,7 @@ fn attach_newly_authenticated_session(
     shared_media_rx: &SharedEncodedMediaRx,
     active_media_lane_count: &Arc<std::sync::atomic::AtomicUsize>,
 ) {
-    session_disconnect_guard.active = true;
+    session_disconnect_guard.mark_active();
     if let Some(pty_mgr) = backend.pty_manager() {
         pty_mgr.register_connection_listener(session_id, pty_ev_tx.clone());
     }
@@ -5342,7 +5441,10 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::SetBlackoutKeepAwake { .. }
         | KrpRpcRequest::GetClipboard { .. }
         | KrpRpcRequest::SetClipboard { .. }
+        | KrpRpcRequest::GetClipboardBundle { .. }
+        | KrpRpcRequest::StageClipboardFiles { .. }
         | KrpRpcRequest::SetAutoClipboard { .. }
+        | KrpRpcRequest::SetHostCursorHidden { .. }
         | KrpRpcRequest::SendKeyCombo { .. }
         | KrpRpcRequest::SignOutHostAccount
         | KrpRpcRequest::SetDisplayResolution { .. }
@@ -5409,7 +5511,7 @@ async fn handle_rpc_text(
     last_user_input_at: &mut Instant,
     qos: &mut VideoQosController,
     auto_clipboard_enabled: &mut bool,
-    last_pushed_clipboard: &Arc<Mutex<String>>,
+    last_pushed_clipboard: &Arc<Mutex<ClipboardSyncState>>,
     uploads: &mut HashMap<String, InFlightUpload>,
     downloads: &mut HashMap<String, InFlightDownload>,
     async_rpc_tx: &mpsc::UnboundedSender<(Option<u64>, Vec<KrpRpcMessage>)>,
@@ -6606,27 +6708,162 @@ async fn handle_rpc_text(
         }
         KrpRpcRequest::GetClipboard { target_id } => {
             backend.on_controller_activity(session_id, "clipboard_sync", None);
-            match backend.get_clipboard(&target_id) {
-                Ok(text) => vec![KrpRpcMessage::ClipboardData { target_id, text }],
-                Err(e) => vec![KrpRpcMessage::Error {
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            match tokio::task::spawn_blocking(move || {
+                if let Some((text_opt, files, seq)) = b.get_clipboard_bundle(&tid) {
+                    Ok((text_opt.unwrap_or_default(), files, seq))
+                } else {
+                    b.get_clipboard(&tid).map(|text| (text, Vec::new(), 0))
+                }
+            })
+            .await
+            {
+                Ok(Ok((text, files, seq))) => {
+                    let kind = Some(infer_clipboard_kind(&text, &files));
+                    vec![KrpRpcMessage::ClipboardData {
+                        target_id,
+                        text,
+                        files,
+                        kind,
+                        seq,
+                    }]
+                }
+                Ok(Err(e)) => vec![KrpRpcMessage::Error {
                     code: "clipboard_get_failed".into(),
                     message: e,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
                 }],
             }
         }
         KrpRpcRequest::SetClipboard { target_id, text } => {
             backend.on_controller_activity(session_id, "clipboard_sync", None);
             if let Ok(mut g) = last_pushed_clipboard.lock() {
-                *g = text.clone();
+                g.write_epoch = g.write_epoch.wrapping_add(1);
+                g.fingerprint = ClipboardFingerprint {
+                    seq: g.fingerprint.seq,
+                    text: text.clone(),
+                    files: Vec::new(),
+                };
             }
-            match backend.set_clipboard(&target_id, &text) {
-                Ok(()) => vec![KrpRpcMessage::ActionOk {
-                    action: "set_clipboard".into(),
-                    detail: format!("len={}", text.len()),
-                }],
-                Err(e) => vec![KrpRpcMessage::Error {
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            let txt = text.clone();
+            match tokio::task::spawn_blocking(move || {
+                b.set_clipboard(&tid, &txt)?;
+                Ok::<_, String>(b.get_clipboard_bundle(&tid))
+            })
+            .await
+            {
+                Ok(Ok(bundle_opt)) => {
+                    if let Some((opt_text, files, seq)) = bundle_opt
+                        && let Ok(mut g) = last_pushed_clipboard.lock()
+                    {
+                        g.fingerprint = ClipboardFingerprint {
+                            seq,
+                            text: opt_text.unwrap_or_else(|| text.clone()),
+                            files,
+                        };
+                    }
+                    vec![KrpRpcMessage::ActionOk {
+                        action: "set_clipboard".into(),
+                        detail: format!("len={}", text.len()),
+                    }]
+                }
+                Ok(Err(e)) => vec![KrpRpcMessage::Error {
                     code: "clipboard_set_failed".into(),
                     message: e,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::GetClipboardBundle { target_id } => {
+            backend.on_controller_activity(session_id, "clipboard_sync", None);
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            match tokio::task::spawn_blocking(move || b.get_clipboard_bundle(&tid)).await {
+                Ok(bundle_opt) => {
+                    let (text_opt, files, seq) = bundle_opt.unwrap_or((None, Vec::new(), 0));
+                    let text = text_opt.unwrap_or_default();
+                    let kind = Some(infer_clipboard_kind(&text, &files));
+                    vec![KrpRpcMessage::ClipboardData {
+                        target_id,
+                        text,
+                        files,
+                        kind,
+                        seq,
+                    }]
+                }
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::StageClipboardFiles {
+            target_id,
+            remote_paths,
+        } => {
+            backend.on_controller_activity(session_id, "clipboard_sync", None);
+            if let Ok(mut g) = last_pushed_clipboard.lock() {
+                g.write_epoch = g.write_epoch.wrapping_add(1);
+            }
+            let count = remote_paths.len();
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            match tokio::task::spawn_blocking(move || {
+                b.stage_clipboard_files(&tid, &remote_paths)?;
+                Ok::<_, String>(b.get_clipboard_bundle(&tid))
+            })
+            .await
+            {
+                Ok(Ok(bundle_opt)) => {
+                    if let Some((text_opt, files, seq)) = bundle_opt
+                        && let Ok(mut g) = last_pushed_clipboard.lock()
+                    {
+                        g.fingerprint = ClipboardFingerprint {
+                            seq,
+                            text: text_opt.unwrap_or_default(),
+                            files,
+                        };
+                    }
+                    vec![KrpRpcMessage::ActionOk {
+                        action: "stage_clipboard_files".into(),
+                        detail: format!("staged {count}"),
+                    }]
+                }
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: extract_error_code_or_default(&message, "stage_clipboard_files_failed"),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
+                }],
+            }
+        }
+        KrpRpcRequest::SetHostCursorHidden { target_id, hidden } => {
+            let b = Arc::clone(backend);
+            let tid = target_id.clone();
+            match tokio::task::spawn_blocking(move || b.set_host_cursor_hidden(&tid, hidden)).await
+            {
+                Ok(Ok(())) => vec![KrpRpcMessage::ActionOk {
+                    action: "set_host_cursor_hidden".into(),
+                    detail: if hidden { "hidden" } else { "visible" }.into(),
+                }],
+                Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                    code: "HIDE_CURSOR_FAILED".into(),
+                    message,
+                }],
+                Err(e) => vec![KrpRpcMessage::Error {
+                    code: "internal".into(),
+                    message: e.to_string(),
                 }],
             }
         }
@@ -7115,10 +7352,15 @@ async fn handle_rpc_text(
             *auto_clipboard_enabled = enabled;
             if enabled
                 && let Some(ref tid) = *subscribed_target
-                    && let Ok(cur) = backend.get_clipboard(tid)
-                        && let Ok(mut g) = last_pushed_clipboard.lock() {
-                            *g = cur;
-                        }
+                && let Some((text_opt, files, seq)) = backend.get_clipboard_bundle(tid)
+                && let Ok(mut g) = last_pushed_clipboard.lock()
+            {
+                g.fingerprint = ClipboardFingerprint {
+                    seq,
+                    text: text_opt.unwrap_or_default(),
+                    files,
+                };
+            }
             vec![KrpRpcMessage::ActionOk {
                 action: "set_auto_clipboard".into(),
                 detail: if enabled { "enabled" } else { "disabled" }.into(),
@@ -13295,5 +13537,528 @@ mod tests {
         //    invalid token directly against a fresh host without reconnect_ticket!
         let _ = shut_tx.send(true);
         let _ = fs::remove_dir_all(&stage_dir);
+    }
+
+    #[tokio::test]
+    async fn clipboard_bundle_roundtrip_and_stage_echo_suppression() {
+        struct BundleMockBackend {
+            staging: PathBuf,
+            bundle: Mutex<(Option<String>, Vec<ClipboardFileItem>, u64)>,
+        }
+        impl RemoteHostBackend for BundleMockBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                ("bundle-host".into(), "Bundle Host".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(tid, proof, "654321"))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Main".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn get_clipboard(&self, _: &str) -> Result<String, String> {
+                Ok(self.bundle.lock().unwrap().0.clone().unwrap_or_default())
+            }
+            fn set_clipboard(&self, _: &str, text: &str) -> Result<(), String> {
+                let mut g = self.bundle.lock().unwrap();
+                let next_seq = g.2 + 1;
+                *g = (Some(text.to_owned()), Vec::new(), next_seq);
+                Ok(())
+            }
+            fn get_clipboard_bundle(
+                &self,
+                _: &str,
+            ) -> Option<(Option<String>, Vec<ClipboardFileItem>, u64)> {
+                Some(self.bundle.lock().unwrap().clone())
+            }
+            fn stage_clipboard_files(
+                &self,
+                _: &str,
+                remote_paths: &[String],
+            ) -> Result<(), String> {
+                let mut g = self.bundle.lock().unwrap();
+                let next_seq = g.2 + 1;
+                let items = remote_paths
+                    .iter()
+                    .map(|p| ClipboardFileItem {
+                        name: Path::new(p)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file.bin")
+                            .to_owned(),
+                        remote_path: p.clone(),
+                        size_bytes: 2048,
+                        is_dir: false,
+                    })
+                    .collect();
+                *g = (None, items, next_seq);
+                Ok(())
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let staging =
+            std::env::temp_dir().join(format!("kuku-bundle-test-{}", uuid::Uuid::new_v4().simple()));
+        let _ = fs::create_dir_all(&staging);
+        let backend = Arc::new(BundleMockBackend {
+            staging: staging.clone(),
+            bundle: Mutex::new((Some("initial-host".into()), Vec::new(), 1)),
+        });
+        let (shut_tx, rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            rx,
+        )
+        .unwrap();
+
+        let cli = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Bundle-Client",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let cb_events = Arc::new(Mutex::new(Vec::<crate::ClipboardBundle>::new()));
+        let cb_sink = Arc::clone(&cb_events);
+        cli.set_clipboard_bundle_callback(Some(Arc::new(move |b| {
+            cb_sink.lock().unwrap().push(b);
+        })));
+        let mut ctrl_rx = cli.subscribe_control_events();
+
+        // 1. Direct GetClipboardBundle roundtrip
+        let initial = cli.get_clipboard_bundle("display-0").await.unwrap();
+        assert_eq!(initial.kind, "text");
+        assert_eq!(initial.text, "initial-host");
+        assert_eq!(initial.seq, 1);
+        assert!(initial.files.is_empty());
+
+        // 2. Subscribe + enable auto-clipboard, then test SetClipboard & StageClipboardFiles echo suppression
+        cli.subscribe_stream("display-0", 30).await.unwrap();
+        cli.set_auto_clipboard(true).await.unwrap();
+
+        cli.set_clipboard("display-0", "from-controller-text")
+            .await
+            .unwrap();
+        let staged_detail = cli
+            .stage_clipboard_files("display-0", vec!["/tmp/KuKuClipboard/demo.png".into()])
+            .await
+            .unwrap();
+        assert_eq!(staged_detail, "staged 1");
+
+        let after_stage = cli.get_clipboard_bundle("display-0").await.unwrap();
+        assert_eq!(after_stage.kind, "files");
+        assert_eq!(after_stage.seq, 3);
+        assert_eq!(after_stage.files.len(), 1);
+        assert_eq!(after_stage.files[0].name, "demo.png");
+
+        // Wait past one 1200ms auto-clipboard poll tick and verify NO echo occurred
+        tokio::time::sleep(Duration::from_millis(1450)).await;
+        assert!(
+            cb_events.lock().unwrap().is_empty(),
+            "SetClipboard and StageClipboardFiles must NOT echo back via auto-clipboard poller"
+        );
+        assert!(cli.pushed_clipboard_bundle_since(0).is_none());
+
+        // 3. Mutate clipboard on the host side -> poller MUST push the new file bundle
+        {
+            let mut g = backend.bundle.lock().unwrap();
+            *g = (
+                None,
+                vec![ClipboardFileItem {
+                    name: "host-copied.pdf".into(),
+                    remote_path: "/Users/host/Desktop/host-copied.pdf".into(),
+                    size_bytes: 4096,
+                    is_dir: false,
+                }],
+                4,
+            );
+        }
+
+        let mut pushed_bundle = None;
+        for _ in 0..30 {
+            if let Some((_, b)) = cli.pushed_clipboard_bundle_since(0) {
+                pushed_bundle = Some(b);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let pushed_bundle = pushed_bundle.expect("host file clipboard change must auto-push");
+        assert_eq!(pushed_bundle.kind, "files");
+        assert_eq!(pushed_bundle.seq, 4);
+        assert_eq!(pushed_bundle.files.len(), 1);
+        assert_eq!(pushed_bundle.files[0].name, "host-copied.pdf");
+        assert_eq!(cli.latest_clipboard_bundle(), Some(pushed_bundle.clone()));
+        assert_eq!(cb_events.lock().unwrap().as_slice(), &[pushed_bundle]);
+
+        let ctrl_msg = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match ctrl_rx.recv().await {
+                    Ok(m @ KrpRpcMessage::ClipboardData { .. }) => break m,
+                    Ok(_) => continue,
+                    Err(e) => panic!("control_events_tx closed: {e}"),
+                }
+            }
+        })
+        .await
+        .expect("unsolicited ClipboardData forwarded to control_events_tx");
+        assert!(matches!(
+            ctrl_msg,
+            KrpRpcMessage::ClipboardData { seq: 4, ref files, .. }
+            if files.len() == 1 && files[0].name == "host-copied.pdf"
+        ));
+
+        cli.disconnect();
+        let _ = shut_tx.send(true);
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[tokio::test]
+    async fn host_cursor_hidden_roundtrip_disconnect_restore_and_clone_state() {
+        struct CursorMockBackend {
+            staging: PathBuf,
+            cursor_calls: Mutex<Vec<(String, bool)>>,
+        }
+        impl RemoteHostBackend for CursorMockBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                ("cursor-host".into(), "Cursor Host".into(), "macos".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(tid, proof, "654321"))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![RemoteTargetSummary {
+                    id: "display-0".into(),
+                    name: "Main".into(),
+                    status: "online".into(),
+                    resolution: (1920, 1080),
+                    refresh_rate: 60,
+                    android_api: None,
+                    capabilities: kuku_proto::TargetCapabilities::for_desktop_host(
+                        kuku_proto::RemoteNodeKind::MacOsDesktop,
+                        1,
+                        60,
+                    ),
+                    battery_percent: None,
+                }]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn set_host_cursor_hidden(&self, target_id: &str, hidden: bool) -> Result<(), String> {
+                self.cursor_calls
+                    .lock()
+                    .unwrap()
+                    .push((target_id.to_owned(), hidden));
+                Ok(())
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let staging =
+            std::env::temp_dir().join(format!("kuku-cursor-test-{}", uuid::Uuid::new_v4().simple()));
+        let _ = fs::create_dir_all(&staging);
+        let backend = Arc::new(CursorMockBackend {
+            staging: staging.clone(),
+            cursor_calls: Mutex::new(Vec::new()),
+        });
+        let (shut_tx, rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            rx,
+        )
+        .unwrap();
+
+        let c1 = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Cursor-C1",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            c1.set_host_cursor_hidden("display-0", true).await.unwrap(),
+            "hidden"
+        );
+        assert_eq!(
+            c1.set_host_cursor_hidden("display-0", false).await.unwrap(),
+            "visible"
+        );
+        assert_eq!(
+            c1.set_host_cursor_hidden("display-0", true).await.unwrap(),
+            "hidden"
+        );
+
+        // Connect second client and verify clone_stream_state_from replays hidden=true
+        let c2 = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Cursor-C2",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+        c2.clone_stream_state_from(&c1).await;
+        {
+            let calls = backend.cursor_calls.lock().unwrap();
+            assert_eq!(
+                calls.as_slice(),
+                &[
+                    ("display-0".to_owned(), true),
+                    ("display-0".to_owned(), false),
+                    ("display-0".to_owned(), true),
+                    ("display-0".to_owned(), true),
+                ]
+            );
+        }
+
+        // Disconnecting c1 while c2 is still connected must NOT restore cursor yet
+        c1.disconnect();
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !backend
+                .cursor_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(t, h)| t == "all" && !h),
+            "host cursor must stay hidden while c2 is still connected"
+        );
+
+        // Disconnecting the last controller (c2) MUST restore cursor ("all", false)
+        c2.disconnect();
+        let mut restored = false;
+        for _ in 0..30 {
+            if backend
+                .cursor_calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(t, h)| t == "all" && !h)
+            {
+                restored = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            restored,
+            "last controller disconnect must call set_host_cursor_hidden(\"all\", false)"
+        );
+
+        let _ = shut_tx.send(true);
+        let _ = fs::remove_dir_all(&staging);
+    }
+
+    #[tokio::test]
+    async fn default_trait_stubs_return_expected_unsupported_errors() {
+        struct StubBackend {
+            staging: PathBuf,
+        }
+        impl RemoteHostBackend for StubBackend {
+            fn host_identity(&self) -> (String, String, String) {
+                ("stub-host".into(), "Stub Host".into(), "android".into())
+            }
+            fn requires_pin(&self) -> bool {
+                true
+            }
+            fn verify_pin(&self, pin: Option<&str>) -> bool {
+                pin == Some("654321")
+            }
+            fn verify_pin_channel_bound(&self, tid: &[u8; 32], proof: &str) -> Option<bool> {
+                Some(crate::e2ee::verify_exact_pin_channel_binding(tid, proof, "654321"))
+            }
+            fn staging_dir(&self) -> PathBuf {
+                self.staging.clone()
+            }
+            fn list_targets(&self) -> Vec<RemoteTargetSummary> {
+                vec![]
+            }
+            fn start_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn stop_target(&self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+            fn clone_target(&self, _: &str, _: Option<&str>) -> Result<String, String> {
+                Err("unsupported".into())
+            }
+            fn list_apps(&self, _: &str) -> Result<Vec<RemoteAppEntry>, String> {
+                Ok(vec![])
+            }
+            fn launch_app(&self, _: &str, _: &str, _: bool, _: Option<&str>) -> Result<String, String> {
+                Ok("ok".into())
+            }
+            fn install_staged_package(
+                &self,
+                _: &str,
+                _: &Path,
+                _: bool,
+            ) -> Result<(Option<String>, String), String> {
+                Ok((None, "ok".into()))
+            }
+            fn latest_frame_seq(&self, _: &str) -> Option<u32> {
+                None
+            }
+            fn latest_rgba_frame(
+                &self,
+                _: &str,
+            ) -> Option<(u32, u32, u32, u16, Arc<Vec<u8>>)> {
+                None
+            }
+            fn dispatch_input(&self, _: &str, _: KrpInputPacket) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let staging =
+            std::env::temp_dir().join(format!("kuku-stub-test-{}", uuid::Uuid::new_v4().simple()));
+        let _ = fs::create_dir_all(&staging);
+        let backend = Arc::new(StubBackend {
+            staging: staging.clone(),
+        });
+        let (shut_tx, rx) = watch::channel(false);
+        let port = spawn_krp_host_server(
+            "127.0.0.1:0",
+            Arc::clone(&backend) as Arc<dyn RemoteHostBackend>,
+            rx,
+        )
+        .unwrap();
+
+        let cli = crate::KrpRemoteClient::connect(
+            &format!("127.0.0.1:{port}"),
+            "Stub-Ctrl",
+            "macos",
+            Some("654321".into()),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let hide_err = cli
+            .set_host_cursor_hidden("primary", true)
+            .await
+            .unwrap_err();
+        assert!(hide_err.contains("HIDE_CURSOR_FAILED"));
+        assert!(hide_err.contains("HIDE_CURSOR_UNSUPPORTED"));
+
+        let stage_err = cli
+            .stage_clipboard_files("primary", vec!["/tmp/a.txt".into()])
+            .await
+            .unwrap_err();
+        assert!(stage_err.contains("FILE_CLIPBOARD_UNSUPPORTED"));
+
+        let bundle = cli.get_clipboard_bundle("primary").await.unwrap();
+        assert_eq!(bundle.kind, "empty");
+        assert_eq!(bundle.text, "");
+        assert!(bundle.files.is_empty());
+        assert_eq!(bundle.seq, 0);
+
+        cli.disconnect();
+        let _ = shut_tx.send(true);
+        let _ = fs::remove_dir_all(&staging);
     }
 }

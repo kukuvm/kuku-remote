@@ -167,6 +167,13 @@ unsafe extern "C" {
         max_nodes: u16,
         clickable_only: u8,
     ) -> *mut u8;
+    fn kuku_macos_set_host_cursor_hidden(hidden: i32) -> i32;
+    fn kuku_macos_read_clipboard_bundle_json() -> *mut u8;
+    fn kuku_macos_write_clipboard_files(
+        paths: *const *const std::ffi::c_char,
+        count: usize,
+        out_seq: *mut u64,
+    ) -> i32;
 
     // From CoreGraphics & CoreFoundation
     fn CGGetActiveDisplayList(
@@ -811,6 +818,7 @@ pub fn set_monitor_display_resolution(
 }
 
 pub fn restore_all_display_resolutions() {
+    let _ = set_host_cursor_hidden("all", false);
     let removed_vd = unsafe { kuku_macos_remove_virtual_display(0) == 0 };
     if removed_vd {
         invalidate_monitor_topology_cache();
@@ -2040,6 +2048,117 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
         return Err(format!("pbcopy exited with status {status}"));
     }
     Ok(())
+}
+
+pub fn supports_host_cursor_cloak() -> bool {
+    true
+}
+
+pub fn is_virtual_display_ready() -> bool {
+    true
+}
+
+pub fn startup_recover_host_cursor_cloak() {
+    if cfg!(test) {
+        return;
+    }
+    unsafe {
+        let _ = kuku_macos_set_host_cursor_hidden(0);
+    }
+}
+
+pub fn set_host_cursor_hidden(_target_id: &str, hidden: bool) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    let rc = unsafe { kuku_macos_set_host_cursor_hidden(i32::from(hidden)) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(format!("MACOS_CURSOR_CLOAK_FAILED: CoreGraphics error {rc}"))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct MacClipboardBundleJson {
+    #[serde(default)]
+    seq: u64,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    text: String,
+}
+
+#[cfg_attr(test, allow(unreachable_code))]
+pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_get_bundle();
+    }
+    let ptr = unsafe { kuku_macos_read_clipboard_bundle_json() };
+    if ptr.is_null() {
+        return Err("MACOS_CLIPBOARD_READ_FAILED: NSPasteboard returned null".into());
+    }
+    let json_str = unsafe {
+        let cstr = std::ffi::CStr::from_ptr(ptr.cast());
+        let s = cstr.to_string_lossy().into_owned();
+        kuku_macos_free_buffer(ptr);
+        s
+    };
+    let parsed: MacClipboardBundleJson = serde_json::from_str(&json_str)
+        .map_err(|e| format!("MACOS_CLIPBOARD_PARSE_FAILED: {e}"))?;
+    let files = super::build_clipboard_file_entries(&parsed.paths, 64);
+    if !files.is_empty() {
+        return Ok(super::LocalClipboardBundle {
+            kind: "files".into(),
+            text: String::new(),
+            files,
+            seq: parsed.seq,
+        });
+    }
+    if !parsed.text.is_empty() {
+        return Ok(super::LocalClipboardBundle {
+            kind: "text".into(),
+            text: parsed.text,
+            files: Vec::new(),
+            seq: parsed.seq,
+        });
+    }
+    Ok(super::LocalClipboardBundle {
+        kind: "empty".into(),
+        text: String::new(),
+        files: Vec::new(),
+        seq: parsed.seq,
+    })
+}
+
+#[cfg_attr(test, allow(unreachable_code))]
+pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_set_files(paths);
+    }
+    let entries = super::build_clipboard_file_entries(paths, 64);
+    if entries.is_empty() {
+        return Err("NO_VALID_CLIPBOARD_FILES: no existing local paths to stage".into());
+    }
+    let mut cstrings = Vec::with_capacity(entries.len());
+    for entry in &entries {
+        if let Ok(cs) = std::ffi::CString::new(entry.local_path.as_str()) {
+            cstrings.push(cs);
+        }
+    }
+    if cstrings.is_empty() {
+        return Err("NO_VALID_CLIPBOARD_FILES: paths contain invalid NUL bytes".into());
+    }
+    let ptrs: Vec<*const std::ffi::c_char> = cstrings.iter().map(|c| c.as_ptr()).collect();
+    let mut seq = 0u64;
+    let rc = unsafe { kuku_macos_write_clipboard_files(ptrs.as_ptr(), ptrs.len(), &mut seq) };
+    match rc {
+        0 => Ok(seq),
+        -2 => Err("NO_VALID_CLIPBOARD_FILES: no existing local paths to stage".into()),
+        other => Err(format!("MACOS_CLIPBOARD_WRITE_FAILED: NSPasteboard error {other}")),
+    }
 }
 
 pub fn current_cursor_shape() -> CursorShapeSync {

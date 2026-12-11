@@ -1473,6 +1473,16 @@ pub fn cached_host_wan_ipv4() -> Option<std::net::Ipv4Addr> {
 /// returning `udp://public_ip:mapped_port` plus sequential port-stride predictions (`+delta`, `+2*delta`)
 /// when the host sits behind a predictable-stride Symmetric NAT!
 pub async fn active_host_discover_wan_udp_addrs(force_fresh: bool, timeout: Duration) -> Vec<String> {
+    active_host_discover_wan_udp_addrs_with_extra(force_fresh, None, timeout).await
+}
+
+/// Queries the Host's REAL listening `HostUdpMux` socket via multi-server RFC 5389 STUN plus an
+/// optional self-hosted `kuku-relay` built-in STUN endpoint (`extra_stun_server`).
+pub async fn active_host_discover_wan_udp_addrs_with_extra(
+    force_fresh: bool,
+    extra_stun_server: Option<&str>,
+    timeout: Duration,
+) -> Vec<String> {
     let mux = ACTIVE_HOST_UDP_MUX
         .get()
         .and_then(|lk| lk.read().ok())
@@ -1480,19 +1490,24 @@ pub async fn active_host_discover_wan_udp_addrs(force_fresh: bool, timeout: Dura
     let Some(mux) = mux else {
         return Vec::new();
     };
-    mux.discover_live_wan_udp_addrs(force_fresh, timeout).await
+    mux.discover_live_wan_udp_addrs_with_extra(force_fresh, extra_stun_server, timeout)
+        .await
 }
 
 /// Fires staggered outbound NAT pinhole bursts (`0ms, 30ms, 75ms, 150ms, 280ms`) **directly from
 /// the Host's active `HostUdpMux` socket** towards `peer_addrs` (plus `+1/-1/+2` stride neighbors),
 /// opening the router's stateful UDP firewall pinhole straight into `HostUdpMux`!
 pub fn active_host_punch_towards(peer_addrs: &[String]) {
+    active_host_punch_towards_with_options(peer_addrs, false);
+}
+
+pub fn active_host_punch_towards_with_options(peer_addrs: &[String], allow_loopback: bool) {
     let mux = ACTIVE_HOST_UDP_MUX
         .get()
         .and_then(|lk| lk.read().ok())
         .and_then(|g| g.as_ref().and_then(Weak::upgrade));
     if let Some(mux) = mux {
-        mux.punch_towards_peer_addrs(peer_addrs);
+        mux.punch_towards_peer_addrs_with_options(peer_addrs, allow_loopback);
     }
 }
 
@@ -1813,11 +1828,46 @@ impl HostUdpMux {
         force_fresh: bool,
         timeout: Duration,
     ) -> Vec<String> {
+        self.discover_live_wan_udp_addrs_with_extra(force_fresh, None, timeout)
+            .await
+    }
+
+    pub async fn discover_live_wan_udp_addrs_with_extra(
+        &self,
+        force_fresh: bool,
+        extra_stun_server: Option<&str>,
+        timeout: Duration,
+    ) -> Vec<String> {
         let prof = crate::net_profile::active_network_profile();
-        if !prof.enable_stun_discovery || !crate::preflight::execute_udp_preflight().allows_wan_punch() {
+        if (!prof.enable_stun_discovery && extra_stun_server.is_none())
+            || !crate::preflight::execute_udp_preflight()
+                .allows_punch_with_intranet(extra_stun_server.is_some())
+        {
             return Vec::new();
         }
+
+        let mut extra_resolved: Option<SocketAddr> = None;
+        if let Some(ext) = extra_stun_server.map(str::trim).filter(|s| !s.is_empty()) {
+            extra_resolved = match ext.parse::<SocketAddr>() {
+                Ok(sa) if sa.is_ipv4() => Some(sa),
+                _ => tokio::time::timeout(Duration::from_millis(65), tokio::net::lookup_host(ext))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .and_then(|mut it| it.find(|a| a.is_ipv4())),
+            };
+        }
+        let allow_loopback = extra_resolved.is_some_and(|sa| sa.ip().is_loopback());
+        let allow_private_intranet = extra_resolved.is_some_and(|sa| match sa.ip() {
+            std::net::IpAddr::V4(v4) => !crate::portmap::is_routable_wan_ipv4(v4),
+            std::net::IpAddr::V6(_) => false,
+        });
+        let bypass_public_cache = allow_loopback || allow_private_intranet;
+
         let check_cached = |allow_fresh_forced: bool| -> Option<Vec<String>> {
+            if bypass_public_cache {
+                return None;
+            }
             let g = self.cached_wan_udp.lock().ok()?;
             let (list, ts) = g.as_ref()?;
             let ttl = if list.is_empty() {
@@ -1840,28 +1890,54 @@ impl HostUdpMux {
             return cached;
         }
 
-        let mut dns_set = tokio::task::JoinSet::new();
-        for host in prof.stun_servers.into_iter().take(3) {
-            dns_set.spawn(async move {
-                tokio::time::timeout(
-                    Duration::from_millis(65),
-                    tokio::net::lookup_host(host.as_str()),
-                )
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .and_then(|mut it| it.find(|a| a.is_ipv4()))
-            });
-        }
         let mut stun_targets: Vec<SocketAddr> = Vec::new();
-        while let Some(res) = dns_set.join_next().await {
-            if let Ok(Some(addr)) = res
-                && !stun_targets.iter().any(|a| a.ip() == addr.ip()) {
+        if allow_loopback {
+            if let Some(ext_sa) = extra_resolved {
+                stun_targets.push(ext_sa);
+            }
+        } else {
+            if let Some(ext_sa) = extra_resolved {
+                stun_targets.push(ext_sa);
+            }
+            let mut candidate_hosts: Vec<String> = crate::preflight::registered_self_hosted_stun_servers();
+            if prof.enable_stun_discovery {
+                for s in prof.stun_servers.into_iter().take(3) {
+                    if !candidate_hosts.contains(&s) {
+                        candidate_hosts.push(s);
+                    }
+                }
+            }
+            let mut dns_set = tokio::task::JoinSet::new();
+            for host in candidate_hosts.into_iter().take(4) {
+                if let Ok(sa) = host.parse::<SocketAddr>() {
+                    if sa.is_ipv4() && !stun_targets.iter().any(|a| a.ip() == sa.ip()) {
+                        stun_targets.push(sa);
+                    }
+                    continue;
+                }
+                dns_set.spawn(async move {
+                    tokio::time::timeout(
+                        Duration::from_millis(65),
+                        tokio::net::lookup_host(host.as_str()),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .and_then(|mut it| it.find(|a| a.is_ipv4()))
+                });
+            }
+            while let Some(res) = dns_set.join_next().await {
+                if let Ok(Some(addr)) = res
+                    && !stun_targets.iter().any(|a| a.ip() == addr.ip())
+                {
                     stun_targets.push(addr);
                 }
+            }
         }
         if stun_targets.is_empty() {
-            if let Ok(mut g) = self.cached_wan_udp.lock() {
+            if !bypass_public_cache
+                && let Ok(mut g) = self.cached_wan_udp.lock()
+            {
                 *g = Some((Vec::new(), Instant::now()));
             }
             return Vec::new();
@@ -1892,15 +1968,20 @@ impl HostUdpMux {
         while let Some(joined) = waiter_set.join_next().await {
             if let Ok(Some(mapped)) = joined
                 && let std::net::IpAddr::V4(v4) = mapped.ip()
-                    && crate::portmap::is_routable_wan_ipv4(v4) && mapped.port() > 0 {
-                        observed.push(mapped);
-                    }
+                && mapped.port() > 0
+                && (crate::portmap::is_routable_wan_ipv4(v4)
+                    || (allow_private_intranet && !v4.is_unspecified() && (!v4.is_loopback() || allow_loopback)))
+            {
+                observed.push(mapped);
+            }
         }
         if let Ok(mut w) = self.stun_waiters.lock() {
             w.retain(|(_, tx)| !tx.is_closed());
         }
         if observed.is_empty() {
-            if let Ok(mut g) = self.cached_wan_udp.lock() {
+            if !bypass_public_cache
+                && let Ok(mut g) = self.cached_wan_udp.lock()
+            {
                 *g = Some((Vec::new(), Instant::now()));
             }
             return Vec::new();
@@ -1935,20 +2016,30 @@ impl HostUdpMux {
             }
         }
 
-        if let Ok(mut g) = self.cached_wan_udp.lock() {
+        if !bypass_public_cache
+            && let Ok(mut g) = self.cached_wan_udp.lock()
+        {
             *g = Some((out.clone(), Instant::now()));
         }
         out
     }
 
     pub fn punch_towards_peer_addrs(&self, peer_addrs: &[String]) {
+        self.punch_towards_peer_addrs_with_options(peer_addrs, false);
+    }
+
+    pub fn punch_towards_peer_addrs_with_options(
+        &self,
+        peer_addrs: &[String],
+        allow_loopback: bool,
+    ) {
         let mut targets: Vec<SocketAddr> = Vec::new();
         for raw in peer_addrs.iter().take(12) {
             let stripped = raw.trim().strip_prefix("udp://").unwrap_or(raw.trim());
             let Ok(sa) = stripped.parse::<SocketAddr>() else {
                 continue;
             };
-            if sa.port() == 0 || sa.ip().is_loopback() {
+            if sa.port() == 0 || (sa.ip().is_loopback() && !allow_loopback) {
                 continue;
             }
             if !targets.contains(&sa) {
@@ -1957,7 +2048,7 @@ impl HostUdpMux {
             // Also probe immediate neighbor ports (`+1, -1, +2`) for sequential-stride Symmetric NAT peers!
             if let std::net::IpAddr::V4(v4) = sa.ip()
                 && crate::portmap::is_routable_wan_ipv4(v4) {
-                    for delta in [1i32, -1i32, 2i32] {
+                    for delta in [1i32, -1i32, 2i32, 3i32, 4i32] {
                         let p = i32::from(sa.port()) + delta;
                         if (1024..=65535).contains(&p) {
                             let neighbor = SocketAddr::new(std::net::IpAddr::V4(v4), p as u16);

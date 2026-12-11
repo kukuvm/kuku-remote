@@ -12,6 +12,7 @@ import type {
 } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import { localizeRemoteError } from "../utils/errorLocalizer";
+import { computeMatchedSecondDisplayResolution } from "./WirelessSecondDisplayModal";
 import {
   formatRemoteHostOtaBytes,
   getRemoteHostOtaStageLabel,
@@ -107,6 +108,11 @@ interface MobileControlCenterProps {
   onToggleAutoClipboard?: () => void;
   onPushClipboard: () => void;
   onPullClipboard: () => void;
+  onPasteLocalBundleToRemote?: () => void;
+  hostCursorHidden?: boolean;
+  onToggleHostCursorHidden?: () => void;
+  onTrackVirtualDisplay?: (hostId: string, targetId: string) => void;
+  onUntrackVirtualDisplay?: (hostId: string, targetId: string) => void;
   onSendKeyCombo?: (combo: string) => void;
   onSendNav: (
     nav: "back" | "home" | "recents" | "vol_up" | "vol_down" | "rotate" | "wake" | "lock"
@@ -374,6 +380,11 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
     onToggleAutoClipboard,
     onPushClipboard,
     onPullClipboard,
+    onPasteLocalBundleToRemote,
+    hostCursorHidden = false,
+    onToggleHostCursorHidden,
+    onTrackVirtualDisplay,
+    onUntrackVirtualDisplay,
     onSendKeyCombo,
     onSendNav,
     onResetViewport,
@@ -1150,6 +1161,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                           void remoteApi
                             .removeRemoteVirtualDisplay(activeHost.host_id, target.id)
                             .then(async (updated) => {
+                              onUntrackVirtualDisplay?.(activeHost.host_id, target.id);
                               await onRefreshHosts?.();
                               if (activeTarget.id === target.id && updated[0]) {
                                 onSelectTarget({ ...activeHost, targets: updated }, updated[0]);
@@ -1167,7 +1179,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                 );
               })}
 
-              {isDesktopTarget && (
+              {isDesktopTarget && activeTarget.capabilities.desktop?.supports_virtual_display !== false && (
                 <div
                   style={{
                     display: "flex",
@@ -1180,6 +1192,67 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                   <div style={{ fontSize: 12, color: "rgba(212,212,216,0.8)" }}>
                     {t("stage.virtualDisplaySectionTitle")}
                   </div>
+                  <button
+                    type="button"
+                    className={`kr-btn ${activeTarget.capabilities.desktop?.is_virtual ? "danger" : "primary"}`}
+                    disabled={virtualDispBusy}
+                    style={{ height: 34, minHeight: 34, fontSize: 12, width: "100%" }}
+                    onClick={() => {
+                      setVirtualDispBusy(true);
+                      if (activeTarget.capabilities.desktop?.is_virtual) {
+                        void remoteApi
+                          .removeRemoteVirtualDisplay(activeHost.host_id, activeTarget.id)
+                          .then(async (updated) => {
+                            onUntrackVirtualDisplay?.(activeHost.host_id, activeTarget.id);
+                            await onRefreshHosts?.();
+                            if (updated[0]) {
+                              onSelectTarget({ ...activeHost, targets: updated }, updated[0]);
+                            }
+                            onShowToast?.(t("stage.virtualDisplayRemovedToast"));
+                            onClose();
+                          })
+                          .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                          .finally(() => setVirtualDispBusy(false));
+                        return;
+                      }
+                      const matched = computeMatchedSecondDisplayResolution();
+                      const beforeIds = new Set(activeHost.targets.map((tg) => tg.id));
+                      void remoteApi
+                        .createRemoteVirtualDisplay(
+                          activeHost.host_id,
+                          matched.width,
+                          matched.height,
+                          60,
+                          matched.hiDpi,
+                          null
+                        )
+                        .then(async (updated) => {
+                          await onRefreshHosts?.();
+                          const newest =
+                            updated.find((tg) => !beforeIds.has(tg.id) && tg.capabilities.desktop?.is_virtual) ??
+                            [...updated].reverse().find((tg) => tg.capabilities.desktop?.is_virtual) ??
+                            updated[updated.length - 1];
+                          if (newest) {
+                            onTrackVirtualDisplay?.(activeHost.host_id, newest.id);
+                            onSelectTarget({ ...activeHost, targets: updated }, newest);
+                          }
+                          onShowToast?.(
+                            t("stage.virtualDisplayCreatedToast", {
+                              w: matched.width,
+                              h: matched.height,
+                              hz: 60,
+                            })
+                          );
+                          onClose();
+                        })
+                        .catch((err) => onShowToast?.(localizeRemoteError(err, t)))
+                        .finally(() => setVirtualDispBusy(false));
+                    }}
+                  >
+                    {activeTarget.capabilities.desktop?.is_virtual
+                      ? t("secondDisplay.oneTapDisableBtn")
+                      : t("secondDisplay.oneTapEnableBtn")}
+                  </button>
                   <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 6 }}>
                     {[
                       { label: "+ 1080p", w: 1920, h: 1080, hz: 60 },
@@ -1193,6 +1266,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                         disabled={virtualDispBusy}
                         style={{ height: 32, minHeight: 32, fontSize: 11.5 }}
                         onClick={() => {
+                          const beforeIds = new Set(activeHost.targets.map((tg) => tg.id));
                           setVirtualDispBusy(true);
                           void remoteApi
                             .createRemoteVirtualDisplay(
@@ -1206,11 +1280,13 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             .then(async (updated) => {
                               await onRefreshHosts?.();
                               const newest =
+                                updated.find((tg) => !beforeIds.has(tg.id) && tg.capabilities.desktop?.is_virtual) ??
                                 [...updated]
                                   .reverse()
                                   .find((tg) => tg.capabilities.desktop?.is_virtual) ??
                                 updated[updated.length - 1];
                               if (newest) {
+                                onTrackVirtualDisplay?.(activeHost.host_id, newest.id);
                                 onSelectTarget({ ...activeHost, targets: updated }, newest);
                               }
                               onShowToast?.(
@@ -1346,6 +1422,24 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                     />
                   </div>
 
+                  {activeTarget.capabilities.desktop?.supports_hide_host_cursor !== false &&
+                    onToggleHostCursorHidden && (
+                      <div className="kr-kuku-row-item">
+                        <div>
+                          <div style={{ fontSize: 14, fontWeight: 500 }}>
+                            {t("stage.hideHostCursorBtn")}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)" }}>
+                            {t("stage.hideHostCursorDesc")}
+                          </div>
+                        </div>
+                        <ToggleSwitch
+                          checked={hostCursorHidden}
+                          onChange={onToggleHostCursorHidden}
+                        />
+                      </div>
+                    )}
+
                   <div className="kr-kuku-row-item">
                     <div>
                       <div style={{ fontSize: 14, fontWeight: 500 }}>{t("kuku.periphAutoHideTitle")}</div>
@@ -1479,7 +1573,7 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               </button>
             </div>
 
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+            <div style={{ display: "grid", gridTemplateColumns: onPasteLocalBundleToRemote ? "1fr 1fr 1fr" : "1fr 1fr", gap: 8 }}>
               <button
                 type="button"
                 className="kr-btn"
@@ -1500,6 +1594,18 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               >
                 {t("kuku.morePullClip")}
               </button>
+              {onPasteLocalBundleToRemote && (
+                <button
+                  type="button"
+                  className="kr-btn primary"
+                  onClick={() => {
+                    onPasteLocalBundleToRemote();
+                    onClose();
+                  }}
+                >
+                  {t("stage.pasteLocalBundleBtn")}
+                </button>
+              )}
             </div>
           </>
         )}

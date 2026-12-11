@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
 #include <stdatomic.h>
@@ -3311,8 +3312,8 @@ int kuku_macos_create_virtual_display(
         return -3;
     }
 
-    // Wait up to 350ms for WindowServer to activate the new CGDirectDisplayID in CGGetActiveDisplayList
-    for (int i = 0; i < 14; i++) {
+    // Wait up to 500ms for WindowServer to activate the new CGDirectDisplayID in CGGetActiveDisplayList
+    for (int i = 0; i < 20; i++) {
         uint32_t activeIds[16] = {0};
         uint32_t count = 0;
         if (CGGetActiveDisplayList(16, activeIds, &count) == kCGErrorSuccess) {
@@ -3328,6 +3329,32 @@ int kuku_macos_create_virtual_display(
         struct timespec ts = { 0, 25 * 1000 * 1000 };
         nanosleep(&ts, NULL);
     }
+
+    // Confirm ScreenCaptureKit shareable content enumerates the new virtual display before returning
+    for (int attempt = 0; attempt < 4; attempt++) {
+        __block BOOL sckSeen = NO;
+        dispatch_semaphore_t sckSem = dispatch_semaphore_create(0);
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                   onScreenWindowsOnly:NO
+                                                     completionHandler:^(SCShareableContent * _Nullable content, NSError * _Nullable error) {
+            if (!error && content) {
+                for (SCDisplay *d in content.displays) {
+                    if (d.displayID == createdId) {
+                        sckSeen = YES;
+                        break;
+                    }
+                }
+            }
+            dispatch_semaphore_signal(sckSem);
+        }];
+        dispatch_semaphore_wait(sckSem, dispatch_time(DISPATCH_TIME_NOW, 350LL * 1000 * 1000));
+        if (sckSeen) {
+            break;
+        }
+        struct timespec ts = { 0, 40 * 1000 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+    kuku_macos_capture_notify_display_resized(0);
 
     if (outDisplayId) *outDisplayId = createdId;
     return 0;
@@ -3357,6 +3384,9 @@ int kuku_macos_remove_virtual_display(uint32_t displayId) {
             os_unfair_lock_unlock(&gVirtualDisplayLock);
         }
     });
+    if (removedCount > 0) {
+        kuku_macos_capture_notify_display_resized(0);
+    }
     return removedCount > 0 ? 0 : -1;
 }
 
@@ -3724,5 +3754,191 @@ char *kuku_macos_inspect_ui_tree_json(
         memcpy(buf, jsonData.bytes, jsonData.length);
         buf[jsonData.length] = '\0';
         return buf;
+    }
+}
+
+typedef uint32_t KukuCGSConnectionID;
+typedef KukuCGSConnectionID (*KukuCGSMainConnectionIDFn)(void);
+typedef CGError (*KukuCGSSetConnectionPropertyFn)(
+    KukuCGSConnectionID cid,
+    KukuCGSConnectionID targetCid,
+    CFStringRef key,
+    CFTypeRef value
+);
+
+static bool s_cursor_hidden_by_kuku = false;
+
+static dispatch_queue_t kuku_cursor_cloak_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        q = dispatch_queue_create("com.kukuvm.cursorcloak", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+static void kuku_macos_enable_background_cursor_control(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void *cgHandle = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+        if (!cgHandle) {
+            cgHandle = RTLD_DEFAULT;
+        }
+        KukuCGSMainConnectionIDFn mainConnFn =
+            (KukuCGSMainConnectionIDFn)dlsym(cgHandle, "CGSMainConnectionID");
+        KukuCGSSetConnectionPropertyFn setPropFn =
+            (KukuCGSSetConnectionPropertyFn)dlsym(cgHandle, "CGSSetConnectionProperty");
+        if (mainConnFn != NULL && setPropFn != NULL) {
+            KukuCGSConnectionID cid = mainConnFn();
+            if (cid != 0) {
+                setPropFn(cid, cid, (__bridge CFStringRef)@"SetsCursorInBackground", kCFBooleanTrue);
+            }
+        }
+    });
+}
+
+int kuku_macos_set_host_cursor_hidden(int hidden);
+
+static void kuku_macos_cursor_cloak_atexit(void) {
+    if (s_cursor_hidden_by_kuku) {
+        (void)kuku_macos_set_host_cursor_hidden(0);
+    }
+}
+
+int kuku_macos_set_host_cursor_hidden(int hidden) {
+    static dispatch_once_t atexitOnce;
+    dispatch_once(&atexitOnce, ^{
+        atexit(kuku_macos_cursor_cloak_atexit);
+    });
+
+    __block int rc = 0;
+    dispatch_sync(kuku_cursor_cloak_queue(), ^{
+        @autoreleasepool {
+            if (hidden != 0) {
+                if (!s_cursor_hidden_by_kuku) {
+                    kuku_macos_enable_background_cursor_control();
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    CGError err = CGDisplayHideCursor(kCGNullDirectDisplay);
+#pragma clang diagnostic pop
+                    if (err == kCGErrorSuccess) {
+                        s_cursor_hidden_by_kuku = true;
+                    } else {
+                        rc = (int)err;
+                    }
+                }
+            } else {
+                if (s_cursor_hidden_by_kuku) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                    CGError err = CGDisplayShowCursor(kCGNullDirectDisplay);
+#pragma clang diagnostic pop
+                    if (err == kCGErrorSuccess) {
+                        s_cursor_hidden_by_kuku = false;
+                    } else {
+                        // Force-clear flag on cleanup even if CG returned an error so we never loop
+                        s_cursor_hidden_by_kuku = false;
+                        rc = (int)err;
+                    }
+                }
+            }
+        }
+    });
+    return rc;
+}
+
+char *kuku_macos_read_clipboard_bundle_json(void) {
+    @autoreleasepool {
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        NSInteger cc = [pb changeCount];
+        uint64_t seq = (cc >= 0) ? (uint64_t)cc : 0;
+
+        NSMutableArray<NSString *> *paths = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        NSDictionary *opts = @{ NSPasteboardURLReadingFileURLsOnlyKey : @YES };
+        NSArray *urls = [pb readObjectsForClasses:@[[NSURL class]] options:opts];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (id obj in urls) {
+            if (![obj isKindOfClass:[NSURL class]]) continue;
+            NSURL *u = (NSURL *)obj;
+            if (![u isFileURL]) continue;
+            NSString *p = u.path;
+            if (p.length == 0 || [seen containsObject:p]) continue;
+            if (![fm fileExistsAtPath:p]) continue;
+            [seen addObject:p];
+            [paths addObject:p];
+            if (paths.count >= 64) break;
+        }
+
+        NSString *text = @"";
+        if (paths.count == 0) {
+            NSString *s = [pb stringForType:NSPasteboardTypeString];
+            if (!s) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                s = [pb stringForType:NSStringPboardType];
+#pragma clang diagnostic pop
+            }
+            if (s.length > 0) {
+                if (s.length > 2 * 1024 * 1024) {
+                    text = [s substringToIndex:(2 * 1024 * 1024)];
+                } else {
+                    text = s;
+                }
+            }
+        }
+
+        NSDictionary *payload = @{
+            @"seq": @(seq),
+            @"paths": paths,
+            @"text": text ?: @""
+        };
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+        if (!jsonData || jsonData.length == 0) {
+            return NULL;
+        }
+        char *buf = (char *)malloc(jsonData.length + 1);
+        if (!buf) {
+            return NULL;
+        }
+        memcpy(buf, jsonData.bytes, jsonData.length);
+        buf[jsonData.length] = '\0';
+        return buf;
+    }
+}
+
+int kuku_macos_write_clipboard_files(
+    const char * const *paths,
+    size_t count,
+    uint64_t *out_seq
+) {
+    if (out_seq) *out_seq = 0;
+    if (!paths || count == 0) {
+        return -1;
+    }
+    @autoreleasepool {
+        NSMutableArray<NSURL *> *urls = [NSMutableArray arrayWithCapacity:count];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (size_t i = 0; i < count && urls.count < 64; i++) {
+            const char *raw = paths[i];
+            if (!raw || raw[0] == '\0') continue;
+            NSString *nsPath = [NSString stringWithUTF8String:raw];
+            if (nsPath.length == 0) continue;
+            BOOL isDir = NO;
+            if (![fm fileExistsAtPath:nsPath isDirectory:&isDir]) continue;
+            NSURL *u = [NSURL fileURLWithPath:nsPath isDirectory:isDir];
+            if (u) {
+                [urls addObject:u];
+            }
+        }
+        if (urls.count == 0) {
+            return -2;
+        }
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        BOOL ok = [pb writeObjects:urls];
+        NSInteger cc = [pb changeCount];
+        if (out_seq) *out_seq = (cc >= 0) ? (uint64_t)cc : 0;
+        return ok ? 0 : -3;
     }
 }

@@ -15,11 +15,12 @@ use kuku_remote::RemoteHostBackend;
 use kuku_remote::{
     CloudClient, CreatedShortcutArtifact, KrpRemoteClient, PersistedCloudSession,
     RemoteShortcutRequest, StandbySelfHostedConfig, base64_encode, build_ios_webclip_html,
-    clear_cloud_session, clear_standby_self_hosted, connect_self_hosted_room,
+    clear_cloud_session, clear_standby_self_hosted, connect_self_hosted_room_relay_only,
     create_native_remote_shortcut, list_private_node_peers, load_self_hosted_relays,
-    load_standby_self_hosted, probe_direct_p2p_only, probe_private_node_connection,
-    save_cloud_session, save_self_hosted_relays, save_standby_self_hosted, scan_lan_peers,
-    smart_connect_mesh_node as core_smart_connect, spawn_cloud_mesh_agent,
+    load_standby_self_hosted, probe_direct_p2p_only_with_self_hosted,
+    probe_private_node_connection, save_cloud_session, save_self_hosted_relays,
+    save_standby_self_hosted, scan_lan_peers, smart_connect_mesh_node as core_smart_connect,
+    smart_connect_self_hosted_peer, spawn_cloud_mesh_agent,
 };
 use tauri::{AppHandle, Emitter, State};
 
@@ -138,6 +139,36 @@ fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteC
                             "file_size_bytes": file_size_bytes,
                             "changelog": changelog,
                             "detail": detail,
+                        }),
+                    );
+                }
+                Ok(kuku_proto::KrpRpcMessage::ClipboardData {
+                    target_id,
+                    text,
+                    files,
+                    kind,
+                    seq,
+                }) => {
+                    let resolved_kind = kind
+                        .filter(|k| !k.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            if !files.is_empty() {
+                                "files".to_owned()
+                            } else if !text.is_empty() {
+                                "text".to_owned()
+                            } else {
+                                "empty".to_owned()
+                            }
+                        });
+                    let _ = app_handle.emit(
+                        "remote-clipboard-updated",
+                        serde_json::json!({
+                            "host_id": hid,
+                            "target_id": target_id,
+                            "kind": resolved_kind,
+                            "text": text,
+                            "files": files,
+                            "seq": seq,
                         }),
                     );
                 }
@@ -1635,17 +1666,19 @@ async fn connect_self_hosted_room_node_inner(
     let mut clean_pin = security_pin
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let connect_res = connect_self_hosted_room(
+    let connect_res = smart_connect_self_hosted_peer(
         &ws_url,
         &room_id,
         access_token.as_deref(),
+        None,
+        &state.device_id,
         &local_client_name,
         current_os_label(),
         clean_pin.clone(),
     )
     .await;
-    let client = match connect_res {
-        Ok(c) => c,
+    let (client, transport_kind) = match connect_res {
+        Ok(pair) => pair,
         Err(err) => {
             if let Some(ref mut p) = clean_pin {
                 kuku_remote::zeroize_string(p);
@@ -1665,7 +1698,7 @@ async fn connect_self_hosted_room_node_inner(
         &client,
         client.addr.clone(),
         client.is_connected(),
-        TransportPathKind::SelfHostedRelay,
+        transport_kind,
         client.cached_policy(),
     );
     state.record_authorized_session_lease(
@@ -1751,7 +1784,12 @@ fn reconfigure_private_cloud_standby(state: &RemoteAppState) {
                 state.agent_backend.set_bound_user_id(None);
             }
         }
-        #[cfg(any(target_os = "android", target_os = "macos", target_os = "windows"))]
+        #[cfg(any(
+            target_os = "android",
+            target_os = "macos",
+            target_os = "windows",
+            target_os = "linux"
+        ))]
         if !state.agent_backend.is_shield_paused() {
             let cfg_opt = state
                 .standby_sh_config
@@ -2083,117 +2121,28 @@ async fn connect_private_cloud_peer_id_inner(
         return Err("请先登录酷酷账号（走官方节点），或在局域网内输入 IP:Port / 配置自建节点".into());
     };
 
-    let scope_uid = kuku_proto::private_node_scope_id(cfg.access_token.as_deref());
-
-    // 2a. Check fresh cached peer directory (0ms HTTP overhead): if found, race LAN P2P + SelfHostedRelay at t=0ms!
-    let cached_match = kuku_remote::cached_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref())
-        .and_then(|peers| {
-            peers.into_iter().find(|n| {
-                kuku_proto::derive_peer_code(&n.device_id) == clean_code
-                    || n.device_id == clean_code
-            })
-        });
-    if let Some(matched) = cached_match {
-        let sh_node = SelfHostedRelayNode {
-            id: "private-cloud".to_owned(),
-            name: "Private Cloud".to_owned(),
-            ws_url: cfg.ws_url.clone(),
-            access_token: cfg.access_token.clone(),
-            server_pubkey_hex: None,
-        };
-        let (client, transport_kind) = core_smart_connect(
-            None,
-            None,
-            Some(&scope_uid),
-            &state.device_id,
-            &local_client_name,
-            current_os_label(),
-            &matched,
-            pin_opt.clone(),
-            Some(&sh_node),
-            None,
-        )
-        .await?;
-        let view = build_connected_host_view(
-            &client,
-            client.addr.clone(),
-            client.is_connected(),
-            transport_kind,
-            client.cached_policy(),
-        );
-        state.record_authorized_session_lease(
-            &client,
-            None,
-            Some(matched),
-            (!clean_code.is_empty()).then(|| clean_code.clone()),
-            pin_opt.as_deref(),
-        );
-        if let Some(ref mut p_str) = pin_opt {
-            kuku_remote::zeroize_string(p_str);
-        }
-        state.clear_silent_upgrade_backoff(&client.host_id);
-        install_connected_client(&state, &app, &client);
-        return Ok(view);
-    }
-
-    // 2. Cold cache: do NOT wait sequentially for HTTP `/v1/self-hosted/peers`! Race SelfHostedRelay
-    //    room connect immediately at t=0ms against direct LAN P2P if peer lookup yields LAN IPs first.
-    let relay_fut = connect_self_hosted_room(
+    // 2. Unified zero-login Self-Hosted Smart Connect:
+    //    - Resolves target peer LAN/IPv6/UPnP/STUN WAN candidates in 0ms (warm cache) or 1 RTT (`/v1/self-hosted/punch`),
+    //    - Executes full Direct-P2P + Built-in STUN + `/v1/self-hosted/punch` NAT Hole-Punching +
+    //      `SelfHostedRelay` tie-break race so P2P connects directly without relay preempting at 25ms!
+    let connect_res = smart_connect_self_hosted_peer(
         &cfg.ws_url,
         &clean_code,
         cfg.access_token.as_deref(),
+        None,
+        &state.device_id,
         &local_client_name,
         current_os_label(),
         pin_opt.clone(),
-    );
-    let p2p_ws_url = cfg.ws_url.clone();
-    let p2p_tok = cfg.access_token.clone();
-    let p2p_code = clean_code.clone();
-    let p2p_scope = scope_uid.clone();
-    let p2p_pin = pin_opt.clone();
-    let p2p_self_id = state.device_id.clone();
-    let p2p_client_name = local_client_name.clone();
-    let p2p_fut = async move {
-        let peers = list_private_node_peers(&p2p_ws_url, p2p_tok.as_deref()).await?;
-        let matched = peers
-            .into_iter()
-            .find(|n| {
-                kuku_proto::derive_peer_code(&n.device_id) == p2p_code || n.device_id == p2p_code
-            })
-            .ok_or_else(|| "peer not in directory".to_owned())?;
-        let (client, _) = core_smart_connect(
-            None,
-            None,
-            Some(&p2p_scope),
-            &p2p_self_id,
-            &p2p_client_name,
-            current_os_label(),
-            &matched,
-            p2p_pin,
-            None,
-            None,
-        )
-        .await?;
-        Ok::<Arc<KrpRemoteClient>, String>(client)
-    };
-
-    tokio::pin!(relay_fut);
-    tokio::pin!(p2p_fut);
-    let (client, transport_kind) = tokio::select! {
-        res = &mut p2p_fut => {
-            match res {
-                Ok(c) => (c, TransportPathKind::DirectP2p),
-                Err(_) => (relay_fut.await?, TransportPathKind::SelfHostedRelay),
+    )
+    .await;
+    let (client, transport_kind) = match connect_res {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(ref mut p_str) = pin_opt {
+                kuku_remote::zeroize_string(p_str);
             }
-        }
-        res = &mut relay_fut => {
-            match res {
-                Ok(c) => (c, TransportPathKind::SelfHostedRelay),
-                Err(relay_err) => match p2p_fut.await {
-                    Ok(c) => (c, TransportPathKind::DirectP2p),
-                    Err(_) => return Err(relay_err),
-                }
-            }
+            return Err(err);
         }
     };
 
@@ -2205,6 +2154,10 @@ async fn connect_private_cloud_peer_id_inner(
         return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
     }
 
+    let matched_peer =
+        kuku_remote::cached_private_node_peers(&cfg.ws_url, cfg.access_token.as_deref()).and_then(
+            |peers| peers.into_iter().find(|n| n.device_id == client.host_id),
+        );
     let view = build_connected_host_view(
         &client,
         client.addr.clone(),
@@ -2214,8 +2167,8 @@ async fn connect_private_cloud_peer_id_inner(
     );
     state.record_authorized_session_lease(
         &client,
-        None,
-        None,
+        (transport_kind == TransportPathKind::DirectP2p).then(|| client.addr.clone()),
+        matched_peer,
         (!clean_code.is_empty()).then(|| clean_code.clone()),
         pin_opt.as_deref(),
     );
@@ -3004,7 +2957,7 @@ async fn reconnect_host_via_relay_inner(
         .or_else(|| load_standby_self_hosted(&state.data_dir));
     if let Some(cfg) = cfg_opt {
         let peer_code = kuku_proto::derive_peer_code(&host_id);
-        let client = connect_self_hosted_room(
+        let client = connect_self_hosted_room_relay_only(
             &cfg.ws_url,
             &peer_code,
             cfg.access_token.as_deref(),
@@ -3461,7 +3414,18 @@ async fn try_silent_upgrade_connection_inner(
         last_seen_ms: 0,
     });
 
-    let Ok(direct_client) = probe_direct_p2p_only(
+    let sh_for_punch = standby_sh
+        .as_ref()
+        .map(|sh| SelfHostedRelayNode {
+            id: "private-cloud".to_owned(),
+            name: "Private Cloud".to_owned(),
+            ws_url: sh.ws_url.clone(),
+            access_token: sh.access_token.clone(),
+            server_pubkey_hex: None,
+        })
+        .or_else(|| load_self_hosted_relays(&state.data_dir).into_iter().next());
+
+    let Ok(direct_client) = probe_direct_p2p_only_with_self_hosted(
         cloud_client.as_ref(),
         token_opt.as_deref(),
         effective_uid.as_deref(),
@@ -3470,6 +3434,7 @@ async fn try_silent_upgrade_connection_inner(
         current_os_label(),
         &probe_node,
         pin_opt,
+        sh_for_punch.as_ref(),
     )
     .await
     else {
@@ -4272,6 +4237,7 @@ pub async fn set_remote_display_resolution(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn create_remote_virtual_display(
     host_id: String,
     width: u32,
@@ -4280,17 +4246,44 @@ pub async fn create_remote_virtual_display(
     hi_dpi: Option<bool>,
     name: Option<String>,
     state: State<'_, RemoteAppState>,
+    app: AppHandle,
 ) -> Result<Vec<RemoteTargetSummary>, String> {
-    let client = get_client(&state, &host_id)?;
-    client
-        .create_virtual_display(
-            width,
-            height,
-            refresh_rate.unwrap_or(60),
-            hi_dpi.unwrap_or(false),
-            name,
-        )
-        .await
+    Box::pin(async move {
+        let client = get_client(&state, &host_id)?;
+        let before_ids: HashSet<String> = client
+            .cached_targets()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        let targets = client
+            .create_virtual_display(
+                width,
+                height,
+                refresh_rate.unwrap_or(60),
+                hi_dpi.unwrap_or(false),
+                name,
+            )
+            .await?;
+        let refreshed = if targets.is_empty() {
+            client.refresh_targets().await.unwrap_or(targets)
+        } else {
+            targets
+        };
+        let created_target_id = refreshed
+            .iter()
+            .find(|t| !before_ids.contains(&t.id))
+            .map(|t| t.id.clone());
+        let _ = app.emit(
+            "connected-hosts-updated",
+            serde_json::json!({
+                "host_id": host_id,
+                "created_target_id": created_target_id,
+                "targets": refreshed,
+            }),
+        );
+        Ok(refreshed)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -4361,6 +4354,56 @@ pub fn set_native_pointer_lock(
     )
 }
 
+fn resolve_client_and_target(
+    state: &RemoteAppState,
+    host_id: Option<&str>,
+    target_id: Option<&str>,
+) -> Result<(Arc<KrpRemoteClient>, String), String> {
+    let requested_host = host_id.map(str::trim).filter(|s| !s.is_empty());
+    let requested_target = target_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let client = if let Some(hid) = requested_host {
+        get_client(state, hid)?
+    } else {
+        let connected: Vec<Arc<KrpRemoteClient>> = {
+            let mut map = state
+                .clients
+                .lock()
+                .map_err(|_| "clients lock poisoned".to_owned())?;
+            map.retain(|_, c| c.is_connected());
+            map.values().cloned().collect()
+        };
+        if connected.is_empty() {
+            return Err("no remote host is currently connected".to_owned());
+        }
+        if connected.len() == 1 {
+            Arc::clone(&connected[0])
+        } else if let Some(tid) = requested_target
+            && let Some(found) = connected
+                .iter()
+                .find(|c| c.cached_targets().iter().any(|t| t.id == tid))
+        {
+            Arc::clone(found)
+        } else if let Some(main_hid) = state
+            .active_window_streams
+            .lock()
+            .ok()
+            .and_then(|ws| ws.get("main").cloned())
+            && let Some(found) = connected.iter().find(|c| c.host_id == main_hid)
+        {
+            Arc::clone(found)
+        } else {
+            Arc::clone(&connected[0])
+        }
+    };
+
+    let resolved_target = requested_target
+        .map(str::to_owned)
+        .or_else(|| client.cached_targets().into_iter().next().map(|t| t.id))
+        .unwrap_or_else(|| "primary".to_owned());
+    Ok((client, resolved_target))
+}
+
 #[tauri::command]
 pub async fn set_remote_cursor_capture(
     host_id: String,
@@ -4371,6 +4414,21 @@ pub async fn set_remote_cursor_capture(
     Box::pin(async move {
         let client = get_client(&state, &host_id)?;
         client.set_cursor_capture(&target_id, capture_cursor).await
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn set_remote_host_cursor_hidden(
+    host_id: Option<String>,
+    target_id: Option<String>,
+    hidden: bool,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    Box::pin(async move {
+        let (client, tid) =
+            resolve_client_and_target(&state, host_id.as_deref(), target_id.as_deref())?;
+        client.set_host_cursor_hidden(&tid, hidden).await
     })
     .await
 }
@@ -4577,6 +4635,586 @@ pub async fn set_remote_clipboard(
 ) -> Result<(), String> {
     let client = get_client(&state, &host_id)?;
     client.set_clipboard(&target_id, &text).await
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RemoteClipboardFileDto {
+    pub name: String,
+    pub remote_path: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RemoteClipboardBundleDto {
+    pub kind: String,
+    pub text: String,
+    pub files: Vec<RemoteClipboardFileDto>,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct LocalClipboardWriteResult {
+    pub written: usize,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SyncRemoteClipboardResult {
+    pub staged_paths: Vec<String>,
+    pub total_bytes: u64,
+    pub seq: u64,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub struct ExpandedDropFile {
+    pub local_path: String,
+    pub relative_path: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+}
+
+const MAX_DROP_BATCH_FILES: usize = 500;
+const MAX_DROP_BATCH_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_DROP_DIR_DEPTH: usize = 32;
+const MAX_CLIPBOARD_SYNC_FILES: usize = 64;
+const MAX_CLIPBOARD_SYNC_BYTES: u64 = 200 * 1024 * 1024;
+const MAX_CLIPBOARD_CACHE_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const CLIPBOARD_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
+
+struct SuppressedClipboardEcho {
+    seq: u64,
+    paths: HashSet<String>,
+}
+
+static SUPPRESSED_CLIPBOARD_ECHO: std::sync::LazyLock<
+    std::sync::Mutex<Option<SuppressedClipboardEcho>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(None));
+
+fn record_suppressed_clipboard_echo(paths: &[String], seq: u64) {
+    if let Ok(mut g) = SUPPRESSED_CLIPBOARD_ECHO.lock() {
+        *g = Some(SuppressedClipboardEcho {
+            seq,
+            paths: paths.iter().cloned().collect(),
+        });
+    }
+}
+
+fn is_suppressed_clipboard_echo(bundle: &crate::desktop_host::LocalClipboardBundle) -> bool {
+    let Ok(g) = SUPPRESSED_CLIPBOARD_ECHO.lock() else {
+        return false;
+    };
+    let Some(ref suppressed) = *g else {
+        return false;
+    };
+    if bundle.seq == 0 || bundle.seq != suppressed.seq || bundle.files.is_empty() {
+        return false;
+    }
+    bundle
+        .files
+        .iter()
+        .all(|f| suppressed.paths.contains(&f.local_path))
+}
+
+fn is_ignored_folder_junk(name: &str) -> bool {
+    matches!(name, ".DS_Store" | "Thumbs.db" | "desktop.ini") || name.starts_with("._")
+}
+
+fn expand_local_drop_paths_sync(paths: &[String]) -> Result<Vec<ExpandedDropFile>, String> {
+    let mut out = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
+
+    for raw in paths {
+        if raw.is_empty() {
+            continue;
+        }
+        let root_path = PathBuf::from(raw);
+        let sym_meta = std::fs::symlink_metadata(&root_path)
+            .map_err(|e| format!("无法读取拖拽路径 {}: {e}", root_path.display()))?;
+        let resolved_meta = if sym_meta.file_type().is_symlink() {
+            std::fs::metadata(&root_path)
+                .map_err(|e| format!("无法解析符号链接 {}: {e}", root_path.display()))?
+        } else {
+            sym_meta
+        };
+
+        if resolved_meta.is_file() {
+            let dedup_key = std::fs::canonicalize(&root_path).unwrap_or_else(|_| root_path.clone());
+            if !seen_files.insert(dedup_key) {
+                continue;
+            }
+            let size = resolved_meta.len();
+            if out.len() >= MAX_DROP_BATCH_FILES {
+                return Err(format!(
+                    "单次拖拽文件数量超过上限（最多 {MAX_DROP_BATCH_FILES} 个）"
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(size);
+            if total_bytes > MAX_DROP_BATCH_BYTES {
+                return Err("单次拖拽文件总大小超过上限（最多 4 GiB）".to_owned());
+            }
+            let file_name = root_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "file".to_owned());
+            out.push(ExpandedDropFile {
+                local_path: root_path.to_string_lossy().into_owned(),
+                relative_path: file_name.clone(),
+                file_name,
+                size_bytes: size,
+            });
+        } else if resolved_meta.is_dir() {
+            let root_name = root_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "folder".to_owned());
+            let mut stack: Vec<(PathBuf, String, usize)> = vec![(root_path, root_name, 0)];
+            while let Some((dir_path, rel_prefix, depth)) = stack.pop() {
+                let canonical_dir =
+                    std::fs::canonicalize(&dir_path).unwrap_or_else(|_| dir_path.clone());
+                if !visited_dirs.insert(canonical_dir) {
+                    continue;
+                }
+                let rd = std::fs::read_dir(&dir_path)
+                    .map_err(|e| format!("无法读取目录 {}: {e}", dir_path.display()))?;
+                let mut entries: Vec<_> = rd.flatten().collect();
+                entries.sort_by_key(|e| e.file_name());
+
+                let mut subdirs = Vec::new();
+                for entry in entries {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if is_ignored_folder_junk(&name) {
+                        continue;
+                    }
+                    let entry_path = entry.path();
+                    let Ok(meta) = std::fs::symlink_metadata(&entry_path) else {
+                        continue;
+                    };
+                    if meta.file_type().is_symlink() {
+                        continue;
+                    }
+                    let rel_path = format!("{rel_prefix}/{name}");
+                    if meta.is_dir() {
+                        if depth < MAX_DROP_DIR_DEPTH {
+                            subdirs.push((entry_path, rel_path, depth + 1));
+                        }
+                    } else if meta.is_file() {
+                        let dedup_key =
+                            std::fs::canonicalize(&entry_path).unwrap_or_else(|_| entry_path.clone());
+                        if !seen_files.insert(dedup_key) {
+                            continue;
+                        }
+                        if out.len() >= MAX_DROP_BATCH_FILES {
+                            return Err(format!(
+                                "单次拖拽文件数量超过上限（最多 {MAX_DROP_BATCH_FILES} 个）"
+                            ));
+                        }
+                        let size = meta.len();
+                        total_bytes = total_bytes.saturating_add(size);
+                        if total_bytes > MAX_DROP_BATCH_BYTES {
+                            return Err("单次拖拽文件总大小超过上限（最多 4 GiB）".to_owned());
+                        }
+                        out.push(ExpandedDropFile {
+                            local_path: entry_path.to_string_lossy().into_owned(),
+                            relative_path: rel_path,
+                            file_name: name,
+                            size_bytes: size,
+                        });
+                    }
+                }
+                // Push subdirectories in reverse sorted order so LIFO stack visits them in alphabetical order.
+                for sub in subdirs.into_iter().rev() {
+                    stack.push(sub);
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[tauri::command]
+pub async fn expand_local_drop_paths(paths: Vec<String>) -> Result<Vec<ExpandedDropFile>, String> {
+    Box::pin(async move {
+        tokio::task::spawn_blocking(move || expand_local_drop_paths_sync(&paths))
+            .await
+            .map_err(|e| e.to_string())?
+    })
+    .await
+}
+
+async fn write_local_clipboard_files_blocking(paths: Vec<String>) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || crate::desktop_host::write_local_clipboard_files(&paths))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn write_local_clipboard_files(
+    local_paths: Vec<String>,
+) -> Result<LocalClipboardWriteResult, String> {
+    Box::pin(async move {
+        let cleaned: Vec<String> = local_paths
+            .into_iter()
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Err("未提供可写入本地剪贴板的文件路径".to_owned());
+        }
+        let written = cleaned.len();
+        let seq = write_local_clipboard_files_blocking(cleaned).await?;
+        Ok(LocalClipboardWriteResult { written, seq })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn get_remote_clipboard_bundle(
+    host_id: Option<String>,
+    target_id: Option<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<RemoteClipboardBundleDto, String> {
+    Box::pin(async move {
+        let (client, tid) =
+            resolve_client_and_target(&state, host_id.as_deref(), target_id.as_deref())?;
+        let bundle = client.get_clipboard_bundle(&tid).await?;
+        Ok(RemoteClipboardBundleDto {
+            kind: bundle.kind,
+            text: bundle.text,
+            files: bundle
+                .files
+                .into_iter()
+                .map(|f| RemoteClipboardFileDto {
+                    name: f.name,
+                    remote_path: f.remote_path,
+                    size_bytes: f.size_bytes,
+                    is_dir: f.is_dir,
+                })
+                .collect(),
+            seq: bundle.seq,
+        })
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn stage_remote_clipboard_files(
+    host_id: Option<String>,
+    target_id: Option<String>,
+    remote_paths: Vec<String>,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    Box::pin(async move {
+        let (client, tid) =
+            resolve_client_and_target(&state, host_id.as_deref(), target_id.as_deref())?;
+        client.stage_clipboard_files(&tid, remote_paths).await
+    })
+    .await
+}
+
+fn sanitize_cache_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "default".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn sanitize_clipboard_filename(raw_path: &str, idx: usize) -> String {
+    let base = raw_path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .replace('\0', "");
+    let mut cleaned: String = base
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    cleaned = cleaned.trim_matches([' ', '.']).to_owned();
+    let upper = cleaned.to_ascii_uppercase();
+    let stem_upper = upper.split('.').next().unwrap_or("");
+    let is_windows_reserved = matches!(
+        stem_upper,
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if cleaned.is_empty() || is_windows_reserved {
+        format!("clipboard_file_{idx}")
+    } else {
+        cleaned
+    }
+}
+
+fn allocate_unique_clipboard_dest(
+    dir: &Path,
+    sanitized_name: &str,
+    used_names: &mut HashSet<String>,
+) -> PathBuf {
+    let mut candidate = sanitized_name.to_owned();
+    if !used_names.insert(candidate.to_ascii_lowercase()) {
+        let (stem, ext) = match sanitized_name.rsplit_once('.') {
+            Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+            _ => (sanitized_name, None),
+        };
+        let mut n = 1usize;
+        loop {
+            candidate = match ext {
+                Some(e) => format!("{stem}_{n}.{e}"),
+                None => format!("{stem}_{n}"),
+            };
+            if used_names.insert(candidate.to_ascii_lowercase()) {
+                break;
+            }
+            n += 1;
+        }
+    }
+    dir.join(candidate)
+}
+
+fn dir_size_and_mtime(path: &Path) -> (u64, std::time::SystemTime) {
+    let mut total = 0u64;
+    let mut latest = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    if let Ok(rd) = std::fs::read_dir(path) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                if let Ok(m) = meta.modified()
+                    && m > latest
+                {
+                    latest = m;
+                }
+                if meta.is_file() {
+                    total = total.saturating_add(meta.len());
+                } else if meta.is_dir() {
+                    let (sub_sz, sub_mt) = dir_size_and_mtime(&p);
+                    total = total.saturating_add(sub_sz);
+                    if sub_mt > latest {
+                        latest = sub_mt;
+                    }
+                }
+            }
+        }
+    }
+    (total, latest)
+}
+
+fn prune_clipboard_cache_root(cache_root: &Path, keep_dir: Option<&Path>) {
+    let Ok(rd) = std::fs::read_dir(cache_root) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    let ttl = std::time::Duration::from_secs(CLIPBOARD_CACHE_TTL_SECS);
+    let mut entries: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for item in rd.flatten() {
+        let p = item.path();
+        if keep_dir.is_some_and(|k| k == p) {
+            continue;
+        }
+        let (sz, mtime) = dir_size_and_mtime(&p);
+        let expired = now
+            .duration_since(mtime)
+            .map(|age| age > ttl)
+            .unwrap_or(false);
+        if expired {
+            let _ = if p.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            continue;
+        }
+        total_bytes = total_bytes.saturating_add(sz);
+        entries.push((p, sz, mtime));
+    }
+
+    if total_bytes > MAX_CLIPBOARD_CACHE_TOTAL_BYTES {
+        entries.sort_by_key(|(_, _, mtime)| *mtime);
+        for (p, sz, _) in entries {
+            if total_bytes <= MAX_CLIPBOARD_CACHE_TOTAL_BYTES {
+                break;
+            }
+            let _ = if p.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            total_bytes = total_bytes.saturating_sub(sz);
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn sync_remote_clipboard_files_to_local(
+    app: AppHandle,
+    state: State<'_, RemoteAppState>,
+    host_id: Option<String>,
+    target_id: Option<String>,
+    remote_paths: Vec<String>,
+) -> Result<SyncRemoteClipboardResult, String> {
+    Box::pin(async move {
+        let (client, tid) =
+            resolve_client_and_target(&state, host_id.as_deref(), target_id.as_deref())?;
+        let mut unique_paths = Vec::new();
+        let mut seen = HashSet::new();
+        for rp in remote_paths {
+            let trimmed = rp.trim();
+            if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                continue;
+            }
+            unique_paths.push(trimmed.to_owned());
+            if unique_paths.len() >= MAX_CLIPBOARD_SYNC_FILES {
+                break;
+            }
+        }
+        if unique_paths.is_empty() {
+            return Ok(SyncRemoteClipboardResult {
+                staged_paths: Vec::new(),
+                total_bytes: 0,
+                seq: 0,
+            });
+        }
+
+        let mut planned_bytes: u64 = 0;
+        let mut files_to_download = Vec::new();
+        for rp in &unique_paths {
+            match client.stat_file(&tid, rp).await {
+                Ok(Some(entry)) => {
+                    if entry.is_dir {
+                        continue;
+                    }
+                    planned_bytes = planned_bytes.saturating_add(entry.size_bytes);
+                    if planned_bytes > MAX_CLIPBOARD_SYNC_BYTES {
+                        return Err(
+                            "远程剪贴板文件总大小超过 200 MiB 上限，请改用文件管理器传输".to_owned(),
+                        );
+                    }
+                    files_to_download.push((rp.clone(), entry.name));
+                }
+                Ok(None) => continue,
+                Err(_) => {
+                    files_to_download.push((rp.clone(), rp.clone()));
+                }
+            }
+        }
+
+        if files_to_download.is_empty() {
+            return Ok(SyncRemoteClipboardResult {
+                staged_paths: Vec::new(),
+                total_bytes: 0,
+                seq: 0,
+            });
+        }
+
+        let cache_root = state.data_dir.join("clipboard-cache");
+        let session_dir = cache_root.join(sanitize_cache_segment(&format!(
+            "{}_{}",
+            client.host_id, tid
+        )));
+        let cache_root_prep = cache_root.clone();
+        let session_dir_prep = session_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = std::fs::create_dir_all(&cache_root_prep);
+            prune_clipboard_cache_root(&cache_root_prep, Some(&session_dir_prep));
+            if session_dir_prep.exists() {
+                let _ = std::fs::remove_dir_all(&session_dir_prep);
+            }
+            std::fs::create_dir_all(&session_dir_prep).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+
+        let mut used_names = HashSet::new();
+        let mut staged_paths = Vec::with_capacity(files_to_download.len());
+        let mut total_bytes: u64 = 0;
+
+        for (idx, (rp, name_hint)) in files_to_download.iter().enumerate() {
+            let safe_name = sanitize_clipboard_filename(name_hint, idx);
+            let dest_path = allocate_unique_clipboard_dest(&session_dir, &safe_name, &mut used_names);
+            if dest_path.parent() != Some(session_dir.as_path()) {
+                return Err("非法剪贴板缓存文件名".to_owned());
+            }
+            let (saved_path, bytes) = client
+                .download_remote_file_to_path(&tid, rp, &dest_path)
+                .await?;
+            total_bytes = total_bytes.saturating_add(bytes);
+            if total_bytes > MAX_CLIPBOARD_SYNC_BYTES {
+                let _ = std::fs::remove_file(&dest_path);
+                return Err(
+                    "远程剪贴板文件总大小超过 200 MiB 上限，请改用文件管理器传输".to_owned(),
+                );
+            }
+            staged_paths.push(saved_path);
+        }
+
+        let seq = write_local_clipboard_files_blocking(staged_paths.clone()).await?;
+        record_suppressed_clipboard_echo(&staged_paths, seq);
+        let _ = app.emit(
+            "remote-clipboard-synced-to-local",
+            serde_json::json!({
+                "host_id": client.host_id,
+                "target_id": tid,
+                "staged_paths": staged_paths,
+                "total_bytes": total_bytes,
+                "seq": seq,
+            }),
+        );
+
+        Ok(SyncRemoteClipboardResult {
+            staged_paths,
+            total_bytes,
+            seq,
+        })
+    })
+    .await
 }
 
 #[tauri::command]
@@ -6417,6 +7055,48 @@ pub async fn read_local_clipboard_text(app: AppHandle) -> Result<String, String>
 }
 
 #[tauri::command]
+pub async fn read_local_clipboard_bundle(
+    app: AppHandle,
+    suppress_echo: Option<bool>,
+) -> Result<crate::desktop_host::LocalClipboardBundle, String> {
+    Box::pin(async move {
+        let should_suppress = suppress_echo.unwrap_or(false);
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+        let bundle = {
+            let _ = app;
+            tokio::task::spawn_blocking(crate::desktop_host::read_local_clipboard_bundle)
+                .await
+                .map_err(|e| e.to_string())??
+        };
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        let bundle = {
+            let text = read_local_clipboard_text(app).await?;
+            let kind = if text.is_empty() {
+                "empty".to_owned()
+            } else {
+                "text".to_owned()
+            };
+            crate::desktop_host::LocalClipboardBundle {
+                kind,
+                text,
+                files: Vec::new(),
+                seq: 0,
+            }
+        };
+        if should_suppress && is_suppressed_clipboard_echo(&bundle) {
+            return Ok(crate::desktop_host::LocalClipboardBundle {
+                kind: "empty".to_owned(),
+                text: String::new(),
+                files: Vec::new(),
+                seq: bundle.seq,
+            });
+        }
+        Ok(bundle)
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn write_local_clipboard_text(text: String, app: AppHandle) -> Result<(), String> {
     #[cfg(target_os = "ios")]
     {
@@ -6738,6 +7418,174 @@ pub fn enter_android_pip_mode(
             entered: false,
             permission_required: false,
             supported: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MobileOrientationResult {
+    pub supported: bool,
+    pub orientation: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MobileImmersiveResult {
+    pub supported: bool,
+    pub immersive: bool,
+}
+
+#[tauri::command]
+pub fn set_mobile_screen_orientation(
+    app: AppHandle,
+    orientation: String,
+) -> MobileOrientationResult {
+    let normalized = orientation.trim().to_ascii_lowercase();
+    let orient = if normalized.is_empty() {
+        "auto".to_owned()
+    } else {
+        normalized
+    };
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        unsafe extern "C" {
+            fn kuku_ios_set_screen_orientation(
+                orientation_utf8: *const std::os::raw::c_char,
+            ) -> bool;
+        }
+        let supported = std::ffi::CString::new(orient.as_str())
+            .map(|cstr| unsafe { kuku_ios_set_screen_orientation(cstr.as_ptr()) })
+            .unwrap_or(false);
+        MobileOrientationResult {
+            supported,
+            orientation: orient,
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        #[cfg(any(feature = "role-controller", feature = "role-agent"))]
+        use tauri::Manager;
+        let payload = serde_json::json!({ "orientation": orient });
+        #[cfg(feature = "role-controller")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
+            && let Ok(res) = handle
+                .0
+                .run_mobile_plugin::<serde_json::Value>("setScreenOrientation", payload.clone())
+        {
+            return MobileOrientationResult {
+                supported: res
+                    .get("supported")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                orientation: res
+                    .get("orientation")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&orient)
+                    .to_owned(),
+            };
+        }
+        #[cfg(feature = "role-agent")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+            && let Ok(res) = handle
+                .0
+                .run_mobile_plugin::<serde_json::Value>("setScreenOrientation", payload.clone())
+        {
+            return MobileOrientationResult {
+                supported: res
+                    .get("supported")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                orientation: res
+                    .get("orientation")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&orient)
+                    .to_owned(),
+            };
+        }
+        let _ = (app, payload);
+        MobileOrientationResult {
+            supported: false,
+            orientation: orient,
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        MobileOrientationResult {
+            supported: false,
+            orientation: orient,
+        }
+    }
+}
+
+#[tauri::command]
+pub fn set_mobile_immersive_system_bars(
+    app: AppHandle,
+    immersive: bool,
+) -> MobileImmersiveResult {
+    #[cfg(target_os = "ios")]
+    {
+        let _ = app;
+        unsafe extern "C" {
+            fn kuku_ios_set_immersive_system_bars(immersive: bool);
+        }
+        unsafe { kuku_ios_set_immersive_system_bars(immersive) };
+        MobileImmersiveResult {
+            supported: true,
+            immersive,
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
+        #[cfg(any(feature = "role-controller", feature = "role-agent"))]
+        use tauri::Manager;
+        let payload = serde_json::json!({ "immersive": immersive });
+        #[cfg(feature = "role-controller")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidControllerHandle>()
+            && let Ok(res) = handle
+                .0
+                .run_mobile_plugin::<serde_json::Value>("setImmersiveSystemBars", payload.clone())
+        {
+            return MobileImmersiveResult {
+                supported: res
+                    .get("supported")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                immersive: res
+                    .get("immersive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(immersive),
+            };
+        }
+        #[cfg(feature = "role-agent")]
+        if let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>()
+            && let Ok(res) = handle
+                .0
+                .run_mobile_plugin::<serde_json::Value>("setImmersiveSystemBars", payload.clone())
+        {
+            return MobileImmersiveResult {
+                supported: res
+                    .get("supported")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                immersive: res
+                    .get("immersive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(immersive),
+            };
+        }
+        let _ = (app, payload);
+        MobileImmersiveResult {
+            supported: false,
+            immersive,
+        }
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let _ = app;
+        MobileImmersiveResult {
+            supported: false,
+            immersive,
         }
     }
 }
@@ -8286,6 +9134,38 @@ mod ipc_stack_budget_tests {
                 ret_sz_4::<_, _, _, St, _>(set_remote_cursor_capture),
             ),
             (
+                "set_remote_host_cursor_hidden",
+                ret_sz_4::<_, _, _, St, _>(set_remote_host_cursor_hidden),
+            ),
+            (
+                "create_remote_virtual_display",
+                ret_sz_8::<_, _, _, _, _, _, St, AppHandle, _>(create_remote_virtual_display),
+            ),
+            (
+                "expand_local_drop_paths",
+                ret_sz_1::<_, _>(expand_local_drop_paths),
+            ),
+            (
+                "read_local_clipboard_bundle",
+                ret_sz_2::<AppHandle, _, _>(read_local_clipboard_bundle),
+            ),
+            (
+                "write_local_clipboard_files",
+                ret_sz_1::<_, _>(write_local_clipboard_files),
+            ),
+            (
+                "get_remote_clipboard_bundle",
+                ret_sz_3::<_, _, St, _>(get_remote_clipboard_bundle),
+            ),
+            (
+                "stage_remote_clipboard_files",
+                ret_sz_4::<_, _, _, St, _>(stage_remote_clipboard_files),
+            ),
+            (
+                "sync_remote_clipboard_files_to_local",
+                ret_sz_5::<AppHandle, St, _, _, _, _>(sync_remote_clipboard_files_to_local),
+            ),
+            (
                 "release_remote_modifiers",
                 ret_sz_3::<_, _, St, _>(release_remote_modifiers),
             ),
@@ -8625,5 +9505,50 @@ mod tests {
         )
         .expect_err("map error");
         assert_eq!(err, "OTA_ERR: boom");
+    }
+
+    #[test]
+    fn expand_local_drop_paths_preserves_hierarchy_skips_junk_and_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "kuku-drop-expand-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let folder = base.join("MyFolder");
+        let sub = folder.join("sub");
+        std::fs::create_dir_all(&sub).expect("create temp dirs");
+        std::fs::write(folder.join(".DS_Store"), b"junk").unwrap();
+        std::fs::write(folder.join("Thumbs.db"), b"junk").unwrap();
+        std::fs::write(folder.join("top.txt"), b"hello").unwrap();
+        std::fs::write(sub.join("a.png"), b"pngdata").unwrap();
+        let single = base.join("solo.bin");
+        std::fs::write(&single, b"123").unwrap();
+
+        #[cfg(unix)]
+        {
+            let _ = std::os::unix::fs::symlink(&folder, sub.join("cycle_link"));
+        }
+
+        let expanded = expand_local_drop_paths_sync(&[
+            folder.to_string_lossy().into_owned(),
+            single.to_string_lossy().into_owned(),
+        ])
+        .expect("expand drop paths");
+
+        let rels: Vec<&str> = expanded.iter().map(|e| e.relative_path.as_str()).collect();
+        assert_eq!(rels, vec!["MyFolder/top.txt", "MyFolder/sub/a.png", "solo.bin"]);
+        assert_eq!(expanded[0].size_bytes, 5);
+        assert_eq!(expanded[1].size_bytes, 7);
+        assert_eq!(expanded[2].size_bytes, 3);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sanitize_clipboard_filename_and_cache_segment_block_traversal_and_reserved() {
+        assert_eq!(sanitize_cache_segment("../../etc/passwd"), "etc_passwd");
+        assert_eq!(sanitize_cache_segment("..."), "default");
+        assert_eq!(sanitize_clipboard_filename("../../evil.png", 0), "evil.png");
+        assert_eq!(sanitize_clipboard_filename("C:\\dir\\CON.txt", 3), "clipboard_file_3");
+        assert_eq!(sanitize_clipboard_filename("..", 2), "clipboard_file_2");
     }
 }

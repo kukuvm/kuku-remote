@@ -19,17 +19,17 @@ use flate2::read::ZlibDecoder;
 use kuku_apk::sha256_file_hex;
 use kuku_core::TouchSlotCommand;
 use kuku_proto::{
-    APK_UPLOAD_CHUNK_BYTES, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES,
+    APK_UPLOAD_CHUNK_BYTES, ClipboardFileItem, CursorShapeSync, DEFAULT_TERM_WINDOW_BYTES,
     DEFAULT_TUNNEL_WINDOW_BYTES, EntitlementPolicy, InputAckPacket, KrpError, KrpInputPacket,
-    KrpRpcMessage, KrpRpcRequest, MAX_TUNNEL_DATA_CHUNK, NavActionCode, OP_AUDIO_FRAME, OP_CURSOR_SHAPE_SYNC,
-    OP_INPUT_ACK, OP_INPUT_POINTER_MOUSE, OP_QOS_TELEMETRY, OP_TERM_DATA, OP_TUNNEL_ACK,
-    OP_TUNNEL_CLOSE, OP_TUNNEL_DATA, OP_VIDEO_FRAME, QosPipelineTelemetry, RemoteAppEntry,
-    RemoteFileEntry, RemoteFilesListing, RemoteSystemTelemetry, RemoteTargetSummary,
-    RemoteTerminalSummary, StreamQualityPreset, TermAckPacket, TermResizePacket, TermSignalCode,
-    TermSignalPacket, TransportPathKind, TunnelAckPacket, TunnelClosePacket,
-    VIDEO_ACK_FLAG_FEC_RECOVERED, VIDEO_ACK_FLAG_REQUEST_KEYFRAME, VIDEO_ACK_FLAG_UDP_LOSS_HINT,
-    VideoFrameAck, VideoFrameCodec, VideoFrameHeader, decode_term_data, decode_tunnel_data,
-    encode_term_data, encode_tunnel_data,
+    KrpRpcMessage, KrpRpcRequest, MAX_TUNNEL_DATA_CHUNK, NavActionCode, OP_AUDIO_FRAME,
+    OP_CURSOR_SHAPE_SYNC, OP_INPUT_ACK, OP_INPUT_POINTER_MOUSE, OP_QOS_TELEMETRY, OP_TERM_DATA,
+    OP_TUNNEL_ACK, OP_TUNNEL_CLOSE, OP_TUNNEL_DATA, OP_VIDEO_FRAME, QosPipelineTelemetry,
+    RemoteAppEntry, RemoteFileEntry, RemoteFilesListing, RemoteSystemTelemetry,
+    RemoteTargetSummary, RemoteTerminalSummary, StreamQualityPreset, TermAckPacket,
+    TermResizePacket, TermSignalCode, TermSignalPacket, TransportPathKind, TunnelAckPacket,
+    TunnelClosePacket, VIDEO_ACK_FLAG_FEC_RECOVERED, VIDEO_ACK_FLAG_REQUEST_KEYFRAME,
+    VIDEO_ACK_FLAG_UDP_LOSS_HINT, VideoFrameAck, VideoFrameCodec, VideoFrameHeader,
+    decode_term_data, decode_tunnel_data, encode_term_data, encode_tunnel_data,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
@@ -43,6 +43,27 @@ use crate::ws::{
 /// Little-Endian magic `"H264"` (`0x34363248`) prefixed to localhost `frame_ws` hardware-decoded
 /// H.264 Annex-B packets: `[magic(4B), width(4B), height(4B), seq(4B), flags(4B), annex_b...]`.
 pub const LIVE_H264_PACKET_MAGIC: u32 = 0x3436_3248;
+
+/// Unified remote OS clipboard bundle (UTF-8 text + copied file entries + host sequence counter).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ClipboardBundle {
+    pub kind: String,
+    pub text: String,
+    pub files: Vec<ClipboardFileItem>,
+    pub seq: u64,
+}
+
+fn infer_clipboard_kind(text: &str, files: &[ClipboardFileItem]) -> String {
+    if !files.is_empty() && !text.is_empty() {
+        "mixed".to_owned()
+    } else if !files.is_empty() {
+        "files".to_owned()
+    } else if !text.is_empty() {
+        "text".to_owned()
+    } else {
+        "empty".to_owned()
+    }
+}
 
 /// Payload emitted to the frontend (`"remote-auth-pending"`) when an outbound connection enters
 /// simultaneous host top-right manual approval + interactive security code / password entry.
@@ -1542,6 +1563,9 @@ pub struct KrpRemoteClient {
     pub frames: Arc<LatestRemoteFrameStore>,
     latest_cursor: RwLock<CursorShapeSync>,
     pushed_clipboard: RwLock<(u64, String)>,
+    pushed_clipboard_bundle: RwLock<(u64, ClipboardBundle)>,
+    #[allow(clippy::type_complexity)]
+    clipboard_bundle_callback: Mutex<Option<Arc<dyn Fn(ClipboardBundle) + Send + Sync>>>,
     connected: Arc<AtomicBool>,
     kicked_by_host: AtomicBool,
     kicked_reason: RwLock<Option<String>>,
@@ -1562,6 +1586,7 @@ pub struct KrpRemoteClient {
     #[allow(clippy::type_complexity)]
     active_quality: Mutex<Option<(String, StreamQualityPreset, Option<u32>, Option<u32>, Option<u32>, Option<bool>)>>,
     active_cursor_capture: Mutex<Option<(String, bool)>>,
+    active_host_cursor_hidden: Mutex<Option<(String, bool)>>,
     auto_clipboard_enabled: AtomicBool,
     has_active_multitouch: AtomicBool,
     has_active_mouse_buttons: AtomicBool,
@@ -2591,6 +2616,8 @@ impl KrpRemoteClient {
             frames: Arc::clone(&frames),
             latest_cursor: RwLock::new(CursorShapeSync::default()),
             pushed_clipboard: RwLock::new((0, String::new())),
+            pushed_clipboard_bundle: RwLock::new((0, ClipboardBundle::default())),
+            clipboard_bundle_callback: Mutex::new(None),
             connected: Arc::clone(&connected),
             kicked_by_host: AtomicBool::new(false),
             kicked_reason: RwLock::new(None),
@@ -2610,6 +2637,7 @@ impl KrpRemoteClient {
             active_stream_sub: Mutex::new(None),
             active_quality: Mutex::new(None),
             active_cursor_capture: Mutex::new(None),
+            active_host_cursor_hidden: Mutex::new(None),
             auto_clipboard_enabled: AtomicBool::new(false),
             has_active_multitouch: AtomicBool::new(false),
             has_active_mouse_buttons: AtomicBool::new(false),
@@ -3371,12 +3399,60 @@ impl KrpRemoteClient {
                                     ) {
                                         continue;
                                     }
-                                    if let KrpRpcMessage::ClipboardData { ref text, .. } = msg {
+                                    if let KrpRpcMessage::ClipboardData {
+                                        ref text,
+                                        ref files,
+                                        ref kind,
+                                        seq,
+                                        ..
+                                    } = msg
+                                    {
                                         if let Ok(mut g) = client_reader.pushed_clipboard.write()
-                                            && g.1 != *text {
+                                            && g.1 != *text
+                                        {
+                                            g.0 = g.0.saturating_add(1);
+                                            g.1 = text.clone();
+                                        }
+                                        let resolved_kind = kind
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_owned)
+                                            .unwrap_or_else(|| infer_clipboard_kind(text, files));
+                                        let bundle = ClipboardBundle {
+                                            kind: resolved_kind,
+                                            text: text.clone(),
+                                            files: files.clone(),
+                                            seq,
+                                        };
+                                        let bundle_changed = if let Ok(mut g) =
+                                            client_reader.pushed_clipboard_bundle.write()
+                                        {
+                                            if (!bundle.text.is_empty() || !bundle.files.is_empty())
+                                                && g.1 != bundle
+                                            {
                                                 g.0 = g.0.saturating_add(1);
-                                                g.1 = text.clone();
+                                                g.1 = bundle.clone();
+                                                true
+                                            } else {
+                                                false
                                             }
+                                        } else {
+                                            false
+                                        };
+                                        if bundle_changed {
+                                            let _ = client_reader
+                                                .control_events_tx
+                                                .send(msg.clone());
+                                            let cb_opt = client_reader
+                                                .clipboard_bundle_callback
+                                                .lock()
+                                                .ok()
+                                                .and_then(|g| g.clone());
+                                            if let Some(cb) = cb_opt {
+                                                cb(bundle);
+                                            }
+                                        }
                                         continue;
                                     }
                                 }
@@ -4278,6 +4354,33 @@ impl KrpRemoteClient {
         }
     }
 
+    pub fn set_clipboard_bundle_callback(
+        &self,
+        cb: Option<Arc<dyn Fn(ClipboardBundle) + Send + Sync>>,
+    ) {
+        if let Ok(mut g) = self.clipboard_bundle_callback.lock() {
+            *g = cb;
+        }
+    }
+
+    pub fn latest_clipboard_bundle(&self) -> Option<ClipboardBundle> {
+        let guard = self.pushed_clipboard_bundle.read().ok()?;
+        if guard.0 > 0 {
+            Some(guard.1.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn pushed_clipboard_bundle_since(&self, since_seq: u64) -> Option<(u64, ClipboardBundle)> {
+        let guard = self.pushed_clipboard_bundle.read().ok()?;
+        if guard.0 > since_seq {
+            Some((guard.0, guard.1.clone()))
+        } else {
+            None
+        }
+    }
+
     pub async fn set_stream_quality(
         &self,
         target_id: &str,
@@ -4434,6 +4537,14 @@ impl KrpRemoteClient {
                 let _ = self.set_cursor_capture(&cc_tid, capture_cursor).await;
             }
         }
+        if let Some((hc_tid, true)) = prev
+            .active_host_cursor_hidden
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            let _ = self.set_host_cursor_hidden(&hc_tid, true).await;
+        }
     }
 
     pub async fn send_key_combo(&self, target_id: &str, combo: &str) -> Result<String, String> {
@@ -4472,6 +4583,36 @@ impl KrpRemoteClient {
         {
             KrpRpcMessage::ActionOk { .. } => Ok(()),
             other => Err(format!("unexpected SetCursorCapture reply: {other:?}")),
+        }
+    }
+
+    pub async fn set_host_cursor_hidden(
+        &self,
+        target_id: &str,
+        hidden: bool,
+    ) -> Result<String, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::SetHostCursorHidden {
+                    target_id: target_id.to_owned(),
+                    hidden,
+                },
+                5,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { detail, .. } => {
+                if let Ok(mut g) = self.active_host_cursor_hidden.lock() {
+                    *g = if hidden {
+                        Some((target_id.to_owned(), true))
+                    } else {
+                        None
+                    };
+                }
+                Ok(detail)
+            }
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected SetHostCursorHidden reply: {other:?}")),
         }
     }
 
@@ -4536,6 +4677,62 @@ impl KrpRemoteClient {
         {
             KrpRpcMessage::ActionOk { .. } => Ok(()),
             other => Err(format!("unexpected SetClipboard reply: {other:?}")),
+        }
+    }
+
+    pub async fn get_clipboard_bundle(&self, target_id: &str) -> Result<ClipboardBundle, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::GetClipboardBundle {
+                    target_id: target_id.to_owned(),
+                },
+                5,
+            )
+            .await?
+        {
+            KrpRpcMessage::ClipboardData {
+                text,
+                files,
+                kind,
+                seq,
+                ..
+            } => {
+                let resolved_kind = kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| infer_clipboard_kind(&text, &files));
+                Ok(ClipboardBundle {
+                    kind: resolved_kind,
+                    text,
+                    files,
+                    seq,
+                })
+            }
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected GetClipboardBundle reply: {other:?}")),
+        }
+    }
+
+    pub async fn stage_clipboard_files(
+        &self,
+        target_id: &str,
+        remote_paths: Vec<String>,
+    ) -> Result<String, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::StageClipboardFiles {
+                    target_id: target_id.to_owned(),
+                    remote_paths,
+                },
+                10,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { detail, .. } => Ok(detail),
+            KrpRpcMessage::Error { code, message } => Err(format!("{code}: {message}")),
+            other => Err(format!("unexpected StageClipboardFiles reply: {other:?}")),
         }
     }
 

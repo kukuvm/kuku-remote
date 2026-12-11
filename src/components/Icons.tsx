@@ -187,3 +187,29 @@ export function OfflineScreenArt({ size = 48 }: { size?: number }) {
     </svg>
   );
 }
+
+/**
+ * UU-style dual extended display / wireless second monitor icon.
+ */
+export function WirelessSecondDisplayIcon({ size = 18 }: { size?: number }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.85"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <rect x="2" y="4.5" width="13.5" height="10" rx="2" />
+      <path d="M6.5 18h4.5" />
+      <path d="M8.75 14.5V18" />
+      <rect x="13" y="8.5" width="9" height="11" rx="2" fill="var(--bg-surface, #111827)" />
+      <path d="M17.5 12v4" />
+      <path d="M15.5 14h4" />
+    </svg>
+  );
+}

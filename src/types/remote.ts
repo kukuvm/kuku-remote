@@ -241,6 +241,49 @@ export interface DesktopTargetCapabilities {
   supports_uac_elevation: boolean;
   is_virtual?: boolean;
   supports_virtual_display?: boolean;
+  supports_hide_host_cursor?: boolean;
+  virtual_display_ready?: boolean | null;
+}
+
+export interface LocalDropExpandedFile {
+  localPath: string;
+  relativePath: string;
+  fileName: string;
+  sizeBytes: number;
+}
+
+export interface LocalClipboardFileItem {
+  localPath: string;
+  name: string;
+  sizeBytes: number;
+  isDir: boolean;
+}
+
+export interface LocalClipboardBundle {
+  kind: "files" | "text" | "empty";
+  text: string;
+  files: LocalClipboardFileItem[];
+  seq: number;
+}
+
+export interface RemoteClipboardFileItem {
+  name: string;
+  remotePath: string;
+  sizeBytes: number;
+  isDir: boolean;
+}
+
+export interface RemoteClipboardBundle {
+  kind: string;
+  text: string;
+  files: RemoteClipboardFileItem[];
+  seq: number;
+}
+
+export interface RemoteClipboardSyncedFiles {
+  stagedPaths: string[];
+  totalBytes: number;
+  seq: number;
 }
 
 export interface KnownUserPaths {

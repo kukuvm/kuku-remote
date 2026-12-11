@@ -1,21 +1,27 @@
-# KuKu Remote `v0.1.8.0073` (2026-12-11)
+# KuKu Remote `v0.1.8.0074` (2026-12-11)
 
-**Fix Blurry iOS Rendering Across All Qualities & Scoped iOS Release**  
-*彻底修复 iOS 全画质模糊并完成 iOS 单端定向发版*
+**Wireless Second Display, Mobile Landscape & 9-Key IME Adaptation, Direct File Copy-Paste/Drag-Drop & Host Cursor Cloaking**  
+*无线扩展副屏、移动端横屏与九宫格输入法适配、双向文件剪贴板/拖放及被控端实体鼠标隐藏*
 
 ### 🐛 Bug Fixes
-- **`ios`**: Fixed severe blurriness across Original and all quality presets on iOS WKWebView: replaced CSS transform: scale(zoom) on the mobile stage container with true CSS layout-box resizing (zoom * 100% dimensions + pure translate3d panning without scale()), preventing Apple CoreAnimation from pre-rasterizing the unzoomed canvas before stretching it while preserving exact touch coordinate mapping and virtual cursor scale.
-- **`ui`**: Enabled crisp mobile canvas sampling across iOS and Android: applied Safari -webkit-optimize-contrast rendering when unzoomed or at fractional zoom, switched to pixelated on high/integer physical magnification (>=1.95x), and upgraded 2D Canvas imageSmoothingQuality from medium to high.
+- **`mobile`**: Fixed mobile landscape UX, system bar auto-hide, and 9-key IME orientation across Android and iOS: implemented native programmatic orientation switching so OS and 9-key keyboards open in true landscape, enabled transient immersive status/navigation/home-indicator hiding during active stage sessions, redesigned the landscape action bar into a collapsible translucent right-edge pill rail supporting both 4-key and 5-key layouts, and constrained compact landscape HUD and keyboard deck sizing.
 
 ### ✨ Improvements & Architecture
-- **`release`**: Implemented scoped single-platform OSS release governance (docs/17): propagated [only:<targets>] into main commits and tags, gated ci.yml so single-platform releases run fast targeted validation instead of full cross-OS builds or competing for macOS runners, passed --latest=false on partial GitHub Releases, preserved remote/latest symlinks cleanly, and published iOS sideload guide and AltStore metadata.
+- **`desktop`**: Added Wireless Second Display mode strictly gated to desktop hosts (Windows, macOS, and Linux): header and device action bars launch a one-tap extended virtual screen matching controller resolution/preset with touch mode and automatic cleanup on disconnect; improved macOS CGVirtualDisplay readiness detection, Windows VDD driver detection/guidance, and Linux per-output VIRTUAL teardown.
+- **`transfer`**: Added direct bi-directional file copy-paste (Local <-> Remote) and recursive stage drag-and-drop: integrated native WindowEvent DragDrop and HTML5 fallback with directory hierarchy preservation and Android APK prompt, and extended KRP v1 with unified clipboard bundles across macOS NSPasteboard, Windows CF_HDROP, and Linux clipboards with echo suppression, pre-paste staging, and <=100MB auto-pull to local clipboard.
+- **`cursor`**: Added a Hide Remote Desktop Mouse Cursor toggle (SetHostCursorHidden RPC) that cloaks the physical cursor on controlled monitors while keeping virtual cursor shape sync visible on the controller; implemented paired CGS/CGDisplay hiding on macOS, crash-safe SystemParametersInfoW/watchdog/lockfile restoration on Windows, XFixes cursor cloaking on Linux X11, and automatic restoration on disconnect or exit.
 
 ### 📋 中文更新说明
-- **[修复 · `ios`]** 彻底修复 iOS 在原画及其他所有画质下画面模糊不清的问题：将移动端舞台缩放由 CSS transform: scale(zoom) 改为真实布局盒宽高缩放（width/height: zoom*100% + 纯 translate3d 平移、零 scale()），避免 Apple WebKit CoreAnimation 对小尺寸布局画布先光栅化再拉伸 4 倍；同时同步修正虚拟光标缩放比例并保持触控坐标映射 1:1 等价。
-- **[修复 · `ui`]** 为 iOS 与移动端画布启用清晰采样管线：非像素模式启用 Safari -webkit-optimize-contrast 对比度优化渲染，高倍放大（>=1.95x）或整数物理倍率启用 pixelated，并将 2D Canvas 采样质量由 medium 提升至 high（同步降低安卓高倍放大轻微柔化）。
-- **[优化 · `release`]** 完善单端定向发版工程规范与 GitHub Actions 流水线（docs/17）：main 提交信息与 Tag 同步携带 [only:<targets>] 标记，ci.yml 按目标裁剪仅执行轻量前端门禁而不跑全量跨端重编、不抢占 macOS Runner，release.yml 部分发版传入 --latest=false 保护多端 latest 指针，promote-gh-release-to-cloud.sh 保护 Linux remote/latest 软链并同步更新 iOS 自签指引与 AltStore 源。
+- **[优化 · `desktop`]** 新增「无线副屏」扩展显示模式（严格仅限 Windows / macOS / Linux 桌面主机）：首页头栏与设备操作栏提供一键入口，可按本机分辨率或常见档位创建虚拟扩展屏并自动接入触控模式、断开后自动回收；同步增强 macOS CGVirtualDisplay 就绪探测、Windows MttVDD/Parsec/SudoVDA/IddSampleDriver 识别与引导、以及 Linux X11 按 target_id 单独卸载。
+- **[修复 · `mobile`]** 全面修复移动端横屏体验、系统栏自动隐藏与九宫格输入法方向错位：Android 与 iOS 接入原生横竖屏旋转（使系统键盘与九宫格输入法真正随界面横屏展开），进入舞台自动沉浸式隐藏状态栏与 Home 指示条、手势边缘可唤出；横屏底部条改造为右侧可折叠半透明竖向胶囊栏（兼容桌面 4 键与安卓 5 键），修复安全区重映射、单行顶部 HUD 与低高度横屏键盘遮挡。
+- **[优化 · `transfer`]** 新增本地↔远端直接文件复制粘贴与远控舞台文件/目录拖放：支持桌面原生拖放事件与 Web 拖放回退，自动递归展开文件夹并保留子目录层级（Android 拖入 APK 弹出安装或存入下载目录选择）；扩展 KRP v1 剪贴板协议支持跨平台（macOS NSPasteboard / Windows CF_HDROP / Linux wl-paste & xclip）文件剪贴板双向同步、回声抑制，以及按粘贴键自动上传暂存或 <=100MB 远端复制文件自动回传本机。
+- **[优化 · `cursor`]** 新增「隐藏远程桌面鼠标」开关（SetHostCursorHidden RPC），隐藏被控端物理显示器鼠标轨迹的同时保持控制端虚拟鼠标形状与位置同步可见；覆盖 macOS CGS 后台隐匿与配对清理、Windows 系统光标替换+多级崩溃看门狗与锁文件恢复、以及 Linux XFixes 独立连接句柄，在会话断开或应用退出时自动恢复。
 
 ### 📦 Official Build Artifacts & Verification
 
+- **Windows x64**: `KuKu-Remote-windows-x64-setup.exe`, `KuKu-Remote-windows-x64.msi`, `kuku-windows-x64.exe`
+- **macOS Apple Silicon**: `KuKu-Remote-0.1.8.0074-arm64.dmg`, `kuku-darwin-arm64`, `kuku-remote-agent-darwin-arm64`
+- **Linux (`x86_64` & `aarch64`)**: `.deb`, `.AppImage`, static `kuku-remote-agent-*`, `kuku-linux-*`
+- **Android (`arm64-v8a`, fixed release keystore SHA-256)**: `full`, `controller`, `agent` APKs
 - **iOS / iPadOS 14+ (`arm64`)**: `KuKu-Remote-ios-arm64-unsigned.ipa`
 - **Verification**: Every binary and Split OTA archive is accompanied by `.sha256`, `SHA256SUMS.txt`, and GitHub Build Provenance Attestation.

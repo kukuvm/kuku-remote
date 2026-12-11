@@ -18,7 +18,9 @@ import type {
   DiscoveredPeer,
   InputDomainEvent,
   KeymapProfile,
+  LocalClipboardBundle,
   LocalCrashPendingReport,
+  LocalDropExpandedFile,
   LocalPackagePreview,
   MeshNodeSummary,
   OfficialRelayNodeCert,
@@ -26,6 +28,8 @@ import type {
   PublicChangelogEntry,
   RemoteAppEntry,
   RemoteAppLaunchUri,
+  RemoteClipboardBundle,
+  RemoteClipboardSyncedFiles,
   RemoteFilesListing,
   RemoteHostUpdateStatus,
   RemoteInstallOutcome,
@@ -1978,7 +1982,245 @@ export const remoteApi = {
   decodeQrRgbaFrame(width: number, height: number, rgbaBase64: string): Promise<string | null> {
     return invoke<string | null>("decode_qr_rgba_frame", { width, height, rgbaBase64 });
   },
+
+  async setRemoteHostCursorHidden(
+    targetId: string | undefined,
+    hidden: boolean
+  ): Promise<string> {
+    if (!hasNativeRuntime()) {
+      return hidden ? "unsupported_web" : "ok";
+    }
+    return invoke<string>("set_remote_host_cursor_hidden", {
+      targetId: targetId ?? null,
+      hidden,
+    });
+  },
+
+  async setMobileScreenOrientation(
+    orientation: "landscape" | "portrait" | "auto"
+  ): Promise<{ supported: boolean; orientation: string }> {
+    if (!hasNativeRuntime()) {
+      return { supported: false, orientation };
+    }
+    try {
+      const res = await invoke<{ supported?: boolean; orientation?: string }>(
+        "set_mobile_screen_orientation",
+        { orientation }
+      );
+      return {
+        supported: Boolean(res?.supported),
+        orientation: String(res?.orientation ?? orientation),
+      };
+    } catch {
+      return { supported: false, orientation };
+    }
+  },
+
+  async setMobileImmersiveSystemBars(
+    immersive: boolean
+  ): Promise<{ supported: boolean; immersive: boolean }> {
+    if (!hasNativeRuntime()) {
+      return { supported: false, immersive };
+    }
+    try {
+      const res = await invoke<{ supported?: boolean; immersive?: boolean }>(
+        "set_mobile_immersive_system_bars",
+        { immersive }
+      );
+      return {
+        supported: Boolean(res?.supported),
+        immersive: typeof res?.immersive === "boolean" ? res.immersive : immersive,
+      };
+    } catch {
+      return { supported: false, immersive };
+    }
+  },
+
+  async expandLocalDropPaths(paths: string[]): Promise<LocalDropExpandedFile[]> {
+    const clean = paths.map((p) => p.trim()).filter(Boolean);
+    if (clean.length === 0 || !hasNativeRuntime()) {
+      return [];
+    }
+    const raw = await invoke<
+      Array<{
+        local_path?: string;
+        localPath?: string;
+        relative_path?: string;
+        relativePath?: string;
+        file_name?: string;
+        fileName?: string;
+        size_bytes?: number;
+        sizeBytes?: number;
+      }>
+    >("expand_local_drop_paths", { paths: clean });
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((item) => {
+        const localPath = String(item.localPath ?? item.local_path ?? "");
+        const fallbackName = localPath.split(/[/\\]/).pop() || "file";
+        const fileName = String(item.fileName ?? item.file_name ?? fallbackName);
+        const relativePath = String(item.relativePath ?? item.relative_path ?? fileName);
+        const sizeBytes = Number(item.sizeBytes ?? item.size_bytes ?? 0) || 0;
+        return { localPath, relativePath, fileName, sizeBytes };
+      })
+      .filter((item) => Boolean(item.localPath));
+  },
+
+  async readLocalClipboardBundle(): Promise<LocalClipboardBundle> {
+    if (!hasNativeRuntime()) {
+      let text = "";
+      try {
+        if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+          text = await navigator.clipboard.readText();
+        }
+      } catch {
+        text = "";
+      }
+      return { kind: text ? "text" : "empty", text, files: [], seq: 0 };
+    }
+    const raw = await invoke<{
+      kind?: string;
+      text?: string | null;
+      files?: Array<{
+        local_path?: string;
+        localPath?: string;
+        name?: string;
+        size_bytes?: number;
+        sizeBytes?: number;
+        is_dir?: boolean;
+        isDir?: boolean;
+      }>;
+      seq?: number;
+    }>("read_local_clipboard_bundle");
+    const files = Array.isArray(raw?.files)
+      ? raw.files
+          .map((f) => ({
+            localPath: String(f.localPath ?? f.local_path ?? ""),
+            name: String(f.name ?? ""),
+            sizeBytes: Number(f.sizeBytes ?? f.size_bytes ?? 0) || 0,
+            isDir: Boolean(f.isDir ?? f.is_dir),
+          }))
+          .filter((f) => Boolean(f.localPath))
+      : [];
+    const text = typeof raw?.text === "string" ? raw.text : "";
+    const rawKind = String(raw?.kind ?? "");
+    const kind: "files" | "text" | "empty" =
+      rawKind === "files" || files.length > 0
+        ? "files"
+        : rawKind === "text" || Boolean(text)
+        ? "text"
+        : "empty";
+    return {
+      kind,
+      text,
+      files,
+      seq: Number(raw?.seq ?? 0) || 0,
+    };
+  },
+
+  async writeLocalClipboardFiles(
+    localPaths: string[]
+  ): Promise<{ written: number; seq: number }> {
+    if (!hasNativeRuntime() || localPaths.length === 0) {
+      return { written: 0, seq: 0 };
+    }
+    const raw = await invoke<{ written?: number; seq?: number }>("write_local_clipboard_files", {
+      localPaths,
+    });
+    return {
+      written: Number(raw?.written ?? 0) || 0,
+      seq: Number(raw?.seq ?? 0) || 0,
+    };
+  },
+
+  async getRemoteClipboardBundle(targetId?: string): Promise<RemoteClipboardBundle> {
+    if (!hasNativeRuntime()) {
+      return { kind: "empty", text: "", files: [], seq: 0 };
+    }
+    const raw = await invoke<{
+      kind?: string;
+      text?: string | null;
+      files?: Array<{
+        name?: string;
+        remote_path?: string;
+        remotePath?: string;
+        size_bytes?: number;
+        sizeBytes?: number;
+        is_dir?: boolean;
+        isDir?: boolean;
+      }>;
+      seq?: number;
+    }>("get_remote_clipboard_bundle", { targetId: targetId ?? null });
+    const files = Array.isArray(raw?.files)
+      ? raw.files
+          .map((f) => ({
+            name: String(f.name ?? ""),
+            remotePath: String(f.remotePath ?? f.remote_path ?? ""),
+            sizeBytes: Number(f.sizeBytes ?? f.size_bytes ?? 0) || 0,
+            isDir: Boolean(f.isDir ?? f.is_dir),
+          }))
+          .filter((f) => Boolean(f.remotePath))
+      : [];
+    return {
+      kind: String(raw?.kind ?? (files.length > 0 ? "files" : raw?.text ? "text" : "empty")),
+      text: typeof raw?.text === "string" ? raw.text : "",
+      files,
+      seq: Number(raw?.seq ?? 0) || 0,
+    };
+  },
+
+  async stageRemoteClipboardFiles(
+    targetId: string | undefined,
+    remotePaths: string[]
+  ): Promise<string> {
+    if (!hasNativeRuntime()) {
+      return "";
+    }
+    return invoke<string>("stage_remote_clipboard_files", {
+      targetId: targetId ?? null,
+      remotePaths,
+    });
+  },
+
+  async syncRemoteClipboardFilesToLocal(
+    targetId: string | undefined,
+    remotePaths: string[]
+  ): Promise<RemoteClipboardSyncedFiles> {
+    if (!hasNativeRuntime() || remotePaths.length === 0) {
+      return { stagedPaths: [], totalBytes: 0, seq: 0 };
+    }
+    const raw = await invoke<{
+      staged_paths?: string[];
+      stagedPaths?: string[];
+      total_bytes?: number;
+      totalBytes?: number;
+      seq?: number;
+    }>("sync_remote_clipboard_files_to_local", {
+      targetId: targetId ?? null,
+      remotePaths,
+    });
+    const stagedPaths = Array.isArray(raw?.stagedPaths)
+      ? raw.stagedPaths
+      : Array.isArray(raw?.staged_paths)
+      ? raw.staged_paths
+      : [];
+    return {
+      stagedPaths,
+      totalBytes: Number(raw?.totalBytes ?? raw?.total_bytes ?? 0) || 0,
+      seq: Number(raw?.seq ?? 0) || 0,
+    };
+  },
 };
+
+export const setRemoteHostCursorHidden = remoteApi.setRemoteHostCursorHidden;
+export const setMobileScreenOrientation = remoteApi.setMobileScreenOrientation;
+export const setMobileImmersiveSystemBars = remoteApi.setMobileImmersiveSystemBars;
+export const expandLocalDropPaths = remoteApi.expandLocalDropPaths;
+export const readLocalClipboardBundle = remoteApi.readLocalClipboardBundle;
+export const writeLocalClipboardFiles = remoteApi.writeLocalClipboardFiles;
+export const getRemoteClipboardBundle = remoteApi.getRemoteClipboardBundle;
+export const stageRemoteClipboardFiles = remoteApi.stageRemoteClipboardFiles;
+export const syncRemoteClipboardFilesToLocal = remoteApi.syncRemoteClipboardFilesToLocal;
 
 export function isIosClient(): boolean {
   if (typeof navigator === "undefined") return false;

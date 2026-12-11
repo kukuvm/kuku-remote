@@ -210,7 +210,11 @@ const SM_CYVIRTUALSCREEN: i32 = 79;
 const SRCCOPY: u32 = 0x00CC_0020;
 const CAPTUREBLT: u32 = 0x4000_0000;
 const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
 const GMEM_MOVEABLE: u32 = 0x0002;
+const GMEM_ZEROINIT: u32 = 0x0040;
+const IMAGE_CURSOR: u32 = 2;
+const SPI_SETCURSORS: u32 = 0x0057;
 
 type MonitorEnumProc =
     extern "system" fn(hmonitor: *mut c_void, hdc: *mut c_void, lprect: *mut RECT, lparam: isize) -> i32;
@@ -252,6 +256,25 @@ unsafe extern "system" {
     fn SetProcessDPIAware() -> i32;
     fn GetCursorInfo(pci: *mut CURSORINFO) -> i32;
     fn LoadCursorW(h_instance: *mut c_void, lp_cursor_name: usize) -> *mut c_void;
+    fn CreateCursor(
+        h_inst: *mut c_void,
+        x_hot_spot: i32,
+        y_hot_spot: i32,
+        n_width: i32,
+        n_height: i32,
+        pv_and_plane: *const c_void,
+        pv_xor_plane: *const c_void,
+    ) -> *mut c_void;
+    fn CopyImage(
+        h: *mut c_void,
+        typ: u32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> *mut c_void;
+    fn SetSystemCursor(hcur: *mut c_void, id: u32) -> i32;
+    fn DestroyCursor(h_cursor: *mut c_void) -> i32;
+    fn RegisterClipboardFormatW(lpsz_format: *const u16) -> u32;
     fn GetIconInfo(h_icon: *mut c_void, p_icon_info: *mut ICONINFO) -> i32;
     fn SystemParametersInfoW(
         ui_action: u32,
@@ -451,6 +474,12 @@ unsafe extern "system" {
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const std::ffi::c_char) -> *const c_void;
     fn GetCurrentProcess() -> *mut c_void;
+    fn OpenProcess(
+        dw_desired_access: u32,
+        b_inherit_handle: i32,
+        dw_process_id: u32,
+    ) -> *mut c_void;
+    fn GetExitCodeProcess(h_process: *mut c_void, lp_exit_code: *mut u32) -> i32;
     fn GetCurrentThreadId() -> u32;
     fn SetPriorityClass(h_process: *mut c_void, dw_priority_class: u32) -> i32;
     fn CloseHandle(h_object: *mut c_void) -> i32;
@@ -519,6 +548,12 @@ unsafe extern "system" {
         lp_directory: *const u16,
         n_show_cmd: i32,
     ) -> isize;
+    fn DragQueryFileW(
+        h_drop: *mut c_void,
+        i_file: u32,
+        lpsz_file: *mut u16,
+        cch: u32,
+    ) -> u32;
 }
 
 static WIN_CAPTURE_SEQ: AtomicU32 = AtomicU32::new(0);
@@ -988,6 +1023,10 @@ fn is_indirect_or_virtual_adapter_name(ad_name: &str) -> bool {
         "usb display",
         "iddcx",
         "idd",
+        "mttvdd",
+        "parsec",
+        "sudovda",
+        "kuku",
         "headless",
         "dummy",
         "mirror",
@@ -2785,8 +2824,17 @@ fn find_windows_idd_inf() -> Option<std::path::PathBuf> {
         r"C:\Program Files\VirtualDisplayDriver",
     ));
     dirs.push(std::path::PathBuf::from(r"C:\VirtualDisplayDriver"));
+    dirs.push(std::path::PathBuf::from(r"C:\Program Files\Parsec\vdd"));
+    dirs.push(std::path::PathBuf::from(r"C:\Program Files\SudoVDA"));
     for d in dirs {
-        for inf in ["MttVDD.inf", "vdd.inf", "IddSampleDriver.inf"] {
+        for inf in [
+            "MttVDD.inf",
+            "vdd.inf",
+            "IddSampleDriver.inf",
+            "ParsecVDA.inf",
+            "SudoVDA.inf",
+            "mm.inf",
+        ] {
             let p = d.join(inf);
             if p.is_file() {
                 return Some(p);
@@ -2822,6 +2870,25 @@ fn run_windows_idd_toggle(enable: bool) -> bool {
 fn has_windows_virtual_display_driver() -> bool {
     if find_windows_idd_installer().is_some() || find_windows_idd_inf().is_some() {
         return true;
+    }
+    const HKEY_LOCAL_MACHINE: *mut c_void = 0x8000_0002usize as *mut c_void;
+    const KEY_QUERY_VALUE: u32 = 0x0001;
+    unsafe {
+        for svc in [
+            r"SYSTEM\CurrentControlSet\Services\MttVDD",
+            r"SYSTEM\CurrentControlSet\Services\IddSampleDriver",
+            r"SYSTEM\CurrentControlSet\Services\ParsecVDA",
+            r"SYSTEM\CurrentControlSet\Services\SudoVDA",
+        ] {
+            let sub = wide_z(svc);
+            let mut hkey: *mut c_void = ptr::null_mut();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, sub.as_ptr(), 0, KEY_QUERY_VALUE, &mut hkey) == 0
+                && !hkey.is_null()
+            {
+                RegCloseKey(hkey);
+                return true;
+            }
+        }
     }
     use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
     unsafe {
@@ -3272,6 +3339,9 @@ pub fn create_virtual_display(
     _hi_dpi: bool,
     _name: Option<&str>,
 ) -> Result<String, String> {
+    if !has_windows_virtual_display_driver() {
+        return Err("VIRTUAL_DISPLAY_IDD_MISSING: no Windows Virtual Display Driver (MttVDD / IddSampleDriver / ParsecVDD / SudoVDA) installed on the host".into());
+    }
     let _ = run_windows_idd_toggle(true);
 
     let target_w = width.clamp(800, 3840);
@@ -4043,6 +4113,7 @@ pub fn set_monitor_display_resolution(
 }
 
 pub fn restore_all_display_resolutions() {
+    let _ = set_host_cursor_hidden("all", false);
     restore_auto_virtual_display_if_active();
     let _ = remove_virtual_display("all");
     let Some(lock) = WIN_SAVED_MODES.get() else {
@@ -4101,6 +4172,7 @@ unsafe extern "system" fn win_console_ctrl_cleanup_handler(ctrl_type: u32) -> i3
     // `CTRL_C_EVENT (0)`, `CTRL_BREAK_EVENT (1)`, `CTRL_CLOSE_EVENT (2)`,
     // `CTRL_LOGOFF_EVENT (5)`, `CTRL_SHUTDOWN_EVENT (6)`
     if matches!(ctrl_type, 0 | 1 | 2 | 5 | 6) {
+        let _ = set_host_cursor_hidden("all", false);
         set_privacy_blackout(false);
         restore_all_display_resolutions();
         release_all_modifiers();
@@ -8045,6 +8117,236 @@ type WinCursorLru = std::collections::VecDeque<(usize, CursorShapeSync)>;
 static WIN_LAST_CURSOR_CACHE: std::sync::OnceLock<std::sync::Mutex<WinCursorLru>> =
     std::sync::OnceLock::new();
 
+fn win_std_cursors() -> &'static [(usize, CursorShapeKind); 25] {
+    WIN_STD_CURSORS.get_or_init(|| unsafe {
+        [
+            (LoadCursorW(ptr::null_mut(), 32512) as usize, CursorShapeKind::Default),    // IDC_ARROW
+            (LoadCursorW(ptr::null_mut(), 32649) as usize, CursorShapeKind::Pointer),    // IDC_HAND
+            (LoadCursorW(ptr::null_mut(), 32513) as usize, CursorShapeKind::Text),       // IDC_IBEAM
+            (LoadCursorW(ptr::null_mut(), 32515) as usize, CursorShapeKind::Crosshair),  // IDC_CROSS
+            (LoadCursorW(ptr::null_mut(), 32646) as usize, CursorShapeKind::Grab),       // IDC_SIZEALL
+            (LoadCursorW(ptr::null_mut(), 32640) as usize, CursorShapeKind::Grab),       // IDC_SIZE
+            (LoadCursorW(ptr::null_mut(), 32644) as usize, CursorShapeKind::EwResize),   // IDC_SIZEWE
+            (LoadCursorW(ptr::null_mut(), 32645) as usize, CursorShapeKind::NsResize),   // IDC_SIZENS
+            (LoadCursorW(ptr::null_mut(), 32642) as usize, CursorShapeKind::NwseResize), // IDC_SIZENWSE
+            (LoadCursorW(ptr::null_mut(), 32643) as usize, CursorShapeKind::NeswResize), // IDC_SIZENESW
+            (LoadCursorW(ptr::null_mut(), 32648) as usize, CursorShapeKind::NotAllowed), // IDC_NO
+            (LoadCursorW(ptr::null_mut(), 32514) as usize, CursorShapeKind::Wait),       // IDC_WAIT
+            (LoadCursorW(ptr::null_mut(), 32650) as usize, CursorShapeKind::Wait),       // IDC_APPSTARTING
+            (LoadCursorW(ptr::null_mut(), 32651) as usize, CursorShapeKind::Pointer),    // IDC_HELP
+            (LoadCursorW(ptr::null_mut(), 32516) as usize, CursorShapeKind::NsResize),   // IDC_UPARROW
+            (LoadCursorW(ptr::null_mut(), 32671) as usize, CursorShapeKind::Pointer),    // IDC_PIN
+            (LoadCursorW(ptr::null_mut(), 32672) as usize, CursorShapeKind::Pointer),    // IDC_PERSON
+            (LoadCursorW(ptr::null_mut(), 32652) as usize, CursorShapeKind::NsResize),   // Autoscroll NS
+            (LoadCursorW(ptr::null_mut(), 32653) as usize, CursorShapeKind::EwResize),   // Autoscroll WE
+            (LoadCursorW(ptr::null_mut(), 32654) as usize, CursorShapeKind::Grab),       // Autoscroll 4-way
+            (LoadCursorW(ptr::null_mut(), 32655) as usize, CursorShapeKind::NsResize),   // Autoscroll N
+            (LoadCursorW(ptr::null_mut(), 32656) as usize, CursorShapeKind::NsResize),   // Autoscroll S
+            (LoadCursorW(ptr::null_mut(), 32657) as usize, CursorShapeKind::EwResize),   // Autoscroll W
+            (LoadCursorW(ptr::null_mut(), 32658) as usize, CursorShapeKind::EwResize),   // Autoscroll E
+            (LoadCursorW(ptr::null_mut(), 32663) as usize, CursorShapeKind::Grabbing),   // OLE Drag Hand
+        ]
+    })
+}
+
+const WIN_OCR_SLOTS: [u32; 16] = [
+    32512, 32513, 32514, 32515, 32516, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650,
+    32651, 32631, 32640,
+];
+
+static WIN_BLANK_CURSOR_MASTER: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+static WIN_CURSOR_CLOAKED: std::sync::OnceLock<std::sync::Mutex<bool>> = std::sync::OnceLock::new();
+static WIN_CURSOR_WATCHDOG_CHILD: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
+    std::sync::OnceLock::new();
+
+fn win_cursor_cloak_lock_path() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| WIN_USER_DATA_DIR.get().cloned())
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("KuKuRemote").join("cursor_cloak.lock")
+}
+
+fn is_windows_pid_alive(pid: u32) -> bool {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        CloseHandle(h);
+        ok && code == STILL_ACTIVE
+    }
+}
+
+fn kill_win_cursor_cloak_watchdog() {
+    if let Some(lk) = WIN_CURSOR_WATCHDOG_CHILD.get()
+        && let Ok(mut g) = lk.lock()
+        && let Some(mut child) = g.take()
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn spawn_win_cursor_cloak_watchdog(lock_path: &std::path::Path, pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+    let store = WIN_CURSOR_WATCHDOG_CHILD.get_or_init(|| std::sync::Mutex::new(None));
+    let Ok(mut g) = store.lock() else {
+        return;
+    };
+    if let Some(ref mut existing) = *g
+        && matches!(existing.try_wait(), Ok(None))
+    {
+        return;
+    }
+    let escaped_lock = lock_path.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$p=Get-Process -Id {pid} -ErrorAction SilentlyContinue;if($p){{$p.WaitForExit()}};if(Test-Path -LiteralPath '{escaped_lock}'){{$c=Get-Content -LiteralPath '{escaped_lock}' -Raw -ErrorAction SilentlyContinue;if($c -match '^{pid}:'){{Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public class K{{[DllImport(\"user32.dll\")]public static extern bool SystemParametersInfo(uint a,uint b,IntPtr c,uint d);}}';[K]::SystemParametersInfo(0x0057,0,[IntPtr]::Zero,0)|Out-Null;Remove-Item -LiteralPath '{escaped_lock}' -Force -ErrorAction SilentlyContinue}}}}"
+    );
+    if let Ok(child) = std::process::Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        *g = Some(child);
+    }
+}
+
+pub fn supports_host_cursor_cloak() -> bool {
+    true
+}
+
+pub fn is_virtual_display_ready() -> bool {
+    has_windows_virtual_display_driver()
+}
+
+pub fn startup_recover_host_cursor_cloak() {
+    if cfg!(test) {
+        return;
+    }
+    let lock_path = win_cursor_cloak_lock_path();
+    let Ok(raw) = std::fs::read_to_string(&lock_path) else {
+        return;
+    };
+    let pid = raw
+        .trim()
+        .split(':')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let cur_pid = std::process::id();
+    if pid != cur_pid && !is_windows_pid_alive(pid) {
+        unsafe {
+            let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, ptr::null_mut(), 0);
+        }
+        let _ = std::fs::remove_file(&lock_path);
+    }
+}
+
+pub fn set_host_cursor_hidden(_target_id: &str, hidden: bool) -> Result<(), String> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    // CRITICAL SAFETY: cache default system cursor handles BEFORE any SetSystemCursor override!
+    let _ = win_std_cursors();
+
+    let state = WIN_CURSOR_CLOAKED.get_or_init(|| std::sync::Mutex::new(false));
+    let mut cloaked = state.lock().unwrap_or_else(|e| e.into_inner());
+    let lock_path = win_cursor_cloak_lock_path();
+
+    if hidden {
+        if *cloaked {
+            return Ok(());
+        }
+        let master_usize = *WIN_BLANK_CURSOR_MASTER.get_or_init(|| unsafe {
+            let and_mask = [0xFFu8; 4];
+            let xor_mask = [0x00u8; 4];
+            CreateCursor(
+                ptr::null_mut(),
+                0,
+                0,
+                1,
+                1,
+                and_mask.as_ptr().cast(),
+                xor_mask.as_ptr().cast(),
+            ) as usize
+        });
+        let master = master_usize as *mut c_void;
+        if master.is_null() {
+            return Err(format!(
+                "WIN_CURSOR_CLOAK_FAILED: CreateCursor failed (err={})",
+                unsafe { GetLastError() }
+            ));
+        }
+
+        if let Some(parent) = lock_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let pid = std::process::id();
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let _ = std::fs::write(&lock_path, format!("{pid}:{ts_ms}"));
+        spawn_win_cursor_cloak_watchdog(&lock_path, pid);
+
+        let mut applied = 0usize;
+        unsafe {
+            for ocr_id in WIN_OCR_SLOTS {
+                let copy = CopyImage(master, IMAGE_CURSOR, 0, 0, 0);
+                if copy.is_null() {
+                    continue;
+                }
+                if SetSystemCursor(copy, ocr_id) != 0 {
+                    applied += 1;
+                } else {
+                    let _ = DestroyCursor(copy);
+                }
+            }
+        }
+        if applied == 0 {
+            let _ = std::fs::remove_file(&lock_path);
+            kill_win_cursor_cloak_watchdog();
+            return Err("WIN_CURSOR_CLOAK_FAILED: SetSystemCursor failed for all OCR slots".into());
+        }
+        *cloaked = true;
+    } else {
+        if *cloaked || lock_path.exists() {
+            unsafe {
+                let _ = SystemParametersInfoW(SPI_SETCURSORS, 0, ptr::null_mut(), 0);
+            }
+            let _ = std::fs::remove_file(&lock_path);
+        }
+        kill_win_cursor_cloak_watchdog();
+        *cloaked = false;
+    }
+    Ok(())
+}
+
 pub fn current_cursor_shape() -> CursorShapeSync {
     let want_video_cursor = super::is_cursor_capture_enabled();
     if !IS_SYSTEM_DESKTOP_WORKER.load(Ordering::Relaxed) && is_secure_desktop_active_cached() {
@@ -8117,35 +8419,7 @@ pub fn current_cursor_shape() -> CursorShapeSync {
             return finalize_shape(base);
         }
 
-        let std_table = WIN_STD_CURSORS.get_or_init(|| {
-            [
-                (LoadCursorW(ptr::null_mut(), 32512) as usize, CursorShapeKind::Default),    // IDC_ARROW
-                (LoadCursorW(ptr::null_mut(), 32649) as usize, CursorShapeKind::Pointer),    // IDC_HAND
-                (LoadCursorW(ptr::null_mut(), 32513) as usize, CursorShapeKind::Text),       // IDC_IBEAM
-                (LoadCursorW(ptr::null_mut(), 32515) as usize, CursorShapeKind::Crosshair),  // IDC_CROSS
-                (LoadCursorW(ptr::null_mut(), 32646) as usize, CursorShapeKind::Grab),       // IDC_SIZEALL
-                (LoadCursorW(ptr::null_mut(), 32640) as usize, CursorShapeKind::Grab),       // IDC_SIZE
-                (LoadCursorW(ptr::null_mut(), 32644) as usize, CursorShapeKind::EwResize),   // IDC_SIZEWE
-                (LoadCursorW(ptr::null_mut(), 32645) as usize, CursorShapeKind::NsResize),   // IDC_SIZENS
-                (LoadCursorW(ptr::null_mut(), 32642) as usize, CursorShapeKind::NwseResize), // IDC_SIZENWSE
-                (LoadCursorW(ptr::null_mut(), 32643) as usize, CursorShapeKind::NeswResize), // IDC_SIZENESW
-                (LoadCursorW(ptr::null_mut(), 32648) as usize, CursorShapeKind::NotAllowed), // IDC_NO
-                (LoadCursorW(ptr::null_mut(), 32514) as usize, CursorShapeKind::Wait),       // IDC_WAIT
-                (LoadCursorW(ptr::null_mut(), 32650) as usize, CursorShapeKind::Wait),       // IDC_APPSTARTING
-                (LoadCursorW(ptr::null_mut(), 32651) as usize, CursorShapeKind::Pointer),    // IDC_HELP
-                (LoadCursorW(ptr::null_mut(), 32516) as usize, CursorShapeKind::NsResize),   // IDC_UPARROW
-                (LoadCursorW(ptr::null_mut(), 32671) as usize, CursorShapeKind::Pointer),    // IDC_PIN
-                (LoadCursorW(ptr::null_mut(), 32672) as usize, CursorShapeKind::Pointer),    // IDC_PERSON
-                (LoadCursorW(ptr::null_mut(), 32652) as usize, CursorShapeKind::NsResize),   // Autoscroll NS
-                (LoadCursorW(ptr::null_mut(), 32653) as usize, CursorShapeKind::EwResize),   // Autoscroll WE
-                (LoadCursorW(ptr::null_mut(), 32654) as usize, CursorShapeKind::Grab),       // Autoscroll 4-way
-                (LoadCursorW(ptr::null_mut(), 32655) as usize, CursorShapeKind::NsResize),   // Autoscroll N
-                (LoadCursorW(ptr::null_mut(), 32656) as usize, CursorShapeKind::NsResize),   // Autoscroll S
-                (LoadCursorW(ptr::null_mut(), 32657) as usize, CursorShapeKind::EwResize),   // Autoscroll W
-                (LoadCursorW(ptr::null_mut(), 32658) as usize, CursorShapeKind::EwResize),   // Autoscroll E
-                (LoadCursorW(ptr::null_mut(), 32663) as usize, CursorShapeKind::Grabbing),   // OLE Drag Hand
-            ]
-        });
+        let std_table = win_std_cursors();
 
         let base_sync = if let Some(std_shape) = std_table
             .iter()
@@ -8672,6 +8946,231 @@ pub fn set_clipboard(text: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[repr(C)]
+#[allow(clippy::upper_case_acronyms)]
+struct WIN_DROPFILES {
+    p_files: u32,
+    pt: POINT,
+    f_nc: i32,
+    f_wide: i32,
+}
+
+#[cfg_attr(test, allow(unreachable_code))]
+pub fn read_local_clipboard_bundle() -> Result<super::LocalClipboardBundle, String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_get_bundle();
+    }
+    unsafe {
+        let seq = u64::from(GetClipboardSequenceNumber());
+        if !open_clipboard_with_retry() {
+            return Err(format!(
+                "OpenClipboard failed after 200ms retry (win32 err={})",
+                GetLastError()
+            ));
+        }
+
+        let mut raw_paths: Vec<String> = Vec::new();
+        if IsClipboardFormatAvailable(CF_HDROP) != 0 {
+            let mut is_move_only = false;
+            let drop_eff_name = wide_z("Preferred DropEffect");
+            let cf_drop_eff = RegisterClipboardFormatW(drop_eff_name.as_ptr());
+            if cf_drop_eff != 0 && IsClipboardFormatAvailable(cf_drop_eff) != 0 {
+                let h_eff = GetClipboardData(cf_drop_eff);
+                if !h_eff.is_null() {
+                    let p_eff = GlobalLock(h_eff) as *const u32;
+                    if !p_eff.is_null() {
+                        if GlobalSize(h_eff) >= 4 {
+                            let eff = *p_eff;
+                            // DROPEFFECT_COPY = 1, DROPEFFECT_MOVE = 2: ignore pure move/cut
+                            if (eff & 0x0002) != 0 && (eff & 0x0001) == 0 {
+                                is_move_only = true;
+                            }
+                        }
+                        GlobalUnlock(h_eff);
+                    }
+                }
+            }
+
+            if !is_move_only {
+                let h_drop = GetClipboardData(CF_HDROP);
+                if !h_drop.is_null() {
+                    let count = DragQueryFileW(h_drop, 0xFFFF_FFFF, ptr::null_mut(), 0);
+                    let capped = count.min(64);
+                    for i in 0..capped {
+                        let req_len = DragQueryFileW(h_drop, i, ptr::null_mut(), 0);
+                        if req_len == 0 || req_len > 32_768 {
+                            continue;
+                        }
+                        let mut buf = vec![0u16; (req_len as usize) + 1];
+                        let copied = DragQueryFileW(h_drop, i, buf.as_mut_ptr(), req_len + 1);
+                        if copied > 0 {
+                            raw_paths.push(String::from_utf16_lossy(&buf[..copied as usize]));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !raw_paths.is_empty() {
+            CloseClipboard();
+            let files = super::build_clipboard_file_entries(&raw_paths, 64);
+            if !files.is_empty() {
+                return Ok(super::LocalClipboardBundle {
+                    kind: "files".into(),
+                    text: String::new(),
+                    files,
+                    seq,
+                });
+            }
+            return Ok(super::LocalClipboardBundle {
+                kind: "empty".into(),
+                text: String::new(),
+                files: Vec::new(),
+                seq,
+            });
+        }
+
+        let mut text = String::new();
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 {
+            let h = GetClipboardData(CF_UNICODETEXT);
+            if !h.is_null() {
+                let ptr_u16 = GlobalLock(h) as *const u16;
+                if !ptr_u16.is_null() {
+                    let max_u16 = (GlobalSize(h) / std::mem::size_of::<u16>()).min(1_048_576);
+                    let mut len = 0usize;
+                    while len < max_u16 && *ptr_u16.add(len) != 0 {
+                        len += 1;
+                    }
+                    if len > 0 {
+                        let slice = std::slice::from_raw_parts(ptr_u16, len);
+                        text = String::from_utf16_lossy(slice);
+                    }
+                    GlobalUnlock(h);
+                }
+            }
+        }
+        CloseClipboard();
+
+        if !text.is_empty() {
+            Ok(super::LocalClipboardBundle {
+                kind: "text".into(),
+                text,
+                files: Vec::new(),
+                seq,
+            })
+        } else {
+            Ok(super::LocalClipboardBundle {
+                kind: "empty".into(),
+                text: String::new(),
+                files: Vec::new(),
+                seq,
+            })
+        }
+    }
+}
+
+#[cfg_attr(test, allow(unreachable_code))]
+pub fn write_local_clipboard_files(paths: &[String]) -> Result<u64, String> {
+    #[cfg(test)]
+    {
+        return super::test_clipboard_set_files(paths);
+    }
+    let entries = super::build_clipboard_file_entries(paths, 64);
+    if entries.is_empty() {
+        return Err("NO_VALID_CLIPBOARD_FILES: no existing local paths to stage".into());
+    }
+    let mut utf16: Vec<u16> = Vec::new();
+    for entry in &entries {
+        utf16.extend(entry.local_path.encode_utf16());
+        utf16.push(0);
+    }
+    utf16.push(0);
+
+    let drop_hdr_size = size_of::<WIN_DROPFILES>();
+    let total_bytes = drop_hdr_size + utf16.len() * std::mem::size_of::<u16>();
+
+    unsafe {
+        if !open_clipboard_with_retry() {
+            return Err(format!(
+                "OpenClipboard failed after 200ms retry (win32 err={})",
+                GetLastError()
+            ));
+        }
+        let h_drop = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes);
+        if h_drop.is_null() {
+            let err = GetLastError();
+            CloseClipboard();
+            return Err(format!("GlobalAlloc({total_bytes}) failed (win32 err={err})"));
+        }
+        let p_drop = GlobalLock(h_drop) as *mut u8;
+        if p_drop.is_null() {
+            let err = GetLastError();
+            GlobalFree(h_drop);
+            CloseClipboard();
+            return Err(format!("GlobalLock(CF_HDROP) failed (win32 err={err})"));
+        }
+        let header = WIN_DROPFILES {
+            p_files: drop_hdr_size as u32,
+            pt: POINT { x: 0, y: 0 },
+            f_nc: 0,
+            f_wide: 1,
+        };
+        ptr::write_unaligned(p_drop.cast::<WIN_DROPFILES>(), header);
+        ptr::copy_nonoverlapping(
+            utf16.as_ptr().cast::<u8>(),
+            p_drop.add(drop_hdr_size),
+            utf16.len() * std::mem::size_of::<u16>(),
+        );
+        GlobalUnlock(h_drop);
+
+        let drop_eff_name = wide_z("Preferred DropEffect");
+        let cf_drop_eff = RegisterClipboardFormatW(drop_eff_name.as_ptr());
+        let h_eff = if cf_drop_eff != 0 {
+            let h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 4);
+            if !h.is_null() {
+                let p = GlobalLock(h) as *mut u32;
+                if !p.is_null() {
+                    *p = 1; // DROPEFFECT_COPY
+                    GlobalUnlock(h);
+                    h
+                } else {
+                    GlobalFree(h);
+                    ptr::null_mut()
+                }
+            } else {
+                ptr::null_mut()
+            }
+        } else {
+            ptr::null_mut()
+        };
+
+        if EmptyClipboard() == 0 {
+            let err = GetLastError();
+            GlobalFree(h_drop);
+            if !h_eff.is_null() {
+                GlobalFree(h_eff);
+            }
+            CloseClipboard();
+            return Err(format!("EmptyClipboard failed (win32 err={err})"));
+        }
+        if SetClipboardData(CF_HDROP, h_drop).is_null() {
+            let err = GetLastError();
+            GlobalFree(h_drop);
+            if !h_eff.is_null() {
+                GlobalFree(h_eff);
+            }
+            CloseClipboard();
+            return Err(format!("SetClipboardData(CF_HDROP) failed (win32 err={err})"));
+        }
+        if !h_eff.is_null() && SetClipboardData(cf_drop_eff, h_eff).is_null() {
+            GlobalFree(h_eff);
+        }
+        CloseClipboard();
+        Ok(u64::from(GetClipboardSequenceNumber()))
+    }
 }
 
 static WIN_BLACKOUT_WANTED: std::sync::atomic::AtomicBool =

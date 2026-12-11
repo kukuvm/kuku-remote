@@ -23,7 +23,8 @@ import {
   useCustomDeviceGroups,
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
-import { GroupFolderIcon, KukuLogo, MoonIcon, SearchIcon, SunIcon } from "./Icons";
+import { GroupFolderIcon, KukuLogo, MoonIcon, SearchIcon, SunIcon, WirelessSecondDisplayIcon } from "./Icons";
+import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "./WirelessSecondDisplayModal";
 
 export interface DesktopSplitHomeProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -107,6 +108,8 @@ export interface DesktopSplitHomeProps {
   onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
   localAvatar?: string;
   onOpenAvatarPicker?: () => void;
+  hasWirelessSecondDisplayTarget?: boolean;
+  onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
 }
 
 type SidebarItem =
@@ -317,6 +320,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onRemoveBookmark,
     localAvatar = "",
     onOpenAvatarPicker,
+    hasWirelessSecondDisplayTarget = false,
+    onOpenWirelessSecondDisplay,
   } = props;
 
   const isMacClient =
@@ -746,6 +751,18 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
         <div style={{ flex: 1, height: "100%" }} data-tauri-drag-region />
 
         <div className="kr-pro-home-toolbar-right">
+          {hasWirelessSecondDisplayTarget && onOpenWirelessSecondDisplay && (
+            <button
+              type="button"
+              className="kr-pro-tb-action"
+              title={t("secondDisplay.title")}
+              onClick={() => onOpenWirelessSecondDisplay(undefined)}
+            >
+              <WirelessSecondDisplayIcon size={15} />
+              <span>{t("secondDisplay.shortBtn")}</span>
+            </button>
+          )}
+
           <button
             type="button"
             className={`kr-pro-tb-action${activeSection === "wall" ? " active" : ""}`}
@@ -1602,6 +1619,31 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           <span>{t("terminal.toolRemoteTerminal")}</span>
                         </button>
                       )}
+
+                      {isDesktop &&
+                        onOpenWirelessSecondDisplay &&
+                        (selectedItem.kind === "connected"
+                          ? isDesktopTargetSecondDisplayEligible(selectedItem.target)
+                          : isMeshNodeSecondDisplayEligible(selectedItem.node)) && (
+                          <button
+                            type="button"
+                            className="kr-pro-tool-btn"
+                            disabled={
+                              !selectedItem.online ||
+                              (selectedItem.kind === "cloud" && selectedItem.hostDisabled)
+                            }
+                            onClick={() =>
+                              onOpenWirelessSecondDisplay(
+                                selectedItem.kind === "connected"
+                                  ? selectedItem.host.host_id
+                                  : selectedItem.node.device_id
+                              )
+                            }
+                          >
+                            <WirelessSecondDisplayIcon size={16} />
+                            <span>{t("secondDisplay.shortBtn")}</span>
+                          </button>
+                        )}
 
                       <button
                         type="button"

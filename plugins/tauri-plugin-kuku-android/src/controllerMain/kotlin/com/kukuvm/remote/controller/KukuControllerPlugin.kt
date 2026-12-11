@@ -33,6 +33,16 @@ class SystemBarThemeArgs {
 }
 
 @InvokeArg
+class ControllerScreenOrientationArgs {
+    var orientation: String = "auto"
+}
+
+@InvokeArg
+class ControllerImmersiveBarsArgs {
+    var immersive: Boolean = false
+}
+
+@InvokeArg
 class ControllerExternalUrlArgs {
     var url: String = ""
 }
@@ -69,6 +79,26 @@ class KukuControllerPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(SystemBarThemeArgs::class.java)
         KukuWindowInsetsBridge.setSystemBarTheme(activity, args.light)
         invoke.resolve()
+    }
+
+    @Command
+    fun setScreenOrientation(invoke: Invoke) {
+        val args = invoke.parseArgs(ControllerScreenOrientationArgs::class.java)
+        val applied = KukuWindowInsetsBridge.setScreenOrientation(activity, args.orientation)
+        val ret = JSObject()
+        ret.put("supported", true)
+        ret.put("orientation", applied)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun setImmersiveSystemBars(invoke: Invoke) {
+        val args = invoke.parseArgs(ControllerImmersiveBarsArgs::class.java)
+        KukuWindowInsetsBridge.setImmersiveSystemBars(activity, args.immersive)
+        val ret = JSObject()
+        ret.put("supported", true)
+        ret.put("immersive", args.immersive)
+        invoke.resolve(ret)
     }
 
     @Command

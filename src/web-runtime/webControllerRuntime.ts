@@ -2408,6 +2408,53 @@ export async function webInvoke<T>(
     case "enter_android_pip_mode":
       return { entered: false, permission_required: false, supported: false } as unknown as T;
 
+    case "set_remote_host_cursor_hidden":
+      return (args.hidden ? "unsupported_web" : "ok") as unknown as T;
+
+    case "set_mobile_screen_orientation":
+      return {
+        supported: false,
+        orientation: String(args.orientation ?? "auto"),
+      } as unknown as T;
+
+    case "set_mobile_immersive_system_bars":
+      return {
+        supported: false,
+        immersive: Boolean(args.immersive),
+      } as unknown as T;
+
+    case "expand_local_drop_paths":
+      return [] as unknown as T;
+
+    case "read_local_clipboard_bundle": {
+      let text = "";
+      if (typeof navigator !== "undefined" && navigator.clipboard?.readText) {
+        try {
+          text = await navigator.clipboard.readText();
+        } catch {
+          text = "";
+        }
+      }
+      return {
+        kind: text ? "text" : "empty",
+        text,
+        files: [],
+        seq: 0,
+      } as unknown as T;
+    }
+
+    case "write_local_clipboard_files":
+      return { written: 0, seq: 0 } as unknown as T;
+
+    case "get_remote_clipboard_bundle":
+      return { kind: "empty", text: "", files: [], seq: 0 } as unknown as T;
+
+    case "stage_remote_clipboard_files":
+      return "" as unknown as T;
+
+    case "sync_remote_clipboard_files_to_local":
+      return { stagedPaths: [], totalBytes: 0, seq: 0 } as unknown as T;
+
     // Reject multi-window Tauri calls so `App.tsx` cleanly transitions in-tab (`setActiveSection("stage" | "settings")`)
     case "open_vm_remote_window":
     case "open_settings_window":

@@ -40,16 +40,17 @@ use kuku_remote::{
     AppUpdateCheckView, CloudClient, CloudMeshHandle, DiscoveredPeer, KrpRemoteClient,
     PersistedCloudSession, PrivateNodeAnnounceMeta, RemoteHostBackend, StandbySelfHostedConfig,
     base64_decode, base64_encode, cached_private_node_peers, cancel_pending_auth,
-    clear_cloud_session, clear_standby_self_hosted, connect_self_hosted_room, detect_local_lan_ips,
-    init_cloud_authority_cache_dir, init_global_controller_identity, init_global_pinned_hosts,
-    init_network_profile_cache, invalidate_udp_preflight_cache, is_sealed_secret_at_rest,
-    list_private_node_peers, load_cloud_session, load_self_hosted_relays, load_standby_self_hosted,
-    now_epoch_ms, open_secret_at_rest, probe_direct_p2p_only, probe_private_node_connection,
+    clear_cloud_session, clear_standby_self_hosted, connect_self_hosted_room_relay_only,
+    detect_local_lan_ips, init_cloud_authority_cache_dir, init_global_controller_identity,
+    init_global_pinned_hosts, init_network_profile_cache, invalidate_udp_preflight_cache,
+    is_sealed_secret_at_rest, list_private_node_peers, load_cloud_session,
+    load_self_hosted_relays, load_standby_self_hosted, now_epoch_ms, open_secret_at_rest,
+    probe_direct_p2p_only_with_self_hosted, probe_private_node_connection,
     remove_global_pinned_host_key, reset_network_transports, save_cloud_session,
     save_self_hosted_relays, save_standby_self_hosted, scan_lan_peers, seal_secret_at_rest,
     set_active_cloud_lease, set_auth_pending_notifier, smart_connect_mesh_node,
-    spawn_cloud_mesh_agent, spawn_private_node_standby_worker, submit_pending_auth, zeroize_bytes,
-    zeroize_string,
+    smart_connect_self_hosted_peer, spawn_cloud_mesh_agent, spawn_private_node_standby_worker,
+    submit_pending_auth, zeroize_bytes, zeroize_string,
 };
 use mcp_host::{OhosMcpState, read_mcp_audit_recent};
 use qr_auth::ActiveOhosQrChallenge;
@@ -2379,10 +2380,12 @@ impl OhosRemoteRuntime {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let cli = connect_self_hosted_room(
+                let (cli, transport_kind) = smart_connect_self_hosted_peer(
                     ws_url,
                     room_id,
                     access_token,
+                    None,
+                    &self.current_device_id(),
                     &self.current_device_name(),
                     &self.os_platform_tag(),
                     security_pin,
@@ -2393,7 +2396,7 @@ impl OhosRemoteRuntime {
                     return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
                 }
                 let mut view = to_connected_host_view(&cli);
-                view.transport_kind = TransportPathKind::SelfHostedRelay;
+                view.transport_kind = transport_kind;
                 self.hot_swap_connected_client(&cli).await;
                 serde_json::to_value(view).map_err(|e| e.to_string())
             }
@@ -2981,7 +2984,7 @@ impl OhosRemoteRuntime {
                 }
                 if let Some(cfg) = cfg_opt {
                     let peer_code = kuku_proto::derive_peer_code(host_id);
-                    let cli = connect_self_hosted_room(
+                    let cli = connect_self_hosted_room_relay_only(
                         &cfg.ws_url,
                         &peer_code,
                         cfg.access_token.as_deref(),
@@ -5438,16 +5441,17 @@ impl OhosRemoteRuntime {
             return Err("请先登录酷酷账号（走官方节点），或在局域网内输入 IP:Port / 配置自建节点".into());
         };
 
-        let scope_uid = kuku_proto::private_node_scope_id(cfg.access_token.as_deref());
         let room_key = if clean_code.is_empty() {
             raw_trimmed.to_owned()
         } else {
             clean_code.clone()
         };
-        let cli = connect_self_hosted_room(
+        let (cli, transport_kind) = smart_connect_self_hosted_peer(
             &cfg.ws_url,
             &room_key,
             cfg.access_token.as_deref(),
+            None,
+            &self_dev_id,
             &client_name,
             &os_tag,
             security_pin,
@@ -5457,9 +5461,8 @@ impl OhosRemoteRuntime {
             cli.disconnect();
             return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
         }
-        let _ = scope_uid;
         let mut view = to_connected_host_view(&cli);
-        view.transport_kind = TransportPathKind::SelfHostedRelay;
+        view.transport_kind = transport_kind;
         self.hot_swap_connected_client(&cli).await;
         Ok(view)
     }
@@ -5631,7 +5634,18 @@ impl OhosRemoteRuntime {
             last_seen_ms: 0,
         });
 
-        let Ok(direct_client) = probe_direct_p2p_only(
+        let sh_for_punch = standby_sh
+            .as_ref()
+            .map(|sh| SelfHostedRelayNode {
+                id: "private-cloud".to_owned(),
+                name: "Private Cloud".to_owned(),
+                ws_url: sh.ws_url.clone(),
+                access_token: sh.access_token.clone(),
+                server_pubkey_hex: None,
+            })
+            .or_else(|| load_self_hosted_relays(&dir).into_iter().next());
+
+        let Ok(direct_client) = probe_direct_p2p_only_with_self_hosted(
             cloud_client.as_ref(),
             snap.access_token.as_deref(),
             effective_uid.as_deref(),
@@ -5640,6 +5654,7 @@ impl OhosRemoteRuntime {
             &os_tag,
             &probe_node,
             pin_opt,
+            sh_for_punch.as_ref(),
         )
         .await
         else {

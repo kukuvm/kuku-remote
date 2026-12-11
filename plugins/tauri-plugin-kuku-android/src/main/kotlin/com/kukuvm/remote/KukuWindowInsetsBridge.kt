@@ -1,8 +1,10 @@
 package com.kukuvm.remote
 
 import android.app.Activity
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.os.Build
+import android.view.WindowManager
 import android.webkit.WebView
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
@@ -16,10 +18,19 @@ import kotlin.math.roundToInt
  * navigation bar, and soft keyboard IME height) to CSS variables `--kuku-safe-*`
  * & `--kuku-ime-bottom` on `<html>`, firing `'kuku-ime-inset'` events so floating
  * input docks track the soft keyboard instantaneously.
+ *
+ * Also coordinates native `Activity.requestedOrientation` and transient immersive
+ * system bars across all Android flavors (`controller`, `agent`, `full`).
  */
 object KukuWindowInsetsBridge {
     @Volatile
     private var attachedWebView: WebView? = null
+
+    @Volatile
+    private var immersiveActive: Boolean = false
+
+    @Volatile
+    private var lightSystemBars: Boolean = false
 
     private fun pushInsetsToJs(webView: WebView, density: Float, insets: WindowInsetsCompat) {
         webView.post {
@@ -94,6 +105,13 @@ object KukuWindowInsetsBridge {
             runCatching {
                 val window = activity.window
                 WindowCompat.setDecorFitsSystemWindows(window, false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val lp = window.attributes
+                    if (lp.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES) {
+                        lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                        window.attributes = lp
+                    }
+                }
                 @Suppress("DEPRECATION")
                 window.statusBarColor = Color.TRANSPARENT
                 @Suppress("DEPRECATION")
@@ -101,9 +119,9 @@ object KukuWindowInsetsBridge {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     window.isNavigationBarContrastEnforced = false
                 }
-                WindowInsetsControllerCompat(window, webView).apply {
-                    isAppearanceLightStatusBars = false
-                    isAppearanceLightNavigationBars = false
+                WindowCompat.getInsetsController(window, webView).apply {
+                    isAppearanceLightStatusBars = lightSystemBars
+                    isAppearanceLightNavigationBars = lightSystemBars
                 }
             }
             ViewCompat.setOnApplyWindowInsetsListener(webView) { v, insets ->
@@ -111,8 +129,12 @@ object KukuWindowInsetsBridge {
                 pushInsetsToJs(webView, density, insets)
                 insets
             }
-            webView.addOnLayoutChangeListener { v, _, top, _, bottom, _, oldTop, _, oldBottom ->
-                if (bottom - top != oldBottom - oldTop || top != oldTop) {
+            webView.addOnLayoutChangeListener { v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+                if (left != oldLeft ||
+                    top != oldTop ||
+                    right - left != oldRight - oldLeft ||
+                    bottom - top != oldBottom - oldTop
+                ) {
                     val curInsets = ViewCompat.getRootWindowInsets(v)
                     if (curInsets != null) {
                         val density = v.resources.displayMetrics.density.coerceAtLeast(1f)
@@ -133,18 +155,119 @@ object KukuWindowInsetsBridge {
                     }
                 },
             )
+            if (immersiveActive) {
+                applyImmersiveStateOnUiThread(activity, true)
+            }
             ViewCompat.requestApplyInsets(webView)
         }
     }
 
+    fun refreshInsets(webView: WebView) {
+        webView.post {
+            if (!webView.isAttachedToWindow) return@post
+            ViewCompat.requestApplyInsets(webView)
+            val cur = ViewCompat.getRootWindowInsets(webView) ?: return@post
+            val density = webView.resources.displayMetrics.density.coerceAtLeast(1f)
+            pushInsetsToJs(webView, density, cur)
+        }
+    }
+
     fun setSystemBarTheme(activity: Activity, light: Boolean) {
+        lightSystemBars = light
         activity.runOnUiThread {
             runCatching {
                 val anchor = attachedWebView ?: activity.window.decorView
-                WindowInsetsControllerCompat(activity.window, anchor).apply {
+                WindowCompat.getInsetsController(activity.window, anchor).apply {
                     isAppearanceLightStatusBars = light
                     isAppearanceLightNavigationBars = light
                 }
+            }
+        }
+    }
+
+    fun setScreenOrientation(activity: Activity, orientation: String): String {
+        val normalized = when (orientation.trim().lowercase()) {
+            "landscape" -> "landscape"
+            "portrait" -> "portrait"
+            else -> "auto"
+        }
+        val targetRequested = when (normalized) {
+            "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        activity.runOnUiThread {
+            runCatching {
+                if (activity.requestedOrientation != targetRequested) {
+                    activity.requestedOrientation = targetRequested
+                }
+                if (immersiveActive) {
+                    applyImmersiveStateOnUiThread(activity, true)
+                }
+                attachedWebView?.let { wv ->
+                    refreshInsets(wv)
+                    wv.postDelayed({
+                        if (wv.isAttachedToWindow) {
+                            if (immersiveActive) {
+                                applyImmersiveStateOnUiThread(activity, true)
+                            }
+                            refreshInsets(wv)
+                        }
+                    }, 180L)
+                }
+            }
+        }
+        return normalized
+    }
+
+    fun setImmersiveSystemBars(activity: Activity, immersive: Boolean) {
+        immersiveActive = immersive
+        activity.runOnUiThread {
+            applyImmersiveStateOnUiThread(activity, immersive)
+            attachedWebView?.let { wv ->
+                refreshInsets(wv)
+                wv.postDelayed({
+                    if (wv.isAttachedToWindow) {
+                        refreshInsets(wv)
+                    }
+                }, 180L)
+            }
+        }
+    }
+
+    fun reapplyImmersiveIfNeeded(activity: Activity) {
+        if (!immersiveActive) return
+        activity.runOnUiThread {
+            applyImmersiveStateOnUiThread(activity, true)
+        }
+    }
+
+    private fun applyImmersiveStateOnUiThread(activity: Activity, immersive: Boolean) {
+        runCatching {
+            val window = activity.window
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val lp = window.attributes
+                val cutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                if (lp.layoutInDisplayCutoutMode != cutoutMode) {
+                    lp.layoutInDisplayCutoutMode = cutoutMode
+                    window.attributes = lp
+                }
+            }
+            val anchor = attachedWebView ?: window.decorView
+            WindowCompat.getInsetsController(window, anchor).apply {
+                systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                isAppearanceLightStatusBars = lightSystemBars
+                isAppearanceLightNavigationBars = lightSystemBars
+                if (immersive) {
+                    hide(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+            attachedWebView?.let { wv ->
+                ViewCompat.requestApplyInsets(wv)
             }
         }
     }

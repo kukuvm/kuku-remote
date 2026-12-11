@@ -25,7 +25,9 @@ import {
   OfflineScreenArt,
   PhoneDeviceIcon,
   SearchIcon,
+  WirelessSecondDisplayIcon,
 } from "./Icons";
+import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "./WirelessSecondDisplayModal";
 
 export type DeviceFilterKind = "all" | "vm" | "desktop" | "phone" | "history" | string;
 
@@ -85,6 +87,8 @@ interface DeviceDashboardProps {
   onRemoveCloudDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
   onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
   onShowToast?: (msg: string) => void;
+  hasWirelessSecondDisplayTarget?: boolean;
+  onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
 }
 
 function isDesktopHostNode(
@@ -186,6 +190,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onRemoveCloudDevice,
     onRemoveBookmark,
     onShowToast,
+    hasWirelessSecondDisplayTarget = false,
+    onOpenWirelessSecondDisplay,
   } = props;
 
   type MobileDeviceSheetTarget =
@@ -578,6 +584,19 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           >
             {t("hosts.passwordConnectQuickBtn")}
           </button>
+          {hasWirelessSecondDisplayTarget && onOpenWirelessSecondDisplay && (
+            <button
+              type="button"
+              className="kr-btn"
+              title={t("secondDisplay.title")}
+              aria-label={t("secondDisplay.title")}
+              onClick={() => onOpenWirelessSecondDisplay(undefined)}
+              style={{ height: 36, padding: "0 10px", gap: 5, flexShrink: 0 }}
+            >
+              <WirelessSecondDisplayIcon size={15} />
+              <span className="kr-hide-mobile">{t("secondDisplay.shortBtn")}</span>
+            </button>
+          )}
           <button
             type="button"
             className="kr-btn"
@@ -1062,6 +1081,15 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           ))}
                           {primaryTarget && (
                             <>
+                              {isDesktopTargetSecondDisplayEligible(primaryTarget) &&
+                                onOpenWirelessSecondDisplay && (
+                                  <button
+                                    className="kr-btn"
+                                    onClick={() => onOpenWirelessSecondDisplay(entry.host.host_id)}
+                                  >
+                                    {t("secondDisplay.shortBtn")}
+                                  </button>
+                                )}
                               <button
                                 className="kr-btn"
                                 onClick={() => onSelectConnectedTarget(entry.host, primaryTarget, "terminal")}
@@ -1151,7 +1179,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                           {t("kuku.desktopSignedInNoHost")}
                         </div>
                       )}
-                      <div className="kr-hide-mobile" style={{ display: "flex", gap: 6 }}>
+                      <div className="kr-hide-mobile" style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                         <button
                           className="kr-btn primary"
                           disabled={!canStreamDesktop || connecting}
@@ -1159,6 +1187,17 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                         >
                           {t("hosts.watchStream")}
                         </button>
+                        {canStreamDesktop &&
+                          isMeshNodeSecondDisplayEligible(n) &&
+                          onOpenWirelessSecondDisplay && (
+                            <button
+                              className="kr-btn"
+                              disabled={connecting}
+                              onClick={() => onOpenWirelessSecondDisplay(n.device_id)}
+                            >
+                              {t("secondDisplay.shortBtn")}
+                            </button>
+                          )}
                       </div>
                     </div>
                   </div>
@@ -1761,6 +1800,28 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                     </button>
                   </div>
                 )}
+
+                {isDesktop &&
+                  (d.kind === "connected" || (d.kind === "cloud" && canControl)) &&
+                  ((d.kind === "connected" && isDesktopTargetSecondDisplayEligible(d.target)) ||
+                    (d.kind === "cloud" && isMeshNodeSecondDisplayEligible(d.node))) &&
+                  onOpenWirelessSecondDisplay && (
+                    <button
+                      type="button"
+                      className="kr-btn"
+                      style={{ width: "100%", height: 38 }}
+                      onClick={() => {
+                        setMobileDetail(null);
+                        setSheetDeleteConfirm(false);
+                        onOpenWirelessSecondDisplay(
+                          d.kind === "connected" ? d.host.host_id : d.node.device_id
+                        );
+                      }}
+                    >
+                      <WirelessSecondDisplayIcon size={15} />
+                      <span>{t("secondDisplay.shortBtn")}</span>
+                    </button>
+                  )}
 
                 {isDesktop && (d.kind === "connected" || (d.kind === "cloud" && canControl)) && (
                   <button

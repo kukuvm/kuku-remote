@@ -398,6 +398,7 @@ pub struct LocalAgentHostBackend {
     active_touch_slots: Mutex<std::collections::HashMap<u32, i32>>,
     #[cfg(target_os = "android")]
     last_pointer_norm: Mutex<(f32, f32)>,
+    cached_desktop_caps: Mutex<(u64, bool, bool)>,
 }
 
 impl LocalAgentHostBackend {
@@ -523,6 +524,9 @@ impl LocalAgentHostBackend {
             .unwrap_or(host_name);
         let now_ms = now_epoch_ms();
         let mux_dir = host_data_dir.join("kuku-mux");
+        if matches!(os_platform.as_str(), "macos" | "windows" | "linux") {
+            desktop_host::startup_recover_host_cursor_cloak();
+        }
         Self {
             host_id,
             host_name: RwLock::new(initial_host_name),
@@ -610,6 +614,33 @@ impl LocalAgentHostBackend {
             active_touch_slots: Mutex::new(std::collections::HashMap::new()),
             #[cfg(target_os = "android")]
             last_pointer_norm: Mutex::new((0.5, 0.5)),
+            cached_desktop_caps: Mutex::new((0, false, false)),
+        }
+    }
+
+    pub fn refresh_capabilities(&self) -> (bool, bool) {
+        if !self.is_desktop_host() {
+            return (false, false);
+        }
+        let now = now_epoch_ms();
+        if let Ok(mut g) = self.cached_desktop_caps.lock() {
+            if g.0 != 0 && now.saturating_sub(g.0) < 2_000 {
+                return (g.1, g.2);
+            }
+            let supports_hide = desktop_host::supports_host_cursor_cloak();
+            let vdd_ready = desktop_host::is_virtual_display_ready();
+            *g = (now.max(1), supports_hide, vdd_ready);
+            return (supports_hide, vdd_ready);
+        }
+        (
+            desktop_host::supports_host_cursor_cloak(),
+            desktop_host::is_virtual_display_ready(),
+        )
+    }
+
+    fn invalidate_desktop_caps_cache(&self) {
+        if let Ok(mut g) = self.cached_desktop_caps.lock() {
+            g.0 = 0;
         }
     }
 
@@ -1739,6 +1770,7 @@ impl LocalAgentHostBackend {
             }
         self.krp_port.store(0, Ordering::SeqCst);
         if self.is_desktop_host() {
+            let _ = desktop_host::set_host_cursor_hidden("all", false);
             desktop_host::set_cursor_capture_enabled(false);
             desktop_host::set_privacy_blackout(false);
         }
@@ -1784,6 +1816,7 @@ impl LocalAgentHostBackend {
         }
         if self.is_desktop_host() {
             self.release_all_held_desktop_inputs_with_force(true);
+            let _ = desktop_host::set_host_cursor_hidden("all", false);
             desktop_host::set_cursor_capture_enabled(false);
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
@@ -1837,6 +1870,7 @@ impl LocalAgentHostBackend {
         }
         if self.is_desktop_host() {
             self.release_all_held_desktop_inputs_with_force(true);
+            let _ = desktop_host::set_host_cursor_hidden("all", false);
             desktop_host::set_cursor_capture_enabled(false);
             desktop_host::set_privacy_blackout(false);
             desktop_host::restore_all_display_resolutions();
@@ -2724,6 +2758,19 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
     }
 
+    fn set_host_cursor_hidden(&self, target_id: &str, hidden: bool) -> Result<(), String> {
+        if self.is_shield_paused() {
+            return Err("agent_shield_paused".into());
+        }
+        if !self.is_desktop_host() {
+            return Err(
+                "HIDE_CURSOR_DESKTOP_ONLY: physical host cursor cloaking is only supported on desktop hosts"
+                    .into(),
+            );
+        }
+        desktop_host::set_host_cursor_hidden(target_id, hidden)
+    }
+
     fn sign_out_host_account(&self, caller_platform: &str) -> Result<(), String> {
         let caller = caller_platform.trim().to_ascii_lowercase();
         if !matches!(caller.as_str(), "android" | "ios") {
@@ -2835,7 +2882,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             hi_dpi,
             name,
         )?;
+        self.invalidate_desktop_caps_cache();
         desktop_host::wake_capture(self.target_capture_fps.load(Ordering::Relaxed));
+        self.notify_guard_ui_changed();
         Ok(created)
     }
 
@@ -2858,7 +2907,9 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
         }
         desktop_host::remove_virtual_display(target_id)?;
+        self.invalidate_desktop_caps_cache();
         desktop_host::wake_capture(self.target_capture_fps.load(Ordering::Relaxed));
+        self.notify_guard_ui_changed();
         Ok(())
     }
 
@@ -2953,6 +3004,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
             }
             if self.is_desktop_host() {
                 self.release_all_held_desktop_inputs_with_force(true);
+                let _ = desktop_host::set_host_cursor_hidden("all", false);
                 desktop_host::set_cursor_capture_enabled(false);
                 desktop_host::set_privacy_blackout(false);
                 #[cfg(target_os = "windows")]
@@ -2997,9 +3049,14 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 None
             };
             let mcp_caps = Some(self.current_mcp_capabilities());
+            let (supports_hide_cursor, vdd_ready) = self.refresh_capabilities();
             if monitors.is_empty() {
                 let (screen_ok, _) = self.permission_grants();
                 let mut caps = TargetCapabilities::for_desktop_host(kind, 1, 60);
+                if let Some(ref mut d) = caps.desktop {
+                    d.supports_hide_host_cursor = supports_hide_cursor;
+                    d.virtual_display_ready = Some(vdd_ready);
+                }
                 let (res, hz) = if kind == RemoteNodeKind::LinuxDesktop && !screen_ok {
                     caps.media.codecs.clear();
                     caps.media.max_refresh_rate = 0;
@@ -3033,6 +3090,8 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     let mut caps = TargetCapabilities::for_desktop_host(kind, count, m.refresh_rate);
                     if let Some(ref mut d) = caps.desktop {
                         d.is_virtual = m.is_virtual;
+                        d.supports_hide_host_cursor = supports_hide_cursor;
+                        d.virtual_display_ready = Some(vdd_ready);
                     }
                     caps.terminal = term_caps.clone();
                     caps.mcp = mcp_caps.clone();
@@ -3614,6 +3673,83 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                     );
                 }
         }
+        Ok(())
+    }
+
+    fn get_clipboard_bundle(
+        &self,
+        target_id: &str,
+    ) -> Option<(Option<String>, Vec<kuku_proto::ClipboardFileItem>, u64)> {
+        if self.is_shield_paused() {
+            return None;
+        }
+        if self.is_desktop_host() {
+            let bundle = desktop_host::read_local_clipboard_bundle().ok()?;
+            if bundle.kind == "files" && !bundle.files.is_empty() {
+                let mut items = Vec::with_capacity(bundle.files.len());
+                for f in bundle.files {
+                    if let Ok((_fs_path, display_path, _)) =
+                        self.resolve_agent_file_path(Some(&f.local_path))
+                    {
+                        items.push(kuku_proto::ClipboardFileItem {
+                            name: f.name,
+                            remote_path: display_path,
+                            size_bytes: f.size_bytes,
+                            is_dir: f.is_dir,
+                        });
+                    }
+                }
+                if !items.is_empty() {
+                    return Some((None, items, bundle.seq));
+                }
+                return Some((Some(String::new()), Vec::new(), bundle.seq));
+            }
+            if bundle.kind == "text" {
+                if let Ok(mut g) = self.clipboard.write() {
+                    *g = bundle.text.clone();
+                }
+                return Some((Some(bundle.text), Vec::new(), bundle.seq));
+            }
+            return Some((Some(String::new()), Vec::new(), bundle.seq));
+        }
+        self.get_clipboard(target_id)
+            .ok()
+            .map(|txt| (Some(txt), Vec::new(), 0))
+    }
+
+    fn stage_clipboard_files(
+        &self,
+        _target_id: &str,
+        remote_paths: &[String],
+    ) -> Result<(), String> {
+        if self.is_shield_paused() {
+            return Err("agent_shield_paused".into());
+        }
+        if !self.is_desktop_host() {
+            return Err(
+                "FILE_CLIPBOARD_DESKTOP_ONLY: staging file clipboard is only supported on desktop hosts"
+                    .into(),
+            );
+        }
+        if remote_paths.is_empty() {
+            return Err("NO_FILES_TO_STAGE: remote_paths cannot be empty".into());
+        }
+        let mut local_paths = Vec::with_capacity(remote_paths.len().min(64));
+        for raw in remote_paths.iter().take(64) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.contains('\0')
+                || trimmed.split(['/', '\\']).any(|seg| seg == "..")
+            {
+                return Err("INVALID_PATH: invalid or traversing path in stage_clipboard_files".into());
+            }
+            let (fs_path, _display, _) = self.resolve_agent_file_path(Some(trimmed))?;
+            if !fs_path.exists() {
+                return Err(format!("CLIPBOARD_FILE_NOT_FOUND: {trimmed}"));
+            }
+            local_paths.push(fs_path.to_string_lossy().into_owned());
+        }
+        desktop_host::write_local_clipboard_files(&local_paths)?;
         Ok(())
     }
 
@@ -8372,5 +8508,91 @@ mod tests {
         // Reset shared cursor capture state so parallel desktop_host tests stay deterministic.
         desktop_host::set_cursor_capture_enabled(false);
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn host_cursor_cloak_file_clipboard_bundle_and_capabilities_enforce_security() {
+        let staging_dir = std::env::temp_dir().join(format!(
+            "kuku-clip-cloak-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = fs::create_dir_all(&staging_dir);
+        let backend = LocalAgentHostBackend::new(
+            "host-clip-1".into(),
+            "Clip Host".into(),
+            if cfg!(target_os = "windows") {
+                "windows"
+            } else if cfg!(target_os = "linux") {
+                "linux"
+            } else {
+                "macos"
+            }
+            .into(),
+            staging_dir.clone(),
+            None,
+        );
+        // Shielded host must deny cursor cloak & stage_clipboard_files & return None for bundle
+        assert_eq!(
+            backend.set_host_cursor_hidden("display-0", true).unwrap_err(),
+            "agent_shield_paused"
+        );
+        assert!(backend.get_clipboard_bundle("display-0").is_none());
+        assert_eq!(
+            backend
+                .stage_clipboard_files("display-0", &["@downloads/KuKuClipboard/a.txt".into()])
+                .unwrap_err(),
+            "agent_shield_paused"
+        );
+
+        backend.shield_paused.store(false, Ordering::SeqCst);
+        backend.set_host_cursor_hidden("display-0", true).unwrap();
+        backend.set_host_cursor_hidden("display-0", false).unwrap();
+
+        // Path traversal and missing files must be rejected
+        assert!(
+            backend
+                .stage_clipboard_files("display-0", &["../secret.txt".into()])
+                .is_err()
+        );
+        assert!(
+            backend
+                .stage_clipboard_files(
+                    "display-0",
+                    &["@downloads/KuKuClipboard/nonexistent-file-12345.bin".into()]
+                )
+                .is_err()
+        );
+
+        // Stage a real file inside `sandbox_shared` / `user_home` and verify bundle readback
+        backend.set_filesystem_scope("sandbox_shared");
+        let clip_dir = staging_dir.join("shared_files").join("Download").join("KuKuClipboard");
+        fs::create_dir_all(&clip_dir).unwrap();
+        let sample = clip_dir.join("demo.txt");
+        fs::write(&sample, b"hello clipboard file").unwrap();
+
+        backend
+            .stage_clipboard_files("display-0", &["@downloads/KuKuClipboard/demo.txt".into()])
+            .expect("stage_clipboard_files should succeed for existing staged file");
+
+        let (text_opt, files, seq) = backend
+            .get_clipboard_bundle("display-0")
+            .expect("get_clipboard_bundle must succeed");
+        assert!(text_opt.is_none());
+        assert!(seq >= 1);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "demo.txt");
+        assert_eq!(files[0].size_bytes, 20);
+        assert!(!files[0].is_dir);
+
+        // Capabilities must populate supports_hide_host_cursor & virtual_display_ready
+        let targets = backend.list_targets();
+        assert!(!targets.is_empty());
+        let dcaps = targets[0].capabilities.desktop.as_ref().unwrap();
+        assert!(dcaps.virtual_display_ready.is_some());
+        if cfg!(any(target_os = "macos", target_os = "windows")) {
+            assert!(dcaps.supports_hide_host_cursor);
+        }
+
+        let _ = fs::remove_dir_all(&staging_dir);
     }
 }

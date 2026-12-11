@@ -461,7 +461,23 @@
     "hostOtaCheckBtn": "Check Update",
     "hostOtaUpdateNowBtn": "Update Host Now",
     "hostOtaUpdatingBtn": "Updating...",
-    "hostOtaLatestToast": "Host is already up to date (v{version})"
+    "hostOtaLatestToast": "Host is already up to date (v{version})",
+    "hideHostCursorBtn": "Hide Remote Mouse Cursor",
+    "hideHostCursorDesc": "Hide physical pointer on remote host screen while keeping controller cursor visible",
+    "pasteLocalBundleBtn": "Paste Local Files / Text",
+    "dropFilesTitle": "Drop files or folders to transfer to {host}",
+    "dropFilesDesktopSub": "Files are uploaded directly to @downloads/KukuShare keeping folder structure",
+    "dropFilesAndroidSub": "Files are uploaded directly to /sdcard/Download/KukuShare (APK prompts to install)",
+    "sendingFilesProgress": "Sending {done}/{total} files · {pct}%",
+    "sendingFilesDone": "Transferred {total} file(s)",
+    "apkDropPromptTitle": "Dropped {count} APK package(s) ({name})",
+    "apkInstallBtn": "Install APK",
+    "apkSendShareBtn": "Send to /sdcard/Download/KukuShare",
+    "remoteClipboardBanner": "Remote copied {count} file(s) ({sizeMb} MB)",
+    "remoteClipboardCopyBtn": "Copy to Local Clipboard",
+    "remoteClipboardAutoCopied": "Copied {count} file(s) from remote (ready to paste locally)",
+    "collapseRailAria": "Collapse side action bar",
+    "expandRailAria": "Expand side action bar"
   },
   "drawer": {
     "targetDeviceLabel": "Target Device / VM",
@@ -1293,7 +1309,8 @@
     "btnSubmitting": "Submitting…"
   },
   "common": {
-    "cancel": "Cancel"
+    "cancel": "Cancel",
+    "close": "Close"
   },
   "me": {
     "loginTitle": "Sign In / Register KuKu Account",
@@ -1496,5 +1513,29 @@
     "cliQrDesc": "Run 'sudo kuku login' in the remote terminal to render a QR code & Pairing URI, then scan or paste to authorize.",
     "cliQrActionBtn": "Scan / Paste URI",
     "legacyCoreFallbackHint": "Restart client to activate single-use token minting, or run the base command below followed by 'sudo kuku login' to scan QR."
+  },
+  "secondDisplay": {
+    "title": "Wireless Second Display",
+    "shortBtn": "2nd Screen",
+    "subtitle": "Turn this device into a crisp extended touch monitor for your controlled computer.",
+    "noDesktopHint": "No online desktop computer (Windows / macOS / Linux) is available for extended display yet.",
+    "hostLabel": "Target Computer",
+    "driverNoticeTitle": "Virtual Display Driver Required on This Host",
+    "driverNoticeWindows": "Install an indirect display driver (MttVDD / Parsec VDD / IddSampleDriver) on this Windows PC to enable extended screens.",
+    "driverNoticeGeneric": "Virtual display output was not detected as ready on this host. You can still test creating a display.",
+    "resolutionLabel": "Display Resolution",
+    "presetMatchDevice": "Match This Device",
+    "refreshRateLabel": "Refresh Rate",
+    "pointerModeLabel": "Touch / Cursor Mode",
+    "modeTouch": "Direct Touch",
+    "modeAbsolute": "Trackpad Cursor",
+    "hiDpiLabel": "Enable HiDPI Scaling",
+    "hideHostCursorLabel": "Hide physical cursor on remote computer",
+    "connectingBtn": "Starting Second Display...",
+    "enableConnectBtn": "Enable & Connect Second Display",
+    "oneTapEnableBtn": "1-Tap Extended Screen",
+    "oneTapDisableBtn": "Close Extended Screen",
+    "defaultDisplayName": "KuKu Wireless Display",
+    "connectedToast": "Wireless extended display active on {name}"
   }
 }

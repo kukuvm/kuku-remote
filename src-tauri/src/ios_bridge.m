@@ -11,7 +11,9 @@
 #import <UIKit/UIKit.h>
 #include <fcntl.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #include <os/lock.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -917,6 +919,7 @@ void kuku_ios_free_str(char *ptr) {
 // MARK: - Audio Session, Device Identity, Clipboard & Lifecycle Hygiene
 
 static void kuku_ios_register_lifecycle_observers_on_main(void);
+static void kuku_ios_reapply_display_state_on_main(void);
 
 static int gPipDesiredEligible = 0;
 
@@ -1138,6 +1141,7 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                         if (sHapticLight) [sHapticLight prepare];
                         if (sHapticMedium) [sHapticMedium prepare];
                         if (sHapticRigid) [sHapticRigid prepare];
+                        kuku_ios_reapply_display_state_on_main();
                     }];
         [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
                         object:nil
@@ -1965,4 +1969,214 @@ void kuku_ios_pip_push_packet(const uint8_t *pkt, size_t len) {
     if (w0 >= 2u && h >= 2u && len >= 12u + rgbaNeeded) {
         [mgr pushRgba:pkt + 12u width:w0 height:h];
     }
+}
+
+// MARK: - Native Screen Orientation & Immersive System Bars (iOS 14.0+)
+
+static NSInteger s_kuku_orientation_mode = 0; // 0 = auto, 1 = portrait, 2 = landscape
+static BOOL s_kuku_immersive_bars = NO;
+static __weak UIViewController *s_kuku_root_vc = nil;
+
+typedef UIInterfaceOrientationMask (*kuku_vc_orient_imp_t)(id, SEL);
+typedef BOOL (*kuku_vc_bool_imp_t)(id, SEL);
+typedef UIRectEdge (*kuku_vc_rect_edge_imp_t)(id, SEL);
+
+static IMP s_orig_supported_orientations = NULL;
+static IMP s_orig_should_autorotate = NULL;
+static IMP s_orig_prefers_status_bar_hidden = NULL;
+static IMP s_orig_prefers_home_indicator_auto_hidden = NULL;
+static IMP s_orig_preferred_screen_edges = NULL;
+
+static void kuku_ios_swizzle_vc_method(Class cls, SEL sel, IMP newImp, IMP *outOrigImp) {
+    Method origMethod = class_getInstanceMethod(cls, sel);
+    if (!origMethod || !outOrigImp) {
+        return;
+    }
+    const char *types = method_getTypeEncoding(origMethod);
+    IMP origImp = method_getImplementation(origMethod);
+    if (class_addMethod(cls, sel, newImp, types)) {
+        *outOrigImp = origImp;
+    } else {
+        *outOrigImp = method_setImplementation(origMethod, newImp);
+    }
+}
+
+static void kuku_ios_install_vc_swizzle_on_main(UIViewController *rootVC) {
+    if (!rootVC) {
+        return;
+    }
+    s_kuku_root_vc = rootVC;
+    Class vcClass = [rootVC class];
+    if (!vcClass) {
+        return;
+    }
+
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        SEL selOrient = @selector(supportedInterfaceOrientations);
+        IMP newOrientImp = imp_implementationWithBlock(^UIInterfaceOrientationMask(id selfObj) {
+            if (selfObj == s_kuku_root_vc) {
+                if (s_kuku_orientation_mode == 2) {
+                    return UIInterfaceOrientationMaskLandscape;
+                }
+                if (s_kuku_orientation_mode == 1) {
+                    return UIInterfaceOrientationMaskPortrait;
+                }
+            }
+            if (s_orig_supported_orientations) {
+                return ((kuku_vc_orient_imp_t)(void *)s_orig_supported_orientations)(selfObj, selOrient);
+            }
+            return UIInterfaceOrientationMaskAllButUpsideDown;
+        });
+        kuku_ios_swizzle_vc_method(vcClass, selOrient, newOrientImp, &s_orig_supported_orientations);
+
+        SEL selAutorotate = @selector(shouldAutorotate);
+        IMP newAutorotateImp = imp_implementationWithBlock(^BOOL(id selfObj) {
+            if (selfObj == s_kuku_root_vc) {
+                return YES;
+            }
+            if (s_orig_should_autorotate) {
+                return ((kuku_vc_bool_imp_t)(void *)s_orig_should_autorotate)(selfObj, selAutorotate);
+            }
+            return YES;
+        });
+        kuku_ios_swizzle_vc_method(vcClass, selAutorotate, newAutorotateImp, &s_orig_should_autorotate);
+
+        SEL selStatus = @selector(prefersStatusBarHidden);
+        IMP newStatusImp = imp_implementationWithBlock(^BOOL(id selfObj) {
+            if (selfObj == s_kuku_root_vc && s_kuku_immersive_bars) {
+                return YES;
+            }
+            if (s_orig_prefers_status_bar_hidden) {
+                return ((kuku_vc_bool_imp_t)(void *)s_orig_prefers_status_bar_hidden)(selfObj, selStatus);
+            }
+            return NO;
+        });
+        kuku_ios_swizzle_vc_method(vcClass, selStatus, newStatusImp, &s_orig_prefers_status_bar_hidden);
+
+        SEL selHome = @selector(prefersHomeIndicatorAutoHidden);
+        IMP newHomeImp = imp_implementationWithBlock(^BOOL(id selfObj) {
+            if (selfObj == s_kuku_root_vc && s_kuku_immersive_bars) {
+                return YES;
+            }
+            if (s_orig_prefers_home_indicator_auto_hidden) {
+                return ((kuku_vc_bool_imp_t)(void *)s_orig_prefers_home_indicator_auto_hidden)(selfObj, selHome);
+            }
+            return NO;
+        });
+        kuku_ios_swizzle_vc_method(vcClass, selHome, newHomeImp, &s_orig_prefers_home_indicator_auto_hidden);
+
+        SEL selEdges = @selector(preferredScreenEdgesDeferringSystemGestures);
+        IMP newEdgesImp = imp_implementationWithBlock(^UIRectEdge(id selfObj) {
+            if (selfObj == s_kuku_root_vc && s_kuku_immersive_bars) {
+                return UIRectEdgeAll;
+            }
+            if (s_orig_preferred_screen_edges) {
+                return ((kuku_vc_rect_edge_imp_t)(void *)s_orig_preferred_screen_edges)(selfObj, selEdges);
+            }
+            return UIRectEdgeNone;
+        });
+        kuku_ios_swizzle_vc_method(vcClass, selEdges, newEdgesImp, &s_orig_preferred_screen_edges);
+    });
+}
+
+static void kuku_ios_apply_orientation_on_main(void) {
+    UIWindow *win = kuku_ios_find_key_window_on_main();
+    UIViewController *rootVC = win.rootViewController;
+    if (!rootVC) {
+        return;
+    }
+    kuku_ios_install_vc_swizzle_on_main(rootVC);
+
+    UIInterfaceOrientationMask targetMask =
+        ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad)
+            ? UIInterfaceOrientationMaskAll
+            : UIInterfaceOrientationMaskAllButUpsideDown;
+    if (s_kuku_orientation_mode == 2) {
+        targetMask = UIInterfaceOrientationMaskLandscape;
+    } else if (s_kuku_orientation_mode == 1) {
+        targetMask = UIInterfaceOrientationMaskPortrait;
+    }
+
+    if (@available(iOS 16.0, *)) {
+        [rootVC setNeedsUpdateOfSupportedInterfaceOrientations];
+        if (s_kuku_orientation_mode == 1 || s_kuku_orientation_mode == 2) {
+            UIWindowScene *ws = win.windowScene;
+            if (ws) {
+                UIWindowSceneGeometryPreferencesIOS *prefs =
+                    [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:targetMask];
+                [ws requestGeometryUpdateWithPreferences:prefs
+                                            errorHandler:^(__unused NSError * _Nonnull error) {
+                }];
+            }
+        }
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [UIViewController attemptRotationToDeviceOrientation];
+        NSNumber *orientNum = nil;
+        UIInterfaceOrientation cur = win.windowScene ? win.windowScene.interfaceOrientation : UIInterfaceOrientationUnknown;
+        if (s_kuku_orientation_mode == 2 && !UIInterfaceOrientationIsLandscape(cur)) {
+            orientNum = @(UIInterfaceOrientationLandscapeRight);
+        } else if (s_kuku_orientation_mode == 1 && cur != UIInterfaceOrientationPortrait) {
+            orientNum = @(UIInterfaceOrientationPortrait);
+        }
+        if (orientNum) {
+            @try {
+                [[UIDevice currentDevice] setValue:orientNum forKey:@"orientation"];
+            } @catch (NSException * __unused ex) {
+            }
+            [UIViewController attemptRotationToDeviceOrientation];
+        }
+#pragma clang diagnostic pop
+    }
+}
+
+static void kuku_ios_apply_immersive_on_main(void) {
+    UIWindow *win = kuku_ios_find_key_window_on_main();
+    UIViewController *rootVC = win.rootViewController;
+    if (!rootVC) {
+        return;
+    }
+    kuku_ios_install_vc_swizzle_on_main(rootVC);
+    [rootVC setNeedsStatusBarAppearanceUpdate];
+    [rootVC setNeedsUpdateOfHomeIndicatorAutoHidden];
+    [rootVC setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+}
+
+static void kuku_ios_reapply_display_state_on_main(void) {
+    if (s_kuku_orientation_mode != 0) {
+        kuku_ios_apply_orientation_on_main();
+    }
+    if (s_kuku_immersive_bars) {
+        kuku_ios_apply_immersive_on_main();
+    }
+}
+
+bool kuku_ios_set_screen_orientation(const char *orientation_utf8) {
+    NSInteger nextMode = 0;
+    if (orientation_utf8 != NULL) {
+        if (strcasecmp(orientation_utf8, "landscape") == 0) {
+            nextMode = 2;
+        } else if (strcasecmp(orientation_utf8, "portrait") == 0) {
+            nextMode = 1;
+        } else {
+            nextMode = 0;
+        }
+    }
+    kuku_run_on_main_async(^{
+        kuku_ios_register_lifecycle_observers_on_main();
+        s_kuku_orientation_mode = nextMode;
+        kuku_ios_apply_orientation_on_main();
+    });
+    return orientation_utf8 != NULL;
+}
+
+void kuku_ios_set_immersive_system_bars(bool immersive) {
+    BOOL nextImmersive = immersive ? YES : NO;
+    kuku_run_on_main_async(^{
+        kuku_ios_register_lifecycle_observers_on_main();
+        s_kuku_immersive_bars = nextImmersive;
+        kuku_ios_apply_immersive_on_main();
+    });
 }

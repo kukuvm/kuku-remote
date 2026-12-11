@@ -26,6 +26,7 @@ import {
   type StageScaleMode,
 } from "../utils/stageViewportEngine";
 import { localizeRemoteError } from "../utils/errorLocalizer";
+import { computeMatchedSecondDisplayResolution } from "./WirelessSecondDisplayModal";
 
 export interface DesktopStageBarProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -117,6 +118,10 @@ export interface DesktopStageBarProps {
   onToggleLockHostOnExit?: () => void;
   fitWindowResolution?: boolean;
   onChangeFitWindowResolution?: (enabled: boolean) => void;
+  hostCursorHidden?: boolean;
+  onToggleHostCursorHidden?: () => void;
+  onTrackVirtualDisplay?: (hostId: string, targetId: string) => void;
+  onUntrackVirtualDisplay?: (hostId: string, targetId: string) => void;
   onDisconnectSession?: () => void;
   remoteHostUpdateStatus?: RemoteHostUpdateStatus | null;
   onUpdateRemoteHostUpdateStatus?: (status: RemoteHostUpdateStatus) => void;
@@ -350,6 +355,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     onToggleLockHostOnExit,
     fitWindowResolution = false,
     onChangeFitWindowResolution,
+    hostCursorHidden = false,
+    onToggleHostCursorHidden,
+    onTrackVirtualDisplay,
+    onUntrackVirtualDisplay,
     onDisconnectSession,
     onRefreshHosts,
     onShowToast,
@@ -658,17 +667,20 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     }
   };
 
-  const handleCreateVirtualDisplay = (w: number, h: number, hz: number) => {
+  const handleCreateVirtualDisplay = (w: number, h: number, hz: number, hiDpi = false) => {
     if (!activeHost || virtualDispBusy) return;
+    const beforeIds = new Set(activeHost.targets.map((tg) => tg.id));
     setVirtualDispBusy(true);
     void remoteApi
-      .createRemoteVirtualDisplay(activeHost.host_id, w, h, hz, false, null)
+      .createRemoteVirtualDisplay(activeHost.host_id, w, h, hz, hiDpi, null)
       .then(async (updatedTargets) => {
         await onRefreshHosts?.();
         const newest =
+          updatedTargets.find((tg) => !beforeIds.has(tg.id) && tg.capabilities.desktop?.is_virtual) ??
           [...updatedTargets].reverse().find((tg) => tg.capabilities.desktop?.is_virtual) ??
           updatedTargets[updatedTargets.length - 1];
         if (newest) {
+          onTrackVirtualDisplay?.(activeHost.host_id, newest.id);
           onSelectTarget({ ...activeHost, targets: updatedTargets }, newest);
         }
         onShowToast?.(t("stage.virtualDisplayCreatedToast", { w, h, hz }));
@@ -683,6 +695,7 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
     void remoteApi
       .removeRemoteVirtualDisplay(activeHost.host_id, targetId)
       .then(async (updatedTargets) => {
+        onUntrackVirtualDisplay?.(activeHost.host_id, targetId);
         await onRefreshHosts?.();
         if (activeTarget?.id === targetId && updatedTargets[0]) {
           onSelectTarget({ ...activeHost, targets: updatedTargets }, updatedTargets[0]);
@@ -999,12 +1012,32 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         </div>
                       );
                     })}
-                    {isDesktopTarget && activeHost && (
+                    {isDesktopTarget &&
+                      activeHost &&
+                      activeTarget?.capabilities.desktop?.supports_virtual_display !== false && (
                       <>
                         <div className="kr-pro-divider" />
                         <div className="kr-pro-popover-section-title">
                           {t("stage.virtualDisplaySectionTitle")}
                         </div>
+                        <button
+                          type="button"
+                          className={`kr-btn ${activeTarget?.capabilities.desktop?.is_virtual ? "danger" : "primary"}`}
+                          disabled={virtualDispBusy}
+                          style={{ height: 29, minHeight: 29, fontSize: 11.5, width: "100%", marginBottom: 4 }}
+                          onClick={() => {
+                            if (activeTarget?.capabilities.desktop?.is_virtual) {
+                              handleRemoveVirtualDisplay(activeTarget.id);
+                            } else {
+                              const matched = computeMatchedSecondDisplayResolution();
+                              handleCreateVirtualDisplay(matched.width, matched.height, 60, matched.hiDpi);
+                            }
+                          }}
+                        >
+                          {activeTarget?.capabilities.desktop?.is_virtual
+                            ? t("secondDisplay.oneTapDisableBtn")
+                            : t("secondDisplay.oneTapEnableBtn")}
+                        </button>
                         <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 5 }}>
                           <button
                             type="button"
@@ -1921,6 +1954,19 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           </button>
                         )
                       )}
+
+                      {isDesktopTarget &&
+                        activeTarget?.capabilities.desktop?.supports_hide_host_cursor !== false &&
+                        onToggleHostCursorHidden && (
+                          <button
+                            type="button"
+                            className={`kr-pro-tile-btn${hostCursorHidden ? " active" : ""}`}
+                            title={t("stage.hideHostCursorDesc")}
+                            onClick={onToggleHostCursorHidden}
+                          >
+                            {t("stage.hideHostCursorBtn")}
+                          </button>
+                        )}
 
                       <button
                         type="button"

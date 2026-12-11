@@ -124,6 +124,16 @@ class AgentBarThemeArgs {
 }
 
 @InvokeArg
+class AgentScreenOrientationArgs {
+    var orientation: String = "auto"
+}
+
+@InvokeArg
+class AgentImmersiveBarsArgs {
+    var immersive: Boolean = false
+}
+
+@InvokeArg
 class AgentBiometricArgs {
     var title: String = ""
     var subtitle: String = ""
@@ -174,6 +184,26 @@ class KukuAgentPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(AgentBarThemeArgs::class.java)
         KukuWindowInsetsBridge.setSystemBarTheme(activity, args.light)
         invoke.resolve()
+    }
+
+    @Command
+    fun setScreenOrientation(invoke: Invoke) {
+        val args = invoke.parseArgs(AgentScreenOrientationArgs::class.java)
+        val applied = KukuWindowInsetsBridge.setScreenOrientation(activity, args.orientation)
+        val ret = JSObject()
+        ret.put("supported", true)
+        ret.put("orientation", applied)
+        invoke.resolve(ret)
+    }
+
+    @Command
+    fun setImmersiveSystemBars(invoke: Invoke) {
+        val args = invoke.parseArgs(AgentImmersiveBarsArgs::class.java)
+        KukuWindowInsetsBridge.setImmersiveSystemBars(activity, args.immersive)
+        val ret = JSObject()
+        ret.put("supported", true)
+        ret.put("immersive", args.immersive)
+        invoke.resolve(ret)
     }
 
     private var cachedBiometricAvailable: Boolean = false

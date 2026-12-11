@@ -308,6 +308,7 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
   const [heldModMask, setHeldModMask] = useState(0);
   const [measuredVvInsetPx, setMeasuredVvInsetPx] = useState(0);
   const [isWideTabletDeck, setIsWideTabletDeck] = useState(false);
+  const [isCompactLandscapeDeck, setIsCompactLandscapeDeck] = useState(false);
 
   const dockRootRef = useRef<HTMLDivElement | null>(null);
   const imeRef = useRef<HTMLTextAreaElement | null>(null);
@@ -456,7 +457,10 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
       const parentEl = (dockEl?.offsetParent as HTMLElement | null) ?? document.documentElement;
       const parentRect = parentEl.getBoundingClientRect();
       const availWidth = cssRotated90 ? parentRect.height : parentRect.width;
-      setIsWideTabletDeck(availWidth >= 700);
+      const availHeight = cssRotated90 ? parentRect.width : parentRect.height;
+      // Landscape phones (height < 520px) must keep compact mobile keyboard, never tall tablet deck!
+      setIsWideTabletDeck(availWidth >= 700 && availHeight >= 520);
+      setIsCompactLandscapeDeck(availWidth > availHeight && availHeight > 0 && availHeight < 520);
 
       // Prevent iOS WKWebView from shifting document scroll when hidden textarea is focused
       if (tab === "ime" && (window.scrollY !== 0 || window.scrollX !== 0)) {
@@ -790,13 +794,19 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
           tab === "ime" && effectiveKeyboardInsetPx > 0 && !cssRotated90
             ? `${effectiveKeyboardInsetPx}px`
             : 0,
+        maxHeight: isCompactLandscapeDeck
+          ? tab === "ime"
+            ? "42dvh"
+            : "62dvh"
+          : undefined,
+        overflowY: isCompactLandscapeDeck ? "auto" : undefined,
         zIndex: 32,
-        paddingLeft: "max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px))",
-        paddingRight: "max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px))",
+        paddingLeft: "max(var(--kr-stage-safe-left, var(--kuku-safe-left, 0px)), env(safe-area-inset-left, 0px))",
+        paddingRight: "max(var(--kr-stage-safe-right, var(--kuku-safe-right, 0px)), env(safe-area-inset-right, 0px))",
         paddingBottom:
           tab === "ime" && imeActive
             ? 0
-            : "max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px))",
+            : "max(var(--kr-stage-safe-bottom, var(--kuku-safe-bottom, 0px)), env(safe-area-inset-bottom, 0px))",
       }}
       onPointerDown={(e) => e.stopPropagation()}
     >

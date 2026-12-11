@@ -56,7 +56,13 @@ import {
   ScanConnectIcon,
   SunIcon,
   UserAvatarIcon,
+  WirelessSecondDisplayIcon,
 } from "./components/Icons";
+import {
+  buildEligibleSecondDisplayHosts,
+  WirelessSecondDisplayModal,
+  type WirelessSecondDisplayLaunchParams,
+} from "./components/WirelessSecondDisplayModal";
 import { DeviceDashboard, type DeviceFilterKind } from "./components/DeviceDashboard";
 import { DesktopSplitHome } from "./components/DesktopSplitHome";
 import { ScreenWallGridView } from "./components/ScreenWallGridView";
@@ -146,6 +152,7 @@ import type {
   RemoteAppEntry,
   RemoteAppLaunchUri,
   RemoteAuthPendingEvent,
+  RemoteClipboardFileItem,
   RemoteHostUpdateStatus,
   RemoteHostUpdatingHandoffEvent,
   RemoteMcpControlState,
@@ -744,6 +751,36 @@ export default function App() {
     w: 0,
     h: 0,
   });
+  const [hostCursorHidden, setHostCursorHidden] = useState(false);
+  const activeVirtualDisplayTargetsRef = useRef<Map<string, Set<string>>>(new Map());
+  const [wirelessSecondDisplayOpen, setWirelessSecondDisplayOpen] = useState(false);
+  const [wirelessSecondDisplayBusy, setWirelessSecondDisplayBusy] = useState(false);
+  const [wirelessSecondDisplayHostId, setWirelessSecondDisplayHostId] = useState<string | null>(null);
+  const [stageDragOver, setStageDragOver] = useState(false);
+  const [stageTransferProgress, setStageTransferProgress] = useState<{
+    active: boolean;
+    doneCount: number;
+    totalCount: number;
+    transferredBytes: number;
+    totalBytes: number;
+    activeFileName: string;
+    error?: string | null;
+  } | null>(null);
+  const stageTransferHideTimerRef = useRef<number | null>(null);
+  const [pendingApkDropPrompt, setPendingApkDropPrompt] = useState<{
+    files: Array<{ localPath: string; fileName: string; sizeBytes: number }>;
+    isWebFiles?: File[];
+  } | null>(null);
+  const [pendingRemoteClipboardBanner, setPendingRemoteClipboardBanner] = useState<{
+    files: RemoteClipboardFileItem[];
+    totalBytes: number;
+    targetId?: string;
+  } | null>(null);
+  const lastSyncedRemoteClipSeqRef = useRef<number>(0);
+  const lastLocalClipboardTextRef = useRef<string>("");
+  const pasteSyncInFlightRef = useRef<boolean>(false);
+  const autoClipboardRef = useRef<boolean>(autoClipboard);
+  autoClipboardRef.current = autoClipboard;
 
   const desktopPermsComplete = Boolean(
     !desktopPermissions?.supported ||
@@ -2760,7 +2797,356 @@ export default function App() {
   liveActiveHostRef.current = liveActiveHost;
   const activeTargetObjRef = useRef(activeTarget);
   activeTargetObjRef.current = activeTarget;
+  const smartMacWinMapRef = useRef(smartMacWinMap);
+  smartMacWinMapRef.current = smartMacWinMap;
   const tFuncRef = useRef(t);
+
+  useEffect(() => {
+    setHostCursorHidden(false);
+  }, [activeHostId, activeTargetId]);
+
+  const trackCreatedVirtualDisplay = useCallback((hostId: string, targetId: string) => {
+    if (!hostId || !targetId) return;
+    let set = activeVirtualDisplayTargetsRef.current.get(hostId);
+    if (!set) {
+      set = new Set<string>();
+      activeVirtualDisplayTargetsRef.current.set(hostId, set);
+    }
+    set.add(targetId);
+  }, []);
+
+  const untrackCreatedVirtualDisplay = useCallback((hostId: string, targetId: string) => {
+    activeVirtualDisplayTargetsRef.current.get(hostId)?.delete(targetId);
+  }, []);
+
+  const handleToggleHostCursorHidden = useCallback(() => {
+    if (!activeHostId) return;
+    const nextHidden = !hostCursorHidden;
+    setHostCursorHidden(nextHidden);
+    void remoteApi
+      .setRemoteHostCursorHidden(activeTargetId ?? undefined, nextHidden)
+      .catch((err) => {
+        setHostCursorHidden(!nextHidden);
+        showToast(localizeRemoteError(err, tFuncRef.current));
+      });
+  }, [activeHostId, activeTargetId, hostCursorHidden, showToast]);
+
+  const scheduleTransferProgressDismiss = useCallback(() => {
+    if (stageTransferHideTimerRef.current) {
+      window.clearTimeout(stageTransferHideTimerRef.current);
+    }
+    stageTransferHideTimerRef.current = window.setTimeout(() => {
+      stageTransferHideTimerRef.current = null;
+      setStageTransferProgress((prev) => (prev && !prev.active ? null : prev));
+    }, 4200);
+  }, []);
+
+  const sanitizeSubpathParts = (relativePath: string): string => {
+    const normalized = relativePath.replace(/\\/g, "/");
+    const lastSlash = normalized.lastIndexOf("/");
+    if (lastSlash <= 0) return "";
+    return normalized
+      .slice(0, lastSlash)
+      .split("/")
+      .map((s) => s.trim())
+      .filter((s) => Boolean(s) && s !== "." && s !== "..")
+      .join("/");
+  };
+
+  const uploadBatchToRemote = useCallback(
+    async (
+      host: ConnectedHostView,
+      target: RemoteTargetSummary,
+      items: Array<{ localPath: string; fileName: string; relativePath: string; sizeBytes: number }>,
+      baseDirOverride?: string
+    ): Promise<string[]> => {
+      if (items.length === 0) return [];
+      const isDesktopTg = Boolean(
+        target.capabilities.desktop ||
+          target.capabilities.node_kind === "windows_desktop" ||
+          target.capabilities.node_kind === "mac_os_desktop" ||
+          target.capabilities.node_kind === "linux_desktop"
+      );
+      const baseDir =
+        baseDirOverride ??
+        (isDesktopTg ? "@downloads/KukuShare" : "/sdcard/Download/KukuShare");
+      const totalBytes = items.reduce((acc, it) => acc + Math.max(0, it.sizeBytes), 0);
+      let transferredBytes = 0;
+      const uploadedPaths: string[] = [];
+      if (stageTransferHideTimerRef.current) {
+        window.clearTimeout(stageTransferHideTimerRef.current);
+        stageTransferHideTimerRef.current = null;
+      }
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        setStageTransferProgress({
+          active: true,
+          doneCount: i,
+          totalCount: items.length,
+          transferredBytes,
+          totalBytes,
+          activeFileName: item.fileName,
+          error: null,
+        });
+        const subDir = sanitizeSubpathParts(item.relativePath);
+        const destDir = subDir ? `${baseDir}/${subDir}` : baseDir;
+        await remoteApi.pushLocalFileToRemote(host.host_id, target.id, item.localPath, destDir);
+        transferredBytes += Math.max(0, item.sizeBytes);
+        uploadedPaths.push(`${destDir}/${item.fileName}`);
+      }
+      setStageTransferProgress({
+        active: false,
+        doneCount: items.length,
+        totalCount: items.length,
+        transferredBytes: totalBytes,
+        totalBytes,
+        activeFileName: "",
+        error: null,
+      });
+      scheduleTransferProgressDismiss();
+      return uploadedPaths;
+    },
+    [scheduleTransferProgressDismiss]
+  );
+
+  const handleDroppedNativePaths = useCallback(
+    async (rawPaths: string[]) => {
+      const host = activeHostObjRef.current;
+      const target = activeTargetObjRef.current;
+      if (!host?.connected || !target || rawPaths.length === 0) return;
+      try {
+        const expanded = await remoteApi.expandLocalDropPaths(rawPaths);
+        if (expanded.length === 0) return;
+        const isAndroidTg =
+          target.capabilities.node_kind === "android_device" ||
+          Boolean(target.capabilities.android);
+        const allApk = expanded.every((f) => f.fileName.toLowerCase().endsWith(".apk"));
+        if (isAndroidTg && allApk) {
+          setPendingApkDropPrompt({
+            files: expanded.map((f) => ({
+              localPath: f.localPath,
+              fileName: f.fileName,
+              sizeBytes: f.sizeBytes,
+            })),
+          });
+          return;
+        }
+        await uploadBatchToRemote(host, target, expanded);
+      } catch (err) {
+        const msg = localizeRemoteError(err, tFuncRef.current);
+        setStageTransferProgress({
+          active: false,
+          doneCount: 0,
+          totalCount: rawPaths.length,
+          transferredBytes: 0,
+          totalBytes: 0,
+          activeFileName: "",
+          error: msg,
+        });
+        scheduleTransferProgressDismiss();
+        showToast(msg);
+      }
+    },
+    [scheduleTransferProgressDismiss, showToast, uploadBatchToRemote]
+  );
+
+  const handleStageHtml5Drop = useCallback(
+    async (files: File[]) => {
+      const host = activeHostObjRef.current;
+      const target = activeTargetObjRef.current;
+      if (!host?.connected || !target || files.length === 0) return;
+      const isAndroidTg =
+        target.capabilities.node_kind === "android_device" ||
+        Boolean(target.capabilities.android);
+      const allApk = files.every((f) => f.name.toLowerCase().endsWith(".apk"));
+      if (isAndroidTg && allApk) {
+        setPendingApkDropPrompt({
+          files: files.map((f) => ({
+            localPath: "",
+            fileName: f.name,
+            sizeBytes: f.size,
+          })),
+          isWebFiles: files,
+        });
+        return;
+      }
+      try {
+        const stagedItems: Array<{
+          localPath: string;
+          fileName: string;
+          relativePath: string;
+          sizeBytes: number;
+        }> = [];
+        for (const f of files) {
+          const stagedPath = await remoteApi.stageLocalPackageFile(f);
+          const rel =
+            (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name;
+          stagedItems.push({
+            localPath: stagedPath,
+            fileName: f.name,
+            relativePath: rel,
+            sizeBytes: f.size,
+          });
+        }
+        await uploadBatchToRemote(host, target, stagedItems);
+      } catch (err) {
+        const msg = localizeRemoteError(err, tFuncRef.current);
+        setStageTransferProgress({
+          active: false,
+          doneCount: 0,
+          totalCount: files.length,
+          transferredBytes: 0,
+          totalBytes: 0,
+          activeFileName: "",
+          error: msg,
+        });
+        scheduleTransferProgressDismiss();
+        showToast(msg);
+      }
+    },
+    [scheduleTransferProgressDismiss, showToast, uploadBatchToRemote]
+  );
+
+  const handleResolveApkDropPrompt = useCallback(
+    async (action: "install" | "share" | "cancel") => {
+      const prompt = pendingApkDropPrompt;
+      setPendingApkDropPrompt(null);
+      if (!prompt || action === "cancel") return;
+      const host = activeHostObjRef.current;
+      const target = activeTargetObjRef.current;
+      if (!host?.connected || !target) return;
+      try {
+        const resolvedFiles: Array<{
+          localPath: string;
+          fileName: string;
+          relativePath: string;
+          sizeBytes: number;
+        }> = [];
+        for (let i = 0; i < prompt.files.length; i += 1) {
+          const item = prompt.files[i];
+          let localPath = item.localPath;
+          if (!localPath && prompt.isWebFiles?.[i]) {
+            localPath = await remoteApi.stageLocalPackageFile(prompt.isWebFiles[i]);
+          }
+          if (localPath) {
+            resolvedFiles.push({
+              localPath,
+              fileName: item.fileName,
+              relativePath: item.fileName,
+              sizeBytes: item.sizeBytes,
+            });
+          }
+        }
+        if (resolvedFiles.length === 0) return;
+        if (action === "share") {
+          await uploadBatchToRemote(host, target, resolvedFiles, "/sdcard/Download/KukuShare");
+          return;
+        }
+        const totalBytes = resolvedFiles.reduce((acc, it) => acc + it.sizeBytes, 0);
+        let transferredBytes = 0;
+        for (let i = 0; i < resolvedFiles.length; i += 1) {
+          const item = resolvedFiles[i];
+          setStageTransferProgress({
+            active: true,
+            doneCount: i,
+            totalCount: resolvedFiles.length,
+            transferredBytes,
+            totalBytes,
+            activeFileName: item.fileName,
+            error: null,
+          });
+          await remoteApi.installLocalPackageToRemote(host.host_id, target.id, item.localPath, true);
+          transferredBytes += item.sizeBytes;
+        }
+        setStageTransferProgress({
+          active: false,
+          doneCount: resolvedFiles.length,
+          totalCount: resolvedFiles.length,
+          transferredBytes: totalBytes,
+          totalBytes,
+          activeFileName: "",
+          error: null,
+        });
+        scheduleTransferProgressDismiss();
+      } catch (err) {
+        const msg = localizeRemoteError(err, tFuncRef.current);
+        showToast(msg);
+      }
+    },
+    [pendingApkDropPrompt, scheduleTransferProgressDismiss, showToast, uploadBatchToRemote]
+  );
+
+  const syncLocalClipboardBeforePaste = useCallback(
+    async (
+      host: ConnectedHostView,
+      target: RemoteTargetSummary,
+      rawModifiers: number,
+      sendPasteChord: boolean
+    ) => {
+      if (pasteSyncInFlightRef.current) return;
+      pasteSyncInFlightRef.current = true;
+      try {
+        const bundle = await remoteApi.readLocalClipboardBundle();
+        if (bundle.kind === "files" && bundle.files.length > 0) {
+          const fileItems = bundle.files
+            .filter((f) => !f.isDir && Boolean(f.localPath))
+            .map((f) => ({
+              localPath: f.localPath,
+              fileName: f.name,
+              relativePath: f.name,
+              sizeBytes: f.sizeBytes,
+            }));
+          if (fileItems.length > 0) {
+            const batchDir = `@downloads/KuKuClipboard/batch-${bundle.seq || Date.now()}`;
+            const uploadedRemotePaths = await uploadBatchToRemote(host, target, fileItems, batchDir);
+            if (uploadedRemotePaths.length > 0) {
+              await remoteApi.stageRemoteClipboardFiles(target.id, uploadedRemotePaths);
+            }
+          }
+        } else if (
+          bundle.kind === "text" &&
+          bundle.text &&
+          bundle.text !== lastLocalClipboardTextRef.current
+        ) {
+          lastLocalClipboardTextRef.current = bundle.text;
+          await remoteApi.setRemoteClipboard(host.host_id, target.id, bundle.text);
+        }
+      } catch {
+        // Proceed with remote paste chord even if local bundle read fails
+      } finally {
+        pasteSyncInFlightRef.current = false;
+      }
+      if (sendPasteChord) {
+        const adapted = adaptHidForTargetDesktop(
+          0x19,
+          rawModifiers,
+          target.capabilities.node_kind,
+          smartMacWinMapRef.current
+        );
+        void remoteApi
+          .sendRemoteHidKey(host.host_id, adapted.usage, true, adapted.modifiers, 0)
+          .then(() =>
+            remoteApi.sendRemoteHidKey(host.host_id, adapted.usage, false, adapted.modifiers, 0)
+          )
+          .catch(() => {});
+      }
+    },
+    [uploadBatchToRemote]
+  );
+
+  const handleConfirmSyncRemoteClipboard = useCallback(async () => {
+    const banner = pendingRemoteClipboardBanner;
+    if (!banner) return;
+    setPendingRemoteClipboardBanner(null);
+    try {
+      const paths = banner.files.map((f) => f.remotePath).filter(Boolean);
+      const res = await remoteApi.syncRemoteClipboardFilesToLocal(banner.targetId, paths);
+      const count = res.stagedPaths.length || paths.length;
+      showToast(tFuncRef.current("stage.remoteClipboardAutoCopied", { count }));
+    } catch (err) {
+      showToast(localizeRemoteError(err, tFuncRef.current));
+    }
+  }, [pendingRemoteClipboardBanner, showToast]);
   tFuncRef.current = t;
   const activeH264DecoderRef = useRef<HardwareH264StreamDecoder | null>(null);
   const preserveCanvasPixelsOnDisposeRef = useRef<boolean>(false);
@@ -3513,6 +3899,21 @@ export default function App() {
       }
 
       if (viewOnlyModeRef.current) return;
+
+      const isPasteChord =
+        activeIsDesktop &&
+        !e.repeat &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.code === "KeyV" &&
+        ((isLocalMacClient() && e.metaKey && !e.ctrlKey) || (e.ctrlKey && !e.metaKey));
+      if (isPasteChord) {
+        e.preventDefault();
+        lastStageUserInputAtRef.current = performance.now();
+        const pasteMods = keyboardEventModifiersMask(e) | stickyModifiersRef.current;
+        void syncLocalClipboardBeforePaste(hostNow, targetNow, pasteMods, true);
+        return;
+      }
 
       const rawUsage = fullHidKeyboard ? codeToHidUsage(e.code) : ANDROID_HID_MAP[e.code];
       if (rawUsage !== undefined) {
@@ -6281,23 +6682,37 @@ export default function App() {
   );
 
   const handleToggleRotateScreen = useCallback(() => {
-    const nextRot = !cssRotated90Ref.current;
-    const scr = (window.screen as Screen & {
-      orientation?: { lock?: (mode: string) => Promise<void>; unlock?: () => void };
-    })?.orientation;
-    if (scr?.lock) {
-      scr
-        .lock(nextRot ? "landscape" : "portrait")
-        .then(() => {
+    const currentlyNativeLandscape =
+      typeof window !== "undefined" && window.innerWidth > window.innerHeight;
+    const currentlyLandscape = cssRotated90Ref.current || currentlyNativeLandscape;
+    const targetOrient: "landscape" | "portrait" = currentlyLandscape ? "portrait" : "landscape";
+    const fallbackCssRot = targetOrient === "landscape";
+
+    void remoteApi
+      .setMobileScreenOrientation(targetOrient)
+      .then((res) => {
+        if (res.supported) {
           setCssRotated90(false);
-        })
-        .catch(() => {
-          // OS Portrait Lock active or WebView denies screen.orientation.lock -> instant CSS 90° rotation!
-          setCssRotated90(nextRot);
-        });
-    } else {
-      setCssRotated90(nextRot);
-    }
+          return;
+        }
+        const scr = (window.screen as Screen & {
+          orientation?: { lock?: (mode: string) => Promise<void>; unlock?: () => void };
+        })?.orientation;
+        if (scr?.lock) {
+          return scr
+            .lock(targetOrient)
+            .then(() => {
+              setCssRotated90(false);
+            })
+            .catch(() => {
+              setCssRotated90(fallbackCssRot);
+            });
+        }
+        setCssRotated90(fallbackCssRot);
+      })
+      .catch(() => {
+        setCssRotated90(fallbackCssRot);
+      });
   }, []);
 
   const handleApplyStreamQuality = useCallback(
@@ -6796,7 +7211,24 @@ export default function App() {
       knownConnectedRef.current.delete(hostId);
       pendingReconnectRef.current.delete(hostId);
       setHasPendingReconnect(pendingReconnectRef.current.size > 0);
-      void remoteApi.disconnectRemoteHost(hostId).then(refreshHosts);
+      setHostCursorHidden(false);
+      const createdVirtualIds = Array.from(activeVirtualDisplayTargetsRef.current.get(hostId) ?? []);
+      activeVirtualDisplayTargetsRef.current.delete(hostId);
+      if (createdVirtualIds.length === 0) {
+        void remoteApi.disconnectRemoteHost(hostId).then(refreshHosts);
+      } else {
+        void (async () => {
+          for (const vid of createdVirtualIds) {
+            try {
+              await remoteApi.removeRemoteVirtualDisplay(hostId, vid);
+            } catch {
+              // best-effort teardown before socket drop
+            }
+          }
+        })().finally(() => {
+          void remoteApi.disconnectRemoteHost(hostId).then(refreshHosts);
+        });
+      }
     },
     [hosts, lockHostOnExit, restoreSoundOnExit, hostMuted, blackoutEnabled, refreshHosts]
   );
@@ -6918,14 +7350,228 @@ export default function App() {
 
   const isMobileUi = isMobileClient();
 
+  const eligibleSecondDisplayHosts = useMemo(
+    () => buildEligibleSecondDisplayHosts(hosts, cloudNodes, selfDeviceId),
+    [hosts, cloudNodes, selfDeviceId]
+  );
+
+  const handleOpenWirelessSecondDisplay = useCallback(
+    (preferredHostId?: string) => {
+      setWirelessSecondDisplayHostId(preferredHostId ?? activeHostIdRef.current ?? null);
+      setWirelessSecondDisplayOpen(true);
+    },
+    []
+  );
+
+  const handleEnableAndConnectSecondDisplay = useCallback(
+    async (params: WirelessSecondDisplayLaunchParams) => {
+      setWirelessSecondDisplayBusy(true);
+      try {
+        let hostView: ConnectedHostView;
+        if (params.option.connectedHost?.connected) {
+          hostView = params.option.connectedHost;
+        } else if (params.option.cloudNode) {
+          hostView = await remoteApi.smartConnectMeshNode(
+            params.option.cloudNode,
+            "",
+            selectedSelfHostedId || null,
+            selectedOfficialNodeId || null
+          );
+        } else {
+          throw new Error("Host is not connected");
+        }
+        const beforeIds = new Set(hostView.targets.map((tg) => tg.id));
+        let updatedTargets = await remoteApi.createRemoteVirtualDisplay(
+          hostView.host_id,
+          params.width,
+          params.height,
+          params.refreshRate,
+          params.hiDpi,
+          t("secondDisplay.defaultDisplayName")
+        );
+        const pickVirtualTarget = (list: RemoteTargetSummary[]) =>
+          list.find((tg) => tg.capabilities.desktop?.is_virtual && !beforeIds.has(tg.id)) ??
+          list.find((tg) => tg.capabilities.desktop?.is_virtual) ??
+          list.find((tg) => !beforeIds.has(tg.id));
+        let virt = pickVirtualTarget(updatedTargets);
+        if (!virt) {
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            await new Promise((r) => window.setTimeout(r, 280));
+            const refreshedTargets = await remoteApi.refreshHostTargets(hostView.host_id);
+            if (refreshedTargets.length > 0) {
+              updatedTargets = refreshedTargets;
+              virt = pickVirtualTarget(refreshedTargets);
+              if (virt) break;
+            }
+          }
+        }
+        await refreshHosts();
+        if (virt) {
+          trackCreatedVirtualDisplay(hostView.host_id, virt.id);
+          handleSelectStageTarget(
+            { ...hostView, targets: updatedTargets.length > 0 ? updatedTargets : hostView.targets },
+            virt
+          );
+        } else {
+          setSelectedHostId(hostView.host_id);
+          if (hostView.targets[0]) {
+            setSelectedTargetId(hostView.targets[0].id);
+          }
+        }
+        setDesktopTouchMode(params.touchMode);
+        virtualCursorRef.current = {
+          ...virtualCursorRef.current,
+          visible: params.touchMode === "trackpad",
+          dragging: false,
+        };
+        setVirtualCursor(virtualCursorRef.current);
+        if (params.hidePhysicalCursor && params.option.supportsHideHostCursor) {
+          setHostCursorHidden(true);
+          void remoteApi
+            .setRemoteHostCursorHidden(virt?.id ?? hostView.targets[0]?.id, true)
+            .catch(() => {});
+        } else {
+          setHostCursorHidden(false);
+        }
+        setWirelessSecondDisplayOpen(false);
+        setActiveSection("stage");
+        showToast(t("secondDisplay.connectedToast", { name: hostView.host_name }));
+      } catch (err) {
+        showToast(localizeRemoteError(err, t));
+      } finally {
+        setWirelessSecondDisplayBusy(false);
+      }
+    },
+    [
+      handleSelectStageTarget,
+      refreshHosts,
+      selectedOfficialNodeId,
+      selectedSelfHostedId,
+      showToast,
+      t,
+      trackCreatedVirtualDisplay,
+    ]
+  );
+
+  // Native drag-drop + remote file clipboard listeners while connected on stage
+  useEffect(() => {
+    const inStage =
+      (activeSection === "stage" || windowView.kind === "vm") && Boolean(activeHost?.connected);
+    if (!inStage) {
+      setStageDragOver(false);
+      return;
+    }
+    let unlistenDrop: (() => void) | undefined;
+    let unlistenClip: (() => void) | undefined;
+
+    void listen<{
+      kind?: string;
+      paths?: string[];
+      filePaths?: string[];
+    }>("kuku://native-drag-drop", (ev) => {
+      const p = ev.payload;
+      if (!p) return;
+      const kind = String(p.kind ?? "");
+      if (kind === "enter" || kind === "over") {
+        setStageDragOver(true);
+      } else if (kind === "leave" || kind === "cancel") {
+        setStageDragOver(false);
+      } else if (kind === "drop" || (!kind && (p.paths?.length || p.filePaths?.length))) {
+        setStageDragOver(false);
+        const paths = p.paths ?? p.filePaths ?? [];
+        if (paths.length > 0) {
+          void handleDroppedNativePaths(paths);
+        }
+      }
+    }).then((fn) => {
+      unlistenDrop = fn;
+    });
+
+    void listen<{
+      host_id?: string;
+      hostId?: string;
+      target_id?: string;
+      targetId?: string;
+      kind?: string;
+      text?: string;
+      seq?: number;
+      files?: Array<{
+        name?: string;
+        remotePath?: string;
+        remote_path?: string;
+        sizeBytes?: number;
+        size_bytes?: number;
+        isDir?: boolean;
+        is_dir?: boolean;
+      }>;
+    }>("remote-clipboard-updated", (ev) => {
+      const p = ev.payload;
+      if (!p) return;
+      const eventHostId = p.hostId ?? p.host_id;
+      if (eventHostId && activeHostIdRef.current && eventHostId !== activeHostIdRef.current) {
+        return;
+      }
+      const seq = Number(p.seq ?? 0) || 0;
+      if (seq > 0 && seq <= lastSyncedRemoteClipSeqRef.current) return;
+      if (seq > 0) lastSyncedRemoteClipSeqRef.current = seq;
+      const files: RemoteClipboardFileItem[] = Array.isArray(p.files)
+        ? p.files
+            .map((f) => ({
+              name: String(f.name ?? ""),
+              remotePath: String(f.remotePath ?? f.remote_path ?? ""),
+              sizeBytes: Number(f.sizeBytes ?? f.size_bytes ?? 0) || 0,
+              isDir: Boolean(f.isDir ?? f.is_dir),
+            }))
+            .filter((f) => Boolean(f.remotePath))
+        : [];
+      const targetId = p.targetId ?? p.target_id ?? activeTargetIdRef.current ?? undefined;
+      if (files.length > 0) {
+        const totalBytes = files
+          .filter((f) => !f.isDir)
+          .reduce((acc, f) => acc + f.sizeBytes, 0);
+        if (autoClipboardRef.current && !isMobileUi && totalBytes <= 100 * 1024 * 1024) {
+          void remoteApi
+            .syncRemoteClipboardFilesToLocal(
+              targetId,
+              files.map((f) => f.remotePath)
+            )
+            .then((res) => {
+              const cnt = res.stagedPaths.length || files.length;
+              showToast(tFuncRef.current("stage.remoteClipboardAutoCopied", { count: cnt }));
+            })
+            .catch(() => {
+              setPendingRemoteClipboardBanner({ files, totalBytes, targetId });
+            });
+        } else {
+          setPendingRemoteClipboardBanner({ files, totalBytes, targetId });
+        }
+      }
+    }).then((fn) => {
+      unlistenClip = fn;
+    });
+
+    return () => {
+      unlistenDrop?.();
+      unlistenClip?.();
+    };
+  }, [activeHost?.connected, activeSection, handleDroppedNativePaths, isMobileUi, showToast, windowView.kind]);
+
   useEffect(() => {
     if (!isMobileUi) return;
+    const inActiveStage = Boolean(activeSection === "stage" && activeHost?.connected);
     const keepAwake = Boolean(
       (activeSection === "stage" || activeSection === "terminal") && activeHost?.connected
     );
     void remoteApi.setMobileKeepScreenAwake(keepAwake).catch(() => {});
+    void remoteApi.setMobileImmersiveSystemBars(inActiveStage).catch(() => {});
+    if (!inActiveStage) {
+      setCssRotated90(false);
+      void remoteApi.setMobileScreenOrientation("auto").catch(() => {});
+    }
     return () => {
       void remoteApi.setMobileKeepScreenAwake(false).catch(() => {});
+      void remoteApi.setMobileImmersiveSystemBars(false).catch(() => {});
+      void remoteApi.setMobileScreenOrientation("auto").catch(() => {});
     };
   }, [isMobileUi, activeSection, activeHost?.connected]);
 
@@ -7403,6 +8049,31 @@ export default function App() {
         activeHost ? remoteHostUpdateStatusByHost[activeHost.host_id] ?? null : null
       }
       onUpdateRemoteHostUpdateStatus={applyRemoteHostUpdateStatus}
+      hostCursorHidden={hostCursorHidden}
+      onToggleHostCursorHidden={handleToggleHostCursorHidden}
+      onTrackVirtualDisplay={trackCreatedVirtualDisplay}
+      onUntrackVirtualDisplay={untrackCreatedVirtualDisplay}
+      stageDragOver={stageDragOver}
+      onStageHtml5Drop={(files) => {
+        void handleStageHtml5Drop(files);
+      }}
+      onStageDragOverChange={setStageDragOver}
+      stageTransferProgress={stageTransferProgress}
+      onDismissTransferProgress={() => setStageTransferProgress(null)}
+      pendingApkDropPrompt={pendingApkDropPrompt}
+      onResolveApkDropPrompt={(action) => {
+        void handleResolveApkDropPrompt(action);
+      }}
+      pendingRemoteClipboardBanner={pendingRemoteClipboardBanner}
+      onConfirmSyncRemoteClipboard={() => {
+        void handleConfirmSyncRemoteClipboard();
+      }}
+      onDismissRemoteClipboardBanner={() => setPendingRemoteClipboardBanner(null)}
+      onPasteLocalBundleToRemote={() => {
+        if (!activeHost || !activeTarget) return;
+        const pasteMods = activeTarget.capabilities.node_kind === "mac_os_desktop" ? 0x08 : 0x01;
+        void syncLocalClipboardBeforePaste(activeHost, activeTarget, pasteMods, true);
+      }}
     />
   );
 
@@ -8688,6 +9359,17 @@ export default function App() {
         </div>
       )}
 
+      <WirelessSecondDisplayModal
+        open={wirelessSecondDisplayOpen}
+        onClose={() => setWirelessSecondDisplayOpen(false)}
+        t={t}
+        options={eligibleSecondDisplayHosts}
+        initialHostId={wirelessSecondDisplayHostId}
+        isMobile={isMobileUi}
+        busy={wirelessSecondDisplayBusy}
+        onEnableAndConnect={handleEnableAndConnectSecondDisplay}
+      />
+
       {toast && (
         <div
           style={{
@@ -9506,6 +10188,10 @@ export default function App() {
           }}
           localAvatar={localAvatar}
           onOpenAvatarPicker={() => setAvatarPickerOpen(true)}
+          hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
+          onOpenWirelessSecondDisplay={(preferredHostId) =>
+            handleOpenWirelessSecondDisplay(preferredHostId)
+          }
         />
         {sharedModals}
       </div>
@@ -9539,6 +10225,18 @@ export default function App() {
             >
               {theme === "dark" ? <SunIcon size={16} /> : <MoonIcon size={16} />}
             </button>
+            {eligibleSecondDisplayHosts.length > 0 && (
+              <button
+                type="button"
+                className="kr-btn"
+                style={{ width: 34, height: 34, minHeight: 34, padding: 0, borderRadius: 999 }}
+                aria-label={t("secondDisplay.shortBtn")}
+                title={t("secondDisplay.title")}
+                onClick={() => handleOpenWirelessSecondDisplay()}
+              >
+                <WirelessSecondDisplayIcon size={16} />
+              </button>
+            )}
             <button
               type="button"
               className="kr-btn"
@@ -9740,6 +10438,10 @@ export default function App() {
                 .catch((e) => showToast(String(e)));
             }}
             onShowToast={showToast}
+            hasWirelessSecondDisplayTarget={eligibleSecondDisplayHosts.length > 0}
+            onOpenWirelessSecondDisplay={(preferredHostId) =>
+              handleOpenWirelessSecondDisplay(preferredHostId)
+            }
           />
         )}
 
