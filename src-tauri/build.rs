@@ -142,6 +142,20 @@ fn compile_macos_capture() {
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=kuku_macos_capture");
+    // `@available(macOS 13.0, *)` with `-mmacosx-version-min=12.3` emits calls to
+    // `___isPlatformVersionAtLeast` from Clang's `libclang_rt.osx.a`, which `rustc`
+    // omits under `-nodefaultlibs` unless explicitly linked.
+    if let Ok(res_out) = Command::new("clang").arg("--print-resource-dir").output()
+        && res_out.status.success()
+    {
+        let darwin_rt = PathBuf::from(String::from_utf8_lossy(&res_out.stdout).trim())
+            .join("lib")
+            .join("darwin");
+        if darwin_rt.join("libclang_rt.osx.a").is_file() {
+            println!("cargo:rustc-link-search=native={}", darwin_rt.display());
+            println!("cargo:rustc-link-lib=static=clang_rt.osx");
+        }
+    }
     println!("cargo:rustc-link-lib=framework=ScreenCaptureKit");
     println!("cargo:rustc-link-lib=framework=VideoToolbox");
     println!("cargo:rustc-link-lib=framework=CoreGraphics");

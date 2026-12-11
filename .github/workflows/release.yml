@@ -804,6 +804,9 @@ jobs:
           path: artifacts
 
       - name: Stage release files, compute SHA256SUMS.txt & assemble release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.gate-and-ui.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p release-files
@@ -812,13 +815,36 @@ jobs:
             echo "ERROR: Zero release artifacts were produced!" >&2
             exit 1
           fi
+          rm -f release-files/SHA256SUMS.txt
+          PREV_SUMS="$(mktemp)"
+          if gh release download "$TAG" -p "SHA256SUMS.txt" -O "$PREV_SUMS" --clobber >/dev/null 2>&1; then
+            echo "Merging existing SHA256SUMS.txt entries from $TAG for untouched platform assets..."
+          else
+            : > "$PREV_SUMS"
+          fi
           (
             cd release-files
             for f in *; do
               sha256sum "$f" > "${f}.sha256"
             done
-            sha256sum -- * | grep -v '\.sha256$' > SHA256SUMS.txt
+            {
+              sha256sum -- * | grep -v '\.sha256$'
+              python3 - "$PREV_SUMS" <<'PY_MERGE_SUMS'
+          import os, sys
+          prev_path = sys.argv[1]
+          present = set(os.listdir("."))
+          if os.path.isfile(prev_path):
+              with open(prev_path, encoding="utf-8") as fh:
+                  for raw in fh:
+                      parts = raw.strip().split()
+                      if len(parts) >= 2:
+                          fname = parts[-1].lstrip("*")
+                          if fname not in present and not fname.endswith(".sha256") and fname != "SHA256SUMS.txt":
+                              print(f"{parts[0]}  {fname}")
+          PY_MERGE_SUMS
+            } | sort -k2 > SHA256SUMS.txt
           )
+          rm -f "$PREV_SUMS"
           ls -lh release-files/
           cat release-files/SHA256SUMS.txt
 
