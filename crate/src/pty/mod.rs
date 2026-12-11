@@ -1724,7 +1724,7 @@ pub async fn exec_login_shell_command_ext(
     }
 }
 
-/// Samples lightweight OS resource metrics (`CPU`, `RAM`, `Disk`, `Uptime`) for server cards & MCP `kuku_system_state`.
+/// Samples lightweight OS resource metrics (`CPU`, `RAM`, `Disk`, `NIC Rate`, `Uptime`) for server cards & MCP `kuku_system_state`.
 pub fn collect_host_system_telemetry(active_terminals: u32, screen_locked: bool) -> RemoteSystemTelemetry {
     let os_name = detect_os_pretty_name();
     let arch = std::env::consts::ARCH.to_owned();
@@ -1733,7 +1733,8 @@ pub fn collect_host_system_telemetry(active_terminals: u32, screen_locked: bool)
         .map(|n| n.get() as u32)
         .unwrap_or(1);
     let (uptime_secs, cpu_usage_pct, mem_total_bytes, mem_used_bytes) = sample_os_mem_and_load(cpu_cores);
-    let (disk_total_bytes, disk_free_bytes) = sample_root_disk_space();
+    let (disk_total_bytes, disk_free_bytes, disk_label) = sample_root_disk_space();
+    let (net_rx_bps, net_tx_bps) = sample_nic_rates_bps();
 
     RemoteSystemTelemetry {
         os_name,
@@ -1748,6 +1749,9 @@ pub fn collect_host_system_telemetry(active_terminals: u32, screen_locked: bool)
         disk_free_bytes,
         active_terminals,
         screen_locked,
+        net_rx_bps,
+        net_tx_bps,
+        disk_label,
     }
 }
 
@@ -1792,11 +1796,34 @@ fn detect_os_pretty_name() -> String {
     }
     #[cfg(target_os = "macos")]
     {
-        "macOS".to_owned()
+        let mut buf = [0u8; 64];
+        let mut len = buf.len();
+        let name = c"kern.osproductversion";
+        let ver_opt = unsafe {
+            if libc::sysctlbyname(
+                name.as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            ) == 0
+                && len > 0
+            {
+                let end = buf[..len].iter().position(|&b| b == 0).unwrap_or(len);
+                std::str::from_utf8(&buf[..end]).ok().map(|s| s.trim().to_owned())
+            } else {
+                None
+            }
+        };
+        if let Some(v) = ver_opt.filter(|s| !s.is_empty()) {
+            format!("macOS {v}")
+        } else {
+            "macOS".to_owned()
+        }
     }
     #[cfg(target_os = "windows")]
     {
-        "Windows".to_owned()
+        detect_windows_pretty_name()
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     {
@@ -1883,7 +1910,8 @@ fn sample_os_mem_and_load(cpu_cores: u32) -> (u64, f32, u64, u64) {
                 0
             }
         };
-        (uptime, cpu_pct, memsize, memsize / 2)
+        let used_mem = sample_macos_used_memory(memsize);
+        (uptime, cpu_pct, memsize, used_mem)
     }
     #[cfg(target_os = "windows")]
     {
@@ -1906,6 +1934,7 @@ fn sample_os_mem_and_load(cpu_cores: u32) -> (u64, f32, u64, u64) {
             fn GetTickCount64() -> u64;
         }
         let uptime = unsafe { GetTickCount64() / 1000 };
+        let cpu_pct = sample_windows_cpu_pct();
         let mut st = MemoryStatusEx {
             dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
             dw_memory_load: 0,
@@ -1919,9 +1948,9 @@ fn sample_os_mem_and_load(cpu_cores: u32) -> (u64, f32, u64, u64) {
         };
         if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 {
             let used_phys = st.ull_total_phys.saturating_sub(st.ull_avail_phys);
-            (uptime, 0.0, st.ull_total_phys, used_phys)
+            (uptime, cpu_pct, st.ull_total_phys, used_phys)
         } else {
-            (uptime, 0.0, 0, 0)
+            (uptime, cpu_pct, 0, 0)
         }
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -1931,7 +1960,7 @@ fn sample_os_mem_and_load(cpu_cores: u32) -> (u64, f32, u64, u64) {
     }
 }
 
-fn sample_root_disk_space() -> (u64, u64) {
+fn sample_root_disk_space() -> (u64, u64, Option<String>) {
     #[cfg(all(unix, not(any(target_os = "android", target_os = "ios", target_env = "ohos"))))]
     {
         unsafe {
@@ -1947,7 +1976,7 @@ fn sample_root_disk_space() -> (u64, u64) {
                 let total = (st.f_blocks as u64).saturating_mul(frsize);
                 #[allow(clippy::unnecessary_cast)]
                 let free = (st.f_bavail as u64).saturating_mul(frsize);
-                return (total, free);
+                return (total, free, Some("/".to_owned()));
             }
         }
     }
@@ -1973,10 +2002,346 @@ fn sample_root_disk_space() -> (u64, u64) {
         if unsafe { GetDiskFreeSpaceExW(root_w.as_ptr(), &mut avail, &mut total, &mut free_total) }
             != 0
         {
-            return (total, avail);
+            return (total, avail, Some(drive));
         }
     }
-    (0, 0)
+    (0, 0, None)
+}
+
+#[cfg(target_os = "macos")]
+fn sample_macos_used_memory(total_bytes: u64) -> u64 {
+    if total_bytes == 0 {
+        return 0;
+    }
+    unsafe fn read_sysctl_u64(key: &std::ffi::CStr) -> Option<u64> {
+        let mut val32: u32 = 0;
+        let mut val64: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        let rc = unsafe {
+            libc::sysctlbyname(
+                key.as_ptr(),
+                &mut val64 as *mut u64 as *mut libc::c_void,
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 {
+            if len == std::mem::size_of::<u32>() {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        &val64 as *const u64 as *const u8,
+                        &mut val32 as *mut u32 as *mut u8,
+                        4,
+                    );
+                }
+                return Some(val32 as u64);
+            }
+            return Some(val64);
+        }
+        None
+    }
+    let page_size = unsafe { read_sysctl_u64(c"hw.pagesize") }.unwrap_or(16384);
+    let free_pages = unsafe { read_sysctl_u64(c"vm.page_free_count") }.unwrap_or(0);
+    let spec_pages = unsafe { read_sysctl_u64(c"vm.page_speculative_count") }.unwrap_or(0);
+    let reclaim_pages = unsafe { read_sysctl_u64(c"vm.page_purgeable_count") }.unwrap_or(0);
+    let avail = free_pages
+        .saturating_add(spec_pages)
+        .saturating_add(reclaim_pages)
+        .saturating_mul(page_size);
+    if avail > 0 && avail < total_bytes {
+        total_bytes.saturating_sub(avail)
+    } else {
+        total_bytes / 2
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn detect_windows_pretty_name() -> String {
+    #[repr(C)]
+    struct OsVersionInfoExW {
+        dw_os_version_info_size: u32,
+        dw_major_version: u32,
+        dw_minor_version: u32,
+        dw_build_number: u32,
+        dw_platform_id: u32,
+        sz_csd_version: [u16; 128],
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut std::ffi::c_void;
+        fn GetProcAddress(
+            h_module: *mut std::ffi::c_void,
+            lp_proc_name: *const i8,
+        ) -> *const std::ffi::c_void;
+    }
+    let ntdll_w: [u16; 10] = [
+        b'n' as u16,
+        b't' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        b'.' as u16,
+        b'd' as u16,
+        b'l' as u16,
+        b'l' as u16,
+        0,
+    ];
+    unsafe {
+        let hmod = GetModuleHandleW(ntdll_w.as_ptr());
+        if !hmod.is_null() {
+            let proc = GetProcAddress(hmod, c"RtlGetVersion".as_ptr());
+            if !proc.is_null() {
+                let rtl_get_ver: unsafe extern "system" fn(*mut OsVersionInfoExW) -> i32 =
+                    std::mem::transmute(proc);
+                let mut info: OsVersionInfoExW = std::mem::zeroed();
+                info.dw_os_version_info_size = std::mem::size_of::<OsVersionInfoExW>() as u32;
+                if rtl_get_ver(&mut info) == 0 {
+                    if info.dw_build_number >= 26100 {
+                        return "Windows 11 24H2".to_owned();
+                    }
+                    if info.dw_build_number >= 22631 {
+                        return "Windows 11 23H2".to_owned();
+                    }
+                    if info.dw_build_number >= 22000 {
+                        return "Windows 11".to_owned();
+                    }
+                    if info.dw_major_version >= 10 {
+                        return "Windows 10".to_owned();
+                    }
+                }
+            }
+        }
+    }
+    "Windows".to_owned()
+}
+
+#[cfg(target_os = "windows")]
+fn sample_windows_cpu_pct() -> f32 {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    impl FileTime {
+        fn to_u64(self) -> u64 {
+            ((self.high as u64) << 32) | (self.low as u64)
+        }
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemTimes(
+            lp_idle_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+    }
+    static PREV_CPU: std::sync::OnceLock<std::sync::Mutex<(u64, u64, f32)>> =
+        std::sync::OnceLock::new();
+    let mut idle = FileTime::default();
+    let mut kernel = FileTime::default();
+    let mut user = FileTime::default();
+    if unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return 0.0;
+    }
+    let idle_ticks = idle.to_u64();
+    let total_ticks = kernel.to_u64().saturating_add(user.to_u64());
+    let lock = PREV_CPU.get_or_init(|| std::sync::Mutex::new((idle_ticks, total_ticks, 0.0)));
+    if let Ok(mut g) = lock.lock() {
+        let d_total = total_ticks.saturating_sub(g.1);
+        let d_idle = idle_ticks.saturating_sub(g.0);
+        if d_total > 50_000 {
+            let busy = d_total.saturating_sub(d_idle);
+            let pct = ((busy as f64 / d_total as f64) * 100.0) as f32;
+            *g = (idle_ticks, total_ticks, pct.clamp(0.0, 100.0));
+        }
+        return g.2;
+    }
+    0.0
+}
+
+fn sample_raw_nic_octets() -> Option<(u64, u64)> {
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    {
+        let raw = std::fs::read_to_string("/proc/net/dev").ok()?;
+        let mut rx_sum = 0u64;
+        let mut tx_sum = 0u64;
+        for line in raw.lines().skip(2) {
+            let (iface, rest) = line.split_once(':')?;
+            let name = iface.trim();
+            if name == "lo" || name.is_empty() {
+                continue;
+            }
+            let mut cols = rest.split_whitespace();
+            let rx = cols.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let tx = cols.nth(7).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            rx_sum = rx_sum.saturating_add(rx);
+            tx_sum = tx_sum.saturating_add(tx);
+        }
+        Some((rx_sum, tx_sum))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe {
+            let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+            if libc::getifaddrs(&mut addrs) != 0 || addrs.is_null() {
+                return None;
+            }
+            let mut rx_sum = 0u64;
+            let mut tx_sum = 0u64;
+            let mut cur = addrs;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if !ifa.ifa_addr.is_null()
+                    && !ifa.ifa_data.is_null()
+                    && (*ifa.ifa_addr).sa_family as i32 == libc::AF_LINK
+                    && !ifa.ifa_name.is_null()
+                {
+                    let name = std::ffi::CStr::from_ptr(ifa.ifa_name).to_string_lossy();
+                    if !name.starts_with("lo") {
+                        let data = &*(ifa.ifa_data as *const libc::if_data);
+                        rx_sum = rx_sum.saturating_add(data.ifi_ibytes as u64);
+                        tx_sum = tx_sum.saturating_add(data.ifi_obytes as u64);
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(addrs);
+            Some((rx_sum, tx_sum))
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[repr(C)]
+        struct MibIfRow {
+            wsz_name: [u16; 256],
+            dw_index: u32,
+            dw_type: u32,
+            dw_mtu: u32,
+            dw_speed: u32,
+            dw_phys_addr_len: u32,
+            b_phys_addr: [u8; 8],
+            dw_admin_status: u32,
+            dw_oper_status: u32,
+            dw_last_change: u32,
+            dw_in_octets: u32,
+            dw_in_ucast_pkts: u32,
+            dw_in_nucast_pkts: u32,
+            dw_in_discards: u32,
+            dw_in_errors: u32,
+            dw_in_unknown_protos: u32,
+            dw_out_octets: u32,
+            dw_out_ucast_pkts: u32,
+            dw_out_nucast_pkts: u32,
+            dw_out_discards: u32,
+            dw_out_errors: u32,
+            dw_out_qlen: u32,
+            dw_descr_len: u32,
+            b_descr: [u8; 256],
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut std::ffi::c_void;
+            fn GetProcAddress(
+                h_module: *mut std::ffi::c_void,
+                lp_proc_name: *const i8,
+            ) -> *const std::ffi::c_void;
+        }
+        type GetIfTableFn = unsafe extern "system" fn(*mut u8, *mut u32, i32) -> u32;
+        static GET_IF_TABLE: std::sync::OnceLock<Option<GetIfTableFn>> =
+            std::sync::OnceLock::new();
+        let func = (*GET_IF_TABLE.get_or_init(|| unsafe {
+            let dll: Vec<u16> = "iphlpapi.dll\0".encode_utf16().collect();
+            let hmod = LoadLibraryW(dll.as_ptr());
+            if hmod.is_null() {
+                return None;
+            }
+            let p = GetProcAddress(hmod, c"GetIfTable".as_ptr());
+            if p.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*const std::ffi::c_void, GetIfTableFn>(p))
+            }
+        }))?;
+        unsafe {
+            let mut size: u32 = 0;
+            let _ = func(std::ptr::null_mut(), &mut size, 0);
+            if !(4..=4 * 1024 * 1024).contains(&size) {
+                return None;
+            }
+            let mut buf = vec![0u8; size as usize];
+            if func(buf.as_mut_ptr(), &mut size, 0) != 0 {
+                return None;
+            }
+            let num_entries = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+            let row_size = std::mem::size_of::<MibIfRow>();
+            let rows_offset = 4usize;
+            let mut rx_sum = 0u64;
+            let mut tx_sum = 0u64;
+            for i in 0..num_entries {
+                let off = rows_offset + i * row_size;
+                if off + row_size > buf.len() {
+                    break;
+                }
+                let row: MibIfRow =
+                    std::ptr::read_unaligned(buf.as_ptr().add(off) as *const MibIfRow);
+                if row.dw_type != 24 {
+                    rx_sum = rx_sum.saturating_add(row.dw_in_octets as u64);
+                    tx_sum = tx_sum.saturating_add(row.dw_out_octets as u64);
+                }
+            }
+            Some((rx_sum, tx_sum))
+        }
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", not(target_env = "ohos")),
+        target_os = "macos",
+        target_os = "windows"
+    )))]
+    {
+        None
+    }
+}
+
+struct NicRateSample {
+    sampled_at: std::time::Instant,
+    prev_rx: u64,
+    prev_tx: u64,
+    rx_bps: u64,
+    tx_bps: u64,
+}
+
+fn sample_nic_rates_bps() -> (Option<u64>, Option<u64>) {
+    static NIC_STATE: std::sync::OnceLock<std::sync::Mutex<NicRateSample>> =
+        std::sync::OnceLock::new();
+    let Some((rx_now, tx_now)) = sample_raw_nic_octets() else {
+        return (None, None);
+    };
+    let now = std::time::Instant::now();
+    let lock = NIC_STATE.get_or_init(|| {
+        std::sync::Mutex::new(NicRateSample {
+            sampled_at: now,
+            prev_rx: rx_now,
+            prev_tx: tx_now,
+            rx_bps: 0,
+            tx_bps: 0,
+        })
+    });
+    if let Ok(mut g) = lock.lock() {
+        let dt = now.duration_since(g.sampled_at).as_secs_f64();
+        if dt >= 0.45 {
+            let drx = rx_now.saturating_sub(g.prev_rx);
+            let dtx = tx_now.saturating_sub(g.prev_tx);
+            g.rx_bps = (drx as f64 / dt) as u64;
+            g.tx_bps = (dtx as f64 / dt) as u64;
+            g.sampled_at = now;
+            g.prev_rx = rx_now;
+            g.prev_tx = tx_now;
+        }
+        return (Some(g.rx_bps), Some(g.tx_bps));
+    }
+    (Some(0), Some(0))
 }
 
 // ============================================================================

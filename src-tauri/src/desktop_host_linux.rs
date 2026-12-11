@@ -853,20 +853,26 @@ pub(crate) fn map_monitor_point_to_uinput_abs(
     (ux, uy)
 }
 
-/// Returns `true` when the desktop session is Wayland (`XDG_SESSION_TYPE == "wayland"` or pure
-/// `WAYLAND_DISPLAY` without `DISPLAY`), where `/dev/uinput` is Tier 1 ahead of X11 `libXtst`.
+/// Returns `true` when the desktop session is Wayland (`XDG_SESSION_TYPE == "wayland"` or
+/// `WAYLAND_DISPLAY` / `HYPRLAND_INSTANCE_SIGNATURE` / `SWAYSOCK` is active, even when XWayland
+/// also exports `DISPLAY`), where Wayland capture (`grim`) and `/dev/uinput` are Tier 1 and
+/// XWayland's rootless black root window must never be captured.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn should_prefer_uinput_first(
     xdg_session_type: Option<&str>,
     has_wayland: bool,
-    has_x11: bool,
+    _has_x11: bool,
 ) -> bool {
-    if let Some(st) = xdg_session_type
-        && st.trim().eq_ignore_ascii_case("wayland")
-    {
-        return true;
+    if let Some(st) = xdg_session_type {
+        let trimmed = st.trim();
+        if trimmed.eq_ignore_ascii_case("wayland") {
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("x11") && !has_wayland {
+            return false;
+        }
     }
-    has_wayland && !has_x11
+    has_wayland
 }
 
 /// Builds a concise remediation hint when screen capture or GUI input injection is unavailable.
@@ -876,7 +882,7 @@ pub(crate) fn should_prefer_uinput_first(
 pub(crate) fn format_linux_permission_hint(
     has_gui: bool,
     is_wayland: bool,
-    has_x11: bool,
+    _has_x11: bool,
     screen_ok: bool,
     input_ok: bool,
 ) -> Option<String> {
@@ -891,11 +897,7 @@ pub(crate) fn format_linux_permission_hint(
     if is_wayland {
         let mut missing = Vec::new();
         if !screen_ok {
-            if has_x11 {
-                missing.push("install libX11.so.6 or grim (screen capture)");
-            } else {
-                missing.push("install grim (Wayland screen capture)");
-            }
+            missing.push("install grim (Wayland / Hyprland / Sway screen capture)");
         }
         if !input_ok {
             missing.push("grant /dev/uinput access via `sudo usermod -aG input $USER` (then re-login) or install ydotool");
@@ -1540,6 +1542,8 @@ fn has_x11_env() -> bool {
 #[cfg(target_os = "linux")]
 fn has_wayland_env() -> bool {
     non_empty_env("WAYLAND_DISPLAY").is_some()
+        || non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+        || non_empty_env("SWAYSOCK").is_some()
 }
 
 #[cfg(target_os = "linux")]
@@ -1785,12 +1789,188 @@ fn probe_drm_sysfs_monitors_live() -> Vec<DesktopMonitorInfo> {
     parse_drm_sysfs_monitors(&raw_entries)
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_hyprctl_monitors_json(raw_json: &str) -> Vec<DesktopMonitorInfo> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut any_primary = false;
+    for item in &items {
+        if item.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let conn = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Wayland");
+        let phys_w = item.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let phys_h = item.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        if phys_w == 0 || phys_h == 0 {
+            continue;
+        }
+        let scale = item
+            .get("scale")
+            .and_then(|v| v.as_f64())
+            .filter(|s| s.is_finite() && *s >= 0.25 && *s <= 8.0)
+            .unwrap_or(1.0);
+        let transform = item.get("transform").and_then(|v| v.as_u64()).unwrap_or(0);
+        let (eff_phys_w, eff_phys_h) = if transform % 2 == 1 {
+            (phys_h, phys_w)
+        } else {
+            (phys_w, phys_h)
+        };
+        let log_w = ((eff_phys_w as f64) / scale).round().max(64.0) as u32;
+        let log_h = ((eff_phys_h as f64) / scale).round().max(64.0) as u32;
+        let origin_x = item.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let origin_y = item.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let hz = item
+            .get("refreshRate")
+            .and_then(|v| v.as_f64())
+            .map(|r| r.round().clamp(1.0, 500.0) as u32)
+            .unwrap_or(60);
+        let focused = item.get("focused").and_then(|v| v.as_bool()).unwrap_or(false);
+        if focused {
+            any_primary = true;
+        }
+        let idx = out.len();
+        out.push(DesktopMonitorInfo {
+            id: format!("display-{idx}"),
+            name: format!(
+                "Display {} · {conn}{}",
+                idx + 1,
+                if focused { " (Primary)" } else { "" }
+            ),
+            width: log_w,
+            height: log_h,
+            origin_x,
+            origin_y,
+            refresh_rate: hz,
+            is_primary: focused,
+            is_virtual: conn.starts_with("HEADLESS-"),
+            native_id: item
+                .get("id")
+                .and_then(|v| v.as_u64())
+                .unwrap_or_else(|| fnv1a_str_id(conn)),
+        });
+    }
+    if !any_primary && let Some(first) = out.first_mut() {
+        first.is_primary = true;
+        if !first.name.ends_with("(Primary)") {
+            first.name.push_str(" (Primary)");
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_sway_outputs_json(raw_json: &str) -> Vec<DesktopMonitorInfo> {
+    let Ok(serde_json::Value::Array(items)) = serde_json::from_str::<serde_json::Value>(raw_json) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut any_primary = false;
+    for item in &items {
+        if !item.get("active").and_then(|v| v.as_bool()).unwrap_or(true) {
+            continue;
+        }
+        let conn = item
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Wayland");
+        let rect = item.get("rect");
+        let log_w = rect
+            .and_then(|r| r.get("width"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        let log_h = rect
+            .and_then(|r| r.get("height"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as u32;
+        if log_w == 0 || log_h == 0 {
+            continue;
+        }
+        let origin_x = rect
+            .and_then(|r| r.get("x"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let origin_y = rect
+            .and_then(|r| r.get("y"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0) as i32;
+        let hz = item
+            .get("current_mode")
+            .and_then(|m| m.get("refresh"))
+            .and_then(|v| v.as_u64())
+            .map(|mhz| ((mhz as f64) / 1000.0).round().clamp(1.0, 500.0) as u32)
+            .unwrap_or(60);
+        let focused = item.get("focused").and_then(|v| v.as_bool()).unwrap_or(false);
+        if focused {
+            any_primary = true;
+        }
+        let idx = out.len();
+        out.push(DesktopMonitorInfo {
+            id: format!("display-{idx}"),
+            name: format!(
+                "Display {} · {conn}{}",
+                idx + 1,
+                if focused { " (Primary)" } else { "" }
+            ),
+            width: log_w,
+            height: log_h,
+            origin_x,
+            origin_y,
+            refresh_rate: hz,
+            is_primary: focused,
+            is_virtual: conn.starts_with("HEADLESS-"),
+            native_id: fnv1a_str_id(conn),
+        });
+    }
+    if !any_primary && let Some(first) = out.first_mut() {
+        first.is_primary = true;
+        if !first.name.ends_with("(Primary)") {
+            first.name.push_str(" (Primary)");
+        }
+    }
+    out
+}
+
 #[cfg(target_os = "linux")]
 fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
     if !has_gui_session() {
         return Vec::new();
     }
-    if has_x11_env()
+    let wayland = is_wayland_session();
+    if wayland {
+        if (non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some() || command_exists("hyprctl"))
+            && let Some(stdout) =
+                run_command_stdout_bounded("hyprctl", &["monitors", "-j"], Duration::from_millis(650), 256 * 1024)
+        {
+            let parsed = parse_hyprctl_monitors_json(&String::from_utf8_lossy(&stdout));
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+        if (non_empty_env("SWAYSOCK").is_some() || command_exists("swaymsg"))
+            && let Some(stdout) = run_command_stdout_bounded(
+                "swaymsg",
+                &["-t", "get_outputs", "-r"],
+                Duration::from_millis(650),
+                256 * 1024,
+            )
+        {
+            let parsed = parse_sway_outputs_json(&String::from_utf8_lossy(&stdout));
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    if !wayland
+        && has_x11_env()
         && let Some(stdout) =
             run_command_stdout_bounded("xrandr", &["--query"], Duration::from_millis(900), 256 * 1024)
     {
@@ -1800,7 +1980,7 @@ fn query_monitors_uncached() -> Vec<DesktopMonitorInfo> {
             return parsed;
         }
     }
-    if has_x11_env() {
+    if !wayland && has_x11_env() {
         let root_mons = probe_x11_root_monitor();
         if !root_mons.is_empty() {
             return root_mons;
@@ -2041,13 +2221,32 @@ pub fn permission_status() -> DesktopPermissionStatus {
     #[cfg(target_os = "linux")]
     {
         let gui = has_gui_session();
-        let (x11_ok, xtest_ok) = probe_x11_and_xtest_capabilities();
+        let wayland = is_wayland_session();
+        let (x11_ok, xtest_ok) = if wayland {
+            (false, false)
+        } else {
+            probe_x11_and_xtest_capabilities()
+        };
         let uinput_ok = probe_uinput_writable();
         let wayland_capture_ok = has_wayland_env() && command_exists("grim");
-        let cli_input_ok =
-            (has_x11_env() && command_exists("xdotool")) || command_exists("ydotool");
-        let screen_ok = gui && (x11_ok || wayland_capture_ok);
-        let input_ok = gui && (xtest_ok || uinput_ok || cli_input_ok);
+        let cli_input_ok = if wayland {
+            command_exists("ydotool")
+                || (non_empty_env("HYPRLAND_INSTANCE_SIGNATURE").is_some()
+                    && command_exists("hyprctl")
+                    && (command_exists("wlrctl") || command_exists("wtype")))
+        } else {
+            (has_x11_env() && command_exists("xdotool")) || command_exists("ydotool")
+        };
+        let screen_ok = if wayland {
+            gui && wayland_capture_ok
+        } else {
+            gui && (x11_ok || wayland_capture_ok)
+        };
+        let input_ok = if wayland {
+            gui && (uinput_ok || cli_input_ok)
+        } else {
+            gui && (xtest_ok || uinput_ok || cli_input_ok)
+        };
         if gui && !input_ok {
             if !LINUX_INPUT_HINT_LOGGED.swap(true, Ordering::Relaxed)
                 && let Some(hint) = build_linux_permission_hint(screen_ok, false)
@@ -2697,26 +2896,41 @@ fn linux_capture_worker_loop() {
         let tick_start = Instant::now();
         let mut captured_dims: Option<(u32, u32)> = None;
         let mut using_wayland_grim = false;
+        let wayland_sess = is_wayland_session();
 
-        if has_x11_env() {
-            if x11_sess.is_none() {
-                x11_sess = X11CaptureSession::open();
+        // CRITICAL: Under Wayland compositors with XWayland enabled (Hyprland, Sway, KDE, GNOME),
+        // `DISPLAY` is set (`has_x11_env() == true`), and `XShmGetImage` on the XWayland root window
+        // succeeds with zero X11 errors — returning a 100% solid black framebuffer (`RGB = 0,0,0`)!
+        // Therefore, Wayland sessions MUST capture via native Wayland (`grim` / `wlr-screencopy`)
+        // and never touch `X11CaptureSession`.
+        if wayland_sess {
+            x11_sess = None;
+            if let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(&mon) {
+                scratch_rgba = grgba;
+                captured_dims = Some((gw, gh));
+                using_wayland_grim = true;
             }
-            if let Some(ref mut sess) = x11_sess {
-                captured_dims = sess.capture_monitor_into(&mon, &mut scratch_rgba);
-                if captured_dims.is_none() {
-                    // Display connection dropped or root reconfigured: reopen on next tick.
-                    x11_sess = None;
+        } else {
+            if has_x11_env() {
+                if x11_sess.is_none() {
+                    x11_sess = X11CaptureSession::open();
+                }
+                if let Some(ref mut sess) = x11_sess {
+                    captured_dims = sess.capture_monitor_into(&mon, &mut scratch_rgba);
+                    if captured_dims.is_none() {
+                        // Display connection dropped or root reconfigured: reopen on next tick.
+                        x11_sess = None;
+                    }
                 }
             }
-        }
 
-        if captured_dims.is_none()
-            && let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(&mon)
-        {
-            scratch_rgba = grgba;
-            captured_dims = Some((gw, gh));
-            using_wayland_grim = true;
+            if captured_dims.is_none()
+                && let Some((gw, gh, grgba)) = capture_wayland_grim_ppm(&mon)
+            {
+                scratch_rgba = grgba;
+                captured_dims = Some((gw, gh));
+                using_wayland_grim = true;
+            }
         }
 
         if let Some((raw_w, raw_h)) = captured_dims {
@@ -6570,13 +6784,29 @@ DP-2 disconnected (normal left inverted right x axis y axis)
         assert_eq!(ascii_char_to_linux_evdev('_'), Some((12, true)));
         assert_eq!(ascii_char_to_linux_evdev('\n'), Some((28, false)));
 
-        // Session tiering: Wayland (even with XWayland DISPLAY) prefers `/dev/uinput` Tier 1;
-        // pure X11 (`XDG_SESSION_TYPE="x11"`) prefers `libXtst` Tier 1.
+        // Session tiering: Wayland (even with XWayland DISPLAY and unset XDG_SESSION_TYPE, e.g.
+        // Hyprland launched from TTY/greetd) prefers Wayland `grim` + `/dev/uinput` Tier 1;
+        // pure X11 (`XDG_SESSION_TYPE="x11"` without `WAYLAND_DISPLAY`) prefers `libXtst` Tier 1.
         assert!(should_prefer_uinput_first(Some("wayland"), true, true));
         assert!(should_prefer_uinput_first(Some("Wayland"), true, false));
         assert!(should_prefer_uinput_first(None, true, false));
+        assert!(should_prefer_uinput_first(None, true, true));
         assert!(!should_prefer_uinput_first(Some("x11"), false, true));
         assert!(!should_prefer_uinput_first(None, false, true));
+
+        let hypr_json = r#"[
+            {"id":0,"name":"eDP-1","width":3200,"height":2000,"refreshRate":120.00,"x":0,"y":0,"scale":2.0,"transform":0,"focused":true,"disabled":false},
+            {"id":1,"name":"DP-1","width":1920,"height":1080,"refreshRate":60.0,"x":1600,"y":0,"scale":1.0,"transform":1,"focused":false,"disabled":false}
+        ]"#;
+        let hypr_mons = parse_hyprctl_monitors_json(hypr_json);
+        assert_eq!(hypr_mons.len(), 2);
+        assert_eq!(hypr_mons[0].width, 1600);
+        assert_eq!(hypr_mons[0].height, 1000);
+        assert!(hypr_mons[0].is_primary);
+        assert_eq!(hypr_mons[0].name, "Display 1 · eDP-1 (Primary)");
+        assert_eq!(hypr_mons[1].width, 1080);
+        assert_eq!(hypr_mons[1].height, 1920);
+        assert_eq!(hypr_mons[1].origin_x, 1600);
 
         // Multi-monitor `EV_ABS` (`0..=65535`) global compositor coordinate mapping
         let m0 = DesktopMonitorInfo {

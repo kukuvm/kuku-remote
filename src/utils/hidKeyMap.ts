@@ -106,14 +106,138 @@ const CODE_TO_HID: Record<string, number> = {
   ShiftLeft: 0xe1,
   AltLeft: 0xe2,
   MetaLeft: 0xe3,
+  OSLeft: 0xe3,
   ControlRight: 0xe4,
   ShiftRight: 0xe5,
   AltRight: 0xe6,
   MetaRight: 0xe7,
+  OSRight: 0xe7,
+};
+
+const KEY_OR_KEYCODE_FALLBACK: Record<string, [string, number]> = {
+  Escape: ["Escape", 0x29],
+  Esc: ["Escape", 0x29],
+  Enter: ["Enter", 0x28],
+  Tab: ["Tab", 0x2b],
+  Backspace: ["Backspace", 0x2a],
+  Delete: ["Delete", 0x4c],
+  Insert: ["Insert", 0x49],
+  Home: ["Home", 0x4a],
+  End: ["End", 0x4d],
+  PageUp: ["PageUp", 0x4b],
+  PageDown: ["PageDown", 0x4e],
+  ArrowRight: ["ArrowRight", 0x4f],
+  ArrowLeft: ["ArrowLeft", 0x50],
+  ArrowDown: ["ArrowDown", 0x51],
+  ArrowUp: ["ArrowUp", 0x52],
+  CapsLock: ["CapsLock", 0x39],
+  NumLock: ["NumLock", 0x53],
+  ScrollLock: ["ScrollLock", 0x47],
+  ContextMenu: ["ContextMenu", 0x65],
+  " ": ["Space", 0x2c],
+  "-": ["Minus", 0x2d],
+  "_": ["Minus", 0x2d],
+  "=": ["Equal", 0x2e],
+  "+": ["Equal", 0x2e],
+  "[": ["BracketLeft", 0x2f],
+  "{": ["BracketLeft", 0x2f],
+  "]": ["BracketRight", 0x30],
+  "}": ["BracketRight", 0x30],
+  "\\": ["Backslash", 0x31],
+  "|": ["Backslash", 0x31],
+  ";": ["Semicolon", 0x33],
+  ":": ["Semicolon", 0x33],
+  "'": ["Quote", 0x34],
+  '"': ["Quote", 0x34],
+  "`": ["Backquote", 0x35],
+  "~": ["Backquote", 0x35],
+  ",": ["Comma", 0x36],
+  "<": ["Comma", 0x36],
+  ".": ["Period", 0x37],
+  ">": ["Period", 0x37],
+  "/": ["Slash", 0x38],
+  "?": ["Slash", 0x38],
 };
 
 export function codeToHidUsage(code: string): number | undefined {
   return CODE_TO_HID[code];
+}
+
+/**
+ * Resolves a DOM or native-bridged `KeyboardEvent` to `(canonicalCode, usbHidUsage)`, falling back
+ * to `e.key` + `e.keyCode` + `e.location` whenever Android WebView IME blanked `e.code` (`""`).
+ */
+export function resolveKeyboardEventHid(e: {
+  code?: string;
+  key?: string;
+  keyCode?: number;
+  location?: number;
+}): { code: string; usage: number } | undefined {
+  const rawCode = e.code || "";
+  if (rawCode) {
+    const direct = CODE_TO_HID[rawCode];
+    if (direct !== undefined) {
+      return { code: rawCode, usage: direct };
+    }
+  }
+  const key = e.key || "";
+  const isRight = e.location === 2;
+  if (key === "Meta" || key === "OS" || key === "Super" || key === "Win") {
+    return isRight ? { code: "MetaRight", usage: 0xe7 } : { code: "MetaLeft", usage: 0xe3 };
+  }
+  if (key === "Control") {
+    return isRight ? { code: "ControlRight", usage: 0xe4 } : { code: "ControlLeft", usage: 0xe0 };
+  }
+  if (key === "Alt") {
+    return isRight ? { code: "AltRight", usage: 0xe6 } : { code: "AltLeft", usage: 0xe2 };
+  }
+  if (key === "Shift") {
+    return isRight ? { code: "ShiftRight", usage: 0xe5 } : { code: "ShiftLeft", usage: 0xe1 };
+  }
+  if (key.length === 1) {
+    const upper = key.toUpperCase();
+    const cc = upper.charCodeAt(0);
+    if (cc >= 65 && cc <= 90) {
+      const c = `Key${upper}`;
+      return { code: c, usage: CODE_TO_HID[c] };
+    }
+    if (cc >= 48 && cc <= 57) {
+      const c = `Digit${upper}`;
+      return { code: c, usage: CODE_TO_HID[c] };
+    }
+  }
+  if (key.startsWith("F") && key.length <= 3) {
+    const fn = Number(key.slice(1));
+    if (Number.isInteger(fn) && fn >= 1 && fn <= 12) {
+      const c = `F${fn}`;
+      return { code: c, usage: CODE_TO_HID[c] };
+    }
+  }
+  const fb = KEY_OR_KEYCODE_FALLBACK[key];
+  if (fb) {
+    return { code: fb[0], usage: fb[1] };
+  }
+  const kc = e.keyCode ?? 0;
+  if (kc >= 65 && kc <= 90) {
+    const c = `Key${String.fromCharCode(kc)}`;
+    return { code: c, usage: CODE_TO_HID[c] };
+  }
+  if (kc >= 48 && kc <= 57) {
+    const c = `Digit${String.fromCharCode(kc)}`;
+    return { code: c, usage: CODE_TO_HID[c] };
+  }
+  if (kc === 91 || kc === 93 || kc === 224) {
+    return isRight ? { code: "MetaRight", usage: 0xe7 } : { code: "MetaLeft", usage: 0xe3 };
+  }
+  if (kc === 18) return isRight ? { code: "AltRight", usage: 0xe6 } : { code: "AltLeft", usage: 0xe2 };
+  if (kc === 17) return isRight ? { code: "ControlRight", usage: 0xe4 } : { code: "ControlLeft", usage: 0xe0 };
+  if (kc === 16) return isRight ? { code: "ShiftRight", usage: 0xe5 } : { code: "ShiftLeft", usage: 0xe1 };
+  if (kc === 9) return { code: "Tab", usage: 0x2b };
+  if (kc === 27) return { code: "Escape", usage: 0x29 };
+  if (kc === 13) return { code: "Enter", usage: 0x28 };
+  if (kc === 8) return { code: "Backspace", usage: 0x2a };
+  if (kc === 32) return { code: "Space", usage: 0x2c };
+  return undefined;
 }
 
 export const HID_LOCK_CAPS_SYNC = 0x01;

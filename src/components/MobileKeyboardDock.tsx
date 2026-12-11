@@ -263,6 +263,11 @@ function mapDomSpecialKeyToHid(key: string): number | null {
       return 0x51;
     case "ArrowUp":
       return 0x52;
+    case "Meta":
+    case "OS":
+    case "Super":
+    case "Win":
+      return 0xe3;
     default: {
       if (key.startsWith("F") && key.length <= 3) {
         const fnNum = Number(key.slice(1));
@@ -774,9 +779,9 @@ export function MobileKeyboardDock(props: MobileKeyboardDockProps) {
 
   const quickBarModActiveStyle: React.CSSProperties = {
     ...quickBarBtnBaseStyle,
-    background: "linear-gradient(135deg, rgba(99, 102, 241, 0.9), rgba(6, 182, 212, 0.8))",
-    borderColor: "rgba(103, 232, 249, 0.85)",
-    color: "#ffffff",
+    background: "var(--accent-btn-grad, #2563eb)",
+    borderColor: "var(--accent-border, rgba(96, 165, 250, 0.75))",
+    color: "var(--accent-btn-text, #ffffff)",
   };
 
   return (

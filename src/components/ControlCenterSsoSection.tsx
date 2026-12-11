@@ -1,17 +1,18 @@
-import { useEffect, useState } from "react";
-import { remoteApi } from "../api/remote";
+import { useEffect, useRef, useState } from "react";
+import { listenHostEvent, remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   AppSsoChallengeView,
   PublicOAuthProviderBrief,
 } from "../types/remote";
+import { OAuthProviderIcon } from "./OAuthProviderIcon";
 
 interface ControlCenterSsoSectionProps {
   t: (key: string, vars?: Record<string, string | number>) => string;
   cloudUrl?: string | null;
   showDivider?: boolean;
   onShowToast: (msg: string) => void;
-  onSuccess: (session: AccountSessionView, trustMode: string) => void;
+  onSuccess: (session: AccountSessionView, trustMode: string, ticketId?: string) => void;
 }
 
 export function ControlCenterSsoSection({
@@ -25,6 +26,11 @@ export function ControlCenterSsoSection({
   const [challenge, setChallenge] = useState<AppSsoChallengeView | null>(null);
   const [startingCode, setStartingCode] = useState<string | null>(null);
 
+  const onSuccessRef = useRef(onSuccess);
+  onSuccessRef.current = onSuccess;
+  const pollInFlightRef = useRef(false);
+  const completedTicketRef = useRef<string>("");
+
   useEffect(() => {
     let cancelled = false;
     void remoteApi
@@ -37,35 +43,103 @@ export function ControlCenterSsoSection({
       .catch(() => {});
     return () => {
       cancelled = true;
-      void remoteApi.cancelControlAppSsoLogin().catch(() => {});
     };
   }, [cloudUrl]);
 
   useEffect(() => {
-    if (!challenge || challenge.status !== "pending") return;
+    return () => {
+      if (!completedTicketRef.current) {
+        void remoteApi.cancelControlAppSsoLogin().catch(() => {});
+      }
+    };
+  }, []);
+
+  const ticketId = challenge?.ticket_id ?? "";
+  const ticketStatus = challenge?.status ?? "";
+
+  useEffect(() => {
+    if (!ticketId || ticketStatus !== "pending") return;
     let cancelled = false;
-    const timer = window.setInterval(() => {
+    pollInFlightRef.current = false;
+
+    const finishApproved = (res: AppSsoChallengeView) => {
+      if (!res.session || completedTicketRef.current === res.ticket_id) return;
+      completedTicketRef.current = res.ticket_id;
+      setChallenge(null);
+      onSuccessRef.current(res.session, res.trust_mode, res.ticket_id);
+    };
+
+    const pollNow = () => {
+      if (cancelled || pollInFlightRef.current || completedTicketRef.current === ticketId) {
+        return;
+      }
+      pollInFlightRef.current = true;
       void remoteApi
-        .pollControlAppSsoLogin(challenge.ticket_id)
+        .pollControlAppSsoLogin(ticketId)
         .then((res) => {
           if (cancelled) return;
           if (res.status === "approved" && res.session) {
-            setChallenge(null);
-            onSuccess(res.session, res.trust_mode);
+            finishApproved(res);
           } else if (res.status === "expired" || res.status === "cancelled") {
             setChallenge(res);
           }
         })
-        .catch(() => {});
-    }, 1200);
+        .catch(() => {})
+        .finally(() => {
+          pollInFlightRef.current = false;
+        });
+    };
+
+    const onVisibilityChange = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        pollNow();
+      }
+    };
+
+    const timer = window.setInterval(pollNow, 1100);
+    window.addEventListener("focus", pollNow);
+    window.addEventListener("pageshow", pollNow);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    let unlistenWakeup: (() => void) | undefined;
+    let unlistenApproved: (() => void) | undefined;
+    void listenHostEvent("app-sso-wakeup", () => {
+      pollNow();
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenWakeup = fn;
+      })
+      .catch(() => {});
+    void listenHostEvent<AppSsoChallengeView>("account-sso-approved", (ev) => {
+      if (cancelled) return;
+      const res = ev.payload;
+      if (res && res.ticket_id === ticketId && res.status === "approved" && res.session) {
+        finishApproved(res);
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlistenApproved = fn;
+      })
+      .catch(() => {});
+
     return () => {
       cancelled = true;
       window.clearInterval(timer);
+      window.removeEventListener("focus", pollNow);
+      window.removeEventListener("pageshow", pollNow);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      unlistenWakeup?.();
+      unlistenApproved?.();
     };
-  }, [challenge, onSuccess]);
+  }, [ticketId, ticketStatus]);
 
   const handleStart = (providerHint?: string, authScope?: string) => {
-    const tag = authScope ? `${authScope}:${providerHint || "__control__"}` : (providerHint || "__control__");
+    const tag = authScope
+      ? `${authScope}:${providerHint || "__control__"}`
+      : providerHint || "__control__";
+    completedTicketRef.current = "";
     setStartingCode(tag);
     void remoteApi
       .startControlAppSsoLogin(providerHint ?? null, cloudUrl, authScope ?? null)
@@ -121,7 +195,9 @@ export function ControlCenterSsoSection({
             className="kr-btn primary"
             style={{ flex: 1, fontSize: 12 }}
             onClick={() => {
-              void remoteApi.openExternalUrl(challenge.authorize_url).catch((e) => onShowToast(String(e)));
+              void remoteApi
+                .openExternalUrl(challenge.authorize_url)
+                .catch((e) => onShowToast(String(e)));
             }}
           >
             {t("app.ssoReopenBrowserBtn")}
@@ -172,7 +248,13 @@ export function ControlCenterSsoSection({
       <button
         type="button"
         className="kr-btn"
-        style={{ width: "100%", justifyContent: "center", fontWeight: 600, minHeight: 33, fontSize: 12 }}
+        style={{
+          width: "100%",
+          justifyContent: "center",
+          fontWeight: 600,
+          minHeight: 33,
+          fontSize: 12,
+        }}
         disabled={startingCode !== null}
         onClick={() => handleStart(undefined, "kukuvm")}
       >
@@ -203,13 +285,12 @@ export function ControlCenterSsoSection({
               disabled={startingCode !== null}
               onClick={() => handleStart(p.provider_code)}
             >
-              {p.icon_url ? (
-                <img
-                  src={p.icon_url}
-                  alt=""
-                  style={{ width: 14, height: 14, borderRadius: 3, objectFit: "contain" }}
-                />
-              ) : null}
+              <OAuthProviderIcon
+                providerCode={p.provider_code}
+                displayName={p.display_name}
+                iconUrl={p.icon_url}
+                size={15}
+              />
               <span>{p.display_name}</span>
             </button>
           ))}

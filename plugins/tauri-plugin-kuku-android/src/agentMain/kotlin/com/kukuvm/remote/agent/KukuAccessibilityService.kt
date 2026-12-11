@@ -112,6 +112,9 @@ class KukuAccessibilityService : AccessibilityService() {
                 return true
             }
         }
+        if (com.kukuvm.remote.KukuHardwareInputBridge.onAccessibilityKeyEvent(event)) {
+            return true
+        }
         return super.onKeyEvent(event)
     }
 

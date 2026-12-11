@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { copyTextSafe, isIosClient, remoteApi, triggerHapticSafe } from "../api/remote";
+import {
+  copyTextSafe,
+  isIosClient,
+  isWebControllerRuntime,
+  remoteApi,
+  triggerHapticSafe,
+} from "../api/remote";
 import { MoonIcon, ScanConnectIcon, SunIcon } from "./Icons";
 import { resolveEffectiveAvatar, UserAvatar } from "./UserAvatar";
+import { ThemePaletteControls } from "../theme/ThemePalettePopover";
+import type { ThemePreferencesV2 } from "../theme/themeEngine";
 import type {
   AccountSessionView,
   AgentHostStatusView,
@@ -15,6 +23,7 @@ import type {
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
   PublicChangelogEntry,
+  RelayLinkMode,
   RemoteMcpGatewayStatus,
   SecurityAuditRecord,
   SelfHostedRelayNode,
@@ -75,6 +84,8 @@ interface SettingsCenterViewProps {
   locales: Array<{ code: string; nativeName: string }>;
   theme: "dark" | "light";
   setTheme: (next: "dark" | "light") => void;
+  themePrefs?: ThemePreferencesV2;
+  onChangeThemePrefs?: (next: ThemePreferencesV2) => void;
   officialNodes: OfficialRelayNodeCert[];
   selectedOfficialNodeId: string;
   setSelectedOfficialNodeId: (val: string) => void;
@@ -112,6 +123,7 @@ interface SettingsCenterViewProps {
   }) => void;
   onUpdateTerminalAndMcpOptions?: (opts: {
     allowRemoteTerminal?: boolean;
+    allowGuestPowerControl?: boolean;
     mcpAllowed?: boolean;
     mcpAllowTerminalExec?: boolean;
     mcpAllowFileRead?: boolean;
@@ -123,6 +135,7 @@ interface SettingsCenterViewProps {
   onCopyDynamicToken: (token: string) => void;
   onRefreshAgentStatus: () => void;
   onRemoveSelfHostedRelay: (id: string) => void;
+  onUpdateSelfHostedRelayLinkMode?: (id: string, linkMode: RelayLinkMode) => void;
   onOpenAddModal: () => void;
   onOpenAboutFeedback?: (tab: "about" | "feedback" | "history") => void;
   settingsBackHandlerRef?: React.MutableRefObject<(() => boolean) | null>;
@@ -181,9 +194,9 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     locales,
     theme,
     setTheme,
-    officialNodes: _officialNodes,
-    selectedOfficialNodeId: _selectedOfficialNodeId,
-    setSelectedOfficialNodeId: _setSelectedOfficialNodeId,
+    officialNodes,
+    selectedOfficialNodeId,
+    setSelectedOfficialNodeId,
     selfHostedNodes,
     selectedSelfHostedId,
     setSelectedSelfHostedId,
@@ -211,6 +224,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
     onCopyDynamicToken,
     onRefreshAgentStatus,
     onRemoveSelfHostedRelay,
+    onUpdateSelfHostedRelayLinkMode,
     onOpenAddModal,
     onOpenAboutFeedback,
     settingsBackHandlerRef,
@@ -793,7 +807,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             className="kr-me-cell"
             onClick={() => openMobileSubpage("private_net")}
           >
-            <span className="kr-me-cell-icon" style={{ background: "rgba(99, 102, 241, 0.16)", color: "#6366f1" }}>
+            <span className="kr-me-cell-icon" style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}>
               🌐
             </span>
             <span className="kr-me-cell-title">{t("mobile.settingsMenuPrivateNet")}</span>
@@ -836,7 +850,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
             className="kr-me-cell"
             onClick={() => openMobileSubpage("general")}
           >
-            <span className="kr-me-cell-icon" style={{ background: "rgba(139, 92, 246, 0.16)", color: "#8b5cf6" }}>
+            <span className="kr-me-cell-icon" style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}>
               ⚙️
             </span>
             <span className="kr-me-cell-title">{t("mobile.settingsMenuGeneral")}</span>
@@ -1566,6 +1580,64 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     + {t("hosts.addSelfHostedBtn")}
                   </button>
                 </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-secondary)" }}>
+                    {t("hosts.officialNodeSelectLabel")}
+                  </span>
+                  <select
+                    className="kr-input"
+                    value={selectedOfficialNodeId}
+                    onChange={(e) => setSelectedOfficialNodeId(e.target.value)}
+                  >
+                    <option value="">{t("hosts.officialNodeAuto")}</option>
+                    {officialNodes.map((node) => {
+                      const protoTag = node.supports_http_tunnel
+                        ? "WSS + HTTPS"
+                        : node.ws_url.toLowerCase().startsWith("wss://")
+                          ? "WSS"
+                          : "WS";
+                      return (
+                        <option key={node.node_id} value={node.node_id}>
+                          {node.display_name} ({node.region}) · {protoTag}
+                        </option>
+                      );
+                    })}
+                  </select>
+                  {isWebControllerRuntime() && officialNodes.length === 0 && (
+                    <span style={{ fontSize: 11.5, color: "var(--text-muted)", lineHeight: 1.45 }}>
+                      {t("hosts.officialNodeWebBuiltinHint")}
+                    </span>
+                  )}
+                  {selectedOfficialNodeId &&
+                    (() => {
+                      const pickedOfficial = officialNodes.find(
+                        (n) => n.node_id === selectedOfficialNodeId
+                      );
+                      if (!pickedOfficial) return null;
+                      const httpsEndpoint =
+                        pickedOfficial.https_url ??
+                        (pickedOfficial.ws_url.toLowerCase().startsWith("wss://")
+                          ? `https://${pickedOfficial.ws_url.slice("wss://".length)}`
+                          : null);
+                      return (
+                        <div
+                          style={{
+                            fontSize: 11.5,
+                            color: "var(--text-secondary)",
+                            wordBreak: "break-all",
+                            display: "flex",
+                            flexDirection: "column",
+                            gap: 2,
+                          }}
+                        >
+                          <span>WS: {pickedOfficial.ws_url}</span>
+                          {httpsEndpoint && <span>HTTPS: {httpsEndpoint}</span>}
+                        </div>
+                      );
+                    })()}
+                </div>
+
                 <select
                   className="kr-input"
                   value={selectedSelfHostedId}
@@ -1578,28 +1650,89 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                     </option>
                   ))}
                 </select>
-                {selfHostedNodes.map((sh) => (
-                  <div
-                    key={sh.id}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 6,
-                      fontSize: 12,
-                      color: "var(--text-secondary)",
-                    }}
-                  >
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{sh.name}</span>
-                    <button
-                      className="kr-btn danger"
-                      style={{ height: 24, padding: "0 8px" }}
-                      onClick={() => onRemoveSelfHostedRelay(sh.id)}
+                {selfHostedNodes.map((sh) => {
+                  const httpsAddr =
+                    sh.https_url ??
+                    sh.ws_url.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+                  const modeVal: RelayLinkMode = sh.link_mode ?? "auto";
+                  return (
+                    <div
+                      key={sh.id}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        gap: 5,
+                        padding: "7px 9px",
+                        borderRadius: 8,
+                        background: "var(--bg-elevated)",
+                        border: "1px solid var(--border-subtle)",
+                        fontSize: 12,
+                        color: "var(--text-secondary)",
+                      }}
                     >
-                      ×
-                    </button>
-                  </div>
-                ))}
+                      <div
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                        }}
+                      >
+                        <span
+                          style={{
+                            fontWeight: 600,
+                            color: "var(--text-strong)",
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                          }}
+                        >
+                          {sh.name}
+                        </span>
+                        <button
+                          className="kr-btn danger"
+                          style={{ height: 24, padding: "0 8px", flexShrink: 0 }}
+                          onClick={() => onRemoveSelfHostedRelay(sh.id)}
+                        >
+                          ×
+                        </button>
+                      </div>
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: "var(--text-muted)",
+                          wordBreak: "break-all",
+                          fontFamily: "ui-monospace, SFMono-Regular, monospace",
+                        }}
+                      >
+                        {modeVal === "auto" ? `${sh.ws_url} · ${httpsAddr}` : httpsAddr}
+                      </div>
+                      {isWebControllerRuntime() && onUpdateSelfHostedRelayLinkMode && (
+                        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                          <span style={{ fontSize: 11.5, flexShrink: 0 }}>
+                            {t("hosts.relayLinkModeLabel")}:
+                          </span>
+                          <select
+                            className="kr-input"
+                            style={{ height: 28, minHeight: 28, fontSize: 11.5, padding: "0 6px" }}
+                            value={modeVal}
+                            onChange={(e) =>
+                              onUpdateSelfHostedRelayLinkMode(
+                                sh.id,
+                                e.target.value as RelayLinkMode
+                              )
+                            }
+                          >
+                            <option value="auto">{t("hosts.relayLinkModeAuto")}</option>
+                            <option value="https_stream">
+                              {t("hosts.relayLinkModeHttpsStream")}
+                            </option>
+                            <option value="https_poll">{t("hosts.relayLinkModeHttpsPoll")}</option>
+                          </select>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
                 <label
                   style={{
                     display: "flex",
@@ -2463,6 +2596,34 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                           >
                             <div style={{ minWidth: 0 }}>
                               <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                                {t("bento.allowGuestPowerTitle")}
+                              </div>
+                              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                                {t("bento.allowGuestPowerDesc")}
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={Boolean(agentHostStatus.allow_guest_power_control)}
+                              onChange={(e) =>
+                                props.onUpdateTerminalAndMcpOptions?.({
+                                  allowGuestPowerControl: e.target.checked,
+                                })
+                              }
+                            />
+                          </label>
+
+                          <label
+                            style={{
+                              display: "flex",
+                              alignItems: "center",
+                              justifyContent: "space-between",
+                              gap: 8,
+                              cursor: "pointer",
+                            }}
+                          >
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 12.5, fontWeight: 600 }}>
                                 {t("mcpHost.allowMcpTitle")}
                               </div>
                               <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
@@ -3239,7 +3400,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
           {activeMenu === "general" && (
             <div className="kr-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div style={{ fontSize: 14.5, fontWeight: 700 }}>{t("mobile.mePrefsSection")}</div>
-              {!agentHostStatus?.supported && onSaveDeviceName && (
+              {onSaveDeviceName && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                   <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                     {t("kuku.deviceNameLabel")}
@@ -3250,7 +3411,7 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       style={{ flex: 1, minWidth: 0 }}
                       value={deviceNameDraft}
                       onChange={(e) => setDeviceNameDraft(e.target.value)}
-                      placeholder={t("kuku.deviceNamePlaceholder")}
+                      placeholder={agentHostStatus?.host_name || t("kuku.deviceNamePlaceholder")}
                     />
                     <button
                       type="button"
@@ -3279,18 +3440,35 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                   ))}
                 </select>
               </div>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
-                <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-                  {t("mobile.meThemeLabel")}
-                </span>
-                <button
-                  className="kr-btn"
-                  style={{ minWidth: 110 }}
-                  onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+              {props.themePrefs && props.onChangeThemePrefs ? (
+                <div
+                  style={{
+                    marginTop: 4,
+                    paddingTop: 12,
+                    borderTop: "1px solid var(--border-subtle)",
+                  }}
                 >
-                  {theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
-                </button>
-              </div>
+                  <ThemePaletteControls
+                    t={t}
+                    prefs={props.themePrefs}
+                    onChangePrefs={props.onChangeThemePrefs}
+                    showLayoutSwitch={!isMobile}
+                  />
+                </div>
+              ) : (
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                  <span style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+                    {t("mobile.meThemeLabel")}
+                  </span>
+                  <button
+                    className="kr-btn"
+                    style={{ minWidth: 110 }}
+                    onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+                  >
+                    {theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
+                  </button>
+                </div>
+              )}
               <div
                 style={{
                   marginTop: 4,

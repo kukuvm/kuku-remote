@@ -414,11 +414,25 @@ if [[ "$MODE" == "deb" ]]; then
   log_info "Downloading Debian/Ubuntu desktop package (${DEB_FILE})..."
   download_verified_artifact "$DEB_FILE" "$DEB_TMP" 1
   log_info "Installing ${DEB_FILE} via apt/dpkg..."
-  if ! $SUDO apt-get install -y "$DEB_TMP"; then
+  DEB_OK=0
+  if $SUDO apt-get install -y "$DEB_TMP"; then
+    DEB_OK=1
+  else
     $SUDO apt-get update -qq || true
-    $SUDO dpkg -i "$DEB_TMP" || $SUDO apt-get install -f -y
+    if $SUDO dpkg -i "$DEB_TMP" && $SUDO apt-get install -f -y; then
+      DEB_OK=1
+    elif $SUDO apt-get install -f -y && dpkg -s kuku-remote-app >/dev/null 2>&1; then
+      DEB_OK=1
+    fi
   fi
-  log_ok "Installed KuKu Remote Desktop (.deb)."
+  if [[ "$DEB_OK" -eq 1 ]] && command -v kuku-remote-app >/dev/null 2>&1 && kuku-remote-app --version >/dev/null 2>&1; then
+    log_ok "Installed KuKu Remote Desktop (.deb)."
+  else
+    log_warn "Desktop GUI (.deb) lacks compatible GTK/WebKit/GLIBC libraries on this host; rolling back partial dpkg entry and continuing with static musl kuku-remote-agent + systemd service."
+    $SUDO dpkg --purge kuku-remote-app >/dev/null 2>&1 || true
+    $SUDO apt-get install -f -y >/dev/null 2>&1 || true
+    MODE="agent"
+  fi
 elif [[ "$MODE" == "appimage" ]]; then
   APPIMG_FILE="KuKu-Remote-linux-x86_64.AppImage"
   APPIMG_TMP="${TMP_WORK}/${APPIMG_FILE}"

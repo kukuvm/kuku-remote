@@ -217,7 +217,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
   const borderCol = isDark ? "#2d3144" : "#dfe3ee";
   const textStrong = isDark ? "#f4f5fa" : "#151826";
   const textSecondary = isDark ? "#9aa1b8" : "#646a82";
-  const accentText = isDark ? "#818cf8" : "#4f46e5";
+  const accentText = isDark ? "var(--accent-text, #93c5fd)" : "var(--accent-text, #1d4ed8)";
   const subtleBtnBg = isDark ? "#232738" : "#f3f4f9";
   const subtleBtnBorder = isDark ? "#353a52" : "#dcdfec";
   const subtleBtnText = isDark ? "#e2e6f3" : "#30354a";
@@ -279,7 +279,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
               style={{
                 width: 4,
                 height: "100%",
-                background: "linear-gradient(180deg, #f59e0b 0%, #6366f1 100%)",
+                background: "linear-gradient(180deg, #f59e0b 0%, var(--accent, #2563eb) 100%)",
                 flexShrink: 0,
               }}
             />
@@ -428,7 +428,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
             style={{
               width: 4,
               height: "100%",
-              background: "linear-gradient(180deg, #f59e0b 0%, #6366f1 100%)",
+              background: "linear-gradient(180deg, #f59e0b 0%, var(--accent, #2563eb) 100%)",
               flexShrink: 0,
             }}
           />
@@ -571,7 +571,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
             style={{
               width: 4,
               height: "100%",
-              background: "linear-gradient(180deg, #a855f7 0%, #6366f1 52%, #06b6d4 100%)",
+              background: "var(--accent-btn-grad, #2563eb)",
               flexShrink: 0,
             }}
           />
@@ -580,8 +580,8 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
               width: 7,
               height: 7,
               borderRadius: 999,
-              background: "#6366f1",
-              boxShadow: "0 0 0 2px rgba(99, 102, 241, 0.2)",
+              background: "var(--accent, #2563eb)",
+              boxShadow: "0 0 0 2px var(--accent-soft, rgba(37, 99, 235, 0.2))",
               flexShrink: 0,
             }}
           />
@@ -651,7 +651,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
           style={{
             width: 4,
             height: "100%",
-            background: "linear-gradient(180deg, #a855f7 0%, #6366f1 52%, #06b6d4 100%)",
+            background: "var(--accent-btn-grad, #2563eb)",
             flexShrink: 0,
           }}
         />
@@ -662,7 +662,7 @@ export function HostGuardFloatingWindow({ t }: { t: TranslateFn }) {
             height: 24,
             borderRadius: 6,
             background: isDark
-              ? "rgba(99, 102, 241, 0.18)"
+              ? "var(--accent-soft, rgba(37, 99, 235, 0.18))"
               : "rgba(99, 102, 241, 0.10)",
             color: accentText,
             display: "inline-flex",
@@ -859,7 +859,7 @@ export function InAppHostGuardStrip({
           ? undefined
           : activePending
           ? "3.5px solid #f59e0b"
-          : "3.5px solid #6366f1",
+          : "3.5px solid var(--accent, #2563eb)",
         boxShadow: "var(--shadow-lg)",
         display: "flex",
         alignItems: "center",
@@ -871,15 +871,15 @@ export function InAppHostGuardStrip({
         margin: "8px 14px 0",
         padding: collapsed ? "6px 10px" : "8px 12px",
         borderRadius: collapsed ? 999 : 8,
-        background: "var(--accent-soft, rgba(99, 102, 241, 0.08))",
+        background: "var(--accent-soft, rgba(37, 99, 235, 0.08))",
         border: activePending
           ? "1px solid rgba(245, 158, 11, 0.45)"
-          : "1px solid var(--accent-border, rgba(99, 102, 241, 0.28))",
+          : "1px solid var(--accent-border, rgba(37, 99, 235, 0.28))",
         borderLeft: collapsed
           ? undefined
           : activePending
           ? "3px solid #f59e0b"
-          : "3px solid #6366f1",
+          : "3px solid var(--accent, #2563eb)",
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
@@ -1074,8 +1074,8 @@ export function InAppHostGuardStrip({
               width: 7,
               height: 7,
               borderRadius: 999,
-              background: "#6366f1",
-              boxShadow: "0 0 0 2px rgba(99, 102, 241, 0.2)",
+              background: "var(--accent, #2563eb)",
+              boxShadow: "0 0 0 2px var(--accent-soft, rgba(37, 99, 235, 0.2))",
               flexShrink: 0,
             }}
           />
@@ -1124,8 +1124,8 @@ export function InAppHostGuardStrip({
             width: 8,
             height: 8,
             borderRadius: 999,
-            background: "#6366f1",
-            boxShadow: "0 0 0 2px rgba(99, 102, 241, 0.2)",
+            background: "var(--accent, #2563eb)",
+            boxShadow: "0 0 0 2px var(--accent-soft, rgba(37, 99, 235, 0.2))",
             flexShrink: 0,
           }}
         />

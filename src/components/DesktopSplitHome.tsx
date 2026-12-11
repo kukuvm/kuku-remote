@@ -23,13 +23,36 @@ import {
   useCustomDeviceGroups,
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
-import { GroupFolderIcon, KukuLogo, MoonIcon, SearchIcon, SunIcon, WirelessSecondDisplayIcon } from "./Icons";
+import { GroupFolderIcon, KukuLogo, SearchIcon, WirelessSecondDisplayIcon } from "./Icons";
 import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "./WirelessSecondDisplayModal";
+import {
+  BentoDeviceHomeView,
+  WorkbenchDeviceManagerView,
+  WorkbenchPlatformTile,
+  WorkbenchToolboxView,
+  type WorkbenchDeviceItem,
+  type WorkbenchPlatformKind,
+} from "./BentoDeviceWorkbench";
+import { ThemeToolbarPopoverButton } from "../theme/ThemePalettePopover";
+import type { ThemePreferencesV2 } from "../theme/themeEngine";
+import {
+  formatRelativeOfflineAgo,
+  type DeviceUserMetaMap,
+} from "../utils/deviceMetadata";
 
 export interface DesktopSplitHomeProps {
   t: (key: string, params?: Record<string, string | number>) => string;
+  language?: string;
   theme: "dark" | "light";
   onToggleTheme: () => void;
+  themePrefs: ThemePreferencesV2;
+  onChangeThemePrefs: (next: ThemePreferencesV2) => void;
+  deviceMetaMap: DeviceUserMetaMap;
+  onSetDeviceRemark: (deviceId: string, remark: string) => void;
+  onToggleDeviceFavorite: (deviceId: string) => void;
+  onOpenChangelog?: () => void;
+  onOpenAnnouncements?: () => void;
+  onStartControlWithRecording?: (hostId: string, target: RemoteTargetSummary) => void;
   displayVersion: string;
   activeSection:
     | "devices"
@@ -62,6 +85,7 @@ export interface DesktopSplitHomeProps {
   onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
   onOpenSettings: () => void;
   onOpenFeedback: () => void;
+  onSaveDeviceName?: (deviceName: string | null) => void;
   onSignOut?: () => void;
   onEnterVmControl: (hostId: string, target: RemoteTargetSummary, viewOnly?: boolean) => void;
   onEnterCloudTarget: (
@@ -112,37 +136,22 @@ export interface DesktopSplitHomeProps {
   onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
 }
 
-type SidebarItem =
-  | {
-      key: string;
-      group: "my" | "vm";
-      kind: "connected";
-      host: ConnectedHostView;
-      target: RemoteTargetSummary;
-      platformKind: "windows" | "macos" | "linux" | "android" | "harmony" | "vm";
-      title: string;
-      online: boolean;
-      controlledBySelf: boolean;
-    }
-  | {
-      key: string;
-      group: "my" | "vm";
-      kind: "cloud";
-      node: MeshNodeSummary;
-      target: RemoteTargetSummary | null;
-      platformKind: "windows" | "macos" | "linux" | "android" | "harmony" | "vm";
-      title: string;
-      online: boolean;
-      hostDisabled: boolean;
-    };
+type SidebarItem = WorkbenchDeviceItem;
 
 function detectPlatformKind(
   osPlatform: string,
   nodeKind?: string | null,
-  isVm = false
-): "windows" | "macos" | "linux" | "android" | "harmony" | "vm" {
+  isVm = false,
+  displayName = ""
+): WorkbenchPlatformKind {
   if (isVm || nodeKind === "kuku_vm_instance") return "vm";
-  const p = osPlatform.toLowerCase();
+  const p = `${osPlatform} ${displayName}`.toLowerCase();
+  if (p.includes("kuku web") || p.includes("(edge)") || p.includes("(chrome)") || p.includes("(safari)")) {
+    return "web";
+  }
+  if (p.includes("iphone") || p.includes("ipad") || p.includes("ios")) {
+    return "ios";
+  }
   if (
     nodeKind === "harmony_os_mobile" ||
     nodeKind === "harmony_os_desktop" ||
@@ -171,97 +180,10 @@ function PlatformBadgeIcon({
   kind,
   size = 32,
 }: {
-  kind: "windows" | "macos" | "linux" | "android" | "harmony" | "vm";
+  kind: WorkbenchPlatformKind;
   size?: number;
 }) {
-  const iconSz = Math.round(size * 0.56);
-  if (kind === "vm") {
-    return <KukuLogo size={size} />;
-  }
-  const bg =
-    kind === "windows"
-      ? "rgba(99, 102, 241, 0.12)"
-      : kind === "macos"
-      ? "rgba(168, 85, 247, 0.11)"
-      : kind === "harmony"
-      ? "rgba(14, 165, 233, 0.13)"
-      : kind === "android"
-      ? "rgba(6, 182, 212, 0.12)"
-      : "rgba(99, 102, 241, 0.1)";
-  const fg =
-    kind === "windows"
-      ? "var(--accent)"
-      : kind === "macos"
-      ? "#a855f7"
-      : kind === "harmony"
-      ? "#0284c7"
-      : kind === "android"
-      ? "#06b6d4"
-      : "var(--accent)";
-
-  return (
-    <div
-      style={{
-        width: size,
-        height: size,
-        borderRadius: Math.round(size * 0.26),
-        background: bg,
-        color: fg,
-        display: "inline-flex",
-        alignItems: "center",
-        justifyContent: "center",
-        flexShrink: 0,
-      }}
-    >
-      {kind === "windows" ? (
-        <svg width={iconSz} height={iconSz} viewBox="0 0 24 24" fill="currentColor">
-          <path d="M3 4.5L10.8 3.4V11.2H3V4.5ZM12 3.2L21 2V11.2H12V3.2ZM3 12.6H10.8V20.4L3 19.3V12.6ZM12 12.6H21V22L12 20.7V12.6Z" />
-        </svg>
-      ) : kind === "harmony" ? (
-        <svg
-          width={iconSz}
-          height={iconSz}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-        >
-          <circle cx="12" cy="10" r="6" />
-          <line x1="6.5" y1="19.5" x2="17.5" y2="19.5" />
-        </svg>
-      ) : kind === "android" ? (
-        <svg
-          width={iconSz}
-          height={iconSz}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="6" y="2.5" width="12" height="19" rx="2.4" />
-          <line x1="10" y1="18.5" x2="14" y2="18.5" />
-        </svg>
-      ) : (
-        <svg
-          width={iconSz}
-          height={iconSz}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.85"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-        >
-          <rect x="2.5" y="4" width="19" height="13" rx="2" />
-          <line x1="8" y1="20" x2="16" y2="20" />
-          <line x1="12" y1="17" x2="12" y2="20" />
-        </svg>
-      )}
-    </div>
-  );
+  return <WorkbenchPlatformTile kind={kind} size={size} />;
 }
 
 function formatDurationShort(connectedAtMs: number, nowMs: number): string {
@@ -274,8 +196,15 @@ function formatDurationShort(connectedAtMs: number, nowMs: number): string {
 export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const {
     t,
-    theme,
-    onToggleTheme,
+    language = "zh-CN",
+    themePrefs,
+    onChangeThemePrefs,
+    deviceMetaMap,
+    onSetDeviceRemark,
+    onToggleDeviceFavorite,
+    onOpenChangelog,
+    onOpenAnnouncements,
+    onStartControlWithRecording,
     displayVersion,
     activeSection,
     onChangeSection,
@@ -300,6 +229,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
     onOpenAuthModal,
     onOpenSettings,
     onOpenFeedback,
+    onSaveDeviceName,
     onSignOut,
     onEnterVmControl,
     onEnterCloudTarget,
@@ -327,7 +257,14 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   const isMacClient =
     typeof navigator !== "undefined" && /macintosh|mac os x/i.test(navigator.userAgent);
 
-  const [paneMode, setPaneMode] = useState<"device" | "assist">("device");
+  const [paneMode, setPaneMode] = useState<"device" | "manager" | "assist" | "toolbox">("device");
+  const [mgrRemarkModal, setMgrRemarkModal] = useState<{
+    deviceId: string;
+    rawTitle: string;
+    draft: string;
+  } | null>(null);
+  const [editingSelfName, setEditingSelfName] = useState(false);
+  const [selfNameDraft, setSelfNameDraft] = useState("");
   const [selectedItemKey, setSelectedItemKey] = useState<string | null>(null);
   const [collapsedSec, setCollapsedSec] = useState<Record<string, boolean>>({});
   const [groupModalOpen, setGroupModalOpen] = useState(false);
@@ -368,8 +305,8 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
   }, [userMenuOpen, moreMenuOpen]);
 
   useEffect(() => {
-    if ((agentHostStatus?.active_controllers?.length ?? 0) === 0) return;
-    const id = window.setInterval(() => setNowTickMs(Date.now()), 1000);
+    const intervalMs = (agentHostStatus?.active_controllers?.length ?? 0) > 0 ? 1000 : 30_000;
+    const id = window.setInterval(() => setNowTickMs(Date.now()), intervalMs);
     return () => window.clearInterval(id);
   }, [agentHostStatus?.active_controllers?.length]);
 
@@ -388,14 +325,21 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       const vmHost = isVmEntry(h.targets);
       if (vmHost) {
         for (const tg of h.targets) {
+          const devId = `${h.host_id}:${tg.id}`;
+          const meta = deviceMetaMap[devId] ?? deviceMetaMap[h.host_id];
+          const rawTitle = tg.name || h.host_name;
           out.push({
             key: `dev:${h.host_id}:${tg.id}`,
+            deviceId: devId,
             group: "vm",
             kind: "connected",
             host: h,
             target: tg,
             platformKind: "vm",
-            title: tg.name || h.host_name,
+            rawTitle,
+            displayTitle: meta?.remark || rawTitle,
+            remark: meta?.remark,
+            favorite: Boolean(meta?.favorite),
             online: tg.status === "running" || tg.status === "online",
             controlledBySelf: true,
           });
@@ -435,14 +379,24 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             },
           },
         };
+        const meta = deviceMetaMap[h.host_id];
         out.push({
           key: `dev:${h.host_id}:primary`,
+          deviceId: h.host_id,
           group: "my",
           kind: "connected",
           host: h,
           target: primary,
-          platformKind: detectPlatformKind(h.host_platform, primary.capabilities.node_kind, false),
-          title: h.host_name,
+          platformKind: detectPlatformKind(
+            h.host_platform,
+            primary.capabilities.node_kind,
+            false,
+            h.host_name
+          ),
+          rawTitle: h.host_name,
+          displayTitle: meta?.remark || h.host_name,
+          remark: meta?.remark,
+          favorite: Boolean(meta?.favorite),
           online: true,
           controlledBySelf: true,
         });
@@ -460,42 +414,64 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       const vmHost = isVmEntry(n.targets, n.node_kind);
       if (vmHost && n.targets.length > 0) {
         for (const tg of n.targets) {
+          const devId = `${n.device_id}:${tg.id}`;
+          const meta = deviceMetaMap[devId] ?? deviceMetaMap[n.device_id];
+          const rawTitle = tg.name || n.display_name;
           out.push({
             key: `dev:${n.device_id}:${tg.id}`,
+            deviceId: devId,
             group: "vm",
             kind: "cloud",
             node: n,
             target: tg,
             platformKind: "vm",
-            title: tg.name || n.display_name,
+            rawTitle,
+            displayTitle: meta?.remark || rawTitle,
+            remark: meta?.remark,
+            favorite: Boolean(meta?.favorite),
             online: n.online && (tg.status === "running" || tg.status === "online"),
             hostDisabled: false,
+            lastSeenMs: n.last_seen_ms,
           });
         }
       } else {
-        const pKind = detectPlatformKind(n.os_platform, n.node_kind, vmHost);
+        const pKind = detectPlatformKind(n.os_platform, n.node_kind, vmHost, n.display_name);
+        const meta = deviceMetaMap[n.device_id];
         out.push({
           key: `dev:${n.device_id}:primary`,
+          deviceId: n.device_id,
           group: vmHost ? "vm" : "my",
           kind: "cloud",
           node: n,
           target: n.targets[0] ?? null,
           platformKind: pKind,
-          title: n.display_name,
+          rawTitle: n.display_name,
+          displayTitle: meta?.remark || n.display_name,
+          remark: meta?.remark,
+          favorite: Boolean(meta?.favorite),
           online: n.online,
           hostDisabled: n.online && n.krp_port <= 0 && pKind !== "vm",
+          lastSeenMs: n.last_seen_ms,
         });
       }
     }
 
     return out;
-  }, [hosts, cloudNodes, selfDeviceId, account?.device_id]);
+  }, [hosts, cloudNodes, selfDeviceId, account?.device_id, deviceMetaMap]);
 
   const filteredItems = useMemo(
     () =>
       sidebarItems.filter((item) => {
         if (!q) return true;
-        return item.title.toLowerCase().includes(q);
+        const ipTxt =
+          item.kind === "connected"
+            ? item.host.addr
+            : item.node.lan_addrs.join(" ");
+        return (
+          item.displayTitle.toLowerCase().includes(q) ||
+          item.rawTitle.toLowerCase().includes(q) ||
+          ipTxt.toLowerCase().includes(q)
+        );
       }),
     [sidebarItems, q]
   );
@@ -510,7 +486,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
       const id = item.kind === "connected" ? item.host.host_id : item.node.device_id;
       if (!seen.has(id)) {
         seen.add(id);
-        list.push({ id, name: item.title });
+        list.push({ id, name: item.displayTitle });
       }
     }
     return list;
@@ -682,122 +658,183 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           if (f) void handlePickedApkFile(f);
         }}
       />
-      {/* 1. Context-Aware 52px Top Toolbar (`SplitHomeToolbar`) */}
+      {/* 1. Unified 54px Top Workbench Header (`6-Slot Primary Tabs` + `Global Utility Cluster`) */}
       <header
         className="kr-pro-home-toolbar"
-        style={{ paddingLeft: isMacClient ? 78 : 16 }}
+        style={{ paddingLeft: isMacClient ? 78 : 16, height: 54 }}
         data-tauri-drag-region
       >
-        <div className="kr-pro-home-toolbar-left">
-          <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-            <button
-              type="button"
-              className="kr-pro-tb-icon"
-              title={t("proHome.toolbarBack")}
-              disabled={activeSection === "devices" && paneMode === "device"}
-              onClick={() => {
-                if (activeSection !== "devices") {
-                  onChangeSection("devices");
-                } else {
-                  setPaneMode("device");
-                }
-              }}
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <polyline points="15 18 9 12 15 6" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              className="kr-pro-tb-icon"
-              title={t("proHome.toolbarRefresh")}
-              onClick={onRefreshSync}
-            >
-              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-                <polyline points="21 3 21 9 15 9" />
-              </svg>
-            </button>
+        <div
+          className="kr-pro-home-toolbar-left"
+          style={{ gap: 18, minWidth: 0 }}
+          data-tauri-drag-region
+        >
+          <div
+            style={{ display: "inline-flex", alignItems: "center", gap: 8, flexShrink: 0 }}
+            data-tauri-drag-region
+          >
+            <KukuLogo size={24} />
+            <span className="kr-pro-tb-brand" data-tauri-drag-region>
+              {t("app.brand")}
+            </span>
           </div>
 
-          {activeSection === "transfer" || activeSection === "wall" ? (
-            <div className="kr-pro-tb-context-pill">
-              <span style={{ fontWeight: 600 }}>
-                {activeSection === "wall"
-                  ? t("proHome.toolbarWall")
-                  : t("proHome.toolbarTransfer")}
-              </span>
-              <button
-                type="button"
-                className="kr-pro-tb-backhome"
-                onClick={() => onChangeSection("devices")}
-              >
-                {t("proHome.toolbarBackHome")}
-              </button>
-            </div>
-          ) : (
-            <div
-              style={{ display: "inline-flex", alignItems: "center", gap: 8 }}
-              data-tauri-drag-region
-            >
-              <KukuLogo size={22} />
-              <span className="kr-pro-tb-brand" data-tauri-drag-region>
-                {t("app.brand")}
-              </span>
-            </div>
-          )}
-        </div>
-
-        <div style={{ flex: 1, height: "100%" }} data-tauri-drag-region />
-
-        <div className="kr-pro-home-toolbar-right">
-          {hasWirelessSecondDisplayTarget && onOpenWirelessSecondDisplay && (
+          <nav className="kr-wb-nav-tabs" aria-label="Primary Navigation">
+            {/* Tab 1: Home */}
             <button
               type="button"
-              className="kr-pro-tb-action"
-              title={t("secondDisplay.title")}
-              onClick={() => onOpenWirelessSecondDisplay(undefined)}
+              className={`kr-wb-nav-tab${
+                activeSection === "devices" && paneMode === "device" ? " active" : ""
+              }`}
+              onClick={() => {
+                onChangeSection("devices");
+                setPaneMode("device");
+              }}
             >
-              <WirelessSecondDisplayIcon size={15} />
-              <span>{t("secondDisplay.shortBtn")}</span>
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.95" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M3 9.5L12 3l9 6.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1V9.5z" />
+              </svg>
+              <span>{t("bento.navHome")}</span>
             </button>
-          )}
 
-          <button
-            type="button"
-            className={`kr-pro-tb-action${activeSection === "wall" ? " active" : ""}`}
-            onClick={() => onChangeSection(activeSection === "wall" ? "devices" : "wall")}
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-              <rect x="3" y="3" width="8" height="8" rx="1.5" />
-              <rect x="13" y="3" width="8" height="8" rx="1.5" />
-              <rect x="3" y="13" width="8" height="8" rx="1.5" />
-              <rect x="13" y="13" width="8" height="8" rx="1.5" />
-            </svg>
-            <span>{t("proHome.toolbarWall")}</span>
-            {wallCount > 0 && <span className="kr-pro-tb-count">{wallCount}</span>}
-          </button>
+            {/* Tab 2: Device Management */}
+            <button
+              type="button"
+              className={`kr-wb-nav-tab${
+                activeSection === "devices" && paneMode === "manager" ? " active" : ""
+              }`}
+              onClick={() => {
+                onChangeSection("devices");
+                setPaneMode("manager");
+              }}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="2" y="4" width="20" height="13" rx="2" />
+                <line x1="8" y1="20" x2="16" y2="20" />
+                <line x1="12" y1="17" x2="12" y2="20" />
+              </svg>
+              <span>{t("bento.navDeviceMgr")}</span>
+            </button>
 
-          <button
-            type="button"
-            className={`kr-pro-tb-action${activeSection === "transfer" ? " active" : ""}`}
-            onClick={() => onChangeSection(activeSection === "transfer" ? "devices" : "transfer")}
-          >
-            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
-            </svg>
-            <span>{t("proHome.toolbarTransfer")}</span>
-          </button>
+            {/* Tab 3: Remote Connect (Assist) */}
+            <button
+              type="button"
+              className={`kr-wb-nav-tab${
+                activeSection === "devices" && paneMode === "assist" ? " active" : ""
+              }`}
+              onClick={() => {
+                onChangeSection("devices");
+                setPaneMode("assist");
+              }}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="4" width="18" height="12" rx="2" />
+                <path d="M8 20h8" />
+                <path d="M10 10h4" />
+              </svg>
+              <span>{t("bento.navRemoteConnect")}</span>
+            </button>
 
+            {/* Tab 4: File Transfer */}
+            <button
+              type="button"
+              className={`kr-wb-nav-tab${activeSection === "transfer" ? " active" : ""}`}
+              onClick={() =>
+                onChangeSection(activeSection === "transfer" ? "devices" : "transfer")
+              }
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z" />
+              </svg>
+              <span>{t("proHome.toolbarTransfer")}</span>
+            </button>
+
+            {/* Tab 5: Screen Wall */}
+            <button
+              type="button"
+              className={`kr-wb-nav-tab${activeSection === "wall" ? " active" : ""}`}
+              onClick={() => onChangeSection(activeSection === "wall" ? "devices" : "wall")}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="3" y="3" width="8" height="8" rx="1.5" />
+                <rect x="13" y="3" width="8" height="8" rx="1.5" />
+                <rect x="3" y="13" width="8" height="8" rx="1.5" />
+                <rect x="13" y="13" width="8" height="8" rx="1.5" />
+              </svg>
+              <span>{t("proHome.toolbarWall")}</span>
+              {wallCount > 0 && <span className="kr-wb-nav-badge">{wallCount}</span>}
+            </button>
+
+            {/* Tab 6: Toolbox */}
+            <button
+              type="button"
+              className={`kr-wb-nav-tab${
+                activeSection === "terminal" ||
+                (activeSection === "devices" && paneMode === "toolbox")
+                  ? " active"
+                  : ""
+              }`}
+              onClick={() => {
+                onChangeSection("devices");
+                setPaneMode("toolbox");
+              }}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                <rect x="2" y="7" width="20" height="14" rx="2" />
+                <path d="M16 7V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v2" />
+                <line x1="12" y1="12" x2="12" y2="16" />
+                <line x1="10" y1="14" x2="14" y2="14" />
+              </svg>
+              <span>{t("bento.navToolbox")}</span>
+            </button>
+          </nav>
+        </div>
+
+        <div style={{ flex: 1, height: "100%", minWidth: 12 }} data-tauri-drag-region />
+
+        <div className="kr-pro-home-toolbar-right">
+          {/* Custom Theme & Palette Popover */}
+          <ThemeToolbarPopoverButton
+            t={t}
+            prefs={themePrefs}
+            onChangePrefs={onChangeThemePrefs}
+          />
+
+          {/* Official Notifications Bell */}
           <button
             type="button"
             className="kr-pro-tb-icon"
-            title={theme === "dark" ? t("app.themeLight") : t("app.themeDark")}
-            onClick={onToggleTheme}
+            style={{ position: "relative" }}
+            title={t("proHome.menuAnnouncements")}
+            onClick={() => {
+              if (onOpenAnnouncements) {
+                onOpenAnnouncements();
+              } else {
+                onOpenSettings();
+              }
+            }}
           >
-            {theme === "dark" ? <SunIcon size={15} /> : <MoonIcon size={15} />}
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+              <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+            </svg>
+            {unreadNotices > 0 && (
+              <span
+                style={{
+                  position: "absolute",
+                  top: 5,
+                  right: 5,
+                  width: 7,
+                  height: 7,
+                  borderRadius: 999,
+                  background: "#ef4444",
+                  border: "1.5px solid var(--bg-chrome)",
+                }}
+              />
+            )}
           </button>
 
+          {/* Help & Feedback */}
           <button
             type="button"
             className="kr-pro-tb-icon"
@@ -808,6 +845,19 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               <circle cx="12" cy="12" r="9.5" />
               <path d="M9.3 9a2.8 2.8 0 0 1 5.3 1c0 1.8-2.6 2.3-2.6 3.8" />
               <circle cx="12" cy="17.3" r="0.8" fill="currentColor" />
+            </svg>
+          </button>
+
+          {/* Settings Gear */}
+          <button
+            type="button"
+            className={`kr-pro-tb-icon${activeSection === "settings" ? " active" : ""}`}
+            title={t("proHome.footerSettings")}
+            onClick={onOpenSettings}
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
+              <circle cx="12" cy="12" r="3" />
+              <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
             </svg>
           </button>
 
@@ -1016,11 +1066,19 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                               setPaneMode("device");
                               setSelectedItemKey(item.key);
                             }}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              setMgrRemarkModal({
+                                deviceId: item.deviceId,
+                                rawTitle: item.rawTitle,
+                                draft: item.remark ?? "",
+                              });
+                            }}
                             onDoubleClick={() => handlePrimaryEnter(item, false)}
                           >
                             <PlatformBadgeIcon kind={item.platformKind} size={30} />
                             <div className="kr-pro-dev-cell-meta">
-                              <div className="kr-pro-dev-cell-name">{item.title}</div>
+                              <div className="kr-pro-dev-cell-name">{item.displayTitle}</div>
                             </div>
                           </button>
                         );
@@ -1036,6 +1094,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     paneMode === "device" &&
                     selectedItem?.key === item.key;
                   const isControlledSelf = item.kind === "connected" && item.controlledBySelf;
+                  const offlineAgo = !item.online
+                    ? formatRelativeOfflineAgo(item.lastSeenMs, nowTickMs, t)
+                    : "";
                   return (
                     <button
                       key={item.key}
@@ -1048,11 +1109,29 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                         setPaneMode("device");
                         setSelectedItemKey(item.key);
                       }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setMgrRemarkModal({
+                          deviceId: item.deviceId,
+                          rawTitle: item.rawTitle,
+                          draft: item.remark ?? "",
+                        });
+                      }}
                       onDoubleClick={() => handlePrimaryEnter(item, false)}
                     >
                       <PlatformBadgeIcon kind={item.platformKind} size={32} />
                       <div className="kr-pro-dev-cell-meta">
-                        <div className="kr-pro-dev-cell-name">{item.title}</div>
+                        <div
+                          className="kr-pro-dev-cell-name"
+                          style={{ display: "flex", alignItems: "center", gap: 4 }}
+                        >
+                          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            {item.displayTitle}
+                          </span>
+                          {item.favorite && (
+                            <span style={{ color: "#f59e0b", fontSize: 11, flexShrink: 0 }}>★</span>
+                          )}
+                        </div>
                         <div className="kr-pro-dev-cell-sub">
                           <span
                             className={`kr-pro-state-dot ${
@@ -1065,11 +1144,13 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           />
                           <span>
                             {isControlledSelf
-                              ? t("proHome.statusControlledBySelf")
+                              ? `${t("proHome.statusOnline")} · ${t("bento.deviceConnectedTag")}`
                               : item.kind === "cloud" && item.hostDisabled
                               ? t("proHome.statusNoHost")
                               : item.online
                               ? t("proHome.statusOnline")
+                              : offlineAgo
+                              ? `${t("proHome.statusOffline")} · ${offlineAgo}`
                               : t("proHome.statusOffline")}
                           </span>
                         </div>
@@ -1113,11 +1194,19 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           setPaneMode("device");
                           setSelectedItemKey(item.key);
                         }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setMgrRemarkModal({
+                            deviceId: item.deviceId,
+                            rawTitle: item.rawTitle,
+                            draft: item.remark ?? "",
+                          });
+                        }}
                         onDoubleClick={() => handlePrimaryEnter(item, false)}
                       >
                         <PlatformBadgeIcon kind="vm" size={32} />
                         <div className="kr-pro-dev-cell-meta">
-                          <div className="kr-pro-dev-cell-name">{item.title}</div>
+                          <div className="kr-pro-dev-cell-name">{item.displayTitle}</div>
                           <div className="kr-pro-dev-cell-sub">
                             <span
                               className={`kr-pro-state-dot ${item.online ? "online" : "offline"}`}
@@ -1135,89 +1224,10 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               </div>
             )}
 
-            {/* Group 3: Remote Assist (`DeviceAssist`) */}
-            <div className="kr-pro-sec">
-              <div className="kr-pro-sec-header">
-                <button
-                  type="button"
-                  className="kr-pro-sec-toggle"
-                  onClick={() =>
-                    setCollapsedSec((p) => ({ ...p, assist: !p.assist }))
-                  }
-                >
-                  <span>{collapsedSec.assist ? "▸" : "▾"}</span>
-                  <span>{t("proHome.sectionAssist")}</span>
-                </button>
-              </div>
-
-              {!collapsedSec.assist && (
-                <button
-                  type="button"
-                  className={`kr-pro-assist-nav${
-                    activeSection === "devices" && paneMode === "assist" ? " selected" : ""
-                  }`}
-                  onClick={() => {
-                    onChangeSection("devices");
-                    setPaneMode("assist");
-                  }}
-                >
-                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                    <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
-                    <circle cx="9" cy="7" r="4" />
-                    <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
-                    <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                  </svg>
-                  <span>{t("proHome.navAssistPartner")}</span>
-                  {unconnectedDiscovered.length + bookmarks.length > 0 && (
-                    <span className="kr-pro-count-tag">
-                      {unconnectedDiscovered.length + bookmarks.length}
-                    </span>
-                  )}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Sidebar Bottom Pinned Actions */}
-          <div className="kr-pro-sidebar-footer">
-            <button type="button" className="kr-pro-footer-btn" onClick={onOpenSettings}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <circle cx="12" cy="12" r="3" />
-                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-              </svg>
-              <span>{t("proHome.footerSettings")}</span>
-              {unreadNotices > 0 && (
-                <span
-                  style={{
-                    marginLeft: "auto",
-                    minWidth: 17,
-                    height: 17,
-                    padding: "0 5px",
-                    borderRadius: 999,
-                    background: "#ef4444",
-                    color: "#ffffff",
-                    fontSize: 10.5,
-                    fontWeight: 700,
-                    lineHeight: "17px",
-                    textAlign: "center",
-                  }}
-                >
-                  {unreadNotices}
-                </span>
-              )}
-            </button>
-            <button type="button" className="kr-pro-footer-btn" onClick={onOpenFeedback}>
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
-                <circle cx="12" cy="12" r="9.5" />
-                <path d="M9.3 9a2.8 2.8 0 0 1 5.3 1c0 1.8-2.6 2.3-2.6 3.8" />
-                <circle cx="12" cy="17.3" r="0.8" fill="currentColor" />
-              </svg>
-              <span>{t("proHome.footerHelp")}</span>
-            </button>
           </div>
         </aside>
 
-        {/* 3. Right Content Canvas (`NowDevice` / `DeviceAssist` / `Transfer` / `Empty`) */}
+        {/* 3. Right Content Canvas (`BentoHome` / `DeviceManager` / `RemoteAssist` / `Toolbox` / `Transfer` / `Empty`) */}
         <main className="kr-pro-content kr-scroll">
           {(activeSection === "transfer" ||
             activeSection === "apps" ||
@@ -1225,6 +1235,53 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
             activeSection === "terminal") &&
           transferSubView ? (
             transferSubView
+          ) : paneMode === "manager" ? (
+            <WorkbenchDeviceManagerView
+              t={t}
+              items={filteredItems}
+              nowMs={nowTickMs}
+              onSelectAndGoHome={(key) => {
+                setSelectedItemKey(key);
+                setPaneMode("device");
+              }}
+              onPrimaryEnter={(item) => handlePrimaryEnter(item, false)}
+              onOpenTransfer={(item) => {
+                if (item.kind === "connected") {
+                  onOpenTransferForTarget(item.host.host_id, item.target.id);
+                } else if (item.online && !item.hostDisabled) {
+                  onEnterCloudTarget(item.node, item.target?.id ?? "display-0", "transfer");
+                }
+              }}
+              onOpenAddModal={onOpenAddModal}
+              onOpenGroupModal={() => setGroupModalOpen(true)}
+              onToggleFavorite={onToggleDeviceFavorite}
+              onSetRemark={(deviceId, currentRemark, rawTitle) =>
+                setMgrRemarkModal({ deviceId, rawTitle, draft: currentRemark })
+              }
+            />
+          ) : paneMode === "toolbox" ? (
+            <WorkbenchToolboxView
+              t={t}
+              selectedItem={selectedItem}
+              hasSecondDisplay={hasWirelessSecondDisplayTarget}
+              onOpenTerminal={() => {
+                if (!selectedItem) return;
+                if (selectedItem.kind === "connected") {
+                  onOpenTerminalForTarget(selectedItem.host.host_id, selectedItem.target.id);
+                } else if (selectedItem.online && !selectedItem.hostDisabled) {
+                  onEnterCloudTarget(
+                    selectedItem.node,
+                    selectedItem.target?.id ?? "primary",
+                    "terminal"
+                  );
+                }
+              }}
+              onOpenTransfer={() => onChangeSection("transfer")}
+              onOpenWall={() => onChangeSection("wall")}
+              onOpenSecondDisplay={() => onOpenWirelessSecondDisplay?.(selectedItem?.deviceId)}
+              onInstallApk={() => void handleInstallApkQuick()}
+              onOpenSettings={onOpenSettings}
+            />
           ) : paneMode === "assist" ? (
             /* KuKu Pro Two-Column Remote Assist Page (`DeviceAssist`) */
             <div className="kr-pro-assist-grid">
@@ -1291,67 +1348,105 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                     </div>
                   ) : (
                     <div style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 12 }}>
-                      {unconnectedDiscovered.map((p) => (
-                        <div key={p.beacon.host_id} className="kr-pro-fav-row">
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)" }}>
-                              {p.beacon.host_name}
+                      {unconnectedDiscovered.map((p) => {
+                        const peerRemark = deviceMetaMap[p.beacon.host_id]?.remark?.trim();
+                        const peerDisplay = peerRemark || p.beacon.host_name;
+                        return (
+                          <div key={p.beacon.host_id} className="kr-pro-fav-row">
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)" }}>
+                                {peerDisplay}
+                              </div>
+                              <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                                {p.addr}
+                                {p.beacon.requires_pin ? ` · ${t("proHome.assistFavHasPin")}` : ""}
+                              </div>
                             </div>
-                            <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                              {p.addr}
-                              {p.beacon.requires_pin ? ` · ${t("proHome.assistFavHasPin")}` : ""}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            className="kr-btn primary"
-                            style={{ height: 28, padding: "0 12px", fontSize: 12 }}
-                            disabled={connecting}
-                            onClick={() =>
-                              onConnectAddr(p.beacon.host_name, p.addr, p.beacon.requires_pin)
-                            }
-                          >
-                            {t("proHome.assistConnectBtn")}
-                          </button>
-                        </div>
-                      ))}
-
-                      {bookmarks.map((bm) => (
-                        <div key={bm.host_id} className="kr-pro-fav-row">
-                          <div style={{ minWidth: 0 }}>
-                            <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)" }}>
-                              {bm.host_name}
-                            </div>
-                            <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
-                              {bm.addr}
-                              {bm.security_pin ? ` · ✓ ${t("proHome.assistFavHasPin")}` : ""}
-                            </div>
-                          </div>
-                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-                            <button
-                              type="button"
-                              className="kr-btn"
-                              style={{ height: 28, padding: "0 12px", fontSize: 12 }}
-                              disabled={connecting}
-                              onClick={() =>
-                                onConnectAddr(bm.host_name, bm.addr, false, bm.security_pin)
-                              }
-                            >
-                              {t("proHome.assistConnectBtn")}
-                            </button>
-                            {onRemoveBookmark && (
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
                               <button
                                 type="button"
-                                className="kr-btn danger"
+                                className="kr-btn"
                                 style={{ height: 28, padding: "0 10px", fontSize: 12 }}
-                                onClick={() => onRemoveBookmark(bm.host_id, bm.addr, bm.host_name)}
+                                onClick={() =>
+                                  setMgrRemarkModal({
+                                    deviceId: p.beacon.host_id,
+                                    rawTitle: p.beacon.host_name,
+                                    draft: peerRemark ?? "",
+                                  })
+                                }
                               >
-                                {t("hosts.deleteAction")}
+                                {t("bento.remarkBtn")}
                               </button>
-                            )}
+                              <button
+                                type="button"
+                                className="kr-btn primary"
+                                style={{ height: 28, padding: "0 12px", fontSize: 12 }}
+                                disabled={connecting}
+                                onClick={() =>
+                                  onConnectAddr(peerDisplay, p.addr, p.beacon.requires_pin)
+                                }
+                              >
+                                {t("proHome.assistConnectBtn")}
+                              </button>
+                            </div>
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
+
+                      {bookmarks.map((bm) => {
+                        const bmRemark = deviceMetaMap[bm.host_id]?.remark?.trim();
+                        const bmDisplay = bmRemark || bm.host_name;
+                        return (
+                          <div key={bm.host_id} className="kr-pro-fav-row">
+                            <div style={{ minWidth: 0 }}>
+                              <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)" }}>
+                                {bmDisplay}
+                              </div>
+                              <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                                {bm.addr}
+                                {bm.security_pin ? ` · ✓ ${t("proHome.assistFavHasPin")}` : ""}
+                              </div>
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+                              <button
+                                type="button"
+                                className="kr-btn"
+                                style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                                onClick={() =>
+                                  setMgrRemarkModal({
+                                    deviceId: bm.host_id,
+                                    rawTitle: bm.host_name,
+                                    draft: bmRemark ?? "",
+                                  })
+                                }
+                              >
+                                {t("bento.remarkBtn")}
+                              </button>
+                              <button
+                                type="button"
+                                className="kr-btn"
+                                style={{ height: 28, padding: "0 12px", fontSize: 12 }}
+                                disabled={connecting}
+                                onClick={() =>
+                                  onConnectAddr(bmDisplay, bm.addr, false, bm.security_pin)
+                                }
+                              >
+                                {t("proHome.assistConnectBtn")}
+                              </button>
+                              {onRemoveBookmark && (
+                                <button
+                                  type="button"
+                                  className="kr-btn danger"
+                                  style={{ height: 28, padding: "0 10px", fontSize: 12 }}
+                                  onClick={() => onRemoveBookmark(bm.host_id, bm.addr, bmDisplay)}
+                                >
+                                  {t("hosts.deleteAction")}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -1360,6 +1455,82 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
               {/* Right Column: Allow Control of This PC (`DeviceRecipientView`) */}
               <div className="kr-pro-card" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                 <div className="kr-pro-card-title">{t("proHome.assistLocalTitle")}</div>
+
+                {onSaveDeviceName && (
+                  <div className="kr-pro-local-id-box" style={{ gap: 10 }}>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                        {t("kuku.deviceNameLabel")}
+                      </div>
+                      {editingSelfName ? (
+                        <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                          <input
+                            className="kr-input"
+                            autoFocus
+                            maxLength={48}
+                            style={{ flex: 1, minWidth: 0, height: 32, fontSize: 13 }}
+                            value={selfNameDraft}
+                            placeholder={agentHostStatus?.host_name || t("kuku.deviceNamePlaceholder")}
+                            onChange={(e) => setSelfNameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                onSaveDeviceName(selfNameDraft.trim() || null);
+                                setEditingSelfName(false);
+                              } else if (e.key === "Escape") {
+                                setEditingSelfName(false);
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="kr-btn primary"
+                            style={{ height: 32, padding: "0 12px", fontSize: 12 }}
+                            onClick={() => {
+                              onSaveDeviceName(selfNameDraft.trim() || null);
+                              setEditingSelfName(false);
+                            }}
+                          >
+                            {t("kuku.deviceNameSaveBtn")}
+                          </button>
+                          <button
+                            type="button"
+                            className="kr-btn"
+                            style={{ height: 32, padding: "0 10px", fontSize: 12 }}
+                            onClick={() => setEditingSelfName(false)}
+                          >
+                            {t("bento.cancelBtn")}
+                          </button>
+                        </div>
+                      ) : (
+                        <div
+                          style={{
+                            fontSize: 15,
+                            fontWeight: 700,
+                            color: "var(--text-strong)",
+                            marginTop: 4,
+                            overflow: "hidden",
+                            textOverflow: "ellipsis",
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {agentHostStatus?.host_name || account?.display_name || "—"}
+                        </div>
+                      )}
+                    </div>
+                    {!editingSelfName && (
+                      <button
+                        type="button"
+                        className="kr-btn"
+                        onClick={() => {
+                          setSelfNameDraft(agentHostStatus?.host_name ?? "");
+                          setEditingSelfName(true);
+                        }}
+                      >
+                        {t("bento.remarkBtn")}
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 <div className="kr-pro-local-id-box">
                   <div>
@@ -1493,6 +1664,148 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       selectedItem.target?.id ?? "primary"
                     );
 
+              const toggleSelectedWallPin = () => {
+                if (selectedItem.kind === "connected") {
+                  onToggleWallPin({
+                    hostId: selectedItem.host.host_id,
+                    targetId: selectedItem.target.id,
+                    label: selectedItem.displayTitle,
+                    platform: selectedItem.host.host_platform,
+                    nodeKind: selectedItem.target.capabilities.node_kind,
+                    savedAddr: selectedItem.host.addr || null,
+                  });
+                } else {
+                  onToggleWallPin({
+                    hostId: selectedItem.node.device_id,
+                    targetId: selectedItem.target?.id ?? "primary",
+                    label: selectedItem.displayTitle,
+                    platform: selectedItem.node.os_platform,
+                    nodeKind: selectedItem.node.node_kind,
+                    savedAddr: selectedItem.node.lan_addrs[0]
+                      ? `${selectedItem.node.lan_addrs[0]}:${selectedItem.node.krp_port}`
+                      : null,
+                  });
+                }
+              };
+
+              if (themePrefs.homeLayout !== "classic") {
+                return (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                    <BentoDeviceHomeView
+                      t={t}
+                      language={language}
+                      displayVersion={displayVersion}
+                      selectedItem={selectedItem}
+                      allItems={sidebarItems}
+                      deviceMetaMap={deviceMetaMap}
+                      thumbnails={thumbnails}
+                      onWall={onWall}
+                      connecting={connecting}
+                      nowMs={nowTickMs}
+                      remoteApps={remoteApps}
+                      loadingApps={loadingApps}
+                      apkInstalling={apkInstalling}
+                      onSelectDevice={(key) => setSelectedItemKey(key)}
+                      onJumpToDeviceManager={() => setPaneMode("manager")}
+                      onPrimaryEnter={(item, viewOnly) => handlePrimaryEnter(item, viewOnly)}
+                      onEnterDisplayTarget={(item, disp) => {
+                        if (item.kind === "connected") {
+                          onEnterVmControl(item.host.host_id, disp, false);
+                        } else if (item.online && !item.hostDisabled) {
+                          onEnterCloudTarget(item.node, disp.id, "window", false);
+                        }
+                      }}
+                      onToggleWallPin={toggleSelectedWallPin}
+                      onOpenTransfer={(item) => {
+                        if (item.kind === "connected") {
+                          onOpenTransferForTarget(item.host.host_id, item.target.id);
+                        } else if (item.online && !item.hostDisabled) {
+                          onEnterCloudTarget(
+                            item.node,
+                            item.target?.id ?? "display-0",
+                            "transfer"
+                          );
+                        }
+                      }}
+                      onOpenTerminal={(item) => {
+                        if (item.kind === "connected") {
+                          onOpenTerminalForTarget(item.host.host_id, item.target.id);
+                        } else if (item.online && !item.hostDisabled) {
+                          onEnterCloudTarget(
+                            item.node,
+                            item.target?.id ?? "primary",
+                            "terminal"
+                          );
+                        }
+                      }}
+                      onRefreshDevice={(item) => {
+                        if (item.kind === "connected") {
+                          onRefreshHostTargets(item.host.host_id);
+                        } else {
+                          onRefreshSync();
+                        }
+                      }}
+                      onDisconnectHost={onDisconnectHost}
+                      onControlTarget={onControlTarget}
+                      onInstallApkQuick={() => void handleInstallApkQuick()}
+                      onLaunchAndroidApp={(hostId, target, pkg) => {
+                        void remoteApi
+                          .launchRemoteApp(hostId, target.id, pkg, true, null)
+                          .then(() => onEnterVmControl(hostId, target, false))
+                          .catch((e) => onShowToast(String(e)));
+                      }}
+                      onOpenWirelessSecondDisplay={onOpenWirelessSecondDisplay}
+                      onSetDeviceRemark={onSetDeviceRemark}
+                      onToggleDeviceFavorite={onToggleDeviceFavorite}
+                      onOpenChangelogModal={() => {
+                        if (onOpenChangelog) {
+                          onOpenChangelog();
+                        } else {
+                          onOpenFeedback();
+                        }
+                      }}
+                      onOpenFaqFeedbackModal={onOpenFeedback}
+                      onShowToast={onShowToast}
+                      onStartControlWithRecording={
+                        onStartControlWithRecording
+                          ? (item) => {
+                              if (item.kind === "connected") {
+                                onStartControlWithRecording(item.host.host_id, item.target);
+                              } else {
+                                handlePrimaryEnter(item, false);
+                              }
+                            }
+                          : undefined
+                      }
+                    />
+
+                    {(agentHostStatus?.active_controllers?.length ?? 0) > 0 && (
+                      <div className="kr-pro-controlling-card" style={{ maxWidth: 1340, margin: "0 auto", width: "100%" }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <span className="kr-pro-state-dot controlled" />
+                            <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                              {t("proHome.controllingBadge")} ·{" "}
+                              {t("proHome.controllingCountDesc", {
+                                count: agentHostStatus!.active_controllers!.length,
+                              })}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="kr-btn danger"
+                            style={{ height: 30, fontSize: 12 }}
+                            onClick={onDisconnectAllControllers}
+                          >
+                            {t("proHome.controllingDisconnectAll")}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              }
+
               return (
                 <div className="kr-pro-nowdevice">
                   {/* Wallpaper Surface + Hero Device Card (`NowDeviceDesktopView`) */}
@@ -1511,8 +1824,33 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       <div style={{ display: "flex", alignItems: "center", gap: 14, minWidth: 0 }}>
                         <PlatformBadgeIcon kind={selectedItem.platformKind} size={44} />
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                            <span className="kr-pro-hero-title">{selectedItem.title}</span>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <span className="kr-pro-hero-title">{selectedItem.displayTitle}</span>
+                            {selectedItem.remark && selectedItem.remark !== selectedItem.rawTitle && (
+                              <span style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+                                ({selectedItem.rawTitle})
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              className="kr-btn"
+                              title={t("bento.remarkModalTitle")}
+                              aria-label={t("bento.remarkBtn")}
+                              style={{ height: 24, minHeight: 24, padding: "0 8px", fontSize: 11.5, gap: 4 }}
+                              onClick={() =>
+                                setMgrRemarkModal({
+                                  deviceId: selectedItem.deviceId,
+                                  rawTitle: selectedItem.rawTitle,
+                                  draft: selectedItem.remark ?? "",
+                                })
+                              }
+                            >
+                              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M12 20h9" />
+                                <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+                              </svg>
+                              <span>{t("bento.remarkBtn")}</span>
+                            </button>
                             <span
                               className={`kr-pro-hero-pill ${
                                 selectedItem.online ? "online" : "offline"
@@ -1689,29 +2027,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                       <button
                         type="button"
                         className={`kr-pro-tool-btn${onWall ? " selected" : ""}`}
-                        onClick={() => {
-                          if (selectedItem.kind === "connected") {
-                            onToggleWallPin({
-                              hostId: selectedItem.host.host_id,
-                              targetId: selectedItem.target.id,
-                              label: selectedItem.title,
-                              platform: selectedItem.host.host_platform,
-                              nodeKind: selectedItem.target.capabilities.node_kind,
-                              savedAddr: selectedItem.host.addr || null,
-                            });
-                          } else {
-                            onToggleWallPin({
-                              hostId: selectedItem.node.device_id,
-                              targetId: selectedItem.target?.id ?? "primary",
-                              label: selectedItem.title,
-                              platform: selectedItem.node.os_platform,
-                              nodeKind: selectedItem.node.node_kind,
-                              savedAddr: selectedItem.node.lan_addrs[0]
-                                ? `${selectedItem.node.lan_addrs[0]}:${selectedItem.node.krp_port}`
-                                : null,
-                            });
-                          }
-                        }}
+                        onClick={toggleSelectedWallPin}
                       >
                         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.85" strokeLinecap="round" strokeLinejoin="round">
                           <rect x="3" y="3" width="8" height="8" rx="1.5" />
@@ -1765,6 +2081,24 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                             </span>
                           </button>
                         )}
+
+                      <button
+                        type="button"
+                        className="kr-pro-tool-btn"
+                        onClick={() =>
+                          setMgrRemarkModal({
+                            deviceId: selectedItem.deviceId,
+                            rawTitle: selectedItem.rawTitle,
+                            draft: selectedItem.remark ?? "",
+                          })
+                        }
+                      >
+                        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
+                          <path d="M12 20h9" />
+                          <path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z" />
+                        </svg>
+                        <span>{t("bento.remarkBtn")}</span>
+                      </button>
 
                       <button
                         type="button"
@@ -1931,7 +2265,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                           : ([
                               {
                                 id: "display-0",
-                                name: selectedItem.title,
+                                name: selectedItem.displayTitle,
                                 status: selectedItem.online ? "online" : "stopped",
                                 resolution: [1920, 1080] as [number, number],
                                 refresh_rate: 60,
@@ -1977,7 +2311,7 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                               <div style={{ fontSize: 13, fontWeight: 600, color: "var(--text-strong)" }}>
                                 {t("stage.proDisplayTabLabel", {
                                   index: idx + 1,
-                                  host: selectedItem.title,
+                                  host: selectedItem.displayTitle,
                                 })}
                               </div>
                               <div style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
@@ -2158,6 +2492,79 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
           </div>
           <div className="kr-stage-progress-track" style={{ width: "100%" }}>
             <div className="kr-stage-progress-fill" />
+          </div>
+        </div>
+      )}
+
+      {mgrRemarkModal && (
+        <div
+          className="kr-modal-backdrop"
+          onClick={() => setMgrRemarkModal(null)}
+          style={{ zIndex: 120 }}
+        >
+          <div
+            className="kr-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ width: 380, maxWidth: "92vw", padding: "18px 20px" }}
+          >
+            <div style={{ fontSize: 15, fontWeight: 700, color: "var(--text-strong)" }}>
+              {t("bento.remarkModalTitle")}
+            </div>
+            <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4 }}>
+              {mgrRemarkModal.rawTitle}
+            </div>
+            <input
+              className="kr-input"
+              autoFocus
+              maxLength={48}
+              value={mgrRemarkModal.draft}
+              placeholder={t("bento.remarkPlaceholder")}
+              style={{ marginTop: 12 }}
+              onChange={(e) =>
+                setMgrRemarkModal((p) => (p ? { ...p, draft: e.target.value } : null))
+              }
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  onSetDeviceRemark(mgrRemarkModal.deviceId, mgrRemarkModal.draft);
+                  setMgrRemarkModal(null);
+                }
+              }}
+            />
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginTop: 14 }}>
+              <div>
+                {(mgrRemarkModal.draft.trim() || deviceMetaMap[mgrRemarkModal.deviceId]?.remark) && (
+                  <button
+                    type="button"
+                    className="kr-btn"
+                    onClick={() => {
+                      onSetDeviceRemark(mgrRemarkModal.deviceId, "");
+                      setMgrRemarkModal(null);
+                    }}
+                  >
+                    {t("bento.remarkClearBtn")}
+                  </button>
+                )}
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  type="button"
+                  className="kr-btn"
+                  onClick={() => setMgrRemarkModal(null)}
+                >
+                  {t("bento.cancelBtn")}
+                </button>
+                <button
+                  type="button"
+                  className="kr-btn primary"
+                  onClick={() => {
+                    onSetDeviceRemark(mgrRemarkModal.deviceId, mgrRemarkModal.draft);
+                    setMgrRemarkModal(null);
+                  }}
+                >
+                  {t("bento.saveBtn")}
+                </button>
+              </div>
+            </div>
           </div>
         </div>
       )}

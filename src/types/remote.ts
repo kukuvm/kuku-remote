@@ -95,11 +95,18 @@ export interface EntitlementPolicy {
 
 export type TransportPathKind = "direct_p2p" | "official_relay" | "self_hosted_relay";
 
+export type RelayLinkMode = "auto" | "https_stream" | "https_poll";
+
 export interface OfficialRelayNodeCert {
   node_id: string;
   display_name: string;
   region: string;
   ws_url: string;
+  https_url?: string | null;
+  supports_http_tunnel?: boolean;
+  tls_enabled?: boolean;
+  pool_kind?: "official_managed" | "community_contributed" | string;
+  max_parallel_lanes?: number;
   node_pubkey_hex: string;
   issued_at_ms: number;
   expires_at_ms: number;
@@ -110,6 +117,8 @@ export interface SelfHostedRelayNode {
   id: string;
   name: string;
   ws_url: string;
+  https_url?: string | null;
+  link_mode?: RelayLinkMode;
   access_token?: string | null;
   server_pubkey_hex?: string | null;
 }
@@ -138,6 +147,7 @@ export interface AccountSessionView {
   email: string | null;
   display_name: string | null;
   avatar?: string | null;
+  client_prefs_json?: string | null;
   cloud_url?: string | null;
   device_id?: string;
   policy: EntitlementPolicy;
@@ -220,6 +230,7 @@ export interface MeshNodeSummary {
   online: boolean;
   krp_port: number;
   lan_addrs: string[];
+  wan_addrs?: string[];
   requires_pin: boolean;
   targets: RemoteTargetSummary[];
   last_seen_ms: number;
@@ -243,6 +254,7 @@ export interface DesktopTargetCapabilities {
   supports_virtual_display?: boolean;
   supports_hide_host_cursor?: boolean;
   virtual_display_ready?: boolean | null;
+  supports_power_control?: boolean;
 }
 
 export interface LocalDropExpandedFile {
@@ -402,6 +414,9 @@ export interface RemoteSystemTelemetry {
   disk_free_bytes: number;
   active_terminals: number;
   screen_locked: boolean;
+  net_rx_bps?: number | null;
+  net_tx_bps?: number | null;
+  disk_label?: string | null;
 }
 
 export interface FrameWsTicketView {
@@ -694,6 +709,7 @@ export interface AgentHostStatusView {
   input_events_received: number;
   launched_packages: string[];
   allow_remote_terminal?: boolean;
+  allow_guest_power_control?: boolean;
   mcp_allowed?: boolean;
   mcp_allow_terminal_exec?: boolean;
   mcp_allow_file_read?: boolean;

@@ -246,10 +246,14 @@ pub(crate) fn ensure_active_cloud_lease_synced(state: &RemoteAppState) {
 }
 
 pub(crate) fn sync_account_from_cloud_handle(state: &RemoteAppState) -> Option<AccountSessionView> {
-    let (latest_prof, latest_policy) = {
+    let (latest_prof, latest_prefs, latest_policy) = {
         let ch = state.cloud_handle.lock().ok()?;
         let handle = ch.as_ref()?;
-        (handle.latest_profile(), handle.current_policy())
+        (
+            handle.latest_profile(),
+            handle.latest_client_prefs_json(),
+            handle.current_policy(),
+        )
     };
     let mut updated = state.account.read().ok()?.clone();
     if !updated.signed_in {
@@ -271,6 +275,12 @@ pub(crate) fn sync_account_from_cloud_handle(state: &RemoteAppState) -> Option<A
             updated.avatar = next_avatar;
             changed = true;
         }
+    }
+    if let Some(cp) = latest_prefs.filter(|s| !s.is_empty())
+        && updated.client_prefs_json.as_deref() != Some(cp.as_str())
+    {
+        updated.client_prefs_json = Some(cp);
+        changed = true;
     }
     if updated.policy != latest_policy {
         updated.policy = latest_policy;
@@ -618,6 +628,7 @@ async fn sign_in_pioneer_account_inner(
             email: Some(res.email),
             display_name: Some(res.display_name),
             avatar: Some(res.avatar).filter(|s| !s.is_empty()),
+            client_prefs_json: None,
             cloud_url: Some(url.clone()),
             device_id: state.device_id.clone(),
             access_token: Some(res.access_token),
@@ -639,6 +650,7 @@ async fn sign_in_pioneer_account_inner(
             email: Some(clean),
             display_name: Some(name),
             avatar: None,
+            client_prefs_json: None,
             cloud_url: None,
             device_id: state.device_id.clone(),
             access_token: None,
@@ -800,6 +812,7 @@ pub(crate) fn activate_logged_in_session(
         email: Some(res.email),
         display_name: Some(res.display_name),
         avatar: Some(res.avatar).filter(|s| !s.is_empty()),
+        client_prefs_json: None,
         cloud_url,
         device_id: state.device_id.clone(),
         access_token: Some(res.access_token).filter(|s| !s.is_empty()),
@@ -1230,6 +1243,11 @@ async fn refresh_cloud_session_inner(
         email: Some(res.email),
         display_name: Some(res.display_name),
         avatar: Some(res.avatar).filter(|s| !s.is_empty()),
+        client_prefs_json: state
+            .account
+            .read()
+            .ok()
+            .and_then(|g| g.client_prefs_json.clone()),
         cloud_url: Some(url),
         device_id: state.device_id.clone(),
         access_token: Some(res.access_token),
@@ -1254,14 +1272,22 @@ async fn refresh_cloud_session_inner(
 pub async fn update_account_profile(
     display_name: Option<String>,
     avatar: Option<String>,
+    client_prefs_json: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<AccountSessionView, String> {
-    Box::pin(update_account_profile_inner(display_name, avatar, state)).await
+    Box::pin(update_account_profile_inner(
+        display_name,
+        avatar,
+        client_prefs_json,
+        state,
+    ))
+    .await
 }
 
 async fn update_account_profile_inner(
     display_name: Option<String>,
     avatar: Option<String>,
+    client_prefs_json: Option<String>,
     state: State<'_, RemoteAppState>,
 ) -> Result<AccountSessionView, String> {
     let (url_opt, token_opt) = state
@@ -1273,11 +1299,15 @@ async fn update_account_profile_inner(
         let req = kuku_proto::CloudUpdateProfileRequest {
             display_name: display_name.clone(),
             avatar: avatar.clone(),
+            client_prefs_json: client_prefs_json.clone(),
         };
         let profile = CloudClient::new(&url).update_profile(&tok, &req).await?;
         let mut updated = state.account.read().map(|g| g.clone()).unwrap_or_default();
         updated.display_name = Some(profile.display_name);
         updated.avatar = Some(profile.avatar).filter(|s| !s.is_empty());
+        if let Some(cp) = profile.client_prefs_json.or(client_prefs_json) {
+            updated.client_prefs_json = if cp.trim().is_empty() { None } else { Some(cp) };
+        }
         if let Ok(mut g) = state.account.write() {
             *g = updated.clone();
         }
@@ -1291,6 +1321,10 @@ async fn update_account_profile_inner(
     if let Some(av) = avatar {
         let clean = av.trim().to_owned();
         updated.avatar = if clean.is_empty() { None } else { Some(clean) };
+    }
+    if let Some(cp) = client_prefs_json {
+        let clean = cp.trim().to_owned();
+        updated.client_prefs_json = if clean.is_empty() { None } else { Some(clean) };
     }
     if let Ok(mut g) = state.account.write() {
         *g = updated.clone();
@@ -6002,6 +6036,7 @@ pub(crate) fn get_agent_host_status_inner(state: &RemoteAppState) -> AgentHostSt
             input_events_received: 0,
             launched_packages: Vec::new(),
             allow_remote_terminal: false,
+            allow_guest_power_control: false,
             mcp_allowed: false,
             mcp_allow_terminal_exec: false,
             mcp_allow_file_read: false,
@@ -6408,6 +6443,7 @@ pub(crate) fn stop_all_agent_sessions_inner(
             input_events_received: 0,
             launched_packages: Vec::new(),
             allow_remote_terminal: false,
+            allow_guest_power_control: false,
             mcp_allowed: false,
             mcp_allow_terminal_exec: false,
             mcp_allow_file_read: false,
@@ -8730,9 +8766,24 @@ pub async fn open_remote_local_terminal_co_view(
 }
 
 #[tauri::command]
+pub async fn host_power_control(
+    host_id: String,
+    target_id: String,
+    action: String,
+    state: State<'_, RemoteAppState>,
+) -> Result<String, String> {
+    Box::pin(async move {
+        let client = get_client(&state, &host_id)?;
+        client.host_power_control(&target_id, &action).await
+    })
+    .await
+}
+
+#[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn set_agent_terminal_and_mcp_options(
     allow_remote_terminal: Option<bool>,
+    allow_guest_power_control: Option<bool>,
     mcp_allowed: Option<bool>,
     mcp_allow_terminal_exec: Option<bool>,
     mcp_allow_file_read: Option<bool>,
@@ -8745,6 +8796,7 @@ pub async fn set_agent_terminal_and_mcp_options(
     {
         let _ = (
             allow_remote_terminal,
+            allow_guest_power_control,
             mcp_allowed,
             mcp_allow_terminal_exec,
             mcp_allow_file_read,
@@ -8759,6 +8811,7 @@ pub async fn set_agent_terminal_and_mcp_options(
     {
         state.agent_backend.set_terminal_and_mcp_options(
             allow_remote_terminal,
+            allow_guest_power_control,
             mcp_allowed,
             mcp_allow_terminal_exec,
             mcp_allow_file_read,
@@ -9074,7 +9127,7 @@ mod ipc_stack_budget_tests {
             ),
             (
                 "update_account_profile",
-                ret_sz_3::<_, _, St, _>(update_account_profile),
+                ret_sz_4::<_, _, _, St, _>(update_account_profile),
             ),
             (
                 "set_private_cloud_config",
@@ -9172,6 +9225,10 @@ mod ipc_stack_budget_tests {
             (
                 "set_remote_stream_quality",
                 ret_sz_8::<_, _, _, _, _, _, _, St, _>(set_remote_stream_quality),
+            ),
+            (
+                "host_power_control",
+                ret_sz_4::<_, _, _, St, _>(host_power_control),
             ),
         ];
 
@@ -9346,6 +9403,7 @@ mod tests {
             email: Some("temp@kukuvm.com".into()),
             display_name: Some("Temp User".into()),
             avatar: None,
+            client_prefs_json: None,
             cloud_url: Some("https://control-remote.kukuvm.com".into()),
             device_id: "dev-temp-1".into(),
             access_token: Some("tok-temp-secret".into()),

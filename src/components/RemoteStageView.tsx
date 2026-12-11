@@ -41,6 +41,12 @@ import { StageMinimap } from "./StageMinimap";
 import { MobileKeyboardDock } from "./MobileKeyboardDock";
 import { MobileControlCenter } from "./MobileControlCenter";
 import { LandscapeEdgeTriggers, MobileGestureGuide } from "./MobileGestureGuide";
+import { TouchVirtualMouseOverlay } from "./TouchVirtualMouseOverlay";
+import {
+  loadTouchVirtualMouseEnabled,
+  resetZoom1EdgePan,
+  saveTouchVirtualMouseEnabled,
+} from "../utils/touchVirtualMouseEngine";
 
 interface RemoteStageViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -73,7 +79,9 @@ interface RemoteStageViewProps {
   onCanvasWheel?: (e: React.WheelEvent<HTMLElement>) => void;
   onDesktopRightClick?: () => void;
   onFloatingMouseButton?: (buttonMask: number, pressed: boolean) => void;
-  onFloatingWheelDelta?: (dy: number) => void;
+  onFloatingWheelDelta?: (dy: number, dx?: number) => void;
+  onVirtualMousePointer?: (buttonsMask: number, normX: number, normY: number) => void;
+  onApplyMobileViewportPan?: (nextVp: ViewportTransform, commitState?: boolean) => void;
   qualityPreset?: StreamQualityPreset;
   onChangeQualityPreset?: (preset: StreamQualityPreset) => void;
   targetFps?: number;
@@ -528,6 +536,8 @@ export function RemoteStageView(props: RemoteStageViewProps) {
     onCanvasWheel,
     onFloatingMouseButton,
     onFloatingWheelDelta,
+    onVirtualMousePointer,
+    onApplyMobileViewportPan,
     qualityPreset = "auto",
     onChangeQualityPreset,
     targetFps = 60,
@@ -786,6 +796,12 @@ export function RemoteStageView(props: RemoteStageViewProps) {
   ]);
   const [mobileActionsOpen, setMobileActionsOpen] = useState(false);
   const [floatingMouseVisible, setFloatingMouseVisible] = useState(true);
+  const [touchVirtualMouseEnabled, setTouchVirtualMouseEnabled] = useState<boolean>(() =>
+    loadTouchVirtualMouseEnabled()
+  );
+  const touchVmouseBackRef = useRef<(() => boolean) | null>(null);
+  const localViewportFallbackRef = useRef<ViewportTransform>(viewport);
+  localViewportFallbackRef.current = viewport;
   const [micEnabled, setMicEnabled] = useState(false);
   const [showMicInQuickBar, setShowMicInQuickBar] = useState(false);
   const [autoHideToolbar, setAutoHideToolbar] = useState(false);
@@ -847,6 +863,9 @@ export function RemoteStageView(props: RemoteStageViewProps) {
       }
       if (mobileActionsOpen) {
         setMobileActionsOpen(false);
+        return true;
+      }
+      if (touchVmouseBackRef.current?.()) {
         return true;
       }
       if (mobileKeyboardOpen) {
@@ -2906,12 +2925,43 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                   />
                 )}
 
-                {/* KuKu-Remote Translucent Floating Mouse Buttons & Vertical Wheel Strip */}
+                {/* KuKu-Remote Screen-Touch Virtual Mouse (Fig. 2–8: Silent FAB -> Split-Wing Mouse -> 4-Way Wheel Cross) */}
                 {isMobile &&
                   isDesktopTarget &&
                   hasFirstFrame &&
                   !isStopped &&
                   !viewOnlyMode &&
+                  desktopTouchMode === "touch" &&
+                  touchVirtualMouseEnabled &&
+                  stageWrapRef &&
+                  stageBoxRef && (
+                    <TouchVirtualMouseOverlay
+                      t={t}
+                      visible={true}
+                      isLandscapeStage={isLandscapeStage}
+                      cssRotated90={cssRotated90}
+                      pointerSpeed={pointerSpeed}
+                      stageWrapRef={stageWrapRef}
+                      stageBoxRef={stageBoxRef}
+                      viewportLiveRef={viewportLiveRef ?? localViewportFallbackRef}
+                      onApplyEdgeViewportPan={onApplyMobileViewportPan}
+                      onPointerEvent={(buttonsMask, normX, normY) => {
+                        onVirtualMousePointer?.(buttonsMask, normX, normY);
+                      }}
+                      onWheelDelta2D={(dx, dy) => {
+                        onFloatingWheelDelta?.(dy, dx);
+                      }}
+                      backInterceptorRef={touchVmouseBackRef}
+                    />
+                  )}
+
+                {/* KuKu-Remote Translucent Floating Mouse Buttons & Vertical Wheel Strip (Trackpad Mode) */}
+                {isMobile &&
+                  isDesktopTarget &&
+                  hasFirstFrame &&
+                  !isStopped &&
+                  !viewOnlyMode &&
+                  desktopTouchMode === "trackpad" &&
                   floatingMouseVisible &&
                   !mobileKeyboardOpen && (() => {
                     const orientKey = isLandscapeStage ? "landscape" : "portrait";
@@ -3555,6 +3605,23 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     onChangeDesktopTouchMode={(m) => onChangeDesktopTouchMode?.(m)}
                     floatingMouseVisible={floatingMouseVisible}
                     onToggleFloatingMouse={() => setFloatingMouseVisible((v) => !v)}
+                    touchVirtualMouseEnabled={touchVirtualMouseEnabled}
+                    onToggleTouchVirtualMouse={() => {
+                      setTouchVirtualMouseEnabled((prev) => {
+                        const next = !prev;
+                        saveTouchVirtualMouseEnabled(next);
+                        if (!next) {
+                          const curVp = viewportLiveRef?.current ?? viewport;
+                          if (
+                            curVp.zoom <= 1.005 &&
+                            (Math.abs(curVp.panX) > 0.001 || Math.abs(curVp.panY) > 0.001)
+                          ) {
+                            onApplyMobileViewportPan?.(resetZoom1EdgePan(curVp), true);
+                          }
+                        }
+                        return next;
+                      });
+                    }}
                     pointerSpeed={pointerSpeed}
                     onChangePointerSpeed={(s) => onChangePointerSpeed?.(s)}
                     autoHideCursor={autoHideCursor}
@@ -3732,6 +3799,198 @@ export function RemoteStageView(props: RemoteStageViewProps) {
           </button>
         </div>
       )}
+      <StageCanvasRecorderOverlay
+        t={t}
+        canvasRef={canvasRef}
+        hasFirstFrame={hasFirstFrame}
+        targetName={activeTarget?.name || activeHost?.host_name || "KuKu"}
+        onShowToast={onShowToast}
+      />
     </main>
+  );
+}
+
+function StageCanvasRecorderOverlay({
+  t,
+  canvasRef,
+  hasFirstFrame,
+  targetName,
+  onShowToast,
+}: {
+  t: (key: string, params?: Record<string, string | number>) => string;
+  canvasRef: RefObject<HTMLCanvasElement | null>;
+  hasFirstFrame: boolean;
+  targetName: string;
+  onShowToast?: (msg: string) => void;
+}) {
+  const [recording, setRecording] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+  const pendingAutoStartRef = useRef(false);
+
+  const stopAndSaveRecording = () => {
+    const rec = recorderRef.current;
+    if (rec && rec.state !== "inactive") {
+      rec.stop();
+    }
+    recorderRef.current = null;
+    setRecording(false);
+  };
+
+  const startRecordingNow = () => {
+    const canvas = canvasRef.current;
+    if (!canvas || typeof MediaRecorder === "undefined" || typeof canvas.captureStream !== "function") {
+      onShowToast?.(t("bento.recordUnsupportedToast"));
+      return;
+    }
+    if (recorderRef.current && recorderRef.current.state !== "inactive") return;
+    try {
+      const stream = canvas.captureStream(30);
+      const mimeCandidates = [
+        "video/webm;codecs=vp9",
+        "video/webm;codecs=vp8",
+        "video/webm",
+        "video/mp4",
+      ];
+      const chosenMime =
+        mimeCandidates.find((m) =>
+          typeof MediaRecorder.isTypeSupported === "function"
+            ? MediaRecorder.isTypeSupported(m)
+            : false
+        ) || "";
+      const recorder = chosenMime
+        ? new MediaRecorder(stream, { mimeType: chosenMime })
+        : new MediaRecorder(stream);
+      chunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          chunksRef.current.push(ev.data);
+        }
+      };
+      recorder.onstop = () => {
+        const mime = recorder.mimeType || chosenMime || "video/webm";
+        const ext = mime.includes("mp4") ? "mp4" : "webm";
+        const blob = new Blob(chunksRef.current, { type: mime });
+        chunksRef.current = [];
+        if (blob.size > 0 && typeof document !== "undefined") {
+          const url = URL.createObjectURL(blob);
+          const safe = targetName.replace(/[^a-zA-Z0-9\u4e00-\u9fa5_-]+/g, "_");
+          const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `KuKu_Record_${safe}_${stamp}.${ext}`;
+          a.style.display = "none";
+          document.body.appendChild(a);
+          a.click();
+          window.setTimeout(() => {
+            a.remove();
+            URL.revokeObjectURL(url);
+          }, 2000);
+          onShowToast?.(t("bento.recordSavedToast"));
+        }
+      };
+      recorder.start(1000);
+      recorderRef.current = recorder;
+      setElapsedSec(0);
+      setRecording(true);
+      onShowToast?.(t("bento.recordStartedToast"));
+    } catch (e) {
+      onShowToast?.(String(e));
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const raw = window.localStorage.getItem("kuku-remote-next-record");
+      if (raw) {
+        const ts = Number(raw);
+        window.localStorage.removeItem("kuku-remote-next-record");
+        if (Number.isFinite(ts) && Date.now() - ts < 15_000) {
+          pendingAutoStartRef.current = true;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    if (pendingAutoStartRef.current && hasFirstFrame) {
+      pendingAutoStartRef.current = false;
+      startRecordingNow();
+    }
+  });
+
+  useEffect(() => {
+    if (!recording) return;
+    const id = window.setInterval(() => setElapsedSec((s) => s + 1), 1000);
+    return () => window.clearInterval(id);
+  }, [recording]);
+
+  useEffect(() => {
+    return () => {
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.stop();
+      }
+    };
+  }, []);
+
+  if (!recording) return null;
+
+  const mm = String(Math.floor(elapsedSec / 60)).padStart(2, "0");
+  const ss = String(elapsedSec % 60).padStart(2, "0");
+
+  return (
+    <div
+      style={{
+        position: "fixed",
+        top: 52,
+        right: 16,
+        zIndex: 90,
+        display: "inline-flex",
+        alignItems: "center",
+        gap: 8,
+        padding: "5px 10px",
+        borderRadius: 999,
+        background: "rgba(15, 23, 42, 0.86)",
+        border: "1px solid rgba(239, 68, 68, 0.55)",
+        color: "#ffffff",
+        fontSize: 12,
+        fontWeight: 600,
+        backdropFilter: "blur(8px)",
+        boxShadow: "0 4px 14px rgba(0, 0, 0, 0.35)",
+      }}
+    >
+      <span
+        style={{
+          width: 8,
+          height: 8,
+          borderRadius: 999,
+          background: "#ef4444",
+          display: "inline-block",
+        }}
+      />
+      <span style={{ fontVariantNumeric: "tabular-nums" }}>
+        REC {mm}:{ss}
+      </span>
+      <button
+        type="button"
+        onClick={stopAndSaveRecording}
+        style={{
+          border: "none",
+          borderRadius: 999,
+          background: "#ef4444",
+          color: "#ffffff",
+          fontSize: 11,
+          fontWeight: 700,
+          padding: "2px 9px",
+          cursor: "pointer",
+        }}
+      >
+        {t("bento.recordStopSaveBtn")}
+      </button>
+    </div>
   );
 }

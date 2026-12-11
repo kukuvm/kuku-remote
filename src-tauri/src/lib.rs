@@ -115,6 +115,8 @@ pub struct AccountSessionView {
     pub display_name: Option<String>,
     #[serde(default)]
     pub avatar: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_prefs_json: Option<String>,
     #[serde(default)]
     pub cloud_url: Option<String>,
     #[serde(default)]
@@ -143,6 +145,7 @@ impl Default for AccountSessionView {
             email: None,
             display_name: None,
             avatar: None,
+            client_prefs_json: None,
             cloud_url: None,
             device_id: String::new(),
             access_token: None,
@@ -312,6 +315,8 @@ pub struct AgentHostStatusView {
     pub launched_packages: Vec<String>,
     #[serde(default)]
     pub allow_remote_terminal: bool,
+    #[serde(default)]
+    pub allow_guest_power_control: bool,
     #[serde(default)]
     pub mcp_allowed: bool,
     #[serde(default)]
@@ -2795,6 +2800,7 @@ pub fn run() {
             commands::bridge_remote_oauth_callback,
             commands::paste_image_to_remote_terminal,
             commands::set_agent_terminal_and_mcp_options,
+            commands::host_power_control,
             mcp::get_mcp_gateway_status,
             mcp::set_mcp_gateway_enabled,
             mcp::get_mcp_control_states,
@@ -2916,7 +2922,9 @@ pub fn run() {
         if let tauri::RunEvent::Opened { urls } = &event {
             for url in urls {
                 let raw = url.as_str();
-                if let Some(req) = RemoteAppLaunchUri::parse(raw) {
+                if raw.starts_with("kukuremote://sso-complete") {
+                    let _ = app_handle.emit("app-sso-wakeup", ());
+                } else if let Some(req) = RemoteAppLaunchUri::parse(raw) {
                     if req.standalone {
                         let _ = spawn_standalone_remote_window(app_handle, &req);
                     } else {

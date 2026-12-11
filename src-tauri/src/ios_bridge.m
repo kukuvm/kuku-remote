@@ -66,17 +66,16 @@ static int gDesiredKeepScreenAwake = 0;
 
 static void kuku_run_on_main_async(dispatch_block_t block) {
     if (!block) return;
-    if ([NSThread isMainThread]) {
+    // Always enqueue onto the next main-queue turn (never execute synchronously even when
+    // `[NSThread isMainThread]` is YES). Synchronous Tauri commands execute inside `tao`'s iOS
+    // `CFRunLoopObserver` (`handle_wakeup_transition`) while `AppState` is `State::InProgress`;
+    // triggering UIKit orientation/status-bar/openURL delegates synchronously re-enters `tao`'s
+    // `AppState` and panics on the next wakeup (`AppState previously failed a state transition`).
+    dispatch_async(dispatch_get_main_queue(), ^{
         @autoreleasepool {
             block();
         }
-    } else {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            @autoreleasepool {
-                block();
-            }
-        });
-    }
+    });
 }
 
 static BOOL kuku_run_on_main_bounded(uint64_t timeout_ms, dispatch_block_t block) {
@@ -766,16 +765,18 @@ int kuku_ios_start_screen_capture(void) {
     KukuRpSharedRegion *reg = kuku_ios_shared_ring();
     if (extBundleId && reg) {
         kuku_ios_present_broadcast_picker([extBundleId UTF8String]);
+        if ([NSThread isMainThread]) {
+            // Never spin `CFRunLoopRunInMode(kCFRunLoopDefaultMode, ...)` on the main thread:
+            // nested runloop pumps re-enter `tao`'s `CFRunLoopObserver` (`handle_wakeup_transition`)
+            // while `AppState` is mid-transition.
+            return kuku_rp_is_extension_alive(reg, kuku_rp_monotonic_ms()) ? 1 : 0;
+        }
         uint64_t deadlineMs = kuku_rp_monotonic_ms() + 25000ULL;
         while (kuku_rp_monotonic_ms() < deadlineMs) {
             if (kuku_rp_is_extension_alive(reg, kuku_rp_monotonic_ms())) {
                 return 1;
             }
-            if ([NSThread isMainThread]) {
-                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.05, true);
-            } else {
-                usleep(100000);
-            }
+            usleep(100000);
         }
         return kuku_rp_is_extension_alive(reg, kuku_rp_monotonic_ms()) ? 1 : 0;
     }
@@ -828,12 +829,8 @@ int kuku_ios_start_screen_capture(void) {
     };
 
     if ([NSThread isMainThread]) {
-        launchBlock();
-        CFTimeInterval deadline = CFAbsoluteTimeGetCurrent() + 15.0;
-        while (__atomic_load_n(&finished, __ATOMIC_ACQUIRE) == 0 && CFAbsoluteTimeGetCurrent() < deadline) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
-        }
-        return started;
+        dispatch_async(dispatch_get_main_queue(), launchBlock);
+        return kuku_ios_is_capturing();
     }
 
     dispatch_async(dispatch_get_main_queue(), launchBlock);
@@ -1309,12 +1306,10 @@ int kuku_ios_authenticate_biometric(const char *reason_utf8) {
     };
 
     if ([NSThread isMainThread]) {
-        evaluateOnMain();
-        CFTimeInterval deadline = CFAbsoluteTimeGetCurrent() + 45.0;
-        while (__atomic_load_n(&done, __ATOMIC_ACQUIRE) == 0 && CFAbsoluteTimeGetCurrent() < deadline) {
-            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
-        }
-        return ok;
+        // Callers (`authenticate_mobile_biometric`) invoke via `tokio::task::spawn_blocking`;
+        // never spin a nested `CFRunLoopRunInMode` on `tao`'s main thread.
+        dispatch_async(dispatch_get_main_queue(), evaluateOnMain);
+        return 0;
     }
 
     dispatch_async(dispatch_get_main_queue(), evaluateOnMain);
@@ -1339,12 +1334,10 @@ int kuku_ios_ensure_camera_permission(void) {
             }];
         };
         if ([NSThread isMainThread]) {
-            reqBlock();
-            CFTimeInterval deadline = CFAbsoluteTimeGetCurrent() + 15.0;
-            while (__atomic_load_n(&done, __ATOMIC_ACQUIRE) == 0 && CFAbsoluteTimeGetCurrent() < deadline) {
-                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, true);
-            }
-            return granted;
+            // Callers (`ensure_mobile_camera_permission`) invoke via `tokio::task::spawn_blocking`;
+            // never spin a nested `CFRunLoopRunInMode` on `tao`'s main thread.
+            dispatch_async(dispatch_get_main_queue(), reqBlock);
+            return 0;
         }
         dispatch_async(dispatch_get_main_queue(), reqBlock);
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 15000 * (int64_t)NSEC_PER_MSEC));

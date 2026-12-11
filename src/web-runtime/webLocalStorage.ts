@@ -63,6 +63,7 @@ export interface PersistedWebAuthSession {
   email: string;
   display_name: string;
   avatar?: string | null;
+  client_prefs_json?: string | null;
   trust_mode: "trusted" | "temporary" | string;
   temp_idle_timeout_mins: number;
   policy: EntitlementPolicy;

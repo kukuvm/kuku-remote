@@ -4,10 +4,12 @@ import App from "./App";
 import { confirmHotUiHealthy } from "./api/remote";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { I18nProvider } from "./i18n";
+import { initThemeOnBoot } from "./theme/themeEngine";
 import { installGlobalFrontendDiagHooks } from "./utils/diagLogger";
 import "./styles.css";
 
 installGlobalFrontendDiagHooks();
+initThemeOnBoot();
 
 if (typeof window !== "undefined" && window.location.search.includes("view=host-guard")) {
   document.documentElement.dataset.guardView = "1";

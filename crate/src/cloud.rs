@@ -4449,7 +4449,7 @@ async fn connect_via_relay_paths_probe_unboxed(
                     if let (Some(c), Some(tok)) = (cloud, access_token.filter(|s| !s.trim().is_empty())) {
                         let session_id = uuid::Uuid::new_v4().to_string();
                         let url = format!("{}/v1/relay/{session_id}", sh.ws_url.trim_end_matches('/'));
-                        let _ = c
+                        match c
                             .bridge_via_self_hosted_signal(
                                 tok,
                                 self_device_id,
@@ -4460,8 +4460,26 @@ async fn connect_via_relay_paths_probe_unboxed(
                                 &url,
                                 &room_token,
                             )
-                            .await;
-                        (url, self_user_id.map(str::to_owned))
+                            .await
+                        {
+                            Ok(()) => (url, self_user_id.map(str::to_owned)),
+                            Err(sig_err) => {
+                                if let Some(peer_room) =
+                                    lookup_self_hosted_peer_room(&sh.ws_url, target_device_id)
+                                        .filter(|r| !r.is_empty())
+                                {
+                                    let fb_url = format!(
+                                        "{}/v1/relay/{peer_room}",
+                                        sh.ws_url.trim_end_matches('/')
+                                    );
+                                    (fb_url, self_user_id.map(str::to_owned))
+                                } else {
+                                    return Err(format!(
+                                        "self-hosted signal bridge failed ({sig_err}); skipping empty ephemeral room"
+                                    ));
+                                }
+                            }
+                        }
                     } else {
                         let peer_room = lookup_self_hosted_peer_room(&sh.ws_url, target_device_id)
                             .filter(|r| !r.is_empty())
@@ -6248,6 +6266,7 @@ pub struct CloudMeshHandle {
     pub nodes_rev: Arc<std::sync::atomic::AtomicU64>,
     pub policy: Arc<RwLock<EntitlementPolicy>>,
     pub profile: Arc<RwLock<Option<(String, String)>>>,
+    pub client_prefs_json: Arc<RwLock<Option<String>>>,
     pub profile_rev: Arc<std::sync::atomic::AtomicU64>,
     pub connected: Arc<std::sync::atomic::AtomicBool>,
     pub last_error: Arc<RwLock<Option<String>>>,
@@ -6347,6 +6366,10 @@ impl CloudMeshHandle {
         Some((rev, name, avatar))
     }
 
+    pub fn latest_client_prefs_json(&self) -> Option<String> {
+        self.client_prefs_json.read().ok()?.clone()
+    }
+
     pub fn is_online(&self) -> bool {
         self.connected.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -6435,6 +6458,7 @@ fn spawn_cloud_mesh_agent_inner(
     let nodes_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let policy = Arc::new(RwLock::new(initial_policy));
     let profile = Arc::new(RwLock::new(None));
+    let client_prefs_json = Arc::new(RwLock::new(None));
     let profile_rev = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let last_error = Arc::new(RwLock::new(None));
@@ -6451,6 +6475,7 @@ fn spawn_cloud_mesh_agent_inner(
     let nodes_rev_task = Arc::clone(&nodes_rev);
     let policy_task = Arc::clone(&policy);
     let profile_task = Arc::clone(&profile);
+    let client_prefs_task = Arc::clone(&client_prefs_json);
     let profile_rev_task = Arc::clone(&profile_rev);
     let connected_task = Arc::clone(&connected);
     let last_error_task = Arc::clone(&last_error);
@@ -6651,9 +6676,15 @@ fn spawn_cloud_mesh_agent_inner(
                                             relay_nodes,
                                             display_name,
                                             avatar,
+                                            client_prefs_json: reg_prefs,
                                             ..
                                         } => {
                                             connected_task.store(true, std::sync::atomic::Ordering::SeqCst);
+                                            if let Some(cp) = reg_prefs.filter(|s| !s.is_empty())
+                                                && let Ok(mut cg) = client_prefs_task.write()
+                                            {
+                                                *cg = Some(cp);
+                                            }
                                             if !display_name.is_empty() || !avatar.is_empty() {
                                                 if let Ok(mut pg) = profile_task.write() {
                                                     *pg = Some((display_name, avatar));
@@ -6663,11 +6694,17 @@ fn spawn_cloud_mesh_agent_inner(
                                                 let prof_cloud = CloudClient::new(&active_base_url);
                                                 let prof_tok = access_token.clone();
                                                 let prof_slot = Arc::clone(&profile_task);
+                                                let prefs_slot = Arc::clone(&client_prefs_task);
                                                 let prof_rev = Arc::clone(&profile_rev_task);
                                                 crate::spawn_detached("kuku-profile-sync", async move {
                                                     if let Ok(prof) = prof_cloud.get_profile(&prof_tok).await {
                                                         if let Ok(mut pg) = prof_slot.write() {
                                                             *pg = Some((prof.display_name, prof.avatar));
+                                                        }
+                                                        if let Some(cp) = prof.client_prefs_json.filter(|s| !s.is_empty())
+                                                            && let Ok(mut cg) = prefs_slot.write()
+                                                        {
+                                                            *cg = Some(cp);
                                                         }
                                                         prof_rev.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                                     }
@@ -6717,10 +6754,16 @@ fn spawn_cloud_mesh_agent_inner(
                                         SignalEnvelope::ProfileUpdated {
                                             display_name,
                                             avatar,
+                                            client_prefs_json: pushed_prefs,
                                             ..
                                         } => {
                                             if let Ok(mut pg) = profile_task.write() {
                                                 *pg = Some((display_name, avatar));
+                                            }
+                                            if let Some(cp) = pushed_prefs.filter(|s| !s.is_empty())
+                                                && let Ok(mut cg) = client_prefs_task.write()
+                                            {
+                                                *cg = Some(cp);
                                             }
                                             profile_rev_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                         }
@@ -6795,7 +6838,7 @@ fn spawn_cloud_mesh_agent_inner(
                                             {
                                                 relay_open_window.pop_front();
                                             }
-                                            let rate_ok = relay_open_window.len() < 6;
+                                            let rate_ok = relay_open_window.len() < 12;
                                             let host_tok_ok = !host_token.trim().is_empty()
                                                 && host_token.len() <= 1024;
                                             let cloud_is_local = cloud_base_url.contains("127.0.0.1")
@@ -7267,6 +7310,7 @@ fn spawn_cloud_mesh_agent_inner(
         nodes_rev,
         policy,
         profile,
+        client_prefs_json,
         profile_rev,
         connected,
         last_error,
@@ -8374,6 +8418,7 @@ mod tests {
                                         relay_nodes: vec![],
                                         display_name: "Owner".into(),
                                         avatar: String::new(),
+                                        client_prefs_json: None,
                                     };
                                     let _ = crate::ws::write_ws_frame(
                                         &mut stream,

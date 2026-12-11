@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { remoteApi } from "../api/remote";
+import { isWebControllerRuntime, remoteApi } from "../api/remote";
 import type {
   AccountSessionView,
   ConnectedHostView,
@@ -7,6 +7,7 @@ import type {
   MeshNodeSummary,
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
+  RelayLinkMode,
   RemoteTargetSummary,
   SelfHostedRelayNode,
 } from "../types/remote";
@@ -62,6 +63,8 @@ interface AddDeviceModalProps {
   setShKeyInput: (v: string) => void;
   shRoomInput: string;
   setShRoomInput: (v: string) => void;
+  shLinkModeInput?: RelayLinkMode;
+  setShLinkModeInput?: (v: RelayLinkMode) => void;
   onOpenQrScanner: () => void;
   onOpenAuthModal: (mode: "qr" | "login" | "register" | "private") => void;
   onScanLan: () => void;
@@ -101,9 +104,9 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     setPinInput,
     connecting,
     scanning: _scanning,
-    officialNodes: _officialNodes,
-    selectedOfficialNodeId: _selectedOfficialNodeId,
-    setSelectedOfficialNodeId: _setSelectedOfficialNodeId,
+    officialNodes,
+    selectedOfficialNodeId,
+    setSelectedOfficialNodeId,
     selfHostedNodes,
     selectedSelfHostedId,
     setSelectedSelfHostedId,
@@ -117,6 +120,8 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
     setShKeyInput,
     shRoomInput,
     setShRoomInput,
+    shLinkModeInput = "auto",
+    setShLinkModeInput,
     onOpenQrScanner,
     onOpenAuthModal,
     onScanLan: _onScanLan,
@@ -892,6 +897,21 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 <span>▾</span>
               </summary>
               <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 8 }}>
+                {officialNodes.length > 0 && (
+                  <select
+                    className="kr-input"
+                    value={selectedOfficialNodeId}
+                    onChange={(e) => setSelectedOfficialNodeId(e.target.value)}
+                  >
+                    <option value="">{t("hosts.officialNodeAuto")}</option>
+                    {officialNodes.map((node) => (
+                      <option key={node.node_id} value={node.node_id}>
+                        {node.display_name} ({node.region}) ·{" "}
+                        {node.supports_http_tunnel ? "WSS + HTTPS" : "WSS"}
+                      </option>
+                    ))}
+                  </select>
+                )}
                 <select
                   className="kr-input"
                   value={selectedSelfHostedId}
@@ -900,7 +920,7 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                   <option value="">{t("hosts.selfHostedDisabledOpt")}</option>
                   {selfHostedNodes.map((sh) => (
                     <option key={sh.id} value={sh.id}>
-                      {sh.name} ({sh.ws_url})
+                      {sh.name} ({sh.link_mode && sh.link_mode !== "auto" && sh.https_url ? sh.https_url : sh.ws_url})
                     </option>
                   ))}
                 </select>
@@ -913,9 +933,30 @@ export function AddDeviceModal(props: AddDeviceModalProps) {
                 <input
                   className="kr-input"
                   value={shUrlInput}
-                  onChange={(e) => setShUrlInput(e.target.value)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    setShUrlInput(nextVal);
+                    if (
+                      setShLinkModeInput &&
+                      nextVal.trim().toLowerCase().startsWith("https://") &&
+                      shLinkModeInput === "auto"
+                    ) {
+                      setShLinkModeInput("https_stream");
+                    }
+                  }}
                   placeholder={t("hosts.selfHostedUrlPlaceholder")}
                 />
+                {isWebControllerRuntime() && setShLinkModeInput && (
+                  <select
+                    className="kr-input"
+                    value={shLinkModeInput}
+                    onChange={(e) => setShLinkModeInput(e.target.value as RelayLinkMode)}
+                  >
+                    <option value="auto">{t("hosts.relayLinkModeAuto")}</option>
+                    <option value="https_stream">{t("hosts.relayLinkModeHttpsStream")}</option>
+                    <option value="https_poll">{t("hosts.relayLinkModeHttpsPoll")}</option>
+                  </select>
+                )}
                 <input
                   className="kr-input"
                   value={shPubkeyInput}

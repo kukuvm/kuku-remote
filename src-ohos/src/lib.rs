@@ -1721,9 +1721,14 @@ impl OhosRemoteRuntime {
                     updated.cloud_url.clone().filter(|s| !s.trim().is_empty()),
                     updated.access_token.clone().filter(|s| !s.trim().is_empty()),
                 ) {
+                    let client_prefs_json = args
+                        .get("clientPrefsJson")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
                     let req = kuku_proto::CloudUpdateProfileRequest {
                         display_name: display_name.clone(),
                         avatar: avatar.clone(),
+                        client_prefs_json,
                     };
                     let profile = CloudClient::new(&url).update_profile(&tok, &req).await?;
                     updated.display_name = Some(profile.display_name);

@@ -6,7 +6,6 @@
 //! PKCE-verified `CloudLoginResponse` to `KuKu Remote` with zero tokens ever exposed in URLs.
 
 use std::sync::{Mutex, OnceLock};
-#[cfg(not(mobile))]
 use std::time::Duration;
 
 use kuku_proto::{
@@ -17,9 +16,7 @@ use kuku_proto::{
 use kuku_remote::{CloudClient, now_epoch_ms};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-#[cfg(not(mobile))]
-use tauri::Manager;
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter, Manager};
 #[cfg(not(mobile))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[cfg(not(mobile))]
@@ -66,9 +63,19 @@ impl Drop for ActiveAppSsoFlow {
     }
 }
 
-fn sso_slot() -> &'static Mutex<Option<ActiveAppSsoFlow>> {
-    static SLOT: OnceLock<Mutex<Option<ActiveAppSsoFlow>>> = OnceLock::new();
+enum AppSsoSlotState {
+    Pending(ActiveAppSsoFlow),
+    Completed(Box<AppSsoChallengeView>),
+}
+
+fn sso_slot() -> &'static Mutex<Option<AppSsoSlotState>> {
+    static SLOT: OnceLock<Mutex<Option<AppSsoSlotState>>> = OnceLock::new();
     SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn sso_poll_lock() -> &'static tokio::sync::Mutex<()> {
+    static POLL_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    POLL_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
 fn resolve_mesh_and_control_urls(
@@ -143,6 +150,7 @@ async fn spawn_desktop_wakeup_listener(
                         let _ = sock.write_all(resp.as_bytes()).await;
                         let _ = sock.flush().await;
                         focus_main_window(&app_clone);
+                        let _ = app_clone.emit("app-sso-wakeup", ());
                     });
                 }
             }
@@ -187,6 +195,7 @@ pub async fn start_app_sso_flow(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let est_expiry = now_epoch_ms() + 300_000;
 
+    let bg_shutdown_rx = shutdown_rx.clone();
     #[cfg(not(mobile))]
     let loopback_port =
         spawn_desktop_wakeup_listener(app.clone(), shutdown_rx, est_expiry).await;
@@ -233,8 +242,10 @@ pub async fn start_app_sso_flow(
         oauth_providers: start_res.oauth_providers.clone(),
     };
 
+    let bg_ticket_id = start_res.ticket_id.clone();
+    let bg_expires_at = start_res.expires_at_ms;
     if let Ok(mut guard) = sso_slot().lock() {
-        *guard = Some(ActiveAppSsoFlow {
+        *guard = Some(AppSsoSlotState::Pending(ActiveAppSsoFlow {
             ticket_id: start_res.ticket_id,
             verification_code: start_res.verification_code,
             authorize_url: start_res.authorize_url,
@@ -244,10 +255,45 @@ pub async fn start_app_sso_flow(
             expires_at_ms: start_res.expires_at_ms,
             oauth_providers: start_res.oauth_providers,
             shutdown_tx,
-        });
+        }));
     }
 
+    spawn_background_sso_poller(app.clone(), bg_ticket_id, bg_shutdown_rx, bg_expires_at);
+
     Ok(view)
+}
+
+fn spawn_background_sso_poller(
+    app: AppHandle,
+    ticket_id: String,
+    mut shutdown_rx: watch::Receiver<bool>,
+    expires_at_ms: u64,
+) {
+    let remain_ms = expires_at_ms.saturating_sub(now_epoch_ms()).max(5_000);
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(remain_ms + 2_000);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(1400));
+        // Skip the immediate 0ms tick so the browser has time to open first.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = ticker.tick() => {
+                    let state = app.state::<RemoteAppState>();
+                    if let Ok(res) = poll_app_sso_flow(&app, &state, &ticket_id).await
+                        && res.status != "pending"
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 pub async fn poll_app_sso_flow(
@@ -255,59 +301,65 @@ pub async fn poll_app_sso_flow(
     state: &RemoteAppState,
     ticket_id: &str,
 ) -> Result<AppSsoChallengeView, String> {
+    let _poll_guard = sso_poll_lock().lock().await;
+    let clean_ticket = ticket_id.trim();
     let now = now_epoch_ms();
     let snapshot = {
         let Ok(mut guard) = sso_slot().lock() else {
             return Err("sso lock poisoned".into());
         };
-        let Some(ref flow) = *guard else {
-            return Ok(AppSsoChallengeView {
-                ticket_id: ticket_id.to_owned(),
-                verification_code: String::new(),
-                authorize_url: String::new(),
-                control_origin: String::new(),
-                expires_at_ms: 0,
-                status: "cancelled".into(),
-                approved_email: None,
-                approved_name: None,
-                trust_mode: "trusted".into(),
-                idle_timeout_mins: 30,
-                session: None,
-                oauth_providers: Vec::new(),
-            });
-        };
-        if flow.ticket_id != ticket_id.trim() || flow.expires_at_ms <= now {
-            let v_code = flow.verification_code.clone();
-            let a_url = flow.authorize_url.clone();
-            let c_orig = flow.control_origin.clone();
-            let exp = flow.expires_at_ms;
-            if flow.expires_at_ms <= now {
-                let _ = guard.take();
+        match guard.as_ref() {
+            Some(AppSsoSlotState::Completed(done)) if done.ticket_id == clean_ticket => {
+                return Ok((**done).clone());
             }
-            return Ok(AppSsoChallengeView {
-                ticket_id: ticket_id.to_owned(),
-                verification_code: v_code,
-                authorize_url: a_url,
-                control_origin: c_orig,
-                expires_at_ms: exp,
-                status: "expired".into(),
-                approved_email: None,
-                approved_name: None,
-                trust_mode: "trusted".into(),
-                idle_timeout_mins: 30,
-                session: None,
-                oauth_providers: Vec::new(),
-            });
+            None | Some(AppSsoSlotState::Completed(_)) => {
+                return Ok(AppSsoChallengeView {
+                    ticket_id: ticket_id.to_owned(),
+                    verification_code: String::new(),
+                    authorize_url: String::new(),
+                    control_origin: String::new(),
+                    expires_at_ms: 0,
+                    status: "cancelled".into(),
+                    approved_email: None,
+                    approved_name: None,
+                    trust_mode: "trusted".into(),
+                    idle_timeout_mins: 30,
+                    session: None,
+                    oauth_providers: Vec::new(),
+                });
+            }
+            Some(AppSsoSlotState::Pending(flow)) => {
+                if flow.ticket_id != clean_ticket || flow.expires_at_ms <= now {
+                    let expired_view = AppSsoChallengeView {
+                        ticket_id: ticket_id.to_owned(),
+                        verification_code: flow.verification_code.clone(),
+                        authorize_url: flow.authorize_url.clone(),
+                        control_origin: flow.control_origin.clone(),
+                        expires_at_ms: flow.expires_at_ms,
+                        status: "expired".into(),
+                        approved_email: None,
+                        approved_name: None,
+                        trust_mode: "trusted".into(),
+                        idle_timeout_mins: 30,
+                        session: None,
+                        oauth_providers: Vec::new(),
+                    };
+                    if flow.ticket_id == clean_ticket && flow.expires_at_ms <= now {
+                        *guard = Some(AppSsoSlotState::Completed(Box::new(expired_view.clone())));
+                    }
+                    return Ok(expired_view);
+                }
+                (
+                    flow.verification_code.clone(),
+                    flow.authorize_url.clone(),
+                    flow.control_origin.clone(),
+                    flow.mesh_cloud_url.clone(),
+                    flow.code_verifier.clone(),
+                    flow.expires_at_ms,
+                    flow.oauth_providers.clone(),
+                )
+            }
         }
-        (
-            flow.verification_code.clone(),
-            flow.authorize_url.clone(),
-            flow.control_origin.clone(),
-            flow.mesh_cloud_url.clone(),
-            flow.code_verifier.clone(),
-            flow.expires_at_ms,
-            flow.oauth_providers.clone(),
-        )
     };
 
     let (
@@ -327,7 +379,7 @@ pub async fn poll_app_sso_flow(
     kuku_remote::e2ee::zeroize_string(&mut verifier_copy);
 
     let poll_res = CloudClient::new(&control_origin)
-        .app_sso_poll(ticket_id.trim(), &poll_req)
+        .app_sso_poll(clean_ticket, &poll_req)
         .await?;
 
     let tm_str = match poll_res.trust_mode {
@@ -339,9 +391,6 @@ pub async fn poll_app_sso_flow(
     if poll_res.status == "approved"
         && let Some(login_resp) = poll_res.login
     {
-        if let Ok(mut guard) = sso_slot().lock() {
-            let _ = guard.take();
-        }
         let session = crate::commands::activate_logged_in_session(
             state,
             login_resp,
@@ -349,12 +398,8 @@ pub async fn poll_app_sso_flow(
             poll_res.trust_mode,
             poll_res.idle_timeout_mins.clamp(5, 720),
         );
-        #[cfg(not(mobile))]
-        focus_main_window(app);
-        #[cfg(mobile)]
-        let _ = app;
-        return Ok(AppSsoChallengeView {
-            ticket_id: ticket_id.to_owned(),
+        let approved_view = AppSsoChallengeView {
+            ticket_id: clean_ticket.to_owned(),
             verification_code,
             authorize_url,
             control_origin,
@@ -366,33 +411,53 @@ pub async fn poll_app_sso_flow(
             idle_timeout_mins: poll_res.idle_timeout_mins,
             session: Some(session),
             oauth_providers,
-        });
+        };
+        if let Ok(mut guard) = sso_slot().lock()
+            && matches!(
+                guard.as_ref(),
+                Some(AppSsoSlotState::Pending(f)) if f.ticket_id == clean_ticket
+            )
+        {
+            *guard = Some(AppSsoSlotState::Completed(Box::new(approved_view.clone())));
+        }
+        #[cfg(not(mobile))]
+        focus_main_window(app);
+        let _ = app.emit("account-sso-approved", &approved_view);
+        return Ok(approved_view);
     }
 
-    if (poll_res.status == "expired" || poll_res.status == "cancelled")
-        && let Ok(mut guard) = sso_slot().lock()
-    {
-        let _ = guard.take();
-    }
-
-    Ok(AppSsoChallengeView {
-        ticket_id: ticket_id.to_owned(),
+    let next_view = AppSsoChallengeView {
+        ticket_id: clean_ticket.to_owned(),
         verification_code,
         authorize_url,
         control_origin,
         expires_at_ms,
-        status: poll_res.status,
+        status: poll_res.status.clone(),
         approved_email: poll_res.approved_email,
         approved_name: poll_res.approved_name,
         trust_mode: tm_str,
         idle_timeout_mins: poll_res.idle_timeout_mins,
         session: None,
         oauth_providers,
-    })
+    };
+
+    if (poll_res.status == "expired" || poll_res.status == "cancelled")
+        && let Ok(mut guard) = sso_slot().lock()
+        && matches!(
+            guard.as_ref(),
+            Some(AppSsoSlotState::Pending(f)) if f.ticket_id == clean_ticket
+        )
+    {
+        *guard = Some(AppSsoSlotState::Completed(Box::new(next_view.clone())));
+    }
+
+    Ok(next_view)
 }
 
 pub fn cancel_app_sso_flow() {
-    if let Ok(mut guard) = sso_slot().lock() {
+    if let Ok(mut guard) = sso_slot().lock()
+        && matches!(*guard, Some(AppSsoSlotState::Pending(_)))
+    {
         let _ = guard.take();
     }
 }

@@ -643,6 +643,34 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
     [activeTermId, splitTermId, host.host_id, onShowToast, t]
   );
 
+  const paneImeRef = useRef<{
+    primary: { composing: boolean; drainQueued: boolean; justEndedAt: number };
+    split: { composing: boolean; drainQueued: boolean; justEndedAt: number };
+  }>({
+    primary: { composing: false, drainQueued: false, justEndedAt: 0 },
+    split: { composing: false, drainQueued: false, justEndedAt: 0 },
+  });
+
+  const drainPaneInput = useCallback(
+    (pane: "primary" | "split") => {
+      const st = paneImeRef.current[pane];
+      if (st.drainQueued) return;
+      st.drainQueued = true;
+      queueMicrotask(() => {
+        st.drainQueued = false;
+        if (st.composing) return;
+        const el = pane === "split" ? splitInputRef.current : primaryInputRef.current;
+        if (!el) return;
+        const val = el.value;
+        if (val) {
+          el.value = "";
+          sendTextToPane(pane, val);
+        }
+      });
+    },
+    [sendTextToPane]
+  );
+
   const deliverPasteText = useCallback(
     (pane: "primary" | "split", rawText: string) => {
       if (!rawText) return;
@@ -660,7 +688,22 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
 
   const handlePaneKeyDown = useCallback(
     (pane: "primary" | "split", e: ReactKeyboardEvent<HTMLTextAreaElement>) => {
-      if (e.nativeEvent.isComposing) return;
+      const imeSt = paneImeRef.current[pane];
+      if (
+        imeSt.composing ||
+        e.nativeEvent.isComposing ||
+        e.keyCode === 229 ||
+        e.key === "Process" ||
+        e.key === "Unidentified"
+      ) {
+        return;
+      }
+      if (
+        performance.now() - imeSt.justEndedAt < 40 &&
+        (e.key === "Enter" || e.key === "Escape" || e.key === "Backspace" || e.key === " ")
+      ) {
+        return;
+      }
 
       const isPlainCtrlC =
         e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && (e.key === "c" || e.key === "C");
@@ -1382,7 +1425,7 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           </div>
         </div>
 
-        {/* Hidden IME / hardware keyboard capture textarea */}
+        {/* Hidden IME / hardware keyboard capture textarea (uncontrolled so React never resets mid-IME preedit) */}
         <textarea
           ref={pane === "split" ? splitInputRef : primaryInputRef}
           aria-label={t("terminal.inputAriaLabel")}
@@ -1390,12 +1433,25 @@ export function RemoteTerminalView(props: RemoteTerminalViewProps) {
           autoComplete="off"
           autoCorrect="off"
           spellCheck={false}
-          value=""
+          defaultValue=""
+          onCompositionStart={() => {
+            paneImeRef.current[pane].composing = true;
+          }}
+          onCompositionUpdate={() => {
+            paneImeRef.current[pane].composing = true;
+          }}
+          onCompositionEnd={() => {
+            const st = paneImeRef.current[pane];
+            st.composing = false;
+            st.justEndedAt = performance.now();
+            drainPaneInput(pane);
+          }}
           onChange={(ev) => {
-            const val = ev.target.value;
-            if (val) {
-              sendTextToPane(pane, val);
+            const nativeEv = ev.nativeEvent as InputEvent | undefined;
+            if (paneImeRef.current[pane].composing || nativeEv?.isComposing) {
+              return;
             }
+            drainPaneInput(pane);
           }}
           onKeyDown={(ev) => handlePaneKeyDown(pane, ev)}
           onPaste={(ev) => void handlePanePaste(pane, ev)}

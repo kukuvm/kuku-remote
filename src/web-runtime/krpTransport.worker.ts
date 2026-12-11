@@ -142,9 +142,22 @@ interface WorkerHostSession {
   mediaSockets: KrpWireSocket[];
   framePorts: Set<MessagePort>;
   waiters: Set<RpcWaiter>;
-  latestFramePacket: ArrayBuffer | null;
+  latestKeyframePacket: ArrayBuffer | null;
+  latestRgbaFramePacket: ArrayBuffer | null;
   latestFrameSeq: number;
+  expectedVideoSeq: number;
+  pendingVideoReorder: Map<number, { buf: ArrayBuffer; keyframe: boolean }>;
+  videoReorderTimer: ReturnType<typeof setTimeout> | null;
   streamSubscribed: boolean;
+  viewerSendsAcks: boolean;
+  lastInputSentAtMs: number;
+  lastPointerButtons: number;
+  pendingAbsMove: { buttons: number; x: number; y: number } | null;
+  pendingRelMove: { buttons: number; dx: number; dy: number } | null;
+  pendingWheel: { lineUnits: number; dx: number; dy: number } | null;
+  pendingVideoAck: Uint8Array | null;
+  coalesceTimer: ReturnType<typeof setTimeout> | null;
+  lastCoalesceFlushAtMs: number;
   cursorCss: string;
   cursorVisible: boolean;
   clipboardSeq: number;
@@ -185,7 +198,12 @@ function postWorkerEvent(event: string, payload: unknown): void {
 function buildMediaWsUrl(primaryUrl: string, laneIdx: number): string | null {
   try {
     const parsed = new URL(primaryUrl);
-    if (!parsed.pathname.includes("/v1/relay/")) return null;
+    if (
+      !parsed.pathname.includes("/v1/relay/") &&
+      !parsed.pathname.includes("/v1/relay-http/")
+    ) {
+      return null;
+    }
     const suffix = laneIdx === 0 ? "__media" : `__media_${laneIdx}`;
     parsed.pathname = `${parsed.pathname.replace(/\/+$/, "")}${suffix}`;
     return parsed.toString();
@@ -216,19 +234,21 @@ function sendSealedJson(
   sess.ws.send(sealed);
 }
 
-function sendSealedBinary(
+function sealAndSendBinaryNow(
   wasm: KukuWebWasmKernel,
   sess: WorkerHostSession,
   rawPacket: Uint8Array
 ): void {
   if (sess.closed || sess.ws.readyState !== WIRE_OPEN) return;
-  // Drop stale mouse-move/ack bursts if wire send buffer is congested (> 384 KiB)
   const op = rawPacket[0];
   if (
-    sess.ws.bufferedAmount > 393_216 &&
+    sess.ws.bufferedAmount > 262_144 &&
     (op === OP_VIDEO_ACK || (op === 0x06 && rawPacket[2] === 0))
   ) {
     return;
+  }
+  if (op >= 0x01 && op <= 0x09 && sess.lastInputSentAtMs === 0) {
+    sess.lastInputSentAtMs = performance.now();
   }
   try {
     const sealed = wasm.seal(sess.wasmSid, E2EE_INNER_BINARY, rawPacket);
@@ -236,6 +256,179 @@ function sendSealedBinary(
   } catch {
     // ignore transient seal errors on closing socket
   }
+}
+
+function flushCoalescedUplink(wasm: KukuWebWasmKernel, sess: WorkerHostSession): void {
+  if (sess.coalesceTimer !== null) {
+    clearTimeout(sess.coalesceTimer);
+    sess.coalesceTimer = null;
+  }
+  if (sess.videoReorderTimer !== null) {
+    clearTimeout(sess.videoReorderTimer);
+    sess.videoReorderTimer = null;
+  }
+  sess.pendingVideoReorder.clear();
+  if (sess.closed || sess.ws.readyState !== WIRE_OPEN) {
+    sess.pendingAbsMove = null;
+    sess.pendingRelMove = null;
+    sess.pendingWheel = null;
+    sess.pendingVideoAck = null;
+    return;
+  }
+  sess.lastCoalesceFlushAtMs = performance.now();
+
+  if (sess.pendingVideoAck) {
+    const ackPkt = sess.pendingVideoAck;
+    sess.pendingVideoAck = null;
+    sealAndSendBinaryNow(wasm, sess, ackPkt);
+  }
+  if (sess.pendingRelMove) {
+    const rm = sess.pendingRelMove;
+    sess.pendingRelMove = null;
+    if (rm.dx !== 0 || rm.dy !== 0) {
+      const buf = new ArrayBuffer(11);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x06);
+      dv.setUint8(1, 1);
+      dv.setUint8(2, rm.buttons & 0xff);
+      dv.setInt32(3, rm.dx | 0, true);
+      dv.setInt32(7, rm.dy | 0, true);
+      sealAndSendBinaryNow(wasm, sess, new Uint8Array(buf));
+    }
+  }
+  if (sess.pendingAbsMove) {
+    const am = sess.pendingAbsMove;
+    sess.pendingAbsMove = null;
+    const buf = new ArrayBuffer(11);
+    const dv = new DataView(buf);
+    dv.setUint8(0, 0x06);
+    dv.setUint8(1, 0);
+    dv.setUint8(2, am.buttons & 0xff);
+    dv.setInt32(3, am.x | 0, true);
+    dv.setInt32(7, am.y | 0, true);
+    sealAndSendBinaryNow(wasm, sess, new Uint8Array(buf));
+  }
+  if (sess.pendingWheel) {
+    const wh = sess.pendingWheel;
+    sess.pendingWheel = null;
+    if (wh.dx !== 0 || wh.dy !== 0) {
+      const buf = new ArrayBuffer(10);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x07);
+      dv.setUint8(1, wh.lineUnits & 0xff);
+      dv.setFloat32(2, wh.dx, true);
+      dv.setFloat32(6, wh.dy, true);
+      sealAndSendBinaryNow(wasm, sess, new Uint8Array(buf));
+    }
+  }
+}
+
+function scheduleOrFlushCoalescedUplink(wasm: KukuWebWasmKernel, sess: WorkerHostSession): void {
+  if (sess.closed || sess.ws.readyState !== WIRE_OPEN) return;
+  const minIntervalMs =
+    sess.wireTransportMode === "wss" ? (sess.rttMs >= 160 ? 8 : 4) : 14;
+  const now = performance.now();
+  const elapsed = now - sess.lastCoalesceFlushAtMs;
+
+  if (sess.coalesceTimer === null && sess.ws.bufferedAmount <= 4096 && elapsed >= minIntervalMs) {
+    flushCoalescedUplink(wasm, sess);
+    return;
+  }
+  if (sess.coalesceTimer === null) {
+    const waitMs =
+      sess.ws.bufferedAmount > 65_536
+        ? Math.max(16, minIntervalMs)
+        : Math.max(2, Math.round(minIntervalMs - elapsed));
+    sess.coalesceTimer = setTimeout(() => {
+      sess.coalesceTimer = null;
+      flushCoalescedUplink(wasm, sess);
+    }, waitMs);
+  }
+}
+
+function sendSealedBinary(
+  wasm: KukuWebWasmKernel,
+  sess: WorkerHostSession,
+  rawPacket: Uint8Array
+): void {
+  if (sess.closed || sess.ws.readyState !== WIRE_OPEN || rawPacket.byteLength === 0) return;
+  const op = rawPacket[0];
+
+  // 1. Latest-wins pre-seal coalescing for high-rate pointer moves (`0x06`), wheel (`0x07`),
+  //    and non-PLI VideoFrameAck (`0x11`): prevents 60-240Hz mouse trail buildup across WAN/HTTPS!
+  if (op === 0x06 && rawPacket.byteLength === 11) {
+    const rel = rawPacket[1];
+    const buttons = rawPacket[2];
+    const dv = new DataView(rawPacket.buffer, rawPacket.byteOffset, 11);
+    const xOrDx = dv.getInt32(3, true);
+    const yOrDy = dv.getInt32(7, true);
+    if (buttons !== sess.lastPointerButtons) {
+      sess.lastPointerButtons = buttons;
+      if (rel === 0) {
+        // Click packet already carries exact `(x, y)` — discard stale hover move!
+        sess.pendingAbsMove = null;
+      }
+      flushCoalescedUplink(wasm, sess);
+      sealAndSendBinaryNow(wasm, sess, rawPacket);
+      return;
+    }
+    if (rel === 0) {
+      sess.pendingAbsMove = { buttons, x: xOrDx, y: yOrDy };
+    } else if (sess.pendingRelMove && sess.pendingRelMove.buttons === buttons) {
+      sess.pendingRelMove.dx += xOrDx;
+      sess.pendingRelMove.dy += yOrDy;
+    } else {
+      sess.pendingRelMove = { buttons, dx: xOrDx, dy: yOrDy };
+    }
+    scheduleOrFlushCoalescedUplink(wasm, sess);
+    return;
+  }
+
+  if (op === 0x07 && rawPacket.byteLength === 10) {
+    const lineUnits = rawPacket[1];
+    const dv = new DataView(rawPacket.buffer, rawPacket.byteOffset, 10);
+    const dx = dv.getFloat32(2, true);
+    const dy = dv.getFloat32(6, true);
+    if (sess.pendingWheel && sess.pendingWheel.lineUnits === lineUnits) {
+      sess.pendingWheel.dx += dx;
+      sess.pendingWheel.dy += dy;
+    } else {
+      sess.pendingWheel = { lineUnits, dx, dy };
+    }
+    scheduleOrFlushCoalescedUplink(wasm, sess);
+    return;
+  }
+
+  if (op === OP_VIDEO_ACK && rawPacket.byteLength >= 8) {
+    sess.viewerSendsAcks = true;
+    const flags = rawPacket[5];
+    if ((flags & 0x01) !== 0) {
+      // Immediate PLI keyframe request
+      sess.pendingVideoAck = null;
+      sealAndSendBinaryNow(wasm, sess, rawPacket);
+      return;
+    }
+    const dv = new DataView(rawPacket.buffer, rawPacket.byteOffset, rawPacket.byteLength);
+    const seq = dv.getUint32(1, true);
+    if (sess.pendingVideoAck) {
+      const prevDv = new DataView(
+        sess.pendingVideoAck.buffer,
+        sess.pendingVideoAck.byteOffset,
+        sess.pendingVideoAck.byteLength
+      );
+      const prevSeq = prevDv.getUint32(1, true);
+      if (seq < prevSeq && prevSeq - seq < 0x8000_0000) {
+        return;
+      }
+    }
+    sess.pendingVideoAck = rawPacket.slice(0);
+    scheduleOrFlushCoalescedUplink(wasm, sess);
+    return;
+  }
+
+  // Immediate bypass for keyboard keys, multitouch, text commits, release-all, and PTY input
+  flushCoalescedUplink(wasm, sess);
+  sealAndSendBinaryNow(wasm, sess, rawPacket);
 }
 
 function callSessionRpc(
@@ -292,6 +485,68 @@ function broadcastToFramePorts(sess: WorkerHostSession, buf: ArrayBuffer): void 
   }
 }
 
+function deliverOrderedVideoPacket(
+  wasm: KukuWebWasmKernel,
+  sess: WorkerHostSession,
+  seq: number,
+  keyframe: boolean,
+  outBuf: ArrayBuffer
+): void {
+  if (keyframe) {
+    sess.latestKeyframePacket = outBuf.slice(0);
+  }
+  if (seq > sess.latestFrameSeq || sess.latestFrameSeq - seq > 0x4000_0000) {
+    sess.latestFrameSeq = seq;
+  }
+  broadcastToFramePorts(sess, outBuf);
+  if (!sess.viewerSendsAcks && (keyframe || seq % 2 === 0)) {
+    const earlyAck = new Uint8Array(8);
+    earlyAck[0] = OP_VIDEO_ACK;
+    new DataView(earlyAck.buffer).setUint32(1, seq >>> 0, true);
+    sealAndSendBinaryNow(wasm, sess, earlyAck);
+  }
+}
+
+function flushPendingVideoReorder(
+  wasm: KukuWebWasmKernel,
+  sess: WorkerHostSession,
+  forceAdvanceGap: boolean
+): void {
+  if (sess.videoReorderTimer !== null) {
+    clearTimeout(sess.videoReorderTimer);
+    sess.videoReorderTimer = null;
+  }
+  while (sess.pendingVideoReorder.size > 0) {
+    const exact = sess.pendingVideoReorder.get(sess.expectedVideoSeq);
+    if (exact) {
+      sess.pendingVideoReorder.delete(sess.expectedVideoSeq);
+      const curSeq = sess.expectedVideoSeq;
+      sess.expectedVideoSeq = (curSeq + 1) >>> 0;
+      deliverOrderedVideoPacket(wasm, sess, curSeq, exact.keyframe, exact.buf);
+      continue;
+    }
+    if (!forceAdvanceGap && sess.pendingVideoReorder.size < 16) {
+      break;
+    }
+    // Advance across gap to lowest pending seq
+    let minSeq: number | null = null;
+    for (const k of sess.pendingVideoReorder.keys()) {
+      if (minSeq === null || k < minSeq) {
+        minSeq = k;
+      }
+    }
+    if (minSeq === null) break;
+    sess.expectedVideoSeq = minSeq;
+    forceAdvanceGap = false;
+  }
+  if (sess.pendingVideoReorder.size > 0 && !sess.closed) {
+    sess.videoReorderTimer = setTimeout(() => {
+      sess.videoReorderTimer = null;
+      flushPendingVideoReorder(wasm, sess, true);
+    }, 65);
+  }
+}
+
 function handleDecryptedBinaryPacket(
   wasm: KukuWebWasmKernel,
   sess: WorkerHostSession,
@@ -324,11 +579,37 @@ function handleDecryptedBinaryPacket(
       outDv.setUint32(12, seq, true);
       outDv.setUint32(16, pktFlags, true);
       new Uint8Array(outBuf, 20).set(body);
-      if (keyframe) {
-        sess.latestFramePacket = outBuf.slice(0);
+
+      // Multi-lane WSS striping reorder window: ensures P-frames arriving slightly out-of-order
+      // across parallel `kuku-relay` `__media_*` sockets are delivered in strict `seq` order.
+      if (sess.mediaSockets.length <= 1) {
+        sess.expectedVideoSeq = (seq + 1) >>> 0;
+        deliverOrderedVideoPacket(wasm, sess, seq, keyframe, outBuf);
+        return;
       }
-      sess.latestFrameSeq = seq;
-      broadcastToFramePorts(sess, outBuf);
+      if (sess.expectedVideoSeq === 0 || keyframe) {
+        if (keyframe) {
+          for (const k of Array.from(sess.pendingVideoReorder.keys())) {
+            if (k < seq) sess.pendingVideoReorder.delete(k);
+          }
+        }
+        sess.expectedVideoSeq = (seq + 1) >>> 0;
+        deliverOrderedVideoPacket(wasm, sess, seq, keyframe, outBuf);
+        flushPendingVideoReorder(wasm, sess, false);
+        return;
+      }
+      if (seq === sess.expectedVideoSeq) {
+        sess.expectedVideoSeq = (seq + 1) >>> 0;
+        deliverOrderedVideoPacket(wasm, sess, seq, keyframe, outBuf);
+        flushPendingVideoReorder(wasm, sess, false);
+        return;
+      }
+      if (seq > sess.expectedVideoSeq && seq - sess.expectedVideoSeq <= 64) {
+        sess.pendingVideoReorder.set(seq, { buf: outBuf, keyframe });
+        flushPendingVideoReorder(wasm, sess, false);
+        return;
+      }
+      // Late frame older than expectedSeq after a gap jump -> drop silently to avoid decoder reset
       return;
     }
 
@@ -339,9 +620,15 @@ function handleDecryptedBinaryPacket(
           rgbaPkt.byteOffset,
           rgbaPkt.byteOffset + rgbaPkt.byteLength
         ) as ArrayBuffer;
-        sess.latestFramePacket = outBuf.slice(0);
+        sess.latestRgbaFramePacket = outBuf.slice(0);
         sess.latestFrameSeq = seq;
         broadcastToFramePorts(sess, outBuf);
+        if (!sess.viewerSendsAcks) {
+          const rgbAck = new Uint8Array(8);
+          rgbAck[0] = OP_VIDEO_ACK;
+          new DataView(rgbAck.buffer).setUint32(1, seq >>> 0, true);
+          sealAndSendBinaryNow(wasm, sess, rgbAck);
+        }
       } catch (err) {
         if (String(err).includes("NEED_KEYFRAME")) {
           const plAck = new Uint8Array(8);
@@ -433,6 +720,13 @@ function handleDecryptedBinaryPacket(
   }
 
   if (op === OP_INPUT_ACK) {
+    if (sess.lastInputSentAtMs > 0) {
+      const sample = performance.now() - sess.lastInputSentAtMs;
+      sess.lastInputSentAtMs = 0;
+      if (sample >= 1 && sample <= 5000) {
+        sess.rttMs = Math.max(1, Math.round(sess.rttMs * 0.75 + sample * 0.25));
+      }
+    }
     return;
   }
 }
@@ -492,7 +786,10 @@ function handleDecryptedRpcMessage(sess: WorkerHostSession, rawJson: string): vo
 
 function spawnMediaLanes(wasm: KukuWebWasmKernel, sess: WorkerHostSession, count: number): void {
   if (!sess.viaRelay || count <= 0) return;
-  const capped = Math.min(4, Math.max(1, count));
+  // In WSS mode, standalone v2 relay nodes stripe across up to 4 parallel TCP sockets;
+  // in HTTPS (`KRP-HTTP v1`) mode, HTTP/2 multiplexes over a single ordered `__media` lane.
+  const effectiveRequested = sess.wireTransportMode === "wss" ? count : 1;
+  const capped = Math.min(4, Math.max(1, effectiveRequested));
   for (let lane = 0; lane < capped; lane++) {
     const mediaUrl = buildMediaWsUrl(sess.addr, lane);
     if (!mediaUrl) continue;
@@ -551,6 +848,15 @@ function teardownSession(hostId: string, manual: boolean): void {
   if (!sess) return;
   activeSessions.delete(hostId);
   sess.closed = true;
+  if (sess.coalesceTimer !== null) {
+    clearTimeout(sess.coalesceTimer);
+    sess.coalesceTimer = null;
+  }
+  if (sess.videoReorderTimer !== null) {
+    clearTimeout(sess.videoReorderTimer);
+    sess.videoReorderTimer = null;
+  }
+  sess.pendingVideoReorder.clear();
 
   for (const w of Array.from(sess.waiters)) {
     w.reject(new Error("remote connection closed"));
@@ -969,9 +1275,22 @@ async function connectKrpSessionOverWire(
             mediaSockets: [],
             framePorts: new Set(),
             waiters: new Set(),
-            latestFramePacket: null,
+            latestKeyframePacket: null,
+            latestRgbaFramePacket: null,
             latestFrameSeq: 0,
+            expectedVideoSeq: 0,
+            pendingVideoReorder: new Map(),
+            videoReorderTimer: null,
             streamSubscribed: false,
+            viewerSendsAcks: false,
+            lastInputSentAtMs: 0,
+            lastPointerButtons: 0,
+            pendingAbsMove: null,
+            pendingRelMove: null,
+            pendingWheel: null,
+            pendingVideoAck: null,
+            coalesceTimer: null,
+            lastCoalesceFlushAtMs: 0,
             cursorCss: "default",
             cursorVisible: true,
             clipboardSeq: 0,
@@ -1135,9 +1454,10 @@ async function dispatchWorkerRpc(
         }
       };
 
-      // Send current cursor state & latest cached keyframe immediately for 0ms visual bootstrap
-      if (sess.latestFramePacket) {
-        const copy = sess.latestFramePacket.slice(0);
+      // Send latest cached keyframe or RGBA frame immediately for 0ms visual bootstrap
+      const bootFrame = sess.latestKeyframePacket ?? sess.latestRgbaFramePacket;
+      if (bootFrame) {
+        const copy = bootFrame.slice(0);
         port.postMessage(copy, [copy]);
       }
       if (sess.streamSubscribed) {
@@ -1220,7 +1540,14 @@ async function dispatchWorkerRpc(
     case "subscribe_stream": {
       const sess = requireSession(String(params.hostId ?? ""));
       const targetId = String(params.targetId ?? "");
-      const maxFps = Number(params.maxFps ?? 60);
+      const rawMaxFps = Number(params.maxFps ?? 60);
+      const maxFps = sess.viaRelay
+        ? sess.wireTransportMode === "http_poll"
+          ? Math.min(rawMaxFps, 24)
+          : sess.rttMs >= 160 || sess.wireTransportMode !== "wss"
+            ? Math.min(rawMaxFps, 30)
+            : Math.min(rawMaxFps, 60)
+        : rawMaxFps;
       const preferH264 = Boolean(params.preferH264);
       const preferHevc = Boolean(params.preferHevc);
       const acceptedCodecs: string[] = [];
@@ -1228,6 +1555,21 @@ async function dispatchWorkerRpc(
       if (preferH264) acceptedCodecs.push("H264AnnexB");
       acceptedCodecs.push("ZlibRgb565Delta", "ZlibRgb565", "ZlibRgba", "RawRgba");
       sess.streamSubscribed = true;
+      // Pre-tune cross-network high-RTT encoder budget BEFORE `subscribe_stream` emits a huge 500 KB IDR
+      if (sess.viaRelay && (sess.rttMs >= 150 || sess.wireTransportMode !== "wss")) {
+        const isPoll = sess.wireTransportMode === "http_poll";
+        sendSealedJson(wasm, sess, {
+          method: "set_stream_quality",
+          params: {
+            target_id: targetId,
+            preset: "auto",
+            max_fps: isPoll ? 24 : 30,
+            max_height_px: isPoll ? 900 : 1080,
+            bitrate_kbps: isPoll ? 1600 : 2400,
+            dynamic_fps: true,
+          },
+        });
+      }
       sendSealedJson(wasm, sess, {
         method: "subscribe_stream",
         params: {
@@ -1280,15 +1622,46 @@ async function dispatchWorkerRpc(
 
     case "set_stream_quality": {
       const sess = requireSession(String(params.hostId ?? ""));
+      const preset = String(params.preset ?? "auto");
+      const userLockedHigh = preset === "original" || preset === "ultra";
+      let effMaxFps =
+        params.maxFps != null ? Number(params.maxFps) : null;
+      let effMaxHeight =
+        params.maxHeightPx != null ? Number(params.maxHeightPx) : null;
+      let effBitrate =
+        params.bitrateKbps != null ? Number(params.bitrateKbps) : null;
+      let effDynamicFps =
+        typeof params.dynamicFps === "boolean" ? params.dynamicFps : undefined;
+
+      if (sess.viaRelay && !userLockedHigh && effBitrate == null) {
+        if (sess.wireTransportMode === "http_poll") {
+          effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 24) : 24;
+          effMaxHeight = effMaxHeight != null ? Math.min(effMaxHeight, 900) : 900;
+          effBitrate = 1600;
+          effDynamicFps = true;
+        } else if (sess.rttMs >= 180 || sess.wireTransportMode !== "wss") {
+          effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 30) : 30;
+          const capH = preset === "balanced" ? 1080 : 900;
+          effMaxHeight = effMaxHeight != null ? Math.min(effMaxHeight, capH) : capH;
+          effBitrate = preset === "balanced" ? 2600 : 2000;
+          effDynamicFps = true;
+        } else if (sess.rttMs >= 80) {
+          effMaxFps = effMaxFps != null ? Math.min(effMaxFps, 45) : 45;
+          effMaxHeight = effMaxHeight != null ? Math.min(effMaxHeight, 1080) : 1080;
+          effBitrate = 4000;
+          effDynamicFps = true;
+        }
+      }
+
       sendSealedJson(wasm, sess, {
         method: "set_stream_quality",
         params: {
           target_id: String(params.targetId ?? ""),
-          preset: params.preset,
-          max_fps: params.maxFps ?? null,
-          max_height_px: params.maxHeightPx ?? null,
-          bitrate_kbps: params.bitrateKbps ?? null,
-          ...(typeof params.dynamicFps === "boolean" ? { dynamic_fps: params.dynamicFps } : {}),
+          preset,
+          max_fps: effMaxFps,
+          max_height_px: effMaxHeight,
+          bitrate_kbps: effBitrate,
+          ...(typeof effDynamicFps === "boolean" ? { dynamic_fps: effDynamicFps } : {}),
         },
       });
       return null;
@@ -1400,6 +1773,23 @@ async function dispatchWorkerRpc(
       return typeof d.detail === "string" ? d.detail : "ok";
     }
 
+    case "host_power_control": {
+      const sess = requireSession(String(params.hostId ?? ""));
+      const d = await callSessionRpc(
+        wasm,
+        sess,
+        {
+          method: "host_power_control",
+          params: {
+            target_id: String(params.targetId ?? ""),
+            action: String(params.action ?? ""),
+          },
+        },
+        (ev) => ev === "action_ok"
+      );
+      return typeof d.detail === "string" ? d.detail : "ok";
+    }
+
     case "set_auto_clipboard": {
       const sess = activeSessions.get(String(params.hostId ?? ""));
       if (sess && !sess.closed) {
@@ -1475,10 +1865,15 @@ async function dispatchWorkerRpc(
     case "poll_frame": {
       const sess = activeSessions.get(String(params.hostId ?? ""));
       const lastSeq = Number(params.lastSeq ?? 0);
-      if (!sess || sess.closed || !sess.latestFramePacket || sess.latestFrameSeq <= lastSeq) {
+      if (
+        !sess ||
+        sess.closed ||
+        !sess.latestRgbaFramePacket ||
+        sess.latestFrameSeq <= lastSeq
+      ) {
         return new ArrayBuffer(0);
       }
-      return sess.latestFramePacket.slice(0);
+      return sess.latestRgbaFramePacket.slice(0);
     }
 
     case "capture_thumbnail": {

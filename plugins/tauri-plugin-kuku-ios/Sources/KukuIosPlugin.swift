@@ -56,11 +56,9 @@ import WidgetKit
                 }
             }
         }
-        if Thread.isMainThread {
-            presentBlock()
-        } else {
-            DispatchQueue.main.async(execute: presentBlock)
-        }
+        // Always dispatch onto the next main-queue turn so presenting the ReplayKit picker never
+        // re-enters `tao`'s iOS `CFRunLoopObserver` wakeup transition (`AppState::InProgress`).
+        DispatchQueue.main.async(execute: presentBlock)
         #else
         _ = preferredExtensionBundleId
         #endif

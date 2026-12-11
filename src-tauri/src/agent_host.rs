@@ -73,6 +73,8 @@ pub struct PersistedHostSecuritySettings {
     pub silent_autostart: bool,
     #[serde(default = "default_true")]
     pub allow_remote_terminal: bool,
+    #[serde(default)]
+    pub allow_guest_power_control: bool,
     #[serde(default = "default_host_filesystem_scope")]
     pub filesystem_scope: String,
     #[serde(default)]
@@ -102,6 +104,7 @@ impl Default for PersistedHostSecuritySettings {
             close_to_tray: true,
             silent_autostart: true,
             allow_remote_terminal: true,
+            allow_guest_power_control: false,
             filesystem_scope: default_host_filesystem_scope(),
             mcp_allowed: false,
             mcp_allow_terminal_exec: true,
@@ -332,6 +335,7 @@ pub struct LocalAgentHostBackend {
     close_to_tray: AtomicBool,
     silent_autostart: AtomicBool,
     allow_remote_terminal: AtomicBool,
+    allow_guest_power_control: AtomicBool,
     filesystem_scope: RwLock<String>,
     mcp_allowed: AtomicBool,
     mcp_allow_terminal_exec: AtomicBool,
@@ -548,6 +552,7 @@ impl LocalAgentHostBackend {
             close_to_tray: AtomicBool::new(saved_sec.close_to_tray),
             silent_autostart: AtomicBool::new(saved_sec.silent_autostart),
             allow_remote_terminal: AtomicBool::new(saved_sec.allow_remote_terminal),
+            allow_guest_power_control: AtomicBool::new(saved_sec.allow_guest_power_control),
             filesystem_scope: RwLock::new(initial_filesystem_scope),
             mcp_allowed: AtomicBool::new(saved_sec.mcp_allowed),
             mcp_allow_terminal_exec: AtomicBool::new(saved_sec.mcp_allow_terminal_exec),
@@ -1076,6 +1081,7 @@ impl LocalAgentHostBackend {
             close_to_tray: self.close_to_tray.load(Ordering::SeqCst),
             silent_autostart: self.silent_autostart.load(Ordering::SeqCst),
             allow_remote_terminal: self.allow_remote_terminal.load(Ordering::SeqCst),
+            allow_guest_power_control: self.allow_guest_power_control.load(Ordering::SeqCst),
             filesystem_scope: self.current_filesystem_scope(),
             mcp_allowed: self.mcp_allowed.load(Ordering::SeqCst),
             mcp_allow_terminal_exec: self.mcp_allow_terminal_exec.load(Ordering::SeqCst),
@@ -1110,6 +1116,7 @@ impl LocalAgentHostBackend {
     pub fn set_terminal_and_mcp_options(
         &self,
         allow_remote_terminal: Option<bool>,
+        allow_guest_power_control: Option<bool>,
         mcp_allowed: Option<bool>,
         mcp_allow_terminal_exec: Option<bool>,
         mcp_allow_file_read: Option<bool>,
@@ -1119,6 +1126,9 @@ impl LocalAgentHostBackend {
     ) {
         if let Some(v) = allow_remote_terminal {
             self.allow_remote_terminal.store(v, Ordering::SeqCst);
+        }
+        if let Some(v) = allow_guest_power_control {
+            self.allow_guest_power_control.store(v, Ordering::SeqCst);
         }
         if let Some(v) = mcp_allowed {
             self.mcp_allowed.store(v, Ordering::SeqCst);
@@ -2166,6 +2176,7 @@ impl LocalAgentHostBackend {
                 .map(|g| g.clone())
                 .unwrap_or_default(),
             allow_remote_terminal: self.allow_remote_terminal.load(Ordering::SeqCst),
+            allow_guest_power_control: self.allow_guest_power_control.load(Ordering::SeqCst),
             mcp_allowed: self.mcp_allowed.load(Ordering::SeqCst),
             mcp_allow_terminal_exec: self.mcp_allow_terminal_exec.load(Ordering::SeqCst),
             mcp_allow_file_read: self.mcp_allow_file_read.load(Ordering::SeqCst),
@@ -2537,6 +2548,106 @@ impl RemoteHostBackend for LocalAgentHostBackend {
 
     fn has_credential_auth(&self) -> bool {
         self.has_static_pin() || self.effective_dynamic_token_enabled()
+    }
+
+    fn allow_guest_power_control(&self) -> bool {
+        !self.is_shield_paused()
+            && self.is_desktop_host()
+            && self.allow_guest_power_control.load(Ordering::SeqCst)
+    }
+
+    fn execute_host_power_control(
+        &self,
+        _target_id: &str,
+        action: &str,
+        same_account: bool,
+    ) -> Result<String, String> {
+        if self.is_shield_paused() {
+            return Err("AGENT_SHIELD_PAUSED: remote hosting is paused".into());
+        }
+        if !self.is_desktop_host() {
+            return Err(
+                "CAPABILITY_UNSUPPORTED: remote OS power control is only supported on desktop hosts"
+                    .into(),
+            );
+        }
+        if !same_account && !self.allow_guest_power_control.load(Ordering::SeqCst) {
+            return Err(
+                "PERM_POWER_CONTROL_DENIED: guest sessions are not authorized for power control"
+                    .into(),
+            );
+        }
+        let clean = action.trim().to_ascii_lowercase();
+        let is_reboot = match clean.as_str() {
+            "reboot" | "restart" => true,
+            "shutdown" | "poweroff" => false,
+            _ => {
+                return Err(format!(
+                    "INVALID_ARGUMENT: unsupported power action '{action}'"
+                ));
+            }
+        };
+        kuku_remote::append_security_audit_record(
+            &self.host_data_dir,
+            if is_reboot {
+                "host_power_reboot"
+            } else {
+                "host_power_shutdown"
+            },
+            "rpc",
+            Some(&format!("same_account={same_account}")),
+        );
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(650));
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                let flag = if is_reboot { "/r" } else { "/s" };
+                let _ = std::process::Command::new("shutdown.exe")
+                    .args([flag, "/t", "2", "/f"])
+                    .creation_flags(0x0800_0000)
+                    .spawn();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let script = if is_reboot {
+                    "tell application \"System Events\" to restart"
+                } else {
+                    "tell application \"System Events\" to shut down"
+                };
+                let ok = std::process::Command::new("osascript")
+                    .args(["-e", script])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    let flag = if is_reboot { "-r" } else { "-h" };
+                    let _ = std::process::Command::new("shutdown")
+                        .args([flag, "now"])
+                        .spawn();
+                }
+            }
+            #[cfg(all(target_os = "linux", not(target_os = "android")))]
+            {
+                let subcmd = if is_reboot { "reboot" } else { "poweroff" };
+                let ok = std::process::Command::new("systemctl")
+                    .arg(subcmd)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !ok {
+                    let flag = if is_reboot { "-r" } else { "-h" };
+                    let _ = std::process::Command::new("shutdown")
+                        .args([flag, "now"])
+                        .spawn();
+                }
+            }
+        });
+        Ok(if is_reboot {
+            "scheduled remote host reboot".into()
+        } else {
+            "scheduled remote host shutdown".into()
+        })
     }
 
     fn verify_pin(&self, pin: Option<&str>) -> bool {
@@ -4179,7 +4290,20 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         }
         #[cfg(target_os = "android")]
         {
-            let edge = max_height_px.min(4096) as i32;
+            // `max_height_px` comes from desktop landscape pixel budgets (`720` = 1280x720,
+            // `1080` = 1920x1080 Auto default, `1440` = 2K, `2160+` = Original). Mapping `1080`
+            // directly to portrait `maxShortEdge = 1080` (`1080x2376` = 2.57M px) tore down the
+            // pre-warmed `720x1584` MediaCodec 95ms into every session and inflated WAN IDR bursts.
+            // Keep Auto (`<= 1080`) on the pre-warmed `720` short-edge (`720x1584`), and unlock
+            // native `1080+` short-edge when the controller explicitly selects Ultra/Original (`>= 1440`).
+            let mobile_short_edge = if max_height_px <= 1080 {
+                max_height_px.min(720)
+            } else if max_height_px <= 1440 {
+                1080
+            } else {
+                max_height_px.min(4096)
+            };
+            let edge = mobile_short_edge as i32;
             if android_jni_bridge::try_update_stream_shape_jni(edge, -1, -1) {
                 return;
             }
@@ -4188,7 +4312,7 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 && let Some(handle) = app.try_state::<crate::KukuAndroidAgentHandle>() {
                     let _ = handle.0.run_mobile_plugin::<serde_json::Value>(
                         "setStreamShape",
-                        serde_json::json!({ "maxShortEdge": max_height_px }),
+                        serde_json::json!({ "maxShortEdge": mobile_short_edge }),
                     );
                 }
         }

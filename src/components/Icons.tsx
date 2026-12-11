@@ -12,9 +12,9 @@ export function KukuLogo({ size = 28 }: { size?: number }) {
           <stop offset="100%" stopColor="#09090B" />
         </linearGradient>
         <linearGradient id={boltId} x1="210" y1="128" x2="380" y2="384" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#A855F7" />
-          <stop offset="50%" stopColor="#6366F1" />
-          <stop offset="100%" stopColor="#06B6D4" />
+          <stop offset="0%" style={{ stopColor: "var(--brand-logo-1, #3B82F6)" }} />
+          <stop offset="50%" style={{ stopColor: "var(--brand-logo-2, #2563EB)" }} />
+          <stop offset="100%" style={{ stopColor: "var(--brand-logo-3, #0EA5E9)" }} />
         </linearGradient>
       </defs>
       <rect x="32" y="32" width="448" height="448" rx="104" fill={`url(#${bgId})`} />
@@ -24,7 +24,7 @@ export function KukuLogo({ size = 28 }: { size?: number }) {
         d="M336 132C349 124 365 136 360 151L318 236H366C380 236 387 253 377 263L264 376C252 388 232 376 238 360L278 272H232C218 272 211 255 221 245L336 132Z"
         fill={`url(#${boltId})`}
       />
-      <circle cx="368" cy="336" r="18" fill="#22D3EE" />
+      <circle cx="368" cy="336" r="18" style={{ fill: "var(--brand-logo-3, #38BDF8)" }} />
     </svg>
   );
 }

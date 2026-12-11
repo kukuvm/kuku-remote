@@ -1575,6 +1575,9 @@ pub struct KrpRemoteClient {
     pending_ack_flags: AtomicU8,
     fec_recovered_count: AtomicU64,
     decode_tenths_ms: AtomicU16,
+    udp_activated_at_ms: AtomicU64,
+    last_udp_video_rx_ms: AtomicU64,
+    udp_video_demoted_until_ms: AtomicU64,
     latest_qos_telemetry: RwLock<QosPipelineTelemetry>,
     rx_arrival_stats: Mutex<ClientRxArrivalStats>,
     high_tx: mpsc::UnboundedSender<OutboundItem>,
@@ -2547,8 +2550,12 @@ impl KrpRemoteClient {
                         })
                     {
                         udp_initial_allowed = crate::preflight::execute_udp_preflight().allows_peer(peer_sock);
+                        // Always prefer binding to the physical egress NIC when a userspace TUN proxy
+                        // is active on public unicast relay IPs or physical LAN subnets (with automatic
+                        // 220ms fallback to the virtual/OS route below if unreachable), preventing
+                        // 70-145 shard IDR bursts over Relay KRP-UDP from fragmenting/dropping in TUN.
                         if let Some((tok_udp, used_phys)) =
-                            bind_connected_client_udp_socket_with_mode(peer_sock, !via_relay)
+                            bind_connected_client_udp_socket_with_mode(peer_sock, true)
                         {
                             udp_used_physical_bind = used_phys;
                             let (rebind_tx, _) = watch::channel(0u64);
@@ -2627,6 +2634,9 @@ impl KrpRemoteClient {
             pending_ack_flags: AtomicU8::new(0),
             fec_recovered_count: AtomicU64::new(0),
             decode_tenths_ms: AtomicU16::new(0),
+            udp_activated_at_ms: AtomicU64::new(0),
+            last_udp_video_rx_ms: AtomicU64::new(0),
+            udp_video_demoted_until_ms: AtomicU64::new(0),
             latest_qos_telemetry: RwLock::new(QosPipelineTelemetry::default()),
             rx_arrival_stats: Mutex::new(ClientRxArrivalStats::default()),
             high_tx: high_tx.clone(),
@@ -2648,11 +2658,14 @@ impl KrpRemoteClient {
             let cli_bh = Arc::clone(&client);
             let mut dead_rx_bh = dead_tx.subscribe();
             tokio::spawn(async move {
-                // Asymmetric One-Way UDP Blackhole Breaker (e.g. Android VPN `tun0` capturing Host->Client UDP
-                // while Client->Host UDP reaches `HostUdpMux`): if subscribed for >=320ms with 0 frames and
-                // `udp_active == false`, emit 4 spaced `VIDEO_ACK_FLAG_UDP_LOSS_HINT` PLIs so legacy hosts
-                // immediately demote UDP to TCP WebSocket!
+                // Dual-Mode UDP Blackhole Breaker:
+                // 1) Pre-activation one-way blackhole (`udp_active == false`, 0 frames).
+                // 2) Post-activation MTU/TUN burst blackhole (`udp_active == true` because tiny 45B
+                //    `UDP_PKT_PROBE_ACK` / `UDP_PKT_CTRL_INPUT` datagrams succeed, while multi-packet
+                //    IDR video bursts lose >24 shards and never complete a single UDP video frame!).
                 let mut strikes_for_sub = 0u8;
+                let mut udp_video_stall_ticks = 0u8;
+                let mut udp_demote_round = 0u8;
                 let mut last_sub_target: Option<String> = None;
                 let mut check_tick = tokio::time::interval(Duration::from_millis(330));
                 check_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2672,11 +2685,45 @@ impl KrpRemoteClient {
                             if cur_sub != last_sub_target {
                                 last_sub_target = cur_sub.clone();
                                 strikes_for_sub = 0;
+                                udp_video_stall_ticks = 0;
                                 continue;
                             }
-                            if cur_sub.is_none()
-                                || cli_bh.udp_active.load(Ordering::Relaxed)
-                                || cli_bh.frames.has_h264_frames()
+                            if cur_sub.is_none() {
+                                continue;
+                            }
+                            if cli_bh.udp_active.load(Ordering::Relaxed) {
+                                let now_ms = session_started_at.elapsed().as_millis().max(1) as u64;
+                                let act_ms = cli_bh.udp_activated_at_ms.load(Ordering::Relaxed);
+                                let last_v_ms = cli_bh.last_udp_video_rx_ms.load(Ordering::Relaxed);
+                                if act_ms > 0 && last_v_ms < act_ms {
+                                    // Zero complete video frames have ever reassembled since UDP activated!
+                                    udp_video_stall_ticks = udp_video_stall_ticks.saturating_add(1);
+                                    if udp_video_stall_ticks >= 3 {
+                                        let _ = cli_bh.request_keyframe_with_loss_hint();
+                                    }
+                                    if udp_video_stall_ticks >= 5 {
+                                        udp_video_stall_ticks = 0;
+                                        udp_demote_round = udp_demote_round.saturating_add(1);
+                                        let cooldown_ms = match udp_demote_round {
+                                            1 => 20_000u64,
+                                            2 => 45_000u64,
+                                            _ => 120_000u64,
+                                        };
+                                        cli_bh.udp_video_demoted_until_ms.store(
+                                            now_ms.saturating_add(cooldown_ms),
+                                            Ordering::Relaxed,
+                                        );
+                                        cli_bh.udp_active.store(false, Ordering::Relaxed);
+                                        cli_bh.frames.set_striped_tcp_mode(multi_lane_relay);
+                                        cli_bh.frames.set_reasm_oldest_inflight_seq(0);
+                                        let _ = cli_bh.request_keyframe_with_loss_hint();
+                                    }
+                                } else {
+                                    udp_video_stall_ticks = 0;
+                                }
+                                continue;
+                            }
+                            if cli_bh.frames.has_h264_frames()
                                 || cli_bh.frames.latest().is_some()
                             {
                                 continue;
@@ -2876,10 +2923,19 @@ impl KrpRemoteClient {
                         m.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                     }
                     *last_udp_rx = Instant::now();
-                    let newly_activated = !cli_udp.udp_active.swap(true, Ordering::Relaxed);
+                    let cur_mono_ms = session_started_at.elapsed().as_millis().max(1) as u64;
+                    let demoted_until = cli_udp.udp_video_demoted_until_ms.load(Ordering::Relaxed);
+                    let newly_activated = if cur_mono_ms >= demoted_until {
+                        !cli_udp.udp_active.swap(true, Ordering::Relaxed)
+                    } else {
+                        false
+                    };
                     if newly_activated {
+                        cli_udp
+                            .udp_activated_at_ms
+                            .store(cur_mono_ms, Ordering::Relaxed);
                         cli_udp.frames.set_striped_tcp_mode(false);
-                        let confirm_ms = session_started_at.elapsed().as_millis() as u64;
+                        let confirm_ms = cur_mono_ms;
                         if let Ok(confirm_pkt) = crate::udp_fast::seal_client_probe_with_rx_state(
                             &ep_rx.cipher,
                             confirm_ms,
@@ -2948,6 +3004,9 @@ impl KrpRemoteClient {
                                 }
                             }
                             if let Some(full_pkt) = outcome.completed_frame {
+                                cli_udp
+                                    .last_udp_video_rx_ms
+                                    .store(cur_mono_ms, Ordering::Relaxed);
                                 ingest_inbound_video_packet(&cli_udp, &full_pkt);
                             }
                         }
@@ -3620,7 +3679,7 @@ impl KrpRemoteClient {
     /// Rebinds the `KRP-UDP` socket onto the newly active OS network route (e.g. Wi-Fi <-> 5G
     /// switch) and triggers an immediate `UDP_PKT_RELAY_BIND` + `UDP_PKT_PROBE` migration burst.
     pub fn rebind_udp_fast_path(&self) -> bool {
-        self.rebind_udp_fast_path_with_mode(!self.via_relay)
+        self.rebind_udp_fast_path_with_mode(true)
     }
 
     pub fn rebind_udp_fast_path_with_mode(&self, prefer_physical_nic: bool) -> bool {
@@ -3835,7 +3894,17 @@ impl KrpRemoteClient {
     /// Sends a compact 8-byte `OP_VIDEO_ACK` with `VIDEO_ACK_FLAG_REQUEST_KEYFRAME` so the host
     /// emits a fresh IDR/keyframe immediately (zero RPC latency).
     pub fn request_keyframe(&self) -> Result<(), String> {
-        self.request_keyframe_with_flags(0)
+        let act_ms = self.udp_activated_at_ms.load(Ordering::Relaxed);
+        let last_v_ms = self.last_udp_video_rx_ms.load(Ordering::Relaxed);
+        let demoted_ms = self.udp_video_demoted_until_ms.load(Ordering::Relaxed);
+        let flags = if (self.udp_active.load(Ordering::Relaxed) && act_ms > 0 && last_v_ms < act_ms)
+            || demoted_ms > 0
+        {
+            VIDEO_ACK_FLAG_UDP_LOSS_HINT
+        } else {
+            0
+        };
+        self.request_keyframe_with_flags(flags)
     }
 
     pub fn request_keyframe_with_loss_hint(&self) -> Result<(), String> {
@@ -4560,6 +4629,26 @@ impl KrpRemoteClient {
         {
             KrpRpcMessage::ActionOk { detail, .. } => Ok(detail),
             other => Err(format!("unexpected SendKeyCombo reply: {other:?}")),
+        }
+    }
+
+    pub async fn host_power_control(
+        &self,
+        target_id: &str,
+        action: &str,
+    ) -> Result<String, String> {
+        match self
+            .call_rpc(
+                KrpRpcRequest::HostPowerControl {
+                    target_id: target_id.to_owned(),
+                    action: action.to_owned(),
+                },
+                6,
+            )
+            .await?
+        {
+            KrpRpcMessage::ActionOk { detail, .. } => Ok(detail),
+            other => Err(format!("unexpected HostPowerControl reply: {other:?}")),
         }
     }
 

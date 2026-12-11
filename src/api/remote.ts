@@ -25,6 +25,7 @@ import type {
   MeshNodeSummary,
   OfficialRelayNodeCert,
   PrivateCloudStatusView,
+  RelayLinkMode,
   PublicChangelogEntry,
   RemoteAppEntry,
   RemoteAppLaunchUri,
@@ -63,7 +64,7 @@ const textEncoder = new TextEncoder();
 
 function getOpenFrameSocket(hostId: string): WebSocket | null {
   const ws = liveFrameSockets.get(hostId);
-  return ws && ws.readyState === WebSocket.OPEN ? ws : null;
+  return ws && ws.readyState === 1 ? ws : null;
 }
 
 /**
@@ -240,10 +241,12 @@ export const remoteApi = {
   updateAccountProfile(opts: {
     displayName?: string | null;
     avatar?: string | null;
+    clientPrefsJson?: string | null;
   }): Promise<AccountSessionView> {
     return invoke<AccountSessionView>("update_account_profile", {
       displayName: opts.displayName ?? null,
       avatar: opts.avatar ?? null,
+      clientPrefsJson: opts.clientPrefsJson ?? null,
     });
   },
 
@@ -413,7 +416,8 @@ export const remoteApi = {
     name: string,
     wsUrl: string,
     accessToken?: string | null,
-    serverPubkeyHex?: string | null
+    serverPubkeyHex?: string | null,
+    linkMode?: RelayLinkMode
   ): Promise<SelfHostedRelayNode[]> {
     return invoke<SelfHostedRelayNode[]>("add_self_hosted_relay", {
       name,
@@ -421,6 +425,17 @@ export const remoteApi = {
       accessToken: accessToken && accessToken.trim() ? accessToken.trim() : null,
       serverPubkeyHex:
         serverPubkeyHex && serverPubkeyHex.trim() ? serverPubkeyHex.trim() : null,
+      linkMode,
+    });
+  },
+
+  updateSelfHostedRelayLinkMode(
+    id: string,
+    linkMode: RelayLinkMode
+  ): Promise<SelfHostedRelayNode[]> {
+    return invoke<SelfHostedRelayNode[]>("update_self_hosted_relay_link_mode", {
+      id,
+      linkMode,
     });
   },
 
@@ -1068,6 +1083,7 @@ export const remoteApi = {
 
   setAgentTerminalAndMcpOptions(opts: {
     allowRemoteTerminal?: boolean;
+    allowGuestPowerControl?: boolean;
     mcpAllowed?: boolean;
     mcpAllowTerminalExec?: boolean;
     mcpAllowFileRead?: boolean;
@@ -1077,6 +1093,7 @@ export const remoteApi = {
   }): Promise<AgentHostStatusView> {
     return invoke<AgentHostStatusView>("set_agent_terminal_and_mcp_options", {
       allowRemoteTerminal: opts.allowRemoteTerminal ?? null,
+      allowGuestPowerControl: opts.allowGuestPowerControl ?? null,
       mcpAllowed: opts.mcpAllowed ?? null,
       mcpAllowTerminalExec: opts.mcpAllowTerminalExec ?? null,
       mcpAllowFileRead: opts.mcpAllowFileRead ?? null,
@@ -1350,6 +1367,18 @@ export const remoteApi = {
       hostId,
       targetId,
       combo,
+    });
+  },
+
+  hostPowerControl(
+    hostId: string,
+    targetId: string,
+    action: "reboot" | "shutdown"
+  ): Promise<string> {
+    return invoke<string>("host_power_control", {
+      hostId,
+      targetId,
+      action,
     });
   },
 

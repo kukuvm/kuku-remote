@@ -34,6 +34,7 @@ import type {
   PrivateCloudStatusView,
   PublicChangelogEntry,
   PublicOAuthProviderBrief,
+  RelayLinkMode,
   RemoteAppEntry,
   RemoteDisplayModesView,
   RemoteFilesListing,
@@ -220,16 +221,74 @@ export function openWebVirtualFrameSocket(hostId: string): WebSocket {
   const port2 = channel.port2;
 
   let readyState = 0; // CONNECTING
+  let openDispatched = false;
+  let onopenHandler: ((ev: Event) => void) | null = null;
+  let onmessageHandler: ((ev: MessageEvent) => void) | null = null;
+  let onerrorHandler: ((ev: Event) => void) | null = null;
+  let oncloseHandler: ((ev: CloseEvent) => void) | null = null;
+  const earlyInboundQueue: ArrayBuffer[] = [];
+
+  const flushEarlyInbound = () => {
+    if (readyState !== 1 || onmessageHandler === null || earlyInboundQueue.length === 0) return;
+    while (readyState === 1 && earlyInboundQueue.length > 0) {
+      const handler = onmessageHandler;
+      if (handler === null) break;
+      const next = earlyInboundQueue.shift()!;
+      try {
+        handler(new MessageEvent("message", { data: next }));
+      } catch {
+        // ignore handler error
+      }
+    }
+  };
+
+  const dispatchOpenOnce = () => {
+    if (readyState !== 1 || openDispatched || !onopenHandler) return;
+    openDispatched = true;
+    try {
+      onopenHandler(new Event("open"));
+    } catch {
+      // ignore handler error
+    }
+    flushEarlyInbound();
+  };
+
   const virtualWs = {
     binaryType: "arraybuffer" as BinaryType,
     bufferedAmount: 0,
     get readyState() {
       return readyState;
     },
-    onopen: null as ((ev: Event) => void) | null,
-    onmessage: null as ((ev: MessageEvent) => void) | null,
-    onerror: null as ((ev: Event) => void) | null,
-    onclose: null as ((ev: CloseEvent) => void) | null,
+    get onopen() {
+      return onopenHandler;
+    },
+    set onopen(fn: ((ev: Event) => void) | null) {
+      onopenHandler = fn;
+      if (fn && readyState === 1 && !openDispatched) {
+        queueMicrotask(dispatchOpenOnce);
+      }
+    },
+    get onmessage() {
+      return onmessageHandler;
+    },
+    set onmessage(fn: ((ev: MessageEvent) => void) | null) {
+      onmessageHandler = fn;
+      if (fn && readyState === 1 && earlyInboundQueue.length > 0) {
+        queueMicrotask(flushEarlyInbound);
+      }
+    },
+    get onerror() {
+      return onerrorHandler;
+    },
+    set onerror(fn: ((ev: Event) => void) | null) {
+      onerrorHandler = fn;
+    },
+    get onclose() {
+      return oncloseHandler;
+    },
+    set onclose(fn: ((ev: CloseEvent) => void) | null) {
+      oncloseHandler = fn;
+    },
     send(data: string | ArrayBufferLike | Blob | ArrayBufferView) {
       if (readyState !== 1) return;
       if (typeof data === "string") return;
@@ -247,43 +306,57 @@ export function openWebVirtualFrameSocket(hostId: string): WebSocket {
     close() {
       if (readyState >= 2) return;
       readyState = 3; // CLOSED
+      earlyInboundQueue.length = 0;
       try {
         port1.postMessage({ kind: "detach" });
         port1.close();
       } catch {
         // ignore
       }
-      virtualWs.onclose?.(new CloseEvent("close"));
+      oncloseHandler?.(new CloseEvent("close"));
     },
   };
 
   port1.onmessage = (ev: MessageEvent) => {
-    if (readyState !== 1) return;
+    if (readyState >= 2) return;
     if (ev.data instanceof ArrayBuffer) {
-      virtualWs.onmessage?.(new MessageEvent("message", { data: ev.data }));
+      if (readyState === 1 && onmessageHandler) {
+        flushEarlyInbound();
+        onmessageHandler(new MessageEvent("message", { data: ev.data }));
+      } else if (earlyInboundQueue.length < 64) {
+        earlyInboundQueue.push(ev.data);
+      }
     } else if (ev.data && typeof ev.data === "object" && ev.data.kind === "closed") {
       readyState = 3;
+      earlyInboundQueue.length = 0;
       try {
         port1.close();
       } catch {
         // ignore
       }
-      virtualWs.onclose?.(new CloseEvent("close"));
+      oncloseHandler?.(new CloseEvent("close"));
     }
   };
 
-  callWorker<boolean>("attach_frame_port", { hostId }, [port2])
-    .then(() => {
-      if (readyState !== 0) return;
-      readyState = 1; // OPEN
-      virtualWs.onopen?.(new Event("open"));
-    })
-    .catch(() => {
-      if (readyState >= 2) return;
-      readyState = 3;
-      virtualWs.onerror?.(new Event("error"));
-      virtualWs.onclose?.(new CloseEvent("close"));
-    });
+  // Defer Worker attachment by one macrotask/microtask turn AND guarantee `onopen` setter replay
+  // so `await remoteApi.openWebFrameSocket(...)` in `App.tsx` NEVER misses `socket.onopen` on warm tabs!
+  queueMicrotask(() => {
+    if (readyState !== 0) return;
+    callWorker<boolean>("attach_frame_port", { hostId }, [port2])
+      .then(() => {
+        if (readyState !== 0) return;
+        readyState = 1; // OPEN
+        dispatchOpenOnce();
+        flushEarlyInbound();
+      })
+      .catch(() => {
+        if (readyState >= 2) return;
+        readyState = 3;
+        earlyInboundQueue.length = 0;
+        onerrorHandler?.(new Event("error"));
+        oncloseHandler?.(new CloseEvent("close"));
+      });
+  });
 
   return virtualWs as unknown as WebSocket;
 }
@@ -364,6 +437,7 @@ function buildAccountSessionView(
       email: null,
       display_name: null,
       avatar: null,
+      client_prefs_json: null,
       cloud_url: DEFAULT_CONTROL_REMOTE_URL,
       device_id: dev.device_id,
       policy: PIONEER_FREE_POLICY,
@@ -378,6 +452,7 @@ function buildAccountSessionView(
     email: persisted.email,
     display_name: persisted.display_name,
     avatar: persisted.avatar ?? null,
+    client_prefs_json: persisted.client_prefs_json ?? null,
     cloud_url: persisted.cloud_base_url,
     device_id: dev.device_id,
     policy: persisted.policy ?? PIONEER_FREE_POLICY,
@@ -633,30 +708,193 @@ interface RelaySessionTicketDto {
   session_id: string;
   target_device_id: string;
   relay_ws_url: string;
+  relay_https_url?: string | null;
   controller_token: string;
   policy: EntitlementPolicy;
   relay_node_id?: string | null;
+  max_parallel_lanes?: number | null;
 }
 
-function assertBrowserCompatibleWsUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  const withScheme =
-    trimmed.startsWith("wss://") || trimmed.startsWith("ws://")
-      ? trimmed
-      : trimmed.startsWith("https://")
-        ? `wss://${trimmed.slice("https://".length)}`
-        : trimmed.startsWith("http://")
-          ? `ws://${trimmed.slice("http://".length)}`
-          : `wss://${trimmed}`;
+interface RelayNodeCapabilityMeta {
+  https_url?: string | null;
+  supports_http_tunnel?: boolean;
+  tls_enabled?: boolean;
+  pool_kind?: string;
+  max_parallel_lanes?: number;
+}
+
+let cachedOfficialRelayNodes: OfficialRelayNodeCert[] = [];
+let cachedRelayRttProbes: {
+  atMs: number;
+  probes: Array<{ node_id: string; rtt_ms: number }>;
+} | null = null;
+
+export function normalizeBrowserRelayEndpoints(rawUrl: string): {
+  wsUrl: string;
+  httpsUrl: string;
+  enteredAsHttps: boolean;
+} {
+  const trimmed = rawUrl.trim().replace(/\/+$/, "");
+  if (!trimmed) {
+    throw new Error("Relay node URL is required");
+  }
+  const lower = trimmed.toLowerCase();
+  const enteredAsHttps = lower.startsWith("https://") || lower.startsWith("http://");
+  let wsUrl: string;
+  if (lower.startsWith("wss://") || lower.startsWith("ws://")) {
+    wsUrl = trimmed;
+  } else if (lower.startsWith("https://")) {
+    wsUrl = `wss://${trimmed.slice("https://".length)}`;
+  } else if (lower.startsWith("http://")) {
+    wsUrl = `ws://${trimmed.slice("http://".length)}`;
+  } else {
+    wsUrl = `wss://${trimmed}`;
+  }
 
   if (
     typeof window !== "undefined" &&
     window.location.protocol === "https:" &&
-    withScheme.startsWith("ws://")
+    wsUrl.toLowerCase().startsWith("ws://")
   ) {
-    throw new Error("BROWSER_WSS_REQUIRED");
+    throw new Error(
+      "BROWSER_WSS_REQUIRED: HTTPS web controller requires https:// or wss:// relay endpoint"
+    );
   }
-  return withScheme.replace(/\/+$/, "");
+
+  const httpsUrl = wsUrl.toLowerCase().startsWith("wss://")
+    ? `https://${wsUrl.slice("wss://".length)}`
+    : `http://${wsUrl.slice("ws://".length)}`;
+
+  return { wsUrl, httpsUrl, enteredAsHttps };
+}
+
+function assertBrowserCompatibleWsUrl(rawUrl: string): string {
+  return normalizeBrowserRelayEndpoints(rawUrl).wsUrl;
+}
+
+async function fetchOfficialRelayNodesWithCaps(
+  cloudBaseUrl: string,
+  accessToken: string
+): Promise<OfficialRelayNodeCert[]> {
+  const body = await cloudFetchJson<{
+    nodes?: OfficialRelayNodeCert[];
+    node_capabilities?: Record<string, RelayNodeCapabilityMeta>;
+  }>(`${cloudBaseUrl}/v1/mesh/relay/nodes`, {}, accessToken);
+  const all = Array.isArray(body.nodes) ? body.nodes : [];
+  const capsMap = body.node_capabilities ?? {};
+  const enriched = all.map((n) => {
+    const cap = capsMap[n.node_id];
+    const cleanWs = n.ws_url.trim().replace(/\/+$/, "");
+    const derivedHttps = cleanWs.toLowerCase().startsWith("wss://")
+      ? `https://${cleanWs.slice("wss://".length)}`
+      : cleanWs.toLowerCase().startsWith("https://")
+        ? cleanWs
+        : null;
+    return {
+      ...n,
+      https_url: cap?.https_url ?? derivedHttps,
+      supports_http_tunnel: Boolean(cap?.supports_http_tunnel),
+      tls_enabled: cap?.tls_enabled ?? derivedHttps !== null,
+      pool_kind: cap?.pool_kind ?? "official_managed",
+      max_parallel_lanes: cap?.max_parallel_lanes ?? 8,
+    };
+  });
+  const filtered =
+    typeof window !== "undefined" && window.location.protocol === "https:"
+      ? enriched.filter(
+          (n) =>
+            n.ws_url.trim().toLowerCase().startsWith("wss://") ||
+            Boolean(n.https_url && n.https_url.toLowerCase().startsWith("https://"))
+        )
+      : enriched;
+  cachedOfficialRelayNodes = filtered;
+  return filtered;
+}
+
+async function probeOfficialRelayRtts(
+  cloudBaseUrl: string,
+  accessToken: string
+): Promise<Array<{ node_id: string; rtt_ms: number }>> {
+  const now = Date.now();
+  if (cachedRelayRttProbes && now - cachedRelayRttProbes.atMs < 30_000) {
+    return cachedRelayRttProbes.probes;
+  }
+  let nodes = cachedOfficialRelayNodes;
+  if (nodes.length === 0) {
+    try {
+      nodes = await fetchOfficialRelayNodesWithCaps(cloudBaseUrl, accessToken);
+    } catch {
+      return [];
+    }
+  }
+  const candidates = nodes.slice(0, 6);
+  const results = await Promise.all(
+    candidates.map(async (node) => {
+      const httpOrigin =
+        node.https_url ??
+        node.ws_url
+          .trim()
+          .replace(/\/+$/, "")
+          .replace(/^wss:\/\//i, "https://")
+          .replace(/^ws:\/\//i, "http://");
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1400);
+      const t0 = performance.now();
+      try {
+        const resp = await fetch(`${httpOrigin}/v1/diag/ping?ts=${Date.now()}`, {
+          method: "GET",
+          cache: "no-store",
+          signal: ctrl.signal,
+        });
+        if (!resp.ok) return null;
+        const rtt = Math.max(1, Math.round(performance.now() - t0));
+        return { node_id: node.node_id, rtt_ms: rtt };
+      } catch {
+        return null;
+      } finally {
+        clearTimeout(timer);
+      }
+    })
+  );
+  const probes = results.filter(
+    (x): x is { node_id: string; rtt_ms: number } => x !== null
+  );
+  cachedRelayRttProbes = { atMs: now, probes };
+  return probes;
+}
+
+async function notifySelfHostedRelayBridge(
+  cloudBaseUrl: string,
+  accessToken: string,
+  payload: {
+    target_device_id: string;
+    session_id: string;
+    relay_ws_url: string;
+    host_token: string;
+  }
+): Promise<boolean> {
+  try {
+    await cloudFetchJson(
+      `${cloudBaseUrl}/v1/mesh/relay/self-hosted-bridge`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      accessToken
+    );
+    return true;
+  } catch {
+    if (signalWs && signalWs.readyState === WebSocket.OPEN) {
+      signalWs.send(
+        JSON.stringify({
+          type: "ephemeral_self_hosted_bridge",
+          payload,
+        })
+      );
+      return true;
+    }
+    return false;
+  }
 }
 
 async function openRelayConnectedSession(
@@ -672,64 +910,89 @@ async function openRelayConnectedSession(
   const dev = getOrCreateWebDeviceIdentity();
   const uiPrefs = loadWebUiPreferences();
   const pinnedMap = loadPinnedHostPubkeys();
+  const userTransportMode = getWebTransportMode();
 
-  // Optional Tier-1 Self-Hosted WSS Relay bridge via `/v1/signal`
+  // Optional Tier-1 Self-Hosted Relay (`WSS` or `HTTPS` `KRP-HTTP v1` link mode)
   if (selfHostedRelayId) {
     const shNode = loadSelfHostedRelays().find((n) => n.id === selfHostedRelayId);
-    if (shNode && signalWs && signalWs.readyState === WebSocket.OPEN) {
-      const baseWs = assertBrowserCompatibleWsUrl(shNode.ws_url);
+    if (shNode) {
+      const endpoints = normalizeBrowserRelayEndpoints(shNode.https_url || shNode.ws_url);
+      const shEffectiveMode: RelayLinkMode =
+        shNode.link_mode && shNode.link_mode !== "auto"
+          ? shNode.link_mode
+          : userTransportMode;
       const sid = `web-${crypto.randomUUID()}`;
       const sharedKey = (shNode.access_token ?? "").trim();
-      const ctrlUrl = `${baseWs}/v1/relay/${encodeURIComponent(sid)}?role=controller&token=${encodeURIComponent(sharedKey)}`;
-      const hostUrl = `${baseWs}/v1/relay/${encodeURIComponent(sid)}?role=host&token=${encodeURIComponent(sharedKey)}`;
-      signalWs.send(
-        JSON.stringify({
-          type: "ephemeral_self_hosted_bridge",
-          payload: {
-            target_device_id: targetDeviceId,
-            session_id: sid,
-            relay_ws_url: hostUrl,
-            host_token: sharedKey,
-          },
-        })
+      const ctrlUrl =
+        shEffectiveMode === "auto"
+          ? `${endpoints.wsUrl}/v1/relay/${encodeURIComponent(sid)}?role=controller&token=${encodeURIComponent(sharedKey)}`
+          : `${endpoints.httpsUrl}/v1/relay-http/${encodeURIComponent(sid)}?role=controller&token=${encodeURIComponent(sharedKey)}`;
+      const hostUrl = `${endpoints.wsUrl}/v1/relay/${encodeURIComponent(sid)}?role=host&token=${encodeURIComponent(sharedKey)}`;
+
+      const bridged = await notifySelfHostedRelayBridge(
+        sess.cloud_base_url,
+        sess.access_token,
+        {
+          target_device_id: targetDeviceId,
+          session_id: sid,
+          relay_ws_url: hostUrl,
+          host_token: sharedKey,
+        }
       );
-      try {
-        const shRes = await callWorker<{
-          view: ConnectedHostView;
-          hostIdentityPubkeyHex: string | null;
-          reconnectTicket: string | null;
-        }>("connect", {
-          attemptId: crypto.randomUUID(),
-          wsUrl: ctrlUrl,
-          viaRelay: true,
-          transportKind: "self_hosted_relay" satisfies TransportPathKind,
-          expectedHostId: targetDeviceId,
-          pinnedHostPubkeyHex: pinnedMap[targetDeviceId] ?? null,
-          clientName: dev.device_name,
-          clientPlatform: "web",
-          securityPin,
-          accountToken: null,
-          accountUserId: sess.user_id,
-          accountLease: sess.lease,
-          controllerSeed32: dev.controller_seed_32,
-          reconnectTicket: reconnectTicketsByHost.get(targetDeviceId) ?? null,
-          mediaLaneCount: 1,
-        });
-        if (shRes.hostIdentityPubkeyHex) {
-          savePinnedHostPubkey(shRes.view.host_id, shRes.hostIdentityPubkeyHex);
+
+      if (bridged) {
+        try {
+          const shRes = await callWorker<{
+            view: ConnectedHostView;
+            hostIdentityPubkeyHex: string | null;
+            reconnectTicket: string | null;
+            activeTransportLabel?: string;
+          }>("connect", {
+            attemptId: crypto.randomUUID(),
+            wsUrl: ctrlUrl,
+            viaRelay: true,
+            transportKind: "self_hosted_relay" satisfies TransportPathKind,
+            expectedHostId: targetDeviceId,
+            pinnedHostPubkeyHex: pinnedMap[targetDeviceId] ?? null,
+            clientName: dev.device_name,
+            clientPlatform: "web",
+            securityPin,
+            accountToken: null,
+            accountUserId: sess.user_id,
+            accountLease: sess.lease,
+            controllerSeed32: dev.controller_seed_32,
+            reconnectTicket: reconnectTicketsByHost.get(targetDeviceId) ?? null,
+            mediaLaneCount: shEffectiveMode === "auto" ? 4 : 1,
+            wireMode: shEffectiveMode,
+          });
+          if (shRes.activeTransportLabel) {
+            pushWebDiag(
+              "INFO",
+              `Connected to ${shRes.view.host_name} via self-hosted relay (${shRes.activeTransportLabel})`
+            );
+          }
+          if (shRes.hostIdentityPubkeyHex) {
+            savePinnedHostPubkey(shRes.view.host_id, shRes.hostIdentityPubkeyHex);
+          }
+          if (shRes.reconnectTicket) {
+            reconnectTicketsByHost.set(shRes.view.host_id, shRes.reconnectTicket);
+          }
+          hostTargetDeviceMap.set(shRes.view.host_id, targetDeviceId);
+          return shRes.view;
+        } catch (shErr) {
+          pushWebDiag(
+            "WARN",
+            `Self-hosted relay (${shEffectiveMode}) attempt failed, falling back to cloud/official relay: ${String(shErr)}`
+          );
         }
-        if (shRes.reconnectTicket) {
-          reconnectTicketsByHost.set(shRes.view.host_id, shRes.reconnectTicket);
-        }
-        hostTargetDeviceMap.set(shRes.view.host_id, targetDeviceId);
-        return shRes.view;
-      } catch (shErr) {
-        pushWebDiag("WARN", `Self-hosted WSS relay attempt failed, falling back to official WSS: ${String(shErr)}`);
       }
     }
   }
 
-  const userTransportMode = getWebTransportMode();
+  const nodeRtts = await probeOfficialRelayRtts(
+    sess.cloud_base_url,
+    sess.access_token
+  ).catch(() => []);
 
   const dialCloudRelayAttempt = async (
     forceHttpTunnel: boolean,
@@ -749,9 +1012,8 @@ async function openRelayConnectedSession(
           controller_device_id: dev.device_id,
           controller_device_name: dev.device_name,
           controller_os: "web",
-          preferred_relay_node_id: forceHttpTunnel
-            ? undefined
-            : preferredOfficialNodeId || undefined,
+          preferred_relay_node_id: preferredOfficialNodeId || undefined,
+          node_rtts: nodeRtts.length > 0 ? nodeRtts : undefined,
           official_only: uiPrefs.prefer_official_relay_only,
           require_wss:
             typeof window !== "undefined" ? window.location.protocol === "https:" : true,
@@ -761,10 +1023,18 @@ async function openRelayConnectedSession(
       sess.access_token
     );
 
-    const sep = ticket.relay_ws_url.includes("?") ? "&" : "?";
-    const fullRelayUrl = `${ticket.relay_ws_url}${sep}role=controller&token=${encodeURIComponent(
+    const primaryBaseUrl =
+      wireMode !== "auto" && ticket.relay_https_url
+        ? ticket.relay_https_url
+        : ticket.relay_ws_url;
+    const sep = primaryBaseUrl.includes("?") ? "&" : "?";
+    const fullRelayUrl = `${primaryBaseUrl}${sep}role=controller&token=${encodeURIComponent(
       ticket.controller_token
     )}`;
+    const maxLanes = Math.min(
+      4,
+      Math.max(1, ticket.max_parallel_lanes ?? (ticket.relay_node_id ? 4 : 1))
+    );
 
     return callWorker<{
       view: ConnectedHostView;
@@ -786,7 +1056,7 @@ async function openRelayConnectedSession(
       accountLease: sess.lease,
       controllerSeed32: dev.controller_seed_32,
       reconnectTicket: reconnectTicketsByHost.get(targetDeviceId) ?? null,
-      mediaLaneCount: 1,
+      mediaLaneCount: wireMode === "auto" ? maxLanes : 1,
       wireMode,
     });
   };
@@ -1238,6 +1508,7 @@ export async function webInvoke<T>(
         const res = await cloudFetchJson<{
           display_name?: string;
           avatar?: string;
+          client_prefs_json?: string;
           policy: EntitlementPolicy;
           lease: Record<string, unknown>;
         }>(`${cur.cloud_base_url}/v1/mesh/policy`, {}, cur.access_token);
@@ -1245,6 +1516,7 @@ export async function webInvoke<T>(
         cur.lease = res.lease ?? cur.lease;
         if (res.display_name) cur.display_name = res.display_name;
         if (typeof res.avatar === "string") cur.avatar = res.avatar;
+        if (typeof res.client_prefs_json === "string") cur.client_prefs_json = res.client_prefs_json;
         saveWebAuthSession(cur);
         return buildAccountSessionView(cur) as unknown as T;
       } catch (err) {
@@ -1258,6 +1530,7 @@ export async function webInvoke<T>(
       const res = await cloudFetchJson<{
         display_name: string;
         avatar?: string;
+        client_prefs_json?: string;
       }>(
         `${cur.cloud_base_url}/v1/auth/profile`,
         {
@@ -1265,12 +1538,18 @@ export async function webInvoke<T>(
           body: JSON.stringify({
             display_name: args.displayName ?? undefined,
             avatar: args.avatar ?? undefined,
+            client_prefs_json: args.clientPrefsJson ?? undefined,
           }),
         },
         cur.access_token
       );
       cur.display_name = res.display_name || cur.display_name;
       if (typeof res.avatar === "string") cur.avatar = res.avatar;
+      if (typeof res.client_prefs_json === "string") {
+        cur.client_prefs_json = res.client_prefs_json;
+      } else if (typeof args.clientPrefsJson === "string") {
+        cur.client_prefs_json = args.clientPrefsJson;
+      }
       saveWebAuthSession(cur);
       return buildAccountSessionView(cur) as unknown as T;
     }
@@ -1628,19 +1907,13 @@ export async function webInvoke<T>(
       const cur = loadWebAuthSession();
       if (!cur?.access_token) return [] as unknown as T;
       try {
-        const body = await cloudFetchJson<{ nodes?: OfficialRelayNodeCert[] }>(
-          `${cur.cloud_base_url}/v1/mesh/relay/nodes`,
-          {},
+        const filtered = await fetchOfficialRelayNodesWithCaps(
+          cur.cloud_base_url,
           cur.access_token
         );
-        const all = Array.isArray(body.nodes) ? body.nodes : [];
-        // On HTTPS pages, only display `wss://` relay nodes in manual picker
-        if (typeof window !== "undefined" && window.location.protocol === "https:") {
-          return all.filter((n) => n.ws_url.trim().toLowerCase().startsWith("wss://")) as unknown as T;
-        }
-        return all as unknown as T;
+        return filtered as unknown as T;
       } catch {
-        return [] as unknown as T;
+        return cachedOfficialRelayNodes as unknown as T;
       }
     }
 
@@ -1688,13 +1961,25 @@ export async function webInvoke<T>(
     }
 
     case "add_self_hosted_relay": {
-      const wsUrl = assertBrowserCompatibleWsUrl(String(args.wsUrl ?? ""));
-      const name = String(args.name ?? "").trim() || wsUrl;
+      const endpoints = normalizeBrowserRelayEndpoints(String(args.wsUrl ?? ""));
+      const explicitMode =
+        args.linkMode === "https_stream" ||
+        args.linkMode === "https_poll" ||
+        args.linkMode === "auto"
+          ? (args.linkMode as RelayLinkMode)
+          : undefined;
+      const linkMode: RelayLinkMode =
+        explicitMode ?? (endpoints.enteredAsHttps ? "https_stream" : "auto");
+      const name =
+        String(args.name ?? "").trim() ||
+        (linkMode === "auto" ? endpoints.wsUrl : endpoints.httpsUrl);
       const list = loadSelfHostedRelays();
       const next: SelfHostedRelayNode = {
         id: `sh-${crypto.randomUUID().slice(0, 8)}`,
         name,
-        ws_url: wsUrl,
+        ws_url: endpoints.wsUrl,
+        https_url: endpoints.httpsUrl,
+        link_mode: linkMode,
         access_token:
           typeof args.accessToken === "string" && args.accessToken.trim()
             ? args.accessToken.trim()
@@ -1705,6 +1990,25 @@ export async function webInvoke<T>(
             : null,
       };
       return saveSelfHostedRelays([...list, next]) as unknown as T;
+    }
+
+    case "update_self_hosted_relay_link_mode": {
+      const id = String(args.id ?? "");
+      const linkMode: RelayLinkMode =
+        args.linkMode === "https_stream" || args.linkMode === "https_poll"
+          ? args.linkMode
+          : "auto";
+      const updated = loadSelfHostedRelays().map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              https_url:
+                item.https_url ?? normalizeBrowserRelayEndpoints(item.ws_url).httpsUrl,
+              link_mode: linkMode,
+            }
+          : item
+      );
+      return saveSelfHostedRelays(updated) as unknown as T;
     }
 
     case "remove_self_hosted_relay": {
@@ -1725,12 +2029,12 @@ export async function webInvoke<T>(
     }
 
     case "set_private_cloud_config": {
-      const wsUrl = assertBrowserCompatibleWsUrl(String(args.nodeAddr ?? ""));
+      const endpoints = normalizeBrowserRelayEndpoints(String(args.nodeAddr ?? ""));
       const accessKey =
         typeof args.accessKey === "string" && args.accessKey.trim()
           ? args.accessKey.trim()
           : null;
-      savePrivateCloudConfig({ ws_url: wsUrl, access_key: accessKey });
+      savePrivateCloudConfig({ ws_url: endpoints.wsUrl, access_key: accessKey });
       return webInvoke<T>("get_private_cloud_config");
     }
 
@@ -1743,13 +2047,21 @@ export async function webInvoke<T>(
       const cfg = loadPrivateCloudConfig();
       if (!cfg.ws_url) return [] as unknown as T;
       const httpBase = cfg.ws_url.replace(/^wss:\/\//i, "https://").replace(/^ws:\/\//i, "http://");
+      const qs = `?token=${encodeURIComponent(cfg.access_key ?? "")}`;
       try {
         const res = await cloudFetchJson<{ peers?: MeshNodeSummary[] }>(
-          `${httpBase}/v1/peers?token=${encodeURIComponent(cfg.access_key ?? "")}`
+          `${httpBase}/v1/self-hosted/peers${qs}`
         );
         return (Array.isArray(res.peers) ? res.peers : []) as unknown as T;
       } catch {
-        return [] as unknown as T;
+        try {
+          const resLegacy = await cloudFetchJson<{ peers?: MeshNodeSummary[] }>(
+            `${httpBase}/v1/peers${qs}`
+          );
+          return (Array.isArray(resLegacy.peers) ? resLegacy.peers : []) as unknown as T;
+        } catch {
+          return [] as unknown as T;
+        }
       }
     }
 
@@ -1767,14 +2079,27 @@ export async function webInvoke<T>(
     }
 
     case "connect_self_hosted_room_node": {
-      const baseWs = assertBrowserCompatibleWsUrl(String(args.wsUrl ?? ""));
+      const rawUrl = String(args.wsUrl ?? "");
+      const endpoints = normalizeBrowserRelayEndpoints(rawUrl);
       const roomId = String(args.roomId ?? "").trim();
       if (!roomId) throw new Error("Self-hosted relay room ID is required");
       const token = typeof args.accessToken === "string" ? args.accessToken.trim() : "";
       const securityPin = typeof args.securityPin === "string" ? args.securityPin : null;
       const dev = getOrCreateWebDeviceIdentity();
       const sess = loadWebAuthSession();
-      const fullUrl = `${baseWs}/v1/relay/${encodeURIComponent(roomId)}?role=controller&token=${encodeURIComponent(token)}`;
+      const matchedNode = loadSelfHostedRelays().find(
+        (n) => n.ws_url === endpoints.wsUrl || n.https_url === endpoints.httpsUrl
+      );
+      const wireMode: RelayLinkMode =
+        matchedNode?.link_mode && matchedNode.link_mode !== "auto"
+          ? matchedNode.link_mode
+          : endpoints.enteredAsHttps
+            ? "https_stream"
+            : getWebTransportMode();
+      const fullUrl =
+        wireMode === "auto"
+          ? `${endpoints.wsUrl}/v1/relay/${encodeURIComponent(roomId)}?role=controller&token=${encodeURIComponent(token)}`
+          : `${endpoints.httpsUrl}/v1/relay-http/${encodeURIComponent(roomId)}?role=controller&token=${encodeURIComponent(token)}`;
 
       const connected = await callWorker<{
         view: ConnectedHostView;
@@ -1795,7 +2120,8 @@ export async function webInvoke<T>(
         accountLease: sess?.lease ?? null,
         controllerSeed32: dev.controller_seed_32,
         reconnectTicket: null,
-        mediaLaneCount: 1,
+        mediaLaneCount: wireMode === "auto" ? 4 : 1,
+        wireMode,
       });
       if (connected.hostIdentityPubkeyHex) {
         savePinnedHostPubkey(connected.view.host_id, connected.hostIdentityPubkeyHex);
@@ -1841,7 +2167,16 @@ export async function webInvoke<T>(
 
     case "connect_remote_host": {
       const rawAddr = String(args.addr ?? "").trim();
-      const wsUrl = assertBrowserCompatibleWsUrl(rawAddr);
+      const isHttpRelayUrl = rawAddr.includes("/v1/relay-http/");
+      const isRelayUrl = rawAddr.includes("/v1/relay/") || isHttpRelayUrl;
+      const wsUrl = isHttpRelayUrl ? rawAddr : assertBrowserCompatibleWsUrl(rawAddr);
+      const wireMode: RelayLinkMode = isHttpRelayUrl
+        ? getWebTransportMode() === "https_poll"
+          ? "https_poll"
+          : "https_stream"
+        : isRelayUrl
+          ? getWebTransportMode()
+          : "auto";
       const securityPin =
         typeof args.securityPin === "string" && args.securityPin.trim()
           ? args.securityPin.trim()
@@ -1857,8 +2192,8 @@ export async function webInvoke<T>(
       }>("connect", {
         attemptId: crypto.randomUUID(),
         wsUrl,
-        viaRelay: wsUrl.includes("/v1/relay/"),
-        transportKind: wsUrl.includes("/v1/relay/")
+        viaRelay: isRelayUrl,
+        transportKind: isRelayUrl
           ? ("self_hosted_relay" satisfies TransportPathKind)
           : ("direct_p2p" satisfies TransportPathKind),
         expectedHostId: null,
@@ -1871,7 +2206,8 @@ export async function webInvoke<T>(
         accountLease: sess?.lease ?? null,
         controllerSeed32: dev.controller_seed_32,
         reconnectTicket: null,
-        mediaLaneCount: wsUrl.includes("/v1/relay/") ? 1 : 0,
+        mediaLaneCount: isRelayUrl ? 1 : 0,
+        wireMode,
       });
 
       if (connected.hostIdentityPubkeyHex) {
@@ -2049,6 +2385,10 @@ export async function webInvoke<T>(
 
     case "send_remote_key_combo": {
       return (await callWorker<string>("send_key_combo", args)) as unknown as T;
+    }
+
+    case "host_power_control": {
+      return (await callWorker<string>("host_power_control", args)) as unknown as T;
     }
 
     case "set_remote_auto_clipboard": {
@@ -2234,6 +2574,124 @@ export async function webInvoke<T>(
       const pkg = String(args.packageName ?? "*");
       const found = BUILTIN_KEYMAPS.find((k) => k.summary.id === presetId) ?? BUILTIN_KEYMAPS[0];
       return { ...found.profile, package_name: pkg } as unknown as T;
+    }
+
+    case "send_remote_pointer": {
+      const buf = new ArrayBuffer(11);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x06); // OP_INPUT_POINTER_MOUSE
+      dv.setUint8(1, args.relative ? 1 : 0);
+      dv.setUint8(2, Number(args.buttons ?? 0) & 0xff);
+      dv.setInt32(3, Number(args.xOrDx ?? 0) | 0, true);
+      dv.setInt32(7, Number(args.yOrDy ?? 0) | 0, true);
+      await callWorker("send_binary_input", { hostId: args.hostId, packet: buf }, [buf]);
+      return undefined as unknown as T;
+    }
+
+    case "send_remote_wheel": {
+      const buf = new ArrayBuffer(10);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x07); // OP_INPUT_WHEEL_SCROLL
+      dv.setUint8(1, args.lineUnits ? 1 : 0);
+      dv.setFloat32(2, Number(args.dx ?? 0), true);
+      dv.setFloat32(6, Number(args.dy ?? 0), true);
+      await callWorker("send_binary_input", { hostId: args.hostId, packet: buf }, [buf]);
+      return undefined as unknown as T;
+    }
+
+    case "send_remote_hid_key": {
+      const cleanLocks = Number(args.lockFlags ?? 0) & 0xff;
+      const buf = new ArrayBuffer(cleanLocks !== 0 ? 6 : 5);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x02); // OP_INPUT_HID_KEY
+      dv.setUint16(1, Number(args.usbHidUsage ?? 0) & 0xffff, true);
+      dv.setUint8(3, args.pressed ? 1 : 0);
+      dv.setUint8(4, Number(args.modifiers ?? 0) & 0xff);
+      if (cleanLocks !== 0) {
+        dv.setUint8(5, cleanLocks);
+      }
+      await callWorker("send_binary_input", { hostId: args.hostId, packet: buf }, [buf]);
+      return undefined as unknown as T;
+    }
+
+    case "send_remote_multitouch": {
+      const slots = (Array.isArray(args.slots) ? args.slots : []) as Array<{
+        slot: number;
+        pressure: number;
+        tracking_id: number;
+        x: number;
+        y: number;
+      }>;
+      if (slots.length > 0 && slots.length <= 16) {
+        const buf = new ArrayBuffer(1 + slots.length * 16);
+        const u8 = new Uint8Array(buf);
+        const dv = new DataView(buf);
+        u8[0] = 0x01; // OP_INPUT_MULTITOUCH
+        const flags = args.normalized ? 0x01 : 0x00;
+        for (let i = 0; i < slots.length; i++) {
+          const s = slots[i];
+          const off = 1 + i * 16;
+          u8[off] = s.slot & 0xff;
+          u8[off + 1] = flags;
+          dv.setUint16(off + 2, s.pressure & 0xffff, true);
+          dv.setInt32(off + 4, s.tracking_id | 0, true);
+          dv.setUint32(off + 8, s.x >>> 0, true);
+          dv.setUint32(off + 12, s.y >>> 0, true);
+        }
+        await callWorker("send_binary_input", { hostId: args.hostId, packet: buf }, [buf]);
+      }
+      return undefined as unknown as T;
+    }
+
+    case "send_remote_nav": {
+      const codeMap: Record<string, number> = {
+        back: 1,
+        home: 2,
+        recents: 3,
+        vol_up: 4,
+        vol_down: 5,
+        rotate: 6,
+        wake: 7,
+        lock: 8,
+      };
+      const code = codeMap[String(args.nav ?? "")];
+      if (code) {
+        const pkt = new Uint8Array([0x03, code]);
+        await callWorker("send_binary_input", { hostId: args.hostId, packet: pkt.buffer }, [
+          pkt.buffer,
+        ]);
+      }
+      return undefined as unknown as T;
+    }
+
+    case "send_remote_gamepad": {
+      const buf = new ArrayBuffer(17);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x05); // OP_INPUT_GAMEPAD
+      dv.setUint32(1, Number(args.buttons ?? 0) >>> 0, true);
+      dv.setInt16(5, Number(args.lx ?? 0) | 0, true);
+      dv.setInt16(7, Number(args.ly ?? 0) | 0, true);
+      dv.setInt16(9, Number(args.rx ?? 0) | 0, true);
+      dv.setInt16(11, Number(args.ry ?? 0) | 0, true);
+      dv.setUint16(13, Number(args.lt ?? 0) & 0xffff, true);
+      dv.setUint16(15, Number(args.rt ?? 0) & 0xffff, true);
+      await callWorker("send_binary_input", { hostId: args.hostId, packet: buf }, [buf]);
+      return undefined as unknown as T;
+    }
+
+    case "send_remote_text": {
+      const utf8 = new TextEncoder().encode(String(args.text ?? ""));
+      if (utf8.byteLength > 0 && utf8.byteLength <= 65535) {
+        const pkt = new Uint8Array(3 + utf8.byteLength);
+        pkt[0] = 0x04; // OP_INPUT_TEXT_COMMIT
+        pkt[1] = utf8.byteLength & 0xff;
+        pkt[2] = (utf8.byteLength >> 8) & 0xff;
+        pkt.set(utf8, 3);
+        await callWorker("send_binary_input", { hostId: args.hostId, packet: pkt.buffer }, [
+          pkt.buffer,
+        ]);
+      }
+      return undefined as unknown as T;
     }
 
     case "send_remote_domain_event": {

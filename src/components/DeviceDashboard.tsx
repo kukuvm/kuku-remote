@@ -17,6 +17,7 @@ import {
   useDeviceLocalMeta,
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
+import type { DeviceUserMetaMap } from "../utils/deviceMetadata";
 import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
 import {
   GroupFolderIcon,
@@ -87,6 +88,8 @@ interface DeviceDashboardProps {
   onRemoveCloudDevice?: (deviceId: string, lanAddrs: string[], displayName: string) => void;
   onRemoveBookmark?: (hostId: string, addr: string, label: string) => void;
   onShowToast?: (msg: string) => void;
+  deviceMetaMap?: DeviceUserMetaMap;
+  onSetDeviceRemark?: (deviceId: string, remark: string) => void;
   hasWirelessSecondDisplayTarget?: boolean;
   onOpenWirelessSecondDisplay?: (preferredHostId?: string) => void;
 }
@@ -190,6 +193,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
     onRemoveCloudDevice,
     onRemoveBookmark,
     onShowToast,
+    deviceMetaMap,
+    onSetDeviceRemark,
     hasWirelessSecondDisplayTarget = false,
     onOpenWirelessSecondDisplay,
   } = props;
@@ -223,6 +228,8 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
   } = useDeviceLocalMeta();
 
   const resolveDisplayName = (key: string, original: string) => {
+    const cloudRemark = deviceMetaMap?.[key]?.remark?.trim();
+    if (cloudRemark) return cloudRemark;
     const aliased = deviceAliases[key]?.trim();
     return aliased || original;
   };
@@ -236,7 +243,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
         : target.kind === "discovered"
         ? target.peer.beacon.host_id
         : target.bookmark.host_id;
-    setAliasDraft(deviceAliases[devKey] ?? "");
+    setAliasDraft(deviceMetaMap?.[devKey]?.remark ?? deviceAliases[devKey] ?? "");
     setSheetDeleteConfirm(promptDelete);
     setMobileDetail(target);
   };
@@ -1698,6 +1705,7 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
                       style={{ height: 34, padding: "0 12px", fontSize: 12.5 }}
                       onClick={() => {
                         saveAlias(devId, aliasDraft);
+                        onSetDeviceRemark?.(devId, aliasDraft);
                         triggerHapticSafe("light");
                         onShowToast?.(t("hosts.deviceAliasSavedToast"));
                       }}

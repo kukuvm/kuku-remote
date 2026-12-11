@@ -653,6 +653,19 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn has_credential_auth(&self) -> bool {
         self.requires_pin()
     }
+    /// Whether non-same-account guest assist controllers are allowed to trigger `HostPowerControl`.
+    fn allow_guest_power_control(&self) -> bool {
+        false
+    }
+    /// Executes a host OS power action (`"reboot"` | `"shutdown"`) after protocol authorization passes.
+    fn execute_host_power_control(
+        &self,
+        _target_id: &str,
+        _action: &str,
+        _same_account: bool,
+    ) -> Result<String, String> {
+        Err("CAPABILITY_UNSUPPORTED: remote power control is not supported on this host".into())
+    }
     /// Verifies either the user's static Security Code (`安全码`) or the 5-minute rotating dynamic token (`安全令牌`).
     fn verify_pin_or_token(&self, credential: Option<&str>) -> bool {
         self.verify_pin(credential)
@@ -3222,9 +3235,11 @@ async fn serve_krp_ws_stream(
     let mut last_telemetry_at = Instant::now();
     let mut udp_inbound_rx: Option<mpsc::UnboundedReceiver<Vec<u8>>> = None;
     let mut udp_loss_pli_window: (Instant, u8) = (Instant::now(), 0);
-    let mut last_loss_pli_dedup: Option<(Instant, u32)> = None;
+    let mut last_loss_pli_dedup: Option<Instant> = None;
     let mut udp_demote_strikes: u8 = 0;
     let mut any_udp_frame_acked = false;
+    let first_udp_sent_seq = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let writer_first_udp_seq = Arc::clone(&first_udp_sent_seq);
     let mut last_sent_cursor: Option<CursorShapeSync> = None;
     let mut last_sent_audio_seq: u32 = 0;
     let mut auto_clipboard_enabled = false;
@@ -3300,6 +3315,7 @@ async fn serve_krp_ws_stream(
                 }
                 WriterAction::Ctrl(ServerCtrlOutbound::DemoteUdpVideo { duration }) => {
                     udp_video_demoted_until = Some(Instant::now() + duration);
+                    writer_first_udp_seq.store(0, std::sync::atomic::Ordering::Relaxed);
                 }
                 WriterAction::Ctrl(ServerCtrlOutbound::Close) => {
                     drop(media_pool_tx_opt.take());
@@ -3387,6 +3403,14 @@ async fn serve_krp_ws_stream(
                         }
                         _ => false,
                     };
+                    if sent_over_udp && v.seq > 0 {
+                        let _ = writer_first_udp_seq.compare_exchange(
+                            0,
+                            v.seq,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                     let mut sent_over_media_lane = false;
                     let shared_payload = Arc::new(v.payload);
                     if !sent_over_udp
@@ -3454,6 +3478,14 @@ async fn serve_krp_ws_stream(
                             }
                             _ => false,
                         };
+                        if sent_over_udp && v.seq > 0 {
+                            let _ = writer_first_udp_seq.compare_exchange(
+                                0,
+                                v.seq,
+                                std::sync::atomic::Ordering::Relaxed,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
                         let mut sent_over_media_lane = false;
                         let shared_payload = Arc::new(v.payload);
                         if !sent_over_udp
@@ -3627,21 +3659,25 @@ async fn serve_krp_ws_stream(
                     if bin.first() == Some(&OP_VIDEO_ACK) {
                         if let Ok(ack) = VideoFrameAck::decode(&bin) {
                             let now_ack = Instant::now();
-                            if !ack.requests_keyframe() && ack.acked_seq > 0 {
+                            let first_udp_seq =
+                                first_udp_sent_seq.load(std::sync::atomic::Ordering::Relaxed);
+                            if !ack.requests_keyframe()
+                                && ack.acked_seq > 0
+                                && first_udp_seq > 0
+                                && ack.acked_seq >= first_udp_seq
+                            {
                                 any_udp_frame_acked = true;
                             }
                             if !is_udp_stream_transport
-                                && !any_udp_frame_acked
                                 && ack.requests_keyframe()
                                 && ack.has_udp_loss_hint()
                             {
-                                let is_dup = last_loss_pli_dedup.is_some_and(|(prev_at, prev_seq)| {
+                                let is_dup = last_loss_pli_dedup.is_some_and(|prev_at| {
                                     now_ack.saturating_duration_since(prev_at)
-                                        < Duration::from_millis(320)
-                                        || (ack.acked_seq > 0 && prev_seq == ack.acked_seq)
+                                        < Duration::from_millis(120)
                                 });
                                 if !is_dup {
-                                    last_loss_pli_dedup = Some((now_ack, ack.acked_seq));
+                                    last_loss_pli_dedup = Some(now_ack);
                                     if now_ack.saturating_duration_since(udp_loss_pli_window.0)
                                         <= Duration::from_millis(5000)
                                     {
@@ -3650,13 +3686,17 @@ async fn serve_krp_ws_stream(
                                     } else {
                                         udp_loss_pli_window = (now_ack, 1);
                                     }
-                                    if udp_loss_pli_window.1 >= 4 {
+                                    let required_strikes = if any_udp_frame_acked { 4 } else { 2 };
+                                    if udp_loss_pli_window.1 >= required_strikes {
                                         udp_loss_pli_window.1 = 0;
+                                        any_udp_frame_acked = false;
+                                        first_udp_sent_seq
+                                            .store(0, std::sync::atomic::Ordering::Relaxed);
                                         udp_demote_strikes = udp_demote_strikes.saturating_add(1);
                                         let cooldown = match udp_demote_strikes {
-                                            1 => Duration::from_secs(12),
-                                            2 => Duration::from_secs(35),
-                                            _ => Duration::from_secs(90),
+                                            1 => Duration::from_secs(15),
+                                            2 => Duration::from_secs(45),
+                                            _ => Duration::from_secs(120),
                                         };
                                         let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
                                             duration: cooldown,
@@ -3827,18 +3867,25 @@ async fn serve_krp_ws_stream(
                         if bin.first() == Some(&OP_VIDEO_ACK) {
                             if let Ok(ack) = VideoFrameAck::decode(&bin) {
                                 let now_ack = Instant::now();
+                                let first_udp_seq =
+                                    first_udp_sent_seq.load(std::sync::atomic::Ordering::Relaxed);
+                                if !ack.requests_keyframe()
+                                    && ack.acked_seq > 0
+                                    && first_udp_seq > 0
+                                    && ack.acked_seq >= first_udp_seq
+                                {
+                                    any_udp_frame_acked = true;
+                                }
                                 if !is_udp_stream_transport
-                                    && !any_udp_frame_acked
                                     && ack.requests_keyframe()
                                     && ack.has_udp_loss_hint()
                                 {
-                                    let is_dup = last_loss_pli_dedup.is_some_and(|(prev_at, prev_seq)| {
+                                    let is_dup = last_loss_pli_dedup.is_some_and(|prev_at| {
                                         now_ack.saturating_duration_since(prev_at)
-                                            < Duration::from_millis(320)
-                                            || (ack.acked_seq > 0 && prev_seq == ack.acked_seq)
+                                            < Duration::from_millis(120)
                                     });
                                     if !is_dup {
-                                        last_loss_pli_dedup = Some((now_ack, ack.acked_seq));
+                                        last_loss_pli_dedup = Some(now_ack);
                                         if now_ack.saturating_duration_since(udp_loss_pli_window.0)
                                             <= Duration::from_millis(5000)
                                         {
@@ -3847,13 +3894,19 @@ async fn serve_krp_ws_stream(
                                         } else {
                                             udp_loss_pli_window = (now_ack, 1);
                                         }
-                                        if udp_loss_pli_window.1 >= 4 {
+                                        let required_strikes =
+                                            if any_udp_frame_acked { 4 } else { 2 };
+                                        if udp_loss_pli_window.1 >= required_strikes {
                                             udp_loss_pli_window.1 = 0;
-                                            udp_demote_strikes = udp_demote_strikes.saturating_add(1);
+                                            any_udp_frame_acked = false;
+                                            first_udp_sent_seq
+                                                .store(0, std::sync::atomic::Ordering::Relaxed);
+                                            udp_demote_strikes =
+                                                udp_demote_strikes.saturating_add(1);
                                             let cooldown = match udp_demote_strikes {
-                                                1 => Duration::from_secs(12),
-                                                2 => Duration::from_secs(35),
-                                                _ => Duration::from_secs(90),
+                                                1 => Duration::from_secs(15),
+                                                2 => Duration::from_secs(45),
+                                                _ => Duration::from_secs(120),
                                             };
                                             let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
                                                 duration: cooldown,
@@ -4151,6 +4204,10 @@ async fn serve_krp_ws_stream(
                         prev_rgb565 = None;
                         h264_failed = false;
                         last_sent_cursor = None;
+                        any_udp_frame_acked = false;
+                        first_udp_sent_seq.store(0, std::sync::atomic::Ordering::Relaxed);
+                        udp_loss_pli_window.1 = 0;
+                        last_loss_pli_dedup = None;
                         next_frame_at = tokio::time::Instant::now();
                         cadence = AdaptiveFrameCadence::new(Instant::now());
                         qos.reset_for_link(mask_outbound);
@@ -4671,10 +4728,55 @@ async fn serve_krp_ws_stream(
                     && authenticated {
                         if bin.first() == Some(&OP_VIDEO_ACK) {
                             if let Ok(ack) = VideoFrameAck::decode(&bin) {
-                                if !ack.requests_keyframe() && ack.acked_seq > 0 {
+                                let now_ack = Instant::now();
+                                let first_udp_seq =
+                                    first_udp_sent_seq.load(std::sync::atomic::Ordering::Relaxed);
+                                if !ack.requests_keyframe()
+                                    && ack.acked_seq > 0
+                                    && first_udp_seq > 0
+                                    && ack.acked_seq >= first_udp_seq
+                                {
                                     any_udp_frame_acked = true;
                                 }
-                                qos.on_ack(ack, Instant::now());
+                                if !is_udp_stream_transport
+                                    && ack.requests_keyframe()
+                                    && ack.has_udp_loss_hint()
+                                {
+                                    let is_dup = last_loss_pli_dedup.is_some_and(|prev_at| {
+                                        now_ack.saturating_duration_since(prev_at)
+                                            < Duration::from_millis(120)
+                                    });
+                                    if !is_dup {
+                                        last_loss_pli_dedup = Some(now_ack);
+                                        if now_ack.saturating_duration_since(udp_loss_pli_window.0)
+                                            <= Duration::from_millis(5000)
+                                        {
+                                            udp_loss_pli_window.1 =
+                                                udp_loss_pli_window.1.saturating_add(1);
+                                        } else {
+                                            udp_loss_pli_window = (now_ack, 1);
+                                        }
+                                        let required_strikes =
+                                            if any_udp_frame_acked { 4 } else { 2 };
+                                        if udp_loss_pli_window.1 >= required_strikes {
+                                            udp_loss_pli_window.1 = 0;
+                                            any_udp_frame_acked = false;
+                                            first_udp_sent_seq
+                                                .store(0, std::sync::atomic::Ordering::Relaxed);
+                                            udp_demote_strikes =
+                                                udp_demote_strikes.saturating_add(1);
+                                            let cooldown = match udp_demote_strikes {
+                                                1 => Duration::from_secs(15),
+                                                2 => Duration::from_secs(45),
+                                                _ => Duration::from_secs(120),
+                                            };
+                                            let _ = ctrl_tx.send(ServerCtrlOutbound::DemoteUdpVideo {
+                                                duration: cooldown,
+                                            });
+                                        }
+                                    }
+                                }
+                                qos.on_ack(ack, now_ack);
                             }
                         } else if let Ok(pkt) = KrpInputPacket::decode(&bin) {
                             if e2ee_transcript_id.is_none() {
@@ -5446,6 +5548,7 @@ fn required_scope_for_rpc(req: &KrpRpcRequest) -> Option<&'static str> {
         | KrpRpcRequest::SetAutoClipboard { .. }
         | KrpRpcRequest::SetHostCursorHidden { .. }
         | KrpRpcRequest::SendKeyCombo { .. }
+        | KrpRpcRequest::HostPowerControl { .. }
         | KrpRpcRequest::SignOutHostAccount
         | KrpRpcRequest::SetDisplayResolution { .. }
         | KrpRpcRequest::CreateVirtualDisplay { .. }
@@ -7346,6 +7449,53 @@ async fn handle_rpc_text(
                     code: "internal".into(),
                     message: e.to_string(),
                 }],
+            }
+        }
+        KrpRpcRequest::HostPowerControl { target_id, action } => {
+            let same_account = match (
+                authenticated_account_user_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty()),
+                backend.bound_account_user_id(),
+            ) {
+                (Some(c_uid), Some(h_uid)) => !h_uid.starts_with("private:") && c_uid == h_uid,
+                _ => false,
+            };
+            if !same_account && !backend.allow_guest_power_control() {
+                backend.on_security_event(
+                    "guest_power_control_denied",
+                    session_id,
+                    Some(&action),
+                );
+                vec![KrpRpcMessage::Error {
+                    code: "PERM_POWER_CONTROL_DENIED".into(),
+                    message: "PERM_POWER_CONTROL_DENIED: external guest sessions are not authorized to reboot or shut down this host".into(),
+                }]
+            } else {
+                backend.on_controller_activity(session_id, "host_power", Some(&action));
+                backend.on_security_event("host_power_control", session_id, Some(&action));
+                let b = Arc::clone(backend);
+                let tid = target_id.clone();
+                let act = action.clone();
+                match tokio::task::spawn_blocking(move || {
+                    b.execute_host_power_control(&tid, &act, same_account)
+                })
+                .await
+                {
+                    Ok(Ok(detail)) => vec![KrpRpcMessage::ActionOk {
+                        action: "host_power_control".into(),
+                        detail,
+                    }],
+                    Ok(Err(message)) => vec![KrpRpcMessage::Error {
+                        code: extract_error_code_or_default(&message, "power_control_failed"),
+                        message,
+                    }],
+                    Err(e) => vec![KrpRpcMessage::Error {
+                        code: "internal".into(),
+                        message: e.to_string(),
+                    }],
+                }
             }
         }
         KrpRpcRequest::SetAutoClipboard { enabled } => {

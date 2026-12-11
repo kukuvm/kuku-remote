@@ -37,7 +37,7 @@ const KIND_TEXT = 0x02;
 const KIND_EOF = 0xff;
 
 const MAX_BATCH_BYTES = 512 * 1024;
-const MAX_CONCURRENT_UPLOADS = 2;
+const MAX_CONCURRENT_UPLOADS = 6;
 const STREAM_INITIAL_FLUSH_PROBE_MS = 1800;
 
 const textDecoder = new TextDecoder();
@@ -644,12 +644,14 @@ export class HttpTunnelWireSocket implements KrpWireSocket {
       return;
     }
 
-    // Coalesce concurrent mouse-move / VideoAck bursts over a 2ms window while stream 1 is in flight
+    // Coalesce concurrent mouse-move / VideoAck bursts over a 2ms window (or 14ms when >=2 HTTP/2
+    // uploads are already in flight across a high-BDP WAN link so all 6 slots never drain at once)
     if (this.flushTimer === null) {
+      const coalesceMs = this.inFlightUploads >= 2 ? 14 : 2;
       this.flushTimer = setTimeout(() => {
         this.flushTimer = null;
         void this.pumpUplinkBatch();
-      }, 2);
+      }, coalesceMs);
     }
   }
 

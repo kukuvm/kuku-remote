@@ -87,6 +87,14 @@ export default defineConfig({
           ) {
             return "remote-workspace";
           }
+          if (
+            id.includes("/src/components/MobileControlCenter") ||
+            id.includes("/src/components/MobileKeyboardDock") ||
+            id.includes("/src/components/MobileGestureGuide") ||
+            id.includes("/src/components/TouchVirtualMouseOverlay")
+          ) {
+            return "remote-mobile-hud";
+          }
           if (id.includes("/src/utils/")) {
             return "remote-utils";
           }

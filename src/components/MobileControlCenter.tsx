@@ -274,7 +274,7 @@ function InteractiveRangeSlider({
               width: `${pct}%`,
               height: "100%",
               borderRadius: 999,
-              background: "linear-gradient(90deg, #6366f1 0%, #22d3ee 100%)",
+              background: "var(--accent-btn-grad, #2563eb)",
             }}
           />
         </div>
@@ -287,7 +287,7 @@ function InteractiveRangeSlider({
             height: 18,
             borderRadius: 999,
             background: "#ffffff",
-            border: "2.5px solid #6366f1",
+            border: "2.5px solid var(--accent, #2563eb)",
             boxShadow: "0 2px 8px rgba(0,0,0,0.45)",
             transform: "translate(-50%, -50%)",
             pointerEvents: "none",
@@ -1156,8 +1156,8 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
                             width: 16,
                             height: 16,
                             borderRadius: 999,
-                            border: `2px solid ${selected ? "#6366f1" : "rgba(255,255,255,0.35)"}`,
-                            background: selected ? "#6366f1" : "transparent",
+                            border: `2px solid ${selected ? "var(--accent, #2563eb)" : "rgba(255,255,255,0.35)"}`,
+                            background: selected ? "var(--accent, #2563eb)" : "transparent",
                             display: "inline-block",
                             flexShrink: 0,
                           }}

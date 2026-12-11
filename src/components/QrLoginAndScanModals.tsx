@@ -11,7 +11,7 @@ import { ControlCenterSsoSection } from "./ControlCenterSsoSection";
 
 interface DesktopQrLoginPanelProps {
   t: (key: string, params?: Record<string, string | number>) => string;
-  onSuccess: (session: AccountSessionView, trustMode: string) => void;
+  onSuccess: (session: AccountSessionView, trustMode: string, ticketId?: string) => void;
   onSwitchOtherMethods: () => void;
   onShowToast: (msg: string) => void;
 }
@@ -26,6 +26,8 @@ export function DesktopQrLoginPanel({
   const [loading, setLoading] = useState(true);
   const [qrError, setQrError] = useState<string | null>(null);
   const [secondsLeft, setSecondsLeft] = useState(180);
+  const onSuccessRef = useRef(onSuccess);
+  onSuccessRef.current = onSuccess;
 
   const loadNewQr = () => {
     setLoading(true);
@@ -64,7 +66,7 @@ export function DesktopQrLoginPanel({
         .then((next) => {
           setChallenge(next);
           if (next.status === "confirmed" && next.session) {
-            onSuccess(next.session, next.trust_mode);
+            onSuccessRef.current(next.session, next.trust_mode);
           }
         })
         .catch(() => {});

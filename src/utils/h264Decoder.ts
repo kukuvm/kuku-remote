@@ -328,7 +328,10 @@ class SpsBitWriter {
  * `max_dec_frame_buffering = max(1, max_num_ref_frames)` so Android Qualcomm/MediaTek/Exynos
  * hardware `MediaCodec` decoders emit every frame immediately (`0` DPB reorder queue hold!).
  */
-function rewriteH264SpsForZeroLatency(sps: Uint8Array): Uint8Array {
+function rewriteH264SpsForZeroLatency(
+  sps: Uint8Array,
+  zeroHrdBitrates = false
+): Uint8Array {
   if (sps.byteLength < 4 || (sps[0] & 0x1f) !== 7) return sps;
   try {
     // 1. Strip 00 00 03 emulation prevention bytes from SPS RBSP payload
@@ -485,12 +488,26 @@ function rewriteH264SpsForZeroLatency(sps: Uint8Array): Uint8Array {
       const copyHrd = () => {
         const cpbCntMinus1 = copyExpGolomb();
         if (cpbCntMinus1 > 31) throw new Error("Invalid HRD cpb_cnt");
-        copyBits(4);
-        copyBits(4);
-        for (let i = 0; i <= cpbCntMinus1; i++) {
-          copyExpGolomb();
-          copyExpGolomb();
-          copyBit();
+        if (zeroHrdBitrates) {
+          r.readBits(4);
+          w.writeBits(0, 4);
+          r.readBits(4);
+          w.writeBits(0, 4);
+          for (let i = 0; i <= cpbCntMinus1; i++) {
+            r.readUe();
+            w.writeUe(0);
+            r.readUe();
+            w.writeUe(0);
+            copyBit();
+          }
+        } else {
+          copyBits(4);
+          copyBits(4);
+          for (let i = 0; i <= cpbCntMinus1; i++) {
+            copyExpGolomb();
+            copyExpGolomb();
+            copyBit();
+          }
         }
         copyBits(5);
         copyBits(5);
@@ -501,7 +518,8 @@ function rewriteH264SpsForZeroLatency(sps: Uint8Array): Uint8Array {
       if (nalHrd === 1) copyHrd();
       const vclHrd = copyBit();
       if (vclHrd === 1) copyHrd();
-      if (nalHrd === 1 || vclHrd === 1) {
+      const hadHrd = nalHrd === 1 || vclHrd === 1;
+      if (hadHrd) {
         copyBit(); // low_delay_hrd_flag
       }
       copyBit(); // pic_struct_present_flag
@@ -519,6 +537,7 @@ function rewriteH264SpsForZeroLatency(sps: Uint8Array): Uint8Array {
         // `max_dec_frame_buffering` is already tight (`<= max(1, max_num_ref_frames)`), preventing
         // Qualcomm/MediaTek `MediaCodec` from allocating a 16-frame DPB buffer!
         if (
+          !(zeroHrdBitrates && hadHrd) &&
           origMaxReorder === 0 &&
           origMvH <= 15 &&
           origMvV <= 15 &&
@@ -773,6 +792,7 @@ export class HardwareH264StreamDecoder {
   private cachedAvcC: Uint8Array | null = null;
   private cachedCodec = "";
   private lastSps: Uint8Array | null = null;
+  private lastStructuralSps: Uint8Array | null = null;
   private lastPps: Uint8Array | null = null;
   private cachedHvcC: Uint8Array | null = null;
   private cachedHevcCodec = "";
@@ -1021,6 +1041,8 @@ export class HardwareH264StreamDecoder {
       this.configuredH = h;
       this.configuredHevc = isHevc;
       this.activeAvcC = description ? new Uint8Array(description) : null;
+      // A freshly configured WebCodecs `VideoDecoder` strictly requires its first chunk to be `"key"`.
+      this.waitingForKey = true;
       return true;
     } catch {
       if (isHevc) {
@@ -1116,8 +1138,13 @@ export class HardwareH264StreamDecoder {
       const parsed = parseAnnexBToAvc(rawAnnexB);
       let paramsChanged = false;
       if (parsed.sps && parsed.sps.byteLength >= 4 && !arraysEqual(this.lastSps, parsed.sps)) {
+        const nextStructuralSps = rewriteH264SpsForZeroLatency(parsed.sps, true);
+        const structuralChanged = !arraysEqual(this.lastStructuralSps, nextStructuralSps);
         this.lastSps = new Uint8Array(parsed.sps);
-        paramsChanged = true;
+        if (structuralChanged) {
+          this.lastStructuralSps = nextStructuralSps;
+          paramsChanged = true;
+        }
       }
       if (parsed.pps && parsed.pps.byteLength >= 1 && !arraysEqual(this.lastPps, parsed.pps)) {
         this.lastPps = new Uint8Array(parsed.pps);
@@ -1165,6 +1192,13 @@ export class HardwareH264StreamDecoder {
     }
 
     if (!this.ensureDecoder(w, h, targetCodec, targetDesc, pktIsHevc) || !this.decoder) return true;
+    if (this.waitingForKey) {
+      if (!isKey) {
+        this.requestKeyframeThrottled();
+        return true;
+      }
+      this.waitingForKey = false;
+    }
 
     const nowFeed = performance.now();
     const qSize = this.decoder.decodeQueueSize;
@@ -1229,8 +1263,8 @@ export class HardwareH264StreamDecoder {
       return true;
     }
 
-    if (qSize > 24 && !isKey) {
-      logDiag("warn", "video.decoder", `decodeQueueSize=${qSize} > 24, skipping P-frame and requesting IDR`);
+    if (qSize > 14 && !isKey) {
+      logDiag("warn", "video.decoder", `decodeQueueSize=${qSize} > 14, skipping P-frame and requesting IDR`);
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
       return true;

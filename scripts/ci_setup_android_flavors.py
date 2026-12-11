@@ -305,6 +305,8 @@ def patch_main_activity():
 
 import android.content.res.Configuration
 import android.os.Bundle
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.webkit.WebView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -317,6 +319,24 @@ class MainActivity : TauriActivity() {
   override fun onWebViewCreate(webView: WebView) {
     super.onWebViewCreate(webView)
     appWebView = webView
+    KukuHardwareInputBridge.attachWebView(webView)
+  }
+
+  override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+    if (KukuHardwareInputBridge.onActivityKeyEvent(event)) {
+      return true
+    }
+    return super.dispatchKeyEvent(event)
+  }
+
+  override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+    KukuHardwareInputBridge.observePointerMotion(ev)
+    return super.dispatchTouchEvent(ev)
+  }
+
+  override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+    KukuHardwareInputBridge.observePointerMotion(ev)
+    return super.dispatchGenericMotionEvent(ev)
   }
 
   override fun onUserLeaveHint() {
@@ -324,7 +344,30 @@ class MainActivity : TauriActivity() {
     KukuPipBridge.maybeEnterOnUserLeave(this)
   }
 
+  override fun onResume() {
+    super.onResume()
+    KukuHardwareInputBridge.setActivityFocused(hasWindowFocus())
+    KukuWindowInsetsBridge.reapplyImmersiveIfNeeded(this)
+  }
+
+  override fun onWindowFocusChanged(hasFocus: Boolean) {
+    super.onWindowFocusChanged(hasFocus)
+    KukuHardwareInputBridge.setActivityFocused(hasFocus)
+    if (hasFocus) {
+      KukuWindowInsetsBridge.reapplyImmersiveIfNeeded(this)
+    }
+  }
+
+  override fun onConfigurationChanged(newConfig: Configuration) {
+    super.onConfigurationChanged(newConfig)
+    KukuWindowInsetsBridge.reapplyImmersiveIfNeeded(this)
+    appWebView?.let { wv ->
+      KukuWindowInsetsBridge.refreshInsets(wv)
+    }
+  }
+
   override fun onPause() {
+    KukuHardwareInputBridge.setActivityFocused(false)
     super.onPause()
     if (isInPictureInPictureMode) {
       runCatching {

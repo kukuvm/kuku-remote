@@ -107,6 +107,11 @@ object KukuWindowInsetsBridge {
                 }
             }
         }
+
+        @JavascriptInterface
+        fun setRemoteStageCaptureActive(active: Boolean) {
+            KukuHardwareInputBridge.setStageCaptureRequested(active)
+        }
     }
 
     private fun updateGestureExclusionOnUiThread(

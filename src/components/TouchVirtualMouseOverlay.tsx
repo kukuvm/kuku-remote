@@ -10,7 +10,11 @@ import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
-import { capturePointerSafe, triggerHapticSafe } from "../api/remote";
+import {
+  capturePointerSafe,
+  setMobileGestureExclusionRect,
+  triggerHapticSafe,
+} from "../api/remote";
 import type { ViewportTransform } from "../utils/kukuDesktopInput";
 import {
   CROSS_PAD_SIZE_PX,
@@ -55,22 +59,6 @@ export interface TouchVirtualMouseOverlayProps {
   backInterceptorRef?: MutableRefObject<(() => boolean) | null>;
 }
 
-interface KukuNativeWindowBridges {
-  __KUKU_OHOS__?: {
-    vibrate?: (kind: string) => void;
-  };
-  __KUKU_ANDROID_UI__?: {
-    performHaptic?: (kind: string) => void;
-    setGestureExclusionRect?: (
-      left: number,
-      top: number,
-      width: number,
-      height: number
-    ) => void;
-    clearGestureExclusionRect?: () => void;
-  };
-}
-
 const TOUCH_LOCK_STYLE: CSSProperties = {
   touchAction: "none",
   WebkitTouchCallout: "none",
@@ -87,30 +75,23 @@ const WHEEL_CROSS_PATH =
   "M 56 4 H 76 A 13 13 0 0 1 89 17 V 36 A 7 7 0 0 0 96 43 H 115 A 13 13 0 0 1 128 56 V 76 A 13 13 0 0 1 115 89 H 96 A 7 7 0 0 0 89 96 V 115 A 13 13 0 0 1 76 128 H 56 A 13 13 0 0 1 43 115 V 96 A 7 7 0 0 0 36 89 H 17 A 13 13 0 0 1 4 76 V 56 A 13 13 0 0 1 17 43 H 36 A 7 7 0 0 0 43 36 V 17 A 13 13 0 0 1 56 4 Z";
 
 function clearAndroidGestureExclusion(): void {
-  if (typeof window === "undefined") return;
-  try {
-    (window as unknown as KukuNativeWindowBridges).__KUKU_ANDROID_UI__?.clearGestureExclusionRect?.();
-  } catch {
-    // Ignore WebView bridge errors.
-  }
+  setMobileGestureExclusionRect(null);
 }
 
 function updateAndroidGestureExclusionForElement(el: HTMLElement | null): void {
   if (typeof window === "undefined" || !el) return;
-  const bridge = (window as unknown as KukuNativeWindowBridges).__KUKU_ANDROID_UI__;
-  if (!bridge?.setGestureExclusionRect) return;
   try {
     const rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const pad = 12;
-    bridge.setGestureExclusionRect(
-      Math.max(0, Math.round(rect.left - pad)),
-      Math.max(0, Math.round(rect.top - pad)),
-      Math.round(rect.width + pad * 2),
-      Math.round(rect.height + pad * 2)
-    );
+    setMobileGestureExclusionRect({
+      left: Math.max(0, Math.round(rect.left - pad)),
+      top: Math.max(0, Math.round(rect.top - pad)),
+      width: Math.round(rect.width + pad * 2),
+      height: Math.round(rect.height + pad * 2),
+    });
   } catch {
-    // Ignore WebView bridge errors.
+    // Ignore WebView measurement errors.
   }
 }
 
@@ -869,9 +850,14 @@ export function TouchVirtualMouseOverlay({
     }
     const onOhosEvent = (ev: Event) => {
       const detail = (
-        ev as CustomEvent<{ type?: string; payload?: { foreground?: boolean } }>
+        ev as CustomEvent<{
+          event?: string;
+          type?: string;
+          payload?: { foreground?: boolean };
+        }>
       ).detail;
-      if (detail?.type === "ohos-window-metrics") {
+      const evName = detail?.event ?? detail?.type;
+      if (evName === "ohos-window-metrics") {
         reclamp();
       }
     };
@@ -911,14 +897,16 @@ export function TouchVirtualMouseOverlay({
     const handleOhosLifecycle = (ev: Event) => {
       const detail = (
         ev as CustomEvent<{
+          event?: string;
           type?: string;
           foreground?: boolean;
           payload?: { foreground?: boolean };
         }>
       ).detail;
+      const evName = detail?.event ?? detail?.type;
       if (
-        detail?.type === "ohos-app-lifecycle" &&
-        (detail.payload?.foreground === false || detail.foreground === false)
+        evName === "ohos-app-lifecycle" &&
+        (detail?.payload?.foreground === false || detail?.foreground === false)
       ) {
         releaseAllActiveInteractions();
       }
@@ -1559,8 +1547,8 @@ export function TouchVirtualMouseOverlay({
 
   return (
     <div
-      className="kr-touch-vmouse-overlay"
-      aria-label={t("stage.mobileFloatingMouseLabel")}
+      className="kr-touch-vmouse-overlay kr-touch-vmouse-layer"
+      aria-label={t("kuku.virtualMouse")}
       onContextMenu={(e) => e.preventDefault()}
       style={{
         ...TOUCH_LOCK_STYLE,
@@ -1584,13 +1572,13 @@ export function TouchVirtualMouseOverlay({
           visibility: "hidden",
           pointerEvents: "none",
           paddingTop:
-            "var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), env(safe-area-inset-top, 0px)))",
+            "var(--kr-stage-safe-top, max(var(--kuku-safe-top, 0px), var(--safe-top, 0px), env(safe-area-inset-top, 0px)))",
           paddingRight:
-            "var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), env(safe-area-inset-right, 0px)))",
+            "var(--kr-stage-safe-right, max(var(--kuku-safe-right, 0px), var(--safe-right, 0px), env(safe-area-inset-right, 0px)))",
           paddingBottom:
-            "var(--kr-stage-safe-bottom, max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))",
+            "var(--kr-stage-safe-bottom, max(var(--kuku-safe-bottom, 0px), var(--safe-bottom, 0px), env(safe-area-inset-bottom, 0px)))",
           paddingLeft:
-            "var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), env(safe-area-inset-left, 0px)))",
+            "var(--kr-stage-safe-left, max(var(--kuku-safe-left, 0px), var(--safe-left, 0px), env(safe-area-inset-left, 0px)))",
         }}
       />
 
@@ -1625,8 +1613,8 @@ export function TouchVirtualMouseOverlay({
         <button
           ref={silentDomRef}
           type="button"
-          aria-label={t("stage.mobileFloatingMouseLabel")}
-          className="kr-kuku-floating-ctl"
+          aria-label={t("kuku.vmouseSilentExpandAria")}
+          className="kr-kuku-floating-ctl kr-touch-vmouse-ctl"
           onContextMenu={(e) => e.preventDefault()}
           onPointerDown={handleSilentPointerDown}
           onPointerMove={handleSilentPointerMove}
@@ -1800,6 +1788,8 @@ export function TouchVirtualMouseOverlay({
 
               {/* Hit Zone 1: Upper-Left Quadrant -> Left Mouse Button (0x01) */}
               <div
+                role="button"
+                aria-label={t("kuku.vmouseLeftBtnAria")}
                 onPointerDown={handleLeftPointerDown}
                 onPointerMove={handleLeftPointerMove}
                 onPointerUp={handleLeftPointerEnd}
@@ -1818,6 +1808,8 @@ export function TouchVirtualMouseOverlay({
 
               {/* Hit Zone 2: Upper-Right Quadrant -> Right Mouse Button (0x02) */}
               <div
+                role="button"
+                aria-label={t("kuku.vmouseRightBtnAria")}
                 onPointerDown={handleRightPointerDown}
                 onPointerUp={handleRightPointerEnd}
                 onPointerCancel={handleRightPointerEnd}
@@ -1835,6 +1827,8 @@ export function TouchVirtualMouseOverlay({
 
               {/* Hit Zone 3: Bottom Half -> 0ms Palm Quick-Drag Touchpad */}
               <div
+                role="button"
+                aria-label={t("kuku.vmousePalmDragAria")}
                 onPointerDown={handlePalmPointerDown}
                 onPointerMove={handlePalmPointerMove}
                 onPointerUp={handlePalmPointerEnd}
@@ -1855,6 +1849,8 @@ export function TouchVirtualMouseOverlay({
               {/* Hit Zone 4 (Higher Z): Top-Center Scroll Wheel Pill */}
               <div
                 ref={wheelPillDomRef}
+                role="button"
+                aria-label={t("kuku.vmouseWheelAria")}
                 onPointerDown={handleWheelPillPointerDown}
                 style={{
                   ...TOUCH_LOCK_STYLE,
@@ -1870,6 +1866,8 @@ export function TouchVirtualMouseOverlay({
 
               {/* Hit Zone 5 (Higher Z): Midline Center `=` Toggle / Move Button */}
               <div
+                role="button"
+                aria-label={t("kuku.vmouseToggleSilentAria")}
                 onPointerDown={handleTogglePointerDown}
                 onPointerMove={handleTogglePointerMove}
                 onPointerUp={(e) => handleTogglePointerEnd(e, false)}
@@ -1892,6 +1890,8 @@ export function TouchVirtualMouseOverlay({
           {mode === "wheel_cross" && (
             <div
               ref={crossDomRef}
+              role="group"
+              aria-label={t("kuku.vmouseCrossPadAria")}
               onPointerDown={handleCrossPadPointerDown}
               style={{
                 ...TOUCH_LOCK_STYLE,
