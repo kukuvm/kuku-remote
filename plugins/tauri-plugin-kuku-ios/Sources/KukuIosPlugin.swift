@@ -31,6 +31,20 @@ import WidgetKit
         #endif
     }
 
+    #if canImport(UIKit)
+    private static func findBroadcastButton(in root: UIView) -> UIButton? {
+        for subview in root.subviews {
+            if let button = subview as? UIButton {
+                return button
+            }
+            if let nested = findBroadcastButton(in: subview) {
+                return nested
+            }
+        }
+        return nil
+    }
+    #endif
+
     /// Triggers Apple's native `RPSystemBroadcastPickerView` sheet strictly on the main thread
     /// so the user can start or stop system-wide screen sharing in one tap.
     @objc public static func presentBroadcastPicker(preferredExtensionBundleId: String?) {
@@ -41,18 +55,17 @@ import WidgetKit
             if let extId = preferredExtensionBundleId, !extId.isEmpty {
                 picker.preferredExtension = extId
             }
+            picker.setNeedsLayout()
+            picker.layoutIfNeeded()
             Self.activeBroadcastPicker = picker
-            for subview in picker.subviews {
-                if let button = subview as? UIButton {
-                    let evs = button.allControlEvents
-                    if evs.contains(.touchUpInside) {
-                        button.sendActions(for: .touchUpInside)
-                    } else if evs.contains(.touchDown) {
-                        button.sendActions(for: .touchDown)
-                    } else {
-                        button.sendActions(for: .allTouchEvents)
-                    }
-                    break
+            if let button = Self.findBroadcastButton(in: picker) {
+                let evs = button.allControlEvents
+                if evs.contains(.touchUpInside) || evs.isEmpty {
+                    button.sendActions(for: .touchUpInside)
+                } else if evs.contains(.touchDown) {
+                    button.sendActions(for: .touchDown)
+                } else {
+                    button.sendActions(for: .primaryActionTriggered)
                 }
             }
         }

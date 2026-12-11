@@ -309,15 +309,27 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
                 style={{
                   padding: "10px 12px",
                   borderRadius: 11,
-                  border: "1px solid rgba(245, 158, 11, 0.45)",
-                  background: "rgba(245, 158, 11, 0.12)",
+                  border: isWindowsHost
+                    ? "1px solid var(--accent-border)"
+                    : "1px solid rgba(245, 158, 11, 0.45)",
+                  background: isWindowsHost
+                    ? "var(--accent-soft)"
+                    : "rgba(245, 158, 11, 0.12)",
                   fontSize: 12,
                   color: "var(--text-primary)",
                   lineHeight: 1.5,
                 }}
               >
-                <div style={{ fontWeight: 700, color: "#f59e0b", marginBottom: 3 }}>
-                  {t("secondDisplay.driverNoticeTitle")}
+                <div
+                  style={{
+                    fontWeight: 700,
+                    color: isWindowsHost ? "var(--accent-text)" : "#f59e0b",
+                    marginBottom: 3,
+                  }}
+                >
+                  {isWindowsHost
+                    ? t("secondDisplay.driverAutoSetupTitle")
+                    : t("secondDisplay.driverNoticeTitle")}
                 </div>
                 <div>
                   {isWindowsHost
@@ -494,7 +506,11 @@ export function WirelessSecondDisplayModal(props: WirelessSecondDisplayModalProp
                 });
               }}
             >
-              {busy ? t("secondDisplay.connectingBtn") : t("secondDisplay.enableConnectBtn")}
+              {busy
+                ? isWindowsHost && isNotReady
+                  ? t("secondDisplay.installingConnectingBtn")
+                  : t("secondDisplay.connectingBtn")
+                : t("secondDisplay.enableConnectBtn")}
             </button>
           )}
         </div>

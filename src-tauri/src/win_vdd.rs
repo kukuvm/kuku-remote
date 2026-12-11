@@ -1,0 +1,1898 @@
+//! Automatic On-Demand Windows Virtual Display Driver (`MttVDD` / `Virtual-Display-Driver`)
+//! Fetcher, SHA-256 Verifier, SetupAPI Silent Installer, and `MTTVirtualDisplayPipe` Controller.
+//!
+//! Design Invariants:
+//! 1. **Zero Manual Driver Setup**: When a remote controller requests a Wireless Secondary Display
+//!    (`CreateVirtualDisplay`) on a Windows 10/11 host that has no Indirect Display Driver (IDD)
+//!    installed yet, KuKu Remote automatically pulls the official MIT-licensed, SignPath-signed
+//!    `Virtual-Display-Driver` (`26.12.3`, ~189 KB) from `downloads.kukuvm.com` (with automatic
+//!    GitHub Release fallback), verifies its pinned SHA-256 digest before extracting a single byte,
+//!    pre-trusts the SignPath Authenticode leaf certificate in `LocalMachine\TrustedPublisher`,
+//!    provisions a single `Root\MttVDD` PnP device node via native Win32 `SetupAPI` + `newdev.dll`,
+//!    and dynamically hotplugs/unplugs virtual monitors via `\\.\pipe\MTTVirtualDisplayPipe`.
+//! 2. **WOW64 / Windows ARM64 Safe**: Queries `IsWow64Process2` at runtime so an x64 client running
+//!    under emulation on Windows 11 ARM64 (e.g. Snapdragon X or Apple Silicon Parallels/VMware VM)
+//!    automatically installs the native `NTARM64` UMDF driver package instead of `NTamd64`.
+//! 3. **Zero Idle Phantom Display**: Configures `<monitors><count>0</count></monitors>` at rest and
+//!    sends `SETDISPLAYCOUNT 0` (`UTF-16LE`) when all virtual displays are closed so `IddCx`
+//!    cleanly unplugs the virtual monitor and migrates windows back to the primary physical screen.
+
+#[cfg(any(target_os = "windows", test))]
+use std::io::Read;
+#[cfg(any(target_os = "windows", test))]
+use std::path::Path;
+#[cfg(target_os = "windows")]
+use std::path::PathBuf;
+
+#[cfg(any(target_os = "windows", test))]
+pub const VDD_RELEASE_VERSION: &str = "26.12.3";
+
+#[cfg(any(target_os = "windows", test))]
+pub const VDD_X64_ZIP_NAME: &str = "VirtualDisplayDriver-x64.Driver.Only.zip";
+#[cfg(any(target_os = "windows", test))]
+pub const VDD_X64_SHA256: &str =
+    "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066";
+
+#[cfg(any(target_os = "windows", test))]
+pub const VDD_ARM64_ZIP_NAME: &str = "VirtualDisplayDriver-ARM64.Driver.Only.zip";
+#[cfg(any(target_os = "windows", test))]
+pub const VDD_ARM64_SHA256: &str =
+    "7cab01391c58219fd37d04d01114a1f9b55241c321b3b0b074ffbaa3868c2274";
+
+#[cfg(target_os = "windows")]
+pub const KUKU_VDD_ROOT_DIR: &str = r"C:\ProgramData\KuKuRemote\vdd";
+#[cfg(target_os = "windows")]
+const MTT_VDD_PIPE_PATH: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
+#[cfg(target_os = "windows")]
+const MTT_VDD_REG_SUBKEY: &str = r"SOFTWARE\MikeTheTech\VirtualDisplayDriver";
+#[cfg(target_os = "windows")]
+const MTT_VDD_WUDF_SERVICE_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\WUDF\Services\MttVDD";
+#[cfg(target_os = "windows")]
+const MTT_VDD_HWID: &str = r"Root\MttVDD";
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsDriverArch {
+    X64,
+    Arm64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[derive(Debug, Clone)]
+pub struct VddArchiveSpec {
+    pub arch_slug: &'static str,
+    pub zip_name: &'static str,
+    pub sha256_hex: &'static str,
+    pub mirror_urls: [String; 2],
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn vdd_archive_spec(arch: WindowsDriverArch) -> VddArchiveSpec {
+    let (arch_slug, zip_name, sha256_hex) = match arch {
+        WindowsDriverArch::X64 => ("x64", VDD_X64_ZIP_NAME, VDD_X64_SHA256),
+        WindowsDriverArch::Arm64 => ("arm64", VDD_ARM64_ZIP_NAME, VDD_ARM64_SHA256),
+    };
+    VddArchiveSpec {
+        arch_slug,
+        zip_name,
+        sha256_hex,
+        mirror_urls: [
+            format!(
+                "https://downloads.kukuvm.com/drivers/vdd/{VDD_RELEASE_VERSION}/{zip_name}"
+            ),
+            format!(
+                "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/{VDD_RELEASE_VERSION}/{zip_name}"
+            ),
+        ],
+    }
+}
+
+/// Encodes a command for `\\.\pipe\MTTVirtualDisplayPipe` in NUL-terminated `UTF-16LE` (`wchar_t`),
+/// matching `MttVDD.dll`'s `ReadFile` + `wcsncmp` / `swscanf` wire contract (max 254 bytes).
+#[cfg(any(target_os = "windows", test))]
+pub fn encode_mtt_pipe_command_utf16le(cmd: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((cmd.len() + 1) * 2);
+    for unit in cmd.encode_utf16() {
+        if out.len() + 4 > 254 {
+            break;
+        }
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// Renders a clean `vdd_settings.xml` containing `<monitors><count>{count}</count></monitors>`,
+/// high-refresh `<global>` rates, standard 16:9 / 16:10 presets, and any extra custom `(w, h, hz)`
+/// mode requested by the remote tablet / desktop controller.
+#[cfg(any(target_os = "windows", test))]
+pub fn render_vdd_settings_xml(count: u32, custom_modes: &[(u32, u32, u32)]) -> String {
+    let clamped_count = count.min(4);
+    let mut global_rates: Vec<u32> = vec![30, 60, 90, 120, 144];
+    let mut modes: Vec<(u32, u32, u32)> = vec![
+        (1280, 720, 60),
+        (1280, 800, 60),
+        (1600, 900, 60),
+        (1920, 1080, 60),
+        (1920, 1200, 60),
+        (2560, 1440, 60),
+        (2560, 1600, 60),
+        (3840, 2160, 60),
+    ];
+
+    for &(w, h, hz) in custom_modes {
+        let cw = w.clamp(800, 7680);
+        let ch = h.clamp(600, 4320);
+        let chz = hz.clamp(24, 240);
+        if !global_rates.contains(&chz) {
+            global_rates.push(chz);
+        }
+        if !modes.contains(&(cw, ch, chz)) {
+            modes.push((cw, ch, chz));
+        }
+    }
+    global_rates.sort_unstable();
+
+    let mut global_xml = String::new();
+    for r in global_rates {
+        global_xml.push_str(&format!("        <g_refresh_rate>{r}</g_refresh_rate>\n"));
+    }
+
+    let mut res_xml = String::new();
+    for (w, h, hz) in modes {
+        res_xml.push_str(&format!(
+            "        <resolution>\n            <width>{w}</width>\n            <height>{h}</height>\n            <refresh_rate>{hz}</refresh_rate>\n        </resolution>\n"
+        ));
+    }
+
+    format!(
+        "<?xml version='1.0' encoding='utf-8'?>\n\
+<vdd_settings>\n\
+    <monitors>\n\
+        <count>{clamped_count}</count>\n\
+    </monitors>\n\
+    <gpu>\n\
+        <friendlyname>default</friendlyname>\n\
+    </gpu>\n\
+    <global>\n\
+{global_xml}    </global>\n\
+    <resolutions>\n\
+{res_xml}    </resolutions>\n\
+    <logging>\n\
+        <SendLogsThroughPipe>false</SendLogsThroughPipe>\n\
+        <logging>false</logging>\n\
+        <debuglogging>false</debuglogging>\n\
+    </logging>\n\
+    <colour>\n\
+        <SDR10bit>false</SDR10bit>\n\
+        <HDRPlus>false</HDRPlus>\n\
+        <ColourFormat>RGB</ColourFormat>\n\
+    </colour>\n\
+    <cursor>\n\
+        <HardwareCursor>true</HardwareCursor>\n\
+        <CursorMaxX>128</CursorMaxX>\n\
+        <CursorMaxY>128</CursorMaxY>\n\
+        <AlphaCursorSupport>true</AlphaCursorSupport>\n\
+        <XorCursorSupportLevel>2</XorCursorSupportLevel>\n\
+    </cursor>\n\
+    <edid>\n\
+        <CustomEdid>false</CustomEdid>\n\
+        <CustomDisplayId>false</CustomDisplayId>\n\
+        <PreventSpoof>false</PreventSpoof>\n\
+        <EdidCeaOverride>false</EdidCeaOverride>\n\
+    </edid>\n\
+    <iddcx>\n\
+        <D3D12SwapChain>true</D3D12SwapChain>\n\
+        <VirtualI2c>false</VirtualI2c>\n\
+        <StaticDesktopReencodeFrameCount>0</StaticDesktopReencodeFrameCount>\n\
+    </iddcx>\n\
+</vdd_settings>\n"
+    )
+}
+
+/// Gently ensures a custom `(width, height, refresh_rate)` mode exists inside an existing
+/// user-managed `vdd_settings.xml` without overwriting the user's other settings.
+/// Returns `Some(updated_xml)` if a new `<resolution>` entry was injected, or `None` if already present.
+#[cfg(any(target_os = "windows", test))]
+pub fn inject_custom_mode_into_existing_vdd_xml(
+    existing_xml: &str,
+    width: u32,
+    height: u32,
+    refresh_rate: u32,
+) -> Option<String> {
+    let w_tag = format!("<width>{width}</width>");
+    let h_tag = format!("<height>{height}</height>");
+    for block in existing_xml.split("<resolution>") {
+        if let Some((inside, _)) = block.split_once("</resolution>")
+            && inside.contains(&w_tag)
+            && inside.contains(&h_tag)
+        {
+            return None;
+        }
+    }
+    let close_pos = existing_xml.find("</resolutions>")?;
+    let snippet = format!(
+        "        <resolution>\n            <width>{width}</width>\n            <height>{height}</height>\n            <refresh_rate>{refresh_rate}</refresh_rate>\n        </resolution>\n    "
+    );
+    let mut updated = String::with_capacity(existing_xml.len() + snippet.len());
+    updated.push_str(&existing_xml[..close_pos]);
+    updated.push_str(&snippet);
+    updated.push_str(&existing_xml[close_pos..]);
+    Some(updated)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn compute_sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    kuku_proto::hex_encode(&digest)
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Pure-Rust SHA-256-verified ZIP extractor (`Store` + `DEFLATE` via `flate2`) restricted strictly
+/// to the 4 expected `Virtual-Display-Driver` files (`MttVDD.cat`, `MttVDD.dll`, `MttVDD.inf`,
+/// `vdd_settings.xml`), requiring zero external `zip` crate or PowerShell subprocesses.
+#[cfg(any(target_os = "windows", test))]
+pub fn extract_vdd_driver_zip_verified(
+    zip_bytes: &[u8],
+    expected_sha256_opt: Option<&str>,
+    dest_dir: &Path,
+) -> Result<(), String> {
+    const MAX_ARCHIVE_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+    const EOCD_SIG: u32 = 0x0605_4B50;
+    const CEN_SIG: u32 = 0x0201_4B50;
+    const LOC_SIG: u32 = 0x0403_4B50;
+
+    if zip_bytes.len() < 22 || zip_bytes.len() > MAX_ARCHIVE_BYTES {
+        return Err(format!(
+            "invalid VDD archive size ({} bytes)",
+            zip_bytes.len()
+        ));
+    }
+
+    if let Some(expected) = expected_sha256_opt {
+        let actual = compute_sha256_hex(zip_bytes);
+        if !actual.eq_ignore_ascii_case(expected.trim()) {
+            return Err(format!(
+                "VDD archive SHA-256 verification failed (expected {}, got {actual})",
+                expected.trim()
+            ));
+        }
+    }
+
+    // Locate End of Central Directory (EOCD) record from tail
+    let min_eocd_off = zip_bytes.len().saturating_sub(65_557);
+    let mut eocd_off = None;
+    let mut cursor = zip_bytes.len() - 22;
+    loop {
+        let sig = u32::from_le_bytes([
+            zip_bytes[cursor],
+            zip_bytes[cursor + 1],
+            zip_bytes[cursor + 2],
+            zip_bytes[cursor + 3],
+        ]);
+        if sig == EOCD_SIG {
+            let comment_len =
+                u16::from_le_bytes([zip_bytes[cursor + 20], zip_bytes[cursor + 21]]) as usize;
+            if cursor + 22 + comment_len == zip_bytes.len() {
+                eocd_off = Some(cursor);
+                break;
+            }
+        }
+        if cursor <= min_eocd_off {
+            break;
+        }
+        cursor -= 1;
+    }
+    let eocd = eocd_off.ok_or_else(|| "corrupt VDD ZIP archive (EOCD not found)".to_owned())?;
+    let entry_count = u16::from_le_bytes([zip_bytes[eocd + 10], zip_bytes[eocd + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        zip_bytes[eocd + 12],
+        zip_bytes[eocd + 13],
+        zip_bytes[eocd + 14],
+        zip_bytes[eocd + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        zip_bytes[eocd + 16],
+        zip_bytes[eocd + 17],
+        zip_bytes[eocd + 18],
+        zip_bytes[eocd + 19],
+    ]) as usize;
+
+    if cd_offset.saturating_add(cd_size) > eocd || entry_count > 32 {
+        return Err("corrupt VDD ZIP central directory bounds".to_owned());
+    }
+
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("failed to create VDD driver directory {}: {e}", dest_dir.display()))?;
+
+    let mut pos = cd_offset;
+    let mut found_inf = false;
+    let mut found_cat = false;
+    let mut found_dll = false;
+
+    for _ in 0..entry_count {
+        if pos + 46 > cd_offset + cd_size {
+            return Err("truncated VDD ZIP central directory entry".to_owned());
+        }
+        let sig = u32::from_le_bytes([
+            zip_bytes[pos],
+            zip_bytes[pos + 1],
+            zip_bytes[pos + 2],
+            zip_bytes[pos + 3],
+        ]);
+        if sig != CEN_SIG {
+            return Err("invalid VDD ZIP central directory signature".to_owned());
+        }
+        let method = u16::from_le_bytes([zip_bytes[pos + 10], zip_bytes[pos + 11]]);
+        let expected_crc = u32::from_le_bytes([
+            zip_bytes[pos + 16],
+            zip_bytes[pos + 17],
+            zip_bytes[pos + 18],
+            zip_bytes[pos + 19],
+        ]);
+        let comp_size = u32::from_le_bytes([
+            zip_bytes[pos + 20],
+            zip_bytes[pos + 21],
+            zip_bytes[pos + 22],
+            zip_bytes[pos + 23],
+        ]) as usize;
+        let uncomp_size = u32::from_le_bytes([
+            zip_bytes[pos + 24],
+            zip_bytes[pos + 25],
+            zip_bytes[pos + 26],
+            zip_bytes[pos + 27],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([zip_bytes[pos + 28], zip_bytes[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([zip_bytes[pos + 30], zip_bytes[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([zip_bytes[pos + 32], zip_bytes[pos + 33]]) as usize;
+        let loc_offset = u32::from_le_bytes([
+            zip_bytes[pos + 42],
+            zip_bytes[pos + 43],
+            zip_bytes[pos + 44],
+            zip_bytes[pos + 45],
+        ]) as usize;
+
+        let entry_end = pos + 46 + name_len + extra_len + comment_len;
+        if entry_end > cd_offset + cd_size {
+            return Err("VDD ZIP entry name overflows central directory".to_owned());
+        }
+        let raw_name = std::str::from_utf8(&zip_bytes[pos + 46..pos + 46 + name_len])
+            .map_err(|_| "non-UTF8 filename in VDD ZIP".to_owned())?;
+        pos = entry_end;
+
+        let base_name = raw_name.rsplit(['/', '\\']).next().unwrap_or("");
+        let canonical_name = if base_name.eq_ignore_ascii_case("MttVDD.inf") {
+            found_inf = true;
+            "MttVDD.inf"
+        } else if base_name.eq_ignore_ascii_case("MttVDD.cat") {
+            found_cat = true;
+            "MttVDD.cat"
+        } else if base_name.eq_ignore_ascii_case("MttVDD.dll") {
+            found_dll = true;
+            "MttVDD.dll"
+        } else if base_name.eq_ignore_ascii_case("vdd_settings.xml") {
+            "vdd_settings.xml"
+        } else {
+            continue;
+        };
+
+        if uncomp_size == 0 || uncomp_size > MAX_ENTRY_BYTES {
+            return Err(format!("invalid uncompressed size for {canonical_name}"));
+        }
+        if loc_offset + 30 > cd_offset {
+            return Err(format!("invalid local header offset for {canonical_name}"));
+        }
+        let loc_sig = u32::from_le_bytes([
+            zip_bytes[loc_offset],
+            zip_bytes[loc_offset + 1],
+            zip_bytes[loc_offset + 2],
+            zip_bytes[loc_offset + 3],
+        ]);
+        if loc_sig != LOC_SIG {
+            return Err(format!("invalid local header signature for {canonical_name}"));
+        }
+        let loc_name_len =
+            u16::from_le_bytes([zip_bytes[loc_offset + 26], zip_bytes[loc_offset + 27]]) as usize;
+        let loc_extra_len =
+            u16::from_le_bytes([zip_bytes[loc_offset + 28], zip_bytes[loc_offset + 29]]) as usize;
+        let data_start = loc_offset + 30 + loc_name_len + loc_extra_len;
+        let data_end = data_start.saturating_add(comp_size);
+        if data_end > cd_offset {
+            return Err(format!("compressed payload out of bounds for {canonical_name}"));
+        }
+        let comp_slice = &zip_bytes[data_start..data_end];
+
+        let decoded = match method {
+            0 => comp_slice.to_vec(),
+            8 => {
+                let mut decoder = flate2::read::DeflateDecoder::new(comp_slice);
+                let mut out = Vec::with_capacity(uncomp_size);
+                (&mut decoder)
+                    .take((MAX_ENTRY_BYTES + 1) as u64)
+                    .read_to_end(&mut out)
+                    .map_err(|e| format!("DEFLATE decode failed for {canonical_name}: {e}"))?;
+                out
+            }
+            other => {
+                return Err(format!(
+                    "unsupported ZIP compression method {other} for {canonical_name}"
+                ));
+            }
+        };
+
+        if decoded.len() != uncomp_size {
+            return Err(format!(
+                "size mismatch extracting {canonical_name} (expected {uncomp_size}, got {})",
+                decoded.len()
+            ));
+        }
+        let actual_crc = crc32_ieee(&decoded);
+        if actual_crc != expected_crc {
+            return Err(format!(
+                "CRC-32 mismatch extracting {canonical_name} (expected {expected_crc:#010x}, got {actual_crc:#010x})"
+            ));
+        }
+
+        let target_path = dest_dir.join(canonical_name);
+        let tmp_path = dest_dir.join(format!("{canonical_name}.tmp"));
+        std::fs::write(&tmp_path, &decoded)
+            .map_err(|e| format!("failed writing {}: {e}", tmp_path.display()))?;
+        if std::fs::rename(&tmp_path, &target_path).is_err() {
+            std::fs::write(&target_path, &decoded)
+                .map_err(|e| format!("failed finalizing {}: {e}", target_path.display()))?;
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+    }
+
+    if !found_inf || !found_cat || !found_dll {
+        return Err(
+            "VDD archive missing required MttVDD.inf / MttVDD.cat / MttVDD.dll files".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Windows Native Provisioning, Certificate Trust, SetupAPI & Pipe IPC
+// ============================================================================
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::*;
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr;
+    use std::sync::Mutex;
+
+    static VDD_PROVISION_LOCK: Mutex<()> = Mutex::new(());
+
+    #[derive(serde::Serialize, serde::Deserialize, Default)]
+    struct KukuManagedVddState {
+        kuku_managed: bool,
+        version: String,
+        arch: String,
+        custom_modes: Vec<(u32, u32, u32)>,
+    }
+
+    #[repr(C)]
+    struct SpDevInfoData {
+        cb_size: u32,
+        class_guid: windows::core::GUID,
+        dev_inst: u32,
+        reserved: usize,
+    }
+
+    #[repr(C)]
+    struct SpClassInstallHeader {
+        cb_size: u32,
+        install_function: u32,
+    }
+
+    #[repr(C)]
+    struct SpPropChangeParams {
+        class_install_header: SpClassInstallHeader,
+        state_change: u32,
+        scope: u32,
+        hw_profile: u32,
+    }
+
+    #[repr(C)]
+    struct CertContextRaw {
+        dw_cert_encoding_type: u32,
+        pb_cert_encoded: *mut u8,
+        cb_cert_encoded: u32,
+        p_cert_info: *mut c_void,
+        h_cert_store: *mut c_void,
+    }
+
+    const INVALID_HANDLE_ISIZE: isize = -1;
+    const GENERIC_READ_ACCESS: u32 = 0x8000_0000;
+    const GENERIC_WRITE_ACCESS: u32 = 0x4000_0000;
+    const OPEN_EXISTING_DISP: u32 = 3;
+
+    const HKEY_LOCAL_MACHINE_RAW: *mut c_void = 0x8000_0002usize as *mut c_void;
+    const KEY_QUERY_VALUE_RIGHT: u32 = 0x0001;
+    const KEY_SET_VALUE_RIGHT: u32 = 0x0002;
+    const KEY_WOW64_64KEY_FLAG: u32 = 0x0100;
+    const REG_SZ_TYPE: u32 = 1;
+
+    const DICD_GENERATE_ID: u32 = 0x0000_0001;
+    const DIGCF_ALLCLASSES: u32 = 0x0000_0004;
+    const SPDRP_HARDWAREID: u32 = 0x0000_0001;
+    const DIF_PROPERTYCHANGE: u32 = 0x0000_0012;
+    const DIF_REGISTERDEVICE: u32 = 0x0000_0019;
+    const DICS_ENABLE: u32 = 0x0000_0001;
+    const DICS_FLAG_GLOBAL: u32 = 0x0000_0001;
+
+    const INSTALLFLAG_FORCE: u32 = 0x0000_0001;
+    const INSTALLFLAG_NONINTERACTIVE: u32 = 0x0000_0004;
+
+    const CERT_QUERY_OBJECT_FILE: u32 = 1;
+    const CERT_QUERY_CONTENT_FLAG_ALL: u32 = 0x3FFE;
+    const CERT_QUERY_FORMAT_FLAG_ALL: u32 = 0x000E;
+    const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10usize as *const c_void;
+    const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 0x0002_0000;
+    const CERT_STORE_ADD_REPLACE_EXISTING: u32 = 3;
+    const CERT_NAME_SIMPLE_DISPLAY_TYPE: u32 = 4;
+    const CERT_NAME_ISSUER_FLAG: u32 = 0x0000_0001;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(
+            h_module: *mut c_void,
+            lp_proc_name: *const std::ffi::c_char,
+        ) -> *const c_void;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut c_void,
+        ) -> *mut c_void;
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const c_void,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn ReadFile(
+            h_file: *mut c_void,
+            lp_buffer: *mut c_void,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn RegOpenKeyExW(
+            hkey: *mut c_void,
+            sub_key: *const u16,
+            options: u32,
+            sam_desired: u32,
+            phk_result: *mut *mut c_void,
+        ) -> i32;
+        fn RegCreateKeyExW(
+            hkey: *mut c_void,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const c_void,
+            phk_result: *mut *mut c_void,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
+        fn RegQueryValueExW(
+            hkey: *mut c_void,
+            lp_value_name: *const u16,
+            lp_reserved: *mut u32,
+            lp_type: *mut u32,
+            lp_data: *mut u8,
+            lpcb_data: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: *mut c_void,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: *mut c_void) -> i32;
+    }
+
+    #[link(name = "setupapi")]
+    unsafe extern "system" {
+        fn SetupDiGetINFClassW(
+            inf_name: *const u16,
+            class_guid: *mut windows::core::GUID,
+            class_name: *mut u16,
+            class_name_size: u32,
+            required_size: *mut u32,
+        ) -> i32;
+        fn SetupDiGetClassDevsW(
+            class_guid: *const windows::core::GUID,
+            enumerator: *const u16,
+            hwnd_parent: *mut c_void,
+            flags: u32,
+        ) -> *mut c_void;
+        fn SetupDiEnumDeviceInfo(
+            device_info_set: *mut c_void,
+            member_index: u32,
+            device_info_data: *mut SpDevInfoData,
+        ) -> i32;
+        fn SetupDiGetDeviceRegistryPropertyW(
+            device_info_set: *mut c_void,
+            device_info_data: *mut SpDevInfoData,
+            property: u32,
+            property_reg_data_type: *mut u32,
+            property_buffer: *mut u8,
+            property_buffer_size: u32,
+            required_size: *mut u32,
+        ) -> i32;
+        fn SetupDiCreateDeviceInfoList(
+            class_guid: *const windows::core::GUID,
+            hwnd_parent: *mut c_void,
+        ) -> *mut c_void;
+        fn SetupDiCreateDeviceInfoW(
+            device_info_set: *mut c_void,
+            device_name: *const u16,
+            class_guid: *const windows::core::GUID,
+            device_description: *const u16,
+            hwnd_parent: *mut c_void,
+            creation_flags: u32,
+            device_info_data: *mut SpDevInfoData,
+        ) -> i32;
+        fn SetupDiSetDeviceRegistryPropertyW(
+            device_info_set: *mut c_void,
+            device_info_data: *mut SpDevInfoData,
+            property: u32,
+            property_buffer: *const u8,
+            property_buffer_size: u32,
+        ) -> i32;
+        fn SetupDiSetClassInstallParamsW(
+            device_info_set: *mut c_void,
+            device_info_data: *mut SpDevInfoData,
+            class_install_params: *const SpClassInstallHeader,
+            class_install_params_size: u32,
+        ) -> i32;
+        fn SetupDiCallClassInstaller(
+            install_function: u32,
+            device_info_set: *mut c_void,
+            device_info_data: *mut SpDevInfoData,
+        ) -> i32;
+        fn SetupDiDestroyDeviceInfoList(device_info_set: *mut c_void) -> i32;
+    }
+
+    #[link(name = "newdev")]
+    unsafe extern "system" {
+        fn UpdateDriverForPlugAndPlayDevicesW(
+            hwnd_parent: *mut c_void,
+            hardware_id: *const u16,
+            full_inf_path: *const u16,
+            install_flags: u32,
+            b_reboot_required: *mut i32,
+        ) -> i32;
+    }
+
+    #[link(name = "crypt32")]
+    unsafe extern "system" {
+        fn CryptQueryObject(
+            dw_object_type: u32,
+            pv_object: *const c_void,
+            dw_expected_content_type_flags: u32,
+            dw_expected_format_type_flags: u32,
+            dw_flags: u32,
+            pdw_msg_and_cert_encoding_type: *mut u32,
+            pdw_content_type: *mut u32,
+            pdw_format_type: *mut u32,
+            ph_cert_store: *mut *mut c_void,
+            ph_msg: *mut *mut c_void,
+            ppv_context: *mut *const c_void,
+        ) -> i32;
+        fn CertEnumCertificatesInStore(
+            h_cert_store: *mut c_void,
+            p_prev_cert_context: *const CertContextRaw,
+        ) -> *const CertContextRaw;
+        fn CertFreeCertificateContext(p_cert_context: *const CertContextRaw) -> i32;
+        fn CertGetNameStringW(
+            p_cert_context: *const CertContextRaw,
+            dw_type: u32,
+            dw_flags: u32,
+            pv_type_para: *mut c_void,
+            psz_name_string: *mut u16,
+            cch_name_string: u32,
+        ) -> u32;
+        fn CertOpenStore(
+            lpsz_store_provider: *const c_void,
+            dw_encoding_type: u32,
+            h_crypt_prov: usize,
+            dw_flags: u32,
+            pv_para: *const c_void,
+        ) -> *mut c_void;
+        fn CertAddCertificateContextToStore(
+            h_cert_store: *mut c_void,
+            p_cert_context: *const CertContextRaw,
+            dw_add_disposition: u32,
+            pp_store_context: *mut *const CertContextRaw,
+        ) -> i32;
+        fn CertCloseStore(h_cert_store: *mut c_void, dw_flags: u32) -> i32;
+        fn CryptMsgClose(h_crypt_msg: *mut c_void) -> i32;
+    }
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn detect_windows_native_driver_arch() -> WindowsDriverArch {
+        type IsWow64Process2Fn =
+            unsafe extern "system" fn(*mut c_void, *mut u16, *mut u16) -> i32;
+        const IMAGE_FILE_MACHINE_ARM64: u16 = 0xAA64;
+
+        unsafe {
+            let k32 = GetModuleHandleW(wide_z("kernel32.dll").as_ptr());
+            if !k32.is_null() {
+                let proc = GetProcAddress(k32, c"IsWow64Process2".as_ptr());
+                if !proc.is_null() {
+                    let f: IsWow64Process2Fn = std::mem::transmute(proc);
+                    let mut proc_machine: u16 = 0;
+                    let mut native_machine: u16 = 0;
+                    if f(GetCurrentProcess(), &mut proc_machine, &mut native_machine) != 0
+                        && native_machine == IMAGE_FILE_MACHINE_ARM64
+                    {
+                        return WindowsDriverArch::Arm64;
+                    }
+                }
+            }
+        }
+        if cfg!(target_arch = "aarch64") {
+            WindowsDriverArch::Arm64
+        } else {
+            WindowsDriverArch::X64
+        }
+    }
+
+    pub fn is_mtt_vdd_pipe_reachable() -> bool {
+        let pipe_w = wide_z(MTT_VDD_PIPE_PATH);
+        unsafe {
+            if WaitNamedPipeW(pipe_w.as_ptr(), 40) != 0 {
+                return true;
+            }
+            let h = CreateFileW(
+                pipe_w.as_ptr(),
+                GENERIC_READ_ACCESS | GENERIC_WRITE_ACCESS,
+                0,
+                ptr::null_mut(),
+                OPEN_EXISTING_DISP,
+                0,
+                ptr::null_mut(),
+            );
+            if !h.is_null() && (h as isize) != INVALID_HANDLE_ISIZE {
+                let _ = CloseHandle(h);
+                return true;
+            }
+            // `ERROR_PIPE_BUSY (231)` proves the named pipe exists in the kernel namespace.
+            GetLastError() == 231
+        }
+    }
+
+    pub fn is_mtt_vdd_wudf_registered() -> bool {
+        if is_mtt_vdd_pipe_reachable() {
+            return true;
+        }
+        unsafe {
+            let sub = wide_z(MTT_VDD_WUDF_SERVICE_SUBKEY);
+            let mut hkey: *mut c_void = ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE_RAW,
+                sub.as_ptr(),
+                0,
+                KEY_QUERY_VALUE_RIGHT | KEY_WOW64_64KEY_FLAG,
+                &mut hkey,
+            ) == 0
+                && !hkey.is_null()
+            {
+                let _ = RegCloseKey(hkey);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn send_mtt_vdd_pipe_command(cmd: &str) -> bool {
+        let pipe_w = wide_z(MTT_VDD_PIPE_PATH);
+        let payload = encode_mtt_pipe_command_utf16le(cmd);
+
+        for attempt in 0..24u8 {
+            if attempt > 0 {
+                unsafe {
+                    let _ = WaitNamedPipeW(pipe_w.as_ptr(), 120);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(55));
+            }
+            unsafe {
+                let h = CreateFileW(
+                    pipe_w.as_ptr(),
+                    GENERIC_READ_ACCESS | GENERIC_WRITE_ACCESS,
+                    0,
+                    ptr::null_mut(),
+                    OPEN_EXISTING_DISP,
+                    0,
+                    ptr::null_mut(),
+                );
+                if h.is_null() || (h as isize) == INVALID_HANDLE_ISIZE {
+                    continue;
+                }
+                let mut written: u32 = 0;
+                let ok = WriteFile(
+                    h,
+                    payload.as_ptr().cast(),
+                    payload.len() as u32,
+                    &mut written,
+                    ptr::null_mut(),
+                ) != 0
+                    && written as usize == payload.len();
+                if ok {
+                    // `MttVDD.dll` executes the command synchronously before calling
+                    // `DisconnectNamedPipe(hPipe)`. Draining `ReadFile` acts as a clean
+                    // completion barrier before we close our handle or send a follow-up command.
+                    let mut drain = [0u8; 256];
+                    let mut n_read: u32 = 0;
+                    let _ = ReadFile(
+                        h,
+                        drain.as_mut_ptr().cast(),
+                        drain.len() as u32,
+                        &mut n_read,
+                        ptr::null_mut(),
+                    );
+                    let _ = CloseHandle(h);
+                    return true;
+                }
+                let _ = CloseHandle(h);
+            }
+        }
+        false
+    }
+
+    fn read_hklm_vdd_path() -> Option<PathBuf> {
+        unsafe {
+            let sub = wide_z(MTT_VDD_REG_SUBKEY);
+            let mut hkey: *mut c_void = ptr::null_mut();
+            if RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE_RAW,
+                sub.as_ptr(),
+                0,
+                KEY_QUERY_VALUE_RIGHT | KEY_WOW64_64KEY_FLAG,
+                &mut hkey,
+            ) != 0
+                || hkey.is_null()
+            {
+                return None;
+            }
+            let val_name = wide_z("VDDPATH");
+            let mut dtype: u32 = 0;
+            let mut buf = [0u16; 520];
+            let mut cb = (buf.len() * 2) as u32;
+            let rc = RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                ptr::null_mut(),
+                &mut dtype,
+                buf.as_mut_ptr().cast(),
+                &mut cb,
+            );
+            let _ = RegCloseKey(hkey);
+            if rc != 0 || (dtype != REG_SZ_TYPE && dtype != 2) || cb < 2 {
+                return None;
+            }
+            let units = (cb as usize / 2).min(buf.len());
+            let end = buf[..units].iter().position(|&c| c == 0).unwrap_or(units);
+            let s = String::from_utf16_lossy(&buf[..end]).trim().to_owned();
+            if s.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(s))
+            }
+        }
+    }
+
+    fn write_hklm_vdd_path(dir: &Path) -> bool {
+        unsafe {
+            let sub = wide_z(MTT_VDD_REG_SUBKEY);
+            let mut hkey: *mut c_void = ptr::null_mut();
+            let mut disp: u32 = 0;
+            if RegCreateKeyExW(
+                HKEY_LOCAL_MACHINE_RAW,
+                sub.as_ptr(),
+                0,
+                ptr::null(),
+                0,
+                KEY_SET_VALUE_RIGHT | KEY_QUERY_VALUE_RIGHT | KEY_WOW64_64KEY_FLAG,
+                ptr::null(),
+                &mut hkey,
+                &mut disp,
+            ) != 0
+                || hkey.is_null()
+            {
+                return false;
+            }
+            let val_name = wide_z("VDDPATH");
+            let val_w = wide_z(&dir.to_string_lossy());
+            let rc = RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_SZ_TYPE,
+                val_w.as_ptr().cast(),
+                (val_w.len() * 2) as u32,
+            );
+            let _ = RegCloseKey(hkey);
+            rc == 0
+        }
+    }
+
+    fn kuku_managed_marker_path() -> PathBuf {
+        PathBuf::from(KUKU_VDD_ROOT_DIR).join("kuku_managed_vdd.json")
+    }
+
+    fn load_kuku_managed_state() -> Option<KukuManagedVddState> {
+        let raw = std::fs::read_to_string(kuku_managed_marker_path()).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+
+    fn save_kuku_managed_state(st: &KukuManagedVddState) {
+        let root = PathBuf::from(KUKU_VDD_ROOT_DIR);
+        let _ = std::fs::create_dir_all(&root);
+        if let Ok(bytes) = serde_json::to_vec_pretty(st) {
+            let _ = std::fs::write(kuku_managed_marker_path(), bytes);
+        }
+    }
+
+    pub fn is_kuku_managed_mtt_vdd() -> bool {
+        load_kuku_managed_state().is_some_and(|s| s.kuku_managed)
+    }
+
+    /// Ensures `vdd_settings.xml` reflects the requested `count` and custom `(width, height, hz)`.
+    /// Returns `true` when `vdd_settings.xml` changed on disk (so `RELOAD_DRIVER` should be sent).
+    pub fn sync_mtt_vdd_settings_on_disk(
+        count: u32,
+        mode_opt: Option<(u32, u32, u32)>,
+        mark_kuku_managed_if_fresh: bool,
+    ) -> bool {
+        let kuku_root = PathBuf::from(KUKU_VDD_ROOT_DIR);
+        let existing_reg_dir = read_hklm_vdd_path();
+        let legacy_user_xml = PathBuf::from(r"C:\VirtualDisplayDriver\vdd_settings.xml");
+
+        let mut managed_opt = load_kuku_managed_state();
+        let user_owns_external = managed_opt.is_none()
+            && ((existing_reg_dir
+                .as_ref()
+                .is_some_and(|d| d != &kuku_root && d.join("vdd_settings.xml").is_file()))
+                || legacy_user_xml.is_file());
+
+        if user_owns_external {
+            let ext_xml_path = existing_reg_dir
+                .filter(|d| d.join("vdd_settings.xml").is_file())
+                .map(|d| d.join("vdd_settings.xml"))
+                .unwrap_or(legacy_user_xml);
+            if let Some((w, h, hz)) = mode_opt
+                && let Ok(existing_raw) = std::fs::read_to_string(&ext_xml_path)
+                && let Some(updated) = inject_custom_mode_into_existing_vdd_xml(&existing_raw, w, h, hz)
+            {
+                return std::fs::write(&ext_xml_path, updated).is_ok();
+            }
+            return false;
+        }
+
+        if managed_opt.is_none() && !mark_kuku_managed_if_fresh {
+            return false;
+        }
+
+        let _ = std::fs::create_dir_all(&kuku_root);
+        let _ = write_hklm_vdd_path(&kuku_root);
+
+        let mut st = managed_opt.take().unwrap_or_else(|| KukuManagedVddState {
+            kuku_managed: true,
+            version: VDD_RELEASE_VERSION.to_owned(),
+            arch: match detect_windows_native_driver_arch() {
+                WindowsDriverArch::X64 => "x64".to_owned(),
+                WindowsDriverArch::Arm64 => "arm64".to_owned(),
+            },
+            custom_modes: Vec::new(),
+        });
+        st.kuku_managed = true;
+        if let Some((w, h, hz)) = mode_opt
+            && !st.custom_modes.contains(&(w, h, hz))
+        {
+            if st.custom_modes.len() >= 12 {
+                st.custom_modes.remove(0);
+            }
+            st.custom_modes.push((w, h, hz));
+        }
+        save_kuku_managed_state(&st);
+
+        let xml_path = kuku_root.join("vdd_settings.xml");
+        let new_xml = render_vdd_settings_xml(count, &st.custom_modes);
+        let unchanged = std::fs::read_to_string(&xml_path)
+            .ok()
+            .is_some_and(|old| old == new_xml);
+        if unchanged {
+            return false;
+        }
+        std::fs::write(&xml_path, new_xml).is_ok()
+    }
+
+    fn cert_simple_name(ctx: *const CertContextRaw, flags: u32) -> String {
+        let mut buf = [0u16; 256];
+        let n = unsafe {
+            CertGetNameStringW(
+                ctx,
+                CERT_NAME_SIMPLE_DISPLAY_TYPE,
+                flags,
+                ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+            )
+        };
+        if n <= 1 {
+            return String::new();
+        }
+        let len = (n as usize - 1).min(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    /// Pre-trusts the SignPath Authenticode publisher certificate (and intermediate GlobalSign CA)
+    /// embedded inside `MttVDD.cat` so Windows SetupAPI never blocks silent unattended installation
+    /// on an interactive "Would you like to install this device software?" prompt.
+    /// Never modifies `LocalMachine\Root` (GlobalSign Code Signing Root R45 is natively trusted by Windows).
+    fn trust_catalog_authenticode_publisher(cat_path: &Path) {
+        let cat_w = wide_z(&cat_path.to_string_lossy());
+        unsafe {
+            let mut enc_type: u32 = 0;
+            let mut content_type: u32 = 0;
+            let mut format_type: u32 = 0;
+            let mut h_cat_store: *mut c_void = ptr::null_mut();
+            let mut h_msg: *mut c_void = ptr::null_mut();
+
+            let ok = CryptQueryObject(
+                CERT_QUERY_OBJECT_FILE,
+                cat_w.as_ptr().cast(),
+                CERT_QUERY_CONTENT_FLAG_ALL,
+                CERT_QUERY_FORMAT_FLAG_ALL,
+                0,
+                &mut enc_type,
+                &mut content_type,
+                &mut format_type,
+                &mut h_cat_store,
+                &mut h_msg,
+                ptr::null_mut(),
+            );
+            if ok == 0 || h_cat_store.is_null() {
+                if !h_msg.is_null() {
+                    let _ = CryptMsgClose(h_msg);
+                }
+                return;
+            }
+
+            let pub_name = wide_z("TrustedPublisher");
+            let ca_name = wide_z("CA");
+            let h_pub_store = CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                0,
+                0,
+                CERT_SYSTEM_STORE_LOCAL_MACHINE,
+                pub_name.as_ptr().cast(),
+            );
+            let h_ca_store = CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                0,
+                0,
+                CERT_SYSTEM_STORE_LOCAL_MACHINE,
+                ca_name.as_ptr().cast(),
+            );
+
+            let mut cur: *const CertContextRaw = ptr::null();
+            loop {
+                cur = CertEnumCertificatesInStore(h_cat_store, cur);
+                if cur.is_null() {
+                    break;
+                }
+                let subject = cert_simple_name(cur, 0);
+                let issuer = cert_simple_name(cur, CERT_NAME_ISSUER_FLAG);
+                if subject.is_empty() || subject.eq_ignore_ascii_case(&issuer) {
+                    // Skip self-issued Root CA (already in Microsoft Trusted Root Program).
+                    continue;
+                }
+                let sub_low = subject.to_ascii_lowercase();
+                if sub_low.contains("codesigning ca") || sub_low.contains("code signing ca") {
+                    if !h_ca_store.is_null() {
+                        let _ = CertAddCertificateContextToStore(
+                            h_ca_store,
+                            cur,
+                            CERT_STORE_ADD_REPLACE_EXISTING,
+                            ptr::null_mut(),
+                        );
+                    }
+                } else if !h_pub_store.is_null() {
+                    let _ = CertAddCertificateContextToStore(
+                        h_pub_store,
+                        cur,
+                        CERT_STORE_ADD_REPLACE_EXISTING,
+                        ptr::null_mut(),
+                    );
+                }
+            }
+            let _ = CertFreeCertificateContext(cur);
+            if !h_pub_store.is_null() {
+                let _ = CertCloseStore(h_pub_store, 0);
+            }
+            if !h_ca_store.is_null() {
+                let _ = CertCloseStore(h_ca_store, 0);
+            }
+            let _ = CertCloseStore(h_cat_store, 0);
+            if !h_msg.is_null() {
+                let _ = CryptMsgClose(h_msg);
+            }
+        }
+    }
+
+    fn device_matches_hwid(
+        dev_set: *mut c_void,
+        dev_data: &mut SpDevInfoData,
+        target_hwid_lower: &str,
+    ) -> bool {
+        let mut reg_type: u32 = 0;
+        let mut buf = [0u16; 512];
+        let mut req_bytes: u32 = 0;
+        let ok = unsafe {
+            SetupDiGetDeviceRegistryPropertyW(
+                dev_set,
+                dev_data,
+                SPDRP_HARDWAREID,
+                &mut reg_type,
+                buf.as_mut_ptr().cast(),
+                (buf.len() * 2) as u32,
+                &mut req_bytes,
+            )
+        };
+        if ok == 0 {
+            return false;
+        }
+        let units = ((req_bytes as usize) / 2).min(buf.len());
+        for part in buf[..units].split(|&c| c == 0) {
+            if part.is_empty() {
+                continue;
+            }
+            let s = String::from_utf16_lossy(part).to_ascii_lowercase();
+            if s == target_hwid_lower || s == "mttvdd" {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Enables any existing `Root\MttVDD` PnP device node (preventing duplicate root-enumerated
+    /// phantom adapters); returns `Ok(true)` if an existing node was found and enabled, `Ok(false)`
+    /// if no `Root\MttVDD` node exists yet.
+    fn enable_existing_mttvdd_device_node() -> Result<bool, String> {
+        unsafe {
+            let dev_set =
+                SetupDiGetClassDevsW(ptr::null(), ptr::null(), ptr::null_mut(), DIGCF_ALLCLASSES);
+            if dev_set.is_null() || (dev_set as isize) == INVALID_HANDLE_ISIZE {
+                return Err(format!(
+                    "SetupDiGetClassDevsW failed (err={})",
+                    GetLastError()
+                ));
+            }
+            let mut found = false;
+            let mut idx: u32 = 0;
+            loop {
+                let mut dev_data = SpDevInfoData {
+                    cb_size: size_of::<SpDevInfoData>() as u32,
+                    class_guid: zeroed(),
+                    dev_inst: 0,
+                    reserved: 0,
+                };
+                if SetupDiEnumDeviceInfo(dev_set, idx, &mut dev_data) == 0 {
+                    break;
+                }
+                idx += 1;
+                if !device_matches_hwid(dev_set, &mut dev_data, r"root\mttvdd") {
+                    continue;
+                }
+                found = true;
+                let prop = SpPropChangeParams {
+                    class_install_header: SpClassInstallHeader {
+                        cb_size: size_of::<SpClassInstallHeader>() as u32,
+                        install_function: DIF_PROPERTYCHANGE,
+                    },
+                    state_change: DICS_ENABLE,
+                    scope: DICS_FLAG_GLOBAL,
+                    hw_profile: 0,
+                };
+                if SetupDiSetClassInstallParamsW(
+                    dev_set,
+                    &mut dev_data,
+                    &prop.class_install_header,
+                    size_of::<SpPropChangeParams>() as u32,
+                ) != 0
+                {
+                    let _ = SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, dev_set, &mut dev_data);
+                }
+            }
+            let _ = SetupDiDestroyDeviceInfoList(dev_set);
+            Ok(found)
+        }
+    }
+
+    fn create_root_mttvdd_device_node(inf_path: &Path) -> Result<(), String> {
+        let inf_w = wide_z(&inf_path.to_string_lossy());
+        unsafe {
+            let mut class_guid: windows::core::GUID = zeroed();
+            let mut class_name = [0u16; 64];
+            let mut req_sz: u32 = 0;
+            if SetupDiGetINFClassW(
+                inf_w.as_ptr(),
+                &mut class_guid,
+                class_name.as_mut_ptr(),
+                class_name.len() as u32,
+                &mut req_sz,
+            ) == 0
+            {
+                return Err(format!(
+                    "SetupDiGetINFClassW failed for {} (err={})",
+                    inf_path.display(),
+                    GetLastError()
+                ));
+            }
+            let dev_set = SetupDiCreateDeviceInfoList(&class_guid, ptr::null_mut());
+            if dev_set.is_null() || (dev_set as isize) == INVALID_HANDLE_ISIZE {
+                return Err(format!(
+                    "SetupDiCreateDeviceInfoList failed (err={})",
+                    GetLastError()
+                ));
+            }
+            let mut dev_data = SpDevInfoData {
+                cb_size: size_of::<SpDevInfoData>() as u32,
+                class_guid: zeroed(),
+                dev_inst: 0,
+                reserved: 0,
+            };
+            if SetupDiCreateDeviceInfoW(
+                dev_set,
+                class_name.as_ptr(),
+                &class_guid,
+                ptr::null(),
+                ptr::null_mut(),
+                DICD_GENERATE_ID,
+                &mut dev_data,
+            ) == 0
+            {
+                let err = GetLastError();
+                let _ = SetupDiDestroyDeviceInfoList(dev_set);
+                return Err(format!("SetupDiCreateDeviceInfoW failed (err={err})"));
+            }
+
+            // REG_MULTI_SZ requires double NUL terminator (`Root\MttVDD\0\0`).
+            let mut hwid_multi: Vec<u16> = MTT_VDD_HWID.encode_utf16().collect();
+            hwid_multi.push(0);
+            hwid_multi.push(0);
+
+            if SetupDiSetDeviceRegistryPropertyW(
+                dev_set,
+                &mut dev_data,
+                SPDRP_HARDWAREID,
+                hwid_multi.as_ptr().cast(),
+                (hwid_multi.len() * 2) as u32,
+            ) == 0
+            {
+                let err = GetLastError();
+                let _ = SetupDiDestroyDeviceInfoList(dev_set);
+                return Err(format!(
+                    "SetupDiSetDeviceRegistryPropertyW(SPDRP_HARDWAREID) failed (err={err})"
+                ));
+            }
+
+            if SetupDiCallClassInstaller(DIF_REGISTERDEVICE, dev_set, &mut dev_data) == 0 {
+                let err = GetLastError();
+                let _ = SetupDiDestroyDeviceInfoList(dev_set);
+                return Err(format!(
+                    "SetupDiCallClassInstaller(DIF_REGISTERDEVICE) failed (err={err})"
+                ));
+            }
+            let _ = SetupDiDestroyDeviceInfoList(dev_set);
+            Ok(())
+        }
+    }
+
+    fn prestage_inf_in_driver_store(inf_path: &Path) {
+        type DiInstallDriverWFn =
+            unsafe extern "system" fn(*mut c_void, *const u16, u32, *mut i32) -> i32;
+        const DIIRFLAG_FORCE_INF: u32 = 0x0000_0002;
+
+        let inf_w = wide_z(&inf_path.to_string_lossy());
+        unsafe {
+            let newdev = LoadLibraryW(wide_z("newdev.dll").as_ptr());
+            if !newdev.is_null() {
+                let proc = GetProcAddress(newdev, c"DiInstallDriverW".as_ptr());
+                if !proc.is_null() {
+                    let f: DiInstallDriverWFn = std::mem::transmute(proc);
+                    let mut reboot: i32 = 0;
+                    if f(ptr::null_mut(), inf_w.as_ptr(), DIIRFLAG_FORCE_INF, &mut reboot) != 0 {
+                        return;
+                    }
+                }
+            }
+        }
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("pnputil")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/add-driver", &inf_path.to_string_lossy(), "/install"])
+            .output();
+    }
+
+    /// Elevated in-process installer: trusts SignPath publisher cert from `MttVDD.cat`, writes
+    /// `vdd_settings.xml` + `VDDPATH`, creates or enables `Root\MttVDD`, and binds `MttVDD.inf`
+    /// non-interactively via `UpdateDriverForPlugAndPlayDevicesW`.
+    pub fn apply_extracted_vdd_install_elevated(
+        extracted_driver_dir: &Path,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        initial_count: u32,
+    ) -> Result<(), String> {
+        let inf_src = extracted_driver_dir.join("MttVDD.inf");
+        let cat_src = extracted_driver_dir.join("MttVDD.cat");
+        let dll_src = extracted_driver_dir.join("MttVDD.dll");
+        if !inf_src.is_file() || !cat_src.is_file() || !dll_src.is_file() {
+            return Err(format!(
+                "extracted VDD folder {} is incomplete",
+                extracted_driver_dir.display()
+            ));
+        }
+
+        // Copy driver files into permanent `C:\ProgramData\KuKuRemote\vdd\driver\<arch>\` if staged elsewhere.
+        let arch = detect_windows_native_driver_arch();
+        let spec = vdd_archive_spec(arch);
+        let perm_dir = PathBuf::from(KUKU_VDD_ROOT_DIR)
+            .join("driver")
+            .join(spec.arch_slug);
+        if perm_dir != extracted_driver_dir {
+            std::fs::create_dir_all(&perm_dir)
+                .map_err(|e| format!("unable to create {}: {e}", perm_dir.display()))?;
+            for fname in ["MttVDD.inf", "MttVDD.cat", "MttVDD.dll", "vdd_settings.xml"] {
+                let s = extracted_driver_dir.join(fname);
+                if s.is_file() {
+                    let _ = std::fs::copy(&s, perm_dir.join(fname));
+                }
+            }
+        }
+        let inf_path = perm_dir.join("MttVDD.inf");
+        let cat_path = perm_dir.join("MttVDD.cat");
+
+        let _ = sync_mtt_vdd_settings_on_disk(
+            initial_count,
+            Some((width, height, refresh_rate)),
+            true,
+        );
+        trust_catalog_authenticode_publisher(&cat_path);
+
+        let had_node = enable_existing_mttvdd_device_node()?;
+        if !had_node {
+            create_root_mttvdd_device_node(&inf_path)?;
+        } else if is_mtt_vdd_pipe_reachable() {
+            let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+            let _ = send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {initial_count}"));
+            return Ok(());
+        }
+
+        prestage_inf_in_driver_store(&inf_path);
+
+        let hwid_w = wide_z(MTT_VDD_HWID);
+        let inf_full = std::fs::canonicalize(&inf_path).unwrap_or(inf_path);
+        let inf_clean = crate::autostart::normalize_windows_exe_path(&inf_full.to_string_lossy());
+        let inf_w = wide_z(&inf_clean);
+        let mut reboot_required: i32 = 0;
+        let ok = unsafe {
+            UpdateDriverForPlugAndPlayDevicesW(
+                ptr::null_mut(),
+                hwid_w.as_ptr(),
+                inf_w.as_ptr(),
+                INSTALLFLAG_FORCE | INSTALLFLAG_NONINTERACTIVE,
+                &mut reboot_required,
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "UpdateDriverForPlugAndPlayDevicesW failed for Root\\MttVDD (Win32 err={err:#010x})"
+            ));
+        }
+
+        // Wait up to ~3.2s for `WUDFHost.exe` to start `MttVDD.dll` and publish `MTTVirtualDisplayPipe`.
+        for _ in 0..20u8 {
+            if is_mtt_vdd_pipe_reachable() {
+                let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+                let _ = send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {initial_count}"));
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(160));
+        }
+        Ok(())
+    }
+
+    fn download_verified_vdd_archive(spec: &VddArchiveSpec) -> Result<Vec<u8>, String> {
+        let mut candidate_urls: Vec<(String, Option<&str>)> = Vec::with_capacity(3);
+        if let Ok(custom) = std::env::var("KUKU_VDD_DRIVER_ZIP_URL") {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                candidate_urls.push((trimmed.to_owned(), None));
+            }
+        }
+        for url in &spec.mirror_urls {
+            candidate_urls.push((url.clone(), Some(spec.sha256_hex)));
+        }
+
+        let fetch_async = async {
+            let client = reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(8))
+                .timeout(std::time::Duration::from_secs(25))
+                .user_agent(format!(
+                    "KuKuRemote/{}",
+                    kuku_proto::native_build_version()
+                ))
+                .build()
+                .map_err(|e| format!("HTTP client init failed: {e}"))?;
+
+            let mut last_err = String::from("no download URLs configured");
+            for (url, expected_sha) in &candidate_urls {
+                match client.get(url).send().await {
+                    Ok(resp) => {
+                        if !resp.status().is_success() {
+                            last_err = format!("HTTP {} from {url}", resp.status());
+                            continue;
+                        }
+                        match resp.bytes().await {
+                            Ok(bytes) => {
+                                if let Some(exp) = expected_sha {
+                                    let actual = compute_sha256_hex(&bytes);
+                                    if !actual.eq_ignore_ascii_case(exp) {
+                                        last_err = format!(
+                                            "SHA-256 mismatch from {url} (expected {exp}, got {actual})"
+                                        );
+                                        continue;
+                                    }
+                                }
+                                return Ok(bytes.to_vec());
+                            }
+                            Err(e) => {
+                                last_err = format!("body read failed from {url}: {e}");
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_err = format!("request failed for {url}: {e}");
+                    }
+                }
+            }
+            Err(last_err)
+        };
+
+        // Run on a dedicated short-lived single-thread runtime inside a worker thread so we are
+        // 100% immune to nested Tokio runtime panics regardless of caller context.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| format!("tokio runtime init failed: {e}"))?;
+                rt.block_on(fetch_async)
+            })
+            .join()
+            .unwrap_or_else(|_| Err("VDD download worker thread panicked".to_owned()))
+        })
+    }
+
+    fn staging_driver_dir(spec: &VddArchiveSpec, elevated: bool) -> PathBuf {
+        if elevated {
+            PathBuf::from(KUKU_VDD_ROOT_DIR)
+                .join("driver")
+                .join(spec.arch_slug)
+        } else {
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("KuKuRemote")
+                .join("vdd_staging")
+                .join(spec.arch_slug)
+        }
+    }
+
+    /// Ensures `MttVDD` is downloaded, verified, installed, and configured for at least
+    /// `desired_count` virtual displays with `(width, height, refresh_rate)` mode support.
+    pub fn ensure_windows_vdd_provisioned_and_active(
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        desired_count: u32,
+    ) -> Result<(), String> {
+        let _guard = VDD_PROVISION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let elevated = crate::desktop_host::is_process_elevated();
+
+        // Fast path: `MttVDD` named pipe is already live!
+        if is_mtt_vdd_pipe_reachable() {
+            let xml_changed = if elevated {
+                sync_mtt_vdd_settings_on_disk(
+                    desired_count,
+                    Some((width, height, refresh_rate)),
+                    false,
+                )
+            } else {
+                crate::win_service::uac_bridge_provision_vdd(
+                    "",
+                    width,
+                    height,
+                    refresh_rate,
+                    desired_count,
+                )
+                .is_some_and(|r| r.is_ok())
+            };
+            if xml_changed {
+                let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+            }
+            let _ = send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {desired_count}"));
+            return Ok(());
+        }
+
+        // Second fast path: `MttVDD` UMDF driver is registered in WUDF, just disabled in PnP!
+        if is_mtt_vdd_wudf_registered() {
+            if elevated {
+                let _ = sync_mtt_vdd_settings_on_disk(
+                    desired_count,
+                    Some((width, height, refresh_rate)),
+                    false,
+                );
+                if let Ok(true) = enable_existing_mttvdd_device_node() {
+                    for _ in 0..15u8 {
+                        if is_mtt_vdd_pipe_reachable() {
+                            let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+                            let _ = send_mtt_vdd_pipe_command(&format!(
+                                "SETDISPLAYCOUNT {desired_count}"
+                            ));
+                            return Ok(());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(140));
+                    }
+                }
+            } else if let Some(Ok(())) = crate::win_service::uac_bridge_provision_vdd(
+                "",
+                width,
+                height,
+                refresh_rate,
+                desired_count,
+            ) && is_mtt_vdd_pipe_reachable()
+            {
+                return Ok(());
+            }
+        }
+
+        // Full auto-pull & silent install path:
+        let arch = detect_windows_native_driver_arch();
+        let spec = vdd_archive_spec(arch);
+        let stage_dir = staging_driver_dir(&spec, elevated);
+        let perm_dir = PathBuf::from(KUKU_VDD_ROOT_DIR)
+            .join("driver")
+            .join(spec.arch_slug);
+
+        let cached_dir = if perm_dir.join("MttVDD.inf").is_file()
+            && perm_dir.join("MttVDD.cat").is_file()
+            && perm_dir.join("MttVDD.dll").is_file()
+        {
+            Some(perm_dir)
+        } else if stage_dir.join("MttVDD.inf").is_file()
+            && stage_dir.join("MttVDD.cat").is_file()
+            && stage_dir.join("MttVDD.dll").is_file()
+        {
+            Some(stage_dir.clone())
+        } else {
+            None
+        };
+
+        let extracted_dir = if let Some(dir) = cached_dir {
+            dir
+        } else {
+            kuku_proto::record_diag(
+                kuku_proto::DiagLevel::Info,
+                "video.virtual_display",
+                &format!(
+                    "auto-downloading signed Windows Virtual-Display-Driver ({} {})",
+                    VDD_RELEASE_VERSION, spec.arch_slug
+                ),
+            );
+            let zip_bytes = download_verified_vdd_archive(&spec)
+                .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_FETCH_FAILED: {e}"))?;
+            let enforce_sha = if std::env::var("KUKU_VDD_DRIVER_ZIP_URL")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty())
+            {
+                None
+            } else {
+                Some(spec.sha256_hex)
+            };
+            extract_vdd_driver_zip_verified(&zip_bytes, enforce_sha, &stage_dir)
+                .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"))?;
+            stage_dir
+        };
+
+        if elevated {
+            apply_extracted_vdd_install_elevated(
+                &extracted_dir,
+                width,
+                height,
+                refresh_rate,
+                desired_count,
+            )
+            .map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"))?;
+            return Ok(());
+        }
+
+        // Non-elevated host fallback #1: delegate silently to `KuKuRemoteService` SYSTEM worker (0 UAC prompt).
+        let dir_str = extracted_dir.to_string_lossy().into_owned();
+        if let Some(res) = crate::win_service::uac_bridge_provision_vdd(
+            &dir_str,
+            width,
+            height,
+            refresh_rate,
+            desired_count,
+        ) {
+            return res.map_err(|e| format!("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: {e}"));
+        }
+
+        // Non-elevated host fallback #2: single elevated helper invocation (`--provision-windows-vdd`).
+        let exe_raw =
+            std::env::current_exe().map_err(|e| format!("unable to locate executable: {e}"))?;
+        let exe_resolved = std::fs::canonicalize(&exe_raw).unwrap_or(exe_raw);
+        let exe = crate::autostart::normalize_windows_exe_path(&exe_resolved.to_string_lossy());
+        let args = format!(
+            "--provision-windows-vdd \"{}\" {width} {height} {refresh_rate} {desired_count}",
+            dir_str.trim_end_matches('\\')
+        );
+        if crate::ota_updater::run_elevated_windows_helper_and_wait(Path::new(&exe), &args)
+            .is_err()
+        {
+            return Err(
+                "VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED: administrator elevation was declined or timed out"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+
+    /// CLI entry point for `--provision-windows-vdd <dir> <w> <h> <hz> <count>` (or empty `<dir>`
+    /// when syncing settings/re-enabling an already-installed `Root\MttVDD` device node).
+    pub fn handle_elevated_vdd_cli_provision(
+        extracted_dir_raw: &str,
+        width: u32,
+        height: u32,
+        refresh_rate: u32,
+        desired_count: u32,
+    ) -> Result<(), String> {
+        let trimmed = extracted_dir_raw.trim();
+        if trimmed.is_empty() {
+            let xml_changed = sync_mtt_vdd_settings_on_disk(
+                desired_count,
+                Some((width, height, refresh_rate)),
+                false,
+            );
+            let _ = enable_existing_mttvdd_device_node();
+            for _ in 0..15u8 {
+                if is_mtt_vdd_pipe_reachable() {
+                    if xml_changed {
+                        let _ = send_mtt_vdd_pipe_command("RELOAD_DRIVER");
+                    }
+                    let _ =
+                        send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {desired_count}"));
+                    return Ok(());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(140));
+            }
+            return Ok(());
+        }
+        apply_extracted_vdd_install_elevated(
+            Path::new(trimmed),
+            width,
+            height,
+            refresh_rate,
+            desired_count,
+        )
+    }
+
+    pub fn set_mtt_vdd_display_count(desired_count: u32) -> bool {
+        if crate::desktop_host::is_process_elevated() && is_kuku_managed_mtt_vdd() {
+            let _ = sync_mtt_vdd_settings_on_disk(desired_count, None, false);
+        }
+        if is_mtt_vdd_pipe_reachable() {
+            return send_mtt_vdd_pipe_command(&format!("SETDISPLAYCOUNT {desired_count}"));
+        }
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use imp::{
+    ensure_windows_vdd_provisioned_and_active, handle_elevated_vdd_cli_provision,
+    is_kuku_managed_mtt_vdd, is_mtt_vdd_pipe_reachable, is_mtt_vdd_wudf_registered,
+    set_mtt_vdd_display_count,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn build_minimal_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        let mut out = Vec::<u8>::new();
+        let mut cd = Vec::<u8>::new();
+
+        for &(name, data, deflate) in entries {
+            let loc_off = out.len() as u32;
+            let crc = crc32_ieee(data);
+            let (method, comp): (u16, Vec<u8>) = if deflate {
+                let mut enc =
+                    flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                enc.write_all(data).unwrap();
+                (8, enc.finish().unwrap())
+            } else {
+                (0, data.to_vec())
+            };
+            let nb = name.as_bytes();
+
+            // Local file header
+            out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(nb);
+            out.extend_from_slice(&comp);
+
+            // Central directory header
+            cd.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc.to_le_bytes());
+            cd.extend_from_slice(&(comp.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&loc_off.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+
+        let cd_off = out.len() as u32;
+        let cd_sz = cd.len() as u32;
+        out.extend_from_slice(&cd);
+
+        // EOCD
+        out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&cd_sz.to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn encode_mtt_pipe_command_matches_utf16le_wchar_wire_contract() {
+        let bytes = encode_mtt_pipe_command_utf16le("SETDISPLAYCOUNT 1");
+        assert_eq!(bytes.len(), (17 + 1) * 2);
+        assert_eq!(&bytes[..6], &[b'S', 0, b'E', 0, b'T', 0]);
+        assert_eq!(&bytes[bytes.len() - 4..], &[b'1', 0, 0, 0]);
+    }
+
+    #[test]
+    fn render_and_inject_vdd_settings_xml_includes_custom_tablet_modes() {
+        let xml = render_vdd_settings_xml(1, &[(2360, 1640, 120)]);
+        assert!(xml.contains("<count>1</count>"));
+        assert!(xml.contains("<width>2360</width>"));
+        assert!(xml.contains("<height>1640</height>"));
+        assert!(xml.contains("<refresh_rate>120</refresh_rate>"));
+
+        // Duplicate mode injection should be a no-op (`None`)
+        assert!(inject_custom_mode_into_existing_vdd_xml(&xml, 2360, 1640, 120).is_none());
+
+        // New mode injection preserves XML and inserts before `</resolutions>`
+        let updated = inject_custom_mode_into_existing_vdd_xml(&xml, 2160, 1440, 90).unwrap();
+        assert!(updated.contains("<width>2160</width>"));
+        assert!(updated.contains("<height>1440</height>"));
+    }
+
+    #[test]
+    fn extract_vdd_driver_zip_verifies_sha256_crc_and_ignores_unexpected_entries() {
+        let zip_bytes = build_minimal_zip(&[
+            ("nested/mttvdd.cat", b"dummy-cat-bytes", true),
+            ("MttVDD.dll", b"dummy-umdf-dll-payload", true),
+            ("MttVDD.inf", b"[Version]\r\nClass=Display\r\n", false),
+            ("../../evil.exe", b"blocked", true),
+        ]);
+        let sha = compute_sha256_hex(&zip_bytes);
+
+        let dir = std::env::temp_dir().join(format!("kuku-vdd-test-{}", uuid::Uuid::new_v4()));
+        assert!(
+            extract_vdd_driver_zip_verified(
+                &zip_bytes,
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                &dir
+            )
+            .is_err()
+        );
+
+        extract_vdd_driver_zip_verified(&zip_bytes, Some(&sha), &dir).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("MttVDD.cat")).unwrap(),
+            b"dummy-cat-bytes"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("MttVDD.dll")).unwrap(),
+            b"dummy-umdf-dll-payload"
+        );
+        assert!(!dir.join("evil.exe").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vdd_archive_spec_pins_official_mirror_and_github_fallback() {
+        let x64 = vdd_archive_spec(WindowsDriverArch::X64);
+        assert_eq!(x64.sha256_hex.len(), 64);
+        assert!(x64.mirror_urls[0].starts_with("https://downloads.kukuvm.com/drivers/vdd/"));
+        assert!(x64.mirror_urls[1].starts_with("https://github.com/VirtualDrivers/"));
+
+        let arm64 = vdd_archive_spec(WindowsDriverArch::Arm64);
+        assert_eq!(arm64.sha256_hex.len(), 64);
+        assert_ne!(x64.sha256_hex, arm64.sha256_hex);
+    }
+}

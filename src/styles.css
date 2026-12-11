@@ -696,8 +696,15 @@ select {
     color: #ffffff;
   }
   .kr-dashboard {
-    padding: 12px 12px calc(18px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
+    padding: 12px 12px calc(24px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
     gap: 12px;
+  }
+  .kr-toolbar {
+    gap: 7px;
+  }
+  .kr-toolbar .kr-input {
+    height: 36px;
+    border-radius: 9px;
   }
   .kr-transfer-scroll {
     padding: 12px 12px calc(18px + max(var(--kuku-safe-bottom, 0px), env(safe-area-inset-bottom, 0px)));
@@ -768,6 +775,8 @@ select {
     border-top: 1px solid var(--border-subtle);
     flex-shrink: 0;
     position: relative;
+    z-index: 30;
+    overflow: visible;
   }
   .kr-mobile-tab-btn {
     height: 48px;
@@ -792,7 +801,7 @@ select {
     flex-direction: column;
     align-items: center;
     justify-content: flex-end;
-    padding-bottom: 2px;
+    padding: 0 0 2px;
     background: transparent;
     border: none;
     cursor: pointer;
@@ -800,6 +809,7 @@ select {
     font-size: 10.5px;
     font-weight: 600;
     gap: 2px;
+    overflow: visible;
   }
   .kr-fab-circle {
     width: 44px;
@@ -807,10 +817,11 @@ select {
     margin-top: -16px;
     border-radius: 999px;
     background: var(--accent-btn-grad);
-    color: #ffffff;
+    color: var(--accent-btn-text, #ffffff);
     display: flex;
     align-items: center;
     justify-content: center;
+    flex-shrink: 0;
     box-shadow: 0 6px 18px var(--accent-shadow);
     border: 2px solid var(--bg-chrome);
   }
@@ -3797,6 +3808,7 @@ canvas[data-crisp-webkit="1"] {
  * ============================================================================ */
 .kr-swipe-row {
   position: relative;
+  isolation: isolate;
   overflow: hidden;
   border-radius: 14px;
   transition: max-height 0.22s ease, opacity 0.22s ease, transform 0.22s ease, margin 0.22s ease;

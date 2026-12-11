@@ -10,6 +10,10 @@ export interface StageShortcutPreferences {
   customIntervalAdjusted: boolean;
   spacebarHandPan: boolean;
   showMinimapOnOverflow: boolean;
+  /** Keep the underlying KRP session connected when exiting the remote view (excluding mobile OS backgrounding). */
+  keepConnectionOnStageExit: boolean;
+  /** Automatically enter OS-level Picture-in-Picture when backgrounding the mobile app during a remote session. */
+  mobileAutoPipOnBackground: boolean;
 }
 
 export const STAGE_PREFS_STORAGE_KEY = "kuku.remote.stagePrefs.v2";
@@ -23,6 +27,8 @@ export const DEFAULT_STAGE_SHORTCUT_PREFS: StageShortcutPreferences = {
   customIntervalAdjusted: false,
   spacebarHandPan: false,
   showMinimapOnOverflow: true,
+  keepConnectionOnStageExit: true,
+  mobileAutoPipOnBackground: true,
 };
 
 function clampInterval(ms: unknown, fallback: number): number {
@@ -57,6 +63,14 @@ function normalizeStageShortcutPreferences(
       typeof parsed.showMinimapOnOverflow === "boolean"
         ? parsed.showMinimapOnOverflow
         : DEFAULT_STAGE_SHORTCUT_PREFS.showMinimapOnOverflow,
+    keepConnectionOnStageExit:
+      typeof parsed.keepConnectionOnStageExit === "boolean"
+        ? parsed.keepConnectionOnStageExit
+        : DEFAULT_STAGE_SHORTCUT_PREFS.keepConnectionOnStageExit,
+    mobileAutoPipOnBackground:
+      typeof parsed.mobileAutoPipOnBackground === "boolean"
+        ? parsed.mobileAutoPipOnBackground
+        : DEFAULT_STAGE_SHORTCUT_PREFS.mobileAutoPipOnBackground,
   };
 }
 

@@ -122,7 +122,7 @@ fn compile_macos_capture() {
             "-O2",
             "-arch",
             arch,
-            "-mmacosx-version-min=13.0",
+            "-mmacosx-version-min=12.3",
             "-c",
             "src/macos_capture.m",
             "-o",

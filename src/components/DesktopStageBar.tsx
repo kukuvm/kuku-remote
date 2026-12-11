@@ -26,6 +26,12 @@ import {
   type StageScaleMode,
 } from "../utils/stageViewportEngine";
 import { localizeRemoteError } from "../utils/errorLocalizer";
+import {
+  formatCleanPeerAddr,
+  formatStageConnectionMode,
+  isHostOnLan,
+  resolveStageTransportBadge,
+} from "../utils/lanTransport";
 import { computeMatchedSecondDisplayResolution } from "./WirelessSecondDisplayModal";
 
 export interface DesktopStageBarProps {
@@ -165,82 +171,12 @@ function formatBytesCompact(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-function isLanPeerAddr(rawAddr: string | undefined | null): boolean {
-  if (!rawAddr) return false;
-  const trimmed = rawAddr.trim().toLowerCase();
-  if (!trimmed || trimmed.startsWith("ws://") || trimmed.startsWith("wss://")) {
-    return false;
-  }
-  let host = trimmed;
-  if (host.startsWith("[")) {
-    const end = host.indexOf("]");
-    if (end > 1) host = host.slice(1, end);
-  } else {
-    const lastColon = host.lastIndexOf(":");
-    if (lastColon > 0 && host.indexOf(":") === lastColon) {
-      host = host.slice(0, lastColon);
-    }
-  }
-  if (
-    host === "localhost" ||
-    host === "::1" ||
-    host.endsWith(".local") ||
-    host.startsWith("127.") ||
-    host.startsWith("10.") ||
-    host.startsWith("192.168.") ||
-    host.startsWith("169.254.") ||
-    host.startsWith("fe80:") ||
-    host.startsWith("fc") ||
-    host.startsWith("fd")
-  ) {
-    return true;
-  }
-  const m172 = /^172\.(\d{1,3})\./.exec(host);
-  if (m172) {
-    const second = Number(m172[1]);
-    if (second >= 16 && second <= 31) return true;
-  }
-  return false;
-}
-
 function resolveTransportBadge(
   t: (key: string, params?: Record<string, string | number>) => string,
   host: ConnectedHostView,
   udpFastActive: boolean
 ): { label: string; tooltip: string; tone: "lan" | "p2p" | "udp" | "relay" } {
-  const peerAddr = host.addr || host.host_name;
-  const isLan = isLanPeerAddr(host.addr);
-  if (udpFastActive) {
-    return {
-      label: t("stage.badgeUdpAccel"),
-      tooltip: isLan
-        ? t("stage.transportTooltipLanUdp", { addr: peerAddr })
-        : t("stage.transportTooltipUdp", { addr: peerAddr }),
-      tone: "udp",
-    };
-  }
-  if (host.transport_kind === "direct_p2p") {
-    if (isLan) {
-      return {
-        label: t("stage.badgeLanDirect"),
-        tooltip: t("stage.transportTooltipLan", { addr: peerAddr }),
-        tone: "lan",
-      };
-    }
-    return {
-      label: t("stage.badgeP2pDirect"),
-      tooltip: t("stage.transportTooltipP2p", { addr: peerAddr }),
-      tone: "p2p",
-    };
-  }
-  return {
-    label: t("stage.badgeRelay"),
-    tooltip:
-      host.transport_kind === "self_hosted_relay"
-        ? t("stage.transportTooltipSelfRelay")
-        : t("stage.transportTooltipOfficialRelay"),
-    tone: "relay",
-  };
+  return resolveStageTransportBadge(t, host, udpFastActive);
 }
 
 function formatTabTitle(
@@ -1189,15 +1125,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         {t("proHome.telemTitle")}
                       </span>
                       <span
+                        className={`kr-pro-transport-chip ${transportBadge.tone}`}
                         title={transportBadge.tooltip}
-                        style={{
-                          fontSize: 11,
-                          fontWeight: 600,
-                          color: signalColor,
-                          padding: "2px 8px",
-                          borderRadius: 999,
-                          background: "var(--bg-subbox)",
-                        }}
                       >
                         {transportBadge.label}
                       </span>
@@ -1257,13 +1186,15 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemConnType")}</span>
                         <strong>
-                          {udpFastActive
-                            ? t("kuku.signalDualChannelUdp")
-                            : activeHost.transport_kind === "direct_p2p"
-                            ? t("stage.transportDirect")
-                            : t("kuku.signalDualChannelRelay")}
+                          {formatStageConnectionMode(t, activeHost, udpFastActive)}
                         </strong>
                       </div>
+                      {isHostOnLan(activeHost) && formatCleanPeerAddr(activeHost.addr) && (
+                        <div className="kr-pro-state-row">
+                          <span>{t("proHome.telemLanAddr")}</span>
+                          <strong>{formatCleanPeerAddr(activeHost.addr)}</strong>
+                        </div>
+                      )}
                       <div className="kr-pro-state-row">
                         <span>{t("proHome.telemConnTime")}</span>
                         <strong>
@@ -1280,6 +1211,10 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                         const nowElapsedSecs = activeSessionKey
                           ? Math.floor((Date.now() - sessionStartRef.current) / 1000)
                           : 0;
+                        const connModeText = formatStageConnectionMode(t, activeHost, udpFastActive);
+                        const lanAddrText = isHostOnLan(activeHost)
+                          ? formatCleanPeerAddr(activeHost.addr)
+                          : "";
                         const report = [
                           `${t("proHome.telemTitle")} — ${activeHost.host_name}`,
                           `${t("proHome.telemLatency")}: ${effRtt}ms (avg ${avgRtt}ms / max ${maxRtt}ms)`,
@@ -1288,6 +1223,8 @@ export function DesktopStageBar(props: DesktopStageBarProps) {
                           `${t("stage.proResolutionLabel")}: ${streamStats.w || activeTarget.resolution[0]}x${streamStats.h || activeTarget.resolution[1]}`,
                           `${t("proHome.telemCodec")}: ${activeCodecLabel}`,
                           `${t("proHome.telemEncryption")}: ${t("proHome.telemEncryptionVal")}`,
+                          `${t("proHome.telemConnType")}: ${connModeText}`,
+                          ...(lanAddrText ? [`${t("proHome.telemLanAddr")}: ${lanAddrText}`] : []),
                           `${t("proHome.telemConnTime")}: ${formatHms(nowElapsedSecs)}`,
                         ].join("\n");
                         void copyTextSafe(report);

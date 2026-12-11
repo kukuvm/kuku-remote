@@ -23,6 +23,7 @@ import type {
   TerminalEnvironmentView,
   TransportPathKind,
 } from "../types/remote";
+import { isLanEndpointAddr } from "../utils/lanTransport";
 import {
   E2EE_INNER_BINARY,
   E2EE_INNER_TEXT,
@@ -916,6 +917,7 @@ function toHostView(sess: WorkerHostSession): ConnectedHostView {
     rtt_ms: sess.rttMs,
     policy: sess.policy,
     targets: sess.targets,
+    is_lan: sess.transportKind === "direct_p2p" && isLanEndpointAddr(sess.addr),
   };
 }
 
@@ -1852,6 +1854,7 @@ async function dispatchWorkerRpc(
         udp_active: false,
         transport_kind: sess.transportKind,
         addr: sess.addr,
+        is_lan: sess.transportKind === "direct_p2p" && isLanEndpointAddr(sess.addr),
         capture_ms: sess.qosCaptureMs,
         encode_ms: sess.qosEncodeMs,
         pacer_ms: sess.qosPacerMs,

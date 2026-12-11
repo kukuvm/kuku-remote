@@ -21,6 +21,7 @@ use crate::{ActiveControllerSessionView, AgentHostStatusView, PendingControlAppr
 use crate::desktop_host::{self, DesktopInputState, DesktopMonitorInfo};
 
 const DYNAMIC_TOKEN_TTL_MS: u64 = 5 * 60 * 1000;
+const KICKED_RECONNECT_COOLDOWN_MS: u64 = 5_000;
 
 fn default_true() -> bool {
     true
@@ -223,6 +224,7 @@ unsafe extern "C" {
         out_len: *mut usize,
     ) -> i32;
     fn kuku_ios_free_buf(ptr: *mut u8);
+    fn kuku_ios_set_background_host_keepalive(enabled: i32);
 }
 
 #[derive(Debug, Clone)]
@@ -348,6 +350,8 @@ pub struct LocalAgentHostBackend {
     held_hid_keys: Mutex<std::collections::BTreeSet<u16>>,
     last_desktop_input_ms: AtomicU64,
     session_kick_epoch: AtomicU64,
+    kick_notify: Arc<tokio::sync::Notify>,
+    kicked_client_cooldowns: Mutex<HashMap<String, u64>>,
     active_controllers: RwLock<Vec<ActiveControllerSessionView>>,
     last_guard_push_ms: AtomicU64,
     blackout_enabled: AtomicBool,
@@ -453,6 +457,7 @@ impl LocalAgentHostBackend {
         ];
 
         let is_desktop = matches!(os_platform.as_str(), "macos" | "windows" | "linux");
+        let uses_live_capture = is_desktop || os_platform == "ios";
         let global_tmp = std::env::temp_dir();
         let global_tmp_canon = fs::canonicalize(&global_tmp).unwrap_or_else(|_| global_tmp.clone());
         let host_data_dir = match staging_dir.parent() {
@@ -565,6 +570,8 @@ impl LocalAgentHostBackend {
             held_hid_keys: Mutex::new(std::collections::BTreeSet::new()),
             last_desktop_input_ms: AtomicU64::new(0),
             session_kick_epoch: AtomicU64::new(0),
+            kick_notify: Arc::new(tokio::sync::Notify::new()),
+            kicked_client_cooldowns: Mutex::new(HashMap::new()),
             active_controllers: RwLock::new(Vec::new()),
             last_guard_push_ms: AtomicU64::new(0),
             blackout_enabled: AtomicBool::new(false),
@@ -588,9 +595,15 @@ impl LocalAgentHostBackend {
             h264_keyframe_requests: AtomicU64::new(0),
             last_auto_idr_req_ms: AtomicU64::new(0),
             last_disconnect_reason: RwLock::new(None),
-            last_frame_seq: AtomicU32::new(if is_desktop { 0 } else { 1 }),
+            last_frame_seq: AtomicU32::new(if uses_live_capture { 0 } else { 1 }),
             video_dimensions: RwLock::new((0, 0)),
-            latest_frame: RwLock::new((width, height, if is_desktop { 0 } else { 1 }, 0, Arc::new(standby))),
+            latest_frame: RwLock::new((
+                width,
+                height,
+                if uses_live_capture { 0 } else { 1 },
+                0,
+                Arc::new(standby),
+            )),
             h264_queue: Mutex::new(VecDeque::with_capacity(64)),
             latest_idr_unit: Mutex::new(None),
             frame_notify: Arc::new(tokio::sync::Notify::new()),
@@ -1705,6 +1718,10 @@ impl LocalAgentHostBackend {
                 && (existing_port == preferred_port
                     || (preferred_port..=preferred_port.saturating_add(4)).contains(&existing_port))
             {
+                #[cfg(target_os = "ios")]
+                if self.os_platform == "ios" {
+                    unsafe { kuku_ios_set_background_host_keepalive(1) };
+                }
                 return existing_port;
             }
         }
@@ -1770,6 +1787,10 @@ impl LocalAgentHostBackend {
         }
         self.krp_port.store(port, Ordering::SeqCst);
         self.shield_paused.store(false, Ordering::SeqCst);
+        #[cfg(target_os = "ios")]
+        if port > 0 && self.os_platform == "ios" {
+            unsafe { kuku_ios_set_background_host_keepalive(1) };
+        }
         port
     }
 
@@ -1784,6 +1805,10 @@ impl LocalAgentHostBackend {
             desktop_host::set_cursor_capture_enabled(false);
             desktop_host::set_privacy_blackout(false);
         }
+        #[cfg(target_os = "ios")]
+        if self.os_platform == "ios" {
+            unsafe { kuku_ios_set_background_host_keepalive(0) };
+        }
     }
 
     /// Evicts all currently connected remote controllers immediately via `SessionKicked` (so the
@@ -1791,7 +1816,29 @@ impl LocalAgentHostBackend {
     /// instant manual reconnection at any time.
     pub fn disconnect_active_controllers(&self, reason: &str) {
         kuku_remote::rotate_host_reconnect_secret_epoch();
+        let now_ms = now_epoch_ms();
+        let expire_at = now_ms.saturating_add(KICKED_RECONNECT_COOLDOWN_MS);
+        if let Ok(meta) = self.session_handoff_meta.read()
+            && let Ok(mut cd) = self.kicked_client_cooldowns.lock()
+        {
+            cd.retain(|_, &mut exp| exp > now_ms);
+            for entry in meta.values() {
+                let cid = entry.client_id.trim();
+                if !cid.is_empty() {
+                    cd.insert(format!("cid:{cid}"), expire_at);
+                }
+                if let Some(pk) = entry
+                    .controller_pubkey_hex
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    cd.insert(format!("pk:{}", pk.to_ascii_lowercase()), expire_at);
+                }
+            }
+        }
         self.session_kick_epoch.fetch_add(1, Ordering::SeqCst);
+        self.kick_notify.notify_waiters();
         self.blackout_enabled.store(false, Ordering::SeqCst);
         self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut g) = self.last_disconnect_reason.write() {
@@ -1842,7 +1889,11 @@ impl LocalAgentHostBackend {
     /// Emergency anti-spy kill switch (`notification button`, `Vol-Down x2`, or UI Panic Stop).
     pub fn emergency_stop(&self, reason: &str) {
         kuku_remote::rotate_host_reconnect_secret_epoch();
+        if let Ok(mut cd) = self.kicked_client_cooldowns.lock() {
+            cd.clear();
+        }
         self.session_kick_epoch.fetch_add(1, Ordering::SeqCst);
+        self.kick_notify.notify_waiters();
         self.shield_paused.store(true, Ordering::SeqCst);
         self.blackout_enabled.store(false, Ordering::SeqCst);
         self.emergency_revoked_count.fetch_add(1, Ordering::SeqCst);
@@ -1877,6 +1928,13 @@ impl LocalAgentHostBackend {
         {
             self.release_all_held_android_inputs();
             self.sync_android_blackout(false);
+        }
+        #[cfg(target_os = "ios")]
+        if self.os_platform == "ios" {
+            unsafe {
+                kuku_ios_stop_screen_capture();
+                kuku_ios_set_background_host_keepalive(0);
+            }
         }
         if self.is_desktop_host() {
             self.release_all_held_desktop_inputs_with_force(true);
@@ -2913,11 +2971,57 @@ impl RemoteHostBackend for LocalAgentHostBackend {
         self.session_kick_epoch.load(Ordering::SeqCst)
     }
 
+    fn session_kick_notify(&self) -> Option<&tokio::sync::Notify> {
+        Some(&self.kick_notify)
+    }
+
     fn session_kick_message(&self) -> (String, String) {
         (
             "kicked_by_host_user".into(),
             "被控端用户已主动断开本次远程连接".into(),
         )
+    }
+
+    fn check_client_connection_allowed(
+        &self,
+        client_id: &str,
+        controller_pubkey_hex: Option<&str>,
+        user_initiated: bool,
+    ) -> Result<(), (String, String)> {
+        let clean_cid = client_id.trim();
+        let clean_pk = controller_pubkey_hex
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let Ok(mut cd) = self.kicked_client_cooldowns.lock() else {
+            return Ok(());
+        };
+        if cd.is_empty() {
+            return Ok(());
+        }
+        let now = now_epoch_ms();
+        cd.retain(|_, &mut exp| exp > now);
+        let cid_key = if clean_cid.is_empty() {
+            None
+        } else {
+            Some(format!("cid:{clean_cid}"))
+        };
+        let pk_key = clean_pk.map(|pk| format!("pk:{pk}"));
+        if user_initiated {
+            if let Some(ref k) = cid_key {
+                cd.remove(k);
+            }
+            if let Some(ref k) = pk_key {
+                cd.remove(k);
+            }
+            return Ok(());
+        }
+        let blocked = cid_key.as_ref().is_some_and(|k| cd.contains_key(k))
+            || pk_key.as_ref().is_some_and(|k| cd.contains_key(k));
+        if blocked {
+            return Err(self.session_kick_message());
+        }
+        Ok(())
     }
 
     fn list_display_modes(
@@ -4006,6 +4110,10 @@ impl RemoteHostBackend for LocalAgentHostBackend {
                 self.last_frame_seq.store(seq, Ordering::SeqCst);
                 return Some(frame);
             }
+            if cur_seq == 0 {
+                return None;
+            }
+            return self.latest_frame.read().ok().map(|g| g.clone());
         }
         self.latest_frame.read().ok().map(|g| g.clone())
     }
@@ -7629,12 +7737,14 @@ mod tests {
                 assert_eq!(st_connected.active_controllers[0].client_name, "Xiaomi 15 Pro");
                 assert_eq!(st_connected.active_controllers[0].client_platform, "android");
 
+                let mut ctrl_rx = cli.subscribe_control_events();
                 cli.set_clipboard("display-0", "GuardTest").await.expect("clipboard sync");
                 let st_clip = backend.status_view();
                 assert_eq!(st_clip.active_controllers[0].last_activity_kind, "clipboard_sync");
 
-                // Host user clicks Disconnect: active session receives `SessionKicked` and closes cleanly,
-                // while keeping the LAN listener alive so a fresh manual reconnect succeeds immediately!
+                // Host user clicks Disconnect: active session receives `SessionKicked` (including on
+                // `control_events_tx`), background auto-reconnect is blocked by the 5s post-kick
+                // cooldown with `kicked_by_host_user`, and manual reconnect succeeds immediately!
                 backend.disconnect_active_controllers("guard_banner_disconnect");
                 assert_eq!(backend.status_view().active_controllers.len(), 0);
                 assert!(backend.should_auto_restore_hosting(), "disconnecting session must keep remembered standby");
@@ -7648,6 +7758,41 @@ mod tests {
                 }
                 assert!(cli.was_kicked_by_host(), "evicted session must receive explicit SessionKicked notice");
                 assert!(!cli.is_connected(), "evicted session must disconnect cleanly");
+                let kicked_evt = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    ctrl_rx.recv(),
+                )
+                .await
+                .expect("control_events_tx must deliver SessionKicked without timing out")
+                .expect("control_events_tx recv ok");
+                assert!(
+                    matches!(kicked_evt, kuku_proto::KrpRpcMessage::SessionKicked { .. }),
+                    "expected SessionKicked control event, got {kicked_evt:?}"
+                );
+
+                let auto_reconn_res = kuku_remote::with_auto_reconnect_connect(
+                    true,
+                    KrpRemoteClient::connect_with_account(
+                        &format!("127.0.0.1:{port}"),
+                        "Xiaomi 15 Pro",
+                        "android",
+                        None,
+                        None,
+                        Some("owner-guard".into()),
+                    ),
+                )
+                .await;
+                let auto_err = match auto_reconn_res {
+                    Ok(unexpected) => {
+                        unexpected.disconnect();
+                        panic!("auto-reconnect right after host click Disconnect must be rejected");
+                    }
+                    Err(err) => err,
+                };
+                assert!(
+                    auto_err.contains("kicked_by_host_user"),
+                    "auto-reconnect must fail with kicked_by_host_user so controller halts loop, got: {auto_err}"
+                );
 
                 let cli_reconn = KrpRemoteClient::connect_with_account(
                     &format!("127.0.0.1:{port}"),
@@ -7664,6 +7809,27 @@ mod tests {
             },
         )
         .await;
+    }
+
+    #[test]
+    fn ios_backend_initializes_live_capture_seq_at_zero() {
+        let root_dir = temp_staging_dir("ios-seq-zero");
+        let staging = root_dir.join("staging");
+        let _ = fs::create_dir_all(&staging);
+        let backend = LocalAgentHostBackend::new(
+            "ios-host-1".into(),
+            "iPhone (iOS 14.8)".into(),
+            "ios".into(),
+            staging,
+            None,
+        );
+        assert_eq!(
+            backend.last_frame_seq.load(Ordering::SeqCst),
+            0,
+            "iOS host must start last_frame_seq at 0 so static first frame seq=1 is never dropped and 360x640 standby is never treated as live"
+        );
+        assert_eq!(backend.latest_frame.read().unwrap().2, 0);
+        let _ = fs::remove_dir_all(&root_dir);
     }
 
     #[tokio::test]

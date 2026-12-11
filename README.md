@@ -101,9 +101,10 @@ Grab the latest signed installers from **[GitHub Releases](https://github.com/ku
 | Platform | Download Asset | Notes |
 |---|---|---|
 | **Windows 10/11 (x64)** | `KuKu-Remote-windows-x64-setup.exe` / `.msi` | Includes DXGI/MFT host, Winlogon pre-login service & UAC bridge |
-| **macOS 13+ (Apple Silicon)** | `KuKu-Remote-<ver>-arm64.dmg` | Signed with pinned identity preserving Screen Recording & Accessibility TCC |
+| **macOS 12.3+ (Apple Silicon)** | `KuKu-Remote-<ver>-arm64.dmg` | Signed with pinned identity preserving Screen Recording & Accessibility TCC |
+| **macOS 12.3+ (Intel x64)** | `KuKu-Remote-<ver>-x64.dmg` | Native Intel Mac build supporting macOS Monterey 12.3+ with pinned TCC signature |
 | **Linux Desktop (x64)** | `KuKu-Remote-linux-x86_64.AppImage` / `.deb` | Controller + Terminal/Files/MCP |
-| **Linux / macOS Headless Server** | `kuku-remote-agent-linux-{x86_64,aarch64}` / `darwin-arm64` | Static zero-GUI daemon for Zero-SSH PTY, file transfer & MCP |
+| **Linux / macOS Headless Server** | `kuku-remote-agent-linux-{x86_64,aarch64}` / `darwin-{arm64,x64}` | Static zero-GUI daemon for Zero-SSH PTY, file transfer & MCP |
 | **Android 10+ (`arm64-v8a`)** | `full` / `controller` / `agent` `.apk` | Choose `full` for all-in-one, `controller` for zero sensitive permissions |
 | **iOS / iPadOS 15+** | `KuKu-Remote-ios-arm64-unsigned.ipa` | VideoToolbox hardware decode + WidgetKit + AppIntents |
 

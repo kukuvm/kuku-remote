@@ -31,6 +31,7 @@ import {
   type WallRefreshIntervalMs,
 } from "../utils/screenWallEngine";
 import { KukuLogo, OfflineScreenArt, SearchIcon } from "./Icons";
+import { isHostOnLan } from "../utils/lanTransport";
 
 export interface ScreenWallGridViewProps {
   t: (key: string, params?: Record<string, string | number>) => string;
@@ -64,26 +65,6 @@ interface LiveCaptureRefItem {
 const GRID_PRESET_OPTIONS: readonly WallGridPreset[] = ["auto", "2x2", "3x3", "4x4"];
 const ASPECT_FIT_OPTIONS: readonly WallAspectFit[] = ["contain", "cover"];
 const REFRESH_CADENCE_OPTIONS: readonly WallRefreshIntervalMs[] = [1000, 3000, 5000, 0];
-
-function isLanPrivateAddr(addr: string): boolean {
-  const host = addr.trim().replace(/^\[/, "").split(":")[0]?.toLowerCase() ?? "";
-  if (!host) return false;
-  if (
-    host === "localhost" ||
-    host.startsWith("127.") ||
-    host.startsWith("10.") ||
-    host.startsWith("192.168.") ||
-    host.endsWith(".local")
-  ) {
-    return true;
-  }
-  const m172 = /^172\.(\d{1,3})\./.exec(host);
-  if (m172) {
-    const second = Number(m172[1]);
-    return second >= 16 && second <= 31;
-  }
-  return false;
-}
 
 function preloadImageUrl(dataUrl: string): Promise<void> {
   if (typeof Image === "undefined" || !dataUrl) {
@@ -638,7 +619,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
   const formatTransportBadge = (host: ConnectedHostView): string => {
     let label: string;
     if (host.transport_kind === "direct_p2p") {
-      label = isLanPrivateAddr(host.addr) ? "LAN" : t("hosts.pathDirectP2p");
+      label = isHostOnLan(host) ? t("hosts.pathLanDirect") : t("hosts.pathDirectP2p");
     } else if (host.transport_kind === "self_hosted_relay") {
       label = t("hosts.pathSelfHosted");
     } else {
@@ -654,7 +635,7 @@ export function ScreenWallGridView(props: ScreenWallGridViewProps) {
     host: ConnectedHostView
   ): "tone-lan" | "tone-p2p" | "tone-relay" => {
     if (host.transport_kind === "direct_p2p") {
-      return isLanPrivateAddr(host.addr) ? "tone-lan" : "tone-p2p";
+      return isHostOnLan(host) ? "tone-lan" : "tone-p2p";
     }
     return "tone-relay";
   };

@@ -137,12 +137,31 @@ impl OhosEventSink {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn ui_pref_default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiPreferencesView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub theme: Option<String>,
+    #[serde(default = "ui_pref_default_true")]
+    pub keep_connection_on_stage_exit: bool,
+    #[serde(default = "ui_pref_default_true")]
+    pub mobile_auto_pip_on_background: bool,
+}
+
+impl Default for UiPreferencesView {
+    fn default() -> Self {
+        Self {
+            language: None,
+            theme: None,
+            keep_connection_on_stage_exit: true,
+            mobile_auto_pip_on_background: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -255,6 +274,8 @@ pub struct ConnectedHostView {
     pub rtt_ms: u32,
     pub policy: EntitlementPolicy,
     pub targets: Vec<RemoteTargetSummary>,
+    #[serde(default)]
+    pub is_lan: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -276,6 +297,8 @@ pub struct RemoteSessionLiveMeta {
     pub udp_active: bool,
     pub transport_kind: TransportPathKind,
     pub addr: String,
+    #[serde(default)]
+    pub is_lan: bool,
     pub local_nic_hash: u64,
     pub capture_ms: f32,
     pub encode_ms: f32,
@@ -651,6 +674,8 @@ fn save_ui_preferences(
     dir: &Path,
     language: Option<&str>,
     theme: Option<&str>,
+    keep_connection_on_stage_exit: Option<bool>,
+    mobile_auto_pip_on_background: Option<bool>,
 ) -> UiPreferencesView {
     let mut cur = load_ui_preferences(dir);
     if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
@@ -658,6 +683,12 @@ fn save_ui_preferences(
     }
     if let Some(th) = theme.map(str::trim).filter(|s| !s.is_empty()) {
         cur.theme = Some(th.to_owned());
+    }
+    if let Some(keep_conn) = keep_connection_on_stage_exit {
+        cur.keep_connection_on_stage_exit = keep_conn;
+    }
+    if let Some(auto_pip) = mobile_auto_pip_on_background {
+        cur.mobile_auto_pip_on_background = auto_pip;
     }
     let _ = fs::create_dir_all(dir);
     if let Ok(s) = serde_json::to_string_pretty(&cur) {
@@ -667,6 +698,8 @@ fn save_ui_preferences(
 }
 
 fn to_connected_host_view(cli: &Arc<KrpRemoteClient>) -> ConnectedHostView {
+    let via_relay = cli.transport_kind != TransportPathKind::DirectP2p || cli.via_relay;
+    let is_lan = kuku_remote::is_endpoint_on_local_lan(&cli.addr, via_relay);
     ConnectedHostView {
         host_id: cli.host_id.clone(),
         host_name: cli.current_host_name(),
@@ -677,6 +710,7 @@ fn to_connected_host_view(cli: &Arc<KrpRemoteClient>) -> ConnectedHostView {
         rtt_ms: cli.live_rtt_ms().max(cli.handshake_rtt_ms),
         policy: cli.cached_policy(),
         targets: cli.cached_targets(),
+        is_lan,
     }
 }
 
@@ -3213,6 +3247,10 @@ impl OhosRemoteRuntime {
                     udp_active: cli.is_udp_active(),
                     transport_kind: cli.transport_kind,
                     addr: cli.addr.clone(),
+                    is_lan: kuku_remote::is_endpoint_on_local_lan(
+                        &cli.addr,
+                        cli.transport_kind != TransportPathKind::DirectP2p || cli.via_relay,
+                    ),
                     local_nic_hash: compute_local_nic_hash_cached(),
                     capture_ms: telem.capture_ms,
                     encode_ms: telem.encode_ms,
@@ -5046,7 +5084,19 @@ impl OhosRemoteRuntime {
             "sync_ui_preferences" => {
                 let language = args.get("language").and_then(Value::as_str);
                 let theme = args.get("theme").and_then(Value::as_str);
-                let saved = save_ui_preferences(&self.current_files_dir(), language, theme);
+                let keep_conn = args
+                    .get("keepConnectionOnStageExit")
+                    .and_then(Value::as_bool);
+                let auto_pip = args
+                    .get("mobileAutoPipOnBackground")
+                    .and_then(Value::as_bool);
+                let saved = save_ui_preferences(
+                    &self.current_files_dir(),
+                    language,
+                    theme,
+                    keep_conn,
+                    auto_pip,
+                );
                 if let Ok(val) = serde_json::to_value(&saved) {
                     self.events.emit("kuku-ui-preferences-updated", val.clone());
                     return Ok(val);

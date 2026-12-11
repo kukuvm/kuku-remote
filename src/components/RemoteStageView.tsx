@@ -36,6 +36,12 @@ import {
   type StageViewportState,
 } from "../utils/stageViewportEngine";
 import { KukuLogo, OfflineScreenArt } from "./Icons";
+import {
+  formatCleanPeerAddr,
+  formatStageConnectionMode,
+  isHostOnLan,
+  resolveStageTransportBadge,
+} from "../utils/lanTransport";
 import { DesktopStageBar } from "./DesktopStageBar";
 import { StageMinimap } from "./StageMinimap";
 import { MobileKeyboardDock } from "./MobileKeyboardDock";
@@ -1651,11 +1657,11 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                     speedBytesKB >= 1024
                       ? `${(speedBytesKB / 1024).toFixed(1)} MB/s`
                       : `${Math.max(1, Math.round(speedBytesKB))} KB/s`;
-                  const transportText = udpFastActive
-                    ? t("kuku.signalDualChannelUdp")
-                    : activeHost.transport_kind === "direct_p2p"
-                    ? t("stage.transportDirect")
-                    : t("kuku.signalDualChannelRelay");
+                  const transportText = formatStageConnectionMode(t, activeHost, udpFastActive);
+                  const transportBadge = resolveStageTransportBadge(t, activeHost, udpFastActive);
+                  const cleanLanAddr = isHostOnLan(activeHost)
+                    ? formatCleanPeerAddr(activeHost.addr)
+                    : "";
 
                   return (
                     <div className="kr-kuku-top-hud" style={{ alignItems: "flex-start" }}>
@@ -1919,8 +1925,13 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                 <span style={{ width: 8, height: 8, borderRadius: 999, background: signalColor }} />
                                 {t("proHome.telemTitle")}
                               </span>
-                              <span style={{ fontSize: 11.5, color: "rgba(161, 161, 170, 0.9)", fontVariantNumeric: "tabular-nums" }}>
-                                {frameW}×{frameH}
+                              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                                <span className={`kr-pro-transport-chip ${transportBadge.tone}`}>
+                                  {transportBadge.label}
+                                </span>
+                                <span style={{ fontSize: 11.5, color: "rgba(161, 161, 170, 0.9)", fontVariantNumeric: "tabular-nums" }}>
+                                  {frameW}×{frameH}
+                                </span>
                               </span>
                             </div>
                             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 7, fontVariantNumeric: "tabular-nums" }}>
@@ -1953,10 +1964,16 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                               <span>{t("proHome.telemEncryption")}</span>
                               <span>{t("proHome.telemEncryptionVal")}</span>
                             </div>
-                            <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between" }}>
+                            <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between", gap: 8 }}>
                               <span>{t("kuku.signalChannelLabel")}</span>
-                              <span>{transportText}</span>
+                              <span style={{ textAlign: "right" }}>{transportText}</span>
                             </div>
+                            {cleanLanAddr && (
+                              <div style={{ fontSize: 11, color: "rgba(161, 161, 170, 0.92)", display: "flex", justifyContent: "space-between", gap: 8, fontVariantNumeric: "tabular-nums" }}>
+                                <span>{t("proHome.telemLanAddr")}</span>
+                                <span>{cleanLanAddr}</span>
+                              </div>
+                            )}
                             <div style={{ display: "flex", justifyContent: "space-between", gap: 8, marginTop: 4 }}>
                               <button
                                 type="button"
@@ -1966,6 +1983,7 @@ export function RemoteStageView(props: RemoteStageViewProps) {
                                     `RTT: ${effRtt}ms | FPS: ${streamStats.fps}`,
                                     `Codec: ${activeCodecLabel} | Speed: ${liveSpeedText}`,
                                     `Channel: ${transportText}`,
+                                    ...(cleanLanAddr ? [`LAN: ${cleanLanAddr}`] : []),
                                   ].join("\n");
                                   void navigator.clipboard?.writeText(txt).catch(() => {});
                                   setSignalPopupOpen(false);

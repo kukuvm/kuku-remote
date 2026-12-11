@@ -64,6 +64,8 @@ fn build_connected_host_view(
     transport_kind: TransportPathKind,
     policy: EntitlementPolicy,
 ) -> ConnectedHostView {
+    let via_relay = transport_kind != TransportPathKind::DirectP2p || client.via_relay;
+    let is_lan = kuku_remote::is_endpoint_on_local_lan(&addr, via_relay);
     ConnectedHostView {
         host_id: client.host_id.clone(),
         host_name: client.current_host_name(),
@@ -76,6 +78,7 @@ fn build_connected_host_view(
         targets: client.cached_targets(),
         host_app_version: client.host_app_version(),
         supports_remote_ota: client.supports_remote_ota(),
+        is_lan,
     }
 }
 
@@ -171,6 +174,12 @@ fn spawn_client_control_event_forwarder(app: &AppHandle, client: &Arc<KrpRemoteC
                             "seq": seq,
                         }),
                     );
+                }
+                Ok(kuku_proto::KrpRpcMessage::SessionKicked { .. }) => {
+                    if let Some(st) = app_handle.try_state::<RemoteAppState>() {
+                        evict_kicked_remote_hosts(&st, &app_handle);
+                    }
+                    break;
                 }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -2215,12 +2224,14 @@ async fn connect_private_cloud_peer_id_inner(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn smart_connect_mesh_node(
     node: MeshNodeSummary,
     security_pin: Option<String>,
     self_hosted_relay_id: Option<String>,
     preferred_official_node_id: Option<String>,
     force_reconnect: Option<bool>,
+    auto_reconnect: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
@@ -2232,23 +2243,34 @@ pub async fn smart_connect_mesh_node(
         self_hosted_relay_id,
         preferred_official_node_id,
         force_reconnect,
+        auto_reconnect,
         state,
         app,
     ))
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn smart_connect_mesh_node_inner(
     node: MeshNodeSummary,
     security_pin: Option<String>,
     self_hosted_relay_id: Option<String>,
     preferred_official_node_id: Option<String>,
     force_reconnect: Option<bool>,
+    auto_reconnect: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     if node.device_id.trim() == state.device_id {
         return Err("self_connection_forbidden: 不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    let is_auto = auto_reconnect.unwrap_or(false);
+    if is_auto {
+        if let Some(reason) = state.active_kicked_host_reason(&node.device_id) {
+            return Err(format!("kicked_by_host_user: {reason}"));
+        }
+    } else {
+        state.clear_recently_kicked_host(&node.device_id);
     }
     let prev_client_ptr: Option<usize> = state
         .clients
@@ -2257,6 +2279,11 @@ async fn smart_connect_mesh_node_inner(
         .and_then(|m| m.get(&node.device_id).map(|c| Arc::as_ptr(c) as usize));
     let conn_lock = state.connect_lock_for(&node.device_id);
     let _conn_guard = conn_lock.lock().await;
+    if is_auto
+        && let Some(reason) = state.active_kicked_host_reason(&node.device_id)
+    {
+        return Err(format!("kicked_by_host_user: {reason}"));
+    }
     if let Ok(map) = state.clients.lock()
         && let Some(existing) = map.get(&node.device_id)
         && existing.is_connected()
@@ -2320,17 +2347,20 @@ async fn smart_connect_mesh_node_inner(
     let mut clean_pin = security_pin
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty());
-    let connect_res = core_smart_connect(
-        cloud_client.as_ref(),
-        token_opt.as_deref(),
-        effective_uid.as_deref(),
-        &state.device_id,
-        &local_client_name,
-        current_os_label(),
-        &node,
-        clean_pin.clone(),
-        chosen_sh.as_ref(),
-        preferred_official_node_id.as_deref(),
+    let connect_res = kuku_remote::with_auto_reconnect_connect(
+        is_auto,
+        core_smart_connect(
+            cloud_client.as_ref(),
+            token_opt.as_deref(),
+            effective_uid.as_deref(),
+            &state.device_id,
+            &local_client_name,
+            current_os_label(),
+            &node,
+            clean_pin.clone(),
+            chosen_sh.as_ref(),
+            preferred_official_node_id.as_deref(),
+        ),
     )
     .await;
     let (client, transport_kind) = match connect_res {
@@ -2342,6 +2372,15 @@ async fn smart_connect_mesh_node_inner(
             return Err(err);
         }
     };
+    if is_auto
+        && let Some(reason) = state.active_kicked_host_reason(&client.host_id)
+    {
+        client.disconnect();
+        if let Some(ref mut p) = clean_pin {
+            kuku_remote::zeroize_string(p);
+        }
+        return Err(format!("kicked_by_host_user: {reason}"));
+    }
 
     let view = build_connected_host_view(
         &client,
@@ -2494,20 +2533,45 @@ pub async fn connect_remote_host(
     addr: String,
     security_pin: Option<String>,
     remember: bool,
+    auto_reconnect: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
-    Box::pin(connect_remote_host_inner(addr, security_pin, remember, state, app)).await
+    Box::pin(connect_remote_host_inner(
+        addr,
+        security_pin,
+        remember,
+        auto_reconnect,
+        state,
+        app,
+    ))
+    .await
 }
 
 async fn connect_remote_host_inner(
     addr: String,
     security_pin: Option<String>,
     remember: bool,
+    auto_reconnect: Option<bool>,
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<ConnectedHostView, String> {
     let clean_addr = format_host_port(&addr, kuku_proto::DEFAULT_KRP_PORT);
+    let is_auto = auto_reconnect.unwrap_or(!remember);
+    let known_hid_for_addr: Option<String> = state.bookmarks.read().ok().and_then(|bms| {
+        bms.iter()
+            .find(|b| b.addr == clean_addr && !b.host_id.trim().is_empty())
+            .map(|b| b.host_id.clone())
+    });
+    if is_auto {
+        if let Some(ref hid) = known_hid_for_addr
+            && let Some(reason) = state.active_kicked_host_reason(hid)
+        {
+            return Err(format!("kicked_by_host_user: {reason}"));
+        }
+    } else if let Some(ref hid) = known_hid_for_addr {
+        state.clear_recently_kicked_host(hid);
+    }
     if let Ok(map) = state.clients.lock()
         && let Some(existing) = map.values().find(|c| c.is_connected() && c.addr == clean_addr) {
             return Ok(build_connected_host_view(
@@ -2554,13 +2618,16 @@ async fn connect_remote_host_inner(
     });
 
     let local_client_name = crate::resolve_local_device_name(&state.data_dir);
-    let connect_res = KrpRemoteClient::connect_with_account(
-        &clean_addr,
-        &local_client_name,
-        current_os_label(),
-        clean_pin.clone(),
-        token_opt,
-        uid_opt,
+    let connect_res = kuku_remote::with_auto_reconnect_connect(
+        is_auto,
+        KrpRemoteClient::connect_with_account(
+            &clean_addr,
+            &local_client_name,
+            current_os_label(),
+            clean_pin.clone(),
+            token_opt,
+            uid_opt,
+        ),
     )
     .await;
     if let Some(ref mut raw_pin) = transient_pin {
@@ -2581,6 +2648,17 @@ async fn connect_remote_host_inner(
             kuku_remote::zeroize_string(&mut p);
         }
         return Err("不能远程连接本机自身（已自动拦截自连死循环）".into());
+    }
+    if is_auto {
+        if let Some(reason) = state.active_kicked_host_reason(&client.host_id) {
+            client.disconnect();
+            if let Some(mut p) = clean_pin {
+                kuku_remote::zeroize_string(&mut p);
+            }
+            return Err(format!("kicked_by_host_user: {reason}"));
+        }
+    } else {
+        state.clear_recently_kicked_host(&client.host_id);
     }
 
     // TOFU / Pinned Ed25519 Host Identity check (`docs/11` §4.1)
@@ -2653,6 +2731,7 @@ pub fn disconnect_remote_host(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) {
+    state.record_recently_kicked_host(&host_id, "本地用户已主动断开本次远程连接");
     state.clear_all_streams_for_host(&host_id);
     state.clear_silent_upgrade_backoff(&host_id);
     state.clear_handoff_grace(&host_id);
@@ -2783,6 +2862,7 @@ pub(crate) fn evict_kicked_remote_hosts(state: &RemoteAppState, app: &AppHandle)
         );
     }
     for (hid, reason) in kicked {
+        state.record_recently_kicked_host(&hid, &reason);
         state.clear_silent_upgrade_backoff(&hid);
         state.remove_authorized_session_lease(&hid);
         if let Ok(guard) = state.mcp_engine.lock()
@@ -3186,13 +3266,16 @@ pub async fn try_silent_upgrade_connection(
     state: State<'_, RemoteAppState>,
     app: AppHandle,
 ) -> Result<Option<ConnectedHostView>, String> {
-    Box::pin(try_silent_upgrade_connection_inner(
-        host_id,
-        security_pin,
-        force_safe_relay,
-        nic_changed,
-        state,
-        app,
+    Box::pin(kuku_remote::with_auto_reconnect_connect(
+        true,
+        try_silent_upgrade_connection_inner(
+            host_id,
+            security_pin,
+            force_safe_relay,
+            nic_changed,
+            state,
+            app,
+        ),
     ))
     .await
 }
@@ -3209,7 +3292,10 @@ async fn try_silent_upgrade_connection_inner(
         return Ok(None);
     }
     let clean_hid = host_id.trim();
-    if clean_hid.is_empty() || clean_hid == state.device_id {
+    if clean_hid.is_empty()
+        || clean_hid == state.device_id
+        || state.active_kicked_host_reason(clean_hid).is_some()
+    {
         return Ok(None);
     }
     let host_conn_lock = state.connect_lock_for(clean_hid);
@@ -4500,6 +4586,8 @@ pub struct RemoteSessionLiveMeta {
     pub udp_active: bool,
     pub transport_kind: TransportPathKind,
     pub addr: String,
+    #[serde(default)]
+    pub is_lan: bool,
     pub local_nic_hash: u64,
     pub capture_ms: f32,
     pub encode_ms: f32,
@@ -4568,6 +4656,10 @@ pub fn poll_remote_live_meta(
         udp_active: client.is_udp_active(),
         transport_kind: client.transport_kind,
         addr: client.addr.clone(),
+        is_lan: kuku_remote::is_endpoint_on_local_lan(
+            &client.addr,
+            client.transport_kind != TransportPathKind::DirectP2p || client.via_relay,
+        ),
         local_nic_hash: compute_local_nic_hash_cached(),
         capture_ms: telem.capture_ms,
         encode_ms: telem.encode_ms,
@@ -5927,7 +6019,7 @@ pub async fn close_current_remote_window(
                 .ok()
                 .and_then(|map| map.get(&hid).cloned());
             if let Some(cli) = existing_cli
-                && state.should_preserve_client_on_window_close(&hid, &cli)
+                && state.should_preserve_client_for_background_services(&hid, &cli)
             {
                 let _ = cli.unsubscribe_stream().await;
             } else {
@@ -7645,6 +7737,23 @@ pub async fn sync_dynamic_network_profile(
     kuku_remote::refresh_network_profile_from_cloud(&base_url).await
 }
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const fn macos_update_platform_slot_for_arch(arch: &str) -> &'static str {
+    if arch.len() == 6 {
+        let b = arch.as_bytes();
+        if b[0] == b'x'
+            && b[1] == b'8'
+            && b[2] == b'6'
+            && b[3] == b'_'
+            && b[4] == b'6'
+            && b[5] == b'4'
+        {
+            return "darwin-x64";
+        }
+    }
+    "darwin-arm64"
+}
+
 pub(crate) fn current_update_platform_slot() -> &'static str {
     #[cfg(target_os = "windows")]
     {
@@ -7652,7 +7761,7 @@ pub(crate) fn current_update_platform_slot() -> &'static str {
     }
     #[cfg(target_os = "macos")]
     {
-        "darwin-arm64"
+        macos_update_platform_slot_for_arch(std::env::consts::ARCH)
     }
     #[cfg(target_os = "linux")]
     {
@@ -8998,6 +9107,8 @@ pub fn sync_ui_preferences(
     language: Option<String>,
     theme: Option<String>,
     prefer_official_relay_only: Option<bool>,
+    keep_connection_on_stage_exit: Option<bool>,
+    mobile_auto_pip_on_background: Option<bool>,
     app: AppHandle,
     state: State<'_, RemoteAppState>,
 ) -> crate::UiPreferencesView {
@@ -9006,6 +9117,8 @@ pub fn sync_ui_preferences(
         language.as_deref(),
         theme.as_deref(),
         prefer_official_relay_only,
+        keep_connection_on_stage_exit,
+        mobile_auto_pip_on_background,
     );
     let _ = tauri::Emitter::emit(&app, "kuku-ui-preferences-updated", &saved);
     saved
@@ -9070,11 +9183,11 @@ mod ipc_stack_budget_tests {
         let checks: &[(&str, usize)] = &[
             (
                 "smart_connect_mesh_node",
-                ret_sz_7::<_, _, _, _, _, St, AppHandle, _>(smart_connect_mesh_node),
+                ret_sz_8::<_, _, _, _, _, _, St, AppHandle, _>(smart_connect_mesh_node),
             ),
             (
                 "connect_remote_host",
-                ret_sz_5::<_, _, _, St, AppHandle, _>(connect_remote_host),
+                ret_sz_6::<_, _, _, _, St, AppHandle, _>(connect_remote_host),
             ),
             (
                 "connect_cloud_relay_node",
@@ -9461,6 +9574,7 @@ mod tests {
             authorized_leases: RwLock::new(HashMap::new()),
             pending_auth_sealed_pins: Mutex::new(HashMap::new()),
             handoff_grace: Mutex::new(HashMap::new()),
+            recently_kicked_hosts: Mutex::new(HashMap::new()),
             startup_handoff_armed: std::sync::atomic::AtomicBool::new(false),
             account: RwLock::new(temp_session),
             cloud_handle: Mutex::new(None),
@@ -9608,5 +9722,11 @@ mod tests {
         assert_eq!(sanitize_clipboard_filename("../../evil.png", 0), "evil.png");
         assert_eq!(sanitize_clipboard_filename("C:\\dir\\CON.txt", 3), "clipboard_file_3");
         assert_eq!(sanitize_clipboard_filename("..", 2), "clipboard_file_2");
+    }
+
+    #[test]
+    fn macos_update_platform_slot_distinguishes_intel_x64_and_apple_silicon_arm64() {
+        assert_eq!(macos_update_platform_slot_for_arch("x86_64"), "darwin-x64");
+        assert_eq!(macos_update_platform_slot_for_arch("aarch64"), "darwin-arm64");
     }
 }

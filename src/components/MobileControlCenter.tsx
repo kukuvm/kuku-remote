@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { capturePointerSafe, remoteApi } from "../api/remote";
+import { capturePointerSafe, isWebControllerRuntime, remoteApi } from "../api/remote";
 import type {
   BuiltinKeymapSummary,
   ConnectedHostView,
@@ -12,6 +12,7 @@ import type {
 } from "../types/remote";
 import type { DesktopTouchMode } from "../utils/kukuDesktopInput";
 import { localizeRemoteError } from "../utils/errorLocalizer";
+import { formatCleanPeerAddr, isHostOnLan } from "../utils/lanTransport";
 import { computeMatchedSecondDisplayResolution } from "./WirelessSecondDisplayModal";
 import {
   formatRemoteHostOtaBytes,
@@ -22,6 +23,13 @@ import {
   isRemoteHostOtaDone,
   isRemoteHostOtaError,
 } from "../utils/remoteHostOta";
+import {
+  loadStageShortcutPreferences,
+  saveStageShortcutPreferences,
+  STAGE_PREFS_STORAGE_KEY,
+  STAGE_PREFS_SYNC_EVENT,
+  type StageShortcutPreferences,
+} from "../utils/stageViewportPreferences";
 
 export type ControlCenterPage =
   | "main"
@@ -411,6 +419,24 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
   const [displayModesInfo, setDisplayModesInfo] = useState<RemoteDisplayModesView | null>(null);
   const [switchingDisplayRes, setSwitchingDisplayRes] = useState(false);
   const [virtualDispBusy, setVirtualDispBusy] = useState(false);
+  const [stagePrefs, setStagePrefs] = useState<StageShortcutPreferences>(() =>
+    loadStageShortcutPreferences()
+  );
+
+  useEffect(() => {
+    const syncPrefs = () => setStagePrefs(loadStageShortcutPreferences());
+    const onStorage = (ev: StorageEvent) => {
+      if (!ev.key || ev.key === STAGE_PREFS_STORAGE_KEY) {
+        syncPrefs();
+      }
+    };
+    window.addEventListener("storage", onStorage);
+    window.addEventListener(STAGE_PREFS_SYNC_EVENT, syncPrefs);
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      window.removeEventListener(STAGE_PREFS_SYNC_EVENT, syncPrefs);
+    };
+  }, []);
 
   useEffect(() => {
     if (!open || page !== "display" || !isDesktopTarget || !activeHost?.connected || !activeTarget) {
@@ -1554,6 +1580,52 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               </button>
 
               <div className="kr-kuku-row-item">
+                <div style={{ minWidth: 0, flex: 1, paddingRight: 8 }}>
+                  <div style={{ fontSize: 14, fontWeight: 500 }}>
+                    {t("stage.prefKeepConnOnExitTitle")}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)", marginTop: 2, lineHeight: 1.4 }}>
+                    {t("stage.prefKeepConnOnExitDesc")}
+                  </div>
+                </div>
+                <ToggleSwitch
+                  checked={stagePrefs.keepConnectionOnStageExit}
+                  onChange={() =>
+                    setStagePrefs((prev) =>
+                      saveStageShortcutPreferences({
+                        ...prev,
+                        keepConnectionOnStageExit: !prev.keepConnectionOnStageExit,
+                      })
+                    )
+                  }
+                />
+              </div>
+
+              {!isWebControllerRuntime() && (
+                <div className="kr-kuku-row-item">
+                  <div style={{ minWidth: 0, flex: 1, paddingRight: 8 }}>
+                    <div style={{ fontSize: 14, fontWeight: 500 }}>
+                      {t("stage.prefMobileAutoPipTitle")}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "rgba(161,161,170,0.85)", marginTop: 2, lineHeight: 1.4 }}>
+                      {t("stage.prefMobileAutoPipDesc")}
+                    </div>
+                  </div>
+                  <ToggleSwitch
+                    checked={stagePrefs.mobileAutoPipOnBackground}
+                    onChange={() =>
+                      setStagePrefs((prev) =>
+                        saveStageShortcutPreferences({
+                          ...prev,
+                          mobileAutoPipOnBackground: !prev.mobileAutoPipOnBackground,
+                        })
+                      )
+                    }
+                  />
+                </div>
+              )}
+
+              <div className="kr-kuku-row-item">
                 <span>{t("kuku.moreAutoHideBar")}</span>
                 <ToggleSwitch checked={autoHideToolbar} onChange={onToggleAutoHideToolbar} />
               </div>
@@ -1648,15 +1720,29 @@ export function MobileControlCenter(props: MobileControlCenterProps) {
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netTransport")}</span>
                 <strong style={{ color: "#67e8f9" }}>
-                  {udpFastActive
-                    ? t("kuku.netKrpUdp")
+                  {isHostOnLan(activeHost)
+                    ? udpFastActive
+                      ? t("kuku.netLanUdp")
+                      : t("kuku.netLanDirect")
                     : activeHost.transport_kind === "direct_p2p"
-                    ? t("kuku.netDirectP2p")
+                    ? udpFastActive
+                      ? t("kuku.netKrpUdp")
+                      : t("kuku.netDirectP2p")
+                    : udpFastActive
+                    ? t("kuku.netRelayUdp")
                     : activeHost.transport_kind === "self_hosted_relay"
                     ? t("kuku.netSelfRelay")
                     : t("kuku.netOfficialRelay")}
                 </strong>
               </div>
+              {isHostOnLan(activeHost) && formatCleanPeerAddr(activeHost.addr) && (
+                <div className="kr-kuku-row-item">
+                  <span>{t("proHome.telemLanAddr")}</span>
+                  <strong style={{ color: "#34d399" }}>
+                    {formatCleanPeerAddr(activeHost.addr)}
+                  </strong>
+                </div>
+              )}
               <div className="kr-kuku-row-item">
                 <span>{t("kuku.netRtt")}</span>
                 <strong style={{ color: "#34d399" }}>{rttDisplay} ms</strong>

@@ -9,15 +9,21 @@
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <ReplayKit/ReplayKit.h>
 #import <UIKit/UIKit.h>
+#include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -55,12 +61,23 @@ static os_unfair_lock gIosRingMapLock = OS_UNFAIR_LOCK_INIT;
 static KukuRpSharedRegion *gSharedRingPtr = NULL;
 static size_t gSharedRingLen = 0;
 static uint64_t gLastRingOpenAttemptMs = 0;
+static KukuRpSharedRegion *gFallbackLocalRing = NULL;
+
+static os_unfair_lock gIosLoopbackLock = OS_UNFAIR_LOCK_INIT;
+static int gIosLoopbackStarted = 0;
+static int gIosLoopbackClientFd = -1;
+static uint32_t gIosHintBitrateBps = 6000000u;
+static uint32_t gIosHintMaxFps = 60u;
+static uint32_t gIosHintPreferHevc = 0u;
+static uint32_t gIosHintIdrReqSeq = 0u;
+static uint32_t gIosHintStopReq = 0u;
 
 static os_unfair_lock gIosClipboardLock = OS_UNFAIR_LOCK_INIT;
 static NSInteger gLastPasteboardChangeCount = -1;
 static char *gCachedClipboardUtf8 = NULL;
 
 static int gDesiredKeepScreenAwake = 0;
+static int gDesiredHostBackgroundKeepalive = 0;
 
 // MARK: - Deadlock-Free Main Thread Execution Helpers
 
@@ -105,25 +122,69 @@ static void kuku_post_darwin_notification(CFStringRef name) {
     }
 }
 
-// MARK: - Shared App Group Ring Mapping (`group.com.kukuvm.remote`)
+// MARK: - Shared App Group Ring Mapping (`group.com.kukuvm.remote`) + `127.0.0.1:17589` Fallback
+
+static NSArray<NSString *> *kuku_ios_extract_provisioned_app_groups(NSBundle *bundle) {
+    if (!bundle) return @[];
+    NSURL *provUrl = [bundle URLForResource:@"embedded" withExtension:@"mobileprovision"];
+    if (!provUrl) return @[];
+    NSData *raw = [NSData dataWithContentsOfURL:provUrl];
+    if (!raw || raw.length < 64) return @[];
+    NSData *startTag = [@"<plist" dataUsingEncoding:NSUTF8StringEncoding];
+    NSData *endTag = [@"</plist>" dataUsingEncoding:NSUTF8StringEncoding];
+    NSRange startRange = [raw rangeOfData:startTag options:0 range:NSMakeRange(0, raw.length)];
+    if (startRange.location == NSNotFound) return @[];
+    NSUInteger tailOffset = startRange.location;
+    NSRange endRange = [raw rangeOfData:endTag
+                                options:0
+                                  range:NSMakeRange(tailOffset, raw.length - tailOffset)];
+    if (endRange.location == NSNotFound) return @[];
+    NSUInteger xmlLen = (endRange.location + endRange.length) - startRange.location;
+    NSData *xmlData = [raw subdataWithRange:NSMakeRange(startRange.location, xmlLen)];
+    id plist = [NSPropertyListSerialization propertyListWithData:xmlData
+                                                         options:NSPropertyListImmutable
+                                                          format:NULL
+                                                           error:NULL];
+    if (![plist isKindOfClass:[NSDictionary class]]) return @[];
+    id ent = ((NSDictionary *)plist)[@"Entitlements"];
+    if (![ent isKindOfClass:[NSDictionary class]]) return @[];
+    id groups = ((NSDictionary *)ent)[@"com.apple.security.application-groups"];
+    if (![groups isKindOfClass:[NSArray class]]) return @[];
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (id item in (NSArray *)groups) {
+        if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) {
+            [out addObject:(NSString *)item];
+        }
+    }
+    return out;
+}
 
 static NSURL *kuku_ios_resolve_app_group_url(void) {
     NSBundle *mainBundle = [NSBundle mainBundle];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    for (NSString *provGroup in kuku_ios_extract_provisioned_app_groups(mainBundle)) {
+        if (![candidates containsObject:provGroup]) {
+            [candidates addObject:provGroup];
+        }
+    }
     id altGroups = [mainBundle objectForInfoDictionaryKey:@"ALTAppGroups"];
     if ([altGroups isKindOfClass:[NSArray class]]) {
         for (id item in (NSArray *)altGroups) {
-            if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0) {
+            if ([item isKindOfClass:[NSString class]] && ((NSString *)item).length > 0 &&
+                ![candidates containsObject:(NSString *)item]) {
                 [candidates addObject:(NSString *)item];
             }
         }
     }
     id customGroup = [mainBundle objectForInfoDictionaryKey:@"KukuAppGroupIdentifier"];
-    if ([customGroup isKindOfClass:[NSString class]] && ((NSString *)customGroup).length > 0) {
+    if ([customGroup isKindOfClass:[NSString class]] && ((NSString *)customGroup).length > 0 &&
+        ![candidates containsObject:(NSString *)customGroup]) {
         [candidates addObject:(NSString *)customGroup];
     }
-    [candidates addObject:@KUKU_RP_APP_GROUP_ID];
+    if (![candidates containsObject:@KUKU_RP_APP_GROUP_ID]) {
+        [candidates addObject:@KUKU_RP_APP_GROUP_ID];
+    }
     for (NSString *groupId in candidates) {
         NSURL *url = [fm containerURLForSecurityApplicationGroupIdentifier:groupId];
         if (url) {
@@ -243,6 +304,233 @@ void kuku_ios_release_shared_ring(void) {
     }
 }
 
+static KukuRpSharedRegion *kuku_ios_fallback_ring(void) {
+    os_unfair_lock_lock(&gIosRingMapLock);
+    if (gFallbackLocalRing == NULL) {
+        KukuRpSharedRegion *alloced = (KukuRpSharedRegion *)calloc(1, sizeof(KukuRpSharedRegion));
+        if (alloced) {
+            kuku_rp_region_init(alloced);
+            gFallbackLocalRing = alloced;
+        }
+    }
+    KukuRpSharedRegion *ret = gFallbackLocalRing;
+    os_unfair_lock_unlock(&gIosRingMapLock);
+    return ret;
+}
+
+static KukuRpSharedRegion *kuku_ios_active_ring(uint64_t now_ms) {
+    KukuRpSharedRegion *shared = kuku_ios_shared_ring();
+    if (shared && kuku_rp_is_extension_alive(shared, now_ms)) {
+        return shared;
+    }
+    os_unfair_lock_lock(&gIosRingMapLock);
+    KukuRpSharedRegion *local = gFallbackLocalRing;
+    os_unfair_lock_unlock(&gIosRingMapLock);
+    if (local && kuku_rp_is_extension_alive(local, now_ms)) {
+        return local;
+    }
+    return shared ? shared : local;
+}
+
+static int kuku_ios_write_all_fd(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = send(fd, p + sent, len - sent, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (n == 0) return 0;
+        sent += (size_t)n;
+    }
+    return 1;
+}
+
+static int kuku_ios_read_exact_fd(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = recv(fd, p + got, len - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return 0;
+        }
+        if (n == 0) return 0;
+        got += (size_t)n;
+    }
+    return 1;
+}
+
+static void kuku_ios_push_loopback_control_hints(void) {
+    KukuRpLoopbackPktHeader hdr;
+    int fd = -1;
+    os_unfair_lock_lock(&gIosLoopbackLock);
+    fd = gIosLoopbackClientFd;
+    hdr.magic = KUKU_RP_LOOPBACK_MAGIC;
+    hdr.pkt_type = KUKU_RP_PKT_CONTROL_HINTS;
+    hdr.payload_len = 0u;
+    hdr.arg0 = gIosHintStopReq;
+    hdr.arg1 = gIosHintIdrReqSeq;
+    hdr.arg2 = gIosHintBitrateBps;
+    hdr.arg3 = gIosHintMaxFps;
+    hdr.arg4 = gIosHintPreferHevc;
+    gIosHintStopReq = 0u;
+    os_unfair_lock_unlock(&gIosLoopbackLock);
+    if (fd >= 0) {
+        (void)kuku_ios_write_all_fd(fd, &hdr, sizeof(hdr));
+    }
+}
+
+static void *kuku_ios_loopback_client_thread(void *arg) {
+    int fd = (int)(intptr_t)arg;
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    KukuRpSharedRegion *localRing = kuku_ios_fallback_ring();
+    if (!localRing) {
+        close(fd);
+        return NULL;
+    }
+
+    os_unfair_lock_lock(&gIosLoopbackLock);
+    int prevFd = gIosLoopbackClientFd;
+    gIosLoopbackClientFd = fd;
+    gIosHintStopReq = 0u;
+    os_unfair_lock_unlock(&gIosLoopbackLock);
+    if (prevFd >= 0 && prevFd != fd) {
+        close(prevFd);
+    }
+
+    kuku_ios_push_loopback_control_hints();
+
+    size_t maxPayload = KUKU_RP_PREVIEW_NV12_CAP > KUKU_RP_SLOT_PAYLOAD_CAP
+        ? (size_t)KUKU_RP_PREVIEW_NV12_CAP
+        : (size_t)KUKU_RP_SLOT_PAYLOAD_CAP;
+    uint8_t *payloadBuf = (uint8_t *)malloc(maxPayload);
+    if (payloadBuf) {
+        KukuRpLoopbackPktHeader hdr;
+        while (kuku_ios_read_exact_fd(fd, &hdr, sizeof(hdr))) {
+            if (hdr.magic != KUKU_RP_LOOPBACK_MAGIC || hdr.payload_len > maxPayload) {
+                break;
+            }
+            if (hdr.payload_len > 0u && !kuku_ios_read_exact_fd(fd, payloadBuf, (size_t)hdr.payload_len)) {
+                break;
+            }
+            uint64_t nowMs = kuku_rp_monotonic_ms();
+            if (hdr.pkt_type == KUKU_RP_PKT_HEARTBEAT) {
+                kuku_rp_set_state(localRing, hdr.arg0, nowMs);
+            } else if (hdr.pkt_type == KUKU_RP_PKT_ANNEXB_FRAME && hdr.payload_len > 0u) {
+                (void)kuku_rp_publish_annexb(
+                    localRing,
+                    payloadBuf,
+                    hdr.payload_len,
+                    hdr.arg0,
+                    hdr.arg1,
+                    hdr.arg2,
+                    hdr.arg3,
+                    hdr.arg4,
+                    nowMs
+                );
+            } else if (hdr.pkt_type == KUKU_RP_PKT_PREVIEW_NV12 && hdr.payload_len > 0u) {
+                uint32_t pw = hdr.arg0;
+                uint32_t ph = hdr.arg1;
+                uint32_t fullRange = hdr.arg2;
+                size_t yStride = (size_t)hdr.arg3;
+                size_t uvStride = (size_t)hdr.arg4;
+                if (pw >= 2u && ph >= 2u && yStride >= (size_t)pw && uvStride >= (size_t)pw) {
+                    size_t yBytes = yStride * (size_t)ph;
+                    size_t uvBytes = uvStride * ((size_t)ph / 2u);
+                    if (yBytes + uvBytes <= (size_t)hdr.payload_len) {
+                        (void)kuku_rp_publish_preview_nv12(
+                            localRing,
+                            payloadBuf,
+                            yStride,
+                            payloadBuf + yBytes,
+                            uvStride,
+                            pw,
+                            ph,
+                            fullRange,
+                            nowMs
+                        );
+                    }
+                }
+            }
+        }
+        free(payloadBuf);
+    }
+
+    int wasCurrent = 0;
+    os_unfair_lock_lock(&gIosLoopbackLock);
+    if (gIosLoopbackClientFd == fd) {
+        gIosLoopbackClientFd = -1;
+        wasCurrent = 1;
+    }
+    os_unfair_lock_unlock(&gIosLoopbackLock);
+    if (wasCurrent) {
+        kuku_rp_set_state(localRing, KUKU_RP_STATE_STOPPED, kuku_rp_monotonic_ms());
+    }
+    close(fd);
+    return NULL;
+}
+
+static void *kuku_ios_loopback_accept_thread(void *arg) {
+    int listenFd = (int)(intptr_t)arg;
+    for (;;) {
+        struct sockaddr_in peerAddr;
+        socklen_t peerLen = sizeof(peerAddr);
+        int clientFd = accept(listenFd, (struct sockaddr *)&peerAddr, &peerLen);
+        if (clientFd < 0) {
+            if (errno == EINTR) continue;
+            usleep(100000);
+            continue;
+        }
+        pthread_t th;
+        if (pthread_create(&th, NULL, kuku_ios_loopback_client_thread, (void *)(intptr_t)clientFd) == 0) {
+            pthread_detach(th);
+        } else {
+            close(clientFd);
+        }
+    }
+    return NULL;
+}
+
+static void kuku_ios_ensure_loopback_bridge_started(void) {
+    os_unfair_lock_lock(&gIosLoopbackLock);
+    if (gIosLoopbackStarted) {
+        os_unfair_lock_unlock(&gIosLoopbackLock);
+        return;
+    }
+    int listenFd = socket(AF_INET, SOCK_STREAM, 0);
+    if (listenFd < 0) {
+        os_unfair_lock_unlock(&gIosLoopbackLock);
+        return;
+    }
+    int one = 1;
+    setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(listenFd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_len = sizeof(addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons((uint16_t)KUKU_RP_LOOPBACK_PORT);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(listenFd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(listenFd, 4) != 0) {
+        close(listenFd);
+        os_unfair_lock_unlock(&gIosLoopbackLock);
+        return;
+    }
+    pthread_t th;
+    if (pthread_create(&th, NULL, kuku_ios_loopback_accept_thread, (void *)(intptr_t)listenFd) == 0) {
+        pthread_detach(th);
+        gIosLoopbackStarted = 1;
+    } else {
+        close(listenFd);
+    }
+    os_unfair_lock_unlock(&gIosLoopbackLock);
+}
+
 // MARK: - In-App `RPScreenRecorder` Delegate & Heartbeat Watchdog
 
 static void kuku_ios_clear_inapp_capture_state(BOOL freeBuffer) {
@@ -350,10 +638,11 @@ int kuku_ios_is_screen_capture_available(void) {
 }
 
 int kuku_ios_is_capturing(void) {
+    kuku_ios_ensure_loopback_bridge_started();
     uint64_t now_ms = kuku_rp_monotonic_ms();
 
     /* 1. Out-of-process ReplayKit Broadcast Upload Extension (`> 3,000 ms` stale-heartbeat check). */
-    KukuRpSharedRegion *reg = kuku_ios_shared_ring();
+    KukuRpSharedRegion *reg = kuku_ios_active_ring(now_ms);
     if (reg && kuku_rp_is_extension_alive(reg, now_ms)) {
         return 1;
     }
@@ -370,20 +659,49 @@ int kuku_ios_is_capturing(void) {
 }
 
 void kuku_ios_request_keyframe(void) {
-    KukuRpSharedRegion *reg = kuku_ios_shared_ring();
-    if (reg) {
-        (void)kuku_rp_request_idr(reg);
-        kuku_post_darwin_notification((__bridge CFStringRef)@KUKU_RP_DARWIN_NOTIFY_REQ_IDR);
+    KukuRpSharedRegion *shared = kuku_ios_shared_ring();
+    if (shared) {
+        (void)kuku_rp_request_idr(shared);
     }
+    os_unfair_lock_lock(&gIosRingMapLock);
+    KukuRpSharedRegion *local = gFallbackLocalRing;
+    os_unfair_lock_unlock(&gIosRingMapLock);
+    if (local) {
+        (void)kuku_rp_request_idr(local);
+    }
+    os_unfair_lock_lock(&gIosLoopbackLock);
+    gIosHintIdrReqSeq += 1u;
+    if (gIosHintIdrReqSeq == 0u) gIosHintIdrReqSeq = 1u;
+    os_unfair_lock_unlock(&gIosLoopbackLock);
+    kuku_ios_push_loopback_control_hints();
+    kuku_post_darwin_notification((__bridge CFStringRef)@KUKU_RP_DARWIN_NOTIFY_REQ_IDR);
 }
 
 void kuku_ios_set_video_stream_hints(uint32_t bitrate_bps, uint32_t max_fps, int prefer_hevc) {
-    KukuRpSharedRegion *reg = kuku_ios_shared_ring();
-    if (!reg) return;
-    kuku_rp_region_init(reg);
-    __atomic_store_n(&reg->header.target_bitrate_bps, bitrate_bps, __ATOMIC_RELEASE);
-    __atomic_store_n(&reg->header.target_max_fps, max_fps, __ATOMIC_RELEASE);
-    __atomic_store_n(&reg->header.prefer_hevc, prefer_hevc ? 1u : 0u, __ATOMIC_RELEASE);
+    uint32_t hevcFlag = prefer_hevc ? 1u : 0u;
+    os_unfair_lock_lock(&gIosLoopbackLock);
+    gIosHintBitrateBps = bitrate_bps;
+    gIosHintMaxFps = max_fps;
+    gIosHintPreferHevc = hevcFlag;
+    os_unfair_lock_unlock(&gIosLoopbackLock);
+
+    KukuRpSharedRegion *shared = kuku_ios_shared_ring();
+    if (shared) {
+        kuku_rp_region_init(shared);
+        __atomic_store_n(&shared->header.target_bitrate_bps, bitrate_bps, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared->header.target_max_fps, max_fps, __ATOMIC_RELEASE);
+        __atomic_store_n(&shared->header.prefer_hevc, hevcFlag, __ATOMIC_RELEASE);
+    }
+    os_unfair_lock_lock(&gIosRingMapLock);
+    KukuRpSharedRegion *local = gFallbackLocalRing;
+    os_unfair_lock_unlock(&gIosRingMapLock);
+    if (local) {
+        kuku_rp_region_init(local);
+        __atomic_store_n(&local->header.target_bitrate_bps, bitrate_bps, __ATOMIC_RELEASE);
+        __atomic_store_n(&local->header.target_max_fps, max_fps, __ATOMIC_RELEASE);
+        __atomic_store_n(&local->header.prefer_hevc, hevcFlag, __ATOMIC_RELEASE);
+    }
+    kuku_ios_push_loopback_control_hints();
 }
 
 static RPSystemBroadcastPickerView *sActiveBroadcastPicker = nil;
@@ -406,7 +724,22 @@ static UIWindow *kuku_ios_find_key_window_on_main(void) {
 #pragma clang diagnostic pop
 }
 
+static UIButton *kuku_ios_find_button_in_view(UIView *root) {
+    if (!root) return nil;
+    for (UIView *sub in root.subviews) {
+        if ([sub isKindOfClass:[UIButton class]]) {
+            return (UIButton *)sub;
+        }
+        UIButton *nested = kuku_ios_find_button_in_view(sub);
+        if (nested) {
+            return nested;
+        }
+    }
+    return nil;
+}
+
 void kuku_ios_present_broadcast_picker(const char *extension_bundle_id_utf8) {
+    kuku_ios_ensure_loopback_bridge_started();
     NSString *extId = nil;
     if (extension_bundle_id_utf8 && extension_bundle_id_utf8[0] != '\0') {
         extId = [NSString stringWithUTF8String:extension_bundle_id_utf8];
@@ -431,21 +764,20 @@ void kuku_ios_present_broadcast_picker(const char *extension_bundle_id_utf8) {
         if (hostView) {
             [hostView addSubview:picker];
         }
+        [picker setNeedsLayout];
+        [picker layoutIfNeeded];
         // Retain `picker` across the async XPC presentation so ARC never deallocates the internal
         // broadcast picker controller before SpringBoard presents the ReplayKit sheet!
         sActiveBroadcastPicker = picker;
-        for (UIView *sub in picker.subviews) {
-            if ([sub isKindOfClass:[UIButton class]]) {
-                UIButton *btn = (UIButton *)sub;
-                UIControlEvents evs = btn.allControlEvents;
-                if ((evs & UIControlEventTouchUpInside) != 0) {
-                    [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
-                } else if ((evs & UIControlEventTouchDown) != 0) {
-                    [btn sendActionsForControlEvents:UIControlEventTouchDown];
-                } else {
-                    [btn sendActionsForControlEvents:UIControlEventAllTouchEvents];
-                }
-                break;
+        UIButton *btn = kuku_ios_find_button_in_view(picker);
+        if (btn) {
+            UIControlEvents evs = btn.allControlEvents;
+            if ((evs & UIControlEventTouchUpInside) != 0 || evs == 0) {
+                [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+            } else if ((evs & UIControlEventTouchDown) != 0) {
+                [btn sendActionsForControlEvents:UIControlEventTouchDown];
+            } else {
+                [btn sendActionsForControlEvents:UIControlEventPrimaryActionTriggered];
             }
         }
     });
@@ -453,7 +785,7 @@ void kuku_ios_present_broadcast_picker(const char *extension_bundle_id_utf8) {
 
 uint32_t kuku_ios_latest_video_seq(void) {
     uint64_t now_ms = kuku_rp_monotonic_ms();
-    KukuRpSharedRegion *reg = kuku_ios_shared_ring();
+    KukuRpSharedRegion *reg = kuku_ios_active_ring(now_ms);
     if (reg && kuku_rp_is_extension_alive(reg, now_ms)) {
         return kuku_rp_latest_video_seq(reg);
     }
@@ -478,7 +810,7 @@ int kuku_ios_take_video_frame(
     *out_len = 0;
 
     uint64_t now_ms = kuku_rp_monotonic_ms();
-    KukuRpSharedRegion *reg = kuku_ios_shared_ring();
+    KukuRpSharedRegion *reg = kuku_ios_active_ring(now_ms);
     if (!reg || !kuku_rp_is_extension_alive(reg, now_ms)) {
         return 0;
     }
@@ -488,6 +820,11 @@ int kuku_ios_take_video_frame(
     int triggered_idr = 0;
     int got = kuku_rp_read_next_annexb(reg, after_seq, &meta, &bytes, &triggered_idr);
     if (triggered_idr) {
+        os_unfair_lock_lock(&gIosLoopbackLock);
+        gIosHintIdrReqSeq += 1u;
+        if (gIosHintIdrReqSeq == 0u) gIosHintIdrReqSeq = 1u;
+        os_unfair_lock_unlock(&gIosLoopbackLock);
+        kuku_ios_push_loopback_control_hints();
         kuku_post_darwin_notification((__bridge CFStringRef)@KUKU_RP_DARWIN_NOTIFY_REQ_IDR);
     }
     if (!got || !bytes || meta.payload_len == 0u) {
@@ -508,7 +845,7 @@ int kuku_ios_take_video_frame(
 
 uint32_t kuku_ios_latest_capture_seq(void) {
     uint64_t now_ms = kuku_rp_monotonic_ms();
-    KukuRpSharedRegion *reg = kuku_ios_shared_ring();
+    KukuRpSharedRegion *reg = kuku_ios_active_ring(now_ms);
     if (reg && kuku_rp_is_extension_alive(reg, now_ms)) {
         uint32_t pseq = kuku_rp_latest_preview_seq(reg);
         if (pseq > 0u) {
@@ -753,32 +1090,34 @@ static void kuku_ios_ingest_pixel_buffer(CVImageBufferRef img, uint32_t cg_orien
 }
 
 int kuku_ios_start_screen_capture(void) {
+    kuku_ios_ensure_loopback_bridge_started();
     if (kuku_ios_is_capturing()) {
         kuku_ios_request_keyframe();
         return 1;
     }
 
-    // Prefer system-wide ReplayKit Broadcast Upload Extension (`PlugIns/*.appex`) whenever bundled
-    // and App Group shared memory is accessible, so remote controllers see the ENTIRE iOS screen
-    // (Home Screen + all third-party apps) rather than KuKu Remote in-app views only.
+    // Always prefer the bundled system-wide ReplayKit Broadcast Upload Extension (`PlugIns/*.appex`)
+    // — backed by App Group `MAP_SHARED` memory OR automatic `127.0.0.1:17589` loopback fallback when
+    // Free Apple ID profiles strip App Groups — so controllers see the ENTIRE iOS screen (Home Screen
+    // + all third-party apps) instead of in-app views only.
     NSString *extBundleId = kuku_ios_find_broadcast_extension_bundle_id();
-    KukuRpSharedRegion *reg = kuku_ios_shared_ring();
-    if (extBundleId && reg) {
+    (void)kuku_ios_shared_ring();
+    if (extBundleId) {
         kuku_ios_present_broadcast_picker([extBundleId UTF8String]);
         if ([NSThread isMainThread]) {
             // Never spin `CFRunLoopRunInMode(kCFRunLoopDefaultMode, ...)` on the main thread:
             // nested runloop pumps re-enter `tao`'s `CFRunLoopObserver` (`handle_wakeup_transition`)
             // while `AppState` is mid-transition.
-            return kuku_rp_is_extension_alive(reg, kuku_rp_monotonic_ms()) ? 1 : 0;
+            return kuku_ios_is_capturing();
         }
         uint64_t deadlineMs = kuku_rp_monotonic_ms() + 25000ULL;
         while (kuku_rp_monotonic_ms() < deadlineMs) {
-            if (kuku_rp_is_extension_alive(reg, kuku_rp_monotonic_ms())) {
+            if (kuku_ios_is_capturing()) {
                 return 1;
             }
             usleep(100000);
         }
-        return kuku_rp_is_extension_alive(reg, kuku_rp_monotonic_ms()) ? 1 : 0;
+        return kuku_ios_is_capturing();
     }
 
     __block int started = 0;
@@ -839,11 +1178,22 @@ int kuku_ios_start_screen_capture(void) {
 }
 
 void kuku_ios_stop_screen_capture(void) {
-    KukuRpSharedRegion *reg = kuku_ios_shared_ring();
-    if (reg) {
-        kuku_rp_request_stop(reg);
-        kuku_post_darwin_notification((__bridge CFStringRef)@KUKU_RP_DARWIN_NOTIFY_REQ_STOP);
+    KukuRpSharedRegion *shared = kuku_ios_shared_ring();
+    if (shared) {
+        kuku_rp_request_stop(shared);
     }
+    os_unfair_lock_lock(&gIosRingMapLock);
+    KukuRpSharedRegion *local = gFallbackLocalRing;
+    os_unfair_lock_unlock(&gIosRingMapLock);
+    if (local) {
+        kuku_rp_request_stop(local);
+        kuku_rp_set_state(local, KUKU_RP_STATE_STOPPED, kuku_rp_monotonic_ms());
+    }
+    os_unfair_lock_lock(&gIosLoopbackLock);
+    gIosHintStopReq = 1u;
+    os_unfair_lock_unlock(&gIosLoopbackLock);
+    kuku_ios_push_loopback_control_hints();
+    kuku_post_darwin_notification((__bridge CFStringRef)@KUKU_RP_DARWIN_NOTIFY_REQ_STOP);
 
     kuku_ios_clear_inapp_capture_state(YES);
 
@@ -872,10 +1222,15 @@ int kuku_ios_take_rgba_frame(
     *out_len = 0;
 
     uint64_t now_ms = kuku_rp_monotonic_ms();
-    KukuRpSharedRegion *reg = kuku_ios_shared_ring();
+    KukuRpSharedRegion *reg = kuku_ios_active_ring(now_ms);
     if (reg && kuku_rp_is_extension_alive(reg, now_ms)) {
         if (after_seq == 0u) {
             (void)kuku_rp_request_idr(reg);
+            os_unfair_lock_lock(&gIosLoopbackLock);
+            gIosHintIdrReqSeq += 1u;
+            if (gIosHintIdrReqSeq == 0u) gIosHintIdrReqSeq = 1u;
+            os_unfair_lock_unlock(&gIosLoopbackLock);
+            kuku_ios_push_loopback_control_hints();
             kuku_post_darwin_notification((__bridge CFStringRef)@KUKU_RP_DARWIN_NOTIFY_REQ_IDR);
         }
         if (kuku_rp_read_preview_rgba(reg, after_seq, out_w, out_h, out_seq, out_ptr, out_len)) {
@@ -919,6 +1274,43 @@ static void kuku_ios_register_lifecycle_observers_on_main(void);
 static void kuku_ios_reapply_display_state_on_main(void);
 
 static int gPipDesiredEligible = 0;
+static AVAudioPlayer *sSilentKeepalivePlayer = nil;
+
+static NSData *kuku_ios_build_silent_wav_data(void) {
+    static NSData *sWav = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        const uint32_t sampleRate = 8000u;
+        const uint16_t numChannels = 1u;
+        const uint16_t bitsPerSample = 16u;
+        const uint32_t pcmBytes = sampleRate * (uint32_t)numChannels * ((uint32_t)bitsPerSample / 8u);
+        const uint32_t totalBytes = 44u + pcmBytes;
+        uint8_t *buf = (uint8_t *)calloc(1, (size_t)totalBytes);
+        if (buf) {
+            memcpy(buf + 0, "RIFF", 4);
+            uint32_t riffChunkSize = totalBytes - 8u;
+            memcpy(buf + 4, &riffChunkSize, 4);
+            memcpy(buf + 8, "WAVEfmt ", 8);
+            uint32_t fmtSize = 16u;
+            uint16_t audioFmt = 1u;
+            uint32_t byteRate = sampleRate * (uint32_t)numChannels * ((uint32_t)bitsPerSample / 8u);
+            uint16_t blockAlign = numChannels * (bitsPerSample / 8u);
+            memcpy(buf + 16, &fmtSize, 4);
+            memcpy(buf + 20, &audioFmt, 2);
+            memcpy(buf + 22, &numChannels, 2);
+            memcpy(buf + 24, &sampleRate, 4);
+            memcpy(buf + 28, &byteRate, 4);
+            memcpy(buf + 32, &blockAlign, 2);
+            memcpy(buf + 34, &bitsPerSample, 2);
+            memcpy(buf + 36, "data", 4);
+            memcpy(buf + 40, &pcmBytes, 4);
+            sWav = [NSData dataWithBytesNoCopy:buf length:(NSUInteger)totalBytes freeWhenDone:YES];
+        }
+    });
+    return sWav;
+}
+
+static void kuku_ios_sync_silent_host_keepalive_on_main(void);
 
 static void kuku_ios_apply_audio_session_for_pip_locked(BOOL exclusiveForPip) {
     AVAudioSession *session = [AVAudioSession sharedInstance];
@@ -938,13 +1330,53 @@ static void kuku_ios_apply_audio_session_for_pip_locked(BOOL exclusiveForPip) {
     [session setActive:YES error:&err];
 }
 
+static void kuku_ios_sync_silent_host_keepalive_on_main(void) {
+    int wantKeepalive = __atomic_load_n(&gDesiredHostBackgroundKeepalive, __ATOMIC_ACQUIRE);
+    if (wantKeepalive != 0) {
+        BOOL wantExclusive = __atomic_load_n(&gPipDesiredEligible, __ATOMIC_ACQUIRE) != 0;
+        kuku_ios_apply_audio_session_for_pip_locked(wantExclusive);
+        if (!sSilentKeepalivePlayer) {
+            NSData *wav = kuku_ios_build_silent_wav_data();
+            if (wav) {
+                NSError *err = nil;
+                AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithData:wav error:&err];
+                if (player) {
+                    player.numberOfLoops = -1;
+                    player.volume = 0.0f;
+                    [player prepareToPlay];
+                    sSilentKeepalivePlayer = player;
+                }
+            }
+        }
+        if (sSilentKeepalivePlayer && !sSilentKeepalivePlayer.isPlaying) {
+            [sSilentKeepalivePlayer play];
+        }
+    } else if (sSilentKeepalivePlayer && sSilentKeepalivePlayer.isPlaying) {
+        [sSilentKeepalivePlayer stop];
+    }
+}
+
+void kuku_ios_set_background_host_keepalive(int enabled) {
+    int normalized = (enabled != 0) ? 1 : 0;
+    __atomic_store_n(&gDesiredHostBackgroundKeepalive, normalized, __ATOMIC_RELEASE);
+    if (normalized != 0) {
+        kuku_ios_ensure_loopback_bridge_started();
+    }
+    kuku_run_on_main_async(^{
+        kuku_ios_register_lifecycle_observers_on_main();
+        kuku_ios_sync_silent_host_keepalive_on_main();
+    });
+}
+
 void kuku_ios_configure_audio_session(void) {
+    kuku_ios_ensure_loopback_bridge_started();
     @autoreleasepool {
         BOOL wantExclusive = __atomic_load_n(&gPipDesiredEligible, __ATOMIC_ACQUIRE) != 0;
         kuku_ios_apply_audio_session_for_pip_locked(wantExclusive);
     }
     kuku_run_on_main_async(^{
         kuku_ios_register_lifecycle_observers_on_main();
+        kuku_ios_sync_silent_host_keepalive_on_main();
     });
 }
 
@@ -1135,10 +1567,26 @@ static void kuku_ios_register_lifecycle_observers_on_main(void) {
                         [UIApplication sharedApplication].idleTimerDisabled = (wantAwake != 0) ? YES : NO;
                         BOOL wantExclusive = __atomic_load_n(&gPipDesiredEligible, __ATOMIC_ACQUIRE) != 0;
                         kuku_ios_apply_audio_session_for_pip_locked(wantExclusive);
+                        kuku_ios_sync_silent_host_keepalive_on_main();
                         if (sHapticLight) [sHapticLight prepare];
                         if (sHapticMedium) [sHapticMedium prepare];
                         if (sHapticRigid) [sHapticRigid prepare];
                         kuku_ios_reapply_display_state_on_main();
+                    }];
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(__unused NSNotification *note) {
+                        kuku_ios_sync_silent_host_keepalive_on_main();
+                    }];
+        [nc addObserverForName:AVAudioSessionInterruptionNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
+                        if (typeNum && [typeNum unsignedIntegerValue] == AVAudioSessionInterruptionTypeEnded) {
+                            kuku_ios_sync_silent_host_keepalive_on_main();
+                        }
                     }];
         [nc addObserverForName:UIApplicationDidReceiveMemoryWarningNotification
                         object:nil

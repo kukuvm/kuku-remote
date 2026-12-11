@@ -34,6 +34,10 @@ jobs:
       want_web_remote: ${{ steps.meta.outputs.want_web_remote }}
       want_macos: ${{ steps.meta.outputs.want_macos }}
       want_core_macos: ${{ steps.meta.outputs.want_core_macos }}
+      want_macos_arm64: ${{ steps.meta.outputs.want_macos_arm64 }}
+      want_core_macos_arm64: ${{ steps.meta.outputs.want_core_macos_arm64 }}
+      want_macos_x64: ${{ steps.meta.outputs.want_macos_x64 }}
+      want_core_macos_x64: ${{ steps.meta.outputs.want_core_macos_x64 }}
       want_ios: ${{ steps.meta.outputs.want_ios }}
       want_windows: ${{ steps.meta.outputs.want_windows }}
       want_core_windows: ${{ steps.meta.outputs.want_core_windows }}
@@ -86,10 +90,14 @@ jobs:
           print(f"tag={tag}")
           print(f"version={ver}")
           print(f"is_partial={'false' if 'all' in t else 'true'}")
-          print(f"want_ui={has('ui', 'macos', 'core', 'core-macos', 'windows', 'core-windows', 'linux', 'core-linux', 'android', 'android-full')}")
+          print(f"want_ui={has('ui', 'macos', 'macos-arm64', 'macos-x64', 'core', 'core-macos', 'core-macos-arm64', 'core-macos-x64', 'windows', 'core-windows', 'linux', 'core-linux', 'android', 'android-full')}")
           print(f"want_web_remote={has('web-remote')}")
           print(f"want_macos={has('macos')}")
           print(f"want_core_macos={has('macos', 'core', 'core-macos')}")
+          print(f"want_macos_arm64={has('macos', 'macos-arm64')}")
+          print(f"want_core_macos_arm64={has('macos', 'macos-arm64', 'core', 'core-macos', 'core-macos-arm64')}")
+          print(f"want_macos_x64={has('macos', 'macos-x64')}")
+          print(f"want_core_macos_x64={has('macos', 'macos-x64', 'core', 'core-macos', 'core-macos-x64')}")
           print(f"want_ios={has('ios')}")
           print(f"want_windows={has('windows')}")
           print(f"want_core_windows={has('windows', 'core', 'core-windows')}")
@@ -147,7 +155,7 @@ jobs:
   build-macos-arm64:
     name: macOS Apple Silicon (.dmg + CorePatch + Agent)
     needs: gate-and-ui
-    if: needs.gate-and-ui.outputs.want_core_macos == 'true'
+    if: needs.gate-and-ui.outputs.want_core_macos_arm64 == 'true'
     runs-on: macos-latest
     environment: release-signing
     steps:
@@ -192,7 +200,7 @@ jobs:
 
       - name: Build & sign KuKu Remote macOS (.dmg, CorePatch & Agent)
         env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
           COPYFILE_DISABLE: "1"
         run: |
           set -euo pipefail
@@ -212,6 +220,7 @@ jobs:
 
           ./node_modules/.bin/tauri build --bundles app --target aarch64-apple-darwin -c '{"build":{"beforeBuildCommand":""}}'
           APP_BUNDLE="target/aarch64-apple-darwin/release/bundle/macos/KuKu Remote.app"
+          install -m 0755 "target/aarch64-apple-darwin/release/kuku" "$APP_BUNDLE/Contents/MacOS/kuku"
           bash scripts/bundle-macos-kuku-mux.sh "$APP_BUNDLE"
           find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
           codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
@@ -219,7 +228,7 @@ jobs:
 
           tar -cf - -C "target/aarch64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-macos-arm64-${VER}.app.tar.gz"
 
-          if [[ "${{ needs.gate-and-ui.outputs.want_macos }}" == "true" ]]; then
+          if [[ "${{ needs.gate-and-ui.outputs.want_macos_arm64 }}" == "true" ]]; then
             KUKU_SKIP_APP_RESIGN=1 KUKU_APP_VERSION="$VER" bash scripts/package-remote-dmg.sh \
               "$APP_BUNDLE" \
               "out/KuKu-Remote-${VER}-arm64.dmg"
@@ -238,6 +247,102 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-arm64
+          path: out/*
+
+  build-macos-x64:
+    name: macOS Intel x64 (.dmg + CorePatch + Agent)
+    needs: gate-and-ui
+    if: needs.gate-and-ui.outputs.want_core_macos_x64 == 'true'
+    runs-on: macos-latest
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure Git credentials for private sibling repos (if configured)
+        env:
+          KUKU_OSS_READ_TOKEN: ${{ secrets.KUKU_OSS_READ_TOKEN }}
+        run: |
+          if [[ -n "${KUKU_OSS_READ_TOKEN:-}" ]]; then
+            git config --global url."https://x-access-token:${KUKU_OSS_READ_TOKEN}@github.com/kukuvm/".insteadOf "https://github.com/kukuvm/"
+          fi
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-x64
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: shared-frontend-dist
+          path: dist
+
+      - name: Import & verify pinned macOS Code Signing certificate
+        env:
+          KUKU_MACOS_CODESIGN_P12_B64: ${{ secrets.KUKU_MACOS_CODESIGN_P12_B64 }}
+          KUKU_MACOS_CODESIGN_PASS: ${{ secrets.KUKU_MACOS_CODESIGN_PASS }}
+        run: |
+          bash scripts/import-macos-ci-cert.sh
+
+      - name: Build & sign KuKu Remote macOS Intel x64 (.dmg, CorePatch & Agent)
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
+          COPYFILE_DISABLE: "1"
+        run: |
+          set -euo pipefail
+          VER="${{ needs.gate-and-ui.outputs.version }}"
+          echo "$VER" > VERSION
+          mkdir -p out
+          pnpm install --frozen-lockfile
+
+          cargo build --release --target x86_64-apple-darwin -p kuku-remote-agent -p kuku-cli
+          cp "target/x86_64-apple-darwin/release/kuku-remote-agent" "out/kuku-remote-agent-darwin-x64"
+          cp "target/x86_64-apple-darwin/release/kuku" "out/kuku-darwin-x64"
+          chmod 0755 "out/kuku-remote-agent-darwin-x64" "out/kuku-darwin-x64"
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.agent-cli" "out/kuku-remote-agent-darwin-x64"
+          codesign --force --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote.cli" "out/kuku-darwin-x64"
+          codesign --verify --strict "out/kuku-remote-agent-darwin-x64"
+          codesign --verify --strict "out/kuku-darwin-x64"
+
+          ./node_modules/.bin/tauri build --bundles app --target x86_64-apple-darwin -c '{"build":{"beforeBuildCommand":""}}'
+          APP_BUNDLE="target/x86_64-apple-darwin/release/bundle/macos/KuKu Remote.app"
+          install -m 0755 "target/x86_64-apple-darwin/release/kuku" "$APP_BUNDLE/Contents/MacOS/kuku"
+          bash scripts/bundle-macos-kuku-mux.sh "$APP_BUNDLE"
+          find "$APP_BUNDLE" \( -name '._*' -o -name '.DS_Store' \) -delete 2>/dev/null || true
+          codesign --force --deep --sign "$APPLE_SIGNING_IDENTITY" --identifier "com.kukuvm.remote" "$APP_BUNDLE"
+          codesign --verify --deep --strict "$APP_BUNDLE"
+
+          tar -cf - -C "target/x86_64-apple-darwin/release/bundle/macos" "KuKu Remote.app" | gzip -n -6 > "out/KuKu-Remote-macos-x64-${VER}.app.tar.gz"
+
+          if [[ "${{ needs.gate-and-ui.outputs.want_macos_x64 }}" == "true" ]]; then
+            KUKU_SKIP_APP_RESIGN=1 KUKU_APP_VERSION="$VER" bash scripts/package-remote-dmg.sh \
+              "$APP_BUNDLE" \
+              "out/KuKu-Remote-${VER}-x64.dmg"
+          fi
+
+      - name: Destroy ephemeral signing keychain
+        if: always()
+        run: |
+          if [[ -n "${KUKU_CI_TEMP_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$KUKU_CI_TEMP_KEYCHAIN" >/dev/null 2>&1 || true
+          fi
+          if [[ -n "${KUKU_CI_TEMP_SIGN_DIR:-}" ]]; then
+            rm -rf "$KUKU_CI_TEMP_SIGN_DIR" || true
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-x64
           path: out/*
 
   build-ios-arm64:
@@ -653,6 +758,7 @@ jobs:
     needs:
       - gate-and-ui
       - build-macos-arm64
+      - build-macos-x64
       - build-ios-arm64
       - build-windows-x64
       - build-linux-x64
@@ -662,6 +768,7 @@ jobs:
       always() &&
       needs.gate-and-ui.result == 'success' && (
         needs.build-macos-arm64.result == 'success' ||
+        needs.build-macos-x64.result == 'success' ||
         needs.build-ios-arm64.result == 'success' ||
         needs.build-windows-x64.result == 'success' ||
         needs.build-linux-x64.result == 'success' ||
@@ -670,6 +777,7 @@ jobs:
         (
           (needs.gate-and-ui.outputs.want_ui == 'true' || needs.gate-and-ui.outputs.want_web_remote == 'true') &&
           needs.build-macos-arm64.result == 'skipped' &&
+          needs.build-macos-x64.result == 'skipped' &&
           needs.build-ios-arm64.result == 'skipped' &&
           needs.build-windows-x64.result == 'skipped' &&
           needs.build-linux-x64.result == 'skipped' &&

@@ -140,6 +140,12 @@ export function localizeRemoteError(err: unknown, t: TranslateFn): string {
   if (raw.includes("VIRTUAL_DISPLAY_LIMIT_REACHED")) {
     return t("stage.errVirtualDisplayLimit");
   }
+  if (raw.includes("VIRTUAL_DISPLAY_AUTO_FETCH_FAILED")) {
+    return t("stage.errVirtualDisplayAutoFetchFailed");
+  }
+  if (raw.includes("VIRTUAL_DISPLAY_AUTO_INSTALL_FAILED")) {
+    return t("stage.errVirtualDisplayAutoInstallFailed");
+  }
   if (
     raw.includes("VIRTUAL_DISPLAY_IDD_MISSING") ||
     raw.includes("VIRTUAL_DISPLAY_DRIVER_MISSING")

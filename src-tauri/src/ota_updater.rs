@@ -2025,7 +2025,10 @@ pub fn launch_windows_installer_elevated_or_direct(
 }
 
 #[cfg(target_os = "windows")]
-fn run_elevated_windows_helper_and_wait(exe_path: &Path, params: &str) -> Result<(), String> {
+pub(crate) fn run_elevated_windows_helper_and_wait(
+    exe_path: &Path,
+    params: &str,
+) -> Result<(), String> {
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
@@ -2376,6 +2379,70 @@ fn apply_windows_core_patch_in_place(
     Ok(())
 }
 
+/// Validates that a macOS Mach-O executable header (`MH_MAGIC_64` or Universal `FAT_MAGIC` / `FAT_MAGIC_64`)
+/// contains a slice runnable on `expected_arch` (`"x86_64"` or `"aarch64"`), preventing cross-architecture
+/// CorePatch packages from ever overwriting `/Applications/KuKu Remote.app`.
+#[cfg(any(target_os = "macos", test))]
+fn verify_macho_header_for_arch(hdr: &[u8], expected_arch: &str) -> Result<(), String> {
+    const CPU_TYPE_X86_64: u32 = 0x0100_0007;
+    const CPU_TYPE_ARM64: u32 = 0x0100_000C;
+
+    let want_cpu = match expected_arch {
+        "x86_64" => CPU_TYPE_X86_64,
+        "aarch64" | "arm64" => CPU_TYPE_ARM64,
+        other => return Err(format!("不支持的 macOS 目标架构校验: {other}")),
+    };
+    if hdr.len() < 8 {
+        return Err("macOS 更新包主程序文件头不完整".into());
+    }
+    let magic_be = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let magic_le = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+
+    // Thin 64-bit Mach-O (`MH_MAGIC_64` little-endian `0xFEEDFACF`)
+    if magic_le == 0xFEED_FACF {
+        let cpu = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        if cpu == want_cpu {
+            return Ok(());
+        }
+        return Err(format!(
+            "macOS 更新包 CPU 架构不匹配（当前需要 {expected_arch}，包内 cputype=0x{cpu:08x}），已拦截替换"
+        ));
+    }
+
+    // Universal Fat Mach-O (`FAT_MAGIC = 0xCAFEBABE`, 20-byte `fat_arch`; `FAT_MAGIC_64 = 0xCAFEBABF`, 32-byte `fat_arch_64`)
+    if magic_be == 0xCAFE_BABE || magic_be == 0xCAFE_BABF {
+        let nfat = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+        let stride = if magic_be == 0xCAFE_BABF { 32usize } else { 20usize };
+        if nfat == 0 || nfat > 16 || hdr.len() < 8 + nfat * stride {
+            return Err("macOS Universal 二进制架构表无效或不完整".into());
+        }
+        for idx in 0..nfat {
+            let off = 8 + idx * stride;
+            let cpu = u32::from_be_bytes([hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]]);
+            if cpu == want_cpu {
+                return Ok(());
+            }
+        }
+        return Err(format!(
+            "macOS Universal 更新包未包含当前 {expected_arch} 架构切片，已拦截替换"
+        ));
+    }
+
+    Err("macOS 更新包主程序不是有效的 64 位 Mach-O 可执行文件".into())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_macho_file_matches_current_arch(bin_path: &Path) -> Result<(), String> {
+    use std::io::Read;
+    let mut f = fs::File::open(bin_path)
+        .map_err(|e| format!("读取新版 macOS 主程序架构头失败: {e}"))?;
+    let mut buf = [0u8; 520];
+    let n = f
+        .read(&mut buf)
+        .map_err(|e| format!("读取新版 macOS 主程序头部字节失败: {e}"))?;
+    verify_macho_header_for_arch(&buf[..n], std::env::consts::ARCH)
+}
+
 #[cfg(target_os = "macos")]
 fn apply_macos_core_patch_in_place(
     app: &tauri::AppHandle,
@@ -2423,6 +2490,10 @@ fn apply_macos_core_patch_in_place(
     if !staged_app.is_dir() || !staged_bin.is_file() {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err("macOS 更新包内未找到有效的 KuKu Remote.app".into());
+    }
+    if let Err(arch_err) = verify_macho_file_matches_current_arch(&staged_bin) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(arch_err);
     }
 
     // Fast offline Mach-O CodeDirectory verification (`<30ms`, 0 `ocsp.apple.com` network stall!):
@@ -3436,5 +3507,31 @@ mod tests {
             .expect("OTA HTTP client (proxy-aware) must build with preconfigured webpki-roots TLS");
         let _c_direct = build_ota_http_client(true)
             .expect("OTA HTTP client (direct) must build with preconfigured webpki-roots TLS");
+    }
+
+    #[test]
+    fn verify_macho_header_enforces_exact_intel_x64_and_arm64_architecture_safety() {
+        // Thin x86_64 (`MH_MAGIC_64` LE + `CPU_TYPE_X86_64 = 0x01000007` LE)
+        let mut thin_x64 = [0u8; 32];
+        thin_x64[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+        thin_x64[4..8].copy_from_slice(&0x0100_0007u32.to_le_bytes());
+        assert!(verify_macho_header_for_arch(&thin_x64, "x86_64").is_ok());
+        assert!(verify_macho_header_for_arch(&thin_x64, "aarch64").is_err());
+
+        // Thin arm64 (`MH_MAGIC_64` LE + `CPU_TYPE_ARM64 = 0x0100000C` LE)
+        let mut thin_arm64 = [0u8; 32];
+        thin_arm64[0..4].copy_from_slice(&0xFEED_FACFu32.to_le_bytes());
+        thin_arm64[4..8].copy_from_slice(&0x0100_000Cu32.to_le_bytes());
+        assert!(verify_macho_header_for_arch(&thin_arm64, "aarch64").is_ok());
+        assert!(verify_macho_header_for_arch(&thin_arm64, "x86_64").is_err());
+
+        // Universal Fat binary (`FAT_MAGIC = 0xCAFEBABE` BE + 2 slices: x86_64 & arm64)
+        let mut fat_univ = [0u8; 64];
+        fat_univ[0..4].copy_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        fat_univ[4..8].copy_from_slice(&2u32.to_be_bytes());
+        fat_univ[8..12].copy_from_slice(&0x0100_0007u32.to_be_bytes());
+        fat_univ[28..32].copy_from_slice(&0x0100_000Cu32.to_be_bytes());
+        assert!(verify_macho_header_for_arch(&fat_univ, "x86_64").is_ok());
+        assert!(verify_macho_header_for_arch(&fat_univ, "aarch64").is_ok());
     }
 }

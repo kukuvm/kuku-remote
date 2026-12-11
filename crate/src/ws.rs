@@ -813,8 +813,8 @@ async fn connect_v4_fallback_virtual_or_os(
     }
 }
 
-const ECMP_RACE_WIDTH_WAN: usize = 8;
-const ECMP_RACE_WIDTH_LAN: usize = 4;
+const ECMP_RACE_WIDTH_WAN: usize = 2;
+const ECMP_RACE_WIDTH_LAN: usize = 1;
 const ECMP_FAST_PATH_TARGET: Duration = Duration::from_millis(15);
 const ECMP_RERACE_CEILING: Duration = Duration::from_millis(180);
 

@@ -103,9 +103,10 @@
 | 平台 | 安装包文件 | 说明 |
 |---|---|---|
 | **Windows 10/11 (x64)** | `KuKu-Remote-windows-x64-setup.exe` / `.msi` | 含主控 + DXGI/HDR 被控 + 登录前服务与 UAC 穿透 |
-| **macOS 13+ (Apple Silicon)** | `KuKu-Remote-<ver>-arm64.dmg` | 固定证书签名，升级覆盖不丢失录屏与辅助功能权限 |
+| **macOS 12.3+ (Apple Silicon)** | `KuKu-Remote-<ver>-arm64.dmg` | 固定证书签名，升级覆盖不丢失录屏与辅助功能权限 |
+| **macOS 12.3+ (Intel x64)** | `KuKu-Remote-<ver>-x64.dmg` | 原生支持 Intel 芯片 Mac（Monterey 12.3+），固定证书签名保权限 |
 | **Linux 桌面版 (x64)** | `KuKu-Remote-linux-x86_64.AppImage` / `.deb` | 跨端主控 + 远程终端 / 文件管理 / MCP |
-| **Linux / macOS 无桌面服务器** | `kuku-remote-agent-linux-{x86_64,aarch64}` | 单文件免安装守护端，一行命令接入远程终端与文件管理 |
+| **Linux / macOS 无桌面服务器** | `kuku-remote-agent-linux-{x86_64,aarch64}` / `darwin-{arm64,x64}` | 单文件免安装守护端，一行命令接入远程终端与文件管理 |
 | **Android 10+ (`arm64-v8a`)** | `full`（全功能）/ `controller`（纯主控）/ `agent`（纯被控） | 固定签名 SHA-256 指纹见 [`SECURITY.md`](./SECURITY.md) |
 | **iOS / iPadOS 15+** | `KuKu-Remote-ios-arm64-unsigned.ipa` | VideoToolbox 硬解 + 桌面矩阵小组件（支持自签工具安装） |
 

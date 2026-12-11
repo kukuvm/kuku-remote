@@ -215,7 +215,7 @@ pub async fn probe_multi_edge_udp_and_nat(
     crate::discovery::disable_windows_udp_connreset_tokio(&sock);
     let t0 = Instant::now();
     let mut pending: Vec<(u64, String, SocketAddr, Instant)> = Vec::new();
-    for (idx, url) in ws_urls.iter().take(5).enumerate() {
+    for (idx, url) in ws_urls.iter().take(16).enumerate() {
         let port = crate::udp_fast::parse_relay_ws_info(&format!(
             "{}/v1/relay/probe?token=x",
             url.trim().trim_end_matches('/')

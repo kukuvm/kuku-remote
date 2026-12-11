@@ -18,6 +18,7 @@ import {
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
 import type { DeviceUserMetaMap } from "../utils/deviceMetadata";
+import { isHostOnLan } from "../utils/lanTransport";
 import { SwipeableDeviceRow } from "./SwipeableDeviceRow";
 import {
   GroupFolderIcon,
@@ -25,6 +26,7 @@ import {
   MacHostIcon,
   OfflineScreenArt,
   PhoneDeviceIcon,
+  RemoteAssistPlusIcon,
   SearchIcon,
   WirelessSecondDisplayIcon,
 } from "./Icons";
@@ -139,7 +141,8 @@ function transportBadgeText(
   t: (k: string) => string,
   kind: TransportPathKind,
   rttMs: number,
-  onlyRtt = false
+  onlyRtt = false,
+  isLan = false
 ): string {
   const ms = Math.max(1, rttMs);
   if (onlyRtt) {
@@ -150,6 +153,8 @@ function transportBadgeText(
       ? t("hosts.pathSelfHosted")
       : kind === "official_relay"
       ? t("hosts.pathOfficialRelay")
+      : isLan
+      ? t("hosts.pathLanDirect")
       : t("hosts.pathDirectP2p");
   return `${lbl} · ${ms}ms`;
 }
@@ -586,10 +591,13 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
           <button
             type="button"
             className="kr-btn primary"
+            title={t("mobile.addDeviceBtn")}
+            aria-label={t("mobile.addDeviceBtn")}
             onClick={onOpenAddModal}
-            style={{ height: 36, padding: "0 11px", flexShrink: 0 }}
+            style={{ height: 36, padding: "0 10px", gap: 4, flexShrink: 0 }}
           >
-            {t("hosts.passwordConnectQuickBtn")}
+            <RemoteAssistPlusIcon size={14} />
+            <span>{t("mobile.addDeviceShortBtn")}</span>
           </button>
           {hasWirelessSecondDisplayTarget && onOpenWirelessSecondDisplay && (
             <button
@@ -719,7 +727,13 @@ export function DeviceDashboard(props: DeviceDashboardProps) {
               const hostName = entry.kind === "connected" ? entry.host.host_name : entry.node.display_name;
               const subLine =
                 entry.kind === "connected"
-                  ? transportBadgeText(t, entry.host.transport_kind, entry.host.rtt_ms, isMobile)
+                  ? transportBadgeText(
+                      t,
+                      entry.host.transport_kind,
+                      entry.host.rtt_ms,
+                      isMobile,
+                      isHostOnLan(entry.host)
+                    )
                   : entry.node.online
                   ? t("hosts.targetsCount", { count: entry.node.targets.length })
                   : t("hosts.nodeOffline");

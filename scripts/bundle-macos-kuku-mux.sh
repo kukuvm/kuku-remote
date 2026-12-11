@@ -27,20 +27,40 @@ if [[ ! -d "$APP_PATH/Contents/MacOS" ]]; then
   exit 1
 fi
 
+MACOS_DIR="$APP_PATH/Contents/MacOS"
+MAIN_APP_BIN="$MACOS_DIR/kuku-remote-app"
+APP_ARCH=""
+if [[ -f "$MAIN_APP_BIN" ]] && command -v lipo >/dev/null 2>&1; then
+  APP_ARCH="$(lipo -archs "$MAIN_APP_BIN" 2>/dev/null | awk '{print $1}')"
+fi
+
+bin_has_required_arch() {
+  local cand_bin="$1"
+  if [[ -z "$APP_ARCH" ]] || ! command -v lipo >/dev/null 2>&1; then
+    return 0
+  fi
+  local archs
+  archs="$(lipo -archs "$cand_bin" 2>/dev/null || true)"
+  [[ " $archs " == *" $APP_ARCH "* ]]
+}
+
 SRC_MUX=""
 for cand in "${KUKU_MUX_SOURCE_BIN:-}" "/opt/homebrew/bin/tmux" "/usr/local/bin/tmux"; do
   if [[ -n "$cand" && -x "$cand" ]]; then
-    SRC_MUX="$cand"
-    break
+    if bin_has_required_arch "$cand"; then
+      SRC_MUX="$cand"
+      break
+    else
+      echo "INFO: Skipping $cand (arch '$(lipo -archs "$cand" 2>/dev/null || echo unknown)' != required '$APP_ARCH')." >&2
+    fi
   fi
 done
 
 if [[ -z "$SRC_MUX" ]]; then
-  echo "WARN: No local tmux binary found to bundle as kuku-mux; skipping bundle step." >&2
+  echo "WARN: No local tmux binary matching arch '${APP_ARCH:-host}' found to bundle as kuku-mux; skipping bundle step (runtime falls back to system tmux or native PTY)." >&2
   exit 0
 fi
 
-MACOS_DIR="$APP_PATH/Contents/MacOS"
 FW_DIR="$APP_PATH/Contents/Frameworks"
 TI_DIR="$APP_PATH/Contents/Resources/kuku-mux/terminfo"
 DEST_MUX="$MACOS_DIR/kuku-mux"
@@ -60,6 +80,10 @@ copy_and_rewrite_deps() {
     if [[ -f "$dep" ]]; then
       local base
       base="$(basename "$dep")"
+      if ! bin_has_required_arch "$dep"; then
+        echo "ERROR: Dependent dylib $dep does not contain required architecture '$APP_ARCH'!" >&2
+        exit 1
+      fi
       if [[ ! -f "$FW_DIR/$base" ]]; then
         cp -fL "$dep" "$FW_DIR/$base"
         chmod 755 "$FW_DIR/$base"
@@ -105,5 +129,12 @@ for dylib in "$FW_DIR"/*.dylib; do
 done
 codesign --force --sign "$SIGN_IDENTITY" "$DEST_MUX"
 
-VER_OUT="$("$DEST_MUX" -V)"
-echo "==> Bundled self-contained kuku-mux ($VER_OUT) into $APP_PATH"
+HOST_UNAME_M="$(uname -m)"
+if [[ -z "$APP_ARCH" || "$HOST_UNAME_M" == "$APP_ARCH" ]]; then
+  VER_OUT="$("$DEST_MUX" -V)"
+elif VER_TRY="$("$DEST_MUX" -V 2>/dev/null)"; then
+  VER_OUT="$VER_TRY"
+else
+  VER_OUT="cross-${APP_ARCH}"
+fi
+echo "==> Bundled self-contained kuku-mux ($VER_OUT, arch=${APP_ARCH:-$HOST_UNAME_M}) into $APP_PATH"

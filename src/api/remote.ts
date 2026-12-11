@@ -349,31 +349,43 @@ export const remoteApi = {
     language?: string | null;
     theme?: string | null;
     prefer_official_relay_only?: boolean;
+    keep_connection_on_stage_exit?: boolean;
+    mobile_auto_pip_on_background?: boolean;
   }> {
     return invoke<{
       language?: string | null;
       theme?: string | null;
       prefer_official_relay_only?: boolean;
+      keep_connection_on_stage_exit?: boolean;
+      mobile_auto_pip_on_background?: boolean;
     }>("get_ui_preferences");
   },
 
   syncUiPreferences(
     language?: string | null,
     theme?: string | null,
-    preferOfficialRelayOnly?: boolean | null
+    preferOfficialRelayOnly?: boolean | null,
+    keepConnectionOnStageExit?: boolean | null,
+    mobileAutoPipOnBackground?: boolean | null
   ): Promise<{
     language?: string | null;
     theme?: string | null;
     prefer_official_relay_only?: boolean;
+    keep_connection_on_stage_exit?: boolean;
+    mobile_auto_pip_on_background?: boolean;
   }> {
     return invoke<{
       language?: string | null;
       theme?: string | null;
       prefer_official_relay_only?: boolean;
+      keep_connection_on_stage_exit?: boolean;
+      mobile_auto_pip_on_background?: boolean;
     }>("sync_ui_preferences", {
       language: language ?? null,
       theme: theme ?? null,
       preferOfficialRelayOnly: preferOfficialRelayOnly ?? null,
+      keepConnectionOnStageExit: keepConnectionOnStageExit ?? null,
+      mobileAutoPipOnBackground: mobileAutoPipOnBackground ?? null,
     });
   },
 
@@ -488,7 +500,8 @@ export const remoteApi = {
     securityPin?: string | null,
     selfHostedRelayId?: string | null,
     preferredOfficialNodeId?: string | null,
-    forceReconnect = false
+    forceReconnect = false,
+    autoReconnect = false
   ): Promise<ConnectedHostView> {
     return invoke<ConnectedHostView>("smart_connect_mesh_node", {
       node,
@@ -500,6 +513,7 @@ export const remoteApi = {
           ? preferredOfficialNodeId.trim()
           : null,
       forceReconnect,
+      autoReconnect,
     });
   },
 
@@ -521,12 +535,14 @@ export const remoteApi = {
   connectRemoteHost(
     addr: string,
     securityPin: string | null,
-    remember = true
+    remember = true,
+    autoReconnect = false
   ): Promise<ConnectedHostView> {
     return invoke<ConnectedHostView>("connect_remote_host", {
       addr,
       securityPin: securityPin && securityPin.trim() ? securityPin.trim() : null,
       remember,
+      autoReconnect,
     });
   },
 

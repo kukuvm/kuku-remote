@@ -197,11 +197,13 @@ static SCStreamConfiguration *kuku_build_scstream_config(
         cfg.captureResolution = SCCaptureResolutionBest;
 #pragma clang diagnostic pop
     }
-    // Virtual pre-mute system audio capture (unaffected by macOS output mute / speaker volume!)
-    cfg.capturesAudio = YES;
-    cfg.sampleRate = 48000;
-    cfg.channelCount = 2;
-    cfg.excludesCurrentProcessAudio = YES;
+    // Virtual pre-mute system audio capture (macOS 13.0+; gracefully skipped on macOS 12.3–12.7 Monterey Intel/M1 Macs)
+    if (@available(macOS 13.0, *)) {
+        cfg.capturesAudio = YES;
+        cfg.sampleRate = 48000;
+        cfg.channelCount = 2;
+        cfg.excludesCurrentProcessAudio = YES;
+    }
     cfg.queueDepth = 5;
     cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)(fps >= 10 ? fps : 60));
     return cfg;
@@ -1097,14 +1099,16 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
     if (!sampleBuffer || !CMSampleBufferIsValid(sampleBuffer)) {
         return;
     }
-    if (type == SCStreamOutputTypeAudio) {
-        os_unfair_lock_lock(&_lock);
-        BOOL validStream = (_active && stream == _stream);
-        os_unfair_lock_unlock(&_lock);
-        if (validStream) {
-            [self handleAudioSampleBuffer:sampleBuffer];
+    if (@available(macOS 13.0, *)) {
+        if (type == SCStreamOutputTypeAudio) {
+            os_unfair_lock_lock(&_lock);
+            BOOL validStream = (_active && stream == _stream);
+            os_unfair_lock_unlock(&_lock);
+            if (validStream) {
+                [self handleAudioSampleBuffer:sampleBuffer];
+            }
+            return;
         }
-        return;
     }
     if (type != SCStreamOutputTypeScreen) {
         return;
@@ -1573,8 +1577,10 @@ int kuku_macos_capture_start(uint32_t display_id, uint32_t max_w, uint32_t max_h
                 dispatch_semaphore_signal(sem);
                 return;
             }
-            NSError *audioAddErr = nil;
-            [stream addStreamOutput:cap type:SCStreamOutputTypeAudio sampleHandlerQueue:cap->_audioQueue error:&audioAddErr];
+            if (@available(macOS 13.0, *)) {
+                NSError *audioAddErr = nil;
+                [stream addStreamOutput:cap type:SCStreamOutputTypeAudio sampleHandlerQueue:cap->_audioQueue error:&audioAddErr];
+            }
 
             // Pre-arm stream state BEFORE `startCaptureWithCompletionHandler:` so if `SCStream` delivers
             // its very first `CMSampleBuffer` on `_sampleQueue` microseconds before the completion block

@@ -24,6 +24,7 @@ import {
   type AssignableDeviceSummary,
 } from "../utils/deviceGroups";
 import { GroupFolderIcon, KukuLogo, SearchIcon, WirelessSecondDisplayIcon } from "./Icons";
+import { isHostOnLan } from "../utils/lanTransport";
 import { isDesktopTargetSecondDisplayEligible, isMeshNodeSecondDisplayEligible } from "./WirelessSecondDisplayModal";
 import {
   BentoDeviceHomeView,
@@ -1872,7 +1873,9 @@ export function DesktopSplitHome(props: DesktopSplitHomeProps) {
                                 <span>·</span>
                                 <span>
                                   {selectedItem.host.transport_kind === "direct_p2p"
-                                    ? t("hosts.pathDirectP2p")
+                                    ? isHostOnLan(selectedItem.host)
+                                      ? t("hosts.pathLanDirect")
+                                      : t("hosts.pathDirectP2p")
                                     : selectedItem.host.transport_kind === "self_hosted_relay"
                                     ? t("hosts.pathSelfHosted")
                                     : t("hosts.pathOfficialRelay")}

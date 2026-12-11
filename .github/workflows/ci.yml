@@ -55,7 +55,7 @@ jobs:
           print(f"targets={targets}")
           print("run_frontend=true")
           print(f"run_linux_android={has('linux', 'core', 'core-linux', 'android', 'android-full', 'ui', 'web-remote')}")
-          print(f"run_macos={has('macos', 'core', 'core-macos')}")
+          print(f"run_macos={has('macos', 'macos-arm64', 'macos-x64', 'core', 'core-macos', 'core-macos-arm64', 'core-macos-x64')}")
           print(f"run_windows={has('windows', 'core', 'core-windows')}")
           PY
 
@@ -154,7 +154,7 @@ jobs:
           cargo clippy -p kuku-remote-app --target aarch64-linux-android --no-default-features --features role-agent,community-build -- -D warnings
 
   macos-check:
-    name: macOS Apple Silicon Clippy (-D warnings)
+    name: macOS Apple Silicon & Intel x64 Clippy (-D warnings)
     needs: gate
     if: needs.gate.outputs.run_macos == 'true'
     runs-on: macos-latest
@@ -170,6 +170,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
       - uses: pnpm/action-setup@v4
         with:
@@ -177,10 +178,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - run: |
+      - env:
+          MACOSX_DEPLOYMENT_TARGET: "12.3"
+        run: |
           pnpm install --frozen-lockfile
           pnpm run build
           cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --target x86_64-apple-darwin -p kuku-remote -p kuku-remote-app -p kuku-remote-agent -p kuku-cli --all-targets -- -D warnings
 
   windows-check:
     name: Windows x64 MSVC Clippy (-D warnings)

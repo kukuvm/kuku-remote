@@ -1392,6 +1392,8 @@ const UAC_OP_CAPTURE: u8 = 0x01;
 const UAC_OP_INPUT: u8 = 0x02;
 #[cfg(target_os = "windows")]
 const UAC_OP_COMBO: u8 = 0x03;
+#[cfg(target_os = "windows")]
+const UAC_OP_VDD_PROVISION: u8 = 0x04;
 
 #[cfg(target_os = "windows")]
 fn uac_bridge_endpoint_path() -> PathBuf {
@@ -1467,6 +1469,16 @@ pub fn uac_protected_pids() -> Vec<u32> {
         }
     }
     out
+}
+
+#[cfg(target_os = "windows")]
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UacVddProvisionReqPayload {
+    extracted_dir: String,
+    width: u32,
+    height: u32,
+    refresh_rate: u32,
+    desired_count: u32,
 }
 
 #[cfg(target_os = "windows")]
@@ -1991,6 +2003,30 @@ pub fn run_windows_uac_desktop_worker(desktop_name: &str, supervisor_pid: u32) {
                             break;
                         }
                     }
+                    UAC_OP_VDD_PROVISION => {
+                        let res = serde_json::from_slice::<UacVddProvisionReqPayload>(&payload)
+                            .map_err(|e| format!("invalid vdd payload: {e}"))
+                            .and_then(|req| {
+                                crate::win_vdd::handle_elevated_vdd_cli_provision(
+                                    &req.extracted_dir,
+                                    req.width,
+                                    req.height,
+                                    req.refresh_rate,
+                                    req.desired_count,
+                                )
+                            });
+                        let (tag, msg) = match res {
+                            Ok(()) => (0x01u8, String::new()),
+                            Err(e) => (0x00u8, e),
+                        };
+                        let mb = msg.as_bytes();
+                        let mut rhdr = [0u8; 5];
+                        rhdr[0] = tag;
+                        rhdr[1..5].copy_from_slice(&(mb.len() as u32).to_le_bytes());
+                        if stream.write_all(&rhdr).is_err() || stream.write_all(mb).is_err() {
+                            break;
+                        }
+                    }
                     _ => break,
                 }
             }
@@ -2231,6 +2267,58 @@ pub fn uac_bridge_send_key_combo(combo: &str) -> Option<Result<String, String>> 
             Ok(Err(s))
         }
     })
+}
+
+#[cfg(target_os = "windows")]
+pub fn uac_bridge_provision_vdd(
+    extracted_dir: &str,
+    width: u32,
+    height: u32,
+    refresh_rate: u32,
+    desired_count: u32,
+) -> Option<Result<(), String>> {
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+
+    let (port, token, _) = load_uac_bridge_endpoint()?;
+    let payload = serde_json::to_vec(&UacVddProvisionReqPayload {
+        extracted_dir: extracted_dir.to_owned(),
+        width,
+        height,
+        refresh_rate,
+        desired_count,
+    })
+    .ok()?;
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
+    let mut stream = TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(200)).ok()?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(25)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+
+    let mut req_hdr = [0u8; 5];
+    req_hdr[0] = UAC_OP_VDD_PROVISION;
+    req_hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+
+    stream.write_all(&token).ok()?;
+    stream.write_all(&req_hdr).ok()?;
+    stream.write_all(&payload).ok()?;
+
+    let mut rhdr = [0u8; 5];
+    stream.read_exact(&mut rhdr).ok()?;
+    let mlen = u32::from_le_bytes([rhdr[1], rhdr[2], rhdr[3], rhdr[4]]) as usize;
+    if mlen > 16_384 {
+        return None;
+    }
+    let mut msg = vec![0u8; mlen];
+    if mlen > 0 {
+        stream.read_exact(&mut msg).ok()?;
+    }
+    if rhdr[0] == 0x01 {
+        Some(Ok(()))
+    } else {
+        Some(Err(String::from_utf8_lossy(&msg).into_owned()))
+    }
 }
 
 #[cfg(test)]

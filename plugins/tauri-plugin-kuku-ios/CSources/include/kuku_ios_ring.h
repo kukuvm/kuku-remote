@@ -52,6 +52,28 @@ extern "C" {
 #define KUKU_RP_CODEC_H264              0u
 #define KUKU_RP_CODEC_HEVC              1u
 
+/*
+ * Zero-entitlement localhost loopback fallback (`127.0.0.1:17589`) used automatically whenever a
+ * Free Apple ID / sideloader strips App Group entitlements (`com.apple.security.application-groups`).
+ */
+#define KUKU_RP_LOOPBACK_PORT           17589u
+#define KUKU_RP_LOOPBACK_MAGIC          0x4B52504Cu /* "KRPL" */
+#define KUKU_RP_PKT_HEARTBEAT           1u
+#define KUKU_RP_PKT_ANNEXB_FRAME        2u
+#define KUKU_RP_PKT_PREVIEW_NV12        3u
+#define KUKU_RP_PKT_CONTROL_HINTS       4u
+
+typedef struct __attribute__((aligned(4))) {
+    uint32_t magic;
+    uint32_t pkt_type;
+    uint32_t payload_len;
+    uint32_t arg0;
+    uint32_t arg1;
+    uint32_t arg2;
+    uint32_t arg3;
+    uint32_t arg4;
+} KukuRpLoopbackPktHeader;
+
 typedef struct __attribute__((aligned(64))) {
     uint32_t magic;
     uint32_t version;

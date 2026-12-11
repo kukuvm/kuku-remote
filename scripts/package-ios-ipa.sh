@@ -222,6 +222,27 @@ EOF
   plutil -convert binary1 "$EXT_PLIST"
 fi
 
+# Generate shared App Group entitlements plist (`group.com.kukuvm.remote`) and embed into Mach-O
+# `LC_CODE_SIGNATURE` so TrollStore (iOS 14-17) grants App Group shared memory directly and
+# sideload signers (AltStore, SideStore, Feather, ESign, Sideloadly) detect & remap the App Group.
+IOS_ENTITLEMENTS="$STAGE_DIR/kuku-ios.entitlements"
+cat > "$IOS_ENTITLEMENTS" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.application-groups</key>
+  <array>
+    <string>group.com.kukuvm.remote</string>
+  </array>
+</dict>
+</plist>
+EOF
+plutil -lint "$IOS_ENTITLEMENTS"
+if [ -d "$APP_DIR/PlugIns/KukuReplayKitBroadcast.appex" ]; then
+  /usr/bin/codesign --force --sign - --entitlements "$IOS_ENTITLEMENTS" --timestamp=none "$APP_DIR/PlugIns/KukuReplayKitBroadcast.appex"
+fi
+
 # Compile LaunchScreen.storyboard -> LaunchScreen.storyboardc when ibtool is initialized;
 # otherwise switch to Apple's official iOS 14+ UILaunchScreen dict (eliminates UIKit missing-NIB crash!).
 LAUNCH_COMPILED=0
@@ -310,9 +331,13 @@ if [ -d "$APPLE_GEN/assets" ]; then
 fi
 printf 'APPL????' > "$APP_DIR/PkgInfo"
 
+echo "==> Embedding App Group entitlements into KuKu Remote.app..."
+/usr/bin/codesign --force --sign - --entitlements "$IOS_ENTITLEMENTS" --timestamp=none "$APP_DIR"
+
 echo "==> Verifying ARM64 Mach-O binary & bundle contents..."
 file "$APP_DIR/KuKu Remote"
 lipo -info "$APP_DIR/KuKu Remote"
+/usr/bin/codesign -d --entitlements - "$APP_DIR" >/dev/null
 
 mkdir -p "$(dirname "$OUT_IPA")"
 rm -f "$OUT_IPA"

@@ -1086,6 +1086,23 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (windowView.kind !== "main") return;
+    void remoteApi
+      .syncUiPreferences(
+        null,
+        null,
+        null,
+        stageShortcutPrefs.keepConnectionOnStageExit,
+        stageShortcutPrefs.mobileAutoPipOnBackground
+      )
+      .catch(() => {});
+  }, [
+    windowView.kind,
+    stageShortcutPrefs.keepConnectionOnStageExit,
+    stageShortcutPrefs.mobileAutoPipOnBackground,
+  ]);
+
+  useEffect(() => {
     if (typeof navigator === "undefined" || !/Android/i.test(navigator.userAgent)) return;
     const winInsets = (
       window as Window & {
@@ -1341,10 +1358,17 @@ export default function App() {
     }
     if (miniPipOpen) {
       setMiniPipOpen(false);
+      if (!stageShortcutPrefsRef.current.keepConnectionOnStageExit && activeHost) {
+        disconnectHostCleanly(activeHost.host_id);
+      }
       return "handled";
     }
     if (activeSection !== "devices") {
+      const leavingStage = activeSection === "stage";
       setCssRotated90(false);
+      if (leavingStage && !stageShortcutPrefsRef.current.keepConnectionOnStageExit && activeHost) {
+        disconnectHostCleanly(activeHost.host_id);
+      }
       setActiveSection("devices");
       return "handled";
     }
@@ -1766,6 +1790,9 @@ export default function App() {
     }
   }, [windowView.kind]);
 
+  const disconnectEventHandlersRef = useRef({ refreshHosts, showToast, t, windowView });
+  disconnectEventHandlersRef.current = { refreshHosts, showToast, t, windowView };
+
   useEffect(() => {
     let unlistenManualDisc: (() => void) | undefined;
     let unlistenKicked: (() => void) | undefined;
@@ -1780,13 +1807,14 @@ export default function App() {
       ) {
         return;
       }
-      void refreshHosts();
+      void disconnectEventHandlersRef.current.refreshHosts();
     }).then((fn) => {
       unlistenDropped = fn;
     });
     void listen<{ host_id?: string }>("remote-host-manually-disconnected", (ev) => {
       const hid = ev.payload?.host_id;
       if (!hid) return;
+      const cur = disconnectEventHandlersRef.current;
       manualDisconnectIdsRef.current.add(hid);
       knownConnectedRef.current.delete(hid);
       pendingReconnectRef.current.delete(hid);
@@ -1798,8 +1826,8 @@ export default function App() {
         handoffHoldRef.current = null;
         setHandoffHoldState(null);
       }
-      void refreshHosts();
-      if (windowView.kind === "vm" && windowView.hostId === hid) {
+      void cur.refreshHosts();
+      if (cur.windowView.kind === "vm" && cur.windowView.hostId === hid) {
         void remoteApi.closeCurrentRemoteWindow(hid, false).catch(() => {});
       }
     }).then((fn) => {
@@ -1808,6 +1836,7 @@ export default function App() {
     void listen<{ host_id?: string; reason?: string }>("remote-host-kicked-by-peer", (ev) => {
       const hid = ev.payload?.host_id;
       if (!hid) return;
+      const cur = disconnectEventHandlersRef.current;
       manualDisconnectIdsRef.current.add(hid);
       knownConnectedRef.current.delete(hid);
       pendingReconnectRef.current.delete(hid);
@@ -1819,12 +1848,12 @@ export default function App() {
         handoffHoldRef.current = null;
         setHandoffHoldState(null);
       }
-      void refreshHosts();
-      if (windowView.kind === "vm" && windowView.hostId === hid) {
+      void cur.refreshHosts();
+      if (cur.windowView.kind === "vm" && cur.windowView.hostId === hid) {
         void remoteApi.closeCurrentRemoteWindow(hid, false).catch(() => {});
-      } else if (windowView.kind === "main") {
+      } else if (cur.windowView.kind === "main") {
         setActiveSection("devices");
-        showToast(t("kuku.kickedByHostToast"));
+        cur.showToast(cur.t("kuku.kickedByHostToast"));
       }
     }).then((fn) => {
       unlistenKicked = fn;
@@ -1834,7 +1863,7 @@ export default function App() {
       unlistenManualDisc?.();
       unlistenKicked?.();
     };
-  }, [refreshHosts, showToast, t, windowView]);
+  }, []);
 
   useEffect(() => {
     if (typeof window === "undefined" || isStandaloneSession || windowView.kind !== "main") return;
@@ -2160,20 +2189,25 @@ export default function App() {
         entry.lastTryAt = now;
         autoConnectingIdsRef.current.add(hostId);
         const reconnectPromise = discoveredMatch
-          ? remoteApi.connectRemoteHost(discoveredMatch.addr, entry.pin ?? null, false)
+          ? remoteApi.connectRemoteHost(discoveredMatch.addr, entry.pin ?? null, false, true)
           : meshMatch
           ? remoteApi.smartConnectMeshNode(
               meshMatch,
               entry.pin ?? null,
               selectedSelfHostedLatestRef.current || null,
               selectedOfficialLatestRef.current || null,
-              false
+              false,
+              true
             )
           : !entry.addr.startsWith("ws://") && !entry.addr.startsWith("wss://")
-          ? remoteApi.connectRemoteHost(entry.addr, entry.pin ?? null, false)
+          ? remoteApi.connectRemoteHost(entry.addr, entry.pin ?? null, false, true)
           : Promise.reject(new Error("relay_session_expired"));
         void reconnectPromise
-          .then(() => {
+          .then((reconnected) => {
+            if (manualDisconnectIdsRef.current.has(hostId)) {
+              void remoteApi.disconnectRemoteHost(reconnected.host_id).catch(() => {});
+              return;
+            }
             pendingReconnectRef.current.delete(hostId);
             setHasPendingReconnect(pendingReconnectRef.current.size > 0);
             return refreshHosts();
@@ -2426,7 +2460,9 @@ export default function App() {
           node,
           "",
           selectedSelfHostedId || null,
-          selectedOfficialNodeId || null
+          selectedOfficialNodeId || null,
+          false,
+          true
         )
         .then(() => refreshHosts())
         .catch((err) => {
@@ -2780,7 +2816,7 @@ export default function App() {
         try {
           if (attempt >= 2) {
             await remoteApi.resetNetworkStack(hostId, false).catch(() => {});
-            if (cancelled) return;
+            if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
           }
 
           await new Promise((r) =>
@@ -2797,7 +2833,7 @@ export default function App() {
                 : 850
             )
           );
-          if (cancelled) return;
+          if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
 
           let reconnectedView: ConnectedHostView | null = null;
           let kickedOrPausedByHost: unknown = null;
@@ -2821,8 +2857,14 @@ export default function App() {
             !targetHost.addr.startsWith("wss://")
           ) {
             reconnectedView = await remoteApi
-              .connectRemoteHost(targetHost.addr, savedPin, false)
+              .connectRemoteHost(targetHost.addr, savedPin, false, true)
               .catch(checkHostRejected);
+            if (cancelled || manualDisconnectIdsRef.current.has(hostId)) {
+              if (reconnectedView) {
+                void remoteApi.disconnectRemoteHost(reconnectedView.host_id).catch(() => {});
+              }
+              return;
+            }
           }
 
           if (!reconnectedView && !kickedOrPausedByHost) {
@@ -2834,15 +2876,21 @@ export default function App() {
                 ? remoteApi.listPrivateCloudPeers().catch(() => [] as MeshNodeSummary[])
                 : Promise.resolve([] as MeshNodeSummary[]),
             ]);
-            if (cancelled) return;
+            if (cancelled || manualDisconnectIdsRef.current.has(hostId)) return;
             if (lanPeers.length > 0) setDiscovered(lanPeers);
             if (freshMeshNodes.length > 0) setCloudNodes(freshMeshNodes);
 
             const lanHit = lanPeers.find((p) => p.beacon.host_id === hostId);
             if (lanHit) {
               reconnectedView = await remoteApi
-                .connectRemoteHost(lanHit.addr, savedPin, false)
+                .connectRemoteHost(lanHit.addr, savedPin, false, true)
                 .catch(checkHostRejected);
+              if (cancelled || manualDisconnectIdsRef.current.has(hostId)) {
+                if (reconnectedView) {
+                  void remoteApi.disconnectRemoteHost(reconnectedView.host_id).catch(() => {});
+                }
+                return;
+              }
             }
 
             if (!reconnectedView && !kickedOrPausedByHost) {
@@ -2856,9 +2904,16 @@ export default function App() {
                     savedPin,
                     selectedSelfHostedLatestRef.current || null,
                     selectedOfficialLatestRef.current || null,
+                    true,
                     true
                   )
                   .catch(checkHostRejected);
+                if (cancelled || manualDisconnectIdsRef.current.has(hostId)) {
+                  if (reconnectedView) {
+                    void remoteApi.disconnectRemoteHost(reconnectedView.host_id).catch(() => {});
+                  }
+                  return;
+                }
               }
             }
           }
@@ -3959,6 +4014,9 @@ export default function App() {
           if (windowView.kind === "vm") {
             void remoteApi.showMainAppWindow("devices").catch(() => {});
           } else {
+            if (!stageShortcutPrefsRef.current.keepConnectionOnStageExit) {
+              disconnectHostCleanly(hostNow.host_id);
+            }
             setActiveSection("devices");
           }
           return;
@@ -4414,6 +4472,7 @@ export default function App() {
   useEffect(() => {
     if (!isAndroidMobile && !isIosMobile) return;
     const eligible =
+      stageShortcutPrefs.mobileAutoPipOnBackground &&
       windowView.kind === "main" &&
       activeSection === "stage" &&
       Boolean(activeHost?.connected && activeTarget);
@@ -4425,6 +4484,7 @@ export default function App() {
   }, [
     isAndroidMobile,
     isIosMobile,
+    stageShortcutPrefs.mobileAutoPipOnBackground,
     windowView.kind,
     activeSection,
     activeHost?.host_id,
@@ -6676,7 +6736,8 @@ export default function App() {
           if (
             targetsChanged ||
             (meta.transport_kind && meta.transport_kind !== activeHostTransport) ||
-            (meta.addr && activeHostAddr && meta.addr !== activeHostAddr)
+            (meta.addr && activeHostAddr && meta.addr !== activeHostAddr) ||
+            (typeof meta.is_lan === "boolean" && meta.is_lan !== activeHost?.is_lan)
           ) {
             void refreshHosts();
           }
@@ -8316,6 +8377,9 @@ export default function App() {
             void remoteApi.closeCurrentRemoteWindow(null, false).catch(() => {});
           }
           return;
+        }
+        if (!stageShortcutPrefsRef.current.keepConnectionOnStageExit && activeHost) {
+          disconnectHostCleanly(activeHost.host_id);
         }
         setActiveSection("devices");
       }}
@@ -10929,7 +10993,12 @@ export default function App() {
                     fontSize: 10,
                     cursor: "pointer",
                   }}
-                  onClick={() => setMiniPipOpen(false)}
+                  onClick={() => {
+                    setMiniPipOpen(false);
+                    if (!stageShortcutPrefsRef.current.keepConnectionOnStageExit && activeHost) {
+                      disconnectHostCleanly(activeHost.host_id);
+                    }
+                  }}
                 >
                   ✕
                 </button>

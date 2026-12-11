@@ -25,6 +25,7 @@ pub mod pin_vault;
 pub mod pointer_lock;
 pub mod qr_login;
 pub mod win_service;
+pub mod win_vdd;
 
 use std::collections::HashMap;
 use std::fs;
@@ -188,6 +189,8 @@ pub struct ConnectedHostView {
     pub host_app_version: Option<String>,
     #[serde(default)]
     pub supports_remote_ota: bool,
+    #[serde(default)]
+    pub is_lan: bool,
 }
 
 #[derive(Clone)]
@@ -419,6 +422,7 @@ pub struct RemoteAppState {
     pub authorized_leases: RwLock<HashMap<String, AuthorizedSessionLease>>,
     pub pending_auth_sealed_pins: Mutex<HashMap<String, (String, u64)>>,
     pub handoff_grace: Mutex<HashMap<String, HostHandoffGraceEntry>>,
+    pub recently_kicked_hosts: Mutex<HashMap<String, (std::time::Instant, String)>>,
     pub startup_handoff_armed: std::sync::atomic::AtomicBool,
     pub account: RwLock<AccountSessionView>,
     pub cloud_handle: Mutex<Option<CloudMeshHandle>>,
@@ -581,6 +585,39 @@ impl RemoteAppState {
         }
     }
 
+    pub fn record_recently_kicked_host(&self, host_id: &str, reason: &str) {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Ok(mut map) = self.recently_kicked_hosts.lock() {
+            map.retain(|_, (ts, _)| now.saturating_duration_since(*ts).as_millis() < 6_000);
+            map.insert(trimmed.to_owned(), (now, reason.to_owned()));
+        }
+    }
+
+    pub fn clear_recently_kicked_host(&self, host_id: &str) {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.recently_kicked_hosts.lock() {
+            map.remove(trimmed);
+        }
+    }
+
+    pub fn active_kicked_host_reason(&self, host_id: &str) -> Option<String> {
+        let trimmed = host_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let mut map = self.recently_kicked_hosts.lock().ok()?;
+        map.retain(|_, (ts, _)| now.saturating_duration_since(*ts).as_millis() < 5_500);
+        map.get(trimmed).map(|(_, reason)| reason.clone())
+    }
+
     /// Stages a user-submitted interactive auth PIN (immediately AEAD-sealed via `seal_pin`) for up
     /// to 2 minutes so the awaiting connection task can record it in `AuthorizedSessionLease`.
     pub fn stage_pending_auth_pin(
@@ -732,9 +769,9 @@ impl RemoteAppState {
         }
     }
 
-    /// Returns `true` when closing a GUI video window should only unsubscribe video (0% GPU capture)
-    /// while keeping the underlying KRP socket alive for active MCP sessions or E2EE port tunnels!
-    pub fn should_preserve_client_on_window_close(
+    /// Returns `true` when active MCP sessions or E2EE port tunnels require keeping the underlying
+    /// KRP socket alive even when a GUI window explicitly requests disconnection on close.
+    pub fn should_preserve_client_for_background_services(
         &self,
         host_id: &str,
         client: &KrpRemoteClient,
@@ -747,6 +784,19 @@ impl RemoteAppState {
             .ok()
             .and_then(|g| g.clone())
             .is_some_and(|eng| eng.has_active_bound_session(host_id))
+    }
+
+    /// Returns `true` when closing a GUI video window should only unsubscribe video (0% GPU capture)
+    /// while keeping the underlying KRP socket alive per user preference, active MCP sessions, or E2EE port tunnels!
+    pub fn should_preserve_client_on_window_close(
+        &self,
+        host_id: &str,
+        client: &KrpRemoteClient,
+    ) -> bool {
+        if load_ui_preferences(&self.data_dir).keep_connection_on_stage_exit {
+            return true;
+        }
+        self.should_preserve_client_for_background_services(host_id, client)
     }
 
     pub fn has_any_other_window_viewing_host(
@@ -986,6 +1036,7 @@ impl RemoteAppState {
             authorized_leases: RwLock::new(HashMap::new()),
             pending_auth_sealed_pins: Mutex::new(HashMap::new()),
             handoff_grace: Mutex::new(HashMap::new()),
+            recently_kicked_hosts: Mutex::new(HashMap::new()),
             startup_handoff_armed: std::sync::atomic::AtomicBool::new(startup_handoff_armed),
             account: RwLock::new(account),
             cloud_handle: Mutex::new(cloud_handle),
@@ -1192,7 +1243,11 @@ pub(crate) fn save_account(data_dir: &Path, acc: &AccountSessionView) {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn ui_pref_default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UiPreferencesView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
@@ -1200,6 +1255,22 @@ pub struct UiPreferencesView {
     pub theme: Option<String>,
     #[serde(default)]
     pub prefer_official_relay_only: bool,
+    #[serde(default = "ui_pref_default_true")]
+    pub keep_connection_on_stage_exit: bool,
+    #[serde(default = "ui_pref_default_true")]
+    pub mobile_auto_pip_on_background: bool,
+}
+
+impl Default for UiPreferencesView {
+    fn default() -> Self {
+        Self {
+            language: None,
+            theme: None,
+            prefer_official_relay_only: false,
+            keep_connection_on_stage_exit: true,
+            mobile_auto_pip_on_background: true,
+        }
+    }
 }
 
 fn sanitize_pref_token(raw: &str) -> Option<String> {
@@ -1229,6 +1300,8 @@ pub(crate) fn save_ui_preferences(
     language: Option<&str>,
     theme: Option<&str>,
     prefer_official_relay_only: Option<bool>,
+    keep_connection_on_stage_exit: Option<bool>,
+    mobile_auto_pip_on_background: Option<bool>,
 ) -> UiPreferencesView {
     let mut prefs = load_ui_preferences(data_dir);
     if let Some(lang) = language.and_then(sanitize_pref_token) {
@@ -1240,6 +1313,12 @@ pub(crate) fn save_ui_preferences(
     if let Some(flag) = prefer_official_relay_only {
         prefs.prefer_official_relay_only = flag;
         kuku_remote::set_prefer_official_relay_only(flag);
+    }
+    if let Some(keep_conn) = keep_connection_on_stage_exit {
+        prefs.keep_connection_on_stage_exit = keep_conn;
+    }
+    if let Some(auto_pip) = mobile_auto_pip_on_background {
+        prefs.mobile_auto_pip_on_background = auto_pip;
     }
     if let Ok(json) = serde_json::to_string_pretty(&prefs) {
         let tmp = data_dir.join("ui_preferences.json.tmp");
@@ -1983,6 +2062,29 @@ pub fn run() {
         if raw_args.iter().any(|a| a == "--uninstall-windows-prelogin") {
             let _ = win_service::apply_windows_prelogin_uninstall_elevated();
             return;
+        }
+        if let Some(pos) = raw_args.iter().position(|a| a == "--provision-windows-vdd") {
+            let dir_s = raw_args.get(pos + 1).map(String::as_str).unwrap_or("");
+            let w = raw_args
+                .get(pos + 2)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1920);
+            let h = raw_args
+                .get(pos + 3)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1080);
+            let hz = raw_args
+                .get(pos + 4)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(60);
+            let count = raw_args
+                .get(pos + 5)
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(1);
+            let code = i32::from(
+                win_vdd::handle_elevated_vdd_cli_provision(dir_s, w, h, hz, count).is_err(),
+            );
+            std::process::exit(code);
         }
     }
 

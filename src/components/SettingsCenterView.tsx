@@ -3496,17 +3496,91 @@ export function SettingsCenterView(props: SettingsCenterViewProps) {
                       : t("kuku.dynNetDescFallback")}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  className="kr-btn primary"
-                  disabled={syncingNetProfile}
-                  onClick={() => void handleSyncDynamicNetworkProfile()}
-                >
-                  {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    className="kr-btn primary"
+                    disabled={syncingNetProfile}
+                    onClick={() => void handleSyncDynamicNetworkProfile()}
+                  >
+                    {syncingNetProfile ? t("kuku.dynNetSyncingBtn") : t("kuku.dynNetSyncBtn")}
+                  </button>
+                </div>
 
-              {!isMobile && (
+                <div
+                  style={{
+                    marginTop: 4,
+                    paddingTop: 14,
+                    borderTop: "1px solid var(--border-subtle)",
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 11,
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-strong)" }}>
+                      {t("stage.sessionBgPrefsTitle")}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                      {t("stage.sessionBgPrefsDesc")}
+                    </div>
+                  </div>
+
+                  <label
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      cursor: "pointer",
+                    }}
+                  >
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                        {t("stage.prefKeepConnOnExitTitle")}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                        {t("stage.prefKeepConnOnExitDesc")}
+                      </div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={stagePrefs.keepConnectionOnStageExit}
+                      onChange={(e) =>
+                        updateStagePrefs({ keepConnectionOnStageExit: e.target.checked })
+                      }
+                    />
+                  </label>
+
+                  {isMobile && !isWebControllerRuntime() && (
+                    <label
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 12,
+                        cursor: "pointer",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 12.5, fontWeight: 600 }}>
+                          {t("stage.prefMobileAutoPipTitle")}
+                        </div>
+                        <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, lineHeight: 1.45 }}>
+                          {t("stage.prefMobileAutoPipDesc")}
+                        </div>
+                      </div>
+                      <input
+                        type="checkbox"
+                        checked={stagePrefs.mobileAutoPipOnBackground}
+                        onChange={(e) =>
+                          updateStagePrefs({ mobileAutoPipOnBackground: e.target.checked })
+                        }
+                      />
+                    </label>
+                  )}
+                </div>
+
+                {!isMobile && (
                 <div
                   style={{
                     marginTop: 4,

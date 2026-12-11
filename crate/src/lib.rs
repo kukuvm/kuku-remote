@@ -67,10 +67,11 @@ pub(crate) fn atomic_u64_update(
 pub use bridge::{RemotePhoneVmControl, SingleRemotePhoneLauncher, build_phone_shadow_vm_config};
 pub use client::{
     AuthPendingNotice, ClientPipelineTelemetry, ClipboardBundle, DecodedRemoteFrame,
-    EncodedH264Frame, KrpRemoteClient, LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore,
-    LocalPortForwardInfo, RemoteCapturedSnapshot, cancel_pending_auth,
-    current_connect_attempt_id, set_auth_pending_notifier, submit_pending_auth,
-    with_connect_attempt_id,
+    EncodedH264Frame, KRP_HELLO_FLAG_AUTO_RECONNECT, KRP_HELLO_FLAG_USER_INITIATED,
+    KrpRemoteClient, LIVE_H264_PACKET_MAGIC, LatestRemoteFrameStore, LocalPortForwardInfo,
+    RemoteCapturedSnapshot, cancel_pending_auth, current_connect_attempt_id,
+    is_current_connect_auto_reconnect, set_auth_pending_notifier, submit_pending_auth,
+    with_auto_reconnect_connect, with_connect_attempt_id,
 };
 pub use cloud::{
     AppUpdateCheckView, ClientAnnouncementItem, CloudClient, CloudMeshHandle,
@@ -90,7 +91,8 @@ pub use cloud::{
     trusted_cloud_authority_pubkey, warmup_nearest_official_relay_nodes,
 };
 pub use discovery::{
-    DiscoveredPeer, detect_local_lan_ips, scan_lan_peers, spawn_lan_discovery_responder,
+    DiscoveredPeer, detect_local_lan_ips, is_endpoint_on_local_lan, scan_lan_peers,
+    spawn_lan_discovery_responder,
 };
 pub use e2ee::{
     ControllerIdentityKeypair, DEFAULT_TRUSTED_CONTROLLER_IDLE_TTL_MS, E2EE_HANDSHAKE_LEN,

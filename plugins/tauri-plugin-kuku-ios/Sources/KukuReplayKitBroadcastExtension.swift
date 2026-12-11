@@ -46,6 +46,16 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
     private var mappedPtr: UnsafeMutableRawPointer?
     private var mappedLen: Int = 0
 
+    // Zero-entitlement localhost loopback fallback (`127.0.0.1:17589`) used automatically when
+    // Free Apple ID sideloading strips App Group entitlements (`mappedPtr == nil`).
+    private var loopbackFd: Int32 = -1
+    private var lastLoopbackConnectAttemptMs: UInt64 = 0
+    private var loopbackTargetBitrateBps: Int32 = 6_000_000
+    private var loopbackPreferHevc: Bool = false
+    private var lastServedLoopbackIdrSeq: UInt32 = 0
+    private var previewPackScratch: UnsafeMutablePointer<UInt8>?
+    private var previewPackScratchCap: Int = 0
+
     private var heartbeatTimer: DispatchSourceTimer?
     private var vtSession: VTCompressionSession?
     private var vtWidth: Int32 = 0
@@ -85,6 +95,9 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
                 let now = kuku_rp_monotonic_ms()
                 if let reg = self.mappedPtr {
                     kuku_rp_set_state_raw(reg, KUKU_RP_STATE_ACTIVE, now)
+                } else {
+                    self.ensureLoopbackConnectedLocked(nowMs: now, forceAttempt: true)
+                    self.sendLoopbackHeartbeatLocked(state: KUKU_RP_STATE_ACTIVE)
                 }
                 self.registerDarwinNotificationsLocked()
                 self.startHeartbeatTimerLocked()
@@ -95,8 +108,12 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
 
     open override func broadcastPaused() {
         engineQueue.async { [weak self] in
-            guard let self, let reg = self.mappedPtr else { return }
-            kuku_rp_set_state_raw(reg, KUKU_RP_STATE_PAUSED, kuku_rp_monotonic_ms())
+            guard let self else { return }
+            if let reg = self.mappedPtr {
+                kuku_rp_set_state_raw(reg, KUKU_RP_STATE_PAUSED, kuku_rp_monotonic_ms())
+            } else {
+                self.sendLoopbackHeartbeatLocked(state: KUKU_RP_STATE_PAUSED)
+            }
             Self.postDarwinStateNotification()
         }
     }
@@ -105,8 +122,12 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
         engineQueue.async { [weak self] in
             guard let self else { return }
             self.forceNextKeyframe = true
+            let now = kuku_rp_monotonic_ms()
             if let reg = self.mappedPtr {
-                kuku_rp_set_state_raw(reg, KUKU_RP_STATE_ACTIVE, kuku_rp_monotonic_ms())
+                kuku_rp_set_state_raw(reg, KUKU_RP_STATE_ACTIVE, now)
+            } else {
+                self.ensureLoopbackConnectedLocked(nowMs: now, forceAttempt: true)
+                self.sendLoopbackHeartbeatLocked(state: KUKU_RP_STATE_ACTIVE)
             }
             Self.postDarwinStateNotification()
         }
@@ -147,6 +168,11 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
                         self.forceNextKeyframe = true
                     }
                     kuku_rp_touch_heartbeat_raw(reg, nowMs)
+                } else {
+                    self.ensureLoopbackConnectedLocked(nowMs: nowMs, forceAttempt: false)
+                    if self.pollLoopbackControlHintsLocked() {
+                        return
+                    }
                 }
 
                 if sampleOrientation != self.lastSampleOrientation {
@@ -177,16 +203,51 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
 
     // MARK: - Shared App Group Ring Setup & Teardown
 
+    private static func extractProvisionedAppGroups(from bundleUrl: URL) -> [String] {
+        let provUrl = bundleUrl.appendingPathComponent("embedded.mobileprovision", isDirectory: false)
+        guard let raw = try? Data(contentsOf: provUrl), raw.count >= 64,
+              let startTag = "<plist".data(using: .utf8),
+              let endTag = "</plist>".data(using: .utf8),
+              let startRange = raw.range(of: startTag),
+              let endRange = raw.range(of: endTag, in: startRange.lowerBound..<raw.endIndex)
+        else {
+            return []
+        }
+        let xmlData = raw.subdata(in: startRange.lowerBound..<endRange.upperBound)
+        guard let plist = try? PropertyListSerialization.propertyList(
+            from: xmlData,
+            options: [],
+            format: nil
+        ) as? [String: Any],
+              let ent = plist["Entitlements"] as? [String: Any],
+              let groups = ent["com.apple.security.application-groups"] as? [String]
+        else {
+            return []
+        }
+        return groups.filter { !$0.isEmpty }
+    }
+
     private static func resolveAppGroupContainerUrl() -> URL? {
         var candidates: [String] = []
+        let extBundleUrl = Bundle.main.bundleURL
+        let parentAppUrl = extBundleUrl.deletingLastPathComponent().deletingLastPathComponent()
+        for gid in extractProvisionedAppGroups(from: extBundleUrl) + extractProvisionedAppGroups(from: parentAppUrl) {
+            if !candidates.contains(gid) {
+                candidates.append(gid)
+            }
+        }
         if let alt = Bundle.main.object(forInfoDictionaryKey: "ALTAppGroups") as? [String] {
-            candidates.append(contentsOf: alt)
+            for gid in alt where !gid.isEmpty && !candidates.contains(gid) {
+                candidates.append(gid)
+            }
         }
         if let custom = Bundle.main.object(forInfoDictionaryKey: "KukuAppGroupIdentifier") as? String,
-           !custom.isEmpty {
+           !custom.isEmpty, !candidates.contains(custom) {
             candidates.append(custom)
         }
-        candidates.append(KUKU_RP_APP_GROUP_ID)
+        if !candidates.contains(KUKU_RP_APP_GROUP_ID) {
+            candidates.append(KUKU_RP_APP_GROUP_ID)
+        }
         for groupId in candidates {
             if let url = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId) {
                 return url
@@ -249,9 +310,18 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
                     if self.mappedLen > 0 {
                         munmap(raw, self.mappedLen)
                     }
+                } else if self.loopbackFd >= 0 {
+                    self.sendLoopbackHeartbeatLocked(state: KUKU_RP_STATE_STOPPED)
+                    Self.postDarwinStateNotification()
                 }
+                self.closeLoopbackLocked()
                 self.mappedPtr = nil
                 self.mappedLen = 0
+                if let pbuf = self.previewPackScratch {
+                    pbuf.deallocate()
+                    self.previewPackScratch = nil
+                    self.previewPackScratchCap = 0
+                }
 
                 os_unfair_lock_lock(&self.scratchLock)
                 if let ptr = self.annexBScratch {
@@ -274,6 +344,284 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
         return key
     }()
 
+    // MARK: - Zero-Entitlement Localhost Loopback Bridge (`127.0.0.1:17589`)
+
+    private func closeLoopbackLocked() {
+        if loopbackFd >= 0 {
+            close(loopbackFd)
+            loopbackFd = -1
+        }
+    }
+
+    private func ensureLoopbackConnectedLocked(nowMs: UInt64, forceAttempt: Bool) {
+        if mappedPtr != nil || loopbackFd >= 0 {
+            return
+        }
+        if !forceAttempt && lastLoopbackConnectAttemptMs != 0 && nowMs < lastLoopbackConnectAttemptMs + 500 {
+            return
+        }
+        lastLoopbackConnectAttemptMs = nowMs
+
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        if fd < 0 {
+            return
+        }
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        let origFlags = fcntl(fd, F_GETFL, 0)
+        if origFlags >= 0 {
+            _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(KUKU_RP_LOOPBACK_PORT).bigEndian
+        addr.sin_addr.s_addr = UInt32(INADDR_LOOPBACK).bigEndian
+
+        let rc = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                connect(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc != 0 {
+            if errno != EINPROGRESS {
+                close(fd)
+                return
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            if poll(&pfd, 1, 50) <= 0 || (pfd.revents & Int16(POLLOUT)) == 0 {
+                close(fd)
+                return
+            }
+            var sockErr: Int32 = 0
+            var errLen = socklen_t(MemoryLayout<Int32>.size)
+            if getsockopt(fd, SOL_SOCKET, SO_ERROR, &sockErr, &errLen) != 0 || sockErr != 0 {
+                close(fd)
+                return
+            }
+        }
+
+        if origFlags >= 0 {
+            _ = fcntl(fd, F_SETFL, origFlags & ~O_NONBLOCK)
+        }
+        var sndTimeout = timeval(tv_sec: 0, tv_usec: 150_000)
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTimeout, socklen_t(MemoryLayout<timeval>.size))
+
+        loopbackFd = fd
+        forceNextKeyframe = true
+        _ = pollLoopbackControlHintsLocked()
+    }
+
+    private func writeLoopbackPacketLocked(
+        pktType: UInt32,
+        arg0: UInt32,
+        arg1: UInt32,
+        arg2: UInt32,
+        arg3: UInt32,
+        arg4: UInt32,
+        payload: UnsafePointer<UInt8>?,
+        payloadLen: Int
+    ) -> Bool {
+        if loopbackFd < 0 {
+            return false
+        }
+        var hdr = KukuRpLoopbackPktHeader(
+            magic: KUKU_RP_LOOPBACK_MAGIC,
+            pkt_type: pktType,
+            payload_len: UInt32(payloadLen),
+            arg0: arg0,
+            arg1: arg1,
+            arg2: arg2,
+            arg3: arg3,
+            arg4: arg4
+        )
+        let hdrOk = withUnsafeBytes(of: &hdr) { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var sent = 0
+            while sent < raw.count {
+                let n = send(loopbackFd, base.advanced(by: sent), raw.count - sent, 0)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if n == 0 { return false }
+                sent += n
+            }
+            return true
+        }
+        if !hdrOk {
+            closeLoopbackLocked()
+            return false
+        }
+        if payloadLen > 0, let ptr = payload {
+            var sent = 0
+            while sent < payloadLen {
+                let n = send(loopbackFd, ptr.advanced(by: sent), payloadLen - sent, 0)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    closeLoopbackLocked()
+                    return false
+                }
+                if n == 0 {
+                    closeLoopbackLocked()
+                    return false
+                }
+                sent += n
+            }
+        }
+        return true
+    }
+
+    private func sendLoopbackHeartbeatLocked(state: UInt32) {
+        _ = writeLoopbackPacketLocked(
+            pktType: KUKU_RP_PKT_HEARTBEAT,
+            arg0: state,
+            arg1: 0,
+            arg2: 0,
+            arg3: 0,
+            arg4: 0,
+            payload: nil,
+            payloadLen: 0
+        )
+    }
+
+    /// Non-blockingly drains any `KUKU_RP_PKT_CONTROL_HINTS` pushed by `ios_bridge.m`.
+    /// Returns `true` if the host requested broadcast termination.
+    private func pollLoopbackControlHintsLocked() -> Bool {
+        if loopbackFd < 0 {
+            return false
+        }
+        let hdrSize = MemoryLayout<KukuRpLoopbackPktHeader>.size
+        while loopbackFd >= 0 {
+            var hdr = KukuRpLoopbackPktHeader()
+            let peeked = withUnsafeMutableBytes(of: &hdr) { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return recv(loopbackFd, base, hdrSize, MSG_PEEK | MSG_DONTWAIT)
+            }
+            if peeked < 0 {
+                if errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR {
+                    break
+                }
+                closeLoopbackLocked()
+                break
+            }
+            if peeked == 0 {
+                closeLoopbackLocked()
+                break
+            }
+            if peeked < hdrSize {
+                break
+            }
+            let got = withUnsafeMutableBytes(of: &hdr) { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return recv(loopbackFd, base, hdrSize, 0)
+            }
+            if got != hdrSize || hdr.magic != KUKU_RP_LOOPBACK_MAGIC {
+                closeLoopbackLocked()
+                break
+            }
+            if hdr.pkt_type == KUKU_RP_PKT_CONTROL_HINTS {
+                if hdr.arg0 != 0 {
+                    finishGracefullyFromHostRequestLocked()
+                    return true
+                }
+                if hdr.arg1 != 0 && hdr.arg1 != lastServedLoopbackIdrSeq {
+                    lastServedLoopbackIdrSeq = hdr.arg1
+                    forceNextKeyframe = true
+                }
+                let hintBps = Int32(clamping: hdr.arg2)
+                if hintBps >= 400_000 && hintBps <= 30_000_000 {
+                    loopbackTargetBitrateBps = hintBps
+                }
+                loopbackPreferHevc = (hdr.arg4 != 0)
+            }
+        }
+        return false
+    }
+
+    private func publishPreviewNv12OverLoopbackLocked(
+        dstY: UnsafePointer<UInt8>,
+        dstYStride: Int,
+        dstUV: UnsafePointer<UInt8>,
+        dstUVStride: Int,
+        dstW: Int,
+        dstH: Int,
+        fullRange: UInt32
+    ) {
+        if loopbackFd < 0 || dstW < 2 || dstH < 2 {
+            return
+        }
+        // Downscale preview dimensions if needed to fit within `KUKU_RP_PREVIEW_NV12_CAP`
+        var pw = dstW & ~1
+        var ph = dstH & ~1
+        if pw > Int(KUKU_RP_PREVIEW_MAX_W) || ph > Int(KUKU_RP_PREVIEW_MAX_H) {
+            let sx = Double(KUKU_RP_PREVIEW_MAX_W) / Double(pw)
+            let sy = Double(KUKU_RP_PREVIEW_MAX_H) / Double(ph)
+            let scale = min(sx, sy)
+            pw = max(2, Int((Double(pw) * scale).rounded()) & ~1)
+            ph = max(2, Int((Double(ph) * scale).rounded()) & ~1)
+        }
+        let yBytes = pw * ph
+        let uvBytes = pw * (ph / 2)
+        let total = yBytes + uvBytes
+        if total <= 0 || total > Int(KUKU_RP_PREVIEW_NV12_CAP) {
+            return
+        }
+        if previewPackScratch == nil || previewPackScratchCap < total {
+            previewPackScratch?.deallocate()
+            previewPackScratch = UnsafeMutablePointer<UInt8>.allocate(capacity: total)
+            previewPackScratchCap = total
+        }
+        guard let pack = previewPackScratch else { return }
+        if pw == dstW && ph == dstH {
+            for y in 0..<ph {
+                memcpy(pack.advanced(by: y * pw), dstY.advanced(by: y * dstYStride), pw)
+            }
+            let uvBase = pack.advanced(by: yBytes)
+            for y in 0..<(ph / 2) {
+                memcpy(uvBase.advanced(by: y * pw), dstUV.advanced(by: y * dstUVStride), pw)
+            }
+        } else {
+            for y in 0..<ph {
+                let sy = min(dstH - 1, (y * dstH) / ph)
+                let sRow = dstY.advanced(by: sy * dstYStride)
+                let dRow = pack.advanced(by: y * pw)
+                for x in 0..<pw {
+                    let sx = min(dstW - 1, (x * dstW) / pw)
+                    dRow[x] = sRow[sx]
+                }
+            }
+            let uvBase = pack.advanced(by: yBytes)
+            let maxUvRow = max(0, (dstH / 2) - 1)
+            let maxUvCol = max(0, (dstW & ~1) - 2)
+            for yUv in 0..<(ph / 2) {
+                let syUv = min(maxUvRow, (yUv * (dstH / 2)) / max(1, ph / 2))
+                let sUvRow = dstUV.advanced(by: syUv * dstUVStride)
+                let dUvRow = uvBase.advanced(by: yUv * pw)
+                var x = 0
+                while x < pw {
+                    let sx = min(maxUvCol, ((x * dstW) / pw) & ~1)
+                    dUvRow[x] = sUvRow[sx]
+                    dUvRow[x + 1] = sUvRow[sx + 1]
+                    x += 2
+                }
+            }
+        }
+        _ = writeLoopbackPacketLocked(
+            pktType: KUKU_RP_PKT_PREVIEW_NV12,
+            arg0: UInt32(pw),
+            arg1: UInt32(ph),
+            arg2: fullRange,
+            arg3: UInt32(pw),
+            arg4: UInt32(pw),
+            payload: UnsafePointer(pack),
+            payloadLen: total
+        )
+    }
+
     // MARK: - Heartbeat Timer & Immediate Static-Screen IDR Wakeup
 
     private func startHeartbeatTimerLocked() {
@@ -283,13 +631,21 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
         timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
         timer.setEventHandler { [weak self] in
             autoreleasepool {
-                guard let self, let reg = self.mappedPtr else { return }
+                guard let self else { return }
                 let nowMs = kuku_rp_monotonic_ms()
-                if kuku_rp_consume_stop_request_raw(reg) != 0 {
-                    self.finishGracefullyFromHostRequestLocked()
-                    return
+                if let reg = self.mappedPtr {
+                    if kuku_rp_consume_stop_request_raw(reg) != 0 {
+                        self.finishGracefullyFromHostRequestLocked()
+                        return
+                    }
+                    kuku_rp_touch_heartbeat_raw(reg, nowMs)
+                } else {
+                    self.ensureLoopbackConnectedLocked(nowMs: nowMs, forceAttempt: false)
+                    if self.pollLoopbackControlHintsLocked() {
+                        return
+                    }
+                    self.sendLoopbackHeartbeatLocked(state: KUKU_RP_STATE_ACTIVE)
                 }
-                kuku_rp_touch_heartbeat_raw(reg, nowMs)
                 self.servicePendingStaticIdrIfNeededLocked(nowMs: nowMs)
             }
         }
@@ -298,9 +654,13 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
     }
 
     private func servicePendingStaticIdrIfNeededLocked(nowMs: UInt64) {
-        guard let reg = mappedPtr else { return }
-        var reqSeq: UInt32 = 0
-        let hasPending = kuku_rp_consume_idr_request_raw(reg, &reqSeq) != 0
+        var hasPending = false
+        if let reg = mappedPtr {
+            var reqSeq: UInt32 = 0
+            hasPending = kuku_rp_consume_idr_request_raw(reg, &reqSeq) != 0
+        } else if loopbackFd < 0 {
+            return
+        }
         if !hasPending && !forceNextKeyframe {
             return
         }
@@ -323,6 +683,10 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
     private func finishGracefullyFromHostRequestLocked() {
         if let reg = mappedPtr {
             kuku_rp_set_state_raw(reg, KUKU_RP_STATE_STOPPED, kuku_rp_monotonic_ms())
+            Self.postDarwinStateNotification()
+        } else if loopbackFd >= 0 {
+            sendLoopbackHeartbeatLocked(state: KUKU_RP_STATE_STOPPED)
+            closeLoopbackLocked()
             Self.postDarwinStateNotification()
         }
         let err = NSError(
@@ -378,12 +742,22 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
     private func handleDarwinWakeup(notificationName: String) {
         engineQueue.async { [weak self] in
             autoreleasepool {
-                guard let self, let reg = self.mappedPtr else { return }
+                guard let self else { return }
                 let nowMs = kuku_rp_monotonic_ms()
-                if notificationName == KUKU_RP_DARWIN_NOTIFY_REQ_STOP ||
-                    kuku_rp_consume_stop_request_raw(reg) != 0 {
+                if notificationName == KUKU_RP_DARWIN_NOTIFY_REQ_STOP {
                     self.finishGracefullyFromHostRequestLocked()
                     return
+                }
+                if let reg = self.mappedPtr {
+                    if kuku_rp_consume_stop_request_raw(reg) != 0 {
+                        self.finishGracefullyFromHostRequestLocked()
+                        return
+                    }
+                } else {
+                    self.ensureLoopbackConnectedLocked(nowMs: nowMs, forceAttempt: true)
+                    if self.pollLoopbackControlHintsLocked() {
+                        return
+                    }
                 }
                 self.forceNextKeyframe = true
                 self.servicePendingStaticIdrIfNeededLocked(nowMs: nowMs)
@@ -566,22 +940,35 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
                 )
             }
 
-            if let reg = mappedPtr, nowMs >= lastPreviewWriteMs + Self.previewMinIntervalMs {
-                lastPreviewWriteMs = nowMs
+            if nowMs >= lastPreviewWriteMs + Self.previewMinIntervalMs {
                 let fullRange: UInt32 = (fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) ? 1 : 0
-                // Publish the already-upright `dstY`/`dstUV` (`dstW × dstH`) so RGBA fallback
-                // (`kuku_ios_take_rgba_frame`) also rotates cleanly between portrait & landscape!
-                _ = kuku_rp_publish_preview_nv12_raw(
-                    reg,
-                    dstY,
-                    dstYStride,
-                    dstUV,
-                    dstUVStride,
-                    UInt32(dstW),
-                    UInt32(dstH),
-                    fullRange,
-                    nowMs
-                )
+                if let reg = mappedPtr {
+                    lastPreviewWriteMs = nowMs
+                    // Publish the already-upright `dstY`/`dstUV` (`dstW × dstH`) so RGBA fallback
+                    // (`kuku_ios_take_rgba_frame`) also rotates cleanly between portrait & landscape!
+                    _ = kuku_rp_publish_preview_nv12_raw(
+                        reg,
+                        dstY,
+                        dstYStride,
+                        dstUV,
+                        dstUVStride,
+                        UInt32(dstW),
+                        UInt32(dstH),
+                        fullRange,
+                        nowMs
+                    )
+                } else if loopbackFd >= 0 {
+                    lastPreviewWriteMs = nowMs
+                    publishPreviewNv12OverLoopbackLocked(
+                        dstY: dstY,
+                        dstYStride: dstYStride,
+                        dstUV: dstUV,
+                        dstUVStride: dstUVStride,
+                        dstW: dstW,
+                        dstH: dstH,
+                        fullRange: fullRange
+                    )
+                }
             }
             return dst
         }
@@ -604,19 +991,32 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
                 dstW: dstW,
                 dstH: dstH
             )
-            if let reg = mappedPtr, nowMs >= lastPreviewWriteMs + Self.previewMinIntervalMs {
-                lastPreviewWriteMs = nowMs
-                _ = kuku_rp_publish_preview_nv12_raw(
-                    reg,
-                    dstY,
-                    dstYStride,
-                    dstUV,
-                    dstUVStride,
-                    UInt32(dstW),
-                    UInt32(dstH),
-                    1,
-                    nowMs
-                )
+            if nowMs >= lastPreviewWriteMs + Self.previewMinIntervalMs {
+                if let reg = mappedPtr {
+                    lastPreviewWriteMs = nowMs
+                    _ = kuku_rp_publish_preview_nv12_raw(
+                        reg,
+                        dstY,
+                        dstYStride,
+                        dstUV,
+                        dstUVStride,
+                        UInt32(dstW),
+                        UInt32(dstH),
+                        1,
+                        nowMs
+                    )
+                } else if loopbackFd >= 0 {
+                    lastPreviewWriteMs = nowMs
+                    publishPreviewNv12OverLoopbackLocked(
+                        dstY: dstY,
+                        dstYStride: dstYStride,
+                        dstUV: dstUV,
+                        dstUVStride: dstUVStride,
+                        dstW: dstW,
+                        dstH: dstH,
+                        fullRange: 1
+                    )
+                }
             }
             return dst
         }
@@ -782,6 +1182,9 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
             if hintBps >= 400_000 && hintBps <= 30_000_000 {
                 desiredBitrate = hintBps
             }
+        } else {
+            preferHevc = loopbackPreferHevc
+            desiredBitrate = loopbackTargetBitrateBps
         }
 
         if let existing = vtSession,
@@ -822,6 +1225,9 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: 0 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: 120 as CFNumber)
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: 2.0 as CFNumber)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCMFormatDescriptionColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCMFormatDescriptionTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2)
         if preferHevc {
             VTSessionSetProperty(
                 session,
@@ -936,7 +1342,7 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
     }
 
     private func handleCompressedSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        guard let reg = mappedPtr,
+        guard (mappedPtr != nil || loopbackFd >= 0),
               let fmt = CMSampleBufferGetFormatDescription(sampleBuffer),
               let blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer)
         else {
@@ -1097,17 +1503,32 @@ open class KukuReplayKitBroadcastHandler: RPBroadcastSampleHandler {
             return
         }
 
-        _ = kuku_rp_publish_annexb_raw(
-            reg,
-            outBuf,
-            UInt32(pos),
-            outW,
-            outH,
-            isHevc ? KUKU_RP_CODEC_HEVC : KUKU_RP_CODEC_H264,
-            isKeyframe ? 1 : 0,
-            currentFrameRotationDeg,
-            kuku_rp_monotonic_ms()
-        )
+        let codecCode = isHevc ? KUKU_RP_CODEC_HEVC : KUKU_RP_CODEC_H264
+        let kfFlag: UInt32 = isKeyframe ? 1 : 0
+        if let reg = mappedPtr {
+            _ = kuku_rp_publish_annexb_raw(
+                reg,
+                outBuf,
+                UInt32(pos),
+                outW,
+                outH,
+                codecCode,
+                kfFlag,
+                currentFrameRotationDeg,
+                kuku_rp_monotonic_ms()
+            )
+        } else if loopbackFd >= 0 {
+            _ = writeLoopbackPacketLocked(
+                pktType: KUKU_RP_PKT_ANNEXB_FRAME,
+                arg0: outW,
+                arg1: outH,
+                arg2: codecCode,
+                arg3: kfFlag,
+                arg4: currentFrameRotationDeg,
+                payload: UnsafePointer(outBuf),
+                payloadLen: pos
+            )
+        }
     }
 
     private static func extractSampleOrientation(from sampleBuffer: CMSampleBuffer) -> UInt32 {

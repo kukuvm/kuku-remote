@@ -56,6 +56,7 @@ export interface RemoteSessionLiveMeta {
   udp_active?: boolean;
   transport_kind?: TransportPathKind;
   addr?: string;
+  is_lan?: boolean;
   local_nic_hash?: number;
   capture_ms?: number;
   encode_ms?: number;
@@ -504,6 +505,7 @@ export interface ConnectedHostView {
   targets: RemoteTargetSummary[];
   host_app_version?: string | null;
   supports_remote_ota?: boolean;
+  is_lan?: boolean;
 }
 
 export interface DiscoveredPeer {

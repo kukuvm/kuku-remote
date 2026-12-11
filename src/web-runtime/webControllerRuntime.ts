@@ -1880,6 +1880,14 @@ export async function webInvoke<T>(
           typeof args.preferOfficialRelayOnly === "boolean"
             ? args.preferOfficialRelayOnly
             : undefined,
+        keep_connection_on_stage_exit:
+          typeof args.keepConnectionOnStageExit === "boolean"
+            ? args.keepConnectionOnStageExit
+            : undefined,
+        mobile_auto_pip_on_background:
+          typeof args.mobileAutoPipOnBackground === "boolean"
+            ? args.mobileAutoPipOnBackground
+            : undefined,
       });
       emitWebHostEvent("kuku-ui-preferences-updated", updated);
       return updated as unknown as T;

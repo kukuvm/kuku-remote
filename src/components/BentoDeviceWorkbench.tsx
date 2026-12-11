@@ -16,6 +16,7 @@ import {
   type DeviceUserMetaMap,
 } from "../utils/deviceMetadata";
 import { KukuLogo, WirelessSecondDisplayIcon } from "./Icons";
+import { formatCleanPeerAddr, isHostOnLan } from "../utils/lanTransport";
 import {
   isDesktopTargetSecondDisplayEligible,
   isMeshNodeSecondDisplayEligible,
@@ -445,18 +446,28 @@ export function BentoDeviceHomeView(props: BentoDeviceHomeViewProps) {
   const rawIpAddr = useMemo(() => {
     if (selectedItem.kind === "connected") {
       const addr = selectedItem.host.addr || "";
-      const clean = addr.replace(/^wss?:\/\//i, "").replace(/^https?:\/\//i, "");
-      if (clean && !clean.includes("kukuvm.com") && !clean.startsWith("relay")) {
-        return clean.split("/")[0].split(":")[0] || clean;
+      const clean = formatCleanPeerAddr(addr);
+      if (
+        clean &&
+        !addr.toLowerCase().includes("/v1/relay") &&
+        !addr.toLowerCase().includes("/v1/self-relay") &&
+        !clean.includes("kukuvm.com") &&
+        !clean.startsWith("relay")
+      ) {
+        return clean.startsWith("[")
+          ? clean.slice(1, clean.indexOf("]") > 1 ? clean.indexOf("]") : undefined)
+          : clean.split(":")[0] || clean;
       }
       return selectedItem.host.transport_kind === "direct_p2p"
-        ? "P2P Direct"
+        ? isHostOnLan(selectedItem.host)
+          ? t("hosts.pathLanDirect")
+          : t("hosts.pathDirectP2p")
         : selectedItem.host.transport_kind === "self_hosted_relay"
-        ? "Self-Hosted Relay"
-        : "Cloud Mesh";
+        ? t("hosts.pathSelfHosted")
+        : t("hosts.pathOfficialRelay");
     }
     return selectedItem.node.lan_addrs[0] || selectedItem.node.wan_addrs?.[0] || "Cloud Mesh";
-  }, [selectedItem]);
+  }, [selectedItem, t]);
 
   const displayIpAddr = useMemo(() => {
     if (!maskIp) return rawIpAddr;

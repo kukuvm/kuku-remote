@@ -713,12 +713,28 @@ pub trait RemoteHostBackend: Send + Sync + 'static {
     fn session_kick_epoch(&self) -> u64 {
         0
     }
+    /// Optional `Notify` signaled whenever [`RemoteHostBackend::session_kick_epoch`] advances so
+    /// idle/static-screen KRP sessions flush `SessionKicked` immediately without waiting for poll timers.
+    fn session_kick_notify(&self) -> Option<&tokio::sync::Notify> {
+        None
+    }
     /// Reason code and human-readable message pushed in `KrpRpcMessage::SessionKicked`.
     fn session_kick_message(&self) -> (String, String) {
         (
             "kicked_by_host_user".into(),
             "被控端用户已主动断开本次远程连接".into(),
         )
+    }
+    /// Per-controller reconnect gate evaluated during `Hello`: allows a brief host-side cooldown
+    /// after `[断开]` to reject background auto-reconnect loops (including older controller builds)
+    /// while clearing immediately on explicit `user_initiated` manual reconnects.
+    fn check_client_connection_allowed(
+        &self,
+        _client_id: &str,
+        _controller_pubkey_hex: Option<&str>,
+        _user_initiated: bool,
+    ) -> Result<(), (String, String)> {
+        Ok(())
     }
     /// Queries supported OS display modes `(current, original, modes)` for `target_id`.
     #[allow(clippy::type_complexity)]
@@ -1909,7 +1925,7 @@ pub fn spawn_krp_host_server(
     };
 
     let auth_failures = AuthBruteForceGuard::for_backend(&backend);
-    let pre_auth_sem = Arc::new(tokio::sync::Semaphore::new(8));
+    let pre_auth_sem = Arc::new(tokio::sync::Semaphore::new(64));
 
     if !bind_ip.is_loopback() && port > 0 {
         crate::portmap::spawn_router_port_mapper(port, shutdown_rx.clone());
@@ -3609,11 +3625,17 @@ async fn serve_krp_ws_stream(
             }
             if authenticated {
                 let (reason_code, message) = backend.session_kick_message();
-                if let Ok(json) = serde_json::to_string(&KrpRpcMessage::SessionKicked {
-                    reason_code,
-                    message,
-                }) {
+                if let Ok(json) = serialize_rpc_reply(
+                    &KrpRpcMessage::SessionKicked {
+                        reason_code,
+                        message,
+                    },
+                    None,
+                ) {
                     let _ = ctrl_tx.send(ServerCtrlOutbound::Text(json));
+                    // Give Direct TCP and Relay `bridge_two_peers` time to flush the encrypted
+                    // `SessionKicked` frame to the controller before tearing down the socket.
+                    tokio::time::sleep(Duration::from_millis(80)).await;
                 }
             }
             let _ = ctrl_tx.send(ServerCtrlOutbound::Close);
@@ -5147,6 +5169,12 @@ async fn serve_krp_ws_stream(
                 }
             }, if authenticated => {}
             _ = async {
+                match backend.session_kick_notify() {
+                    Some(n) => n.notified().await,
+                    None => std::future::pending().await,
+                }
+            }, if authenticated || pending_auth.is_some() => {}
+            _ = async {
                 match backend.frame_notify() {
                     Some(n) => n.notified().await,
                     None => std::future::pending().await,
@@ -5727,6 +5755,18 @@ async fn handle_rpc_text(
             }
             _ => None,
         };
+
+        let is_handoff_hello = (*hello_flags & kuku_proto::KRP_HELLO_FLAG_HANDOFF_RESUME) != 0;
+        let is_user_initiated = !is_handoff_hello
+            && (*hello_flags & crate::client::KRP_HELLO_FLAG_USER_INITIATED) != 0
+            && (*hello_flags & crate::client::KRP_HELLO_FLAG_AUTO_RECONNECT) == 0;
+        if let Err((code, message)) = backend.check_client_connection_allowed(
+            client_id.trim(),
+            verified_ctrl_pubkey.as_deref(),
+            is_user_initiated,
+        ) {
+            return (vec![KrpRpcMessage::Error { code, message }], true);
+        }
 
         let is_private_scope = account_user_id
             .as_deref()

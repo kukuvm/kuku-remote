@@ -75,6 +75,8 @@ export interface WebUiPreferences {
   language: string | null;
   theme: "dark" | "light" | null;
   prefer_official_relay_only: boolean;
+  keep_connection_on_stage_exit: boolean;
+  mobile_auto_pip_on_background: boolean;
 }
 
 export interface WebPrivateCloudConfig {
@@ -246,6 +248,14 @@ export function loadWebUiPreferences(): WebUiPreferences {
     theme:
       parsed?.theme === "dark" || parsed?.theme === "light" ? parsed.theme : null,
     prefer_official_relay_only: Boolean(parsed?.prefer_official_relay_only),
+    keep_connection_on_stage_exit:
+      typeof parsed?.keep_connection_on_stage_exit === "boolean"
+        ? parsed.keep_connection_on_stage_exit
+        : true,
+    mobile_auto_pip_on_background:
+      typeof parsed?.mobile_auto_pip_on_background === "boolean"
+        ? parsed.mobile_auto_pip_on_background
+        : true,
   };
 }
 
@@ -258,6 +268,14 @@ export function saveWebUiPreferences(partial: Partial<WebUiPreferences>): WebUiP
       partial.prefer_official_relay_only !== undefined
         ? Boolean(partial.prefer_official_relay_only)
         : cur.prefer_official_relay_only,
+    keep_connection_on_stage_exit:
+      partial.keep_connection_on_stage_exit !== undefined
+        ? Boolean(partial.keep_connection_on_stage_exit)
+        : cur.keep_connection_on_stage_exit,
+    mobile_auto_pip_on_background:
+      partial.mobile_auto_pip_on_background !== undefined
+        ? Boolean(partial.mobile_auto_pip_on_background)
+        : cur.mobile_auto_pip_on_background,
   };
   writeJson(safeGetStorage("local"), KEY_UI_PREFS, next);
   return next;

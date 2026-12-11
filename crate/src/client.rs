@@ -44,6 +44,14 @@ use crate::ws::{
 /// H.264 Annex-B packets: `[magic(4B), width(4B), height(4B), seq(4B), flags(4B), annex_b...]`.
 pub const LIVE_H264_PACKET_MAGIC: u32 = 0x3436_3248;
 
+/// `Hello.hello_flags` bit (`1 << 2`) indicating the connection was explicitly initiated by a
+/// local user click/command on the controller (clears any host-side post-kick reconnect cooldown).
+pub const KRP_HELLO_FLAG_USER_INITIATED: u32 = 1 << 2;
+
+/// `Hello.hello_flags` bit (`1 << 3`) indicating the connection was initiated automatically by a
+/// background stage/pending reconnect or silent upgrade probe (honors host-side post-kick cooldown).
+pub const KRP_HELLO_FLAG_AUTO_RECONNECT: u32 = 1 << 3;
+
 /// Unified remote OS clipboard bundle (UTF-8 text + copied file entries + host sequence counter).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClipboardBundle {
@@ -78,8 +86,64 @@ pub struct AuthPendingNotice {
     pub manual_approval_active: bool,
 }
 
+/// Serializes ONLY the encrypted KRP `Hello` frame across parallel candidate dials when an
+/// explicit user-typed PIN/password is supplied: TCP/UDP + WebSocket + X25519 E2EE run 100% in
+/// parallel (0ms head-of-line stall behind dead/virtual NICs), while a PIN typo sends at most 1
+/// `Hello` to the host (`1` brute-force slot instead of `N`).
+pub struct ExplicitPinHelloGate {
+    sem: tokio::sync::Semaphore,
+    fatal_auth_err: Mutex<Option<String>>,
+}
+
+impl Default for ExplicitPinHelloGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExplicitPinHelloGate {
+    pub fn new() -> Self {
+        Self {
+            sem: tokio::sync::Semaphore::new(1),
+            fatal_auth_err: Mutex::new(None),
+        }
+    }
+
+    fn take_fatal_auth_err(&self) -> Option<String> {
+        self.fatal_auth_err.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn record_fatal_auth_err(&self, err: String) {
+        if let Ok(mut g) = self.fatal_auth_err.lock()
+            && g.is_none()
+        {
+            *g = Some(err);
+        }
+    }
+}
+
 tokio::task_local! {
     static SCOPED_CONNECT_ATTEMPT_ID: String;
+    static SCOPED_AUTO_RECONNECT_CONNECT: bool;
+    static SCOPED_EXPLICIT_PIN_HELLO_GATE: Option<Arc<ExplicitPinHelloGate>>;
+}
+
+/// Scopes an [`ExplicitPinHelloGate`] across parallel candidate probes in `smart_connect_mesh_node`.
+pub async fn with_explicit_pin_hello_gate<F, T>(
+    gate: Option<Arc<ExplicitPinHelloGate>>,
+    fut: F,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    SCOPED_EXPLICIT_PIN_HELLO_GATE.scope(gate, fut).await
+}
+
+fn current_explicit_pin_hello_gate() -> Option<Arc<ExplicitPinHelloGate>> {
+    SCOPED_EXPLICIT_PIN_HELLO_GATE
+        .try_with(|g| g.clone())
+        .ok()
+        .flatten()
 }
 
 /// Scopes an explicit `attempt_id` across a multi-path connection race (`smart_connect_mesh_node`, etc.).
@@ -96,6 +160,25 @@ pub fn current_connect_attempt_id() -> Option<String> {
         .try_with(|id| id.clone())
         .ok()
         .filter(|s| !s.trim().is_empty())
+}
+
+/// Scopes whether outbound KRP `Hello` handshakes inside `fut` are background auto-reconnect
+/// attempts (`true` -> `KRP_HELLO_FLAG_AUTO_RECONNECT`) or explicit user-initiated connects
+/// (`false` -> `KRP_HELLO_FLAG_USER_INITIATED`).
+pub async fn with_auto_reconnect_connect<F, T>(auto_reconnect: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    SCOPED_AUTO_RECONNECT_CONNECT
+        .scope(auto_reconnect, fut)
+        .await
+}
+
+/// Returns `true` when the current task is scoped inside `with_auto_reconnect_connect(true, ...)`.
+pub fn is_current_connect_auto_reconnect() -> bool {
+    SCOPED_AUTO_RECONNECT_CONNECT
+        .try_with(|flag| *flag)
+        .unwrap_or(false)
 }
 
 #[allow(clippy::type_complexity)]
@@ -1446,6 +1529,37 @@ fn clear_cached_reconnect_ticket(endpoint: &str, host_id: &str) {
     }
 }
 
+/// Evicts a cached reconnect ticket ONLY when this probe actually sent `rejected_ticket` and the
+/// cache entry still holds that exact ticket. Prevents losing sibling probes (`rejected_ticket == None`)
+/// from wiping out a brand-new `reconnect_ticket` just saved by a winning session!
+fn clear_cached_reconnect_ticket_if_matches(
+    endpoint: &str,
+    host_id: &str,
+    rejected_ticket: Option<&str>,
+) {
+    let Some(rejected) = rejected_ticket.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if let Some(lock) = RECONNECT_TICKET_CACHE.get()
+        && let Ok(mut g) = lock.write()
+    {
+        let clean_ep = endpoint.trim();
+        if !clean_ep.is_empty() {
+            let key = format!("ep:{clean_ep}");
+            if g.get(&key).is_some_and(|(cur, _)| cur == rejected) {
+                g.remove(&key);
+            }
+        }
+        let clean_hid = host_id.trim();
+        if !clean_hid.is_empty() {
+            let key = format!("hid:{clean_hid}");
+            if g.get(&key).is_some_and(|(cur, _)| cur == rejected) {
+                g.remove(&key);
+            }
+        }
+    }
+}
+
 const MAX_LOCAL_PORT_FORWARDS: usize = 16;
 const MAX_CLIENT_TUNNEL_STREAMS: usize = 64;
 const CLIENT_TUNNEL_FRAME_FLOOR_BYTES: usize = 256;
@@ -2103,6 +2217,7 @@ impl KrpRemoteClient {
                     None
                 }
             });
+        let probed_reconn_ticket = cached_reconn.clone();
         let wire_reconnect_ticket = cached_reconn.map(|raw_t| {
             let bound = crate::e2ee::compute_pin_channel_binding(&tid_val, &raw_t);
             format!("{raw_t}:{bound}")
@@ -2138,10 +2253,13 @@ impl KrpRemoteClient {
         let hello_flags = kuku_proto::KRP_HELLO_FLAG_SUPPORTS_HANDOFF
             | if clean_handoff_token.is_some() {
                 kuku_proto::KRP_HELLO_FLAG_HANDOFF_RESUME
+            } else if is_current_connect_auto_reconnect() {
+                KRP_HELLO_FLAG_AUTO_RECONNECT
             } else {
-                0
+                KRP_HELLO_FLAG_USER_INITIATED
             };
 
+        let has_sent_pin_proof = pin_channel_binding_hex.is_some();
         let hello = KrpRpcRequest::Hello {
             client_id,
             client_name: client_name.to_owned(),
@@ -2159,6 +2277,22 @@ impl KrpRemoteClient {
             interactive_auth,
             hello_flags,
             handoff_token: clean_handoff_token,
+        };
+        let pin_hello_gate = if has_sent_pin_proof {
+            current_explicit_pin_hello_gate()
+        } else {
+            None
+        };
+        let _pin_hello_permit = match pin_hello_gate.as_ref() {
+            Some(gate) => {
+                let permit = gate.sem.acquire().await.ok();
+                if let Some(prev_err) = gate.take_fatal_auth_err() {
+                    let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
+                    return Err(prev_err);
+                }
+                permit
+            }
+            None => None,
         };
         let hello_json = serde_json::to_string(&hello).map_err(|e| e.to_string())?;
         if let Some(ref mut cipher) = e2ee_tx {
@@ -2227,9 +2361,19 @@ impl KrpRemoteClient {
                 credential_accepted,
                 manual_approval_active,
             } => {
-                clear_cached_reconnect_ticket(endpoint, &host_id);
-                if let Some(ref exp_hid) = expected_target_hid {
-                    clear_cached_reconnect_ticket(endpoint, exp_hid);
+                if !credential_accepted {
+                    clear_cached_reconnect_ticket_if_matches(
+                        endpoint,
+                        &host_id,
+                        probed_reconn_ticket.as_deref(),
+                    );
+                    if let Some(ref exp_hid) = expected_target_hid {
+                        clear_cached_reconnect_ticket_if_matches(
+                            endpoint,
+                            exp_hid,
+                            probed_reconn_ticket.as_deref(),
+                        );
+                    }
                 }
                 if let Some(expected_hid) = expected_target_hid {
                     let clean_exp = expected_hid.trim();
@@ -2271,13 +2415,23 @@ impl KrpRemoteClient {
                     || message.contains("pin_or_token_required")
                     || message.contains("invalid_pin_or_token")
                 {
-                    clear_cached_reconnect_ticket(
+                    clear_cached_reconnect_ticket_if_matches(
                         endpoint,
                         expected_target_hid.as_deref().unwrap_or(""),
+                        probed_reconn_ticket.as_deref(),
                     );
                 }
+                let formatted_err = format_handshake_rpc_error(&code, &message);
+                if let Some(ref gate) = pin_hello_gate
+                    && (code == "invalid_pin_or_token"
+                        || code == "rate_limited"
+                        || message.contains("invalid_pin_or_token")
+                        || message.contains("rate_limited"))
+                {
+                    gate.record_fatal_auth_err(formatted_err.clone());
+                }
                 let _ = write_ws_frame(&mut writer, 0x8, &[], true).await;
-                Err(format_handshake_rpc_error(&code, &message))
+                Err(formatted_err)
             }
             welcome_msg => {
                 let client = Self::finalize_connected_session(
@@ -3366,16 +3520,26 @@ impl KrpRemoteClient {
                                 .ok()
                                 .and_then(|v| v.get("req_id").and_then(|n| n.as_u64()));
                             if let Ok(msg) = serde_json::from_str::<KrpRpcMessage>(&txt) {
-                                if let KrpRpcMessage::SessionKicked { message, .. } = msg {
+                                if let KrpRpcMessage::SessionKicked {
+                                    reason_code,
+                                    message,
+                                } = msg
+                                {
                                     clear_cached_reconnect_ticket(
                                         &client_reader.addr,
                                         &client_reader.host_id,
                                     );
                                     client_reader.kicked_by_host.store(true, Ordering::SeqCst);
                                     if let Ok(mut g) = client_reader.kicked_reason.write() {
-                                        *g = Some(message);
+                                        *g = Some(message.clone());
                                     }
                                     client_reader.connected.store(false, Ordering::SeqCst);
+                                    let _ = client_reader.control_events_tx.send(
+                                        KrpRpcMessage::SessionKicked {
+                                            reason_code,
+                                            message,
+                                        },
+                                    );
                                     let _ = client_reader.close_local_port_forward(None);
                                     client_reader.abort_all_tunnel_streams();
                                     if let Ok(mut q) = client_reader.rpc_waiters.lock() {
@@ -5418,7 +5582,7 @@ impl KrpRemoteClient {
                     hi_dpi,
                     name,
                 },
-                15,
+                45,
             )
             .await?;
         match resp {
